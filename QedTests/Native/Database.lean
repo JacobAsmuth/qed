@@ -964,6 +964,246 @@ private def runAnalyticsPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
       c.check s!"[pg-analytics] {fn} alice+bob" (ra.isOk && rb.isOk)
     checkBackend "pg-analytics" (fun fn req => asUser "alice" fn req)
 
+private def decodeAllFrameTags (ba : ByteArray) : Array UInt8 :=
+  let rec go (off : Nat) (acc : Array UInt8) : Nat → Array UInt8
+    | 0 => acc
+    | fuel + 1 =>
+        if off >= ba.size then acc
+        else match PgWire.decodeFrame ba off with
+          | .frame f nextOff => go nextOff (acc.push f.tag) fuel
+          | _ => acc
+  go 0 #[] (ba.size + 1)
+
+private inductive ProxyBackendStop where | more | needClient | ready | err
+
+private def scanBackendStop (inAuth : Bool) (buf : ByteArray) (off : Nat) : Nat → ProxyBackendStop × ByteArray
+  | 0 => (.more, if off > 0 then buf.extract off buf.size else buf)
+  | fuel + 1 =>
+      match PgWire.decodeFrame buf off with
+      | .frame f nextOff =>
+          if f.tag == 0x5A then (.ready, if nextOff >= buf.size then ByteArray.empty else buf.extract nextOff buf.size)
+          else if inAuth && f.tag == 0x45 then (.err, ByteArray.empty)
+          else if inAuth && f.tag == 0x52 then
+            match PgWire.readU32BE f.payload 0 with
+            | some 3 | some 10 | some 11 => (.needClient, if nextOff >= buf.size then ByteArray.empty else buf.extract nextOff buf.size)
+            | _ => scanBackendStop inAuth buf nextOff fuel
+          else scanBackendStop inAuth buf nextOff fuel
+      | _ => (.more, if off > 0 then buf.extract off buf.size else buf)
+
+private def proxyFwdBackend (upH cliH : UInt64) (inAuth : Bool) (buf : ByteArray) : Nat → IO ProxyBackendStop
+  | 0 => return .err
+  | fuel + 1 => do
+      match ← Prim.outboundReadSome upH 16384 with
+      | .error _ => return .err
+      | .ok chunk =>
+          if chunk.isEmpty then return .err
+          else
+            match ← Prim.outboundWriteAll cliH chunk with
+            | .error _ => return .err
+            | .ok () =>
+                let (stop, rem) := scanBackendStop inAuth (buf ++ chunk) 0 1024
+                match stop with
+                | .more => proxyFwdBackend upH cliH inAuth rem fuel
+                | _ => return stop
+
+private def scanClientTurn (buf : ByteArray) (off syncs : Nat) (done term : Bool) : Nat → Bool × Bool × Nat × ByteArray
+  | 0 => (done, term, syncs, if off > 0 then buf.extract off buf.size else buf)
+  | fuel + 1 =>
+      match PgWire.decodeFrame buf off with
+      | .frame f nextOff =>
+          let isSync := f.tag == 0x53 || f.tag == 0x51
+          let isTerm := f.tag == 0x58
+          scanClientTurn buf nextOff (syncs + if isSync then 1 else 0) (done || isSync || isTerm) (term || isTerm) fuel
+      | _ => (done, term, syncs, if off > 0 then buf.extract off buf.size else buf)
+
+private def proxyReadClientFrame (cliH : UInt64) (wantStartup : Bool) (buf : ByteArray) : Nat → IO (Option (ByteArray × Bool × Nat))
+  | 0 => return none
+  | fuel + 1 => do
+      match ← Prim.outboundReadSome cliH 16384 with
+      | .error _ => return none
+      | .ok chunk =>
+          if chunk.isEmpty then return none
+          else
+            let b := buf ++ chunk
+            if wantStartup then
+              match PgWire.readU32BE b 0 with
+              | some len => if len ≥ 4 && len ≤ b.size then return some (b, false, 0) else proxyReadClientFrame cliH true b fuel
+              | none => proxyReadClientFrame cliH true b fuel
+            else
+              match PgWire.decodeFrame b 0 with
+              | .frame f _ =>
+                  if f.tag == 0x70 then return some (b, false, 0)
+                  else
+                    let (done, term, syncs, _) := scanClientTurn b 0 0 false false 1024
+                    if done then return some (b, term, syncs)
+                    else proxyReadClientFrame cliH false b fuel
+              | _ => proxyReadClientFrame cliH false b fuel
+
+private def proxyQueryLoop (cliH upH : UInt64) (rttRef : IO.Ref Nat) (dropNextRef : IO.Ref Bool) : Nat → IO Unit
+  | 0 => pure ()
+  | fuel + 1 => do
+      match ← proxyReadClientFrame cliH false ByteArray.empty 256 with
+      | none => pure ()
+      | some (wire, isTerm, syncs) =>
+          if isTerm then discard <| Prim.outboundWriteAll upH wire
+          else if ← dropNextRef.modifyGet fun d => (d, false) then pure ()
+          else
+            if syncs > 0 then rttRef.modify (· + syncs)
+            match ← Prim.outboundWriteAll upH wire with
+            | .error _ => pure ()
+            | .ok () =>
+                match ← proxyFwdBackend upH cliH false ByteArray.empty 4096 with
+                | .ready => proxyQueryLoop cliH upH rttRef dropNextRef fuel
+                | _ => pure ()
+
+private def proxyAuthLoop (cliH upH : UInt64) (rttRef : IO.Ref Nat) (dropNextRef : IO.Ref Bool) : Nat → IO Unit
+  | 0 => pure ()
+  | fuel + 1 => do
+      match ← proxyFwdBackend upH cliH true ByteArray.empty 256 with
+      | .ready => proxyQueryLoop cliH upH rttRef dropNextRef 4096
+      | .needClient =>
+          match ← proxyReadClientFrame cliH false ByteArray.empty 64 with
+          | none => pure ()
+          | some (wire, _, _) =>
+              match ← Prim.outboundWriteAll upH wire with
+              | .ok () => proxyAuthLoop cliH upH rttRef dropNextRef fuel
+              | .error _ => pure ()
+      | _ => pure ()
+
+private def proxyAcceptLoop (lid : UInt64) (pgPort : UInt16) (stopRef : IO.Ref Bool)
+    (rttRef acceptsRef : IO.Ref Nat) (dropNextRef : IO.Ref Bool) (handlesRef : IO.Ref (Array UInt64)) : Nat → IO Unit
+  | 0 => pure ()
+  | fuel + 1 => do
+      if ← stopRef.get then return
+      match ← Prim.tcpAccept lid 100 with
+      | .error _ => proxyAcceptLoop lid pgPort stopRef rttRef acceptsRef dropNextRef handlesRef fuel
+      | .ok cliH =>
+          acceptsRef.modify (· + 1)
+          match ← Prim.outboundAcquire 0 "127.0.0.1" pgPort 0 (fun _ => false) with
+          | .error _ => Prim.outboundRelease cliH 0
+          | .ok (upNat, _) =>
+              let upH := UInt64.ofNat upNat
+              handlesRef.modify fun arr => (arr.push cliH).push upH
+              let _ ← IO.asTask (prio := .dedicated) do
+                try
+                  if let some (startupWire, _, _) ← proxyReadClientFrame cliH true ByteArray.empty 64 then
+                    if let .ok () ← Prim.outboundWriteAll upH startupWire then
+                      proxyAuthLoop cliH upH rttRef dropNextRef 32
+                finally
+                  Prim.outboundRelease upH 0
+                  Prim.outboundRelease cliH 0
+          proxyAcceptLoop lid pgPort stopRef rttRef acceptsRef dropNextRef handlesRef fuel
+
+@[noinline, nospecialize]
+private def runPipelineRttSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
+  -- 1. Pure wire frame verification for single-Sync extended query pipelines
+  let tagsWithCommit := decodeAllFrameTags (PgWire.encodeSessionPipeline "alice" "user:alice" "{}" "SELECT 1" #[] true)
+  let tagsNoCommit := decodeAllFrameTags (PgWire.encodeSessionPipeline "alice" "user:alice" "{}" "SELECT 1" #[] false)
+  c.checkAll [
+    ("[pg-pipe] encodeSessionPipeline (withCommit=true) emits 4 steps + 1 Sync",
+      tagsWithCommit == #[0x50, 0x42, 0x45, 0x50, 0x42, 0x45, 0x50, 0x42, 0x44, 0x45, 0x50, 0x42, 0x45, 0x53]),
+    ("[pg-pipe] encodeSessionPipeline (withCommit=false) emits 3 steps + 1 Sync",
+      tagsNoCommit == #[0x50, 0x42, 0x45, 0x50, 0x42, 0x45, 0x50, 0x42, 0x44, 0x45, 0x53])]
+  -- 2. Live PostgreSQL 19 RTT counting via loopback TCP proxy
+  let ddl :=
+    "CREATE TABLE \"pipe_items\" (\"id\" TEXT PRIMARY KEY, \"owner\" TEXT NOT NULL, \"val\" BIGINT NOT NULL); " ++
+    "ALTER TABLE \"pipe_items\" ENABLE ROW LEVEL SECURITY; ALTER TABLE \"pipe_items\" FORCE ROW LEVEL SECURITY; " ++
+    "CREATE POLICY \"r\" ON \"pipe_items\" FOR SELECT USING (\"owner\" = current_setting('qed.user_id', true)); " ++
+    "CREATE POLICY \"i\" ON \"pipe_items\" FOR INSERT WITH CHECK (\"owner\" = current_setting('qed.user_id', true)); " ++
+    "CREATE POLICY \"u\" ON \"pipe_items\" FOR UPDATE USING (\"owner\" = current_setting('qed.user_id', true)) WITH CHECK (\"owner\" = current_setting('qed.user_id', true));"
+  c.expectOk "[pg-pipe] create RLS table" (← PgWire.execDdl dbUrl ddl) fun () => do
+    c.expectOk "[pg-pipe] parse dbUrl" (PgWire.parsePgUrl dbUrl) fun pgCfg => do
+      c.expectOk "[pg-pipe] start loopback proxy" (← Prim.tcpListen 0) fun (lid, proxyPort) => do
+        let stopRef ← IO.mkRef false; let rttRef ← IO.mkRef 0; let acceptsRef ← IO.mkRef 0
+        let dropNextRef ← IO.mkRef false; let handlesRef ← IO.mkRef (#[] : Array UInt64)
+        let acceptTask ← IO.asTask (prio := .dedicated) (proxyAcceptLoop lid pgCfg.port stopRef rttRef acceptsRef dropNextRef handlesRef 4096)
+        let proxyUrl := s!"postgres://{pgCfg.user}:{pgCfg.password}@127.0.0.1:{proxyPort}/{pgCfg.database}?sslmode=disable"
+        try
+          -- Warm up one pooled connection through the proxy
+          c.expectOk "[pg-pipe] warmup SELECT 1" (← PgWire.execParameterized proxyUrl "SELECT 1" #[]) fun _ => do
+            let runSess (uid sql : String) (params : Array SqlVal := #[]) (ro : Bool := false) :=
+              PgWire.execParameterizedWithSession proxyUrl sql params uid s!"user:{uid}" false "{}" ro
+            let checkRows (lbl : String) (res : Except String DbResult) (want : Array DbRow) :=
+              c.checkOkBy lbl res (·.rows == want) true
+            let withRtt (lbl : String) (wantRtt : Nat) (act : IO Unit) : IO Unit := do
+              rttRef.set 0; act; c.checkEq s!"[pg-pipe] {lbl} == {wantRtt} RTT" (← rttRef.get) wantRtt
+            -- Standalone RLS INSERT RETURNING, INSERT, UPDATE, SELECT in 1 RTT each
+            withRtt "standalone INSERT RETURNING" 1 do
+              c.expectOk "[pg-pipe] standalone INSERT RETURNING"
+                (← runSess "alice" "INSERT INTO \"pipe_items\" (\"id\", \"owner\", \"val\") VALUES ($1, $2, $3) RETURNING \"id\", \"val\"" #[.text "p1", .text "alice", .int 10]) fun r => do
+                c.check "[pg-pipe] INSERT RETURNING rows" (r.rows == #[#[.text "p1", .int 10]])
+                c.checkEq "[pg-pipe] INSERT RETURNING affected" r.affected 1
+            forList [("p2", "alice", (20 : Int)), ("p3", "bob", 30)] fun (pid, owner, v) =>
+              withRtt s!"standalone INSERT {pid}" 1 do
+                c.expectOk s!"[pg-pipe] standalone INSERT {pid}"
+                  (← runSess owner "INSERT INTO \"pipe_items\" (\"id\", \"owner\", \"val\") VALUES ($1, $2, $3)" #[.text pid, .text owner, .int v]) fun r =>
+                  c.checkEq s!"[pg-pipe] INSERT {pid} affected" r.affected 1
+            withRtt "standalone UPDATE" 1 do
+              c.expectOk "[pg-pipe] standalone UPDATE alice rows" (← runSess "alice" "UPDATE \"pipe_items\" SET \"val\" = \"val\" + 5") fun r =>
+                c.checkEq "[pg-pipe] UPDATE affected == 2 (not 0 from COMMIT)" r.affected 2
+            forList [("alice", #[#[.text "p1", .int 15], #[.text "p2", .int 25]]), ("bob", #[#[.text "p3", .int 30]])] fun (u, want) =>
+              withRtt s!"{u} SELECT" 1 do
+                checkRows s!"[pg-pipe] {u} SELECT isolation" (← runSess u "SELECT \"id\", \"val\" FROM \"pipe_items\" ORDER BY \"id\"" #[] true) want
+            -- Standalone RLS 42501 error rolls back cleanly (2 RTT) and keeps pooled connection reusable (1 RTT next)
+            withRtt "error path (pipeline + ROLLBACK)" 2 do
+              c.checkErrContains "[pg-pipe] alice INSERT bob row rejected (42501)"
+                (← runSess "alice" "INSERT INTO \"pipe_items\" (\"id\", \"owner\", \"val\") VALUES ('bad', 'bob', 99)") "42501"
+            withRtt "post-error query" 1 do
+              checkRows "[pg-pipe] pooled connection still healthy after 42501 rollback"
+                (← runSess "alice" "SELECT COUNT(*) FROM \"pipe_items\"" #[] true) #[#[.int 2]]
+            -- Step 1 (set_config) failure skips step 2 completely (fail-closed RLS guarantee)
+            let badUid := "ali" ++ String.singleton (Char.ofNat 0) ++ "ce"
+            c.checkErrContains "[pg-pipe] set_config NUL byte fails at step 1"
+              (← PgWire.execParameterizedWithSession proxyUrl
+                "INSERT INTO \"pipe_items\" (\"id\", \"owner\", \"val\") VALUES ('never', 'alice', 1)" #[] badUid "user:alice")
+              "postgres RLS session setup failed:"
+            checkRows "[pg-pipe] step 2 INSERT never executed after step 1 failure"
+              (← runSess "alice" "SELECT COUNT(*) FROM \"pipe_items\" WHERE \"id\" = 'never'" #[] true) #[#[.int 0]]
+            -- Explicit transactions via MonadServer: empty tx == 0 RTT, N-query tx == N + 1 RTT
+            let srvInst := withRedirectedDb (.postgresUrl proxyUrl (ssrfGuard := false))
+            let cfg : DbConfig := { name := "PipeDb", endpoint := .postgresUrl proxyUrl (ssrfGuard := false) }
+            withRtt "empty tx begin+commit" 0 do
+              c.expectOk "[pg-pipe] empty tx commit begin" (← @MonadServer.dbTxBegin IO srvInst cfg (AuthToken.ofUser "alice")) fun tid => do
+                c.expectOk "[pg-pipe] empty tx commit" (← @MonadServer.dbTxCommit IO srvInst cfg tid) fun () => pure ()
+            withRtt "empty tx begin+rollback" 0 do
+              c.expectOk "[pg-pipe] empty tx rollback begin" (← @MonadServer.dbTxBegin IO srvInst cfg (AuthToken.ofUser "alice")) fun tid =>
+                @MonadServer.dbTxRollback IO srvInst cfg tid
+            withRtt "2-query tx total (N + 1)" 3 do
+              c.expectOk "[pg-pipe] 2-query tx begin" (← @MonadServer.dbTxBegin IO srvInst cfg (AuthToken.ofUser "alice")) fun tid => do
+                c.checkEq "[pg-pipe] tx begin == 0 RTT" (← rttRef.get) 0
+                let insQ := SqlQuery.insert (sql!"pipe_items") [(sql!"id", .text "tx1"), (sql!"owner", .text "alice"), (sql!"val", .int 100)] [sql!"id"]
+                c.expectOk "[pg-pipe] tx q1 (pipelined BEGIN+RLS+INSERT)" (← @MonadServer.dbTxExec IO srvInst cfg tid insQ) fun r =>
+                  c.check "[pg-pipe] tx q1 returning id" (r.rows == #[#[.text "tx1"]])
+                c.checkEq "[pg-pipe] after tx q1 == 1 RTT" (← rttRef.get) 1
+                c.expectOk "[pg-pipe] tx q2 (COUNT inside tx)" (← @MonadServer.dbTxExec IO srvInst cfg tid (SqlQuery.count (sql!"pipe_items") .litTrue)) fun r =>
+                  c.check "[pg-pipe] tx q2 sees 3 alice rows" (r.rows == #[#[.int 3]])
+                c.checkEq "[pg-pipe] after tx q2 == 2 RTT" (← rttRef.get) 2
+                c.expectOk "[pg-pipe] tx commit" (← @MonadServer.dbTxCommit IO srvInst cfg tid) fun () => pure ()
+            -- Aborted first query inside tx preserves 25P02 commit rejection & clean rollback
+            c.expectOk "[pg-pipe] aborted-q1 tx begin" (← @MonadServer.dbTxBegin IO srvInst cfg (AuthToken.ofUser "alice")) fun tid => do
+              let badIns := SqlQuery.insert (sql!"pipe_items") [(sql!"id", .text "txbad"), (sql!"owner", .text "bob"), (sql!"val", .int 1)] []
+              let q1Res ← @MonadServer.dbTxExec IO srvInst cfg tid badIns
+              c.check "[pg-pipe] tx q1 RLS violation fails (42501)" (match q1Res with | .error e => e.message.contains "42501" | .ok _ => false)
+              let cmRes ← @MonadServer.dbTxCommit IO srvInst cfg tid
+              c.check "[pg-pipe] tx commit after aborted q1 rejected (25P02)" (match cmRes with | .error e => e.message.contains "25P02" | .ok _ => false)
+            withRtt "post-aborted-tx query" 1 do
+              checkRows "[pg-pipe] pool still healthy after aborted tx commit"
+                (← runSess "alice" "SELECT COUNT(*) FROM \"pipe_items\"" #[] true) #[#[.int 3]]
+            c.checkEq "[pg-pipe] single TCP connection reused across all tests above" (← acceptsRef.get) 1
+            -- Stale reused connection: read-only retries on fresh connection, write does NOT double-execute
+            dropNextRef.set true
+            checkRows "[pg-pipe] stale conn auto-retries read-only query"
+              (← runSess "alice" "SELECT COUNT(*) FROM \"pipe_items\"" #[] true) #[#[.int 3]]
+            c.checkEq "[pg-pipe] read-only retry opened 2nd connection" (← acceptsRef.get) 2
+            dropNextRef.set true
+            let writeDropRes ← runSess "alice" "INSERT INTO \"pipe_items\" (\"id\", \"owner\", \"val\") VALUES ('no_retry', 'alice', 1)"
+            c.check "[pg-pipe] stale conn readErr does NOT blindly retry write" (!writeDropRes.isOk)
+        finally
+          stopRef.set true
+          Prim.tcpCloseListener lid
+          for h in (← handlesRef.get) do Prim.outboundRelease h 0
+          discard <| IO.wait acceptTask
+
 rollback_env qedServerMain DbChecks.BuildJobSrv
 rollback_env qedServerMain DbChecks.PrincipalApi
 
@@ -992,6 +1232,7 @@ def run : IO Bool := do
         withTestPgDb c "[pg-comp] provision DB" "compidx" fun ciUrl => runCompositeIdxPgSuite c ciUrl,
         withTestPgDb c "[pg-rich] provision DB" "richtypes" fun rtUrl => runRichTypesPgSuite c rtUrl,
         withTestPgDb c "[pg-analytics] provision DB" "analytics" fun anUrl => runAnalyticsPgSuite c anUrl,
+        withTestPgDb c "[pg-pipe] provision DB" "pipeline_rtt" fun pipeUrl => runPipelineRttSuite c pipeUrl,
         runRlsGateNegativeSuite c tmpDir,
         do
           let devFallbackCfg : DbConfig := {

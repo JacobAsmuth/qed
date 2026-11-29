@@ -34,6 +34,19 @@ def encodeBind (params : Array SqlVal) : ByteArray :=
   let p := params.foldl (init := p0) fun acc v => match sqlValToPgText v with
     | none => pushI32BE acc (-1) | some bs => pushI32BE acc (Int.ofNat bs.size) ++ bs
   encodeMsg 0x42 (pushU16BE p 0)
+private def describePortalBytes : ByteArray := encodeMsg 0x44 (pushCString (ByteArray.empty.push 0x50) "")
+private def executePortalBytes : ByteArray := encodeMsg 0x45 (pushU32BE (pushCString ByteArray.empty "") 0)
+private def syncBytes : ByteArray := encodeMsg 0x53 ByteArray.empty
+private def rlsSetConfigSql : String :=
+  "SELECT set_config('qed.user_id', $1, true), set_config('qed.principal', $2, true), set_config('qed.claims', $3, true)"
+def encodeExtStep (sql : String) (params : Array SqlVal) (withDescribe : Bool) : ByteArray :=
+  let head := encodeParse sql ++ encodeBind params
+  if withDescribe then head ++ describePortalBytes ++ executePortalBytes else head ++ executePortalBytes
+def encodeSessionPipeline (userId principalTag claimsJson sql : String) (params : Array SqlVal) (withCommit : Bool) : ByteArray :=
+  let body := encodeExtStep "BEGIN" #[] false ++
+    encodeExtStep rlsSetConfigSql #[.text userId, .text principalTag, .text claimsJson] false ++
+    encodeExtStep sql params true
+  (if withCommit then body ++ encodeExtStep "COMMIT" #[] false else body) ++ syncBytes
 
 /-! ### Backend Message Framing & Decoding -/
 
@@ -184,18 +197,42 @@ private def authLoop (handle : UInt64) (cfg : PgConnParams) (buf : ByteArray) (o
           | none => throw "truncated PostgreSQL Authentication packet"
       | _ => authLoop handle cfg b1 o1 clientNonce clientFirstBare fuel
 
-private def collectQueryResultLoop (handle : UInt64) (buf : ByteArray) (off : Nat)
-    (oids : Array Nat) (rows : Array DbRow) (affected : Nat) (cmdTag : String) (err? : Option String) :
-    Nat → PgM (Except String (DbResult × String) × ByteArray × Nat × UInt8)
+private structure WireOutcome where
+  res       : DbResult
+  lastTag   : String
+  err?      : Option (Nat × String)
+  txStatus  : UInt8
+  completed : Nat
+
+private inductive WireRunRes where
+  | writeErr (msg : String)
+  | readErr  (msg : String)
+  | ok       (out : WireOutcome)
+
+private def collectQueryResultLoop (handle : UInt64) (buf : ByteArray) (off : Nat) (captureStep : Nat)
+    (stepIdx : Nat) (oids : Array Nat) (rows : Array DbRow) (affected : Nat) (lastTag : String)
+    (err? : Option (Nat × String)) :
+    Nat → PgM (WireOutcome × ByteArray × Nat)
   | 0 => throw "postgres query response exceeded frame limit"
   | fuel + 1 => do
       let (f, b1, o1) ← readNextFrame handle buf off 4096
-      let next (o := oids) (rs := rows) (aff := affected) (tag := cmdTag) (e := err?) := collectQueryResultLoop handle b1 o1 o rs aff tag e fuel
+      let next (st := stepIdx) (o := oids) (rs := rows) (aff := affected) (tag := lastTag) (e := err?) :=
+        collectQueryResultLoop handle b1 o1 captureStep st o rs aff tag e fuel
       match f.tag with
-      | 0x5A => return (err?.elim (.ok ({ rows, affected }, cmdTag)) .error, b1, o1, f.payload.data.getD 0 0)
-      | 0x45 => next (e := some (parseErrorResponse f.payload)) | 0x54 => next (o := parseRowDescription f.payload)
-      | 0x44 => match parseDataRow oids f.payload with | .ok row => next (rs := rows.push row) | .error e => next (e := some e)
-      | 0x43 => let tag := parseCommandTag f.payload; next (aff := (tag.splitOn " ").reverse.head?.bind String.toNat? |>.getD 0) (tag := tag)
+      | 0x5A => return ({ res := { rows, affected }, lastTag, err?, txStatus := f.payload.data.getD 0 0, completed := stepIdx }, b1, o1)
+      | 0x45 => next (e := err?.orElse fun _ => some (stepIdx, parseErrorResponse f.payload))
+      | 0x54 => if stepIdx == captureStep then next (o := parseRowDescription f.payload) else next
+      | 0x44 =>
+          if stepIdx == captureStep then
+            match parseDataRow oids f.payload with
+            | .ok row => next (rs := rows.push row)
+            | .error e => next (e := err?.orElse fun _ => some (stepIdx, e))
+          else next
+      | 0x43 =>
+          let tag := parseCommandTag f.payload
+          let aff' := if stepIdx == captureStep then (tag.splitOn " ").reverse.head?.bind String.toNat? |>.getD 0 else affected
+          next (st := stepIdx + 1) (aff := aff') (tag := tag)
+      | 0x49 => next (st := stepIdx + 1)
       | _ => next
 
 def PgConnParams.poolKey (cfg : PgConnParams) : String :=
@@ -261,71 +298,96 @@ def releaseConn (conn : PgConn) : IO Unit := do
     (ev, m.insert conn.poolKey (kept.push (conn.handle, nowMs)))
   evicted.forM (closePgHandle · true)
 
+private def runWire (conn : PgConn) (wire : ByteArray) (captureStep : Nat) (errPfx : String) (fuel : Nat) : IO (WireRunRes × PgConn) := do
+  match ← Prim.outboundWriteAll conn.handle wire with
+  | .error e => return (.writeErr s!"{errPfx}: {e}", { conn with healthy := false })
+  | .ok () =>
+      match ← (collectQueryResultLoop conn.handle conn.buf conn.off captureStep 0 #[] #[] 0 "" none fuel).run with
+      | .error e => return (.readErr e, { conn with healthy := false })
+      | .ok (out, b', o') => return (.ok out, { conn with buf := b', off := o', txStatus := out.txStatus, healthy := true })
+
 private def runWireProj {α : Type} (conn : PgConn) (wire : ByteArray) (errPfx : String) (fuel : Nat)
     (proj : DbResult → String → PgConn → α) : IO (Except String α × PgConn) := do
-  match ← Prim.outboundWriteAll conn.handle wire with
-  | .error e => return (.error s!"{errPfx}: {e}", { conn with healthy := false })
-  | .ok () => match ← (collectQueryResultLoop conn.handle conn.buf conn.off #[] #[] 0 "" none fuel).run with
-      | .error e => return (.error e, { conn with healthy := false })
-      | .ok (qRes, b', o', status) => let c' := { conn with buf := b', off := o', txStatus := status, healthy := true }; return (qRes.map fun (r, tag) => proj r tag c', c')
+  match ← runWire conn wire 0 errPfx fuel with
+  | (.writeErr e, c') | (.readErr e, c') => return (.error e, c')
+  | (.ok out, c') =>
+      match out.err? with
+      | some (_, e) => return (.error e, c')
+      | none => return (.ok (proj out.res out.lastTag c'), c')
 def execOnConn (conn : PgConn) (sql : String) (params : Array SqlVal) : IO (Except String (DbResult × PgConn) × PgConn) :=
-  runWireProj conn (encodeParse sql ++ encodeBind params ++ encodeMsg 0x44 (pushCString (ByteArray.empty.push 0x50) "") ++
-    encodeMsg 0x45 (pushU32BE (pushCString ByteArray.empty "") 0) ++ encodeMsg 0x53 ByteArray.empty) "postgres query write failed" 65536 fun r _ c => (r, c)
+  runWireProj conn (encodeExtStep sql params true ++ syncBytes) "postgres query write failed" 65536 fun r _ c => (r, c)
 def execSimpleOnConnTag (conn : PgConn) (sql : String) : IO (Except String (String × PgConn) × PgConn) :=
   runWireProj conn (encodeMsg 0x51 (pushCString ByteArray.empty sql)) "postgres simple query write failed" 4096 fun _ tag c => (tag, c)
 def execSimpleOnConn (conn : PgConn) (sql : String) : IO (Except String PgConn × PgConn) :=
   (fun (res, c) => (res.map Prod.snd, c)) <$> execSimpleOnConnTag conn sql
 
-def setSessionRlsOnConn (conn : PgConn) (userId principalTag : String) (claimsJson : String := "{}") : IO (Except String PgConn × PgConn) := do
-  let (res, conn') ← execOnConn conn
-    "SELECT set_config('qed.user_id', $1, true), set_config('qed.principal', $2, true), set_config('qed.claims', $3, true)"
-    #[.text userId, .text principalTag, .text claimsJson]
-  return (res.map Prod.snd, conn')
+private def formatSessionStepErr (step : Nat) (msg : String) : String :=
+  match step with
+  | 0 => s!"postgres BEGIN failed: {msg}"
+  | 1 => s!"postgres RLS session setup failed: {msg}"
+  | 3 => s!"postgres COMMIT failed: {msg}"
+  | _ => msg
 
-private def execParameterizedAttempt (cfg : PgConnParams) (sql : String) (params : Array SqlVal) : Nat → PgM DbResult
-  | 0 => throw "postgres query failed after retry"
-  | attemptsLeft + 1 => do
-      let (conn, wasReused) ← liftE (acquireConn cfg); let (res, conn') ← execOnConn conn sql params
-      match res with
-      | .ok (dbRes, cFinal) => releaseConn cFinal; return dbRes
-      | .error e => releaseConn conn'; if !conn'.healthy && wasReused && attemptsLeft > 0 then execParameterizedAttempt cfg sql params attemptsLeft else throw e
-def execParameterized (pgUrl : String) (sql : String) (params : Array SqlVal) (ssrfGuard : Bool := false) : IO (Except String DbResult) :=
-  ExceptT.run do let cfg ← liftP (parsePgUrl pgUrl); execParameterizedAttempt { cfg with ssrfGuard } sql params 2
+private def cleanupSessionConn (c : PgConn) : IO Unit := do
+  if c.healthy && c.txStatus != 0x49 then
+    let (_, cRb) ← execSimpleOnConn c "ROLLBACK"
+    releaseConn cRb
+  else releaseConn c
 
-private def execParameterizedWithSessionAttempt (cfg : PgConnParams) (sql : String) (params : Array SqlVal)
-    (userId principalTag claimsJson : String) : Nat → PgM DbResult
-  | 0 => throw "postgres query failed after retry"
+private def runWireWithRetry (cfg : PgConnParams) (initConn? : Option (PgConn × Bool)) (wire : ByteArray)
+    (captureStep fuel : Nat) (isReadOnly : Bool) : Nat → IO (Except String (WireOutcome × PgConn))
+  | 0 => return .error "postgres query failed after retry"
   | attemptsLeft + 1 => do
-      let rollbackAndThrow (c : PgConn) (msg : String) : PgM DbResult := do
-        let (_, cRb) ← execSimpleOnConn c "ROLLBACK"; releaseConn cRb; throw msg
-      let (conn, wasReused) ← liftE (acquireConn cfg)
-      let (bRes, c1) ← execSimpleOnConn conn "BEGIN"
-      match bRes with
-      | .error e =>
-          releaseConn { c1 with healthy := false }
-          if !c1.healthy && wasReused && attemptsLeft > 0 then
-            execParameterizedWithSessionAttempt cfg sql params userId principalTag claimsJson attemptsLeft
-          else throw s!"postgres BEGIN failed: {e}"
-      | .ok cBegun =>
-          let (sRes, c2) ← setSessionRlsOnConn cBegun userId principalTag claimsJson
-          match sRes with
-          | .error e => rollbackAndThrow c2 s!"postgres RLS session setup failed: {e}"
-          | .ok cSession =>
-              let (qRes, c3) ← execOnConn cSession sql params
-              match qRes with
-              | .error e => rollbackAndThrow c3 e
-              | .ok (dbRes, cDone) =>
-                  let (cRes, c4) ← execSimpleOnConnTag cDone "COMMIT"
-                  match cRes with
-                  | .ok (tag, cFinal) =>
-                      releaseConn cFinal
-                      if !tag.isEmpty && tag != "COMMIT" then throw s!"postgres COMMIT rolled back ({tag})"
-                      return dbRes
-                  | .error e => releaseConn { c4 with healthy := false }; throw s!"postgres COMMIT failed: {e}"
+      let (conn, wasReused) ← match initConn? with
+        | some p => pure p
+        | none => match ← acquireConn cfg with | .ok p => pure p | .error e => return .error e
+      match ← runWire conn wire captureStep "postgres query write failed" fuel with
+      | (.ok out, c') => return .ok (out, c')
+      | (.writeErr e, c') =>
+          releaseConn c'
+          if wasReused && attemptsLeft > 0 then runWireWithRetry cfg none wire captureStep fuel isReadOnly attemptsLeft else return .error e
+      | (.readErr e, c') =>
+          releaseConn c'
+          if isReadOnly && wasReused && attemptsLeft > 0 then runWireWithRetry cfg none wire captureStep fuel isReadOnly attemptsLeft else return .error e
+
+def execParameterized (pgUrl : String) (sql : String) (params : Array SqlVal) (ssrfGuard : Bool := false)
+    (isReadOnly : Bool := false) : IO (Except String DbResult) := ExceptT.run do
+  let cfg ← liftP (parsePgUrl pgUrl)
+  let (out, c') ← liftE (runWireWithRetry { cfg with ssrfGuard } none (encodeExtStep sql params true ++ syncBytes) 0 65536 isReadOnly 2)
+  releaseConn c'
+  match out.err? with | some (_, e) => throw e | none => return out.res
 
 def execParameterizedWithSession (pgUrl : String) (sql : String) (params : Array SqlVal)
-    (userId principalTag : String) (ssrfGuard : Bool := false) (claimsJson : String := "{}") : IO (Except String DbResult) :=
-  ExceptT.run do let cfg ← liftP (parsePgUrl pgUrl); execParameterizedWithSessionAttempt { cfg with ssrfGuard } sql params userId principalTag claimsJson 2
+    (userId principalTag : String) (ssrfGuard : Bool := false) (claimsJson : String := "{}")
+    (isReadOnly : Bool := false) : IO (Except String DbResult) := ExceptT.run do
+  let cfg ← liftP (parsePgUrl pgUrl)
+  let wire := encodeSessionPipeline userId principalTag claimsJson sql params true
+  let (out, c') ← liftE (runWireWithRetry { cfg with ssrfGuard } none wire 2 65568 isReadOnly 2)
+  match out.err? with
+  | some (step, msg) => cleanupSessionConn c'; throw (formatSessionStepErr step msg)
+  | none =>
+      if out.completed != 4 || out.txStatus != 0x49 || out.lastTag != "COMMIT" then
+        cleanupSessionConn c'; throw s!"postgres COMMIT rolled back ({out.lastTag})"
+      releaseConn c'; return out.res
+
+/-- Pipeline `BEGIN` + transaction-local RLS `set_config` + the first query of an explicit transaction
+    in a single round-trip. On query error after RLS setup, returns `some cAborted` so transaction
+    commit/rollback semantics (including `25P02`) match eager `BEGIN`. -/
+def beginSessionExec (cfg : PgConnParams) (conn : PgConn) (wasReused : Bool)
+    (userId principalTag claimsJson sql : String) (params : Array SqlVal) (isReadOnly : Bool := false) :
+    IO (Except (String × Option PgConn) (DbResult × PgConn)) := do
+  let wire := encodeSessionPipeline userId principalTag claimsJson sql params false
+  match ← runWireWithRetry cfg (some (conn, wasReused)) wire 2 65568 isReadOnly 2 with
+  | .error e => return .error (e, none)
+  | .ok (out, c') =>
+      match out.err? with
+      | some (step, msg) =>
+          if step == 2 && c'.healthy && c'.txStatus == 0x45 then return .error (msg, some c')
+          else cleanupSessionConn c'; return .error (formatSessionStepErr step msg, none)
+      | none =>
+          if out.completed != 3 || c'.txStatus != 0x54 then
+            cleanupSessionConn c'; return .error ("postgres transaction did not enter active state", none)
+          return .ok (out.res, c')
 def clearPool : IO Unit := do
   (← pgPoolBox.modifyGet fun m => (m.toList.foldl (init := []) (fun acc (_, arr) => arr.foldl (init := acc) fun a e => e.1 :: a), {})).forM (closePgHandle · true)
 def execDdl (pgUrl : String) (ddl : String) (ssrfGuard : Bool := false) : IO (Except String Unit) :=

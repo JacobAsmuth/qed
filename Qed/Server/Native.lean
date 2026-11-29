@@ -380,13 +380,17 @@ private def applyMigrationSteps (steps : List Db.MigrationStep) (runDdl : String
       let ddl := Db.renderMigrationDdl steps
       if ddl.isEmpty then return .ok steps else (·.map fun _ => steps) <$> mapApi (runDdl ddl)
 
-initialize pgTxBox : IO.Ref (UInt64 × Std.HashMap UInt64 Db.PgWire.PgConn) ← IO.mkRef (1, {})
-private def popPgTx (txId : UInt64) : IO (Option Db.PgWire.PgConn) :=
-  pgTxBox.modifyGet fun (n, m) => match m[txId]? with | some c => (some c, (n, m.erase txId)) | none => (none, (n, m))
-private def putPgTx (txId : UInt64) (c : Db.PgWire.PgConn) : IO Unit := pgTxBox.modify fun (n, m) => (n, m.insert txId c)
-private def withPgTx {α : Type} (txId : UInt64) (f : Db.PgWire.PgConn → IO (Except ApiError α)) : IO (Except ApiError α) := do
-  let some conn ← popPgTx txId | return .error (ApiError.internal "unknown or closed PostgreSQL transaction")
-  f conn
+private inductive PgTxEntry where
+  | pending (conn : Db.PgWire.PgConn) (wasReused : Bool) (cfg : Db.PgWire.PgConnParams) (uid ptag claimsJson : String)
+  | active  (conn : Db.PgWire.PgConn)
+
+initialize pgTxBox : IO.Ref (UInt64 × Std.HashMap UInt64 PgTxEntry) ← IO.mkRef (1, {})
+private def popPgTx (txId : UInt64) : IO (Option PgTxEntry) :=
+  pgTxBox.modifyGet fun (n, m) => match m[txId]? with | some e => (some e, (n, m.erase txId)) | none => (none, (n, m))
+private def putPgTx (txId : UInt64) (e : PgTxEntry) : IO Unit := pgTxBox.modify fun (n, m) => (n, m.insert txId e)
+private def withPgTx {α : Type} (txId : UInt64) (f : PgTxEntry → IO (Except ApiError α)) : IO (Except ApiError α) := do
+  let some entry ← popPgTx txId | return .error (ApiError.internal "unknown or closed PostgreSQL transaction")
+  f entry
 private def execPgTagAndRelease (conn : Db.PgWire.PgConn) (cmd : String) : IO (Except String String) := do
   let (res, conn') ← Db.PgWire.execSimpleOnConnTag conn cmd
   match res with | .ok (tag, cFinal) => Db.PgWire.releaseConn cFinal; return .ok tag | .error e => Db.PgWire.releaseConn { conn' with healthy := false }; return .error e
@@ -396,6 +400,10 @@ private def finishPgTx (conn : Db.PgWire.PgConn) (cmd : String) : IO (Except Api
   match ← execPgTagAndRelease conn cmd with
   | .ok tag => return if cmd == "COMMIT" && !tag.isEmpty && tag != "COMMIT" then .error (ApiError.internal s!"postgres COMMIT was rolled back by server (tag `{tag}`, aborted transaction 25P02)") else .ok ()
   | .error e => return .error (ApiError.internal s!"postgres {cmd} failed: {e}")
+private def finishPgTxEntry (entry : PgTxEntry) (cmd : String) : IO (Except ApiError Unit) :=
+  match entry with
+  | .pending conn _ _ _ _ _ => do Db.PgWire.releaseConn conn; return .ok ()
+  | .active conn => finishPgTx conn cmd
 
 /-- Run compile-time verified `backfill` updates inside a single atomic transaction,
     temporarily disabling RLS on the targeted table(s) under `ACCESS EXCLUSIVE` lock
@@ -482,19 +490,11 @@ private def runAead (op : ByteArray → ByteArray → ByteArray → IO (Except S
 
 @[noinline] private def execPgTxBegin (url : String) (ssrfGuard : Bool) (auth : AuthToken) : IO (Except ApiError UInt64) := mapApi do
   let pgCfg ← match Db.PgWire.parsePgUrl url with | .ok c => pure c | .error e => return .error e
-  let (conn, _) ← match ← Db.PgWire.acquireConn { pgCfg with ssrfGuard } with | .ok c => pure c | .error e => return .error e
-  let (res, conn') ← Db.PgWire.execSimpleOnConn conn "BEGIN"
-  match res with
-  | .error e => Db.PgWire.releaseConn { conn' with healthy := false }; return .error s!"postgres BEGIN failed: {e}"
-  | .ok cBegun =>
-      let (uid, ptag, claimsJson) := auth.rlsSessionTriple
-      let (sRes, c2) ← Db.PgWire.setSessionRlsOnConn cBegun uid ptag claimsJson
-      match sRes with
-      | .error e =>
-          let (_, cRb) ← Db.PgWire.execSimpleOnConn c2 "ROLLBACK"
-          Db.PgWire.releaseConn cRb
-          return .error s!"postgres RLS session setup failed: {e}"
-      | .ok cReady => return .ok (← pgTxBox.modifyGet fun (n, m) => (n, (n + 1, m.insert n cReady)))
+  let cfg := { pgCfg with ssrfGuard }
+  let (conn, wasReused) ← match ← Db.PgWire.acquireConn cfg with | .ok c => pure c | .error e => return .error e
+  let (uid, ptag, claimsJson) := auth.rlsSessionTriple
+  let entry := PgTxEntry.pending conn wasReused cfg uid ptag claimsJson
+  return .ok (← pgTxBox.modifyGet fun (n, m) => (n, (n + 1, m.insert n entry)))
 
 private def sanitizeTmpPrefix (pfx : String) : String :=
   let clean := String.ofList (pfx.toList.filter fun c => c.isAlphanum || c == '-' || c == '_')
@@ -513,19 +513,27 @@ private def runNativeIo {α : Type} (act : IO α) : IO (Except ApiError α) :=
           if let .error e ← ensurePgTrgmOnUrl tr.url tr.ssrfGuard then return .error e
         let (sqlPg, pPg) := q.compile
         if cfg.isDynamicExternal then
-          mapApi (Db.PgWire.execParameterized tr.url sqlPg pPg tr.ssrfGuard)
+          mapApi (Db.PgWire.execParameterized tr.url sqlPg pPg tr.ssrfGuard (!q.isWrite))
         else
           let (uid, ptag, claimsJson) := auth.rlsSessionTriple
-          mapApi (Db.PgWire.execParameterizedWithSession tr.url sqlPg pPg uid ptag tr.ssrfGuard claimsJson)
+          mapApi (Db.PgWire.execParameterizedWithSession tr.url sqlPg pPg uid ptag tr.ssrfGuard claimsJson (!q.isWrite))
     | .dbExecDdl cfg => (·.map fun _ => ()) <$> migrateDatabase cfg
     | .dbTxBegin cfg auth => withResolvedDb cfg dbCache? fun tr => execPgTxBegin tr.url tr.ssrfGuard auth
-    | .dbTxExec _ tid q => withPgTx tid fun conn => do
-        let (s, p) := q.compile; let (res, conn') ← Db.PgWire.execOnConn conn s p
-        match res with
-        | .ok (dbRes, cNext) => putPgTx tid cNext; return .ok dbRes
-        | .error e => (if conn'.healthy then putPgTx tid conn' else Db.PgWire.releaseConn conn'); return .error (ApiError.internal e)
-    | .dbTxCommit _ tid => withPgTx tid (finishPgTx · "COMMIT")
-    | .dbTxRollback _ tid => do if let some conn ← popPgTx tid then discard <| finishPgTx conn "ROLLBACK"
+    | .dbTxExec _ tid q => withPgTx tid fun entry => do
+        let (s, p) := q.compile
+        match entry with
+        | .pending conn wasReused pgCfg uid ptag claimsJson =>
+            match ← Db.PgWire.beginSessionExec pgCfg conn wasReused uid ptag claimsJson s p (!q.isWrite) with
+            | .ok (dbRes, cNext) => putPgTx tid (.active cNext); return .ok dbRes
+            | .error (e, some cAborted) => putPgTx tid (.active cAborted); return .error (ApiError.internal e)
+            | .error (e, none) => return .error (ApiError.internal e)
+        | .active conn =>
+            let (res, conn') ← Db.PgWire.execOnConn conn s p
+            match res with
+            | .ok (dbRes, cNext) => putPgTx tid (.active cNext); return .ok dbRes
+            | .error e => (if conn'.healthy then putPgTx tid (.active conn') else Db.PgWire.releaseConn conn'); return .error (ApiError.internal e)
+    | .dbTxCommit _ tid => withPgTx tid (finishPgTxEntry · "COMMIT")
+    | .dbTxRollback _ tid => do if let some entry ← popPgTx tid then discard <| finishPgTxEntry entry "ROLLBACK"
     | .setCookie c => if let some ref := cookieSink? then ref.modify (·.push c) else pure ()
     | .sendSse ev => if let some ref := sseSink? then ref.modify (·.push ev) else pure ()
     | .readEnv v => Prim.getEnv v | .nowMs => Prim.nowMs | .sleep ms => IO.sleep ms.toUInt32

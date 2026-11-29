@@ -242,9 +242,11 @@ ffi_export! {
         mk_str(std::str::from_utf8_unchecked(hex))
     });
     qed_server_random_bytes(num_bytes: u32) => with_random_bytes(num_bytes, |raw| mk_ba(raw));
-    qed_server_const_eq(a_obj: *mut LeanObj, b_obj: *mut LeanObj) => mk_io_bool(ct_eq(ba_slice(a_obj), ba_slice(b_obj)));
+    qed_server_sha256_pure(data_obj: *mut LeanObj) => mk_ba(digest::digest(&digest::SHA256, ba_slice(data_obj)).as_ref());
+    qed_server_hmac_sha256_pure(key_obj: *mut LeanObj, msg_obj: *mut LeanObj) =>
+        mk_ba(with_hmac_key(ba_slice(key_obj), |k| hmac::sign(k, ba_slice(msg_obj))).as_ref());
     qed_server_hmac_sha256(key_obj: *mut LeanObj, msg_obj: *mut LeanObj) =>
-        qed_lean_io_mk_ok(mk_ba(with_hmac_key(ba_slice(key_obj), |k| hmac::sign(k, ba_slice(msg_obj))).as_ref()));
+        qed_lean_io_mk_ok(qed_server_hmac_sha256_pure(key_obj, msg_obj));
     qed_server_hmac_sha256_verify(key_obj: *mut LeanObj, msg_obj: *mut LeanObj, sig_obj: *mut LeanObj) =>
         mk_io_bool(with_hmac_key(ba_slice(key_obj), |k| hmac::verify(k, ba_slice(msg_obj), ba_slice(sig_obj)).is_ok()));
     qed_server_rsa_sha256_sign(pem_obj: *mut LeanObj, msg_obj: *mut LeanObj) => mk_io_except(
@@ -255,7 +257,7 @@ ffi_export! {
         }), |sig| mk_ba(&sig));
     qed_server_rsa_sha256_verify(pem_obj: *mut LeanObj, msg_obj: *mut LeanObj, sig_obj: *mut LeanObj) =>
         mk_io_bool(parse_rsa_keypair(str_slice(pem_obj)).is_some_and(|kp| verify_pub(&RSA_PKCS1_2048_8192_SHA256, kp.public_key().as_ref(), msg_obj, sig_obj)));
-    qed_server_sha256(data_obj: *mut LeanObj) => qed_lean_io_mk_ok(mk_ba(digest::digest(&digest::SHA256, ba_slice(data_obj)).as_ref()));
+    qed_server_sha256(data_obj: *mut LeanObj) => qed_lean_io_mk_ok(qed_server_sha256_pure(data_obj));
     qed_server_pbkdf2_sha256(password_obj: *mut LeanObj, salt_obj: *mut LeanObj, iterations: u32) => {
         let mut out = [0u8; 32];
         pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, std::num::NonZeroU32::new(iterations.max(1)).unwrap(), ba_slice(salt_obj), ba_slice(password_obj), &mut out);
@@ -289,6 +291,10 @@ ffi_export! {
         mk_io_except(aead_aes256_gcm_seal(ba_slice(key_obj), ba_slice(aad_obj), ba_slice(pt_obj)), |ct| mk_ba(&ct));
     qed_server_aead_decrypt(key_obj: *mut LeanObj, aad_obj: *mut LeanObj, ct_obj: *mut LeanObj) =>
         mk_io_except(aead_aes256_gcm_open(ba_slice(key_obj), ba_slice(aad_obj), ba_slice(ct_obj)), |pt| mk_ba(&pt));
+}
+
+#[no_mangle] pub unsafe extern "C" fn qed_server_const_eq_pure(a_obj: *mut LeanObj, b_obj: *mut LeanObj) -> u8 {
+    u8::from(ct_eq(ba_slice(a_obj), ba_slice(b_obj)))
 }
 
 #[cfg(test)]

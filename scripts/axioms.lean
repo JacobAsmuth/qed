@@ -85,6 +85,7 @@ Qed.Server: header_no_crlf external_url_preserves_origin readOnly_preserves_stat
   concurrent_schedule_preserves_inv safeIO_bind_preservesStepRel concurrent_schedule_ensures
   external_ws_url_preserves_origin srvFinishEmit_err_no_emits srvAtomicCommitEmit_err_no_emits
   verifyRouteAuth_nonUser_userId_system
+Qed.Crypto: sha256Bytes_size constEqBytes_eq_beq sha256Bytes_rfc6234_abc hmacSha256Bytes_rfc4231_tc2
 Qed.Server.Net: base64UrlEncode_safe isBlockedIpBytes_loopback_v4 isBlockedIpBytes_metadata_v4
   isBlockedIpBytes_rfc1918_10 isBlockedIpBytes_testnet_v4 isBlockedIpBytes_benchmark_v4
   isBlockedIpBytes_loopback_v6 isBlockedIpBytes_v4mapped_metadata isBlockedIpBytes_nat64_metadata
@@ -194,6 +195,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 432 do
-    throwError "expected 432 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 436 do
+    throwError "expected 436 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

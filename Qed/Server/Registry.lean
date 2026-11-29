@@ -190,6 +190,7 @@ abbrev lookupAuth? (env : Lean.Environment) (currNs : Lean.Name) (openDecls : Li
 
 structure ServiceMethodInfo where
   (name : String) (defConst : Lean.Name) (minParamCount paramCount : Nat) (isMonadic isFallible : Bool)
+  (isAsyncIo : Bool := false) (txUnsafeReason : String := "")
   (takesCtx dbWrite hasCookieOp hasEnsures requiresAuth : Bool := false)
 deriving Inhabited
 

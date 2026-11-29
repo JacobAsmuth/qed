@@ -538,13 +538,111 @@ structure RouteMeta where
   requiresAuth : Bool
 deriving Inhabited, DecidableEq, Repr
 
+end Qed.Server
+
+namespace Qed.Crypto
+
+private def rotr32 (x n : UInt32) : UInt32 := (x >>> n) ||| (x <<< (32 - n))
+
+private def readU32BE (bs : ByteArray) (off : Nat) : UInt32 :=
+  let b (i : Nat) : UInt32 := UInt32.ofNat (bs.data.getD (off + i) 0).toNat
+  (b 0 <<< 24) ||| (b 1 <<< 16) ||| (b 2 <<< 8) ||| b 3
+
+private def pushU32BE (bs : ByteArray) (w : UInt32) : ByteArray :=
+  (((bs.push (UInt8.ofNat (w >>> 24).toNat)).push (UInt8.ofNat ((w >>> 16) &&& 0xFF).toNat)).push
+    (UInt8.ofNat ((w >>> 8) &&& 0xFF).toNat)).push (UInt8.ofNat (w &&& 0xFF).toNat)
+
+private def sha256K : Array UInt32 := #[
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+
+private def sha256Expand (w : Array UInt32) (i : Nat) : Nat → Array UInt32
+  | 0 => w
+  | k + 1 =>
+      let g idx := w.getD idx 0
+      let w15 := g (i - 15); let w2 := g (i - 2)
+      let s0 := rotr32 w15 7 ^^^ rotr32 w15 18 ^^^ (w15 >>> 3)
+      let s1 := rotr32 w2 17 ^^^ rotr32 w2 19 ^^^ (w2 >>> 10)
+      sha256Expand (w.push (g (i - 16) + s0 + g (i - 7) + s1)) (i + 1) k
+
+private def sha256Rounds (w : Array UInt32) (i : Nat) (a b c d e f g h : UInt32) :
+    Nat → UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32
+  | 0 => (a, b, c, d, e, f, g, h)
+  | k + 1 =>
+      let s1 := rotr32 e 6 ^^^ rotr32 e 11 ^^^ rotr32 e 25
+      let ch := (e &&& f) ^^^ ((~~~e) &&& g)
+      let t1 := h + s1 + ch + sha256K.getD i 0 + w.getD i 0
+      let s0 := rotr32 a 2 ^^^ rotr32 a 13 ^^^ rotr32 a 22
+      let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+      let t2 := s0 + maj
+      sha256Rounds w (i + 1) (t1 + t2) a b c (d + t1) e f g k
+
+private def sha256Blocks (padded : ByteArray) (off : Nat) (h0 h1 h2 h3 h4 h5 h6 h7 : UInt32) :
+    Nat → UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32
+  | 0 => (h0, h1, h2, h3, h4, h5, h6, h7)
+  | k + 1 =>
+      let w0 := (Array.range 16).map fun i => readU32BE padded (off + i * 4)
+      let (a, b, c, d, e, f, g, h) := sha256Rounds (sha256Expand w0 16 48) 0 h0 h1 h2 h3 h4 h5 h6 h7 64
+      sha256Blocks padded (off + 64) (h0 + a) (h1 + b) (h2 + c) (h3 + d) (h4 + e) (h5 + f) (h6 + g) (h7 + h) k
+
+private def sha256Pure (msg : ByteArray) : ByteArray :=
+  let bitLen : UInt64 := (UInt64.ofNat msg.size) * 8
+  let rem := (msg.size + 1) % 64
+  let padZeros := if rem ≤ 56 then 56 - rem else 120 - rem
+  let padded := pushU32BE (pushU32BE (ByteArray.mk (msg.data.push 0x80 ++ Array.replicate padZeros 0))
+    (UInt32.ofNat (bitLen >>> 32).toNat)) (UInt32.ofNat bitLen.toNat)
+  let (h0, h1, h2, h3, h4, h5, h6, h7) :=
+    sha256Blocks padded 0 0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19 (padded.size / 64)
+  pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE ByteArray.empty h0) h1) h2) h3) h4) h5) h6) h7
+
+private def hmacSha256Pure (key msg : ByteArray) : ByteArray :=
+  let k0 := if key.size > 64 then sha256Pure key else key
+  let kPad : Array UInt8 := k0.data ++ Array.replicate (64 - k0.size) 0
+  let ipad := ByteArray.mk (kPad.map (· ^^^ 0x36))
+  let opad := ByteArray.mk (kPad.map (· ^^^ 0x5c))
+  sha256Pure (opad ++ sha256Pure (ipad ++ msg))
+
+/-- Pure RFC 6234 SHA-256 backed by native Rust `ring` at runtime and kernel-reducible in proofs/`example`s. -/
+@[extern "qed_server_sha256_pure"]
+def sha256Bytes (data : @& ByteArray) : ByteArray := sha256Pure data
+
+/-- Pure RFC 4231 HMAC-SHA256 backed by native Rust `ring` at runtime and kernel-reducible in proofs/`example`s. -/
+@[extern "qed_server_hmac_sha256_pure"]
+def hmacSha256Bytes (key msg : @& ByteArray) : ByteArray := hmacSha256Pure key msg
+
+/-- Pure constant-time byte-slice equality backed by native Rust `ct_eq` at runtime and `a == b` in proofs/`example`s. -/
+@[extern "qed_server_const_eq_pure"]
+def constEqBytes (a b : @& ByteArray) : Bool := a == b
+
+theorem sha256Bytes_size (data : ByteArray) : (sha256Bytes data).size = 32 := by
+  unfold sha256Bytes sha256Pure; simp only [pushU32BE, ByteArray.size_push]; rfl
+
+theorem constEqBytes_eq_beq (a b : ByteArray) : constEqBytes a b = (a == b) := rfl
+
+theorem sha256Bytes_rfc6234_abc :
+    Qed.Proto.encodeHex (sha256Bytes "abc".toUTF8) =
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" := by decide +kernel
+
+theorem hmacSha256Bytes_rfc4231_tc2 :
+    Qed.Proto.encodeHex (hmacSha256Bytes "Jefe".toUTF8 "what do ya want for nothing?".toUTF8) =
+      "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" := by decide +kernel
+
+end Qed.Crypto
+
+namespace Qed.Server
+
 inductive ServerEffect : Type where
   | httpCall (req : OutboundReq) | dbExec (cfg : Db.DbConfig) (q : Db.SqlQuery) (auth : AuthToken := AuthToken.anonymous) | dbExecDdl (cfg : Db.DbConfig)
   | dbTxBegin (cfg : Db.DbConfig) (auth : AuthToken := AuthToken.anonymous) | dbTxExec (cfg : Db.DbConfig) (txId : UInt64) (q : Db.SqlQuery)
   | dbTxCommit (cfg : Db.DbConfig) (txId : UInt64) | dbTxRollback (cfg : Db.DbConfig) (txId : UInt64)
   | setCookie (cookie : SetCookie) | sendSse (ev : SseEvent) | readEnv (v : String) | nowMs | sleep (ms : Nat)
-  | randomHex (n : UInt32) | randomBytes (n : UInt32) | hmacSha256 (key msg : ByteArray)
-  | sha256 (data : ByteArray) | constEq (a b : ByteArray) | wsBroadcast (t : String) (p : ByteArray)
+  | randomHex (n : UInt32) | randomBytes (n : UInt32) | wsBroadcast (t : String) (p : ByteArray)
   | aeadEncrypt (keyEnv : String) (fallback? : Option String) (aad pt : ByteArray)
   | aeadDecrypt (keyEnv : String) (fallback? : Option String) (aad ct : ByteArray)
   | procExec (cmd : String) (args : Array String) (cwd? : Option String) (env : List (String × Option String))
@@ -556,7 +654,6 @@ inductive ServerEffect : Type where
   | .dbExecDdl _ | .dbTxCommit _ _ => Except ApiError Unit | .dbTxBegin _ _ => Except ApiError UInt64
   | .dbTxRollback _ _ | .setCookie _ | .sendSse _ | .wsBroadcast _ _ | .sleep _ => Unit
   | .readEnv _ => Option String | .nowMs => UInt64 | .randomHex _ => String | .randomBytes _ => ByteArray
-  | .hmacSha256 _ _ | .sha256 _ => ByteArray | .constEq _ _ => Bool
   | .aeadEncrypt _ _ _ _ | .aeadDecrypt _ _ _ _ => Except ApiError ByteArray
   | .procExec _ _ _ _ => Except ApiError ProcOutput
   | .fsRead _ => Except ApiError ByteArray
@@ -582,9 +679,6 @@ variable {m : Type → Type} [MonadServer m]
 @[reducible, inline] def sleep (ms : Nat) : m Unit := exec (.sleep ms)
 @[reducible, inline] def randomHex (n : UInt32) : m String := exec (.randomHex n)
 @[reducible, inline] def randomBytes (n : UInt32) : m ByteArray := exec (.randomBytes n)
-@[reducible, inline] def hmacSha256 (key msg : ByteArray) : m ByteArray := exec (.hmacSha256 key msg)
-@[reducible, inline] def sha256 (data : ByteArray) : m ByteArray := exec (.sha256 data)
-@[reducible, inline] def constEq (a b : ByteArray) : m Bool := exec (.constEq a b)
 @[reducible, inline] def wsBroadcast (t : String) (p : ByteArray) : m Unit := exec (.wsBroadcast t p)
 @[reducible, inline] def aeadEncrypt (keyEnv : String) (fallback? : Option String) (aad pt : ByteArray) : m (Except ApiError ByteArray) := exec (.aeadEncrypt keyEnv fallback? aad pt)
 @[reducible, inline] def aeadDecrypt (keyEnv : String) (fallback? : Option String) (aad ct : ByteArray) : m (Except ApiError ByteArray) := exec (.aeadDecrypt keyEnv fallback? aad ct)
@@ -661,7 +755,7 @@ variable {σ α β γ : Type} {Inv Inv₁ Inv₂ : σ → Prop} {A A₁ A₂ : P
   | .aeadDecrypt _ _ _ _ => true | _ => false
 
 @[reducible] def ServerEffect.isCrypto : ServerEffect → Bool
-  | .hmacSha256 _ _ | .sha256 _ | .constEq _ _ | .aeadEncrypt _ _ _ _ | .aeadDecrypt _ _ _ _ => true | _ => false
+  | .aeadEncrypt _ _ _ _ | .aeadDecrypt _ _ _ _ => true | _ => false
 
 @[reducible] def ServerEffect.isDbWrite : ServerEffect → Bool
   | .dbExec _ q _ | .dbTxExec _ _ q => q.isWrite
@@ -804,8 +898,7 @@ def mintBearerToken {m : Type → Type} [Monad m] [MonadServer m] (userId : Stri
         else MonadServer.nowMs >>= fun now =>
           MonadServer.randomHex 16 >>= fun jti =>
             let payload := "v3." ++ toString (now.toNat / 1000 + ttlSec) ++ "." ++ jti ++ "." ++ userId
-            MonadServer.hmacSha256 sec.toUTF8 payload.toUTF8 >>= fun sig =>
-              Pure.pure (.ok (payload ++ "." ++ Proto.encodeHex sig))
+            Pure.pure (.ok (payload ++ "." ++ Proto.encodeHex (Qed.Crypto.hmacSha256Bytes sec.toUTF8 payload.toUTF8)))
 
 instance (userId : String) (ttlSec : Nat) (secretEnv : String) : SafeIO (mintBearerToken (m := ThreadProg σ) userId ttlSec secretEnv) := ⟨by
   unfold mintBearerToken; split
@@ -814,14 +907,10 @@ instance (userId : String) (ttlSec : Nat) (secretEnv : String) : SafeIO (mintBea
     by_cases h : sec.isEmpty
     · simp only [h, ↓reduceIte]; exact .pure _
     · simp only [h, Bool.false_eq_true, ↓reduceIte]
-      exact noAtomic_bind (NoAtomic.io .nowMs _ .pure) fun _ =>
-        noAtomic_bind (NoAtomic.io (.randomHex 16) _ .pure) fun _ => noAtomic_exec_map _ _⟩
+      exact noAtomic_bind (NoAtomic.io .nowMs _ .pure) fun _ => noAtomic_exec_map _ _⟩
 
-def hashBearerToken {m : Type → Type} [Monad m] [MonadServer m] (token : String) : m (Except ApiError String) :=
-  MonadServer.hmacSha256 "qed-token-fingerprint-v1".toUTF8 token.toUTF8 >>= fun mac =>
-    Pure.pure (.ok (Proto.encodeHex mac))
-
-instance (token : String) : SafeIO (hashBearerToken (m := ThreadProg σ) token) := ⟨noAtomic_exec_map _ _⟩
+def hashBearerToken (token : String) : String :=
+  Proto.encodeHex (Qed.Crypto.hmacSha256Bytes "qed-token-fingerprint-v1".toUTF8 token.toUTF8)
 
 theorem ProgSpec.safeIO_bind (p : ThreadProg σ α) [hp : SafeIO p] {k : α → ThreadProg σ β} (hk : ∀ a, ProgSpec Inv A Step Post (k a)) :
     ProgSpec Inv A Step Post (p >>= k) := (ProgSpec.of_noAtomic hp.noAtomic).bind fun a _ => hk a
@@ -1276,24 +1365,16 @@ class ToBytes (α : Type) where
 @[inline] instance : ToBytes Secret := ⟨Secret.toUTF8⟩
 
 namespace Crypto
-open Qed.Server
-
-def hmacSha256 {α β : Type} [ToBytes α] [ToBytes β] {m : Type → Type} [MonadServer m] (key : α) (msg : β) : m ByteArray :=
-  MonadServer.hmacSha256 (ToBytes.toBytes key) (ToBytes.toBytes msg)
-def hmacSha256Hex {α β : Type} [ToBytes α] [ToBytes β] {m : Type → Type} [Monad m] [MonadServer m] (key : α) (msg : β) : m String :=
-  MonadServer.hmacSha256 (ToBytes.toBytes key) (ToBytes.toBytes msg) >>= fun mac => Pure.pure (Proto.encodeHex mac)
-def constEq {α β : Type} [ToBytes α] [ToBytes β] {m : Type → Type} [MonadServer m] (a : α) (b : β) : m Bool :=
-  MonadServer.constEq (ToBytes.toBytes a) (ToBytes.toBytes b)
-def sha256 {α : Type} [ToBytes α] {m : Type → Type} [MonadServer m] (data : α) : m ByteArray :=
-  MonadServer.sha256 (ToBytes.toBytes data)
-def sha256Hex {α : Type} [ToBytes α] {m : Type → Type} [Monad m] [MonadServer m] (data : α) : m String :=
-  MonadServer.sha256 (ToBytes.toBytes data) >>= fun h => Pure.pure (Proto.encodeHex h)
-
-instance {σ α β : Type} [ToBytes α] [ToBytes β] (key : α) (msg : β) : SafeIO (hmacSha256 (m := ThreadProg σ) key msg) := ⟨.io (.hmacSha256 _ _) _ .pure⟩
-instance {σ α β : Type} [ToBytes α] [ToBytes β] (key : α) (msg : β) : SafeIO (hmacSha256Hex (m := ThreadProg σ) key msg) := ⟨noAtomic_exec_map _ _⟩
-instance {σ α β : Type} [ToBytes α] [ToBytes β] (a : α) (b : β) : SafeIO (constEq (m := ThreadProg σ) a b) := ⟨.io (.constEq _ _) _ .pure⟩
-instance {σ α : Type} [ToBytes α] (data : α) : SafeIO (sha256 (m := ThreadProg σ) data) := ⟨.io (.sha256 _) _ .pure⟩
-instance {σ α : Type} [ToBytes α] (data : α) : SafeIO (sha256Hex (m := ThreadProg σ) data) := ⟨noAtomic_exec_map _ _⟩
+def hmacSha256 {α β : Type} [ToBytes α] [ToBytes β] (key : α) (msg : β) : ByteArray :=
+  hmacSha256Bytes (ToBytes.toBytes key) (ToBytes.toBytes msg)
+def hmacSha256Hex {α β : Type} [ToBytes α] [ToBytes β] (key : α) (msg : β) : String :=
+  Proto.encodeHex (hmacSha256Bytes (ToBytes.toBytes key) (ToBytes.toBytes msg))
+def constEq {α β : Type} [ToBytes α] [ToBytes β] (a : α) (b : β) : Bool :=
+  constEqBytes (ToBytes.toBytes a) (ToBytes.toBytes b)
+def sha256 {α : Type} [ToBytes α] (data : α) : ByteArray :=
+  sha256Bytes (ToBytes.toBytes data)
+def sha256Hex {α : Type} [ToBytes α] (data : α) : String :=
+  Proto.encodeHex (sha256Bytes (ToBytes.toBytes data))
 end Crypto
 
 namespace Time
@@ -1450,17 +1531,10 @@ private def parseStripeParts : List String → Option Nat → List String → Op
 def parseStripeSigHdr (hdr : String) : Option (Nat × List String) :=
   parseStripeParts (Qed.Str.splitChar hdr ',') none []
 
-private def anyConstEqHex {m : Type → Type} [Monad m] [MonadServer m]
-    (sigs : List String) (expBytes : ByteArray) (acc : Bool := false) : m Bool :=
+private def anyConstEqHex (sigs : List String) (expBytes : ByteArray) (acc : Bool := false) : Bool :=
   match sigs with
-  | [] => Pure.pure acc
-  | s :: rest => MonadServer.constEq s.toUTF8 expBytes >>= fun eq => anyConstEqHex rest expBytes (acc || eq)
-
-private theorem anyConstEqHex_noAtomic {σ : Type} (sigs : List String) (expBytes : ByteArray) (acc : Bool) :
-    NoAtomic (anyConstEqHex (m := ThreadProg σ) sigs expBytes acc) := by
-  induction sigs generalizing acc with
-  | nil => exact .pure _
-  | cons s rest ih => exact .io (.constEq _ _) _ fun eq => ih (acc || eq)
+  | [] => acc
+  | s :: rest => anyConstEqHex rest expBytes (acc || Qed.Crypto.constEqBytes s.toUTF8 expBytes)
 
 private def absDiffNat (a b : Nat) : Nat := if a >= b then a - b else b - a
 
@@ -1480,8 +1554,7 @@ private def RouteAuthSpec.rawSecret : RouteAuthSpec → String
     let unauth (msg : String) : m (Except ApiError { c : RequestCtx // c.principal = p }) :=
       Pure.pure (.error (ApiError.unauthorized msg))
     let finishConstEq (msg : String) (got : String) : m (Except ApiError { c : RequestCtx // c.principal = p }) :=
-      MonadServer.constEq got.toUTF8 key.toUTF8 >>= fun ok =>
-        Pure.pure (if ok then okMint else .error (ApiError.unauthorized msg))
+      Pure.pure (if Qed.Crypto.constEqBytes got.toUTF8 key.toUTF8 then okMint else .error (ApiError.unauthorized msg))
     match spec with
     | .headerSecret hdrName _ =>
         match ctx.header hdrName with
@@ -1505,9 +1578,8 @@ private def RouteAuthSpec.rawSecret : RouteAuthSpec → String
               let gotHex := Qed.Str.toLower (Qed.Str.drop trimmed sigPfx.length)
               if gotHex.length != 64 || !isHexSig gotHex then unauth "invalid webhook signature"
               else
-                MonadServer.hmacSha256 key.toUTF8 ctx.body.toUTF8 >>= fun mac =>
-                  MonadServer.constEq gotHex.toUTF8 (Qed.Proto.encodeHex mac).toUTF8 >>= fun ok =>
-                    Pure.pure (if ok then okMint else .error (ApiError.unauthorized "invalid webhook signature"))
+                let expHex := Qed.Crypto.hmacSha256Hex key ctx.body
+                Pure.pure (if Qed.Crypto.constEqBytes gotHex.toUTF8 expHex.toUTF8 then okMint else .error (ApiError.unauthorized "invalid webhook signature"))
     | .stripe hdrName toleranceSec _ =>
         match ctx.header hdrName with
         | none => unauth "invalid Stripe signature"
@@ -1519,9 +1591,8 @@ private def RouteAuthSpec.rawSecret : RouteAuthSpec → String
                   if absDiffNat (nowMs.toNat / 1000) ts > toleranceSec then unauth "expired Stripe signature"
                   else
                     let signed := (toString ts ++ ".").toUTF8 ++ ctx.body.toUTF8
-                    MonadServer.hmacSha256 key.toUTF8 signed >>= fun mac =>
-                      anyConstEqHex v1s (Qed.Proto.encodeHex mac).toUTF8 >>= fun ok =>
-                        Pure.pure (if ok then okMint else .error (ApiError.unauthorized "invalid Stripe signature"))
+                    let expHex := Qed.Proto.encodeHex (Qed.Crypto.hmacSha256Bytes key.toUTF8 signed)
+                    Pure.pure (if anyConstEqHex v1s expHex.toUTF8 then okMint else .error (ApiError.unauthorized "invalid Stripe signature"))
 
 instance {σ : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
     SafeIO (verifyRouteAuth (m := ThreadProg σ) p spec ctx) := by
@@ -1530,28 +1601,14 @@ instance {σ : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
   · simp only [verifyRouteAuth, ite_eq_left hEmpty]; exact .pure _
   · simp only [verifyRouteAuth, ite_eq_right hEmpty]
     cases spec with
-    | headerSecret hdrName _ | bearerSecret _ =>
-        dsimp only; split
-        · exact .pure _
-        · exact .io (.constEq _ _) _ fun _ => .pure _
-    | hmacSha256 hdrName sigPfx _ =>
-        dsimp only; split
-        · exact .pure _
-        · split
-          · exact .pure _
-          · split
-            · exact .pure _
-            · exact .io (.hmacSha256 _ _) _ fun _ => .io (.constEq _ _) _ fun _ => .pure _
-    | stripe hdrName toleranceSec _ =>
+    | headerSecret _ _ | bearerSecret _ | hmacSha256 _ _ _ =>
+        dsimp only; repeat (first | exact .pure _ | split)
+    | stripe _ _ _ =>
         dsimp only; split
         · exact .pure _
         · split
           · exact .pure _
-          · exact .io .nowMs _ fun _ => by
-              dsimp only [ThreadProg.bind]; split
-              · exact .pure _
-              · exact .io (.hmacSha256 _ _) _ fun _ =>
-                  noAtomic_bind (.pure _) fun _ => noAtomic_bind (anyConstEqHex_noAtomic _ _ _) fun _ => .pure _
+          · exact .io .nowMs _ fun _ => by dsimp only [ThreadProg.bind]; split <;> exact .pure _
 
 theorem verifyRouteAuth_nonUser_userId_system (ctx : RequestCtx) (name : String) :
     (ctx.withAuth (AuthToken.ofPrincipal (.system name))).userId = none := rfl

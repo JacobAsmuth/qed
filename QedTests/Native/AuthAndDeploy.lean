@@ -169,9 +169,14 @@ private def testRoadmapRuntimeFeatures (c : TestChecker) : IO Unit := do
     c.expectOk lbl (← ws ctx op) fun _ => c.check lbl true
   forList [("[before] WS join rejects revoked bearer (401)", 1, ByteArray.empty), ("[before] WS send rejects revoked bearer (401)", 2, Qed.Proto.encode "hi")] fun (lbl, op, body) => do
     c.checkErrCode lbl (← ws revCtx op body) 401
-  c.expectOk "[token] hashBearerToken deterministic 64-hex" (← Qed.Server.hashBearerToken (m := IO) "sample-token") fun h1 => do
-    c.expectOk "[token] hashBearerToken second call" (← Qed.Server.hashBearerToken (m := IO) "sample-token") fun h2 =>
-      c.check "[token] hash deterministic and 64 hex chars" (h1 == h2 && h1.length == 64)
+  let (h1, h2) := (Qed.Server.hashBearerToken "sample-token", Qed.Server.hashBearerToken "sample-token")
+  c.check "[token] hash deterministic and 64 hex chars" (h1 == h2 && h1.length == 64)
+  c.checkEq "[crypto] pure Rust sha256 matches RFC 6234 abc"
+    (Qed.Crypto.sha256Hex "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  c.checkEq "[crypto] pure Rust hmacSha256 matches RFC 4231 tc2"
+    (Qed.Crypto.hmacSha256Hex "Jefe" "what do ya want for nothing?") "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+  c.check "[crypto] pure Rust constEq matches equal and rejects different"
+    (Qed.Crypto.constEq "secret-token" "secret-token" && !Qed.Crypto.constEq "secret-token" "secret-tokeN" && !Qed.Crypto.constEq "a" "ab")
   c.checkErrCode "[token] mintBearerToken rejects empty userId" (← Qed.Server.mintBearerToken (m := IO) "") 400
   c.checkErrCode "[token] mintBearerToken rejects missing secret env" (← Qed.Server.mintBearerToken (m := IO) "usr_1" 60 "QED_NONEXISTENT_TOKEN_SECRET_XYZ") 500
   let flavorOkRef ← IO.mkRef false

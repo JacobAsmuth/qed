@@ -128,6 +128,9 @@ def isTotalCompilerAux (env : Environment) (declName : Name) : Bool :=
   | _ => false
 
 def isAllowedExternMod (modName : Name) : Bool := modName == `Qed.Dom || modName == `Qed.Server.Prim
+private def isAllowedPureServerExtern (modName declName : Name) : Bool :=
+  modName == `Qed.Server.Core &&
+  (declName == `Qed.Crypto.sha256Bytes || declName == `Qed.Crypto.hmacSha256Bytes || declName == `Qed.Crypto.constEqBytes)
 def isLegitOpaque (env : Environment) (modName declName : Name) : Bool :=
   (isAllowedExternMod modName && Lean.isExtern env declName) ||
   (modName == `Qed.Server.Prim && (declName == `Qed.Server.Prim.StateBoxPointed || declName == `Qed.Server.Prim.StaticDirPointed)) ||
@@ -1812,7 +1815,7 @@ private def verifyUserDecl (env : Environment) (modName n : Name) (ci? : Option 
     for irName in #[n, Name.str n "_redArg"] do
       if let some (.fdecl (body := b) ..) := Lean.IR.findEnvDecl env irName then
         for c in callees b #[] do checkIrCallee env isNonFw checkTcPartials n modName false c
-  if Lean.isExtern env n && !isAllowedExternMod modName then
+  if Lean.isExtern env n && !isAllowedExternMod modName && !isAllowedPureServerExtern modName n then
     throw (gate s!"unverified `@[extern]` `{n}` in `{modName}` is forbidden outside `Qed.Dom` and `Qed.Server.Prim`")
 
 private def isServerOwner (env : Environment) (owner : Name) : Bool :=
@@ -1864,10 +1867,10 @@ private def serverOnlyDecls : Std.HashSet Name := mkNameSet "
   Qed.Server.MonadServer.dbTxExec Qed.Server.MonadServer.dbTxCommit Qed.Server.MonadServer.dbTxRollback
   Qed.Server.MonadServer.setCookie Qed.Server.MonadServer.sendSse Qed.Server.MonadServer.readEnv
   Qed.Server.MonadServer.nowMs Qed.Server.MonadServer.randomHex Qed.Server.MonadServer.randomBytes
-  Qed.Server.MonadServer.hmacSha256 Qed.Server.MonadServer.sha256 Qed.Server.MonadServer.constEq
   Qed.Server.MonadServer.aeadEncrypt Qed.Server.MonadServer.aeadDecrypt Qed.Server.MonadServer.wsBroadcast
   Qed.Server.flushWsEmits Qed.Server.MonadAtomic.runAtomic Qed.Server.MonadAtomic.runAtomicRead
-  Qed.Server.Webhook.postJson Qed.Server.Webhook.postBytes Qed.Crypto.hmacSha256 Qed.Crypto.hmacSha256Hex
+  Qed.Server.Webhook.postJson Qed.Server.Webhook.postBytes Qed.Crypto.sha256Bytes Qed.Crypto.hmacSha256Bytes
+  Qed.Crypto.constEqBytes Qed.Crypto.hmacSha256 Qed.Crypto.hmacSha256Hex
   Qed.Crypto.constEq Qed.Crypto.sha256 Qed.Crypto.sha256Hex Qed.Time.nowMs Qed.Time.nowSec
   Qed.Random.hex Qed.Random.bytes Qed.Random.uuid"
 

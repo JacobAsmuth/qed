@@ -1307,7 +1307,7 @@ service PrincipalOps:
     expect error(403)
 
 private def testMockHmacHex (key msg : String) : String :=
-  Qed.Proto.encodeHex (Qed.Server.Eval.mockHmacSha256 key.toUTF8 msg.toUTF8)
+  Qed.Crypto.hmacSha256Hex key msg
 
 server stateless PrincipalApi:
   use db : PrincipalDb
@@ -1865,8 +1865,8 @@ server stateless RichTypesApi:
 
   rpc createDoc(title: String, body: String, tags: String[], scores: Int[], rating: Float, secretScore: Float, props: Json, embedding: Vector(3), useV7: Bool) -> RichTypesDb.docs!:
     requires auth, 1 <= uid.length <= 64, 1 <= title.length <= 200, 1 <= body.length <= 4000
-    let docId = await Uuid.v7() if useV7 else await Uuid.v4()
-    let now = await Timestamp.now()
+    let docId = Uuid.v7() if useV7 else Uuid.v4()
+    let now = Timestamp.now()
     return await db.docs.insert(
       id = docId, ownerId = uid, title = title, body = body, tags = tags, scores = scores,
       rating = rating, secretScore = secretScore, props = props, embedding = embedding,
@@ -1874,7 +1874,7 @@ server stateless RichTypesApi:
 
   rpc markDeleted(docId: Uuid) -> RichTypesDb.docs?!:
     requires auth
-    let now = await Timestamp.now()
+    let now = Timestamp.now()
     return await db.docs.where(r => r.ownerId == uid and r.id == docId).updateOne({ deletedAt = some(now) })?
 
   read_only rpc findByTagAndJson(tag: String, reqTags: String[], anyTags: String[], minTagCount: Int, kind: String, subProps: Json) -> RichTypesDb.docs[]!:
@@ -2196,5 +2196,118 @@ bad_db_auth "must also be listed in `.columns(...)`" AnalyticsDb badQualifyColLe
   return await db.orders.columns("id").window(w => w.rowNumber(partitionBy = "orgId")).qualify((r, rn) => r.secretCost > 0).select()?
 bad_db_auth "read policy `AnalyticsDb.orders.read` failed" AnalyticsDb badMultiAggHavingLeak() -> (String, Nat)[]! :
   return await db.orders.groupBy("orgId").having(g => g.sum("secretCost") > 0).aggregate(g => g.count())?
+
+/-! ## Transaction Isolation Guardrails (`db.transaction:` / `tx: db.Tx`) -/
+
+external TxGuardExt:
+  base "https://tx-guard.example.com"
+  post "/charge/{id}" charge(id: String) -> String
+
+service TxGuardSvc:
+  use db : ShopDb
+  read_only fn localStamp(x: String) -> (String, Nat):
+    return (Crypto.sha256Hex(x), Time.nowMs())
+  fn insertAuthorInTx(tx: db.Tx, aid: String, aname: String) -> ShopDb.authors!:
+    requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120
+    return await tx.authors.insert(id = aid, name = aname)?
+  fn chargeExternal(id: String) -> String!:
+    return await TxGuardExt.charge(id)?
+  fn queryOutsideTx(aid: String) -> ShopDb.authors?!:
+    return await db.authors.where(r => r.id == aid).findOne()?
+
+server TxSafetyApi:
+  use db : ShopDb
+  use svc : TxGuardSvc
+  state txCount : Nat = 0
+  invariant txCountNonNeg: txCount >= 0
+  channel updates() -> String:
+    on_join: pass
+
+  rpc createCleanTx(aid: String, aname: String) -> (String, String)!:
+    requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120
+    let (dig, _now) = svc.localStamp(aname)
+    db.transaction as tx:
+      let _u = Uuid.v7()
+      let _ts = Timestamp.now()
+      let _ = svc.localStamp(aname)
+      let _a = await svc.insertAuthorInTx(tx, aid, aname)?
+      atomic: txCount += 1
+    updates.emit(f"created:{aid}")
+    setCookie("last_author", aid)
+    return (aid, dig)
+
+  example cleanTxCommitsWithLocalOps:
+    with user "alice"
+    with now = 1700000000000
+    call createCleanTx("a1", "Ada")
+    expect ok
+    expect state.txCount == 1
+    expect cookies.size == 1
+
+bad_srv "cannot call external HTTP service `TxGuardExt.charge` inside `db.transaction:`" BadTxExtHttp :
+  use db : ShopDb || rpc f(id: String) -> String!: db.transaction: return await TxGuardExt.charge(id)?
+
+bad_srv "cannot perform outbound HTTP call `Qed.Server.Webhook.postJson` inside `db.transaction:`" BadTxWebhook :
+  use db : ShopDb || rpc f(u: WebhookUrl) -> Json!: db.transaction: return await Qed.Server.Webhook.postJson(u, Json.null)?
+
+bad_srv "cannot perform outbound HTTP call `Http.getOidcString` inside `db.transaction:`" BadTxOidcHttp :
+  use db : ShopDb || rpc f(u: WebhookUrl) -> String!: db.transaction: return await Http.getOidcString(u)?
+
+bad_srv "cannot sleep (`Time.sleepMs`) inside `db.transaction:`" BadTxSleep :
+  use db : ShopDb || rpc f() -> Unit!: db.transaction: await Time.sleepMs(10); return ()
+
+bad_srv "cannot spawn subprocess `Proc.execOk` inside `db.transaction:`" BadTxProc :
+  use db : ShopDb || rpc f() -> String!: db.transaction: return await Proc.execOk("echo", ["hi"])?
+
+bad_srv "cannot perform filesystem I/O `Fs.readText` inside `db.transaction:`" BadTxFsRead :
+  use db : ShopDb || rpc f(p: String) -> String!: db.transaction: return await Fs.readText(p)?
+
+bad_srv "cannot perform filesystem I/O `Fs.writeText` inside `db.transaction:`" BadTxFsWrite :
+  use db : ShopDb || rpc f(p: String) -> Unit!: db.transaction: return await Fs.writeText(p, "x")?
+
+bad_srv "cannot query database `db2` inside `db.transaction:`" BadTxCrossDb :
+  use db : ShopDb || use db2 : RoadmapDb || rpc f() -> RoadmapDb.orgs[]!: db.transaction: return await db2.orgs.select()?
+
+bad_srv "cannot open external PostgreSQL handle `Db.postgres` inside `db.transaction:`" BadTxDynPgConnect :
+  use db : ShopDb || rpc f(u: String) -> String[]!: db.transaction: let pg = Db.postgres(u); return await pg.listSchemas()?
+
+bad_srv "cannot `await` non-transactional operation `pg.listSchemas()` inside `db.transaction:`" BadTxDynPgAwait :
+  use db : ShopDb || rpc f(u: String) -> String[]!: let pg = Db.postgres(u); db.transaction: return await pg.listSchemas()?
+
+bad_srv "cannot call `emit` inside `db.transaction:`" BadTxEmit :
+  use db : ShopDb || channel ev() -> String: on_join: pass || rpc f() -> Unit!: db.transaction: ev.emit("x"); return ()
+
+bad_srv "cannot call `emit` inside `db.transaction:`" BadTxEmitInAtomic :
+  use db : ShopDb || state n : Nat = 0 || channel ev() -> String: on_join: pass || rpc f() -> Unit!: db.transaction: atomic: n += 1; ev.emit("x"); return ()
+
+bad_srv "cannot call `send(...)` inside `db.transaction:`" BadTxSseSend :
+  use db : ShopDb || stream "/tx-sse": db.transaction: send("hi")
+
+bad_srv "cannot call `setCookie` inside `db.transaction:`" BadTxSetCookie :
+  use db : ShopDb || rpc f() -> Unit!: db.transaction: setCookie("sid", "1"); return ()
+
+bad_srv "cannot call `clearCookie` inside `db.transaction:`" BadTxClearCookie :
+  use db : ShopDb || rpc f() -> Unit!: db.transaction: clearCookie("sid"); return ()
+
+bad_srv "cannot call service method `TxGuardSvc.chargeExternal` inside `db.transaction:` because it calls external HTTP service `TxGuardExt.charge`" BadTxTransitiveSvcExt :
+  use db : ShopDb || use svc : TxGuardSvc || rpc f(id: String) -> String!: db.transaction: return await svc.chargeExternal(id)?
+
+bad_srv "cannot call service method `TxGuardSvc.queryOutsideTx` inside `db.transaction:` because it queries database `db` outside the transaction" BadTxTransitiveSvcOtherDb :
+  use db : ShopDb || use svc : TxGuardSvc || rpc f(aid: String) -> ShopDb.authors?!: db.transaction: return await svc.queryOutsideTx(aid)?
+
+bad_srv "cannot call helper `doCharge` inside `db.transaction:` because it calls external HTTP service `TxGuardExt.charge`" BadTxTransitiveHelperExt :
+  use db : ShopDb || fn doCharge(id: String) -> String!: return await TxGuardExt.charge(id)? || rpc f(id: String) -> String!: db.transaction: return await doCharge(id)?
+
+bad_srv "cannot call `markCookie` inside `db.transaction:` because it modifies cookies" BadTxTransitiveHelperCookie :
+  use db : ShopDb || fn markCookie() -> Unit!: setCookie("a", "b") || rpc f() -> Unit!: db.transaction: markCookie()?; return ()
+
+bad_srv "cannot call external HTTP service `TxGuardExt.charge` inside transactional `fn badTxParamExt`" BadTxParamExt :
+  use db : ShopDb || fn badTxParamExt(tx: db.Tx, id: String) -> String!: return await TxGuardExt.charge(id)? || rpc f() -> Unit!: return ()
+
+bad_srv "cannot query database `db` directly inside transactional `fn badTxParamBareDb`; run queries through transaction parameter `tx` instead" BadTxParamBareDb :
+  use db : ShopDb || fn badTxParamBareDb(tx: db.Tx, aid: String) -> ShopDb.authors?!: return await db.authors.where(r => r.id == aid).findOne()? || rpc f() -> Unit!: return ()
+
+bad_srv "nested database transactions are not supported (already inside transactional `fn badTxParamNested`)" BadTxParamNested :
+  use db : ShopDb || fn badTxParamNested(tx: db.Tx) -> Unit!: db.transaction: return () || rpc f() -> Unit!: return ()
 
 end DbChecks

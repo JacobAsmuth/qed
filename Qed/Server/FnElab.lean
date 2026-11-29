@@ -57,6 +57,7 @@ structure ElabHandlerRes where
   (runExpr : Lean.Term) (targetId : Lean.Ident) (isAsync : Bool)
   (allBinderIds : Array Lean.Ident) (allBinderTys : Array Lean.Term)
   (mutatesState dbWrite hasEmit : Bool) (hasCookieOp : Bool := false)
+  (hasAsyncIo : Bool := false) (txUnsafeReason : String := "")
 
 private def singleInvLabelStr (invs : Array ParsedInv) : String :=
   let ss := ((invs.filter (!·.2.1)).toList.map (·.2.2)).eraseDups
@@ -102,6 +103,10 @@ def deferSrvProof (act : CommandElabM Bool) : SrvElabM Unit := do (← read).def
   let c ← read; deferSrvProof do elabCommand cmd; return !hasNewErrors (← get).messages c.priorRep c.priorUnrep
 @[noinline] def deferSrvPure (k : PureQuotM (TSyntax `command)) : SrvElabM Unit := do deferSrvCmd (← runSrvPQ k)
 
+def blockHasMonadicEffectM (stmts : Array Syntax) : SrvElabM Bool := do
+  let c ← read
+  return blockHasMonadicEffect (← getEnv) (← getCurrNamespace) (← getOpenDecls) c.helpers (c.serviceDecls.map fun (a, i) => (a.getId.toString, i)) stmts
+
 def mkBaseLowerCtx (fnName : String) (locals : Array String) (allowAwait allowUnwrap hasFallible : Bool)
     (innerOptTy? : Option Term := none) (domainErrTy? : Option Term := none) (isHttpRoute := false) (isStreamRoute := false)
     (includeDbs := true) (ctxTerm? : Option Term := none) (txParams : Array (Ident × DatabaseInfo) := #[]) : SrvElabM LowerCtx := do
@@ -111,7 +116,9 @@ def mkBaseLowerCtx (fnName : String) (locals : Array String) (allowAwait allowUn
            stateRule := if c.hasState then .pureStep (mkIdent `_s0) else .statelessServer, allowAwait, allowUnwrap, hasFallible,
            innerOptTy?, domainErrTy?, channels := c.chanSigs, helpers := c.helpers,
            dbs := if includeDbs then c.dbDecls.map fun (a, i) => (a.getId.toString, i) else #[],
-           services := c.serviceDecls.map fun (a, i) => (a.getId.toString, i), ctxTerm?, txDbAliases, isHttpRoute, isStreamRoute }
+           services := c.serviceDecls.map fun (a, i) => (a.getId.toString, i), ctxTerm?, txDbAliases,
+           txScopeLabel? := if txParams.isEmpty then none else some s!"transactional `fn {fnName}`",
+           isHttpRoute, isStreamRoute }
 
 @[noinline] def mkProtoDecodeBindPure (bytesVar tupleVar : Ident) (tupleTy : Term) (pIdents : Array Ident) (projs : Array Term) (body : Term) : PureQuotM Term := do
   let bound ← foldrPQ (pIdents.zip projs) body fun (pid, prj) acc => `(let $pid:ident := $prj; $acc)
@@ -708,7 +715,7 @@ def ElabHandlerRes.isReadOnly (r : ElabHandlerRes) : Bool := !r.mutatesState && 
     if isPureStep && isReadOnly then deferSrvCmd ic else deferInvProofs (!isPureStep) fnStr fnIdent targetId allBinderIds allBinderTys targetCall ic
   if let some ec := ensCmd? then deferSrvCmd ec
   let runExpr ← if isPureStep then liftM <| mkAtomicRunTerm (mkIdent `_sSnap) ⟨c.stateId.raw⟩ callExpr isReadOnly hasEmit else pure callExpr
-  return some { runExpr, targetId, isAsync := !isPureStep, allBinderIds, allBinderTys, mutatesState := !isReadOnly, dbWrite := lSt.dbWrite, hasEmit, hasCookieOp := lSt.hasCookieOp }
+  return some { runExpr, targetId, isAsync := !isPureStep, allBinderIds, allBinderTys, mutatesState := !isReadOnly, dbWrite := lSt.dbWrite, hasEmit, hasCookieOp := lSt.hasCookieOp, hasAsyncIo := lSt.hasAsyncIo, txUnsafeReason := lSt.txUnsafeReason }
 
 end SrvHelpers
 end Qed.Server

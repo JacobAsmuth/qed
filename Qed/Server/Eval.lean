@@ -10,19 +10,6 @@ private def prngBytesAux (seed : Nat) : Nat → List UInt8 → List UInt8
 def mockRandomBytes (counter : Nat) (bytes : UInt32) : ByteArray := ByteArray.mk (prngBytesAux (counter + 1) bytes.toNat []).toArray
 def mockRandomHex (counter : Nat) (bytes : UInt32) : String := Proto.encodeHex (mockRandomBytes counter bytes)
 
-private def mix32List : List UInt8 → List UInt8 → Nat → List UInt8
-  | [], acc, _ => acc
-  | b :: rest, acc, i =>
-      let idx := i % 32
-      mix32List rest (acc.zipIdx.map fun (cur, j) =>
-        if j == idx then UInt8.ofNat ((cur.toNat * 33 + b.toNat + i + 1) % 256)
-        else if j == (idx + 13) % 32 then UInt8.ofNat ((cur.toNat ^^^ b.toNat + j) % 256) else cur) (i + 1)
-def mockSha256 (data : ByteArray) : ByteArray :=
-  let init := (List.range 32).map fun i => UInt8.ofNat ((i * 19 + 0x5A) % 256)
-  ByteArray.mk (mix32List ([UInt8.ofNat (data.size % 256), UInt8.ofNat ((data.size / 256) % 256)] ++ data.data.toList) init 0).toArray
-def mockHmacSha256 (key msg : ByteArray) : ByteArray :=
-  mockSha256 (ByteArray.mk (key.data.toList ++ [0xFF, UInt8.ofNat (key.size % 256), UInt8.ofNat ((key.size / 256) % 256)] ++ msg.data.toList).toArray)
-
 private def encodeLenPrefix (bs : List UInt8) : List UInt8 := [UInt8.ofNat ((bs.length / 256) % 256), UInt8.ofNat (bs.length % 256)] ++ bs
 private def decodeLenPrefix : List UInt8 → Option (List UInt8 × List UInt8)
   | hi :: lo :: rest => let n := hi.toNat * 256 + lo.toNat; if rest.length < n then none else some (rest.take n, rest.drop n)
@@ -688,7 +675,6 @@ private def stepEffect {σ : Type} (env : EvalEnv) (st : EvalState σ) (eff : Se
   | .sleep ms => ({ st with nowOffsetMs := st.nowOffsetMs + ms.toUInt64, trace := { st.trace with sleptMs := st.trace.sleptMs + ms } }, ())
   | .randomHex n => ({ st with rngCounter := st.rngCounter + 1 }, mockRandomHex st.rngCounter n)
   | .randomBytes n => ({ st with rngCounter := st.rngCounter + 1 }, mockRandomBytes st.rngCounter n)
-  | .hmacSha256 k m => (st, mockHmacSha256 k m) | .sha256 d => (st, mockSha256 d) | .constEq a b => (st, a == b)
   | .aeadEncrypt kEnv fb? aad pt => withTr (fun t => { t with encryptCount := t.encryptCount + 1 }) (mockAeadEncrypt env.envVars kEnv fb? aad pt)
   | .aeadDecrypt kEnv fb? aad ct => withTr (fun t => { t with decryptCount := t.decryptCount + 1 }) (mockAeadDecrypt env.envVars kEnv fb? aad ct)
   | .procExec cmd args cwd? _env =>

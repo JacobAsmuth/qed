@@ -585,7 +585,7 @@ private def tryCloseConstMutInv (g0 : MVarId) : TacticM (Option MVarId) := do
   return some g1
 
 private def effWrapperUnfoldNames : Array Name :=
-  splitNms `Qed.Server "newId hashBearerToken mintBearerToken flushWsEmits" ++
+  splitNms `Qed.Server "newId mintBearerToken flushWsEmits" ++
   splitNms `Qed.Time "nowMs nowSec sleepMs sleepSec" ++
   splitNms `Qed.Timestamp "now" ++
   splitNms `Qed.Uuid "v4 v7" ++

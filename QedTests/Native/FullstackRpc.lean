@@ -164,8 +164,8 @@ private def runServiceAndExternalSuite (c : TestChecker) : IO Unit := do
       c.check s!"[svc-ext] Random.uuid v4 valid format ({uuid})" (uuid.length == 36 && parts.map (·.length) == [8, 4, 4, 4, 12] && verChar == some '4' && varChar.any fun ch => ch == '8' || ch == '9' || ch == 'a' || ch == 'b')
       let (nowSec, payload) := (← Qed.Time.nowSec, "{\"type\":\"invoice.paid\"}")
       let oldTs := if nowSec > 900 then nowSec - 900 else 0
-      let goodSig ← Qed.Crypto.hmacSha256Hex (Qed.Secret.ofString "whsec_test_key_99") s!"{nowSec}.{payload}"
-      let oldSig ← Qed.Crypto.hmacSha256Hex (Qed.Secret.ofString "whsec_test_key_99") s!"{oldTs}.{payload}"
+      let goodSig := Qed.Crypto.hmacSha256Hex (Qed.Secret.ofString "whsec_test_key_99") s!"{nowSec}.{payload}"
+      let oldSig := Qed.Crypto.hmacSha256Hex (Qed.Secret.ofString "whsec_test_key_99") s!"{oldTs}.{payload}"
       let callHost (fn : String) (req : ByteArray) := @ServerChecks.ServiceHost.dispatchM IO _ srvInst {} fn req
       forList [("accepts valid HMAC within tolerance", s!"{nowSec},{goodSig}", true),
           ("rejects tampered HMAC (constEq)", s!"{nowSec},0000000000000000000000000000000000000000000000000000000000000000", false),

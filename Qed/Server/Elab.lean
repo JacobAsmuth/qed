@@ -262,10 +262,11 @@ private structure CallableOpts where
 
 @[noinline] private def elabSrvCallable (fnIdent : Ident) (fnStr : String) (rawStmts : Array Syntax) (payloadTerm errTyTerm : Term) (o : CallableOpts := {}) : SrvElabM (Option ElabHandlerRes) := do
   let c ← read
-  let norm := if o.normalizeAtomic && !blockHasAwait rawStmts && rawStmts.size == 1 && rawStmts[0]!.getKind == ``qedStmtAtomic then suiteStmts rawStmts[0]![2] else rawStmts
+  let hasMonRaw ← blockHasMonadicEffectM rawStmts
+  let norm := if o.normalizeAtomic && !hasMonRaw && rawStmts.size == 1 && rawStmts[0]!.getKind == ``qedStmtAtomic then suiteStmts rawStmts[0]![2] else rawStmts
   let body := if o.isUnit then ensureUnitReturn fnIdent norm else norm
   if !o.isUnit && !blockAlwaysReturns body then srvErrAt (o.errRef?.getD fnIdent.raw) s!"missing `return` on fallthrough path of {if o.missingRetLabel.isEmpty then s!"`{fnStr}`" else o.missingRetLabel}"
-  let isAsync := o.forceAsync?.getD (blockHasAwait body)
+  let isAsync := o.forceAsync?.getD hasMonRaw
   let (locs, bIds, bTys, cArgs) := match o.reqs? with
     | none => (o.locals, o.extraBinderIds, o.extraBinderTys, o.extraCallArgs)
     | some r => (o.locals ++ r.extraLocals, o.extraBinderIds ++ r.allBinderIds, o.extraBinderTys ++ r.allBinderTys, o.extraCallArgs ++ r.allBinderArgs)
@@ -436,7 +437,7 @@ private structure CallableOpts where
   unless contracts.blinds.isEmpty do srvErrAt jobIdent s!"`blindTo` is not supported on background job `{jobStr}`"
   let rawBodyStmts := suiteStmts (jc.getArg 7); let payloadTerm : Term := mkCIdent (if returnsBool then ``Bool else ``Unit)
   let some ensRes? ← elabEnsuresAbbrev jobIdent s!"job `{jobStr}`" `result #[] #[] #[] payloadTerm contracts.topEnsures | return none
-  let isAsyncJob := !c.hasState || blockHasAwait rawBodyStmts || blockHasAtomic rawBodyStmts
+  let isAsyncJob ← if !c.hasState || blockHasAtomic rawBodyStmts then pure true else blockHasMonadicEffectM rawBodyStmts
   let jobPrinStr := s!"{c.srvName}.{jobStr}"
   let hJobPrinId := mkIdent `_hJobPrincipal
   let hJobPrinTy ← runSrvPQ do
@@ -472,11 +473,12 @@ private structure FnElabInfo where
 
 private def FnElabInfo.fnStr (i : FnElabInfo) : String := i.fnIdent.getId.toString
 private def FnElabInfo.defId (i : FnElabInfo) (c : SrvElabCtx) : Ident := c.subId i.defLeaf i.fnIdent
-private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mutS dbW hasCk : Bool) (shIds : Array Ident := #[]) :
+private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mutS dbW hasCk : Bool)
+    (shIds : Array Ident := #[]) (isAsyncIo : Bool := false) (txUnsafeReason : String := "") :
     Option ServiceMethodInfo × SrvHelperSig × Array Ident :=
   let (n, fnStr) := (i.pp.idents.size, i.fnStr)
-  (if !i.isService then none else some { name := fnStr, defConst := c.fullSrvName ++ i.defLeaf, minParamCount := i.pp.minParamCount, paramCount := n, isMonadic := mon, isFallible := fal, takesCtx := i.takesCtx, dbWrite := dbW, hasCookieOp := hasCk, hasEnsures := i.ensRes?.isSome, requiresAuth := i.reqs.requiresAuth },
-   { name := fnStr, defId := i.defId c, minParamCount := i.pp.minParamCount, paramCount := n, isMonadic := mon, isFallible := fal, takesAtomic := tAtom, takesEnvs := !i.isService, takesCtx := i.takesCtx, mutatesState := mutS, dbWrite := dbW, hasCookieOp := hasCk }, shIds)
+  (if !i.isService then none else some { name := fnStr, defConst := c.fullSrvName ++ i.defLeaf, minParamCount := i.pp.minParamCount, paramCount := n, isMonadic := mon, isFallible := fal, isAsyncIo, txUnsafeReason, takesCtx := i.takesCtx, dbWrite := dbW, hasCookieOp := hasCk, hasEnsures := i.ensRes?.isSome, requiresAuth := i.reqs.requiresAuth },
+   { name := fnStr, defId := i.defId c, minParamCount := i.pp.minParamCount, paramCount := n, isMonadic := mon, isFallible := fal, isAsyncIo, txUnsafeReason, takesAtomic := tAtom, takesEnvs := !i.isService, takesCtx := i.takesCtx, mutatesState := mutS, dbWrite := dbW, hasCookieOp := hasCk }, shIds)
 
 @[noinline] private def emitFnDefAndProofs (info : FnElabInfo) (isMonadic outIsFallible : Bool) (retTy bodyTerm : Term) : SrvElabM Bool := do
   let c ← read; let (doc?, defId, allBs, bIds, bTys) := (info.doc?, info.defId c, info.allDefBinders, info.thmBinderIds, info.thmBinderTys)
@@ -543,7 +545,7 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
       let (guarded, atomicBs, doc?, allBs) := (← wrapAuthAndReqsPure info.reqs hRes.runExpr, ← c.atomicBindersPure, info.doc?, info.allDefBinders)
       noUnusedVarsPure (← `(command| $[$doc?:docComment]? @[noinline, nospecialize] def $defId {m : Type → Type} [Monad m] [Qed.Server.MonadServer m] $[$atomicBs:bracketedBinder]* $[$allBs:bracketedBinder]* : m (Except $(info.errTyTerm) $(info.payloadTerm)) := $guarded))
     if (← hasSrvErrors) then return none
-    return some (info.mkRes c true true true hRes.mutatesState hRes.dbWrite hRes.hasCookieOp #[defId, c.fnSubId fnInnerIdent (if isAsync then "_handler" else "_step")])
+    return some (info.mkRes c true true true hRes.mutatesState hRes.dbWrite hRes.hasCookieOp #[defId, c.fnSubId fnInnerIdent (if isAsync then "_handler" else "_step")] hRes.hasAsyncIo hRes.txUnsafeReason)
   let outIsFallible := !info.isService || info.isFallible
   let (fullBody, lSt, retTy) ← if !outIsFallible then
       let (infBody, st) ← liftM <| (lowerInfallibleAsyncBlock info.baseCtx info.bodyStmts).run {}
@@ -555,7 +557,7 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
       pure (fb, st, rt)
   recordSrvExtRoots lSt.extRoots; checkReadOnlyDecl info.fnIdent "fn" info.fnStr info.declaredReadOnly false lSt.dbWrite hasEmit lSt.hasCookieOp
   unless (← emitFnDefAndProofs info true outIsFallible retTy fullBody) do return none
-  return some (info.mkRes c true outIsFallible false false lSt.dbWrite lSt.hasCookieOp)
+  return some (info.mkRes c true outIsFallible false false lSt.dbWrite lSt.hasCookieOp #[] lSt.hasAsyncIo lSt.txUnsafeReason)
 
 @[noinline] private def mkFnHeaderBindersPure (c : SrvElabCtx) (isService needsCtx : Bool) (pp : ParsedFnParams) :
     PureQuotM (Term × Option Term × Array Ident × Array Term × Array (TSyntax `Lean.Parser.Term.bracketedBinder)) := do
@@ -591,7 +593,7 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
   let touchesDb := !pp.txParams.isEmpty || c.dbDecls.any fun (al, _) => bodyStmts.any (stxMentionsVar al.getId.toString)
   let needsCtx := isService && (allStx.any (stxMentionsVar "ctx") || reqs.authBind?.isSome || touchesDb || c.helpers.any (fun h => h.takesCtx && bodyStmts.any (stxMentionsVar h.name)) || callsCtxSvc)
   let (errTyTerm, ctxTerm?, thmBinderIds, thmBinderTys, allDefBinders) ← runSrvPQ (mkFnHeaderBindersPure c isService needsCtx pp)
-  let (hasAwait, hasEmit) := (blockHasAwait bodyStmts, !isService && blockHasEmit bodyStmts)
+  let (hasAwait, hasEmit) := (← blockHasMonadicEffectM bodyStmts, !isService && blockHasEmit bodyStmts)
   let touchesState := !isService && c.hasState && (blockHasAtomic bodyStmts || c.stateFieldNames.any (fun sf => bodyStmts.any (stxMentionsVar sf)) || c.helpers.any (fun h => h.takesAtomic && bodyStmts.any (stxMentionsVar h.name)))
   let callsMonadic := c.helpers.any fun h => h.isMonadic && bodyStmts.any (stxMentionsVar h.name)
   let isMonadic := hasAwait || hasEmit || touchesState || callsMonadic || !usedEnvs.isEmpty
@@ -606,7 +608,7 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
     isMonadic touchesState isPureSync hasAwait hasEmit callsMonadic
 
 @[noinline] private def elabServerBeforeClause (bc : Syntax) : SrvElabM (Option Term) := do
-  let c ← read; let rawStmts := suiteStmts (bc.getArg 2); let hasAw := blockHasAwait rawStmts
+  let c ← read; let rawStmts := suiteStmts (bc.getArg 2); let hasAw ← blockHasMonadicEffectM rawStmts
   let isAsync := if c.hasState then hasAw || blockHasAtomic rawStmts else true
   (·.map (·.runExpr)) <$> elabSrvCallable (mkIdentFrom bc `_before) "before" rawStmts (mkCIdent ``Unit) (mkCIdent ``Qed.Server.ApiError) {
     errRef? := some bc, missingRetLabel := "`before`", isUnit := true, forceAsync? := some isAsync, allowAwait? := some (if c.hasState then isAsync else hasAw) }
@@ -647,7 +649,7 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
   let paramTypeConsts ← elabFnClientStubs fnIdent fnStr pIdents pTyTerms reqTupleTy payloadTerm innerOpt? errTypeId? ensSpec? reqs doc?
   return some ({
     name := fnStr, paramNames := pIdents.map (·.getId), paramCount := pIdents.size, isReadOnly := hRes.isReadOnly,
-    isAsync := blockHasAwait rawStmts || beforeRun?.isSome, isFallible := retTy.isFallible, isOption := innerOpt?.isSome,
+    isAsync := hRes.hasAsyncIo || beforeRun?.isSome, isFallible := retTy.isFallible, isOption := innerOpt?.isSome,
     hasClientReq := reqs.clientReqId?.isSome, requiresAuth := reqs.requiresAuth, clientReqConst := reqs.clientReqConst?,
     clientReqLabel := reqs.clientReqLabel, hasEnsures := ensSpec?.isSome, ensPredConst := ensRes?.map (·.2.1),
     domainErrTags := domainTagIdents.map (·.getId.toString), rawRpcConst := c.fullSrvName ++ Name.mkSimple s!"_rpc_{fnStr}",
@@ -676,7 +678,7 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
 
 @[noinline] private def elabServerAuthHook (hookLabel : String) (hookLeaf : Name) (authInfo : AuthInfo) (hc : Syntax) : SrvElabM (Option Term) := do
   let c ← read; let paramIdent : Ident := ⟨hc.getArg 2⟩; let paramStr ← checkSrvParamName s!"`{hookLabel}`" paramIdent
-  let rawStmts := suiteStmts (hc.getArg 5); let hasAw := blockHasAwait rawStmts; let isAsync := c.hasState && (hasAw || blockHasAtomic rawStmts)
+  let rawStmts := suiteStmts (hc.getArg 5); let hasAw ← blockHasMonadicEffectM rawStmts; let isAsync := c.hasState && (hasAw || blockHasAtomic rawStmts)
   let (authUserVar, hAuthEqId, hAuthId) := (mkIdent `_authUser, mkIdent `_hAuthEq, mkIdent `_hAuth)
   let extraTys ← runSrvPQ (mkAuthExtraTysPure c.ctxId paramIdent (some authInfo) false)
   (·.map (·.runExpr)) <$> elabSrvCallable (mkIdentFrom hc hookLeaf) hookLabel rawStmts (mkCIdent ``Unit) (mkCIdent ``Qed.Server.ApiError) {

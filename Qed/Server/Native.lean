@@ -538,8 +538,7 @@ private def runNativeIo {α : Type} (act : IO α) : IO (Except ApiError α) :=
     | .sendSse ev => if let some ref := sseSink? then ref.modify (·.push ev) else pure ()
     | .readEnv v => Prim.getEnv v | .nowMs => Prim.nowMs | .sleep ms => IO.sleep ms.toUInt32
     | .randomHex n => Prim.randomHex n
-    | .randomBytes n => Prim.randomBytes n | .hmacSha256 key msg => Prim.hmacSha256 key msg
-    | .sha256 data => Prim.sha256 data | .constEq a b => Prim.constEq a b | .wsBroadcast t p => Prim.wsBroadcast t p
+    | .randomBytes n => Prim.randomBytes n | .wsBroadcast t p => Prim.wsBroadcast t p
     | .aeadEncrypt kEnv fb aad pt => runAead Prim.aeadEncrypt kEnv fb aad pt
     | .aeadDecrypt kEnv fb aad ct => runAead Prim.aeadDecrypt kEnv fb aad ct
     | .procExec cmd args cwd? env => runNativeIo do

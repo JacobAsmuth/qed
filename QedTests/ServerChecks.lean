@@ -198,15 +198,15 @@ server GuardedApi:
   read_only fn readHitsHelper() -> Nat!:
     atomic: return hits
   fn mintAndHash(uid: String) -> (String, String)!:
-    let tok = await Qed.Server.mintBearerToken(uid, 3600)?
-    let digest = await Qed.Server.hashBearerToken(tok)?
+    let tok = Qed.Server.mintBearerToken(uid, 3600)?
+    let digest = Qed.Server.hashBearerToken(tok)
     return (tok, digest)
-  read_only rpc readHits() -> Nat!: return await readHitsHelper()?
+  read_only rpc readHits() -> Nat!: return readHitsHelper()?
   read_only rpc billingUrl() -> Qed.Url: return url("https://billing.example.com/portal")
   rpc hello() -> String!:
     requires auth
-    let n = await bump(1)?
-    let id = await Qed.Server.newId("req_")?
+    let n = bump(1)?
+    let id = Qed.Server.newId("req_")?
     if id.val.length < 1: return fail(400, "unreachable")
     return f"{formatGreeting(uid)}:{n}"
   rpc whoNamed() -> String!:
@@ -214,7 +214,7 @@ server GuardedApi:
     return callerId
   rpc createToken() -> (String, String)!:
     requires auth
-    return await mintAndHash(uid)?
+    return mintAndHash(uid)?
   rpc revokeHeader(hdr: String) -> Unit: revoked.push(hdr)
   get "/api/ping": return Qed.Server.HttpResponse.text("pong")
   get "/legacy": return redirect(GuardedRoute.project("demo"))
@@ -279,22 +279,22 @@ service Webhooks:
       case _: return none
   read_only fn verifyWithKey(key: Secret, payload: String, sigHeader: String, toleranceSec: Nat = 300) -> Bool:
     let some((ts, v1)) = parseSigHeader(sigHeader) else return false
-    let now = await Time.nowSec()
+    let now = Time.nowSec()
     if absDiff(now, ts) > toleranceSec: return false
-    let expected = await Crypto.hmacSha256Hex(key, f"{ts}.{payload}")
-    return await Crypto.constEq(v1, expected)
+    let expected = Crypto.hmacSha256Hex(key, f"{ts}.{payload}")
+    return Crypto.constEq(v1, expected)
   read_only fn verifyStripe(payload: String, sigHeader: String, toleranceSec: Nat = 300) -> Bool!:
-    return await verifyWithKey(signingKey, payload, sigHeader, toleranceSec)
+    return verifyWithKey(signingKey, payload, sigHeader, toleranceSec)
   read_only fn issueNonce(seed: Nat) -> Nat!:
     ensures result % 2 == 1
       prove: exact doublePlus_odd seed
-    let _tok = await Random.hex(16)
-    let _uid = await Random.uuid()
+    let _tok = Random.hex(16)
+    let _uid = Random.uuid()
     let _b64 = Base64.encodeString(region)
     return doublePlus(seed)
 service BillingSvc:
   use hooks : Webhooks
-  read_only fn checkEvent(payload: String, sig: String) -> Bool!: return await hooks.verifyStripe(payload, sig)?
+  read_only fn checkEvent(payload: String, sig: String) -> Bool!: return hooks.verifyStripe(payload, sig)?
   fn syncSecret(project: String, id: String, raw: String) -> Json!:
     let _ = await SecretManagerApi.createSecret(project, id, Json.obj([].toList))?
     let payload = Json.obj([("payload", Json.obj([("data", Json.str(Base64.encodeString(raw)))].toList))].toList)
@@ -303,11 +303,11 @@ service BillingSvc:
 server stateless ServiceHost:
   use billing : BillingSvc
   use hooks : Webhooks
-  read_only rpc verifyWebhook(payload: String, sig: String) -> Bool!: return await billing.checkEvent(payload, sig)?
+  read_only rpc verifyWebhook(payload: String, sig: String) -> Bool!: return billing.checkEvent(payload, sig)?
   read_only rpc getOddToken(n: Nat) -> Nat!:
     ensures result % 2 == 1
       prove: exact doublePlus_odd n
-    let _ = await hooks.issueNonce(n)?
+    let _ = hooks.issueNonce(n)?
     return doublePlus(n)
   rpc createCheckout(req: StripeCheckoutReq) -> String!:
     let res = await billing.openCheckout(req)?
@@ -382,7 +382,7 @@ server VaultExApi:
   rpc bumpAndStamp() -> Nat!:
     requires auth
     no_http, no_db_write
-    let now = await Time.nowMs()
+    let now = Time.nowMs()
     setCookie("last_seen", f"{now}")
     atomic:
       if counter < 100: counter += 1
@@ -680,10 +680,10 @@ server stateless MetaGuardedApi:
 service EffectfulWorkerSvc:
   fn pollHealthWithBackoff(url: WebhookUrl) -> (UInt32, String, Nat)!:
     no_proc, no_fs, no_db_write
-    let t0 = await Time.nowMs()
+    let t0 = Time.nowMs()
     await Time.sleepMs(250)
     let resp = await Http.getOidc(url)?
-    let t1 = await Time.nowMs()
+    let t1 = Time.nowMs()
     return (resp.status, (String.fromUTF8?(resp.body)).getD(""), t1 - t0)
 
   fn runBuildInTmp(cfgFile: String) -> String!:
@@ -796,4 +796,60 @@ server ExpectedSyntaxSrv:
   example runOpsBranchElif:
     call foldPairsAndOps([(3, 4)], none, none)
     expect ok(17)
+
+/-! ## Pure Rust-Backed `Crypto.*` & Auto-Hoisted Local Effects -/
+
+fn hashFingerprints(xs: String[]) -> String[]:
+  return xs.map(s => Crypto.sha256Hex(s))
+
+server PureCryptoAndLocalSrv:
+  state lastDigest : String = ""
+  use billing : BillingSvc
+
+  rpc stampDigest(msg: String) -> String:
+    lastDigest = Crypto.sha256Hex(msg)
+    return lastDigest
+
+  rpc stampWithLocalEffects(msg: String) -> (String, Nat)!:
+    let now = Time.nowMs()
+    let _u = Uuid.v7()
+    let _r = Random.hex(8)
+    let _c = Crypto.constEq(msg, msg)
+    atomic:
+      lastDigest = Crypto.hmacSha256Hex("Jefe", msg)
+      return (lastDigest, now)
+
+  rpc catchLocalBearerFail() -> String!:
+    let tok = Qed.Server.mintBearerToken("", 60) catch _e: "fallback"
+    return tok
+
+  example pureSha256RfcVector:
+    call stampDigest("abc")
+    expect ok("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    expect state.lastDigest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+  example pureHmacInAtomicAndLocalNow:
+    with now = 1700000001234
+    call stampWithLocalEffects("what do ya want for nothing?")
+    expect ok(("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", 1700000001234))
+
+  example catchLocalEffectFallback:
+    call catchLocalBearerFail()
+    expect ok("fallback")
+
+-- Reject unnecessary `await` on pure functions, fast local primitives, and local helpers/services
+bad_srv "unnecessary `await` on pure function `Crypto.sha256Hex`" BadAwaitSha : rpc f(s: String) -> String: return await Crypto.sha256Hex(s)
+bad_srv "unnecessary `await` on pure function `Crypto.constEq`" BadAwaitConstEq : rpc f(a: String, b: String) -> Bool: return await Crypto.constEq(a, b)
+bad_srv "unnecessary `await` on pure function `hashBearerToken`" BadAwaitHashTok : rpc f(t: String) -> String: return await Qed.Server.hashBearerToken(t)
+bad_srv "unnecessary `await` on local operation `Time.nowMs`" BadAwaitNow : rpc f() -> Nat: return await Time.nowMs()
+bad_srv "unnecessary `await` on local operation `Timestamp.now`" BadAwaitTs : rpc f() -> Timestamp: return await Timestamp.now()
+bad_srv "unnecessary `await` on local operation `Uuid.v7`" BadAwaitUuid : rpc f() -> Uuid: return await Uuid.v7()
+bad_srv "unnecessary `await` on local operation `Random.hex`" BadAwaitRng : rpc f() -> String: return await Random.hex(8)
+bad_srv "unnecessary `await` on local operation `newId`" BadAwaitNewId : rpc f() -> String!: let id = await Qed.Server.newId("x")?; return id.val
+bad_srv "unnecessary `await` on local service method `Webhooks.verifyStripe`" BadAwaitLocalSvc : use hooks : Webhooks || rpc f(p: String, s: String) -> Bool!: return await hooks.verifyStripe(p, s)?
+bad_srv "unnecessary `await` on local helper `localNow`" BadAwaitLocalHelper : fn localNow() -> Nat!: return Time.nowMs() || rpc f() -> Nat!: return await localNow()?
+bad_srv "`Time.nowMs` is a server effect and cannot be used inside an `atomic:` block" BadLocalInAtomic : state n : Nat = 0 || rpc f() -> Nat: let _ = Time.nowMs(); atomic: let t = Time.nowMs(); n = t; return n
+bad_srv "`Uuid.v4` is a server effect and cannot be used inside a pure lambda" BadLocalInLambda : rpc f(xs: String[]) -> Uuid[]: return xs.map(_ => Uuid.v4())
+bad_srv "unhandled fallible expression" BadUnhandledLocalFallible : rpc f(u: String) -> String: let _t = Qed.Server.mintBearerToken(u, 60); return "ok"
+bad_srv "async service method `BillingSvc.openCheckout` requires `await`" BadMissingAwaitAsyncSvc : use billing : BillingSvc || rpc f(req: StripeCheckoutReq) -> Json!: return billing.openCheckout(req)?
 end ServerChecks

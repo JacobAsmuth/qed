@@ -147,6 +147,8 @@ deriving Inhabited
 
 structure DbColumnInfo where
   (name : String) (isPrimaryKey isImmutable isUnique isNullable isNat isInt isBool isBytes : Bool := false)
+  (isFloat isTimestamp isUuid isJson isArray : Bool := false)
+  (arrayElemType : String := "") (vectorDim? : Option Nat := none)
   (refs? : Option (String × String) := none) (encKey? : Option DbEncKeyInfo := none)
 deriving Inhabited
 
@@ -161,6 +163,7 @@ deriving Inhabited
 
 structure DbTableInfo where
   (tableName : String) (rowTypeConst : Lean.Name) (columns : Array DbColumnInfo)
+  (primaryKeyCols : Array String := #[]) (uniqueKeySets : Array (Array String) := #[])
   (hasMeta hasReadPolicy hasInsertPolicy hasUpdatePolicy hasDeletePolicy : Bool := false)
   (hasCrossReadPolicy hasCrossInsertPolicy hasCrossUpdatePolicy hasCrossDeletePolicy hasTransInv : Bool := false)
   (hasTwoStateUpdatePolicy hasCountPolicy hasCrossCountPolicy hasReadMetaPolicy hasCrossReadMetaPolicy : Bool := false)

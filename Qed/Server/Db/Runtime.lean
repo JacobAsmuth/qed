@@ -646,8 +646,15 @@ abbrev dbDelete {P : Prop} (cfg : DbConfig) (q : SqlQuery) (pf : P) (txId? : Opt
   dbRun cfg q txId? (fun dbRes => .ok dbRes.affected) pf auth
 
 @[inline] def fromSqlOfField {R α : Type} [FromSql α] (_ : R → α) (v : SqlVal) : Except String α := FromSql.fromSql v
+@[inline] def fromSqlOptOfField {R α : Type} [FromSql α] (_ : R → α) : SqlVal → Except String (Option α)
+  | .null => .ok none | v => (FromSql.fromSql v).map some
+@[inline] def fromSqlArrOfField {R α : Type} [FromSql α] (_ : R → α) : SqlVal → Except String (Array α)
+  | .null => .ok #[] | v => FromSql.fromSql v
 @[inline] def fromSqlGroupSumNat : SqlVal → Except String Nat | .null => .ok 0 | v => FromSql.fromSql v
 @[inline] def fromSqlGroupSumInt : SqlVal → Except String Int | .null => .ok 0 | v => FromSql.fromSql v
+@[inline] def fromSqlGroupSumFloat : SqlVal → Except String Float | .null => .ok 0.0 | v => FromSql.fromSql v
+@[inline] def fromSqlOptFloat : SqlVal → Except String (Option Float) | .null => .ok none | v => (FromSql.fromSql v).map some
+@[inline] def fromSqlOptStr : SqlVal → Except String (Option String) | .null => .ok none | v => (FromSql.fromSql v).map some
 
 private def dbInsertPost {Row : Type} (newRow : Row) (requireReturning : Bool) (dbRes : DbResult) : Except ApiError Row :=
   if requireReturning && dbRes.rows.isEmpty then .error (ApiError.forbidden "insert rejected by policy") else .ok newRow
@@ -715,6 +722,73 @@ abbrev dbGroupAgg {RowOut : Type} {m : Type → Type} [Monad m] [MonadServer m] 
   dbRunChecked (Q := fun _ => True) cfg q txId?
     (fun dbRes => (dbRes.rows.toList.mapM (decodeRowErr decode)).map List.toArray)
     (fun _ => trivial) (fun _ => trivial) pf [] [] auth
+
+abbrev dbMultiAgg {RowOut : Type} {m : Type → Type} [Monad m] [MonadServer m] {P : Prop}
+    (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String RowOut)
+    (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) :
+    m (Except ApiError (Array RowOut)) :=
+  dbRunChecked (Q := fun _ => True) cfg q txId?
+    (fun dbRes => (dbRes.rows.toList.mapM (decodeRowErr decode)).map List.toArray)
+    (fun _ => trivial) (fun _ => trivial) pf [] [] auth
+
+abbrev dbMultiAggOne {Val : Type} {m : Type → Type} [Monad m] [MonadServer m] {P : Prop}
+    (cfg : DbConfig) (q : SqlQuery) (decodeCell : SqlVal → Except String Val) (emptyVal : Val)
+    (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) :
+    m (Except ApiError Val) :=
+  dbRun cfg q txId? (fun dbRes =>
+    match dbRes.rows[0]?.bind (·[0]?) with
+    | none => .ok emptyVal
+    | some v => (decodeCell v).mapError fun e => ApiError.internal s!"database aggregate decode failed: {e}") pf auth
+
+abbrev dbWindowSelect {Out : Type} {m : Type → Type} [Monad m] [MonadServer m] {P : Prop}
+    (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out)
+    (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := [])
+    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array Out)) :=
+  dbRunChecked (Q := fun _ => True) cfg q txId?
+    (fun dbRes => (dbRes.rows.toList.mapM (decodeRowErr decode)).map List.toArray)
+    (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
+
+abbrev dbWindowFindOne {Out : Type} {m : Type → Type} [Monad m] [MonadServer m] {P : Prop}
+    (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out)
+    (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := [])
+    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Out)) :=
+  dbRunChecked (Q := fun _ => True) cfg q txId?
+    (fun dbRes => match dbRes.rows[0]? with | none => .ok none | some r => (decodeRowErr decode r).map some)
+    (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
+
+abbrev dbSetOpSelect {Out : Type} {m : Type → Type} [Monad m] [MonadServer m] {P : Prop}
+    (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out)
+    (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := [])
+    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array Out)) :=
+  dbRunChecked (Q := fun _ => True) cfg q txId?
+    (fun dbRes => (dbRes.rows.toList.mapM (decodeRowErr decode)).map List.toArray)
+    (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
+
+abbrev dbSetOpFindOne {Out : Type} {m : Type → Type} [Monad m] [MonadServer m] {P : Prop}
+    (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out)
+    (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := [])
+    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Out)) :=
+  dbRunChecked (Q := fun _ => True) cfg q txId?
+    (fun dbRes => match dbRes.rows[0]? with | none => .ok none | some r => (decodeRowErr decode r).map some)
+    (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
+
+abbrev dbRecurseSelect {Out : Type} {m : Type → Type} [Monad m] [MonadServer m] {P : Prop}
+    (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out)
+    (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := [])
+    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array Out)) :=
+  dbRunChecked (Q := fun _ => True) cfg q txId?
+    (fun dbRes => (dbRes.rows.toList.mapM (decodeRowErr decode)).map List.toArray)
+    (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
+
+abbrev dbRecurseFindOne {Out : Type} {m : Type → Type} [Monad m] [MonadServer m] {P : Prop}
+    (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out)
+    (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := [])
+    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Out)) :=
+  dbRunChecked (Q := fun _ => True) cfg q txId?
+    (fun dbRes => match dbRes.rows[0]? with | none => .ok none | some r => (decodeRowErr decode r).map some)
+    (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
+
+theorem joinTriv_sound (_ : true = true) : True := trivial
 
 abbrev dbJoinSelect {Out : Type} {P : Prop} {m : Type → Type} [Monad m] [MonadServer m]
     (cfg : DbConfig) (q : SqlQuery)

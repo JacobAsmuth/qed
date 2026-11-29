@@ -225,6 +225,23 @@ instance : ToProto Url := .ofEquiv Url.raw
 instance : FromProto Url := .ofRetract (parseUrlWire "protobuf: ")
 instance : LawfulProto Url := .ofRetract Url.raw (parseUrlWire "protobuf: ") (parseUrlWire_raw "protobuf: ")
 
+qed_equiv_codec% proto [] (Timestamp, Timestamp.epochMicros, Timestamp.mk, fun ⟨_⟩ => rfl)
+
+private def parseUuidProto (s : String) : Except String Uuid :=
+  (Uuid.parse? s).elim (.error s!"protobuf: invalid UUID `{s}`") .ok
+private theorem parseUuidProto_raw (u : Uuid) : parseUuidProto u.raw = .ok u := by
+  simp [parseUuidProto, Uuid.parse?_raw]
+instance : ToProto Uuid := .ofEquiv Uuid.raw
+instance : FromProto Uuid := .ofRetract parseUuidProto
+instance : LawfulProto Uuid := .ofRetract Uuid.raw parseUuidProto parseUuidProto_raw
+
+instance {n : Nat} : ToProto (Vector n) := .ofEquiv (·.data)
+instance {n : Nat} : FromProto (Vector n) := .ofRetract fun (xs : Array Float) =>
+  (Vector.ofArray? (n := n) xs).elim (.error s!"protobuf: expected Vector({n}), got length {xs.size}") .ok
+
+instance : ToProto Json := .ofEquiv Json.render
+instance : FromProto Json := .ofRetract fun (s : String) => Json.parse s
+
 /-- Typed application-level RPC failure transmitted cleanly inside binary Protobuf responses. -/
 structure RpcDomainError (ε : Type) where
   tag     : ε

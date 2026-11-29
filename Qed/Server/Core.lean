@@ -1381,6 +1381,24 @@ instance {σ : Type} (n : Nat) : SafeIO (bytes (m := ThreadProg σ) n) := ⟨.io
 instance {σ : Type} : SafeIO (uuid (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
 end Random
 
+namespace Timestamp
+open Qed.Server
+def now {m : Type → Type} [Monad m] [MonadServer m] : m Timestamp :=
+  MonadServer.nowMs >>= fun ms => Pure.pure (Timestamp.fromEpochMillis (Int.ofNat ms.toNat))
+instance {σ : Type} : SafeIO (now (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
+end Timestamp
+
+namespace Uuid
+open Qed.Server
+def v4 {m : Type → Type} [Monad m] [MonadServer m] : m Uuid :=
+  MonadServer.randomBytes 16 >>= fun bs => Pure.pure (Uuid.fromBytesV4 bs)
+def v7 {m : Type → Type} [Monad m] [MonadServer m] : m Uuid :=
+  MonadServer.nowMs >>= fun ms => MonadServer.randomBytes 10 >>= fun bs => Pure.pure (Uuid.fromTimeAndBytesV7 ms bs)
+instance {σ : Type} : SafeIO (v4 (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
+instance {σ : Type} : SafeIO (v7 (m := ThreadProg σ)) :=
+  ⟨noAtomic_bind (NoAtomic.io .nowMs _ .pure) fun _ => noAtomic_exec_map _ _⟩
+end Uuid
+
 end Qed
 
 namespace Qed.Server

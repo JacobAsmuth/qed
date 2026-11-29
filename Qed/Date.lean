@@ -280,6 +280,534 @@ def formatRelative (nowSec thenSec : Nat) : String :=
 
 end Time
 
+/-! ## Pure PostgreSQL-Native Types (`Timestamp`, `Uuid`, `Vector`) & Query Helpers -/
+
+def Str.parseFloat? (s : String) : Option Float :=
+  let t := Str.trim s
+  if t.isEmpty then none
+  else match Json.parse t with
+    | .ok (.num n) =>
+        let mag := Float.ofScientific n.mantissa.natAbs (n.exponent < 0) n.exponent.natAbs
+        some (if n.mantissa < 0 then -mag else mag)
+    | _ => none
+
+private def daysFromCivil (y : Int) (m d : Nat) : Int :=
+  let y' := if m ≤ 2 then y - 1 else y
+  let era := Int.ediv y' 400
+  let yoe := (y' - era * 400).toNat
+  let mp := if m > 2 then m - 3 else m + 9
+  let doy := (153 * mp + 2) / 5 + d - 1
+  let doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + Int.ofNat doe - 719468
+
+private def civilFromDays (days : Int) : Int × Nat × Nat :=
+  let z := days + 719468
+  let era := Int.ediv z 146097
+  let doe := (z - era * 146097).toNat
+  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y := Int.ofNat yoe + era * 400
+  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp := (5 * doy + 2) / 153
+  let d := doy - (153 * mp + 2) / 5 + 1
+  let m := if mp < 10 then mp + 3 else mp - 9
+  let yr := if m ≤ 2 then y + 1 else y
+  (yr, m, d)
+
+/-- UTC timestamp with microsecond precision (maps to PostgreSQL `TIMESTAMPTZ`). -/
+structure Timestamp where
+  epochMicros : Int
+deriving Inhabited, DecidableEq, BEq, Repr
+
+namespace Timestamp
+def fromEpochSeconds (secs : Int) : Timestamp := ⟨secs * 1000000⟩
+def fromEpochMillis (ms : Int) : Timestamp := ⟨ms * 1000⟩
+def fromEpochMicros (us : Int) : Timestamp := ⟨us⟩
+def toEpochSeconds (t : Timestamp) : Int := Int.ediv t.epochMicros 1000000
+def toEpochMillis (t : Timestamp) : Int := Int.ediv t.epochMicros 1000
+def addSeconds (t : Timestamp) (secs : Int) : Timestamp := ⟨t.epochMicros + secs * 1000000⟩
+def addMillis (t : Timestamp) (ms : Int) : Timestamp := ⟨t.epochMicros + ms * 1000⟩
+def diffSeconds (a b : Timestamp) : Int := Int.tdiv (a.epochMicros - b.epochMicros) 1000000
+
+def toIsoString (t : Timestamp) : String :=
+  let totalSec := Int.ediv t.epochMicros 1000000
+  let micros := (Int.emod t.epochMicros 1000000).toNat
+  let days := Int.ediv totalSec 86400
+  let rem := (Int.emod totalSec 86400).toNat
+  let (yr, mo, dy) := civilFromDays days
+  let hh := rem / 3600; let mm := (rem % 3600) / 60; let ss := rem % 60
+  let frac := if micros == 0 then "" else "." ++ padNat 6 micros
+  s!"{fmtYmd yr mo dy}T{pad2 hh}:{pad2 mm}:{pad2 ss}{frac}Z"
+
+private def parseTzOffsetSec? (s : String) : Option Int :=
+  match s.toList with
+  | ['Z'] | ['z'] | [] => some 0
+  | sgn :: rest =>
+      if sgn != '+' && sgn != '-' then none
+      else
+        let mult : Int := if sgn == '+' then 1 else -1
+        let tail := String.ofList rest
+        match Str.splitChar tail ':' with
+        | [hs] =>
+            if hs.length == 2 then (Str.parseNat? hs).map fun h => mult * Int.ofNat (h * 3600)
+            else if hs.length == 4 then do
+              let h ← Str.parseNat? (Str.take hs 2); let m ← Str.parseNat? (Str.drop hs 2)
+              some (mult * Int.ofNat (h * 3600 + m * 60))
+            else none
+        | [hs, ms] => do
+            let h ← Str.parseNat? hs; let m ← Str.parseNat? ms
+            some (mult * Int.ofNat (h * 3600 + m * 60))
+        | [hs, ms, ss] => do
+            let h ← Str.parseNat? hs; let m ← Str.parseNat? ms; let sec ← Str.parseNat? ss
+            some (mult * Int.ofNat (h * 3600 + m * 60 + sec))
+        | _ => none
+
+private def parseFracMicros? (s : String) : Option Nat :=
+  if s.isEmpty then some 0
+  else
+    let six := if s.length >= 6 then Str.take s 6 else s ++ String.ofList (List.replicate (6 - s.length) '0')
+    Str.parseNat? six
+
+private def splitTimeAndTz (s : String) : String × String :=
+  let rec go : List Char → List Char → String × String
+    | [], acc => (String.ofList acc.reverse, "")
+    | c :: rest, acc =>
+        if c == 'Z' || c == 'z' || c == '+' || c == '-' then
+          (String.ofList acc.reverse, String.ofList (c :: rest))
+        else go rest (c :: acc)
+  go s.toList []
+
+/-- Parse ISO-8601 (`2026-11-28T12:34:56.789Z`) or PostgreSQL `TIMESTAMPTZ` (`2026-11-28 12:34:56.789+00`) strings. -/
+def parse? (raw : String) : Option Timestamp := do
+  let t := Str.trim raw
+  let (datePart, timeTzPart) ←
+    match Str.splitChar t 'T' with
+    | [d, r] => some (d, r)
+    | _ => match Str.splitChar t 't' with
+      | [d, r] => some (d, r)
+      | _ => match Str.splitChar t ' ' with
+        | [d, r] => some (d, r)
+        | _ => none
+  let d ← Date.parse? datePart
+  let (timeFrac, tzStr) := splitTimeAndTz timeTzPart
+  let (hmsPart, fracStr) := match Str.splitChar timeFrac '.' with
+    | [a] => (a, "")
+    | [a, b] => (a, b)
+    | _ => ("", "")
+  match Str.splitChar hmsPart ':' with
+  | [hs, ms, ss] => do
+      let hh ← Str.parseNat? hs; let mm ← Str.parseNat? ms; let sc ← Str.parseNat? ss
+      guard (hh < 24 && mm < 60 && sc < 60)
+      let us ← parseFracMicros? fracStr
+      let tzOff ← parseTzOffsetSec? tzStr
+      let days := daysFromCivil d.year d.month d.day
+      let secs := days * 86400 + Int.ofNat (hh * 3600 + mm * 60 + sc) - tzOff
+      some ⟨secs * 1000000 + Int.ofNat us⟩
+  | _ => none
+
+instance : ToString Timestamp := ⟨Timestamp.toIsoString⟩
+instance : Ord Timestamp := ⟨fun a b => compare a.epochMicros b.epochMicros⟩
+instance : LT Timestamp := ⟨fun a b => a.epochMicros < b.epochMicros⟩
+instance : LE Timestamp := ⟨fun a b => a.epochMicros ≤ b.epochMicros⟩
+instance (a b : Timestamp) : Decidable (a < b) := inferInstanceAs (Decidable (a.epochMicros < b.epochMicros))
+instance (a b : Timestamp) : Decidable (a ≤ b) := inferInstanceAs (Decidable (a.epochMicros ≤ b.epochMicros))
+instance : ToJson Timestamp := ⟨fun t => .str t.toIsoString⟩
+instance : FromJson Timestamp := ⟨fun
+  | .str s => (Timestamp.parse? s).elim (.error s!"invalid Timestamp '{s}'") .ok
+  | .num n => n.toInt?.elim (.error "expected integer microseconds for Timestamp") fun i => .ok ⟨i⟩
+  | _ => .error "expected ISO-8601 timestamp string"⟩
+instance : NonNullJson Timestamp := ⟨nofun⟩
+end Timestamp
+
+/-- Canonical lowercase RFC 4122 / 9562 UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, PostgreSQL `UUID`). -/
+def isLowerHexChar (c : Char) : Bool :=
+  let n := c.toNat; (48 ≤ n && n ≤ 57) || (97 ≤ n && n ≤ 102)
+
+def isValidUuid (s : String) : Bool :=
+  let cs := s.toList
+  cs.length == 36 &&
+  (cs.zipIdx.all fun (c, i) =>
+    if i == 8 || i == 13 || i == 18 || i == 23 then c == '-' else isLowerHexChar c)
+
+structure Uuid where
+  raw   : String
+  valid : isValidUuid raw = true
+deriving DecidableEq
+
+namespace Uuid
+def nil : Uuid := ⟨"00000000-0000-0000-0000-000000000000", by decide⟩
+
+def parse? (s : String) : Option Uuid :=
+  let norm := Str.toLower (Str.trim s)
+  if h : isValidUuid norm = true then some ⟨norm, h⟩ else none
+
+private def byteHex2 (b : UInt8) : List Char :=
+  [hexDigitLower (b.toNat / 16), hexDigitLower (b.toNat % 16)]
+
+private def formatUuidBytes (bs : List UInt8) : String :=
+  let rec go : Nat → List UInt8 → List Char
+    | _, [] => []
+    | i, b :: rest =>
+        let dash := if i == 4 || i == 6 || i == 8 || i == 10 then ['-'] else []
+        dash ++ byteHex2 b ++ go (i + 1) rest
+  String.ofList (go 0 (bs.take 16))
+
+def fromRaw16 (bs : ByteArray) : Uuid :=
+  let padded := (List.range 16).map fun i => if h : i < bs.size then bs[i]'h else 0
+  let s := formatUuidBytes padded
+  if h : isValidUuid s = true then ⟨s, h⟩ else nil
+
+/-- Pure RFC 4122 UUIDv4 constructor from 16 random bytes. -/
+def fromBytesV4 (bs : ByteArray) : Uuid :=
+  let getB (i : Nat) : UInt8 := if h : i < bs.size then bs[i]'h else 0
+  let bytes := (List.range 16).map fun i =>
+    let b := getB i
+    if i == 6 then (b &&& 0x0F) ||| 0x40
+    else if i == 8 then (b &&& 0x3F) ||| 0x80
+    else b
+  let s := formatUuidBytes bytes
+  if h : isValidUuid s = true then ⟨s, h⟩ else nil
+
+/-- Pure RFC 9562 UUIDv7 constructor from 48-bit Unix epoch milliseconds and 10 random bytes. -/
+def fromTimeAndBytesV7 (nowMs : UInt64) (bs : ByteArray) : Uuid :=
+  let ms := nowMs.toNat
+  let getR (i : Nat) : UInt8 := if h : i < bs.size then bs[i]'h else 0
+  let b0 := UInt8.ofNat ((ms / 1099511627776) % 256)
+  let b1 := UInt8.ofNat ((ms / 4294967296) % 256)
+  let b2 := UInt8.ofNat ((ms / 16777216) % 256)
+  let b3 := UInt8.ofNat ((ms / 65536) % 256)
+  let b4 := UInt8.ofNat ((ms / 256) % 256)
+  let b5 := UInt8.ofNat (ms % 256)
+  let b6 := (getR 0 &&& 0x0F) ||| 0x70
+  let b7 := getR 1
+  let b8 := (getR 2 &&& 0x3F) ||| 0x80
+  let bytes := [b0, b1, b2, b3, b4, b5, b6, b7, b8, getR 3, getR 4, getR 5, getR 6, getR 7, getR 8, getR 9]
+  let s := formatUuidBytes bytes
+  if h : isValidUuid s = true then ⟨s, h⟩ else nil
+
+private theorem list_map_eq_self {α : Type} (f : α → α) : ∀ (xs : List α), (∀ x ∈ xs, f x = x) → xs.map f = xs
+  | [], _ => rfl
+  | x :: xs, h => by rw [List.map_cons, h x (List.mem_cons_self ..), list_map_eq_self f xs fun y hy => h y (List.mem_cons_of_mem _ hy)]
+
+private theorem uuid_char_ok {s : String} (h : isValidUuid s = true) (c : Char) (hc : c ∈ s.toList) :
+    c = '-' ∨ isLowerHexChar c = true := by
+  unfold isValidUuid at h
+  simp only [Bool.and_eq_true, List.all_eq_true] at h
+  have ⟨i, hi, hci⟩ := List.getElem_of_mem hc
+  have hmem : (c, i) ∈ s.toList.zipIdx := by
+    have := List.getElem_mem (l := s.toList.zipIdx) (n := i) (by simp [hi])
+    simpa [hci] using this
+  have hok := h.2 (c, i) hmem
+  dsimp only at hok
+  split at hok
+  · exact Or.inl (by simpa using hok)
+  · exact Or.inr hok
+
+private theorem trim_isValidUuid {s : String} (h : isValidUuid s = true) : Str.trim s = s := by
+  have hnoWs : ∀ c ∈ s.toList, Str.isWs c = false := by
+    intro c hc
+    rcases uuid_char_ok h c hc with rfl | hhex
+    · rfl
+    · unfold Str.isWs
+      simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+      refine ⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩ <;> (intro heq; subst heq; exact absurd hhex (by decide))
+  have hdrop : ∀ l : List Char, (∀ c ∈ l, Str.isWs c = false) → Str.dropWhileWs l = l
+    | [], _ => rfl
+    | c :: cs, hall => by unfold Str.dropWhileWs; simp [hall c (List.mem_cons_self ..)]
+  unfold Str.trim
+  rw [hdrop s.toList hnoWs, hdrop s.toList.reverse (fun c hc => hnoWs c (List.mem_reverse.1 hc)), List.reverse_reverse, String.ofList_toList]
+
+private theorem toLower_isValidUuid {s : String} (h : isValidUuid s = true) : Str.toLower s = s := by
+  have hfix : ∀ c ∈ s.toList, c.toLower = c := by
+    intro c hc
+    rcases uuid_char_ok h c hc with rfl | hhex
+    · rfl
+    · unfold isLowerHexChar at hhex
+      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hhex
+      cases c with | mk val valid =>
+        have hnotU : ¬ (val ≥ 65 ∧ val ≤ 90) := by
+          simp only [Char.toNat] at hhex
+          intro ⟨ha, hb⟩
+          have ha' : 65 ≤ val.toNat := ha; have hb' : val.toNat ≤ 90 := hb
+          omega
+        unfold Char.toLower; simp [hnotU]
+  unfold Str.toLower
+  rw [list_map_eq_self Char.toLower s.toList hfix, String.ofList_toList]
+
+theorem parse?_raw (u : Uuid) : Uuid.parse? u.raw = some u := by
+  unfold Uuid.parse?
+  rw [trim_isValidUuid u.valid, toLower_isValidUuid u.valid]
+  simp [u.valid]
+
+instance : Inhabited Uuid := ⟨nil⟩
+instance : Repr Uuid := ⟨fun u _ => repr u.raw⟩
+instance : ToString Uuid := ⟨(·.raw)⟩
+instance : Ord Uuid := ⟨fun a b => compare a.raw b.raw⟩
+instance : LT Uuid := ⟨fun a b => a.raw < b.raw⟩
+instance : LE Uuid := ⟨fun a b => a.raw ≤ b.raw⟩
+instance (a b : Uuid) : Decidable (a < b) := inferInstanceAs (Decidable (a.raw < b.raw))
+instance (a b : Uuid) : Decidable (a ≤ b) := inferInstanceAs (Decidable (a.raw ≤ b.raw))
+instance : RouteParam Uuid := ⟨(·.raw), Uuid.parse?, Uuid.parse?_raw⟩
+instance : LawfulKey Uuid := .ofRouteParam
+private def parseUuidJson (s : String) : Except String Uuid :=
+  (Uuid.parse? s).elim (.error s!"invalid UUID '{s}'") .ok
+private theorem parseUuidJson_raw (u : Uuid) : parseUuidJson u.raw = .ok u := by
+  simp [parseUuidJson, Uuid.parse?_raw]
+instance : ToJson Uuid := .ofEquiv Uuid.raw
+instance : FromJson Uuid := .ofRetract parseUuidJson
+instance : LawfulJson Uuid := .ofRetract Uuid.raw parseUuidJson parseUuidJson_raw
+instance : NonNullJson Uuid := ⟨nofun⟩
+end Uuid
+
+/-- Fixed-dimension float vector (`Vector(N)`, maps to PostgreSQL `pgvector` `VECTOR(N)`). -/
+structure Vector (n : Nat) where
+  data : Array Float
+  hlen : data.size = n
+
+namespace Vector
+def zeros (n : Nat) : Vector n := ⟨Array.replicate n 0.0, by simp⟩
+def ofArray? {n : Nat} (xs : Array Float) : Option (Vector n) :=
+  if h : xs.size = n then some ⟨xs, h⟩ else none
+
+def ofList? {n : Nat} (xs : List Float) : Option (Vector n) := ofArray? xs.toArray
+
+protected def toString {n : Nat} (v : Vector n) : String :=
+  "[" ++ String.intercalate "," (v.data.toList.map toString) ++ "]"
+
+def parse? {n : Nat} (raw : String) : Option (Vector n) :=
+  let t := Str.trim raw
+  if !(t.startsWith "[" && t.endsWith "]") then none
+  else
+    let inner := Str.trim (Str.drop (Str.take t (t.length - 1)) 1)
+    let parts := if inner.isEmpty then [] else Str.splitChar inner ','
+    match parts.mapM Str.parseFloat? with
+    | some fs => ofArray? fs.toArray
+    | none => none
+
+private def dotAux {n : Nat} (a b : Vector n) (i : Nat) (acc : Float) : Float :=
+  if h : i < n then
+    dotAux a b (i + 1) (acc + a.data[i]'(a.hlen.symm ▸ h) * b.data[i]'(b.hlen.symm ▸ h))
+  else acc
+termination_by n - i
+
+private def sqDiffAux {n : Nat} (a b : Vector n) (i : Nat) (acc : Float) : Float :=
+  if h : i < n then
+    let d := a.data[i]'(a.hlen.symm ▸ h) - b.data[i]'(b.hlen.symm ▸ h)
+    sqDiffAux a b (i + 1) (acc + d * d)
+  else acc
+termination_by n - i
+
+def dot {n : Nat} (a b : Vector n) : Float := dotAux a b 0 0.0
+def norm {n : Nat} (a : Vector n) : Float := Float.sqrt (dot a a)
+/-- Euclidean (L2) distance (matches `pgvector` `<->`). -/
+def l2Distance {n : Nat} (a b : Vector n) : Float := Float.sqrt (sqDiffAux a b 0 0.0)
+/-- Negative inner product (matches `pgvector` `<#>` so smaller is closer). -/
+def innerProduct {n : Nat} (a b : Vector n) : Float := -(dot a b)
+/-- Cosine distance `1 - cos(a, b)` (matches `pgvector` `<=>`). -/
+def cosineDistance {n : Nat} (a b : Vector n) : Float :=
+  let denom := norm a * norm b
+  if denom == 0.0 then 1.0 else 1.0 - (dot a b) / denom
+
+instance {n : Nat} : Inhabited (Vector n) := ⟨zeros n⟩
+instance {n : Nat} : BEq (Vector n) := ⟨fun a b => a.data == b.data⟩
+instance {n : Nat} : ToString (Vector n) := ⟨Vector.toString⟩
+instance {n : Nat} : Repr (Vector n) := ⟨fun v _ => repr v.toString⟩
+instance {n : Nat} : ToJson (Vector n) := ⟨fun v => toJson v.data⟩
+instance {n : Nat} : FromJson (Vector n) := ⟨fun j => do
+  let xs : Array Float ← fromJson j
+  match ofArray? (n := n) xs with
+  | some v => .ok v
+  | none => .error s!"expected Vector({n}), got length {xs.size}"⟩
+instance {n : Nat} : NonNullJson (Vector n) := ⟨nofun⟩
+end Vector
+
+/-! ## Pure JSONB, Array, Full-Text Search & Trigram Query Helpers -/
+
+namespace Json
+def getText (j : Json) (key : String) : Option String := j.strAt? key
+def hasKey (j : Json) (key : String) : Bool := (j.get? key).isSome
+
+private def containsAux : Nat → Json → Json → Bool
+  | 0, _, _ => false
+  | fuel + 1, a, b =>
+      match a, b with
+      | .obj ma, .obj mb =>
+          mb.all fun (k, vb) =>
+            match ma.foldl (fun acc kv => if kv.1 == k then some kv.2 else acc) none with
+            | some va => containsAux fuel va vb
+            | none => false
+      | .arr ea, .arr eb => eb.all fun vb => ea.any fun va => containsAux fuel va vb
+      | .null, .null => true
+      | .bool x, .bool y => x == y
+      | .num x, .num y => x == y
+      | .str x, .str y => x == y
+      | _, _ => false
+
+def contains (j sub : Json) : Bool := containsAux 64 j sub
+
+private def beqAux : Nat → Json → Json → Bool
+  | 0, _, _ => false
+  | _, .null, .null => true
+  | _, .bool x, .bool y => x == y
+  | _, .num x, .num y => x == y
+  | _, .str x, .str y => x == y
+  | fuel + 1, .arr xs, .arr ys =>
+      xs.length == ys.length && (xs.zip ys).all fun (a, b) => beqAux fuel a b
+  | fuel + 1, .obj xs, .obj ys =>
+      xs.length == ys.length && (xs.zip ys).all fun ((k1, v1), (k2, v2)) => k1 == k2 && beqAux fuel v1 v2
+  | _, _, _ => false
+
+instance : BEq Json := ⟨beqAux 64⟩
+end Json
+
+namespace Str
+private def isWordChar (c : Char) : Bool :=
+  let n := c.toNat
+  (48 ≤ n && n ≤ 57) || (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122)
+
+private def tokenizeWordsAux : List Char → List Char → List String → List String
+  | [], cur, acc => (if cur.isEmpty then acc else String.ofList cur.reverse :: acc).reverse
+  | c :: rest, cur, acc =>
+      if isWordChar c then tokenizeWordsAux rest (c.toLower :: cur) acc
+      else if cur.isEmpty then tokenizeWordsAux rest [] acc
+      else tokenizeWordsAux rest [] (String.ofList cur.reverse :: acc)
+
+def tokenizeWords (s : String) : List String := tokenizeWordsAux s.toList [] []
+
+/-- Pure approximation of PostgreSQL `to_tsvector @@ websearch_to_tsquery` for `example` tests. -/
+def ftsMatch (doc query : String) : Bool :=
+  let qWords := tokenizeWords query
+  if qWords.isEmpty then false
+  else
+    let dWords := tokenizeWords doc
+    qWords.all fun qw => dWords.any fun dw => dw == qw || startsWith dw qw
+
+def ftsRank (doc query : String) : Float :=
+  let qWords := tokenizeWords query
+  if qWords.isEmpty then 0.0
+  else
+    let dWords := tokenizeWords doc
+    let hits := qWords.foldl (init := 0) fun acc qw =>
+      if dWords.any (fun dw => dw == qw || startsWith dw qw) then acc + 1 else acc
+    Float.ofNat hits / Float.ofNat qWords.length
+
+private def trigramsOfWordAux : List Char → List String → List String
+  | a :: b :: c :: rest, acc => trigramsOfWordAux (b :: c :: rest) (String.ofList [a, b, c] :: acc)
+  | _, acc => acc
+
+private def trigramsOf (s : String) : List String :=
+  let raw := (tokenizeWords s).flatMap fun w => trigramsOfWordAux ([' ', ' '] ++ w.toList ++ [' ']) []
+  raw.foldl (init := []) fun acc tg => if acc.contains tg then acc else tg :: acc
+
+/-- Pure PostgreSQL `pg_trgm` `similarity(a, b)` (Jaccard similarity of padded word trigrams). -/
+def similar (a b : String) : Float :=
+  let ta := trigramsOf a
+  let tb := trigramsOf b
+  if ta.isEmpty && tb.isEmpty then 0.0
+  else
+    let inter := ta.foldl (init := 0) fun acc tg => if tb.contains tg then acc + 1 else acc
+    let union := ta.length + tb.length - inter
+    if union == 0 then 0.0 else Float.ofNat inter / Float.ofNat union
+
+private inductive RxAtom where
+  | any | lit (c : Char) | digit | word | space | cls (neg : Bool) (ranges : List (Char × Char)) | grp (alts : List (List (RxAtom × Char)))
+private abbrev RxSeq := List (RxAtom × Char)
+
+private def isDigitC (c : Char) : Bool := 48 ≤ c.toNat && c.toNat ≤ 57
+private def isSpaceC (c : Char) : Bool := c == ' ' || c == '\t' || c == '\n' || c == '\r'
+private def isWordC (c : Char) : Bool := isWordChar c || c == '_'
+
+private def parseRxCls : List Char → List (Char × Char) → List (Char × Char) × List Char
+  | [], acc => (acc, [])
+  | ']' :: rest, acc => (acc, rest)
+  | '\\' :: c :: rest, acc => parseRxCls rest ((c, c) :: acc)
+  | a :: '-' :: b :: rest, acc => if b == ']' then ((a, a) :: ('-', '-') :: acc, rest) else parseRxCls rest ((a, b) :: acc)
+  | c :: rest, acc => parseRxCls rest ((c, c) :: acc)
+
+private def parseRx (fuel : Nat) (cs : List Char) : List RxSeq × List Char :=
+  match fuel with
+  | 0 => ([[]], [])
+  | f + 1 =>
+      let rec goSeq (cur : RxSeq) (alts : List RxSeq) : Nat → List Char → List RxSeq × List Char
+        | 0, rest => ((cur.reverse :: alts).reverse, rest)
+        | _, [] => ((cur.reverse :: alts).reverse, [])
+        | _, ')' :: rest => ((cur.reverse :: alts).reverse, rest)
+        | g + 1, '|' :: rest => goSeq [] (cur.reverse :: alts) g rest
+        | g + 1, c :: rest =>
+            let (atom, r1) : RxAtom × List Char := match c with
+              | '.' => (.any, rest)
+              | '\\' => match rest with
+                  | 'd' :: r => (.digit, r) | 'w' :: r => (.word, r) | 's' :: r => (.space, r)
+                  | x :: r => (.lit x, r) | [] => (.lit '\\', [])
+              | '[' => match rest with
+                  | '^' :: r => let (rs, r') := parseRxCls r []; (.cls true rs, r')
+                  | r => let (rs, r') := parseRxCls r []; (.cls false rs, r')
+              | '(' => let (sub, r') := parseRx f rest; (.grp sub, r')
+              | x => (.lit x, rest)
+            let (q, r2) := match r1 with
+              | '*' :: r => ('*', r) | '+' :: r => ('+', r) | '?' :: r => ('?', r) | _ => ('1', r1)
+            goSeq ((atom, q) :: cur) alts g r2
+      goSeq [] [] (cs.length + 1) cs
+
+private def atomMatch (ci : Bool) (c : Char) : RxAtom → Bool
+  | .any => c != '\n'
+  | .lit x => if ci then c.toLower == x.toLower else c == x
+  | .digit => isDigitC c | .word => isWordC c | .space => isSpaceC c
+  | .cls neg rs =>
+      let c' := if ci then c.toLower else c
+      let hit := rs.any fun (lo, hi) =>
+        let lo' := if ci then lo.toLower else lo; let hi' := if ci then hi.toLower else hi
+        lo'.toNat ≤ c'.toNat && c'.toNat ≤ hi'.toNat
+      if neg then !hit else hit
+  | .grp _ => false
+
+private def matchSeq (ci anchorEnd : Bool) : Nat → RxSeq → List Char → Bool
+  | 0, _, _ => false
+  | _, [], cs => if anchorEnd then cs.isEmpty else true
+  | f + 1, (a, q) :: rest, cs =>
+      let matchOne (s : List Char) : List (List Char) := match a with
+        | .grp alts =>
+            let rec tryG (gFuel : Nat) (seq : RxSeq) (inp : List Char) : List (List Char) :=
+              match gFuel, seq with
+              | 0, _ => []
+              | _, [] => [inp]
+              | gf + 1, (ga, gq) :: gr =>
+                  let step1 (x : List Char) : List (List Char) := match x with | c :: t => if atomMatch ci c ga then [t] else [] | [] => []
+                  match gq with
+                  | '1' => (step1 inp).flatMap (tryG gf gr)
+                  | '?' => tryG gf gr inp ++ (step1 inp).flatMap (tryG gf gr)
+                  | '*' => tryG gf gr inp ++ (step1 inp).flatMap (tryG gf ((ga, '*') :: gr))
+                  | '+' => (step1 inp).flatMap (tryG gf ((ga, '*') :: gr))
+                  | _ => []
+            alts.flatMap fun al => tryG f al s
+        | _ => match s with | c :: t => if atomMatch ci c a then [t] else [] | [] => []
+      match q with
+      | '1' => (matchOne cs).any (matchSeq ci anchorEnd f rest)
+      | '?' => matchSeq ci anchorEnd f rest cs || (matchOne cs).any (matchSeq ci anchorEnd f rest)
+      | '*' => matchSeq ci anchorEnd f rest cs || (matchOne cs).any fun t => if t.length < cs.length then matchSeq ci anchorEnd f ((a, '*') :: rest) t else false
+      | '+' => (matchOne cs).any fun t => if t.length < cs.length then matchSeq ci anchorEnd f ((a, '*') :: rest) t else false
+      | _ => false
+
+private def regexTest (ci : Bool) (s pat : String) : Bool :=
+  let pcs0 := pat.toList
+  let (anchorStart, pcs1) := match pcs0 with | '^' :: r => (true, r) | _ => (false, pcs0)
+  let (anchorEnd, pcs2) := match pcs1.reverse with | '$' :: r => (true, r.reverse) | _ => (false, pcs1)
+  let (alts, _) := parseRx 16 pcs2
+  let scs := s.toList
+  let fuel := scs.length * 4 + pcs2.length * 4 + 32
+  let checkAt (inp : List Char) : Bool := alts.any fun seq => matchSeq ci anchorEnd fuel seq inp
+  if anchorStart then checkAt scs
+  else
+    let rec scan : List Char → Bool
+      | [] => checkAt []
+      | xs@(_ :: t) => checkAt xs || scan t
+    scan scs
+
+/-- Pure POSIX regex match (`~` in PostgreSQL) for `example` tests. -/
+def regexMatch (s pat : String) : Bool := regexTest false s pat
+/-- Case-insensitive POSIX regex match (`~*` in PostgreSQL) for `example` tests. -/
+def iregexMatch (s pat : String) : Bool := regexTest true s pat
+end Str
+
 class AbsDiff (α : Type) where
   absDiff : α → α → Nat
 
@@ -293,3 +821,10 @@ end Qed
 
 @[inline] abbrev String.like : String → String → Bool := Qed.Str.like
 @[inline] abbrev String.ilike : String → String → Bool := Qed.Str.ilike
+@[inline] abbrev String.«matches» : String → String → Bool := Qed.Str.regexMatch
+@[inline] abbrev String.imatches : String → String → Bool := Qed.Str.iregexMatch
+@[inline] def String.search (doc query : String) (_lang : String := "english") : Bool := Qed.Str.ftsMatch doc query
+@[inline] def String.searchRank (doc query : String) (_lang : String := "english") : Float := Qed.Str.ftsRank doc query
+@[inline] abbrev String.similar : String → String → Float := Qed.Str.similar
+@[inline] def Array.containsAll {α : Type} [BEq α] (xs sub : Array α) : Bool := sub.all (xs.contains ·)
+@[inline] def Array.overlaps {α : Type} [BEq α] (xs ys : Array α) : Bool := xs.any (ys.contains ·)

@@ -112,10 +112,11 @@ def qedEnvRef : Parser := opaqueP (group ((identEq `secret <|> identEq `env) >> 
 private def pTypeMods : Parser := many (node `Qed.Lang.qedTypeModArr (atomic ("[" >> "]")) <|> node `Qed.Lang.qedTypeModOpt (symbol "?") <|> node `Qed.Lang.qedTypeModErr (symbol "!"))
 def qedTypeAtom : Parser := leadP `Qed.Lang.qedTypeAtom (ident >> pTypeMods)
 @[qedType_parser] def qedTypeLeadP : Parser := opaqueP (
-  leadP `Qed.Lang.qedTypeProto (atomic (kw "Proto" >> "(") >> ident >> ")" >> pTypeMods) <|>
-  leadP `Qed.Lang.qedTypeForm  (atomic (identEq `Form >> "(") >> pType >> ")" >> pTypeMods) <|>
-  leadP `Qed.Lang.qedTypeDict  (atomic ("{" >> pType >> ":") >> pType >> "}" >> pTypeMods) <|>
-  leadP `Qed.Lang.qedTypeParen ("(" >> commaSep1 pType >> ")" >> pTypeMods) <|>
+  leadP `Qed.Lang.qedTypeProto  (atomic (kw "Proto" >> "(") >> ident >> ")" >> pTypeMods) <|>
+  leadP `Qed.Lang.qedTypeForm   (atomic (identEq `Form >> "(") >> pType >> ")" >> pTypeMods) <|>
+  leadP `Qed.Lang.qedTypeVector (atomic (identEq `Vector >> checkNoWsBefore "" >> "(") >> numLit >> ")" >> pTypeMods) <|>
+  leadP `Qed.Lang.qedTypeDict   (atomic ("{" >> pType >> ":") >> pType >> "}" >> pTypeMods) <|>
+  leadP `Qed.Lang.qedTypeParen  ("(" >> commaSep1 pType >> ")" >> pTypeMods) <|>
   qedTypeAtom <|> leadP `Qed.Lang.qedTypeNum numLit)
 @[qedType_parser 90] def qedTypeApp   : TrailingParser := opaqueP (trailP `Qed.Lang.qedTypeApp   90 (checkLineEq >> notFollowedBy (atomic (identEq `ok >> "[")) "ok" >> pType 91))
 @[qedType_parser 25] def qedTypeArrow : TrailingParser := opaqueP (trailP `Qed.Lang.qedTypeArrow 25 (symbol "->" >> pType 25))
@@ -509,6 +510,7 @@ private def parseTypeModNode (m : Syntax) : Except (Syntax × String) TypeMod :=
 
 private def resolveBaseTypeTerm (baseId : Ident) : Term := match baseId.getId with
   | `Bytes => mkIdentFrom baseId `Qed.Bytes | `Json => mkIdentFrom baseId `Qed.Json | `Secret => mkIdentFrom baseId `Qed.Secret
+  | `Timestamp => mkIdentFrom baseId `Qed.Timestamp | `Uuid => mkIdentFrom baseId `Qed.Uuid
   | `WebhookUrl => mkIdentFrom baseId `Qed.Server.WebhookUrl | `ProcOutput => mkIdentFrom baseId `Qed.Server.ProcOutput | `OutboundResp => mkIdentFrom baseId `Qed.Server.OutboundResp
   | `SqlIdent => mkIdentFrom baseId `Qed.Server.Db.SqlIdent | `SqlVal => mkIdentFrom baseId `Qed.Server.Db.SqlVal | `DbRow => mkIdentFrom baseId `Qed.Server.Db.DbRow
   | `PgHandle => mkIdentFrom baseId `Qed.Server.Db.PgHandle | `PgTableInfo => mkIdentFrom baseId `Qed.Server.Db.PgTableInfo
@@ -556,7 +558,8 @@ private def resolveBaseTypeTerm (baseId : Ident) : Term := match baseId.getId wi
   runPureQuot (extractTupleProjectionsPure tupleVar n)
 
 structure LoweredQedType where mk ::
-  (term : Term) (isFallible isProto isForm isOption : Bool := false) (innerOpt? : Option Term := none) (baseName : Name := .anonymous) (mods : Array TypeMod := #[])
+  (term : Term) (isFallible isProto isForm isOption : Bool := false) (innerOpt? : Option Term := none)
+  (baseName : Name := .anonymous) (mods : Array TypeMod := #[]) (vectorDim? : Option Nat := none)
 deriving Inhabited
 
 @[noinline] private def applyTypeModsInfoPure (qctx : PureQuotCtx) (base : Term) (mods : Array TypeMod) (allowFallible : Bool)
@@ -580,7 +583,7 @@ deriving Inhabited
         else s!"invalid server type{what}; expected `T`, `T[]`, `T?`, `T!`, `(T, U)`, `Proto(T)`, or `Form(T)`")
     let finishMods (base : Term) (mods : Array TypeMod) (baseName : Name) (isProto := false) (isForm := false) : Except (Syntax × String) LoweredQedType := do
       let (term, isFallible, innerOpt?) ← applyTypeModsInfoPure qctx base mods allowFall s ctxDesc? nestedErr?
-      return .mk term isFallible isProto isForm innerOpt?.isSome innerOpt? baseName mods
+      return .mk term isFallible isProto isForm innerOpt?.isSome innerOpt? baseName mods none
     let parseMods (n : Syntax) := mapExcept n.getArgs parseTypeModNode
     let k := s.getKind
     if k == `Qed.Lang.qedTypeProto then
@@ -591,7 +594,15 @@ deriving Inhabited
       let extraMods ← parseMods (s.getArg 4)
       let (term, isFallible, innerOpt?) ← applyTypeModsInfoPure qctx inner.term extraMods allowFall s ctxDesc? nestedErr?
       let opt? := innerOpt? <|> (if extraMods.isEmpty then inner.innerOpt? else none)
-      return .mk term isFallible inner.isProto true opt?.isSome opt? inner.baseName (inner.mods ++ extraMods)
+      return .mk term isFallible inner.isProto true opt?.isSome opt? inner.baseName (inner.mods ++ extraMods) inner.vectorDim?
+    else if k == `Qed.Lang.qedTypeVector then
+      let dimLit : TSyntax `num := ⟨s.getArg 2⟩
+      let dim := dimLit.getNat
+      if dim == 0 then return ← .error (dimLit, "`Vector(N)` dimension `N` must be at least 1")
+      let extraMods ← parseMods (s.getArg 4)
+      let baseT := qctx.runPure `($(mkIdentFrom s `Qed.Vector) $dimLit)
+      let (term, isFallible, innerOpt?) ← applyTypeModsInfoPure qctx baseT extraMods allowFall s ctxDesc? nestedErr?
+      return .mk term isFallible false false innerOpt?.isSome innerOpt? `Qed.Vector extraMods (some dim)
     else if k == `Qed.Lang.qedTypeDict then
       let kI ← go (s.getArg 1) false (some "fallible `!` modifier cannot appear inside a dictionary key type")
       let vI ← go (s.getArg 3) false (some "fallible `!` modifier cannot appear inside a dictionary value type")

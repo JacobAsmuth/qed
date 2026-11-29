@@ -139,7 +139,7 @@ def mkMigrationFixture (tblName : Qed.Server.Db.SqlIdent) (extraV1Cols : List Qe
     Qed.Server.Db.TableSchema × Qed.Server.Db.TableSchema × Qed.Server.Db.ColumnSchema :=
   let baseCols := { name := ⟨"id", by decide⟩, colType := .text, isPrimaryKey := true : Qed.Server.Db.ColumnSchema } :: extraV1Cols
   ({ name := tblName, columns := baseCols, indexes := [] },
-   { name := tblName, indexes := [[⟨"views", by decide⟩]], columns := baseCols ++ [{ name := ⟨"notes", by decide⟩, colType := .text, nullable := true }, { name := ⟨"views", by decide⟩, colType := .int, nullable := false, checkSql? := some "\"views\" >= 0" }] },
+   { name := tblName, indexes := [Qed.Server.Db.IndexSchema.ofCols [⟨"views", by decide⟩]], columns := baseCols ++ [{ name := ⟨"notes", by decide⟩, colType := .text, nullable := true }, { name := ⟨"views", by decide⟩, colType := .int, nullable := false, checkSql? := some "\"views\" >= 0" }] },
    { name := unsafeColName, colType := .text, nullable := false, checkSql? := some s!"LENGTH(\"{unsafeColName.raw}\") >= 4" })
 server ShopApi:
   use db : ShopDb
@@ -1748,5 +1748,453 @@ bad_db_auth "table constraint `SqlExtDb.orgs.RowInv` failed" SqlExtDb badInsertM
   return await db.orgs.insertMany(rows)?
 bad_db_auth "insert policy `SqlExtDb.orgs.insert` failed" SqlExtDb badInsertManyUnprovedPolicy(rows: SqlExtDb.orgs[]) -> SqlExtDb.orgs[]! || all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 :
   return await db.orgs.insertMany(rows)?
+
+/-! ## Phase 1: Composite Primary Keys & Rich Indexes (Unique, Partial, Expression, Search) -/
+
+database CompositeIdxDb:
+  url env("QED_TEST_DB_URL")
+
+  table memberships:
+    orgId     : String immutable where 1 <= orgId.length <= 64
+    userId    : String immutable where 1 <= userId.length <= 64
+    ownerId   : String immutable
+    email     : String where 1 <= email.length <= 120
+    slug      : String where 1 <= slug.length <= 64
+    role      : String where role in ["owner", "admin", "member"]
+    deletedAt : String?
+
+    primary_key (orgId, userId)
+    unique (orgId, slug)
+    unique (orgId, email.toLower()) where deletedAt == none
+    index (orgId, role) where deletedAt == none
+    index (email.toLower())
+
+    policy read, write requires some(row.ownerId) == ctx.userId
+
+  table articles:
+    id      : String primary_key immutable where 1 <= id.length <= 64
+    ownerId : String immutable where 1 <= ownerId.length <= 64
+    title   : String where 1 <= title.length <= 200
+    body    : String where 1 <= body.length <= 4000
+
+    index (title, body) search
+    index (title) search(simple)
+
+    policy read, write requires some(row.ownerId) == ctx.userId
+
+server stateless CompositeIdxApi:
+  use db : CompositeIdxDb
+
+  rpc upsertMember(orgId: String, userId: String, email: String, slug: String, role: String) -> CompositeIdxDb.memberships!:
+    requires auth, 1 <= orgId.length <= 64, 1 <= userId.length <= 64, 1 <= email.length <= 120, 1 <= slug.length <= 64, role in ["owner", "admin", "member"]
+    return await db.memberships.where(r => r.ownerId == uid).upsert(
+      orgId = orgId, userId = userId, ownerId = uid, email = email, slug = slug, role = role, deletedAt = none)?
+
+  rpc insertMemberOrIgnoreSlug(orgId: String, userId: String, email: String, slug: String, role: String) -> CompositeIdxDb.memberships?!:
+    requires auth, 1 <= orgId.length <= 64, 1 <= userId.length <= 64, 1 <= email.length <= 120, 1 <= slug.length <= 64, role in ["owner", "admin", "member"]
+    return await db.memberships.insertOrIgnore(
+      on = ["orgId", "slug"], orgId = orgId, userId = userId, ownerId = uid, email = email, slug = slug, role = role, deletedAt = none)?
+
+  rpc insertMembersBatchOrIgnore(rows: CompositeIdxDb.memberships[]) -> CompositeIdxDb.memberships[]!:
+    requires auth, all r in rows: 1 <= r.orgId.length <= 64 and 1 <= r.userId.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.email.length <= 120 and 1 <= r.slug.length <= 64 and r.role in ["owner", "admin", "member"] and r.ownerId == uid
+    return await db.memberships.insertManyOrIgnore(rows, on = ["orgId", "userId"])?
+
+  rpc softDeleteMember(orgId: String, userId: String, ts: String) -> CompositeIdxDb.memberships?!:
+    requires auth
+    return await db.memberships.where(r => r.ownerId == uid and r.orgId == orgId and r.userId == userId).updateOne({ deletedAt = some(ts) })?
+
+  read_only rpc listActiveMembers(orgId: String) -> CompositeIdxDb.memberships[]!:
+    requires auth
+    return await db.memberships.where(r => r.ownerId == uid and r.orgId == orgId and r.deletedAt == none).orderBy("userId").select()?
+
+  example compositeKeyInMemEval:
+    with user "alice"
+    call upsertMember("org1", "u1", "alice@ex.com", "alice", "owner")
+    expect ok({ orgId = "org1", userId = "u1", ownerId = "alice", email = "alice@ex.com", slug = "alice", role = "owner", deletedAt = none })
+    call upsertMember("org1", "u2", "bob@ex.com", "bob", "member")
+    expect ok({ orgId = "org1", userId = "u2", ownerId = "alice", email = "bob@ex.com", slug = "bob", role = "member", deletedAt = none })
+    call upsertMember("org1", "u1", "alice@ex.com", "alice", "admin")
+    expect ok({ orgId = "org1", userId = "u1", ownerId = "alice", email = "alice@ex.com", slug = "alice", role = "admin", deletedAt = none })
+    call insertMemberOrIgnoreSlug("org1", "u3", "carol@ex.com", "alice", "member")
+    expect ok(none)
+    call listActiveMembers("org1")
+    expect ok([
+      { orgId = "org1", userId = "u1", ownerId = "alice", email = "alice@ex.com", slug = "alice", role = "admin", deletedAt = none },
+      { orgId = "org1", userId = "u2", ownerId = "alice", email = "bob@ex.com", slug = "bob", role = "member", deletedAt = none }
+    ])
+
+bad_db_auth "must match `primary_key` or a `unique` constraint" CompositeIdxDb badPartialPkUpsert() -> CompositeIdxDb.memberships! :
+  return await db.memberships.where(r => r.ownerId == uid).upsert(on = "orgId", orgId = "o1", userId = "u1", ownerId = uid, email = "a@b.c", slug = "a", role = "owner", deletedAt = none)?
+
+bad_db_tbl "cannot combine column-level `primary_key` with table-level `primary_key (...)`" BadCompositePkMix t : a : String primary_key || b : String || primary_key (a, b)
+bad_db_tbl "nullable column `t.b` cannot be part of `primary_key (...)`" BadNullablePk t : a : String || b : String? || primary_key (a, b)
+bad_db_tbl "cannot index encrypted column `t.secretEmail`" BadEncExprIdx t : id : String primary_key || secretEmail : encrypted(String, key = env("K")) || index (secretEmail.toLower())
+bad_db_tbl "`search` index column `t.n` must be a text (`String`) column" BadSearchIdxNonText t : id : String primary_key || n : Nat || index (n) search
+
+/-! ## Phase 2: Native PostgreSQL Types (`Timestamp`, `Uuid`, `Float`, `Json`, `T[]`, `Vector(N)`), FTS, Trigrams & `.withScore` -/
+
+database RichTypesDb:
+  url env("QED_TEST_DB_URL")
+
+  table docs:
+    id          : Uuid primary_key immutable
+    ownerId     : String immutable where 1 <= ownerId.length <= 64
+    title       : String where 1 <= title.length <= 200
+    body        : String where 1 <= body.length <= 4000
+    tags        : String[]
+    scores      : Int[]
+    rating      : Float
+    secretScore : Float
+    props       : Json
+    embedding   : Vector(3)
+    createdAt   : Timestamp
+    deletedAt   : Timestamp?
+
+    index (props) gin
+    index (tags) gin
+    index (title, body) search
+    index (title) trgm
+    index (embedding) hnsw(cosine)
+
+    policy read requires some(row.ownerId) == ctx.userId
+    policy read(id, title, rating, embedding) requires ctx.userId != none
+    policy write requires some(row.ownerId) == ctx.userId
+
+server stateless RichTypesApi:
+  use db : RichTypesDb
+
+  rpc createDoc(title: String, body: String, tags: String[], scores: Int[], rating: Float, secretScore: Float, props: Json, embedding: Vector(3), useV7: Bool) -> RichTypesDb.docs!:
+    requires auth, 1 <= uid.length <= 64, 1 <= title.length <= 200, 1 <= body.length <= 4000
+    let docId = await Uuid.v7() if useV7 else await Uuid.v4()
+    let now = await Timestamp.now()
+    return await db.docs.insert(
+      id = docId, ownerId = uid, title = title, body = body, tags = tags, scores = scores,
+      rating = rating, secretScore = secretScore, props = props, embedding = embedding,
+      createdAt = now, deletedAt = none)?
+
+  rpc markDeleted(docId: Uuid) -> RichTypesDb.docs?!:
+    requires auth
+    let now = await Timestamp.now()
+    return await db.docs.where(r => r.ownerId == uid and r.id == docId).updateOne({ deletedAt = some(now) })?
+
+  read_only rpc findByTagAndJson(tag: String, reqTags: String[], anyTags: String[], minTagCount: Int, kind: String, subProps: Json) -> RichTypesDb.docs[]!:
+    requires auth
+    return await db.docs
+      .where(r => r.ownerId == uid and tag in r.tags and r.tags.containsAll(reqTags) and r.tags.overlaps(anyTags) and r.tags.size >= minTagCount and r.props.getText("kind") == some(kind) and r.props.hasKey("kind") and r.props.contains(subProps))
+      .orderBy("title")
+      .select()?
+
+  read_only rpc searchFts(q: String) -> (RichTypesDb.docs, Float)[]!:
+    requires auth
+    return await db.docs
+      .where(r => r.ownerId == uid and r.search(["title", "body"], q))
+      .orderBy(r => -r.searchRank(["title", "body"], q))
+      .withScore(r => r.searchRank(["title", "body"], q))
+      .select()?
+
+  read_only rpc searchFuzzy(q: String) -> (RichTypesDb.docs, Float)[]!:
+    requires auth
+    return await db.docs
+      .where(r => r.ownerId == uid and r.title.similar(q) > 0.2)
+      .orderBy(r => -r.title.similar(q))
+      .withScore(r => r.title.similar(q))
+      .select()?
+
+  read_only rpc searchVectorOwned(qVec: Vector(3), topK: Nat) -> (RichTypesDb.docs, Float)[]!:
+    requires auth
+    return await db.docs
+      .where(r => r.ownerId == uid)
+      .orderBy(r => r.embedding.cosineDistance(qVec))
+      .withScore(r => r.embedding.cosineDistance(qVec))
+      .limit(topK)
+      .select()?
+
+  read_only rpc searchVectorPublic(qVec: Vector(3), topK: Nat) -> (Uuid, String, Float)[]!:
+    requires auth
+    return await db.docs
+      .columns(["id", "title"])
+      .orderBy(r => r.embedding.l2Distance(qVec))
+      .withScore(r => r.embedding.l2Distance(qVec))
+      .limit(topK)
+      .select()?
+
+  read_only rpc searchVectorIp(qVec: Vector(3)) -> RichTypesDb.docs[]!:
+    requires auth
+    return await db.docs
+      .where(r => r.ownerId == uid)
+      .orderBy(r => r.embedding.innerProduct(qVec))
+      .select()?
+
+  read_only rpc listOrderedNullsLast() -> RichTypesDb.docs[]!:
+    requires auth
+    return await db.docs
+      .where(r => r.ownerId == uid)
+      .orderBy(["deletedAt nulls_last", "title"])
+      .select()?
+
+  read_only rpc filterRegexAndCoalesce(pat: String) -> RichTypesDb.docs[]!:
+    requires auth
+    return await db.docs
+      .where(r => r.ownerId == uid and r.title.imatches(pat) and (r.props.getText("alias") ?? r.title) != "")
+      .orderBy("title")
+      .select()?
+
+-- Phase 2 compile-time negative tests
+bad_db_tbl "`hnsw` index column `t.title` must be a `Vector(N)` column" BadHnswNonVec t : id : String primary_key || title : String || index (title) hnsw(cosine)
+bad_db_tbl "`trgm` index column `t.n` must be a text (`String`) column" BadTrgmNonText t : id : String primary_key || n : Nat || index (n) trgm
+bad_db_auth "Application type mismatch" RichTypesDb badVectorDimMismatch(q: Vector(2)) -> RichTypesDb.docs[]! :
+  return await db.docs.where(r => r.ownerId == uid).orderBy(r => r.embedding.cosineDistance(q)).select()?
+bad_db_auth "read policy `RichTypesDb.docs.read` failed" RichTypesDb badColPolOrderByLeak() -> (Uuid, String)[]! :
+  return await db.docs.columns(["id", "title"]).orderBy(r => r.secretScore).select()?
+bad_db_auth "read policy `RichTypesDb.docs.read` failed" RichTypesDb badColPolScoreLeak() -> (Uuid, String, Float)[]! :
+  return await db.docs.columns(["id", "title"]).withScore(r => r.secretScore).select()?
+
+/-! ## Phase 3: Analytics, Non-FK/Self/Full Joins, Set Ops, Multi-Agg, Windows, Recursive & Non-Recursive CTEs -/
+
+database AnalyticsDb:
+  url env("QED_TEST_DB_URL")
+
+  table orgs:
+    id      : String primary_key immutable where 1 <= id.length <= 64
+    ownerId : String immutable where 1 <= ownerId.length <= 64
+    name    : String where 1 <= name.length <= 120
+    policy read, write requires some(row.ownerId) == ctx.userId
+
+  table employees:
+    id        : String primary_key immutable where 1 <= id.length <= 64
+    ownerId   : String immutable where 1 <= ownerId.length <= 64
+    managerId : String?
+    name      : String where 1 <= name.length <= 120
+    policy read, write requires some(row.ownerId) == ctx.userId
+
+  table rates:
+    code    : String primary_key immutable where 1 <= code.length <= 16
+    ownerId : String immutable where 1 <= ownerId.length <= 64
+    usdMult : Float
+    policy read, write requires some(row.ownerId) == ctx.userId
+
+  table orders:
+    id         : String primary_key immutable where 1 <= id.length <= 64
+    ownerId    : String immutable where 1 <= ownerId.length <= 64
+    orgId      : String where 1 <= orgId.length <= 64
+    currency   : String where 1 <= currency.length <= 16
+    title      : String where 1 <= title.length <= 120
+    price      : Nat
+    secretCost : Nat
+    status     : String where status in ["paid", "pending", "refunded"]
+    policy read requires some(row.ownerId) == ctx.userId
+    policy read(id, orgId, title, price, status) requires ctx.userId != none
+    policy write requires some(row.ownerId) == ctx.userId
+
+  table targets:
+    id      : String primary_key immutable where 1 <= id.length <= 64
+    ownerId : String immutable where 1 <= ownerId.length <= 64
+    orgId   : String where 1 <= orgId.length <= 64
+    goal    : Nat
+    policy read, write requires some(row.ownerId) == ctx.userId
+
+  table folders:
+    id       : String primary_key immutable where 1 <= id.length <= 64
+    ownerId  : String immutable where 1 <= ownerId.length <= 64
+    parentId : String?
+    name     : String where 1 <= name.length <= 120
+    policy read, write requires some(row.ownerId) == ctx.userId
+
+server stateless AnalyticsApi:
+  use db : AnalyticsDb
+
+  rpc seedOrgs(rows: AnalyticsDb.orgs[]) -> AnalyticsDb.orgs[]!:
+    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
+    return await db.orgs.insertMany(rows)?
+
+  rpc seedEmployees(rows: AnalyticsDb.employees[]) -> AnalyticsDb.employees[]!:
+    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
+    return await db.employees.insertMany(rows)?
+
+  rpc seedRates(rows: AnalyticsDb.rates[]) -> AnalyticsDb.rates[]!:
+    requires auth, all r in rows: 1 <= r.code.length <= 16 and 1 <= r.ownerId.length <= 64 and r.ownerId == uid
+    return await db.rates.insertMany(rows)?
+
+  rpc seedOrders(rows: AnalyticsDb.orders[]) -> AnalyticsDb.orders[]!:
+    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.orgId.length <= 64 and 1 <= r.currency.length <= 16 and 1 <= r.title.length <= 120 and r.status in ["paid", "pending", "refunded"] and r.ownerId == uid
+    return await db.orders.insertMany(rows)?
+
+  rpc seedTargets(rows: AnalyticsDb.targets[]) -> AnalyticsDb.targets[]!:
+    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.orgId.length <= 64 and r.ownerId == uid
+    return await db.targets.insertMany(rows)?
+
+  rpc seedFolders(rows: AnalyticsDb.folders[]) -> AnalyticsDb.folders[]!:
+    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
+    return await db.folders.insertMany(rows)?
+
+  -- 3A: Self-join + explicit aliases + non-FK `on` + joined `orderBy` with `nulls_last`
+  read_only rpc employeesWithManager() -> (AnalyticsDb.employees, AnalyticsDb.employees?)[]!:
+    requires auth
+    return await db.employees.as("emp").where(r => r.ownerId == uid)
+      .leftJoin(employees, as = "mgr", p => p.ownerId == uid, on = (e, m) => e.managerId == some(m.id))
+      .orderBy(["mgr.name nulls_last", "emp.name"])
+      .select()?
+
+  -- 3A: Non-FK inner join + joined `orderBy`
+  read_only rpc ordersWithRates() -> (AnalyticsDb.orders, AnalyticsDb.rates)[]!:
+    requires auth
+    return await db.orders.where(o => o.ownerId == uid)
+      .join(rates, r => r.ownerId == uid, on = (o, r) => o.currency == r.code)
+      .orderBy(["rates.code", "-orders.price"])
+      .select()?
+
+  -- 3A: FULL OUTER JOIN under RLS (preserves unmatched left AND unmatched right rows)
+  read_only rpc orgsFullJoinTargets() -> (AnalyticsDb.orgs?, AnalyticsDb.targets?)[]!:
+    requires auth
+    return await db.orgs.where(o => o.ownerId == uid)
+      .fullJoin(targets, t => t.ownerId == uid, on = (o, t) => o.id == t.orgId)
+      .orderBy(["orgs.id nulls_last", "targets.id nulls_last"])
+      .select()?
+
+  -- 3A: Set operations (union, unionAll, intersect, except, full-row union)
+  read_only rpc allNamesUnion() -> String[]!:
+    requires auth
+    return await db.orgs.where(o => o.ownerId == uid).columns("name")
+      .union(db.employees.where(e => e.ownerId == uid).columns("name"))
+      .orderBy("name")
+      .select()?
+
+  read_only rpc allNamesUnionAll() -> String[]!:
+    requires auth
+    return await db.orgs.where(o => o.ownerId == uid).columns("name")
+      .unionAll(db.employees.where(e => e.ownerId == uid).columns("name"))
+      .orderBy("name")
+      .select()?
+
+  read_only rpc sharedNamesIntersect() -> String[]!:
+    requires auth
+    return await db.orgs.where(o => o.ownerId == uid).columns("name")
+      .intersect(db.employees.where(e => e.ownerId == uid).columns("name"))
+      .orderBy("name")
+      .select()?
+
+  read_only rpc orgOnlyNamesExcept() -> String[]!:
+    requires auth
+    return await db.orgs.where(o => o.ownerId == uid).columns("name")
+      .except(db.employees.where(e => e.ownerId == uid).columns("name"))
+      .orderBy("name")
+      .select()?
+
+  read_only rpc paidOrBigOrders(minPrice: Nat) -> AnalyticsDb.orders[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid and r.status == "paid")
+      .union(db.orders.where(r => r.ownerId == uid and r.price >= minPrice))
+      .orderBy("id")
+      .select()?
+
+  -- 3B: Standalone avg / arrayAgg / stringAgg
+  read_only rpc avgOrderPrice() -> Float?!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid).avg("price")?
+
+  read_only rpc allOrderTitlesArr() -> String[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid).arrayAgg("title")?
+
+  read_only rpc allOrderTitlesCsv() -> String?!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid).stringAgg("title", ", ")?
+
+  -- 3B: Multi-aggregate groupBy + conditional aggregates + having + lambda orderBy
+  read_only rpc orgStatsMulti(minCount: Nat) -> (String, Nat, Nat, Float?, Nat, Nat, String[], String?)[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid)
+      .groupBy("orgId")
+      .having(g => g.count() >= minCount and g.sum("price") > 0)
+      .orderBy(g => (-g.sum("price"), g.orgId))
+      .aggregate(g => (
+        g.count(),
+        g.sum("price"),
+        g.avg("price"),
+        g.countWhere(r => r.status == "paid"),
+        g.sumWhere("price", r => r.status == "paid"),
+        g.arrayAgg("title"),
+        g.stringAgg("title", "|")
+      ))?
+
+  -- 3B: Multi-aggregate under ColReadPolicy (cross-owner safe projection)
+  read_only rpc publicOrgTotals() -> (String, Nat, Nat)[]!:
+    requires auth
+    return await db.orders
+      .groupBy("orgId")
+      .orderBy(g => (-g.sum("price"), g.orgId))
+      .aggregate(g => (g.count(), g.sum("price")))?
+
+  -- 3B: Window functions + .qualify(...) on full rows
+  read_only rpc top2OrdersPerOrg() -> (AnalyticsDb.orders, Nat, Nat, Nat, Nat, Nat?, Nat?)[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid)
+      .window(w => (
+        w.rowNumber(partitionBy = "orgId", orderBy = ["-price", "id"]),
+        w.rank(partitionBy = "orgId", orderBy = "-price"),
+        w.denseRank(partitionBy = "orgId", orderBy = "-price"),
+        w.sum("price", partitionBy = "orgId", orderBy = "id"),
+        w.lag("price", offset = 1, partitionBy = "orgId", orderBy = "id"),
+        w.lead("price", partitionBy = "orgId", orderBy = "id")
+      ))
+      .qualify((r, rn, rk, drk, runSum, prev, nxt) => rn <= 2)
+      .orderBy(["orgId", "-price", "id"])
+      .select()?
+
+  -- 3B: Window functions + .columns(...) under ColReadPolicy
+  read_only rpc publicTopOrderPerOrg() -> (String, String, Nat, Nat)[]!:
+    requires auth
+    return await db.orders
+      .columns(["orgId", "id", "price"])
+      .window(w => w.rowNumber(partitionBy = "orgId", orderBy = ["-price", "id"]))
+      .qualify((r, rn) => rn == 1)
+      .orderBy("orgId")
+      .select()?
+
+  -- 3C: Verified Recursive CTE (tree + cycle safety + RLS step proof)
+  read_only rpc folderSubtree(rootId: String) -> AnalyticsDb.folders[]!:
+    requires auth
+    return await db.folders.where(r => r.ownerId == uid and r.id == rootId)
+      .recurse(on = (cur, next) => next.parentId == some(cur.id), where = next => next.ownerId == uid, maxDepth = 16)
+      .orderBy("id")
+      .select()?
+
+  -- 3C: Non-recursive grouped CTE leftJoin
+  read_only rpc orgsWithOrderStats() -> (AnalyticsDb.orgs, (String, Nat, Nat)?)[]!:
+    requires auth
+    return await db.orgs.where(o => o.ownerId == uid)
+      .leftJoin(
+        db.orders.where(r => r.ownerId == uid).groupBy("orgId").aggregate(g => (g.count(), g.sum("price"))),
+        as = "stats",
+        on = (o, s) => o.id == s.orgId
+      )
+      .orderBy("id")
+      .select()?
+
+  -- 3C: Non-recursive filtered/projected CTE inner join
+  read_only rpc orgsWithPaidTitles() -> (AnalyticsDb.orgs, (String, String))[]!:
+    requires auth
+    return await db.orgs.where(o => o.ownerId == uid)
+      .join(
+        db.orders.where(r => r.ownerId == uid and r.status == "paid").columns(["orgId", "title"]),
+        as = "paid",
+        on = (o, p) => o.id == p.orgId
+      )
+      .orderBy(["orgs.id", "paid.title"])
+      .select()?
+
+-- Phase 3 compile-time negative tests
+bad_db_auth "recursive read policy `AnalyticsDb.folders.read` failed" AnalyticsDb badRecurseUnauthStep(rootId: String) -> AnalyticsDb.folders[]! :
+  return await db.folders.where(r => r.ownerId == uid and r.id == rootId).recurse(on = (cur, next) => next.parentId == some(cur.id)).select()?
+bad_db_auth "read policy `AnalyticsDb.employees.read` failed" AnalyticsDb badUnionUnauthArm() -> String[]! :
+  return await db.orgs.where(o => o.ownerId == uid).columns("name").union(db.employees.columns("name")).select()?
+bad_db_auth "read policy `AnalyticsDb.orders.read` failed" AnalyticsDb badCteUnauthSubquery() -> (AnalyticsDb.orgs, (String, Nat)?)[]! :
+  return await db.orgs.where(o => o.ownerId == uid).leftJoin(db.orders.groupBy("orgId").aggregate(g => g.sum("secretCost")), as = "s", on = (o, s) => o.id == s.orgId).select()?
+bad_db_auth "read policy `AnalyticsDb.orders.read` failed" AnalyticsDb badWindowColPolLeak() -> (String, Nat)[]! :
+  return await db.orders.columns("id").window(w => w.sum("secretCost", partitionBy = "orgId")).select()?
+bad_db_auth "must also be listed in `.columns(...)`" AnalyticsDb badQualifyColLeak() -> (String, Nat)[]! :
+  return await db.orders.columns("id").window(w => w.rowNumber(partitionBy = "orgId")).qualify((r, rn) => r.secretCost > 0).select()?
+bad_db_auth "read policy `AnalyticsDb.orders.read` failed" AnalyticsDb badMultiAggHavingLeak() -> (String, Nat)[]! :
+  return await db.orders.groupBy("orgId").having(g => g.sum("secretCost") > 0).aggregate(g => g.count())?
 
 end DbChecks

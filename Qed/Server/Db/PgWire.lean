@@ -27,6 +27,7 @@ def encodeSaslInitialResponse (mech : String) (initialResp : ByteArray) : ByteAr
 def sqlValToPgText : SqlVal → Option ByteArray
   | .null => none | .int i => some (toString i).toUTF8 | .text s => some s.toUTF8
   | .bool b => some (if b then "t" else "f").toUTF8 | .bytes bs => some ("\\x" ++ Proto.encodeHex bs).toUTF8
+  | .float b => some (toString (Float.ofBits b)).toUTF8
 def encodeParse (sql : String) : ByteArray := encodeMsg 0x50 (pushU16BE (pushCString (pushCString ByteArray.empty "") sql) 0)
 def encodeBind (params : Array SqlVal) : ByteArray :=
   let p0 := pushU16BE (pushU16BE (pushCString (pushCString ByteArray.empty "") "") 0) params.size
@@ -82,6 +83,7 @@ def decodePgCell (oid : Nat) (raw : ByteArray) : Except String SqlVal :=
   | some s =>
       if oid == 16 then .ok (.bool (s == "t" || s == "true" || s == "1"))
       else if oid == 20 || oid == 21 || oid == 23 then (s.toInt?).elim (.error s!"postgres invalid int cell: {s}") (.ok ∘ .int)
+      else if oid == 700 || oid == 701 then (Qed.Str.parseFloat? s).elim (.error s!"postgres invalid float cell: {s}") (.ok ∘ SqlVal.ofFloat)
       else if oid == 17 then if s.startsWith "\\x" then (decodeSqlHex s).map .bytes else .ok (.bytes raw)
       else .ok (.text s)
 def parseDataRow (oids : Array Nat) (payload : ByteArray) : Except String DbRow :=
@@ -410,6 +412,59 @@ def ensurePgBinDir : IO (Except String String) := ExceptT.run do
       catch _ => pure ()
     if ← hasPgBins binDir then return binDir
     throw s!"downloaded PostgreSQL {pgVersion} into {verDir}, but `initdb`/`pg_ctl` not found"
+  finally
+    try IO.FS.removeDirAll (System.FilePath.mk tmpDir) catch _ => pure ()
+
+def pgvectorVersion : String := "0.8.7"
+private def pgvectorSha256 : String := "cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85"
+initialize pgvectorEnsuredRef : IO.Ref Bool ← IO.mkRef false
+
+private def ensureControlTrusted (controlPath : System.FilePath) : IO Unit := do
+  if ← controlPath.pathExists then
+    let txt ← try IO.FS.readFile controlPath catch _ => pure ""
+    if !txt.isEmpty && !txt.contains "trusted = true" then
+      try IO.FS.writeFile controlPath (txt ++ "\ntrusted = true\n") catch _ => pure ()
+
+/-- Auto-build and cache pinned `pgvector` against the local PostgreSQL 19 installation
+    on first use of a `Vector(N)` column. Marks `vector.control` trusted so the non-superuser
+    `qed_app` role can run `CREATE EXTENSION IF NOT EXISTS "vector"` under `FORCE RLS`. -/
+def ensurePgvectorInstalled : IO (Except String Unit) := ExceptT.run do
+  if ← pgvectorEnsuredRef.get then return ()
+  let binDir ← liftE ensurePgBinDir
+  let pgConfig := s!"{binDir}/pg_config"
+  if !(← System.FilePath.pathExists (System.FilePath.mk pgConfig)) then
+    throw s!"`pg_config` not found in `{binDir}` (required to build `pgvector`)"
+  let shareDir ← liftE (runCmd pgConfig #["--sharedir"])
+  let libDir ← liftE (runCmd pgConfig #["--pkglibdir"])
+  let controlPath := System.FilePath.mk s!"{shareDir}/extension/vector.control"
+  let soPath := System.FilePath.mk s!"{libDir}/vector.so"
+  let dylibPath := System.FilePath.mk s!"{libDir}/vector.dylib"
+  let hasLib ← do
+    if ← soPath.pathExists then pure true
+    else dylibPath.pathExists
+  if hasLib then
+    if ← controlPath.pathExists then
+      ensureControlTrusted controlPath
+      pgvectorEnsuredRef.set true
+      return ()
+  let cacheRoot ← pgCacheRoot
+  let rand ← Prim.randomHex 8
+  let tmpDir := s!"{cacheRoot}/.tmp-pgvector-{rand}"
+  let tarPath := s!"{tmpDir}/v{pgvectorVersion}.tar.gz"
+  let srcDir := s!"{tmpDir}/pgvector-{pgvectorVersion}"
+  IO.FS.createDirAll (System.FilePath.mk tmpDir)
+  try
+    let url := s!"https://github.com/pgvector/pgvector/archive/refs/tags/v{pgvectorVersion}.tar.gz"
+    discard <| liftE (runCmd "curl" #["-fsSL", "--retry", "2", "-o", tarPath, url])
+    let bytes ← IO.FS.readBinFile (System.FilePath.mk tarPath)
+    let actualSha := Qed.Proto.encodeHex (← Prim.sha256 bytes)
+    if actualSha != pgvectorSha256 then
+      throw s!"SHA-256 mismatch for pgvector v{pgvectorVersion}: expected {pgvectorSha256}, got {actualSha}"
+    discard <| liftE (runCmd "tar" #["-xzf", tarPath, "-C", tmpDir])
+    discard <| liftE (runCmd "make" #["-C", srcDir, s!"PG_CONFIG={pgConfig}", "OPTFLAGS=", "-j4"])
+    discard <| liftE (runCmd "make" #["-C", srcDir, s!"PG_CONFIG={pgConfig}", "OPTFLAGS=", "install"])
+    ensureControlTrusted controlPath
+    pgvectorEnsuredRef.set true
   finally
     try IO.FS.removeDirAll (System.FilePath.mk tmpDir) catch _ => pure ()
 

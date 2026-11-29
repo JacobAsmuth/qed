@@ -70,19 +70,27 @@ private def dbPolicyExItem : Parser :=
   node `Qed.Server.Db.polExKv (withPosition (atomic ((identEq `user <|> identEq `role <|> identEq `session <|> identEq `principal <|> identEq `ctx <|> identEq `row <|> identEq `old) >> "=") >> dbExpr)) <|>
   node `Qed.Server.Db.polExSnap (withPosition (atomic (identEq `snap >> ident >> "=") >> dbExpr))
 
+private def dbIndexMethod : Parser :=
+  node `Qed.Server.Db.idxMethod (ident >> optional (checkNoWsBefore "" >> "(" >> ident >> ")"))
+
 @[dbTableClause_parser] def dbTableClauseP : Parser := opaqueP (
   dbNode `Qed.Server.Db.tblColReadPolicy (atomic (identEq `policy >> identEq `read >> checkNoWsBefore "" >> "(") >>
     sepBy1 ident "," >> ")" >> optional (symbol "by" >> sepBy1 ident ",") >> kw "requires" >> sepBy1 dbExpr ",") <|>
   dbNode `Qed.Server.Db.tblPolicy (atomic (identEq `policy) >> sepBy1 dbPolicyOp "," >> kw "requires" >> sepBy1 dbExpr ",") <|>
   dbNode `Qed.Server.Db.tblTransInv (atomic (identEq `invariant >> ident >> ":" >> identEq `transition) >> categoryParser `qedExpr 90 >> ":" >> sepBy1 dbTransEdge ",") <|>
   dbNode `Qed.Server.Db.tblInv (atomic (identEq `invariant >> ident >> ":") >> notFollowedBy (identEq `transition) "transition" >> sepBy1 dbExpr ",") <|>
-  dbNode `Qed.Server.Db.tblIndex (atomic (identEq `index) >> "(" >> sepBy1 ident "," >> ")") <|>
+  dbNode `Qed.Server.Db.tblPrimaryKey (atomic (identEq `primary_key >> "(") >> sepBy1 ident "," >> ")") <|>
+  dbNode `Qed.Server.Db.tblUnique (atomic (identEq `unique >> "(") >> sepBy1 dbExpr "," >> ")" >>
+    optional (checkLineEq >> symbol "where" >> sepBy1 dbExpr ",")) <|>
+  dbNode `Qed.Server.Db.tblIndex (atomic (identEq `index >> "(") >> sepBy1 dbExpr "," >> ")" >>
+    optional (checkLineEq >> notFollowedBy (symbol "where") "where" >> dbIndexMethod) >>
+    optional (checkLineEq >> symbol "where" >> sepBy1 dbExpr ",")) <|>
   dbNode `Qed.Server.Db.tblTransEx (atomic ((symbol "example" <|> identEq `rejects) >> identEq `transition >> ident >> ":") >>
     categoryParser `qedExpr 55 >> "->" >> (sepBy1 (atomic dbAssignItem) "," <|> dbExpr)) <|>
   dbNode `Qed.Server.Db.tblPolEx (atomic ((symbol "example" <|> identEq `rejects) >> dbPolicyOp >> ident >> ":") >>
     checkColGt "expected indented policy example clauses" >> many1Indent dbPolicyExItem) <|>
   dbNode `Qed.Server.Db.tblRowEx (atomic ((symbol "example" <|> identEq `rejects) >> ident) >> optional (symbol "from" >> ident) >> ":" >> sepBy1 dbAssignItem ",") <|>
-  dbNode `Qed.Server.Db.tblCol (notFollowedBy (identEq `policy <|> identEq `index <|> identEq `invariant <|> symbol "example" <|> identEq `rejects) "column" >>
+  dbNode `Qed.Server.Db.tblCol (notFollowedBy (identEq `policy <|> identEq `index <|> atomic (identEq `primary_key >> "(") <|> atomic (identEq `unique >> "(") <|> identEq `invariant <|> symbol "example" <|> identEq `rejects) "column" >>
     ident >> ":" >> (dbEncColTy <|> categoryParser `qedType 91) >> many (checkLineEq >> dbColMod) >> optional (checkLineEq >> symbol "where" >> sepBy1 dbExpr ",")))
 
 private def dbManagedSubClause : Parser :=
@@ -125,6 +133,7 @@ private structure ParsedCol where
   enumVariants? : Option (Array String) := none
   encKey? : Option DbEncKeyInfo := none
   whereExprs : Array Lean.Syntax
+deriving Inhabited
 
 private structure ParsedColReadPolicy where
   cols   : Array Lean.Ident
@@ -137,6 +146,14 @@ private structure ParsedDbFn where
   name    : String
   params  : Array (Lean.Ident × String × Lean.Term)
   bodyStx : Lean.Syntax
+
+private structure ParsedIndex where
+  ref        : Lean.Syntax
+  exprStxs   : Array Lean.Syntax
+  isUnique   : Bool := false
+  method?    : Option (Lean.Ident × Option Lean.Ident) := none
+  whereExprs : Array Lean.Syntax := #[]
+deriving Inhabited
 
 private structure ParsedTable where
   ident : Lean.Ident
@@ -157,7 +174,8 @@ private structure ParsedTable where
   examples : Array Lean.Syntax := #[]
   otherExs : Array Lean.Syntax := #[]
   transChains : Array (Lean.Syntax × Array (Array Lean.Syntax)) := #[]
-  indexes : Array (Array Lean.Ident) := #[]
+  tablePrimaryKey : Array Lean.Ident := #[]
+  indexes : Array ParsedIndex := #[]
 
 section DbElabImpl
 open Lean Elab Command
@@ -184,14 +202,29 @@ private partial def unwrapFieldTypeName (e : Expr) : MetaM Name := do
   let e' ← Meta.whnf e
   if e'.isAppOfArity ``Qed.Field 2 then unwrapFieldTypeName e'.getAppArgs[0]! else pure (e'.constName?.getD .anonymous)
 
+private def inferScalarSqlType (base : Name) (vectorDim? : Option Nat) : SqlColType × Bool × Bool :=
+  match base, vectorDim? with
+  | `Qed.Vector, some d => (.vector d, false, false)
+  | `Nat, _ => (.int, true, false)
+  | `Int, _ => (.int, false, false)
+  | `Bool, _ => (.bool, false, false)
+  | `Float, _ => (.float, false, false)
+  | `Bytes, _ | `ByteArray, _ => (.bytes, false, true)
+  | `Timestamp, _ | `Qed.Timestamp, _ => (.timestamptz, false, false)
+  | `Uuid, _ | `Qed.Uuid, _ => (.uuid, false, false)
+  | `Json, _ | `Qed.Json, _ => (.jsonb, false, false)
+  | _, _ => (.text, false, false)
+
 private def inferSqlColType (pty : LoweredQedType) : CommandElabM (SqlColType × Bool × Bool × Bool) := do
+  let isArr := pty.mods.any (· == .array)
+  if isArr then
+    let (elemTy, _, _) := inferScalarSqlType pty.baseName pty.vectorDim?
+    return (.array elemTy, pty.isOption, false, false)
   let mut base := pty.baseName
-  if !#[`Nat, `Int, `Bool, `Bytes, `ByteArray, `String, `Date].contains base then
+  if !#[`Nat, `Int, `Bool, `Float, `Bytes, `ByteArray, `String, `Date, `Timestamp, `Qed.Timestamp, `Uuid, `Qed.Uuid, `Json, `Qed.Json, `Qed.Vector].contains base then
     if let some r ← liftTermElabM (try pure (some (← unwrapFieldTypeName (← Term.elabType (pty.innerOpt?.getD pty.term)))) catch _ => pure none) then base := r
-  match base with
-  | `Nat => pure (.int, pty.isOption, true, false) | `Int => pure (.int, pty.isOption, false, false)
-  | `Bool => pure (.bool, pty.isOption, false, false) | `Bytes | `ByteArray => pure (.bytes, pty.isOption, false, true)
-  | _ => pure (.text, pty.isOption, false, false)
+  let (sqlTy, isN, isB) := inferScalarSqlType base pty.vectorDim?
+  pure (sqlTy, pty.isOption, isN, isB)
 
 private def exprHasAnyIn (stx : Syntax) : Bool := stxAny (·.getKind == ``qedAnyIn) stx
 
@@ -330,7 +363,7 @@ private partial def renderSqlPredCore? (rc : RlsRenderCtx) (stx : Syntax) : Opti
     let callArgs := (stx.getArg 2).getSepArgs
     if rc.triggerMode && extractDottedChain? (stx.getArg 0) == some ["old"] && callArgs.size == 1 && callArgs[0]!.getKind == ``qedCallArgPos then
       renderSqlPredCore? { rc with inOld := true } (callArgs[0]!.getArg 0)
-    else if let some inner := if rc.forRls then extractSomeCall? stx else none then
+    else if let some inner := extractSomeCall? stx then
       recR inner
     else if let some lit := if rc.forRls then renderPrincipalCallLit? stx else none then
       some (lit, #[])
@@ -411,6 +444,10 @@ private partial def renderSqlPredCore? (rc : RlsRenderCtx) (stx : Syntax) : Opti
     let (s1, r1) ← recR (stx.getArg 0)
     let (s2, r2) ← recR (stx.getArg 2)
     return ("(" ++ s1 ++ (if k == ``qedAnd then " AND " else " OR ") ++ s2 ++ ")", mergeUnique r1 r2)
+  else if k == ``qedCoalesce then do
+    let (s1, r1) ← recR (stx.getArg 0)
+    let (s2, r2) ← recR (stx.getArg 2)
+    return ("COALESCE(" ++ s1 ++ ", " ++ s2 ++ ")", mergeUnique r1 r2)
   else if k == ``qedNot then
     (recR (stx.getArg 1)).map fun (s, r) => ("(NOT " ++ s ++ ")", r)
   else if k == ``qedCmp then do
@@ -422,11 +459,11 @@ private partial def renderSqlPredCore? (rc : RlsRenderCtx) (stx : Syntax) : Opti
           if h : i < links.size then do
             let lk := links[i]; let opStr := cmpOpKind (lk.getArg 0); let rhs := lk.getArg 1
             let (part, pRefs) ←
-              if rc.forRls && (opStr == "==" || opStr == "!=") && (isNoneIdent? rhs || isNoneIdent? lhs) then do
+              if (opStr == "==" || opStr == "!=") && (isNoneIdent? rhs || isNoneIdent? lhs) then do
                 let target := if isNoneIdent? rhs then lhs else rhs
                 let (eSql, eRefs) ← recR target
                 let sql :=
-                  if isUserIdSql eSql then
+                  if rc.forRls && isUserIdSql eSql then
                     if opStr == "!=" then s!"({eSql} IS NOT NULL AND {eSql} <> '')" else s!"({eSql} IS NULL OR {eSql} = '')"
                   else if opStr == "!=" then s!"({eSql} IS NOT NULL)" else s!"({eSql} IS NULL)"
                 pure (sql, eRefs)
@@ -579,7 +616,26 @@ private def renderEncryptedCheckSql (colName : String) (isBytes : Bool) (whereEx
       return { t with transChains := t.transChains.push (sc.getArg 4, chains) }
   | `Qed.Server.Db.tblInv =>
       return { t with rawNamedInvs := t.rawNamedInvs.push (⟨sc.getArg 1⟩, (sc.getArg 3).getSepArgs) }
-  | `Qed.Server.Db.tblIndex => return { t with indexes := t.indexes.push ((sc.getArg 2).getSepArgs.map fun s => (⟨s⟩ : Ident)) }
+  | `Qed.Server.Db.tblPrimaryKey =>
+      if !t.tablePrimaryKey.isEmpty then mkDbErr sc s!"duplicate `primary_key (...)` in `table {t.tableName}`"
+      return { t with tablePrimaryKey := (sc.getArg 2).getSepArgs.map fun s => (⟨s⟩ : Ident) }
+  | `Qed.Server.Db.tblUnique =>
+      let wOpt := sc.getArg 4
+      let ws := if wOpt.getNumArgs == 2 then (wOpt.getArg 1).getSepArgs else #[]
+      return { t with indexes := t.indexes.push { ref := sc, exprStxs := (sc.getArg 2).getSepArgs, isUnique := true, whereExprs := ws } }
+  | `Qed.Server.Db.tblIndex =>
+      let mOpt := sc.getArg 4
+      let meth? : Option (Ident × Option Ident) :=
+        if mOpt.getNumArgs == 1 then
+          let mn := mOpt.getArg 0
+          let mId : Ident := ⟨mn.getArg 0⟩
+          let argOpt := mn.getArg 1
+          let argId? : Option Ident := if argOpt.getNumArgs == 3 then some ⟨argOpt.getArg 1⟩ else none
+          some (mId, argId?)
+        else none
+      let wOpt := sc.getArg 5
+      let ws := if wOpt.getNumArgs == 2 then (wOpt.getArg 1).getSepArgs else #[]
+      return { t with indexes := t.indexes.push { ref := sc, exprStxs := (sc.getArg 2).getSepArgs, isUnique := false, method? := meth?, whereExprs := ws } }
   | `Qed.Server.Db.tblRowEx => return if (sc.getArg 0).isIdent then { t with otherExs := t.otherExs.push sc } else { t with examples := t.examples.push sc }
   | `Qed.Server.Db.tblTransEx | `Qed.Server.Db.tblPolEx => return { t with otherExs := t.otherExs.push sc }
   | _ => mkDbErr sc s!"unexpected clause in `table {t.tableName}`"
@@ -590,6 +646,23 @@ private def renderEncryptedCheckSql (colName : String) (isBytes : Bool) (whereEx
   if existing.any (·.tableName == tName) then mkDbErr tIdent s!"duplicate `table {tName}` in `database {dbName}`"
   let t0 ← Lang.foldlCmd (c.getArg 3).getArgs { ident := tIdent, tableName := tName } (applyTableSubClause qctx)
   if t0.cols.isEmpty then mkDbErr tIdent s!"`table {tName}` must declare at least one column"
+  let inlinePks := t0.cols.filter (·.isPrimaryKey)
+  let t0 ← if !t0.tablePrimaryKey.isEmpty then do
+      if !inlinePks.isEmpty then
+        mkDbErr t0.tablePrimaryKey[0]! s!"`table {tName}` cannot combine column-level `primary_key` with table-level `primary_key (...)`"
+      let pkNames ← Lang.foldlCmd t0.tablePrimaryKey (#[] : Array String) fun seen pkId => do
+        let cn := pkId.getId.eraseMacroScopes.toString
+        let some col := t0.cols.find? (·.colName == cn)
+          | mkDbErr pkId s!"`primary_key` on `table {tName}` references unknown column `{cn}`"
+        if seen.contains cn then mkDbErr pkId s!"duplicate column `{cn}` in `primary_key (...)` on `table {tName}`"
+        if col.isNullable then mkDbErr pkId s!"nullable column `{tName}.{cn}` cannot be part of `primary_key (...)`"
+        if col.encKey?.isSome then mkDbErr pkId s!"encrypted column `{tName}.{cn}` cannot be part of `primary_key (...)`"
+        return seen.push cn
+      pure { t0 with cols := t0.cols.map fun col => if pkNames.contains col.colName then { col with isPrimaryKey := true } else col }
+    else do
+      if inlinePks.size > 1 then
+        mkDbErr inlinePks[1]!.ident s!"`table {tName}` declares multiple column-level `primary_key` modifiers; use table-level `primary_key ({String.intercalate ", " (inlinePks.toList.map (·.colName))})` instead"
+      pure t0
   let rowNames := (t0.cols.map (·.colName)).push "row"
   let metaNames : Array String := #["metaColNames", "policies"]
   let t := t0.rawNamedInvs.foldl (init := t0) fun acc (invId, exprs) =>
@@ -602,14 +675,20 @@ private def renderEncryptedCheckSql (colName : String) (isBytes : Bool) (whereEx
 
 private def optSqlStr (ps : Array String) : Term := quote (if ps.isEmpty then none else some (String.intercalate " AND " ps.toList))
 
-private def mkSqlColTypeTerm : SqlColType → Term
-  | .text => mkCIdent `Qed.Server.Db.SqlColType.text
-  | .int => mkCIdent `Qed.Server.Db.SqlColType.int
-  | .bool => mkCIdent `Qed.Server.Db.SqlColType.bool
-  | .bytes => mkCIdent `Qed.Server.Db.SqlColType.bytes
+private def mkSqlColTypeTermPure : SqlColType → PureQuotM Term
+  | .text => pure (mkCIdent `Qed.Server.Db.SqlColType.text)
+  | .int => pure (mkCIdent `Qed.Server.Db.SqlColType.int)
+  | .bool => pure (mkCIdent `Qed.Server.Db.SqlColType.bool)
+  | .bytes => pure (mkCIdent `Qed.Server.Db.SqlColType.bytes)
+  | .float => pure (mkCIdent `Qed.Server.Db.SqlColType.float)
+  | .timestamptz => pure (mkCIdent `Qed.Server.Db.SqlColType.timestamptz)
+  | .uuid => pure (mkCIdent `Qed.Server.Db.SqlColType.uuid)
+  | .jsonb => pure (mkCIdent `Qed.Server.Db.SqlColType.jsonb)
+  | .array e => do mkAppC `Qed.Server.Db.SqlColType.array #[← mkSqlColTypeTermPure e]
+  | .vector n => mkAppC `Qed.Server.Db.SqlColType.vector #[Syntax.mkNumLit (toString n)]
 
 @[noinline] private def mkColSchemaTermPure (tableName : String) (colNames : Array String) (col : ParsedCol) : PureQuotM Term := do
-  let cTyT := mkSqlColTypeTerm col.sqlColType
+  let cTyT ← mkSqlColTypeTermPure col.sqlColType
   let refT ← match col.refs? with
     | some (rt, rc) => mkOptTerm (some (← mkPairTerm (← mkSqlIdentTermPure rt.getId.eraseMacroScopes.toString) (← mkSqlIdentTermPure rc.getId.eraseMacroScopes.toString)))
     | none => pure (mkCIdent `Option.none)
@@ -646,8 +725,120 @@ private def renderRlsOpSql (rc : RlsRenderCtx) (opLabel : String) (es : Array Sy
           "PostgreSQL RLS fails closed (no silent `TRUE` fallback). Use SQL-renderable comparisons, `and`/`or`/`not`, `in`/`not in`, arithmetic (`+`, `-`, `*`), `.length`, `.toLower()`/`.toUpper()`, `.startsWith(...)`/`.contains(...)`/`.ilike(...)`, `ctx.userId`, `ctx.principal`, `ctx.claim(...)`, `ctx.hasClaim(...)`, `ctx.isAuthenticated`, `ctx.emailVerified`, or `any ... in ...:` / `database` `fn` helpers."
   return (String.intercalate " AND " ps.toList, refs)
 
+private def exprMentionsCol (colName : String) (stx : Syntax) : Bool :=
+  stxAny (fun s =>
+    match extractDottedChain? s with
+    | some ("row" :: c :: _) => c == colName
+    | some (c :: _) => c == colName
+    | _ => false) stx
+
+private def parseIndexMethod (tName : String) (isUnique : Bool) (exprCount : Nat)
+    (meth? : Option (Ident × Option Ident)) : CommandElabM IndexMethod := do
+  let some (mId, arg?) := meth? | return .btree
+  let mName := mId.getId.eraseMacroScopes.toString
+  let parseVecOp (kind : String) : CommandElabM String := do
+    if isUnique then mkDbErr mId s!"`{kind}` index on `table {tName}` cannot be `unique`"
+    if exprCount != 1 then mkDbErr mId s!"`{kind}` index on `table {tName}` must index a single vector column"
+    match arg? with
+    | none => pure "vector_cosine_ops"
+    | some aId => match aId.getId.eraseMacroScopes.toString with
+        | "cosine" => pure "vector_cosine_ops"
+        | "l2" => pure "vector_l2_ops"
+        | "ip" => pure "vector_ip_ops"
+        | other => mkDbErr aId s!"unknown `{kind}` distance metric `{other}` (expected `cosine`, `l2`, or `ip`)"
+  match mName with
+  | "btree" =>
+      if let some aId := arg? then mkDbErr aId s!"`btree` index does not accept a parameter `{aId.getId}`"
+      return .btree
+  | "gin" =>
+      if isUnique then mkDbErr mId s!"`gin` index on `table {tName}` cannot be `unique`"
+      if let some aId := arg? then mkDbErr aId s!"`gin` index does not accept a parameter `{aId.getId}`"
+      return .gin
+  | "trgm" =>
+      if isUnique then mkDbErr mId s!"`trgm` index on `table {tName}` cannot be `unique`"
+      if let some aId := arg? then mkDbErr aId s!"`trgm` index does not accept a parameter `{aId.getId}`"
+      return .trgm
+  | "search" =>
+      if isUnique then mkDbErr mId s!"`search` index on `table {tName}` cannot be `unique`"
+      let lang ← match arg? with
+        | none => pure "english"
+        | some aId =>
+            let l := aId.getId.eraseMacroScopes.toString
+            unless isSafeSqlIdent l do mkDbErr aId s!"invalid full-text search configuration `{l}`"
+            pure l
+      return .search lang
+  | "hnsw" => return .hnsw (← parseVecOp "hnsw")
+  | "ivfflat" => return .ivfflat (← parseVecOp "ivfflat")
+  | other => mkDbErr mId s!"unknown index method `{other}` on `table {tName}` (expected `btree`, `gin`, `trgm`, `search`, `hnsw`, or `ivfflat`)"
+
+@[noinline] private def resolveTableIndex (t : ParsedTable) (idx : ParsedIndex) :
+    CommandElabM (IndexSchema × Option (Array String)) := do
+  let colNames := t.cols.map (·.colName)
+  let encCols := (t.cols.filter (·.encKey?.isSome)).map (·.colName)
+  let rc : RlsRenderCtx := { tblName := t.tableName, colNames, forRls := false }
+  let label := if idx.isUnique then "unique" else "index"
+  let method ← parseIndexMethod t.tableName idx.isUnique idx.exprStxs.size idx.method?
+  let checkNoEnc (e : Syntax) : CommandElabM Unit := do
+    if exprHasAnyIn e then mkDbErr e s!"`{label}` on `table {t.tableName}` cannot contain cross-table `any ... in ...:` subqueries"
+    if Qed.Server.exprCallsOld e then mkDbErr e s!"`{label}` on `table {t.tableName}` cannot reference `old(...)`"
+    for ec in encCols do
+      if exprMentionsCol ec e then
+        mkDbErr e s!"cannot index encrypted column `{t.tableName}.{ec}` (AES-256-GCM uses randomized nonces)"
+  let (exprSqls, pureCols?, _) ← Lang.foldlCmd idx.exprStxs ((#[] : Array String), some (#[] : Array String), (#[] : Array String)) fun (es, pc?, seen) e => do
+    checkNoEnc e
+    let u := unwrapParens1 e
+    let bareCol? := match extractDottedChain? u with
+      | some [cn] => if colNames.contains cn then some cn else none
+      | _ => none
+    if u.getKind == ``qedIdent && bareCol?.isNone then
+      let nm := (u.getArg 0).getId.eraseMacroScopes.toString
+      mkDbErr e s!"{label} on `table {t.tableName}` references unknown column `{nm}`"
+    let some (sql, _) := renderSqlPredCore? rc e
+      | mkDbErr e s!"unsupported expression `{e.prettyPrint}` in `{label}` on `table {t.tableName}`"
+    let (pc'?, seen') ← match bareCol?, pc? with
+      | some cn, some pcs =>
+          if seen.contains cn then mkDbErr e s!"duplicate column `{cn}` in `{label}` on `table {t.tableName}`"
+          if method matches .search _ || method matches .trgm then
+            if let some c := t.cols.find? (·.colName == cn) then
+              unless c.sqlColType == .text do
+                let mLbl := if method matches .trgm then "trgm" else "search"
+                mkDbErr e s!"`{mLbl}` index column `{t.tableName}.{cn}` must be a text (`String`) column"
+          if method matches .hnsw _ || method matches .ivfflat _ then
+            if let some c := t.cols.find? (·.colName == cn) then
+              unless c.sqlColType matches .vector _ do
+                let mLbl := if method matches .hnsw _ then "hnsw" else "ivfflat"
+                mkDbErr e s!"`{mLbl}` index column `{t.tableName}.{cn}` must be a `Vector(N)` column"
+          pure (some (pcs.push cn), seen.push cn)
+      | _, _ => pure (none, seen)
+    return (es.push sql, pc'?, seen')
+  let whereSqls ← Lang.mapCmd idx.whereExprs fun we => do
+    checkNoEnc we
+    let some (sql, _) := renderSqlPredCore? rc we
+      | mkDbErr we s!"unsupported `where` predicate `{we.prettyPrint}` in `{label}` on `table {t.tableName}`"
+    return sql
+  let whereSql? := if whereSqls.isEmpty then none else some (String.intercalate " AND " whereSqls.toList)
+  let pureIdents : List SqlIdent := match pureCols? with
+    | some pcs => pcs.toList.filterMap fun cn => if h : isSafeSqlIdent cn then some ⟨cn, h⟩ else none
+    | none => []
+  let uniqSet? := if idx.isUnique && whereSql?.isNone then pureCols? else none
+  return ({ exprs := exprSqls.toList, isUnique := idx.isUnique, method, whereSql?, pureCols := pureIdents }, uniqSet?)
+
+@[noinline] private def mkIndexMethodTermPure : IndexMethod → PureQuotM Term
+  | .btree => pure (mkCIdent `Qed.Server.Db.IndexMethod.btree)
+  | .gin => pure (mkCIdent `Qed.Server.Db.IndexMethod.gin)
+  | .trgm => pure (mkCIdent `Qed.Server.Db.IndexMethod.trgm)
+  | .search lang => mkAppC `Qed.Server.Db.IndexMethod.search #[Syntax.mkStrLit lang]
+  | .hnsw op => mkAppC `Qed.Server.Db.IndexMethod.hnsw #[Syntax.mkStrLit op]
+  | .ivfflat op => mkAppC `Qed.Server.Db.IndexMethod.ivfflat #[Syntax.mkStrLit op]
+
+@[noinline] private def mkIndexSchemaTermPure (idx : IndexSchema) : PureQuotM Term := do
+  let exprTs ← mkListTerm (idx.exprs.toArray.map fun s => (Syntax.mkStrLit s : Term))
+  let mT ← mkIndexMethodTermPure idx.method
+  let pcTs ← mkListTerm (← Lang.mapPQ idx.pureCols.toArray fun c => mkSqlIdentTermPure c.raw)
+  mkAppC `Qed.Server.Db.IndexSchema.mk #[exprTs, quote idx.isUnique, mT, quote idx.whereSql?, pcTs]
+
 @[noinline] private def mkTableSchemaCmd (qctx : PureQuotCtx) (t : ParsedTable) (tables : Array ParsedTable)
-    (rowTypeName : Name) (colNames : Array String)
+    (rowTypeName : Name) (colNames : Array String) (resolvedIdxs : Array IndexSchema)
     (readPolsRls insertPolsRls updatePolsRls deletePolsRls countPolsRls readMetaPolsRls : Array Syntax)
     (colReadPolsRls : Array (Array Syntax)) (updTwoState : Bool) :
     CommandElabM (TSyntax `command × Term × TableRlsGraphNode) := do
@@ -685,9 +876,11 @@ private def renderRlsOpSql (rc : RlsRenderCtx) (opLabel : String) (es : Array Sy
     else (String.intercalate " OR " (readBranches.toList.map fun b => "(" ++ b ++ ")"), readRefs)
   let (cmd, schemaId) := qctx.runPure do
     let colSchemaTerms ← Lang.mapPQ t.cols (mkColSchemaTermPure t.tableName colNames)
-    let idxTerms ← Lang.mapPQ t.indexes fun idxs => do mkListTerm (← Lang.mapPQ idxs fun ic => mkSqlIdentTermPure ic.getId.eraseMacroScopes.toString)
+    let pkTerms ← Lang.mapPQ t.tablePrimaryKey fun pk => mkSqlIdentTermPure pk.getId.eraseMacroScopes.toString
+    let idxTerms ← Lang.mapPQ resolvedIdxs mkIndexSchemaTermPure
     let schemaId := mkIdentFrom t.ident (rowTypeName ++ `schema)
-    let schemaVal ← mkAppC `Qed.Server.Db.TableSchema.mk #[← mkSqlIdentTermPure t.tableName, ← mkListTerm colSchemaTerms, ← mkListTerm idxTerms,
+    let schemaVal ← mkAppC `Qed.Server.Db.TableSchema.mk #[← mkSqlIdentTermPure t.tableName, ← mkListTerm colSchemaTerms,
+      ← mkListTerm pkTerms, ← mkListTerm idxTerms,
       ← mkListTerm ((renderSqlPreds t.tableName colNames false #[] t.singleInvs).map quote),
       quote (some rlsRead), quote (some rlsIns), quote (some rlsUpd), quote (some rlsDel), quote rlsUpdTrg?]
     return (← `(command| def $schemaId : Qed.Server.Db.TableSchema := $schemaVal), schemaId)
@@ -772,29 +965,32 @@ private def findReadPathAux (byName : Std.HashMap String TableRlsGraphNode) (cur
               s!"Under `FORCE ROW LEVEL SECURITY`, `EXISTS (SELECT 1 FROM \"{u}\" ...)` will always evaluate to `FALSE` on PostgreSQL.\n" ++
               s!"Add `policy read requires ...` on `table {u}` (for example `some(row.userId) == ctx.userId` for a leaf table)."
 
-@[noinline] private def checkColInstances (fTys : Array Term) (initRepr : Bool) : TermElabM (Bool × Bool) :=
-  let rec go : Nat → Bool → Bool → TermElabM (Bool × Bool)
-    | 0, hI, hR => pure (hI, hR)
-    | r + 1, hI, hR => do
-        if !hI && !hR then return (false, false)
+@[noinline] private def checkColInstances (fTys : Array Term) (initRepr : Bool) : TermElabM (Bool × Bool × Bool × Bool) :=
+  let rec go : Nat → Bool → Bool → Bool → Bool → TermElabM (Bool × Bool × Bool × Bool)
+    | 0, hD, hI, hR, hLP => pure (hD, hI, hR, hLP)
+    | r + 1, hD, hI, hR, hLP => do
+        if !hD && !hI && !hR && !hLP then return (false, false, false, false)
         let i := fTys.size - (r + 1)
         if h : i < fTys.size then
           let ty ← Term.elabType fTys[i].raw
+          let hD' ← if hD then pure ((← Meta.trySynthInstance (← Meta.mkAppM ``DecidableEq #[ty])) matches .some _) else pure false
           let hI' ← if hI then pure ((← Meta.trySynthInstance (← Meta.mkAppM ``Inhabited #[ty])) matches .some _) else pure false
           let hR' ← if hR then pure ((← Meta.trySynthInstance (← Meta.mkAppM ``Repr #[ty])) matches .some _) else pure false
-          go r hI' hR'
-        else pure (hI, hR)
-  go fTys.size true initRepr
+          let hLP' ← if hLP then pure ((← Meta.trySynthInstance (← Meta.mkAppM ``Qed.LawfulProto #[ty])) matches .some _) else pure false
+          go r hD' hI' hR' hLP'
+        else pure (hD, hI, hR, hLP)
+  go fTys.size true true initRepr true
 
 @[noinline] private def elabRowStructAndCodecs (tyId : Ident) (cols : Array ParsedCol) : CommandElabM Unit := do
   let (fIds, fTys) := (cols.map (·.ident), cols.map (·.tyTerm))
-  let (allInhab, allRepr) ← liftTermElabM (checkColInstances fTys (!cols.any (·.isBytes)))
-  let derives := #[mkIdent `DecidableEq] ++ (if allInhab then #[mkIdent `Inhabited] else #[]) ++ (if allRepr then #[mkIdent `Repr] else #[])
+  let (allDecEq, allInhab, allRepr, allLawfulProto) ← liftTermElabM (checkColInstances fTys (!cols.any (·.isBytes)))
+  let eqDerive := if allDecEq then #[mkIdent `DecidableEq] else #[mkIdent `BEq]
+  let derives := eqDerive ++ (if allInhab then #[mkIdent `Inhabited] else #[]) ++ (if allRepr then #[mkIdent `Repr] else #[])
   let specs : Array Qed.StructFieldSpec := cols.map fun c => { ident := c.ident, wireKey := c.colName, valTy := c.tyTerm }
   Lang.elabPureCmds do
     let sCmd ← `(command| structure $tyId where $[$fIds:ident : $fTys:term]* deriving $[$derives:ident],*)
     return #[sCmd] ++ (← Qed.mkStructJsonCmdsPure tyId specs { emitNamedDefs := false }) ++
-      (← Qed.mkStructProtoCmdsPure tyId specs { emitBytesCodec := false, emitLawful := true })
+      (← Qed.mkStructProtoCmdsPure tyId specs { emitBytesCodec := false, emitLawful := allLawfulProto })
 
 @[noinline] private def mkDecodeRowCmdPure (decFnId tyId : Ident) (cols : Array ParsedCol) : PureQuotM (TSyntax `command) := do
   let valsVar := mkIdent `_vals; let fIds := cols.map (·.ident); let fVals := fIds
@@ -926,17 +1122,30 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
       ← `(command| def $(mkSub (Name.mkSimple s!"ColReadPolicy_{idx}_byCols")) : List String := $(← mkListTerm (byCols.map fun s => (Syntax.mkStrLit s : Term))))]
     return (acc.push { policyConst := tblFull ++ suf, cols, byCols, hasCross := isC, label := lbl }, expAcc.push expEs)
   let updTwoState := polRes[2]!.2.2.2.1
-  let (schemaCmd, schemaTerm, gNode) ← mkTableSchemaCmd qctx t tables rowTypeName colNames
+  let (resolvedIdxs, compositeUniques) ← Lang.foldlCmd t.indexes (#[], #[]) fun (idxs, uqs) idx => do
+    let (sch, uq?) ← resolveTableIndex t idx
+    return (idxs.push sch, uq?.elim uqs uqs.push)
+  let (schemaCmd, schemaTerm, gNode) ← mkTableSchemaCmd qctx t tables rowTypeName colNames resolvedIdxs
     polRes[0]!.2.2.2.2 polRes[1]!.2.2.2.2 polRes[2]!.2.2.2.2 polRes[3]!.2.2.2.2
     countPolsExp readMetaPolsExp colReadPolsExp updTwoState
   elabCommand schemaCmd
-  let colInfos : Array DbColumnInfo := t.cols.map fun c => {
-    name := c.colName, isPrimaryKey := c.isPrimaryKey, isImmutable := c.isImmutable, isUnique := c.isUnique,
-    isNullable := c.isNullable, isNat := c.isNat, isInt := c.sqlColType == .int && !c.isNat,
-    isBool := c.sqlColType == .bool, isBytes := c.sqlColType == .bytes,
-    refs? := c.refs?.map fun (rt, rc) => (rt.getId.eraseMacroScopes.toString, rc.getId.eraseMacroScopes.toString), encKey? := c.encKey? }
+  let colInfos : Array DbColumnInfo := t.cols.map fun c =>
+    let arrElem := match c.sqlColType with | .array e => e.render | _ => ""
+    let vecDim? := match c.sqlColType with | .vector d => some d | _ => none
+    { name := c.colName, isPrimaryKey := c.isPrimaryKey, isImmutable := c.isImmutable, isUnique := c.isUnique,
+      isNullable := c.isNullable, isNat := c.isNat, isInt := c.sqlColType == .int && !c.isNat,
+      isBool := c.sqlColType == .bool, isBytes := c.sqlColType == .bytes,
+      isFloat := c.sqlColType == .float, isTimestamp := c.sqlColType == .timestamptz,
+      isUuid := c.sqlColType == .uuid, isJson := c.sqlColType == .jsonb,
+      isArray := c.sqlColType matches .array _, arrayElemType := arrElem, vectorDim? := vecDim?,
+      refs? := c.refs?.map fun (rt, rc) => (rt.getId.eraseMacroScopes.toString, rc.getId.eraseMacroScopes.toString), encKey? := c.encKey? }
+  let primaryKeyCols : Array String :=
+    if !t.tablePrimaryKey.isEmpty then t.tablePrimaryKey.map (·.getId.eraseMacroScopes.toString)
+    else (t.cols.filter (·.isPrimaryKey)).map (·.colName)
+  let singleUniques : Array (Array String) := (t.cols.filter (·.isUnique)).map fun c => #[c.colName]
   return ({
-    tableName := t.tableName, rowTypeConst := fullDbName ++ t.ident.getId, columns := colInfos, hasMeta,
+    tableName := t.tableName, rowTypeConst := fullDbName ++ t.ident.getId, columns := colInfos,
+    primaryKeyCols, uniqueKeySets := singleUniques ++ compositeUniques, hasMeta,
     hasReadPolicy := !t.readPols.isEmpty, hasInsertPolicy := !t.insertPols.isEmpty, hasUpdatePolicy := !t.updatePols.isEmpty, hasDeletePolicy := !t.deletePols.isEmpty,
     hasCrossReadPolicy := polRes[0]!.2.2.1, hasCrossInsertPolicy := polRes[1]!.2.2.1, hasCrossUpdatePolicy := polRes[2]!.2.2.1, hasCrossDeletePolicy := polRes[3]!.2.2.1,
     hasTransInv := !t.transInvs.isEmpty || !t.transChains.isEmpty,
@@ -1110,17 +1319,11 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
 
 @[noinline] private def validateDbTables (dbName : Name) (tables : Array ParsedTable) : CommandElabM Unit :=
   Lang.foldlCmd tables () fun _ t => do
-    let colNames := t.cols.map (·.colName)
     Lang.foldlCmd t.cols () fun _ col => do
       if let some (rtId, rcId) := col.refs? then
         let (rt, rc) := (rtId.getId.eraseMacroScopes.toString, rcId.getId.eraseMacroScopes.toString)
         let some targetTbl := tables.find? (·.tableName == rt) | mkDbErr rtId s!"table `{t.tableName}` column `{col.colName}` references unknown table `{rt}` in `database {dbName}`"
         unless targetTbl.cols.any (·.colName == rc) do mkDbErr rcId s!"table `{t.tableName}` column `{col.colName}` references unknown column `{rt}.{rc}`"
-    Lang.foldlCmd t.indexes () fun _ idxCols =>
-      Lang.foldlCmd idxCols () fun _ ic => do
-        let cn := ic.getId.eraseMacroScopes.toString
-        unless colNames.contains cn do mkDbErr ic s!"index on `table {t.tableName}` references unknown column `{cn}`"
-        if t.cols.any fun c => c.colName == cn && c.encKey?.isSome then mkDbErr ic s!"cannot index encrypted column `{t.tableName}.{cn}` (AES-256-GCM uses randomized nonces)"
 
 @[noinline] private def mkDbTailCmdsPure (dbIdent : Ident) (dbName fullDbName : Name) (dbShort : String)
     (tables : Array ParsedTable) (resolved : Qed.Cloud.EnvMap (Term × Qed.Cloud.DbEnvSpec))
@@ -1131,8 +1334,19 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
   let envEndpointsTerm ← mkOptTerm <| ← if hasExplicitEnv then
       some <$> mkAppC `Qed.Cloud.EnvMap.mk #[resolved.dev.1, resolved.preview.1, resolved.staging.1, resolved.prod.1]
     else pure none
+  let exts : Array String := tables.foldl (init := #[]) fun acc t =>
+    let acc1 := if t.cols.any (·.sqlColType matches .vector _) then pushUnique acc "vector" else acc
+    t.indexes.foldl (init := acc1) fun a idx =>
+      match idx.method? with
+      | some (mId, _) =>
+          match mId.getId.eraseMacroScopes.toString with
+          | "hnsw" | "ivfflat" => pushUnique a "vector"
+          | "trgm" => pushUnique a "pg_trgm"
+          | _ => a
+      | none => a
   let cfgVal ← mkAppC `Qed.Server.Db.DbConfig.mk #[Syntax.mkStrLit dbShort, resolved.prod.1, ← mkOptTerm devEp?, envEndpointsTerm,
-    quote isManaged, ← mkListTerm tableSchemaTerms, ← mkListTerm backfillTerms, quote false]
+    quote isManaged, ← mkListTerm tableSchemaTerms, ← mkListTerm backfillTerms, quote false,
+    ← mkListTerm (exts.map fun s => (Syntax.mkStrLit s : Term))]
   let tblMetaTerms ← Lang.mapPQ tables fun t => do
     let sub (leaf : Name) := mkIdentFrom t.ident (dbName ++ t.ident.getId ++ leaf)
     let (hasR, hasI, hasU, hasD) := (!t.readPols.isEmpty, !t.insertPols.isEmpty, !t.updatePols.isEmpty, !t.deletePols.isEmpty)
@@ -1143,7 +1357,7 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
     ← Lang.mkStrArrDefPure (mkDb `secrets) secrets,
     ← `(command| def $(mkDb `tables) : Array Qed.Server.Db.TableMetaInfo := #[$[$tblMetaTerms:term],*]),
     ← `(command| def $configId : Qed.Server.Db.DbConfig := $cfgVal),
-    ← `(command| def $(mkDb `ddl) : String := Qed.Server.Db.renderDatabaseDdl ($configId).tables),
+    ← `(command| def $(mkDb `ddl) : String := Qed.Server.Db.renderDatabaseExtensionsDdl ($configId).extensions ++ Qed.Server.Db.renderDatabaseDdl ($configId).tables),
     ← `(command| def $(mkDb `rlsDdl) : String := Qed.Server.Db.renderDatabaseRlsDdl ($configId).tables),
     ← `(command| @[noinline, nospecialize] def $ensureId {$mId:ident : Type → Type} [Monad $mId] [Qed.Server.MonadServer $mId] : $mId (Except Qed.Server.ApiError Unit) := Qed.Server.MonadServer.dbExecDdl $configId),
     ← `(command| instance $(mkDb `instSafeIOEnsureSchema):ident {_σ : Type} : Qed.Server.SafeIO (@$ensureId (Qed.Server.ThreadProg _σ) _ _) where noAtomic := Qed.Server.NoAtomic.io (.dbExecDdl $configId) _ .pure)]

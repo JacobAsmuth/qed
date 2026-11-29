@@ -435,9 +435,23 @@ private def runPgBackfills (url : String) (ssrfGuard : Bool) (backfills : List D
         | (.error e, cErr) => return ← abort cErr s!"backfill ENABLE RLS failed: {e}"
       finishPgTx cEn "COMMIT"
 
+initialize trgmEnsuredUrls : IO.Ref (Std.HashSet String) ← IO.mkRef {}
+
+private def ensurePgTrgmOnUrl (url : String) (ssrfGuard : Bool) : IO (Except ApiError Unit) := do
+  if (← trgmEnsuredUrls.get).contains url then return .ok ()
+  match ← mapApi (Db.PgWire.execDdl url "CREATE EXTENSION IF NOT EXISTS \"pg_trgm\";" ssrfGuard) with
+  | .ok () => trgmEnsuredUrls.modify (·.insert url); return .ok ()
+  | .error e => return .error e
+
 @[noinline] def migrateDatabase (cfg : Db.DbConfig) : IO (Except ApiError (List Db.MigrationStep)) := do
   if cfg.tables.isEmpty then return .ok []
   withResolvedDb cfg none fun tr => do
+    if !cfg.extensions.isEmpty then
+      if cfg.extensions.contains "vector" && (tr.url.contains "127.0.0.1" || tr.url.contains "localhost") then
+        if let .error e ← mapApi Db.PgWire.LocalPg.ensurePgvectorInstalled then return .error e
+      let extDdl := Db.renderDatabaseExtensionsDdl cfg.extensions
+      if !extDdl.isEmpty then
+        if let .error e ← mapApi (Db.PgWire.execDdl tr.url extDdl tr.ssrfGuard) then return .error e
     let allSteps ← match ← cfg.tables.foldlM (init := (Except.ok [] : Except String (List Db.MigrationStep))) fun acc tbl => match acc with
         | .error e => pure (.error e)
         | .ok steps => (·.map fun (ex, cols, idxs) => steps ++ Db.diffTableSchema cols idxs tbl ex) <$> introspectPgTable tr.url tr.ssrfGuard tbl.name.raw with
@@ -494,7 +508,9 @@ private def runNativeIo {α : Type} (act : IO α) : IO (Except ApiError α) :=
     (dbCache? : Option DbResolveCache := none) (ssrfGuard : Bool := true) : MonadServer IO where
   exec
     | .httpCall req => execNativeHttp gcpCache? ssrfGuard req
-    | .dbExec cfg q auth => withResolvedDb cfg dbCache? fun tr =>
+    | .dbExec cfg q auth => withResolvedDb cfg dbCache? fun tr => do
+        if q.usesTrgm then
+          if let .error e ← ensurePgTrgmOnUrl tr.url tr.ssrfGuard then return .error e
         let (sqlPg, pPg) := q.compile
         if cfg.isDynamicExternal then
           mapApi (Db.PgWire.execParameterized tr.url sqlPg pPg tr.ssrfGuard)

@@ -30,6 +30,16 @@ private def runMovedDbChecks (c : TestChecker) : IO Unit := do
       (DbChecks.RoadmapDb.config.backfills[0]?.map fun q => q.compile.1.contains "UPDATE \"projects\" SET \"note\" = $1 WHERE (\"note\" IS NULL)") == some true),
     ("[ddl] MultiTenantDb cross-table EXISTS RLS DDL",
       hasAll DbChecks.MultiTenantDb.rlsDdl ["EXISTS (SELECT 1 FROM \"app_members\" AS \"m\" WHERE", "\"apps\".\"id\"", "EXISTS (SELECT 1 FROM \"org_members\" AS \"om\" WHERE", "\"m\".\"role\" IN ('owner', 'admin')"]),
+    ("[ddl] CompositeIdxDb composite PK + partial/expression/unique/search DDL",
+      hasAll DbChecks.CompositeIdxDb.ddl [
+        "PRIMARY KEY (\"orgId\", \"userId\")",
+        "CREATE UNIQUE INDEX IF NOT EXISTS \"idx_memberships_0\" ON \"memberships\" (\"orgId\", \"slug\")",
+        "CREATE UNIQUE INDEX IF NOT EXISTS \"idx_memberships_1\" ON \"memberships\" (\"orgId\", LOWER(\"email\")) WHERE ((\"deletedAt\" IS NULL))",
+        "CREATE INDEX IF NOT EXISTS \"idx_memberships_2\" ON \"memberships\" (\"orgId\", \"role\") WHERE ((\"deletedAt\" IS NULL))",
+        "CREATE INDEX IF NOT EXISTS \"idx_memberships_3\" ON \"memberships\" (LOWER(\"email\"))",
+        "CREATE INDEX IF NOT EXISTS \"idx_articles_0\" ON \"articles\" USING GIN (to_tsvector('english', COALESCE(\"title\", '') || ' ' || COALESCE(\"body\", '')))",
+        "CREATE INDEX IF NOT EXISTS \"idx_articles_1\" ON \"articles\" USING GIN (to_tsvector('simple', COALESCE(\"title\", '')))"] &&
+      !(DbChecks.CompositeIdxDb.ddl.contains "\"orgId\" TEXT NOT NULL PRIMARY KEY")),
     ("[ddl] TxLeaseDb RLS DDL", hasAll DbChecks.TxLeaseDb.rlsDdl ["ENABLE ROW LEVEL SECURITY", "current_setting('qed.user_id', true)"]),
     ("[ddl] VerifiedExamplesDb & ClaimsRlsDb claim-based RLS DDL",
       hasAll DbChecks.VerifiedExamplesDb.rlsDdl ["current_setting('qed.claims', true)", "IS NOT DISTINCT FROM 'admin'"] &&
@@ -690,6 +700,270 @@ private def runSqlExtPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
       c.checkProtoBy (α := Option DbChecks.SqlExtDb.orders) "[pg-sqlext] claimNextOpenOrder returns none when queue empty"
         (← alice "claimNextOpenOrder") Option.isNone true
 
+@[noinline, nospecialize]
+private def runCompositeIdxPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
+  let cfg : DbConfig := {
+    DbChecks.CompositeIdxDb.config with
+    endpoint := .postgresUrl dbUrl false, devFallback? := none, envEndpoints? := none }
+  let srvInst := withRedirectedDb (.postgresUrl dbUrl false)
+  let asUser (u fn : String) (req := ByteArray.empty) := @DbChecks.CompositeIdxApi.dispatchM IO _ srvInst (RequestCtx.forUser u) fn req
+  let alice (fn : String) (req := ByteArray.empty) := asUser "alice" fn req
+  c.expectOk "[pg-comp] migrate CompositeIdxDb (composite PK + unique + partial/expr + GIN search)" (← Native.migrateDatabase cfg) fun _ => do
+    -- Re-migrate idempotently
+    c.expectOk "[pg-comp] idempotent re-migrate produces 0 steps" (← Native.migrateDatabase cfg) fun steps =>
+      c.check "[pg-comp] 0 migration steps on second run" steps.isEmpty
+    -- Insert two members in same org (proves composite PK allows same orgId with different userId)
+    let encUp (org u em sl ro : String) := Qed.Proto.encode (org, (u, (em, (sl, ro))))
+    c.checkProtoBy (α := DbChecks.CompositeIdxDb.memberships) "[pg-comp] upsert (org1, u1)"
+      (← alice "upsertMember" (encUp "org1" "u1" "Alice@Ex.com" "alice" "owner")) (fun m => (m.userId, m.role)) ("u1", "owner")
+    c.checkProtoBy (α := DbChecks.CompositeIdxDb.memberships) "[pg-comp] upsert (org1, u2)"
+      (← alice "upsertMember" (encUp "org1" "u2" "bob@ex.com" "bob" "member")) (fun m => (m.userId, m.role)) ("u2", "member")
+    -- Upsert conflict on default composite PK (org1, u1) updates role cleanly
+    c.checkProtoBy (α := DbChecks.CompositeIdxDb.memberships) "[pg-comp] default composite PK upsert updates (org1, u1) role to admin"
+      (← alice "upsertMember" (encUp "org1" "u1" "Alice@Ex.com" "alice" "admin")) (fun m => (m.userId, m.role)) ("u1", "admin")
+    -- Composite unique (orgId, slug) with insertOrIgnore skips duplicate slug
+    c.checkProtoBy (α := Option DbChecks.CompositeIdxDb.memberships) "[pg-comp] insertOrIgnore on=[orgId, slug] skips dup slug"
+      (← alice "insertMemberOrIgnoreSlug" (encUp "org1" "u3" "carol@ex.com" "alice" "member")) Option.isNone true
+    -- Partial expression unique index unique (orgId, email.toLower()) where deletedAt == none rejects case-insensitive dup while active
+    c.check "[pg-comp] partial expression unique rejects active case-insensitive dup email"
+      (!(← alice "upsertMember" (encUp "org1" "u3" "ALICE@EX.COM" "alice2" "member")).isOk)
+    -- Soft-delete (org1, u1), then re-insert same email case-insensitively on (org1, u3) -> MUST SUCCEED!
+    c.checkProtoBy (α := Option DbChecks.CompositeIdxDb.memberships) "[pg-comp] soft-delete (org1, u1)"
+      (← alice "softDeleteMember" (Qed.Proto.encode ("org1", ("u1", "2026-11-28")))) (·.bind (·.deletedAt)) (some "2026-11-28")
+    c.checkProtoBy (α := DbChecks.CompositeIdxDb.memberships) "[pg-comp] partial unique allows reusing lowercase email after soft-delete"
+      (← alice "upsertMember" (encUp "org1" "u3" "ALICE@EX.COM" "alice-reborn" "owner")) (fun m => (m.userId, m.email)) ("u3", "ALICE@EX.COM")
+    -- Batch insertManyOrIgnore on composite PK [orgId, userId]
+    let batch : Array DbChecks.CompositeIdxDb.memberships := #[
+      { orgId := "org1", userId := "u2", ownerId := "alice", email := "dup@ex.com", slug := "dup", role := "member", deletedAt := none },
+      { orgId := "org1", userId := "u4", ownerId := "alice", email := "dave@ex.com", slug := "dave", role := "member", deletedAt := none }]
+    c.checkProtoBy (α := Array DbChecks.CompositeIdxDb.memberships) "[pg-comp] insertManyOrIgnore composite PK skips u2 and inserts u4"
+      (← alice "insertMembersBatchOrIgnore" (Qed.Proto.encode batch)) (·.map (·.userId)) #["u4"]
+    c.checkProtoBy (α := Array DbChecks.CompositeIdxDb.memberships) "[pg-comp] listActiveMembers returns u2, u3, u4"
+      (← alice "listActiveMembers" (Qed.Proto.encode "org1")) (·.map (·.userId)) #["u2", "u3", "u4"]
+
+@[noinline, nospecialize]
+private def runRichTypesPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
+  let v1 : Qed.Vector 3 := (Qed.Vector.ofArray? #[1.0, 0.0, 0.0]).getD (Qed.Vector.zeros 3)
+  let v2 : Qed.Vector 3 := (Qed.Vector.ofArray? #[0.0, 1.0, 0.0]).getD (Qed.Vector.zeros 3)
+  let v3 : Qed.Vector 3 := (Qed.Vector.ofArray? #[0.8, 0.6, 0.0]).getD (Qed.Vector.zeros 3)
+  let m1 : Qed.Json := Qed.Json.obj [("kind", .str "guide"), ("lang", .str "lean")]
+  let m2 : Qed.Json := Qed.Json.obj [("kind", .str "note"), ("lang", .str "sql")]
+  let m3 : Qed.Json := Qed.Json.obj [("kind", .str "secret")]
+  let encDoc (t b : String) (tags : Array String) (scores : Array Int) (rat sec : Float) (props : Qed.Json) (emb : Qed.Vector 3) (v7 : Bool) :=
+    Qed.Proto.encode (t, (b, (tags, (scores, (rat, (sec, (props, (emb, v7))))))))
+  -- Pure in-memory evaluator checks (mirrors `example` evaluation)
+  let memCall (st : Qed.Server.Eval.EvalState Unit) (fn : String) (req : ByteArray) : Qed.Server.Eval.EvalResult Unit (Except ApiError ByteArray) :=
+    Qed.Server.Eval.evalProg {} st (DbChecks.RichTypesApi.dispatchM (RequestCtx.forUser "alice") fn req)
+  let memDec {α : Type} [Qed.FromProto α] (r : Qed.Server.Eval.EvalResult Unit (Except ApiError ByteArray)) (p : α → Bool) : Bool :=
+    match r.value with
+    | .ok bs => (match Qed.Proto.decode (α := α) bs with | .ok v => p v | .error _ => false)
+    | .error _ => false
+  let mr1 := memCall { shared := () } "createDoc" (encDoc "Postgres Vectors" "Semantic search with pgvector HNSW index" #["pg", "vector"] #[10, 20] 4.8 99.0 m1 v1 true)
+  let mr2 := memCall mr1.state "createDoc" (encDoc "Lean Proofs" "Formal verification of SQL queries" #["lean", "proof"] #[5] 4.5 50.0 m2 v2 false)
+  c.checkAll [
+    ("[pg-rich-mem] searchFts in-memory", memDec (α := Array (DbChecks.RichTypesDb.docs × Float)) (memCall mr2.state "searchFts" (Qed.Proto.encode "pgvector")) (fun hs => hs.size == 1 && hs[0]!.1.title == "Postgres Vectors")),
+    ("[pg-rich-mem] searchFuzzy in-memory", memDec (α := Array (DbChecks.RichTypesDb.docs × Float)) (memCall mr2.state "searchFuzzy" (Qed.Proto.encode "Postgrs Vectrs")) (fun hs => hs.size == 1 && hs[0]!.1.title == "Postgres Vectors")),
+    ("[pg-rich-mem] searchVectorOwned in-memory", memDec (α := Array (DbChecks.RichTypesDb.docs × Float)) (memCall mr2.state "searchVectorOwned" (Qed.Proto.encode (v1, (2 : Nat)))) (fun hs => hs.size == 2 && hs[0]!.1.title == "Postgres Vectors" && hs[1]!.1.title == "Lean Proofs")),
+    ("[pg-rich-mem] searchVectorPublic in-memory", memDec (α := Array (Qed.Uuid × String × Float)) (memCall mr2.state "searchVectorPublic" (Qed.Proto.encode (v2, (1 : Nat)))) (fun hs => hs.size == 1 && hs[0]!.2.1 == "Lean Proofs")),
+    ("[pg-rich-mem] findByTagAndJson in-memory", memDec (α := Array DbChecks.RichTypesDb.docs) (memCall mr2.state "findByTagAndJson" (Qed.Proto.encode ("pg", (#["pg"], (#["vector", "other"], ((2 : Int), ("guide", Qed.Json.obj [("lang", .str "lean")]))))))) (fun hs => hs.size == 1 && hs[0]!.title == "Postgres Vectors")),
+    ("[pg-rich-mem] filterRegexAndCoalesce in-memory", memDec (α := Array DbChecks.RichTypesDb.docs) (memCall mr2.state "filterRegexAndCoalesce" (Qed.Proto.encode "^postgres")) (fun hs => hs.size == 1 && hs[0]!.title == "Postgres Vectors"))]
+  let ddl := DbChecks.RichTypesDb.ddl
+  c.checkAll [
+    ("[pg-rich] DDL declares vector extension", ddl.contains "CREATE EXTENSION IF NOT EXISTS \"vector\""),
+    ("[pg-rich] DDL declares pg_trgm extension", ddl.contains "CREATE EXTENSION IF NOT EXISTS \"pg_trgm\""),
+    ("[pg-rich] DDL declares native UUID/TIMESTAMPTZ/JSONB/TEXT[]/BIGINT[]/DOUBLE PRECISION/VECTOR(3)",
+      ddl.contains "\"id\" UUID" && ddl.contains "\"createdAt\" TIMESTAMPTZ" && ddl.contains "\"props\" JSONB" &&
+      ddl.contains "\"tags\" TEXT[]" && ddl.contains "\"scores\" BIGINT[]" && ddl.contains "\"rating\" DOUBLE PRECISION" &&
+      ddl.contains "\"embedding\" VECTOR(3)"),
+    ("[pg-rich] DDL declares HNSW vector_cosine_ops & trgm & search GIN indexes",
+      ddl.contains "USING hnsw (\"embedding\" vector_cosine_ops)" && ddl.contains "gin_trgm_ops" && ddl.contains "to_tsvector")]
+  let cfg : DbConfig := {
+    DbChecks.RichTypesDb.config with
+    endpoint := .postgresUrl dbUrl false, devFallback? := none, envEndpoints? := none }
+  let srvInst := withRedirectedDb (.postgresUrl dbUrl false)
+  let asUser (u fn : String) (req := ByteArray.empty) := @DbChecks.RichTypesApi.dispatchM IO _ srvInst (RequestCtx.forUser u) fn req
+  let alice (fn : String) (req := ByteArray.empty) := asUser "alice" fn req
+  let bob (fn : String) (req := ByteArray.empty) := asUser "bob" fn req
+  c.expectOk "[pg-rich] migrate RichTypesDb (auto-installs pgvector + extensions + HNSW/GIN/trgm/FTS indexes)" (← Native.migrateDatabase cfg) fun _ => do
+    c.expectOk "[pg-rich] idempotent re-migrate produces 0 steps" (← Native.migrateDatabase cfg) fun steps =>
+      c.check "[pg-rich] 0 migration steps on second run" steps.isEmpty
+    let rDoc1 ← alice "createDoc" (encDoc "Postgres Vectors" "Semantic search with pgvector HNSW index" #["pg", "vector"] #[10, 20] 4.8 99.0 m1 v1 true)
+    let rDoc2 ← alice "createDoc" (encDoc "Lean Proofs" "Formal verification of SQL queries" #["lean", "proof"] #[5, 15] 4.5 50.0 m2 v2 false)
+    let rDoc3 ← bob "createDoc" (encDoc "Bob Private Doc" "Secret pgvector notes for bob" #["pg", "secret"] #[1] 3.0 77.0 m3 v3 true)
+    c.checkProtoBy (α := DbChecks.RichTypesDb.docs) "[pg-rich] createDoc v7 round-trips UUID/Timestamp/Json/Arrays/Float/Vector(3)" rDoc1
+      (fun d => (d.title, d.tags, d.scores, d.props.getText "kind", d.embedding == v1))
+      ("Postgres Vectors", #["pg", "vector"], #[10, 20], some "guide", true)
+    c.checkProtoBy (α := DbChecks.RichTypesDb.docs) "[pg-rich] createDoc v4 round-trips cleanly" rDoc2 (·.title) "Lean Proofs"
+    c.checkProtoBy (α := DbChecks.RichTypesDb.docs) "[pg-rich] bob creates private doc" rDoc3 (·.ownerId) "bob"
+    -- Arrays + JSONB queries (with RLS isolation from Bob's doc)
+    c.checkProtoBy (α := Array DbChecks.RichTypesDb.docs) "[pg-rich] findByTagAndJson matches Alice's pg+guide doc only"
+      (← alice "findByTagAndJson" (Qed.Proto.encode ("pg", (#["pg"], (#["vector", "other"], ((2 : Int), ("guide", Qed.Json.obj [("lang", .str "lean")])))))))
+      (·.map (·.title)) #["Postgres Vectors"]
+    -- Full-Text Search (tsvector @@ websearch_to_tsquery + ts_rank) with RLS isolation
+    c.checkProtoBy (α := Array (DbChecks.RichTypesDb.docs × Float)) "[pg-rich] searchFts matches pgvector only in Alice's docs"
+      (← alice "searchFts" (Qed.Proto.encode "pgvector")) (fun hs => hs.map (·.1.title)) #["Postgres Vectors"]
+    -- Trigram fuzzy search (pg_trgm similarity)
+    c.checkProtoBy (α := Array (DbChecks.RichTypesDb.docs × Float)) "[pg-rich] searchFuzzy matches typo 'Postgrs Vectrs'"
+      (← alice "searchFuzzy" (Qed.Proto.encode "Postgrs Vectrs")) (fun hs => hs.map (·.1.title)) #["Postgres Vectors"]
+    -- pgvector cosine distance + .withScore (RLS restricts to Alice's docs)
+    c.checkProtoBy (α := Array (DbChecks.RichTypesDb.docs × Float)) "[pg-rich] searchVectorOwned ranks by cosineDistance under RLS"
+      (← alice "searchVectorOwned" (Qed.Proto.encode (v1, (2 : Nat))))
+      (fun hs => (hs.map (·.1.title), hs.size == 2 && hs[0]!.2 < 0.01 && hs[1]!.2 > 0.9))
+      (#["Postgres Vectors", "Lean Proofs"], true)
+    -- pgvector L2 distance across all rows via ColReadPolicy (includes Bob's doc v3 which is closer to v3!)
+    c.checkProtoBy (α := Array (Qed.Uuid × String × Float)) "[pg-rich] searchVectorPublic ColReadPolicy ranks Bob's doc #1 for v3"
+      (← alice "searchVectorPublic" (Qed.Proto.encode (v3, (2 : Nat))))
+      (fun hs => hs.map (·.2.1)) #["Bob Private Doc", "Postgres Vectors"]
+    -- pgvector inner product ordering
+    c.checkProtoBy (α := Array DbChecks.RichTypesDb.docs) "[pg-rich] searchVectorIp ranks by negative inner product"
+      (← alice "searchVectorIp" (Qed.Proto.encode v2)) (·.map (·.title)) #["Lean Proofs", "Postgres Vectors"]
+    -- Mark doc2 deleted and verify NULLS LAST puts deleted doc first, non-deleted (NULL) last
+    match rDoc2 with
+    | .ok bs2 =>
+        match Qed.Proto.decode (α := DbChecks.RichTypesDb.docs) bs2 with
+        | .ok doc2 =>
+            c.checkProtoBy (α := Option DbChecks.RichTypesDb.docs) "[pg-rich] markDeleted sets deletedAt Timestamp"
+              (← alice "markDeleted" (Qed.Proto.encode doc2.id)) (fun d? => d?.bind (·.deletedAt) |>.isSome) true
+            c.checkProtoBy (α := Array DbChecks.RichTypesDb.docs) "[pg-rich] listOrderedNullsLast puts deleted doc before NULL"
+              (← alice "listOrderedNullsLast") (·.map (·.title)) #["Lean Proofs", "Postgres Vectors"]
+        | .error e => c.check s!"[pg-rich] decode doc2 failed: {e}" false
+    | .error e => c.check s!"[pg-rich] createDoc doc2 failed: {e.message}" false
+    -- Regex (~*) and COALESCE (??)
+    c.checkProtoBy (α := Array DbChecks.RichTypesDb.docs) "[pg-rich] filterRegexAndCoalesce matches '^postgres'"
+      (← alice "filterRegexAndCoalesce" (Qed.Proto.encode "^postgres")) (·.map (·.title)) #["Postgres Vectors"]
+
+@[noinline, nospecialize]
+private def runAnalyticsPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
+  let aliceOrgs : Array DbChecks.AnalyticsDb.orgs := #[
+    { id := "o1", ownerId := "alice", name := "Acme" },
+    { id := "o2", ownerId := "alice", name := "Beta" },
+    { id := "o3", ownerId := "alice", name := "Gamma" }]
+  let bobOrgs : Array DbChecks.AnalyticsDb.orgs := #[
+    { id := "bo1", ownerId := "bob", name := "BobOrg" }]
+  let aliceEmps : Array DbChecks.AnalyticsDb.employees := #[
+    { id := "e1", ownerId := "alice", managerId := none, name := "Alice" },
+    { id := "e2", ownerId := "alice", managerId := some "e1", name := "Beta" },
+    { id := "e3", ownerId := "alice", managerId := some "e1", name := "Carol" },
+    { id := "e4", ownerId := "alice", managerId := some "e2", name := "Dave" }]
+  let bobEmps : Array DbChecks.AnalyticsDb.employees := #[
+    { id := "be1", ownerId := "bob", managerId := none, name := "BobMgr" },
+    { id := "be2", ownerId := "bob", managerId := some "be1", name := "Beta" }]
+  let aliceRates : Array DbChecks.AnalyticsDb.rates := #[
+    { code := "USD", ownerId := "alice", usdMult := 1.0 },
+    { code := "EUR", ownerId := "alice", usdMult := 1.1 }]
+  let bobRates : Array DbChecks.AnalyticsDb.rates := #[
+    { code := "GBP", ownerId := "bob", usdMult := 1.25 }]
+  let aliceOrders : Array DbChecks.AnalyticsDb.orders := #[
+    { id := "ord1", ownerId := "alice", orgId := "o1", currency := "USD", title := "A1", price := 300, secretCost := 10, status := "paid" },
+    { id := "ord2", ownerId := "alice", orgId := "o1", currency := "EUR", title := "A2", price := 200, secretCost := 20, status := "pending" },
+    { id := "ord3", ownerId := "alice", orgId := "o1", currency := "USD", title := "A3", price := 200, secretCost := 30, status := "paid" },
+    { id := "ord4", ownerId := "alice", orgId := "o2", currency := "EUR", title := "B1", price := 100, secretCost := 5, status := "paid" }]
+  let bobOrders : Array DbChecks.AnalyticsDb.orders := #[
+    { id := "bord1", ownerId := "bob", orgId := "o2", currency := "GBP", title := "BobBig", price := 900, secretCost := 99, status := "paid" }]
+  let aliceTargets : Array DbChecks.AnalyticsDb.targets := #[
+    { id := "t1", ownerId := "alice", orgId := "o1", goal := 1000 },
+    { id := "t2", ownerId := "alice", orgId := "o99", goal := 500 }]
+  let bobTargets : Array DbChecks.AnalyticsDb.targets := #[
+    { id := "bt1", ownerId := "bob", orgId := "o1", goal := 9999 }]
+  let aliceFolders : Array DbChecks.AnalyticsDb.folders := #[
+    { id := "f1", ownerId := "alice", parentId := none, name := "Root" },
+    { id := "f2", ownerId := "alice", parentId := some "f1", name := "Docs" },
+    { id := "f3", ownerId := "alice", parentId := some "f2", name := "Specs" },
+    { id := "f4", ownerId := "alice", parentId := some "f1", name := "Imgs" },
+    { id := "c1", ownerId := "alice", parentId := some "c2", name := "Cyc1" },
+    { id := "c2", ownerId := "alice", parentId := some "c1", name := "Cyc2" }]
+  let bobFolders : Array DbChecks.AnalyticsDb.folders := #[
+    { id := "bf1", ownerId := "bob", parentId := some "f1", name := "BobSneakyChild" }]
+  -- Shared verification helper running identical assertions against BOTH pure in-memory Eval and live PostgreSQL 19!
+  let checkBackend (pfx : String) (aliceCall : String → ByteArray → IO (Except ApiError ByteArray)) : IO Unit := do
+    -- 3A: Self-join + non-FK join + FULL OUTER JOIN + Set ops
+    c.checkProtoBy (α := Array (DbChecks.AnalyticsDb.employees × Option DbChecks.AnalyticsDb.employees))
+      s!"[{pfx}] self-join employeesWithManager with nulls_last"
+      (← aliceCall "employeesWithManager" ByteArray.empty) (·.map fun (e, m?) => (e.id, m?.map (·.name)))
+      #[("e2", some "Alice"), ("e3", some "Alice"), ("e4", some "Beta"), ("e1", none)]
+    c.checkProtoBy (α := Array (DbChecks.AnalyticsDb.orders × DbChecks.AnalyticsDb.rates))
+      s!"[{pfx}] non-FK join ordersWithRates ordered by rates.code, -orders.price"
+      (← aliceCall "ordersWithRates" ByteArray.empty) (·.map fun (o, r) => (o.id, r.code, o.price))
+      #[("ord2", "EUR", 200), ("ord4", "EUR", 100), ("ord1", "USD", 300), ("ord3", "USD", 200)]
+    c.checkProtoBy (α := Array (Option DbChecks.AnalyticsDb.orgs × Option DbChecks.AnalyticsDb.targets))
+      s!"[{pfx}] fullJoin orgsFullJoinTargets preserves unmatched left & right under RLS"
+      (← aliceCall "orgsFullJoinTargets" ByteArray.empty) (·.map fun (o?, t?) => (o?.map (·.id), t?.map (·.id)))
+      #[(some "o1", some "t1"), (some "o2", none), (some "o3", none), (none, some "t2")]
+    c.checkProto s!"[{pfx}] union deduplicates Beta" (← aliceCall "allNamesUnion" ByteArray.empty)
+      (#["Acme", "Alice", "Beta", "Carol", "Dave", "Gamma"] : Array String)
+    c.checkProto s!"[{pfx}] unionAll keeps both Betas" (← aliceCall "allNamesUnionAll" ByteArray.empty)
+      (#["Acme", "Alice", "Beta", "Beta", "Carol", "Dave", "Gamma"] : Array String)
+    c.checkProto s!"[{pfx}] intersect returns [Beta]" (← aliceCall "sharedNamesIntersect" ByteArray.empty)
+      (#["Beta"] : Array String)
+    c.checkProto s!"[{pfx}] except returns [Acme, Gamma]" (← aliceCall "orgOnlyNamesExcept" ByteArray.empty)
+      (#["Acme", "Gamma"] : Array String)
+    c.checkProtoBy (α := Array DbChecks.AnalyticsDb.orders) s!"[{pfx}] full-row union paidOrBigOrders(200)"
+      (← aliceCall "paidOrBigOrders" (Qed.Proto.encode (200 : Nat))) (·.map (·.id)) #["ord1", "ord2", "ord3", "ord4"]
+    -- 3B: Standalone avg / arrayAgg / stringAgg + multi-agg + window + qualify + ColReadPolicy
+    c.checkProtoBy (α := Option Float) s!"[{pfx}] standalone avgOrderPrice == 200.0"
+      (← aliceCall "avgOrderPrice" ByteArray.empty) (fun f? => f?.any fun f => f > 199.9 && f < 200.1) true
+    c.checkProtoBy (α := Array String) s!"[{pfx}] standalone arrayAgg returns 4 titles"
+      (← aliceCall "allOrderTitlesArr" ByteArray.empty) (fun xs => xs.size == 4 && xs.contains "A1" && xs.contains "B1") true
+    c.checkProtoBy (α := Option String) s!"[{pfx}] standalone stringAgg joins 4 titles"
+      (← aliceCall "allOrderTitlesCsv" ByteArray.empty) (fun s? => s?.any fun s => (s.splitOn ", ").length == 4) true
+    c.checkProtoBy (α := Array (String × Nat × Nat × Option Float × Nat × Nat × Array String × Option String))
+      s!"[{pfx}] multi-agg orgStatsMulti(2) filters having & computes countWhere/sumWhere/avg/arrayAgg/stringAgg"
+      (← aliceCall "orgStatsMulti" (Qed.Proto.encode (2 : Nat)))
+      (fun rs => rs.map fun (org, cnt, sm, avg?, cw, sw, arr, csv?) =>
+        (org, cnt, sm, avg?.any (fun f => f > 233.3 && f < 233.4), cw, sw, arr.size, csv?.any fun s => (s.splitOn "|").length == 3))
+      #[("o1", 3, 700, true, 2, 500, 3, true)]
+    c.checkProto s!"[{pfx}] ColReadPolicy publicOrgTotals sees Alice + Bob totals"
+      (← aliceCall "publicOrgTotals" ByteArray.empty) (#[("o2", 2, 1000), ("o1", 3, 700)] : Array (String × Nat × Nat))
+    c.checkProtoBy (α := Array (DbChecks.AnalyticsDb.orders × Nat × Nat × Nat × Nat × Option Nat × Option Nat))
+      s!"[{pfx}] window + qualify top2OrdersPerOrg computes rowNumber/rank/denseRank/sum/lag/lead"
+      (← aliceCall "top2OrdersPerOrg" ByteArray.empty)
+      (·.map fun (o, rn, rk, drk, runSum, prev, nxt) => (o.id, rn, rk, drk, runSum, prev, nxt))
+      #[("ord1", 1, 1, 1, 300, none, some 200), ("ord2", 2, 2, 2, 500, some 300, some 200), ("ord4", 1, 1, 1, 100, none, none)]
+    c.checkProto s!"[{pfx}] ColReadPolicy window + columns + qualify publicTopOrderPerOrg"
+      (← aliceCall "publicTopOrderPerOrg" ByteArray.empty) (#[("o1", "ord1", 300, 1), ("o2", "bord1", 900, 1)] : Array (String × String × Nat × Nat))
+    -- 3C: Recursive CTE + Non-recursive CTE joins
+    c.checkProtoBy (α := Array DbChecks.AnalyticsDb.folders) s!"[{pfx}] recursive CTE folderSubtree(f1) traverses 3 levels & blocks Bob's child"
+      (← aliceCall "folderSubtree" (Qed.Proto.encode "f1")) (·.map (·.id)) #["f1", "f2", "f3", "f4"]
+    c.checkProtoBy (α := Array DbChecks.AnalyticsDb.folders) s!"[{pfx}] recursive CTE folderSubtree(c1) handles cycle without duplicates"
+      (← aliceCall "folderSubtree" (Qed.Proto.encode "c1")) (·.map (·.id)) #["c1", "c2"]
+    c.checkProtoBy (α := Array (DbChecks.AnalyticsDb.orgs × Option (String × Nat × Nat)))
+      s!"[{pfx}] grouped CTE leftJoin orgsWithOrderStats"
+      (← aliceCall "orgsWithOrderStats" ByteArray.empty) (·.map fun (o, st?) => (o.id, st?))
+      #[("o1", some ("o1", 3, 700)), ("o2", some ("o2", 1, 100)), ("o3", none)]
+    c.checkProtoBy (α := Array (DbChecks.AnalyticsDb.orgs × (String × String)))
+      s!"[{pfx}] projected CTE join orgsWithPaidTitles"
+      (← aliceCall "orgsWithPaidTitles" ByteArray.empty) (·.map fun (o, (_, t)) => (o.id, t))
+      #[("o1", "A1"), ("o1", "A3"), ("o2", "B1")]
+  let seedSteps : Array (String × ByteArray × ByteArray) := #[
+    ("seedOrgs", Qed.Proto.encode aliceOrgs, Qed.Proto.encode bobOrgs),
+    ("seedEmployees", Qed.Proto.encode aliceEmps, Qed.Proto.encode bobEmps),
+    ("seedRates", Qed.Proto.encode aliceRates, Qed.Proto.encode bobRates),
+    ("seedOrders", Qed.Proto.encode aliceOrders, Qed.Proto.encode bobOrders),
+    ("seedTargets", Qed.Proto.encode aliceTargets, Qed.Proto.encode bobTargets),
+    ("seedFolders", Qed.Proto.encode aliceFolders, Qed.Proto.encode bobFolders)]
+  -- 1. Pure in-memory evaluator parity suite
+  let stRef ← IO.mkRef ({ shared := () } : Qed.Server.Eval.EvalState Unit)
+  let memCall (u fn : String) (req : ByteArray) : IO (Except ApiError ByteArray) := do
+    let r := Qed.Server.Eval.evalProg {} (← stRef.get) (DbChecks.AnalyticsApi.dispatchM (RequestCtx.forUser u) fn req)
+    stRef.set r.state
+    return r.value
+  for (fn, aReq, bReq) in seedSteps do
+    let _ ← memCall "alice" fn aReq
+    let _ ← memCall "bob" fn bReq
+  checkBackend "pg-analytics-mem" (memCall "alice")
+  -- 2. Live PostgreSQL 19.0 suite with FORCE ROW LEVEL SECURITY
+  let cfg : DbConfig := {
+    DbChecks.AnalyticsDb.config with
+    endpoint := .postgresUrl dbUrl false, devFallback? := none, envEndpoints? := none }
+  let srvInst := withRedirectedDb (.postgresUrl dbUrl false)
+  let asUser (u fn : String) (req := ByteArray.empty) := @DbChecks.AnalyticsApi.dispatchM IO _ srvInst (RequestCtx.forUser u) fn req
+  c.expectOk "[pg-analytics] migrate AnalyticsDb" (← Native.migrateDatabase cfg) fun _ => do
+    for (fn, aReq, bReq) in seedSteps do
+      let ra ← asUser "alice" fn aReq
+      let rb ← asUser "bob" fn bReq
+      c.check s!"[pg-analytics] {fn} alice+bob" (ra.isOk && rb.isOk)
+    checkBackend "pg-analytics" (fun fn req => asUser "alice" fn req)
+
 rollback_env qedServerMain DbChecks.BuildJobSrv
 rollback_env qedServerMain DbChecks.PrincipalApi
 
@@ -700,7 +974,7 @@ def run : IO Bool := do
     let dbEnv (url : String) := #[("QED_WORKERS", some "2"), ("QED_AUTH_SECRET", some authSecret), ("QED_TEST_DB_URL", some url)]
     withTempDir "qed-db-native" fun tmpDir =>
       runTasks [
-        checkLeakGate c "QedTests.DbChecks" #["DbChecks.VaultDb.config", "DbChecks.VaultDb.secrets", "DbChecks.VaultDb.ensureSchema", "DbChecks.VaultDb.ddl", "DbChecks.VaultDb.rlsDdl", "DbChecks.VaultApi.dispatchM", "DbChecks.VaultApi.createNote_handler"],
+        checkLeakGate c "QedTests.DbChecks" #["DbChecks.VaultDb.config", "DbChecks.VaultDb.secrets", "DbChecks.VaultDb.ensureSchema", "DbChecks.VaultDb.ddl", "DbChecks.VaultDb.rlsDdl", "DbChecks.VaultApi.dispatchM", "DbChecks.VaultApi.createNote_handler", "DbChecks.RichTypesApi.dispatchM", "DbChecks.RichTypesApi.searchVectorOwned_handler", "DbChecks.RichTypesApi.searchVectorPublic_handler", "DbChecks.RichTypesApi.searchFts_handler", "DbChecks.RichTypesApi.findByTagAndJson_handler", "DbChecks.RichTypesApi.filterRegexAndCoalesce_handler", "DbChecks.AnalyticsApi.dispatchM", "DbChecks.AnalyticsApi.employeesWithManager_handler", "DbChecks.AnalyticsApi.ordersWithRates_handler", "DbChecks.AnalyticsApi.orgsFullJoinTargets_handler", "DbChecks.AnalyticsApi.allNamesUnion_handler", "DbChecks.AnalyticsApi.paidOrBigOrders_handler", "DbChecks.AnalyticsApi.avgOrderPrice_handler", "DbChecks.AnalyticsApi.orgStatsMulti_handler", "DbChecks.AnalyticsApi.publicOrgTotals_handler", "DbChecks.AnalyticsApi.top2OrdersPerOrg_handler", "DbChecks.AnalyticsApi.publicTopOrderPerOrg_handler", "DbChecks.AnalyticsApi.folderSubtree_handler", "DbChecks.AnalyticsApi.orgsWithOrderStats_handler", "DbChecks.AnalyticsApi.orgsWithPaidTitles_handler"],
         runMovedDbChecks c,
         withTestPgDb c "[pg-vault] provision DB" "vault" fun vaultUrl =>
           withNativeServer c "[pg-vault] native server healthy" dir (dbEnv vaultUrl) (dev := true) fun srv =>
@@ -715,6 +989,9 @@ def run : IO Bool := do
         withTestPgDb c "[roadmap] provision DB" "roadmap" fun rmUrl => runRoadmapSuite c rmUrl,
         withTestPgDb c "[pg-claims] provision DB" "claims" fun clUrl => runClaimsPgSuite c clUrl,
         withTestPgDb c "[pg-sqlext] provision DB" "sqlext" fun seUrl => runSqlExtPgSuite c seUrl,
+        withTestPgDb c "[pg-comp] provision DB" "compidx" fun ciUrl => runCompositeIdxPgSuite c ciUrl,
+        withTestPgDb c "[pg-rich] provision DB" "richtypes" fun rtUrl => runRichTypesPgSuite c rtUrl,
+        withTestPgDb c "[pg-analytics] provision DB" "analytics" fun anUrl => runAnalyticsPgSuite c anUrl,
         runRlsGateNegativeSuite c tmpDir,
         do
           let devFallbackCfg : DbConfig := {

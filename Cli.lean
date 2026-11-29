@@ -3,6 +3,7 @@ import Cli.Verify
 import Cli.Build
 import Cli.Cloud
 import Cli.Deploy
+import Cli.Migrate
 import Cli.Scaffold
 
 open Qed.Cli in
@@ -29,6 +30,7 @@ def main (args : List String) : IO UInt32 := do
         | "serve"     => cmdServe rest
         | "manifest"  => cmdManifest rest
         | "deploy"    => cmdDeploy rest
+        | "migrate"   => cmdMigrate rest
         | "dev-auth"  => cmdDevAuth rest
         | "stage-sdk" => cmdStageSdk rest
         | _           => unknown

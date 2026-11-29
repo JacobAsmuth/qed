@@ -1,4 +1,5 @@
 import Cli.Common
+import Cli.Migrate
 import Std.Data.HashMap
 import Std.Data.HashSet
 
@@ -585,6 +586,7 @@ def buildGraphClean : IO Bool := do
   let pureExact := #["Qed.Html", "Qed.Render", "Qed.View.Core", "Qed.Ssr", "Qed.Resource", "Qed.Socket", "Qed.Driver",
     "Qed.Schema.Codec", "Qed.Runtime.AppCore", "Qed.Runtime.LocalCore", "Qed.Runtime.Cmd", "Qed.Server.Core", "Qed.Server.Eval", "Qed.Server.Http", "Qed.Server.Net",
     "Qed.Server.Prim", "Qed.Server.Native", "Qed.Server.Db.Core", "Qed.Server.Db.Runtime", "Qed.Server.Db.PgWire",
+    "Qed.Server.Db.Migrate", "Qed.Server.Db.MigrateExec",
     "Qed.Deploy", "Qed.Cloud.Env", "Qed.Cloud.Gcp", "Qed.Cloud.Protocol", "Qed.Cloud.Compile", "Qed.Cloud.Proofs", "Qed.Cloud.GcpApi", "Qed.Cloud.Executor"]
   let ok1 ← adj.toList.foldlM (init := true) fun ok (mod, _) => do
     if (pureExact.contains mod || #["Qed.Driver.", "Qed.Socket.", "Qed.Speculative.", "Qed.Proofs."].any (mod.startsWith ·)) && reaches mod "Lean" then
@@ -618,7 +620,7 @@ def kernelEnvClean (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false)
   let some q ← ensureQedjsEnv q? (!hasExamples) | return false
   if hasExamples then
     let mods := targetMod?.elim id (fun tm ms => addUniq ms tm) (addUniq #[
-      "Qed", "Qed.Driver", "Qed.Server.Native", "Qed.Cloud.Proofs", "Qed.Cloud.GcpApi", "Qed.Cloud.Executor",
+      "Qed", "Qed.Driver", "Qed.Server.Native", "Qed.Server.Db.Migrate", "Qed.Server.Db.MigrateExec", "Qed.Cloud.Proofs", "Qed.Cloud.GcpApi", "Qed.Cloud.Executor",
       "Qed.Proofs.DomArena", "Qed.Proofs.ViewPatch", "Qed.Proofs.KeyedReconcile", "Qed.Proofs.Hydration", "Js.Backend", "Js.Proofs",
       "Examples.Counter", "Examples.Todo", "Examples.Signup", "Examples.Chat", "Examples.Bookshelf", "Examples.CloudBooks", "Examples.LiveRoom",
       "QedTests.ServerChecks", "QedTests.DbChecks", "QedTests.SpeculativeChecks", "QedTests.JsGate", "QedTests.VerificationChecks", "QedTests.CloudChecks"] root)
@@ -656,7 +658,8 @@ private def spawnIf (cond : Bool) (act : IO Bool) : IO (Task (Except IO.Error Bo
 private def waitAllOk (tasks : List (Task (Except IO.Error Bool))) : IO Bool :=
   tasks.foldlM (init := true) fun ok t => return ((← IO.wait t).toOption.getD false) && ok
 
-def verify (checkExterns : Bool := true) (extraLakeTargets : Array String := #[]) (targetMod? : Option String := none) : IO Bool := do
+def verify (checkExterns : Bool := true) (extraLakeTargets : Array String := #[]) (targetMod? : Option String := none)
+    (strictBaseline : Bool := true) : IO Bool := do
   step "verifying proofs & axioms"
   let hasExamples ← isInRepo
   let tGrep ← IO.asTask grepForbidden; let tEff ← spawnIf hasExamples effectsCovered
@@ -674,7 +677,14 @@ def verify (checkExterns : Bool := true) (extraLakeTargets : Array String := #[]
   let tAxiom ← IO.asTask (axiomClean (q?.map (·.leanPath)))
   let tExt ← spawnIf checkExterns (externsCovered q? (alreadyBuilt := true))
   let okKernel ← kernelEnvClean q? (alreadyBuilt := true) (targetMod? := targetMod?)
-  return (← waitAllOk [tEff, tGraph, tAxiom, tExt]) && okKernel
+  let okBaseline ← match q? with
+    | some q =>
+        if ← defaultBaselinePath.pathExists then
+          let checkMod ← match targetMod? with | some tm => pure tm | none => jsRoot
+          checkBaselineCompat q checkMod defaultBaselinePath (strict := strictBaseline)
+        else pure true
+    | none => pure true
+  return (← waitAllOk [tEff, tGraph, tAxiom, tExt]) && okKernel && okBaseline
 
 def cmdCheck : IO UInt32 := do
   if ← verify (checkExterns := true) then IO.println (green "✓ verified"); return 0

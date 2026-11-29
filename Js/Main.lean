@@ -2,6 +2,7 @@ import Js.Backend
 import Qed.Deploy
 import Qed.Cloud.Elab
 import Qed.Cloud.GcpApi
+import Qed.Server.Db.Migrate
 open Lean
 
 def parseEntry (s : String) : Name × String :=
@@ -52,6 +53,7 @@ private structure JsCliFlags where
   css? : Option (String × String) := none
   assetsDir? : Option String := none
   deployName? : Option String := none
+  dbName? : Option String := none
 
 private def parseJsFlags : List String → JsCliFlags → Except String (JsCliFlags × List String)
   | [], f => .ok (f, [])
@@ -60,9 +62,10 @@ private def parseJsFlags : List String → JsCliFlags → Except String (JsCliFl
   | "--rt" :: p :: r, f => parseJsFlags r { f with rt? := some p }
   | "--assets-dir" :: d :: r, f => parseJsFlags r { f with assetsDir? := some d }
   | "--deploy" :: n :: r, f => parseJsFlags r { f with deployName? := some n }
+  | "--db" :: n :: r, f => parseJsFlags r { f with dbName? := some n }
   | "--css" :: cp :: ad :: r, f => parseJsFlags r { f with css? := some (cp, ad) }
   | ["--css"], _ | ["--css", _], _ => .error "missing arguments for `--css <out.css> <appDecl>`"
-  | [a], f => if a == "--rt" || a == "--assets-dir" || a == "--deploy" then .error s!"missing argument for `{a}`" else .ok (f, [a])
+  | [a], f => if a == "--rt" || a == "--assets-dir" || a == "--deploy" || a == "--db" then .error s!"missing argument for `{a}`" else .ok (f, [a])
   | a :: r, f => do let (f', rem) ← parseJsFlags r f; return (f', a :: rem)
 
 private def writeFileMkdir (path : System.FilePath) (content : String) : IO Unit := do
@@ -106,6 +109,14 @@ private unsafe def evalCssForAppUnsafe (env : Environment) (appName : Name) : IO
 
 @[implemented_by evalCssForAppUnsafe]
 private opaque evalCssForApp (env : Environment) (appName : Name) : IO (String × List String)
+
+private unsafe def evalDbConfigUnsafe (env : Environment) (cfgConst : Name) : IO Qed.Server.Db.DbConfig := do
+  let m : MetaM Qed.Server.Db.DbConfig :=
+    Meta.evalExpr Qed.Server.Db.DbConfig (Lean.mkConst ``Qed.Server.Db.DbConfig) (Lean.mkConst cfgConst)
+  return (← m.toIO { fileName := "<qedjs>", fileMap := default } { env }).1
+
+@[implemented_by evalDbConfigUnsafe]
+private opaque evalDbConfig (env : Environment) (cfgConst : Name) : IO Qed.Server.Db.DbConfig
 
 private def emitCssForApp (env : Environment) (outPath : String) (appName : Name) : IO Unit := do
   let (cssStr, sheets) ← evalCssForApp env appName; let p : System.FilePath := outPath
@@ -215,12 +226,58 @@ private def prepareDeployManifest (rootMod : String) (rest : List String) :
   }
   orThrow manifest.validate; return (manifest, deploy?)
 
+private def extractDbSchemaBaseline (rootMod : String) (rest : List String) : IO Qed.Server.Db.Migrate.SchemaBaseline := do
+  let (flags, mods) ← orThrow (parseJsFlags rest {})
+  let targetMods := if mods.isEmpty then [rootMod] else mods
+  discard <| orThrow (Js.verifyProjectEnv (← loadEnv targetMods (loadExts := false)) (skipFramework := false))
+  let env ← loadEnv targetMods (loadExts := true)
+  let deploy? ← if flags.dbName?.isSome && flags.deployName?.isNone then pure none else orThrow (findDeploySpec env rootMod flags.deployName?)
+  let srvReg := Qed.serverRegistry.getState env
+  let dbReg := Qed.Server.databaseRegistry.getState env
+  let modIdx? := env.getModuleIdx? rootMod.toName
+  let inRootMod (c : Name) : Bool := match modIdx?, env.getModuleIdxFor? c with
+    | some ri, some di => ri == di | _, _ => rootMod.isEmpty || c.toString == rootMod || c.toString.startsWith (rootMod ++ ".")
+  let server? : Option Qed.ServerInfo := match resolveDeployServer env deploy? with
+    | some srvName => srvReg.find? srvName
+    | none => if deploy?.isSome then none else (srvReg.toList.find? fun (_, si) => inRootMod (si.serverName ++ `dispatchM)).map Prod.snd
+  let rawDbs : List Qed.Server.DatabaseInfo := match server? with
+    | some si =>
+        let srvDbs := dbReg.toList.filterMap fun (_, di) => if si.databases.contains di.configConst then some di else none
+        let extraDbs := dbReg.toList.filterMap fun (_, di) =>
+          if inRootMod di.configConst && !srvDbs.any (·.configConst == di.configConst) then some di else none
+        srvDbs ++ extraDbs
+    | none => dbReg.toList.filterMap fun (_, di) => if inRootMod di.configConst then some di else none
+  let dbs ← match flags.dbName? with
+    | none => pure rawDbs
+    | some want =>
+        let matched := rawDbs.filter fun di => di.shortName == want || di.dbName.toString == want
+        if !matched.isEmpty then pure matched
+        else
+          let anyMatched := dbReg.toList.filterMap fun (_, di) =>
+            if di.shortName == want || di.dbName.toString == want then some di else none
+          if !anyMatched.isEmpty then pure anyMatched
+          else fail s!"unknown database `{want}` in `{rootMod}`"
+  let snaps ← dbs.mapM fun di => do
+    let cfg ← evalDbConfig env di.configConst
+    let encCols : List (String × List Qed.Server.Db.Migrate.EncColMeta) := di.tables.toList.filterMap fun t =>
+      let ems := t.columns.toList.filterMap fun c =>
+        c.encKey?.map fun ek =>
+          { colName := c.name, keyEnv := ek.keyEnv, fallback? := ek.fallback?, isBytes := ek.isBytes, prevKeys := ek.prevKeys : Qed.Server.Db.Migrate.EncColMeta }
+      if ems.isEmpty then none else some (t.tableName, ems)
+    return Qed.Server.Db.Migrate.DbSchemaSnap.ofDbConfig cfg encCols
+  return Qed.Server.Db.Migrate.SchemaBaseline.mkChecked rootMod snaps
+
 def main (args : List String) : IO Unit := do
   Lean.initSearchPath (← Lean.findSysroot)
   match args with
   | "--emit-deploy-manifest" :: outJson :: rootMod :: rest =>
     let (m, _) ← prepareDeployManifest rootMod rest; writeFileMkdir outJson (m.render ++ "\n")
     IO.println s!"wrote {outJson} (mode={m.mode}, secrets={m.secrets.length}, dbs={m.databases.length}, egress={m.egress.length}, auth={m.auth?.isSome})"
+  | "--emit-db-schema" :: outJson :: rootMod :: rest =>
+    let baseline ← extractDbSchemaBaseline rootMod rest
+    let rendered := Qed.Json.render (Qed.toJson baseline)
+    if outJson == "-" then IO.println rendered
+    else writeFileMkdir outJson (rendered ++ "\n"); IO.println s!"wrote {outJson} (dbs={baseline.databases.length}, hash={baseline.schemaHash})"
   | "--emit-cloud-plan" :: outJson :: rootMod :: envStr :: prStr :: prodProject :: nonProdProject :: tenantStr :: appStr :: buildHash :: rest =>
     let key ← orThrow (Qed.Cloud.DeployKey.mkCheckedStr prodProject nonProdProject tenantStr appStr envStr prStr)
     let (manifest, deploy?) ← prepareDeployManifest rootMod rest

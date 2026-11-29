@@ -35,8 +35,8 @@ lean_lib Qed where
 
 lean_lib QedServer where
   roots := #[`Qed.Server.Net, `Qed.Server.Http, `Qed.Server.Prim,
-    `Qed.Server.Db.PgWire, `Qed.Auth.Oidc, `Qed.Server.Native,
-    `Qed.Cloud.Protocol, `Qed.Cloud.Executor]
+    `Qed.Server.Db.PgWire, `Qed.Server.Db.Migrate, `Qed.Server.Db.MigrateExec,
+    `Qed.Auth.Oidc, `Qed.Server.Native, `Qed.Cloud.Protocol, `Qed.Cloud.Executor]
   moreLinkArgs := #["-pthread"]
 
 lean_lib QedProofs where

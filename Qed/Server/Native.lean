@@ -4,6 +4,7 @@ import Qed.Server.Net
 import Qed.Server.Http
 import Qed.Server.Prim
 import Qed.Server.Db.PgWire
+import Qed.Server.Db.MigrateExec
 import Qed.Auth.Oidc
 
 namespace Qed.Server.Native
@@ -571,8 +572,25 @@ private def checkAllStartup {α β ε : Type} (xs : Array α) (run : α → IO (
   xs.foldlM (init := true) fun ok x => do match ← run x with | .ok _ => return ok | .error e => IO.eprintln (errMsg x e); return false
 def verifyRequiredSecrets (secrets : Array String) : IO Bool :=
   checkAllStartup secrets requireSecretEnv fun name _ => s!"✗ missing required secret `{name}` (set `{name}` before starting the server)"
-def initDatabases (dbs : Array Db.DbConfig) : IO Bool :=
-  checkAllStartup dbs (fun cfg => (·.map fun _ => ()) <$> migrateDatabase cfg) fun cfg e => s!"✗ database `{cfg.name}` initialization failed: {e.message}"
+private def shouldReadOnlyVerifyOnBoot : IO Bool := do
+  match ← loadNonEmptyEnv "QED_AUTO_MIGRATE" with
+  | some "1" | some "true" => return false
+  | some "0" | some "false" => return true
+  | _ =>
+      let (rawEnv?, onCr) ← loadDeployEnvFlags
+      match rawEnv?.bind fun s => Qed.Cloud.DeployEnv.parse? (trimWs s).toLower with
+      | some .prod | some .staging => return true
+      | some .dev | some .preview => return false
+      | none => return onCr
+
+def initDatabases (dbs : Array Db.DbConfig) : IO Bool := do
+  let readOnly ← shouldReadOnlyVerifyOnBoot
+  checkAllStartup dbs (fun cfg => do
+    if readOnly then
+      withResolvedDb cfg none fun tr => Db.MigrateExec.verifyDatabaseSchema tr.url tr.ssrfGuard cfg
+    else
+      (·.map fun _ => ()) <$> migrateDatabase cfg)
+    fun cfg e => s!"✗ database `{cfg.name}` initialization failed: {e.message}"
 
 private def ensureAuthUsersTable (cfg : Db.DbConfig) : IO (Except ApiError Unit) :=
   withResolvedDb cfg none fun tr =>

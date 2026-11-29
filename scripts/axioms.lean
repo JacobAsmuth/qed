@@ -143,6 +143,8 @@ Qed.Server.AuthToken: rlsClaimsJson_anonymous
 Qed.Server.Db.SqlExpr: compile_sameShape
 Qed.Server.Db.SqlQuery: compile_sameShape compile_no_semicolon
 Qed.Server.Db.PgWire: encodeMsg_size
+Qed.Server.Db.Migrate: parsePgType_render parseRenameSpec_safe planMigration_no_destructive_implies
+  planMigration_no_breaking_implies topoSortTables_mem_iff topoSortTables_length
 DbChecks.VaultDb.notes: rowInvBool_sound
 DbChecks.VaultDb.books: rowInvBool_sound
 DbChecks.VaultApi: getNote_ensures createNote_ensures editNote_ensures publishNote_ensures
@@ -195,6 +197,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 436 do
-    throwError "expected 436 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 442 do
+    throwError "expected 442 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

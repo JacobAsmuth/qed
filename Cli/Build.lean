@@ -297,7 +297,7 @@ def cmdBuild (prod : Bool) (skipVerify : Bool := false) (sourceMap : Bool := fal
   let (alreadyBuilt, cObjsBuilt) ← if skip then pure (false, false) else do
     let extraLakeTargets ← match ← resolveAppMode mod with
       | .raw => pure (if mod?.isSome then #[mod] else #[]) | _ => pure ((if mod?.isSome then #[mod] else #[]) ++ #["Qed.Driver"] ++ (← serverCObjTargets mod))
-    if !(← verify (checkExterns := false) (extraLakeTargets := extraLakeTargets) (targetMod? := some mod)) then IO.eprintln (red "✗ verification failed"); return 1
+    if !(← verify (checkExterns := false) (extraLakeTargets := extraLakeTargets) (targetMod? := some mod) (strictBaseline := prod)) then IO.eprintln (red "✗ verification failed"); return 1
     pure (true, !extraLakeTargets.isEmpty)
   let outOverride ← if prod then pure none else env "QED_OUT_DIR"
   let outDir := outDir?.getD (outOverride.elim (if prod then distDir else devDir) FilePath.mk)

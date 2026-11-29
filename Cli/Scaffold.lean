@@ -74,6 +74,7 @@ def usage : IO UInt32 := do
     ("logout", "revoke token and remove stored Qed Cloud credentials"),
     ("whoami", "show the logged-in Qed Cloud account"),
     ("deploy", "deploy to hosted Qed Cloud (or `--local-gcp` for direct GCP deploy)"),
+    ("migrate", "diff, plan, verify, or migrate Postgres DB (online, atomic, or --from/--to)"),
     ("status [app]", "show deployed apps, statuses, and URLs"),
     ("logs <target>", "view or follow (`-f`) deployment or `--runtime` logs"),
     ("cancel <id>", "cancel a queued or in-progress deployment"),

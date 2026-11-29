@@ -5,229 +5,50 @@ open Qed.Server Qed.Server.Db
 
 namespace QedTests.Native.Database
 
-structure HttpSqlMock where (url : String) (seenSqlRef : IO.Ref (Array (String × Nat))) (stop : IO Unit)
-
-private def startHttpSqlMock (sqliteFile : String) : IO (Except String HttpSqlMock) := do
-  let seenSqlRef ← IO.mkRef (#[] : Array (String × Nat))
-  let res ← startMockHttpServer fun _ _ _ body => do
-    match Qed.Json.parse (utf8Str body) 128 with
-    | .error e => return jsonErrResp 400 s!"bad json: {e}"
-    | .ok j =>
-        if j.obj?.isNone then return jsonErrResp 400 "expected object"
-        let (sql, paramsArr) := (j.strAtD "sql", j.arrAt "params")
-        seenSqlRef.modify (·.push (sql, paramsArr.length))
-        match paramsArr.mapM SqlVal.fromTaggedJson with
-        | .error e => return jsonErrResp 400 e
-        | .ok ps => match ← Prim.sqliteExec sqliteFile sql ps.toArray with
-            | .ok res => return jsonStrResp 200 (encodeTaggedResultJson res) | .error e => return jsonErrResp 400 e
-  return res.map fun (port, stop) => { url := s!"http://127.0.0.1:{port}/query", seenSqlRef, stop }
-
-private def pgFrame (tag : Char) (payload : ByteArray) : ByteArray := PgWire.encodeMsg (UInt8.ofNat tag.toNat) payload
-private def pgAuthMsg (code : Nat) (extra : ByteArray := ByteArray.empty) : ByteArray := pgFrame 'R' (PgWire.pushU32BE ByteArray.empty code ++ extra)
-private def pgCmdDone (tag : String) : ByteArray := pgFrame 'C' (tag.toUTF8.push 0)
-private def pgErr (msg : String) : ByteArray := pgFrame 'E' ((("M".toUTF8 ++ msg.toUTF8).push 0).push 0)
-private def pgErrCode (sqlstate msg : String) : ByteArray :=
-  pgFrame 'E' (PgWire.pushCString (ByteArray.empty.push 0x53) "ERROR" ++ PgWire.pushCString (ByteArray.empty.push 0x43) sqlstate ++ PgWire.pushCString (ByteArray.empty.push 0x4D) msg |>.push 0)
-private def pgReady (tx? : Option UInt64 := none) (aborted : Bool := false) : ByteArray :=
-  pgFrame 'Z' (ByteArray.mk #[if tx?.isNone then 0x49 else if aborted then 0x45 else 0x54])
-private def pgAbortedErr : ByteArray := pgErrCode "25P02" "current transaction is aborted, commands ignored until end of transaction block"
-private def pgRowDescription (sampleRow : Array SqlVal) : ByteArray :=
-  pgFrame 'T' <| sampleRow.zipIdx.foldl (init := PgWire.pushU16BE ByteArray.empty sampleRow.size) fun p (cell, i) =>
-    let oid : Nat := match cell with | .int _ => 20 | .bool _ => 16 | .bytes _ => 17 | _ => 25
-    let m := PgWire.pushU32BE ByteArray.empty 0 |> (PgWire.pushU16BE · 0) |> (PgWire.pushU32BE · oid) |> (PgWire.pushU16BE · 0xFFFF) |> (PgWire.pushU32BE · 0xFFFFFFFF) |> (PgWire.pushU16BE · 0)
-    p ++ s!"c{i}".toUTF8.push 0 ++ m
-private def pgDataRow (row : Array SqlVal) : ByteArray :=
-  let pushVal (p b : ByteArray) := PgWire.pushU32BE p b.size ++ b
-  pgFrame 'D' <| row.foldl (init := PgWire.pushU16BE ByteArray.empty row.size) fun p cell => match cell with
-    | .null => PgWire.pushU32BE p 0xFFFFFFFF | .int i => pushVal p (toString i).toUTF8 | .text s => pushVal p s.toUTF8
-    | .bool b => pushVal p (if b then "t" else "f").toUTF8 | .bytes bs => pushVal p ("\\x" ++ Qed.Proto.encodeHex bs).toUTF8
-
-private def readPgDigits (cs : Array Char) (j : Nat) (acc : Nat) : Nat × Nat :=
-  if h : j < cs.size then if cs[j].isDigit then readPgDigits cs (j + 1) (acc * 10 + (cs[j].toNat - 48)) else (j, acc) else (j, acc)
-private def translatePgSqlLoop (cs : Array Char) (params : Array SqlVal) : Nat → Nat → Bool → Array Char → Array SqlVal → String × Array SqlVal
-  | 0, _, _, out, bound => (String.ofList out.toList, bound)
-  | fuel + 1, i, inQ, out, bound =>
-      if h : i < cs.size then
-        let ch := cs[i]
-        if ch == '\'' then translatePgSqlLoop cs params fuel (i + 1) (!inQ) (out.push ch) bound
-        else if !inQ && ch == '$' && i + 1 < cs.size && cs[i + 1]!.isDigit then
-          let (j, num) := readPgDigits cs (i + 1) 0
-          translatePgSqlLoop cs params fuel j false (out.push '?') (bound.push (params.getD (num - 1) .null))
-        else translatePgSqlLoop cs params fuel (i + 1) inQ (out.push ch) bound
-      else (String.ofList out.toList, bound)
-private def translatePgSql (sql : String) (params : Array SqlVal) : String × Array SqlVal :=
-  let cs := (sql.replace "STRPOS(" "INSTR(").toList.toArray; translatePgSqlLoop cs params (cs.size + 1) 0 false #[] #[]
-private def findZeroByte (ba : ByteArray) (i : Nat) : Nat :=
-  if h : i < ba.size then if ba[i] == 0 then i else findZeroByte ba (i + 1) else ba.size
-termination_by ba.size - i
-private def xorBytes (a b : ByteArray) : ByteArray := ByteArray.mk <| Array.ofFn (n := min a.size b.size) fun i => a[i.val]! ^^^ b[i.val]!
-
-structure PgWireMock where
-  url : String
-  parsedSqlRef : IO.Ref (Array String)
-  rlsDdlRef : IO.Ref (Array String)
-  sessionVarsRef : IO.Ref (Array (String × String))
-  scramCountRef : IO.Ref Nat
-  startupOkRef : IO.Ref Bool
-  stop : IO Unit
-
-private def pgR32 (b : ByteArray) (o : Nat) : Nat := (PgWire.readU32BE b o).getD 0
-private def pgR16 (b : ByteArray) (o : Nat) : Nat := (PgWire.readU16BE b o).getD 0
-private def pgRi32 (b : ByteArray) (o : Nat) : Int := (PgWire.readI32BE b o).getD 0
-private def pgNextTagged (conn : UInt64) (b : ByteArray) : IO (Option (Char × ByteArray × ByteArray)) := do
-  let some b1 ← readExact conn b 5 | return none
-  let len := pgR32 b1 1
-  let some b2 ← readExact conn b1 (1 + len) | return none
-  return some (Char.ofNat (b1[0]!).toNat, b2.extract 5 (1 + len), b2.extract (1 + len) b2.size)
-private def pgScanKv : List String → String × String
-  | k :: v :: rest => let (u, d) := pgScanKv rest; (if k == "user" then v else u, if k == "database" then v else d) | _ => ("", "")
-private def pgStartupLoop (conn : UInt64) (expectedUser expectedDb : String) (startupOkRef : IO.Ref Bool) : Nat → ByteArray → IO (Option ByteArray)
-  | 0, _ => return none
-  | fuel + 1, buf => do
-      let some b1 ← readExact conn buf 4 | return none
-      let len := pgR32 b1 0
-      let some b2 ← readExact conn b1 len | return none
-      let (body, nextBuf) := (b2.extract 4 len, b2.extract len b2.size)
-      if pgR32 body 0 == 80877103 then discard <| Prim.outboundWriteAll conn "N".toUTF8; pgStartupLoop conn expectedUser expectedDb startupOkRef fuel nextBuf
-      else
-        if pgScanKv ((utf8Str (body.extract 4 body.size)).splitOn "\x00") == (expectedUser, expectedDb) then startupOkRef.set true
-        discard <| Prim.outboundWriteAll conn (pgAuthMsg 10 ((("SCRAM-SHA-256".toUTF8).push 0).push 0))
-        return some nextBuf
-private def pgReadBindParams (payload : ByteArray) : Nat → Nat → Array SqlVal → Array SqlVal
-  | 0, _, ps => ps
-  | n + 1, off, ps =>
-      let pLen := pgRi32 payload off; let o1 := off + 4
-      if pLen < 0 then pgReadBindParams payload n o1 (ps.push .null)
-      else pgReadBindParams payload n (o1 + pLen.toNat) (ps.push (.text (utf8Str (payload.extract o1 (o1 + pLen.toNat)))))
-private def pgSessionLoop (conn : UInt64) (sqliteFile : String) (parsedSqlRef rlsDdlRef : IO.Ref (Array String))
-    (sessionVarsRef : IO.Ref (Array (String × String))) :
-    Nat → ByteArray → String → Array SqlVal → Option UInt64 → Bool → IO (Option UInt64)
-  | 0, _, _, _, tx?, _ => return tx?
-  | fuel + 1, buf, prepSql, bParams, tx?, aborted => do
-      let send (bs : ByteArray) : IO Unit := discard <| Prim.outboundWriteAll conn bs
-      let next := pgSessionLoop conn sqliteFile parsedSqlRef rlsDdlRef sessionVarsRef fuel
-      let some (tag, payload, rest) ← pgNextTagged conn buf | return tx?
-      match tag with
-      | 'Q' =>
-          let sql := (utf8Str (payload.extract 0 (payload.size - 1))).trimAscii.toString; let upper := sql.toUpper
-          if upper == "BEGIN" then
-            match ← Prim.sqliteTxBegin sqliteFile with
-            | .ok tid => send (pgCmdDone "BEGIN" ++ pgReady (some tid)); next rest prepSql bParams (some tid) false
-            | .error e => send (pgErr e ++ pgReady tx?); next rest prepSql bParams tx? false
-          else if upper == "COMMIT" || upper == "ROLLBACK" then
-            let baseResp := pgCmdDone (if upper == "COMMIT" && aborted then "ROLLBACK" else upper)
-            let resp ← match tx? with
-              | some tid =>
-                  if upper == "COMMIT" && !aborted then
-                    match ← Prim.sqliteTxCommit tid with | .error e => pure (pgErr e) | .ok () => pure baseResp
-                  else Prim.sqliteTxRollback tid; pure baseResp
-              | none => pure baseResp
-            send (resp ++ pgReady); next rest prepSql bParams none false
-          else if aborted then send (pgAbortedErr ++ pgReady tx? true); next rest prepSql bParams tx? true
-          else if upper.contains "ROW LEVEL SECURITY" || upper.contains "CREATE POLICY" || upper.contains "DROP POLICY" || upper.contains "DO $QED_CHK$" then
-            rlsDdlRef.modify (·.push sql)
-            send (pgCmdDone "ALTER TABLE" ++ pgReady tx?); next rest prepSql bParams tx? false
-          else match ← Prim.sqliteDdl sqliteFile sql with
-            | .ok () => send (pgCmdDone "CREATE TABLE" ++ pgReady tx?); next rest prepSql bParams tx? false
-            | .error e => let ab := tx?.isSome; send (pgErr e ++ pgReady tx? ab); next rest prepSql bParams tx? ab
-      | 'P' =>
-          let n1 := findZeroByte payload 0; let nextSql := utf8Str (payload.extract (n1 + 1) (findZeroByte payload (n1 + 1)))
-          send (pgFrame '1' ByteArray.empty); next rest nextSql bParams tx? aborted
-      | 'B' =>
-          let o2 := findZeroByte payload (findZeroByte payload 0 + 1) + 1; let o3 := o2 + 2 + pgR16 payload o2 * 2
-          let ps := pgReadBindParams payload (pgR16 payload o3) (o3 + 2) #[]
-          parsedSqlRef.modify (·.push prepSql); send (pgFrame '2' ByteArray.empty); next rest prepSql ps tx? aborted
-      | 'E' =>
-          if aborted then send pgAbortedErr; next rest prepSql bParams tx? true
-          else if prepSql.startsWith "SELECT set_config('qed.user_id'" then
-            let uid := match bParams[0]? with | some (SqlVal.text s) => s | _ => ""
-            let ptag := match bParams[1]? with | some (SqlVal.text s) => s | _ => ""
-            sessionVarsRef.modify (·.push (uid, ptag))
-            let row := #[SqlVal.text uid, SqlVal.text ptag]
-            send (pgRowDescription row ++ pgDataRow row ++ pgCmdDone "SELECT 1")
-            next rest prepSql bParams tx? false
-          else
-            let (sqliteSql, sqliteParams) := translatePgSql prepSql bParams
-            let execRes ← match tx? with | some tid => Prim.sqliteTxExec tid sqliteSql sqliteParams | none => Prim.sqliteExec sqliteFile sqliteSql sqliteParams
-            match execRes with
-            | .error e =>
-                let ab := tx?.isSome; send (pgErrCode (if e.contains "UNIQUE" then "23505" else "42000") e)
-                next rest prepSql bParams tx? ab
-            | .ok res =>
-                let upperSql := prepSql.trimAscii.toString.toUpper
-                let frames := if h : 0 < res.rows.size then res.rows.foldl (init := pgRowDescription res.rows[0]) fun f row => f ++ pgDataRow row
-                  else if ["SELECT COUNT", "SELECT SUM", "SELECT MIN", "SELECT MAX"].any (upperSql.startsWith ·) then pgRowDescription #[.int 0] else ByteArray.empty
-                let verb := (upperSql.splitOn " ").headD "OK"
-                send (frames ++ pgCmdDone (if verb == "INSERT" then s!"INSERT 0 {res.affected}" else s!"{verb} {if res.rows.size > 0 then res.rows.size else res.affected}"))
-                next rest prepSql bParams tx? false
-      | 'S' => send (pgReady tx? aborted); next rest prepSql bParams tx? aborted
-      | 'X' => return tx?
-      | _ => next rest prepSql bParams tx? aborted
-
-private def handlePgConn (conn : UInt64) (sqliteFile expectedUser expectedPass expectedDb : String)
-    (parsedSqlRef rlsDdlRef : IO.Ref (Array String)) (sessionVarsRef : IO.Ref (Array (String × String)))
-    (scramCountRef : IO.Ref Nat) (startupOkRef : IO.Ref Bool) : IO Unit := do
-  let send (bs : ByteArray) : IO Unit := discard <| Prim.outboundWriteAll conn bs
-  let some buf0 ← pgStartupLoop conn expectedUser expectedDb startupOkRef 16 ByteArray.empty | return
-  let (saltBytes, iters) := ("qedsalt012345678".toUTF8, 4096)
-  let some ('p', p1, b1) ← pgNextTagged conn buf0 | return
-  let nul := findZeroByte p1 0; let cf1 := utf8Str (p1.extract (nul + 5) (nul + 5 + (pgRi32 p1 (nul + 1)).toNat))
-  if utf8Str (p1.extract 0 nul) != "SCRAM-SHA-256" || !cf1.startsWith "n,," then send (pgErr "unsupported SASL mechanism"); return
-  let clientFirstBare := dropChars cf1 3
-  let clientNonce := match (clientFirstBare.splitOn "r=").drop 1 with | r :: _ => (r.splitOn ",").headD "" | [] => ""
-  let serverFirst := s!"r={clientNonce}qedservernonce9876,s={Net.base64Encode saltBytes},i={iters}"
-  send (pgAuthMsg 11 serverFirst.toUTF8)
-  let some ('p', p2, b2) ← pgNextTagged conn b1 | return
-  let [clientFinalNoProof, clientProofB64] := (utf8Str p2).splitOn ",p=" | send (pgErr "malformed SASLResponse"); return
-  let salted ← Prim.pbkdf2HmacSha256 expectedPass.toUTF8 saltBytes iters.toUInt32
-  let clientKey ← Prim.hmacSha256 salted "Client Key".toUTF8
-  let (storedKey, serverKey) := (← Prim.sha256 clientKey, ← Prim.hmacSha256 salted "Server Key".toUTF8)
-  let authMsg := s!"{clientFirstBare},{serverFirst},{clientFinalNoProof}"
-  if clientProofB64 != Net.base64Encode (xorBytes clientKey (← Prim.hmacSha256 storedKey authMsg.toUTF8)) then send (pgErr "SCRAM-SHA-256 authentication failed"); return
-  let serverSig ← Prim.hmacSha256 serverKey authMsg.toUTF8
-  scramCountRef.modify (· + 1); send (pgAuthMsg 12 (s!"v={Net.base64Encode serverSig}").toUTF8 ++ pgAuthMsg 0 ++ pgReady)
-  if let some tid ← pgSessionLoop conn sqliteFile parsedSqlRef rlsDdlRef sessionVarsRef 10000 b2 "" #[] none false then Prim.sqliteTxRollback tid
-
-private def startPgWireMock (sqliteFile user pass dbName : String) : IO (Except String PgWireMock) := do
-  let (parsedSqlRef, rlsDdlRef, sessionVarsRef, scramCountRef, startupOkRef) :=
-    (← IO.mkRef #[], ← IO.mkRef #[], ← IO.mkRef #[], ← IO.mkRef 0, ← IO.mkRef false)
-  let res ← startMockTcpServer (concurrent := true) fun conn =>
-    handlePgConn conn sqliteFile user pass dbName parsedSqlRef rlsDdlRef sessionVarsRef scramCountRef startupOkRef
-  return res.map fun (port, stop) =>
-    { url := s!"postgres://{user}:{pass}@127.0.0.1:{port}/{dbName}?sslmode=disable", parsedSqlRef, rlsDdlRef, sessionVarsRef, scramCountRef, startupOkRef, stop }
-
 private def runMovedDbChecks (c : TestChecker) : IO Unit := do
   let mk (p1 p2 i1 i2 : String) := SqlQuery.select (sql!"items") [sql!"id"]
     (.binOp .and (.startsWith (.col (sql!"title")) (.param (.text p1))) (.binOp .and (.contains (.col (sql!"title")) (.param (.text p2))) (.inList (.col (sql!"id")) [.text i1, .text i2])))
     (limit := some 10) (offset := some 5)
   let (oldTbl, newTbl, _) := DbChecks.mkMigrationFixture (sql!"items")
-  let steps := diffTableSchemas [oldTbl] [newTbl]; let (pgDdl, sqDdl) := (renderMigrationDdl .postgres steps, renderMigrationDdl .sqlite steps)
+  let steps := diffTableSchemas [oldTbl] [newTbl]; let pgDdl := renderMigrationDdl steps
   c.checkAll [
-    ("[ddl] VaultDb postgres/sqlite/rls DDL",
-      hasAll (DbChecks.VaultDb.ddl .postgres) ["CREATE TABLE IF NOT EXISTS \"notes\"", "CHECK (1 <= LENGTH(\"body\") AND LENGTH(\"body\") <= 2000)"] &&
-      (DbChecks.VaultDb.ddl .sqlite).contains "CREATE INDEX IF NOT EXISTS \"idx_notes_0\" ON \"notes\" (\"ownerId\", \"version\")" &&
+    ("[ddl] VaultDb postgres/rls DDL",
+      hasAll DbChecks.VaultDb.ddl ["CREATE TABLE IF NOT EXISTS \"notes\"", "CHECK (1 <= LENGTH(\"body\") AND LENGTH(\"body\") <= 2000)",
+        "CREATE INDEX IF NOT EXISTS \"idx_notes_0\" ON \"notes\" (\"ownerId\", \"version\")"] &&
       hasAll DbChecks.VaultDb.rlsDdl ["ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY", "FOR SELECT", "FOR INSERT", "FOR UPDATE", "FOR DELETE", "current_setting('qed.user_id', true)"] &&
       hasAll DbChecks.DefaultDenyDb.rlsDdl ["ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY", "USING (FALSE)", "WITH CHECK (FALSE)"]),
     ("[ddl] ShopDb migration DDL & SQLi parameterization",
       DbChecks.sameCompiledSql (mk "Rust" "Lean" "a" "b") (mk "'; DROP TABLE items; --" "%' OR 1=1 --" "'; DELETE FROM items;" "x") &&
-      hasAll pgDdl ["ADD COLUMN IF NOT EXISTS \"notes\" TEXT", "ADD COLUMN IF NOT EXISTS \"views\" BIGINT NOT NULL DEFAULT 0"] && hasAll sqDdl ["ADD COLUMN \"views\" INTEGER NOT NULL DEFAULT 0", "CREATE INDEX IF NOT EXISTS \"idx_items_0\""]),
+      hasAll pgDdl ["ADD COLUMN IF NOT EXISTS \"notes\" TEXT", "ADD COLUMN IF NOT EXISTS \"views\" BIGINT NOT NULL DEFAULT 0", "CREATE INDEX IF NOT EXISTS \"idx_items_0\""]),
     ("[ddl] EncVaultDb derived ciphertext CHECK bounds",
-      hasAll (DbChecks.EncVaultDb.ddl .postgres) ["\"body\" TEXT NOT NULL CHECK (40 <= LENGTH(\"body\") AND LENGTH(\"body\") <= 304)", "\"note\" TEXT NOT NULL CHECK (40 <= LENGTH(\"note\") AND LENGTH(\"note\") <= 1104)", "\"raw\" TEXT CHECK (40 <= LENGTH(\"raw\"))"]),
+      hasAll DbChecks.EncVaultDb.ddl ["\"body\" TEXT NOT NULL CHECK (40 <= LENGTH(\"body\") AND LENGTH(\"body\") <= 304)", "\"note\" TEXT NOT NULL CHECK (40 <= LENGTH(\"note\") AND LENGTH(\"note\") <= 1104)", "\"raw\" TEXT CHECK (40 <= LENGTH(\"raw\"))"]),
     ("[ddl] RoadmapDb FK/enum/field/scaling CHECK & NOT VALID DDL + backfill",
-      hasAll (DbChecks.RoadmapDb.ddl .postgres) ["ON DELETE CASCADE", "ON DELETE SET NULL", "ON DELETE RESTRICT", "CHECK (\"stage\" IN ('queued', 'in-progress', 'live', 'failed'))",
+      hasAll DbChecks.RoadmapDb.ddl ["ON DELETE CASCADE", "ON DELETE SET NULL", "ON DELETE RESTRICT", "CHECK (\"stage\" IN ('queued', 'in-progress', 'live', 'failed'))",
         "\"slug\" TEXT NOT NULL PRIMARY KEY", "\"port\" BIGINT NOT NULL CHECK (\"port\" >= 0)", "\"altPort\" BIGINT", "CONSTRAINT \"qed_chk_scaling_0\" CHECK (\"minInstances\" <= \"maxInstances\")",
         "CONSTRAINT \"qed_chk_scaling_1\" CHECK ((((\"plan\" = 'pro' OR \"plan\" = 'enterprise')) OR ((\"minInstances\" = 0 AND \"maxInstances\" <= 1))))"] &&
-      hasAll (DbChecks.RoadmapDb.ddl .sqlite) ["\"port\" INTEGER NOT NULL CHECK (\"port\" >= 0)", "ON DELETE CASCADE"] && hasAll (renderDatabaseCheckDdl DbChecks.RoadmapDb.config.tables) ["ADD CONSTRAINT \"qed_chk_scaling_1\" CHECK", "NOT VALID"] &&
-      (DbChecks.RoadmapDb.config.backfills[0]?.map fun q => (q.compile .postgres).1.contains "UPDATE \"projects\" SET \"note\" = $1 WHERE (\"note\" IS NULL)") == some true),
+      hasAll (renderDatabaseCheckDdl DbChecks.RoadmapDb.config.tables) ["ADD CONSTRAINT \"qed_chk_scaling_1\" CHECK", "NOT VALID"] &&
+      (DbChecks.RoadmapDb.config.backfills[0]?.map fun q => q.compile.1.contains "UPDATE \"projects\" SET \"note\" = $1 WHERE (\"note\" IS NULL)") == some true),
     ("[ddl] MultiTenantDb cross-table EXISTS RLS DDL",
       hasAll DbChecks.MultiTenantDb.rlsDdl ["EXISTS (SELECT 1 FROM \"app_members\" AS \"m\" WHERE", "\"apps\".\"id\"", "EXISTS (SELECT 1 FROM \"org_members\" AS \"om\" WHERE", "\"m\".\"role\" IN ('owner', 'admin')"]),
     ("[ddl] TxLeaseDb RLS DDL", hasAll DbChecks.TxLeaseDb.rlsDdl ["ENABLE ROW LEVEL SECURITY", "current_setting('qed.user_id', true)"]),
+    ("[ddl] VerifiedExamplesDb & ClaimsRlsDb claim-based RLS DDL",
+      hasAll DbChecks.VerifiedExamplesDb.rlsDdl ["current_setting('qed.claims', true)", "IS NOT DISTINCT FROM 'admin'"] &&
+      !(DbChecks.VerifiedExamplesDb.rlsDdl.contains "FOR SELECT USING (TRUE)") &&
+      hasAll DbChecks.ClaimsRlsDb.rlsDdl [
+        "current_setting('qed.claims', true)", "->> 'tenant') IS NOT DISTINCT FROM \"tenant_docs\".\"tenantId\"",
+        "->> 'email_verified') IS NOT DISTINCT FROM 'true'", "->> 'suspended') IS NULL",
+        "->> 'role') IS NOT DISTINCT FROM 'admin'", "->> 'tier') IN ('pro', 'enterprise')",
+        "->> 'region') IS NULL OR", "NOT IN ('blocked')", "COALESCE((COALESCE(NULLIF(current_setting('qed.claims', true), ''), '{}')::jsonb ->> 'verified')"]),
+    ("[db-pure] AuthToken.rlsClaimsJson first-wins dedup",
+      let dupTok := AuthToken.ofUser "u1" [("role", "admin"), ("tenant", "acme"), ("role", "guest")]
+      AuthToken.anonymous.rlsClaimsJson == "{}" &&
+      dupTok.rlsClaimsJson == "{\"role\":\"admin\",\"tenant\":\"acme\"}"),
     ("[db-pure] SQLi parameterization, migration safety, mappings, Date/Int FromSql, empty select, & Meta codecs",
       let mkN (v : String) := SqlQuery.select (sql!"notes") [sql!"id"] (.binOp .eq (.col (sql!"ownerId")) (.param (.text v)))
       let (_, _, unsafeCol) := DbChecks.mkMigrationFixture (sql!"items")
       let d? := Qed.Date.mk? 2026 11 25
       let (tbl, col) := (sql!"projects", sql!"owner_id")
-      let emptySel := (SqlQuery.select tbl [] .litTrue).compile .postgres
+      let emptySel := (SqlQuery.select tbl [] .litTrue).compile
       let cents := DbChecks.DollarsToCentsMap.encode ⟨25, by decide⟩
       let m : DbChecks.RotatingVaultDb.entries.Meta := { id := 7, ownerId := "u1", label := "api-key" }
       DbChecks.sameCompiledSql (mkN "alice") (mkN "' OR 1=1; DROP TABLE notes; --") &&
@@ -239,22 +60,21 @@ private def runMovedDbChecks (c : TestChecker) : IO Unit := do
       !(DbChecks.DollarsToCentsMap.decode 1000100).isOk && !DbChecks.EncVaultDb.secrets.contains "QED_TEST_ENC_KEY" &&
       (match d?.map fun d => FromSql.fromSql (α := Qed.Date) (ToSql.toSql d) with | some (.ok d') => some d' == d? | _ => false) &&
       DbChecks.RoadmapDb.config.backfills.length == 1 && FromSql.fromSql (α := Int) (.text "-42") == .ok (-42) && !(FromSql.fromSql (α := Int) (.text "not_int")).isOk &&
-      !emptySel.1.contains "*" && emptySel.1.contains "0 = 1" && ((SqlQuery.selectAll tbl .litTrue).compile .postgres).1 == "SELECT * FROM \"projects\" WHERE TRUE" &&
-      ((SqlQuery.insertOrIgnore tbl [(col, .text "a")] [] [col]).compile .postgres).1 == "INSERT INTO \"projects\" (\"owner_id\") VALUES ($1) ON CONFLICT DO NOTHING RETURNING \"owner_id\"" &&
+      !emptySel.1.contains "*" && emptySel.1.contains "0 = 1" && (SqlQuery.selectAll tbl .litTrue).compile.1 == "SELECT * FROM \"projects\" WHERE TRUE" &&
+      (SqlQuery.insertOrIgnore tbl [(col, .text "a")] [] [col]).compile.1 == "INSERT INTO \"projects\" (\"owner_id\") VALUES ($1) ON CONFLICT DO NOTHING RETURNING \"owner_id\"" &&
       (let g := SqlExpr.existsSubquery (sql!"app_members") (sql!"m") (.binOp .eq (.col (sql!"appId")) (.param (.text "app1")))
        let gBad := SqlExpr.existsSubquery (sql!"app_members") (sql!"m") (.binOp .eq (.col (sql!"appId")) (.param (.text "'; DROP TABLE apps; --")))
        let q1 := SqlQuery.insert (sql!"deployments") [(sql!"id", .text "d1"), (sql!"seq", .int 1), (sql!"active", .bool true), (sql!"blob", .null)] [sql!"id"] (some g) [.text, .int, .bool, .bytes]
        let q2 := SqlQuery.insert (sql!"deployments") [(sql!"id", .text "' OR 1=1"), (sql!"seq", .int 99), (sql!"active", .bool false), (sql!"blob", .bytes ByteArray.empty)] [sql!"id"] (some gBad) [.text, .int, .bool, .bytes]
        let qIgn := SqlQuery.insertOrIgnore (sql!"deployments") [(sql!"id", .text "d1")] [sql!"id"] [sql!"id"] (some g) [.text]
-       (q1.compile .postgres).1 == "INSERT INTO \"deployments\" (\"id\", \"seq\", \"active\", \"blob\") SELECT CAST($1 AS TEXT), CAST($2 AS BIGINT), CAST($3 AS BOOLEAN), CAST($4 AS BYTEA) WHERE EXISTS (SELECT 1 FROM \"app_members\" AS \"m\" WHERE (\"appId\" = $5)) RETURNING \"id\"" &&
-       (q1.compile .sqlite).1 == "INSERT INTO \"deployments\" (\"id\", \"seq\", \"active\", \"blob\") SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM \"app_members\" AS \"m\" WHERE (\"appId\" = ?5)) RETURNING \"id\"" &&
-       (qIgn.compile .postgres).1 == "INSERT INTO \"deployments\" (\"id\") SELECT CAST($1 AS TEXT) WHERE EXISTS (SELECT 1 FROM \"app_members\" AS \"m\" WHERE (\"appId\" = $2)) ON CONFLICT (\"id\") DO NOTHING RETURNING \"id\"" &&
+       q1.compile.1 == "INSERT INTO \"deployments\" (\"id\", \"seq\", \"active\", \"blob\") SELECT CAST($1 AS TEXT), CAST($2 AS BIGINT), CAST($3 AS BOOLEAN), CAST($4 AS BYTEA) WHERE EXISTS (SELECT 1 FROM \"app_members\" AS \"m\" WHERE (\"appId\" = $5)) RETURNING \"id\"" &&
+       qIgn.compile.1 == "INSERT INTO \"deployments\" (\"id\") SELECT CAST($1 AS TEXT) WHERE EXISTS (SELECT 1 FROM \"app_members\" AS \"m\" WHERE (\"appId\" = $2)) ON CONFLICT (\"id\") DO NOTHING RETURNING \"id\"" &&
        DbChecks.sameCompiledSql q1 q2) &&
       DbChecks.RotatingVaultDb.secrets == #["VAULT_PRIMARY_KEY"] && DbChecks.RotatingVaultDb.entries.metaColNames == ["id", "ownerId", "label"] &&
       Qed.fromJson (α := DbChecks.RotatingVaultDb.entries.Meta) (Qed.toJson m) == .ok m &&
       Qed.Proto.decode (α := DbChecks.RotatingVaultDb.entries.Meta) (Qed.Proto.encode m) == .ok m)]
 
-private def runVaultSuite (c : TestChecker) (label : String) (srv : NativeServerProc) (aliceTok bobTok : String) (testRestart : Bool := false) : IO Unit := do
+private def runVaultSuite (c : TestChecker) (label : String) (srv : NativeServerProc) (dbUrl aliceTok bobTok : String) (testRestart : Bool := false) : IO Unit := do
   let (sqli, lbl) := ("' OR 1=1; DROP TABLE notes; --", fun s => s!"[{label}] {s}")
   let call (fn : String) (req := ByteArray.empty) (tok? : Option String := none) := httpRpc srv.port "VaultApi" fn req tok?
   let alice (fn : String) (req := ByteArray.empty) := call fn req (some aliceTok)
@@ -268,6 +88,16 @@ private def runVaultSuite (c : TestChecker) (label : String) (srv : NativeServer
       c.checkRpcDomainOk (E := DbChecks.VaultApi.createNote.Error) (α := DbChecks.VaultDb.notes) (lbl s!"{tag} payload") (.ok (ε := String) r.body) k)
   checkCreate "alice createNote(1)" 1 "hello verified db" (c.checkEq (lbl "alice createNote(1) payload") · { id := 1, ownerId := "alice", body := "hello verified db", version := 0, status := "draft" })
   checkCreate "alice createNote(2) SQLi stored safely" 2 sqli fun got => c.checkEq (lbl "alice createNote(2) verbatim body") got.body sqli
+  -- Verify real PostgreSQL FORCE ROW LEVEL SECURITY on `notes`
+  c.checkOkBy (lbl "real Postgres relrowsecurity & relforcerowsecurity enabled on notes")
+    (← PgWire.execParameterized dbUrl "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'notes'" #[])
+    (·.rows == #[#[.bool true, .bool true]]) true
+  c.checkOkBy (lbl "real Postgres FORCE RLS hides notes without qed.user_id session var")
+    (← PgWire.execParameterized dbUrl "SELECT COUNT(*) FROM \"notes\"" #[])
+    (fun r => match r.rows[0]?.bind (·[0]?) with | some (SqlVal.int n) => n | _ => -1) (0 : Int)
+  c.checkOkBy (lbl "real Postgres FORCE RLS returns alice's 2 notes when qed.user_id = alice")
+    (← PgWire.execParameterizedWithSession dbUrl "SELECT COUNT(*) FROM \"notes\"" #[] "alice" "user:alice")
+    (fun r => match r.rows[0]?.bind (·[0]?) with | some (SqlVal.int n) => n | _ => -1) (2 : Int)
   forList [("alice countMyNotes == 2", alice "countMyNotes", 2), ("bob countMyNotes == 0 (RLS)", bob "countMyNotes", 0), ("bob deleteNote(1) == 0 (RLS)", bob "deleteNote" id1, 0)] fun (tag, act, want) => do c.checkRpcProto (lbl tag) (← act) (want : Nat)
   forList [("alice listMyNotes returns 2 notes", alice "listMyNotes", 2), ("bob listMyNotes == 0 (RLS)", bob "listMyNotes", 0)] fun (tag, act, want) => do c.checkRpcProtoBy (α := Array DbChecks.VaultDb.notes) (lbl tag) (← act) (·.size) want
   forList [("bob getNote(1) == none (RLS)", bob "getNote" id1, (none : Option DbChecks.VaultDb.notes)), ("bob editNote(1) == none (RLS)", bob "editNote" (encNote 1 "pwned"), none),
@@ -287,13 +117,14 @@ private def runVaultSuite (c : TestChecker) (label : String) (srv : NativeServer
 set_option warn.classDefReducibility false in
 @[noinline, nospecialize]
 private def withRedirectedDb (ep : DbEndpoint) : MonadServer IO :=
-  let (base, r) := (Native.mkNativeServerInst none none, fun cfg : DbConfig => { cfg with endpoint := ep, devFallback? := none })
+  let (base, r) := (Native.mkNativeServerInst none none, fun cfg : DbConfig => { cfg with endpoint := ep, devFallback? := none, envEndpoints? := none })
   { exec := fun
       | .dbExec c q auth => base.exec (.dbExec (r c) q auth) | .dbExecDdl c => base.exec (.dbExecDdl (r c)) | .dbTxBegin c auth => base.exec (.dbTxBegin (r c) auth)
       | .dbTxExec c t q => base.exec (.dbTxExec (r c) t q) | .dbTxCommit c t => base.exec (.dbTxCommit (r c) t) | .dbTxRollback c t => base.exec (.dbTxRollback (r c) t) | eff => base.exec eff }
 
 @[noinline, nospecialize]
-private def runShopDirectSuite (c : TestChecker) (label : String) (srvInst : MonadServer IO) (testConcurrentReaders : Bool := false) : IO Unit := do
+private def runShopDirectSuite (c : TestChecker) (label : String) (dbUrl : String) : IO Unit := do
+  let srvInst := withRedirectedDb (.postgresUrl dbUrl (ssrfGuard := false))
   let lbl (s : String) := s!"[{label}] {s}"; let stBox ← Prim.mkStateBox DbChecks.ShopApi.initState; let atomicInst : MonadAtomic DbChecks.ShopApi.State IO := Native.withStateBox stBox
   c.expectOk (lbl "ShopDb schema init") (← @MonadServer.dbExecDdl IO srvInst DbChecks.ShopDb.config) fun () => do
     c.check (lbl "ShopDb schema initialized") true
@@ -309,7 +140,8 @@ private def runShopDirectSuite (c : TestChecker) (label : String) (srvInst : Mon
     c.checkEq (lbl "atomic txOps incremented 3 times inside transactions") (← Prim.atomicRead stBox (·.txOps)) 3
     c.checkRpcDomainErr (E := DbChecks.ShopApi.createPairDotSyntax.Error) (α := DbChecks.ShopDb.items) (lbl "db.transaction: returned fail(.aborted)")
       (← alice "createPairDotSyntax" (mkTxReq "a_rolled_back" "Ghost Author" "i_ghost" "Ghost Item" 99999)) (·.tag == .aborted)
-    c.checkOkBy (lbl "rolled-back author does NOT exist in DB") (← @MonadServer.dbExec IO srvInst DbChecks.ShopDb.config (SqlQuery.count (sql!"authors") (.binOp .eq (.col (sql!"id")) (.param (.text "a_rolled_back")))) AuthToken.anonymous)
+    c.checkOkBy (lbl "rolled-back author does NOT exist in DB")
+      (← @MonadServer.dbExec IO srvInst DbChecks.ShopDb.config (SqlQuery.count (sql!"authors") (.binOp .eq (.col (sql!"id")) (.param (.text "a_rolled_back")))) (AuthToken.ofUser "alice"))
       (fun res => match res.rows[0]?.bind (·[0]?) with | some (SqlVal.int n) => n | _ => -1) (0 : Int)
     forList [("startsWith+contains+orderBy(-price) returns [i2, i1]", "Lean", "4", 0, #["i2", "i1"]), ("offset=1 returns [i1]", "Lean", "4", 1, #["i1"]), ("LIKE escapes literal % safely", "Rust", "100%", 0, #["i3"])] fun (tag, pfx, sub, off, want) => do
       c.checkProtoBy (α := Array DbChecks.ShopDb.items) (lbl tag) (← alice "searchItems" (Qed.Proto.encode (pfx, (sub, off)))) (·.map (·.id)) want
@@ -323,8 +155,7 @@ private def runShopDirectSuite (c : TestChecker) (label : String) (srvInst : Mon
     c.checkProtoBy (α := Option (DbChecks.ShopDb.items × DbChecks.ShopDb.authors)) (lbl "FK join findOne returns some (i2, Alan Turing)")
       (← alice "topItemWithAuthor") (·.map fun (it, au) => (it.id, au.name)) (some ("i2", "Alan Turing"))
     c.checkProtoBy (α := Option (DbChecks.ShopDb.items × DbChecks.ShopDb.authors)) (lbl "bob FK join findOne returns none (RLS)") (← bob "topItemWithAuthor") Option.isNone true
-    if testConcurrentReaders then
-      c.check (lbl "8 concurrent SQLite reader-pool queries succeeded") (← runParallelAll 8 do return match ← alice "totalInventoryValue" with | .ok bs => Qed.Proto.decode (α := Nat) bs == .ok 400 | .error _ => false)
+    c.check (lbl "8 concurrent pooled Postgres queries succeeded") (← runParallelAll 8 do return match ← alice "totalInventoryValue" with | .ok bs => Qed.Proto.decode (α := Nat) bs == .ok 400 | .error _ => false)
     forList [("i4", "a1", "Lean 4 Tactics", 200), ("i5", "a1", "Lean 4 Metaprogramming", 300), ("i6", "a2", "Compiler Design", 100)] fun (iid, aid, title, price) => do
       c.expectOk (lbl s!"addItem({iid})") (← alice "addItem" (Qed.Proto.encode (iid, (aid, (title, price))))) fun _ => pure ()
     c.checkProto (lbl "groupBy(authorId).orderBy(-count).count() == [(a1,3),(a2,2),(a3,1)]") (← alice "countItemsByAuthor") (#[("a1", 3), ("a2", 2), ("a3", 1)] : Array (String × Nat))
@@ -333,23 +164,46 @@ private def runShopDirectSuite (c : TestChecker) (label : String) (srvInst : Mon
     c.checkProto (lbl "groupBy(authorId).orderBy(authorId).min(price) == [(a1,100),(a2,100),(a3,50)]") (← alice "minPriceByAuthor") (#[("a1", 100), ("a2", 100), ("a3", 50)] : Array (String × Nat))
     c.checkProto (lbl "groupBy(authorId).orderBy(authorId).max(price) == [(a1,300),(a2,250),(a3,50)]") (← alice "maxPriceByAuthor") (#[("a1", 300), ("a2", 250), ("a3", 50)] : Array (String × Nat))
     c.checkProto (lbl "groupBy([ownerId,authorId]).count() == [(alice,a1,3),(alice,a2,2),(alice,a3,1)]") (← alice "countByOwnerAndAuthor") (#[("alice", "a1", 3), ("alice", "a2", 2), ("alice", "a3", 1)] : Array (String × String × Nat))
+    -- Real Postgres 25P02 aborted transaction + insertOrIgnore inside tx
+    let _ ← alice "insertAuthorOrIgnore" (Qed.Proto.encode ("pg_25p02_a", "Author"))
+    let abortedTxRes ← alice "abortedDupAuthorTx" (Qed.Proto.encode "pg_25p02_a")
+    c.check "[pg-25p02] COMMIT on aborted Postgres tx returns error (never silent .ok)" (!abortedTxRes.isOk) "expected finishPgTx error on aborted tx"
+    c.checkProtoBy (α := Option DbChecks.ShopDb.authors) "[pg-25p02] insertOrIgnore inside Postgres tx commits cleanly & ignores dup"
+      (← alice "txInsertAuthorOrIgnore" (Qed.Proto.encode ("pg_25p02_a", "dup-ignored"))) Option.isNone true
+    -- Real Postgres SSRF guard & app-DB lock checks
+    let ssrfRes ← PgWire.execParameterized dbUrl "SELECT 1" #[] (ssrfGuard := true)
+    c.check "[pg-ssrf] dynamic postgresUrl SSRF guard rejects loopback 127.0.0.1" (match ssrfRes with | .error _ => true | .ok _ => false) "expected SSRF rejection"
+    withTestPgDb c "[pg-ext-lock] provision external PG DB" "ext_pg" fun extUrl => do
+      discard <| PgWire.execDdl extUrl "CREATE TABLE IF NOT EXISTS \"ext_items\" (\"id\" TEXT PRIMARY KEY)"
+      let rawInst := Native.mkNativeServerInst none none
+      let rSelf ← @PgHandle.queryReadOnly IO _ rawInst (PgHandle.connect dbUrl (ssrfGuard := false)) (SqlQuery.count (sql!"authors") .litTrue) rfl
+      let rLocalhost ← @PgHandle.queryReadOnly IO _ rawInst (PgHandle.connect (dbUrl.replace "127.0.0.1" "localhost") (ssrfGuard := false)) (SqlQuery.count (sql!"authors") .litTrue) rfl
+      let rExt ← @PgHandle.queryReadOnly IO _ rawInst (PgHandle.connect extUrl (ssrfGuard := false)) (SqlQuery.count (sql!"ext_items") .litTrue) rfl
+      let rExtTbls ← @PgHandle.listTables IO _ rawInst (PgHandle.connect extUrl (ssrfGuard := false)) "public"
+      c.checkAll [
+        ("[pg-app-lock] Db.postgres/PgHandle targeting app DB rejected with 403", match rSelf with | .error e => e.code == 403 && e.message.contains "application-owned database" | .ok _ => false),
+        ("[pg-app-lock] Db.postgres/PgHandle localhost alias to app DB rejected with 403", match rLocalhost with | .error e => e.code == 403 && e.message.contains "application-owned database" | .ok _ => false),
+        ("[pg-app-lock] Db.postgres/PgHandle targeting separate external DB succeeds", rExt.isOk),
+        ("[pg-app-lock] PgHandle.listTables reads real pg_catalog.pg_tables", match rExtTbls with | .ok ts => ts.any (·.name == "ext_items") | .error _ => false)]
 
-private def runMigrationSuite (c : TestChecker) (tmpDir : String) : IO Unit := do
-  let migDb := s!"{tmpDir}/migrate.db"
+private def runMigrationSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
   let (v1Table, v2Table, unsafeCol) := DbChecks.mkMigrationFixture (sql!"widgets") [{ name := sql!"name", colType := .text }] (sql!"sku")
-  let mkCfg (t : TableSchema) : DbConfig := { name := "MigDb", endpoint := .sqlitePath migDb, tables := [t] }
+  let mkCfg (t : TableSchema) : DbConfig := { name := "MigDb", endpoint := .postgresUrl dbUrl false, tables := [t] }
   c.expectOk "[migrate] v1 init" (← Native.migrateDatabase (mkCfg v1Table)) fun steps => do
     c.checkEq "[migrate] v1 initial creates 1 table" steps.length 1
-    let (insSql, insParams) := (SqlQuery.insert (sql!"widgets") [(sql!"id", .text "w1"), (sql!"name", .text "Sprocket")] []).compile .sqlite
-    c.expectOk "[migrate] insert v1 row" (← Prim.sqliteExec migDb insSql insParams) fun _ => pure ()
+    let (insSql, insParams) := (SqlQuery.insert (sql!"widgets") [(sql!"id", .text "w1"), (sql!"name", .text "Sprocket")] []).compile
+    c.expectOk "[migrate] insert v1 row" (← PgWire.execParameterized dbUrl insSql insParams) fun _ => pure ()
     let v2Cfg := mkCfg v2Table
     c.checkOkBy "[migrate] v1 -> v2 applied 3 additive steps (2 cols + 1 idx)" (← Native.migrateDatabase v2Cfg) List.length 3
-    c.checkOkBy "[migrate] existing row preserved with NULL + default 0" (← Prim.sqliteExec migDb "SELECT \"id\", \"name\", \"notes\", \"views\" FROM \"widgets\" WHERE \"id\" = ?" #[.text "w1"]) (·.rows == #[#[.text "w1", .text "Sprocket", .null, .int 0]]) true
+    c.checkOkBy "[migrate] existing row preserved with NULL + default 0"
+      (← PgWire.execParameterized dbUrl "SELECT \"id\", \"name\", \"notes\", \"views\" FROM \"widgets\" WHERE \"id\" = $1" #[.text "w1"])
+      (·.rows == #[#[.text "w1", .text "Sprocket", .null, .int 0]]) true
     c.checkOkBy "[migrate] v2 re-run is idempotent (0 steps)" (← Native.migrateDatabase v2Cfg) List.length 0
     c.checkErrContains "[migrate] unsafe v3 migration rejected" (← Native.migrateDatabase (mkCfg { v2Table with columns := v2Table.columns ++ [unsafeCol] })) "unsafe additive migration"
 
 @[noinline, nospecialize]
-private def runEncryptedColumnSuite (c : TestChecker) (srvInst : MonadServer IO) : IO Unit := do
+private def runEncryptedColumnSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
+  let srvInst := withRedirectedDb (.postgresUrl dbUrl (ssrfGuard := false))
   let cfg := DbChecks.EncVaultDb.config
   c.expectOk "[enc-db] schema init" (← @MonadServer.dbExecDdl IO srvInst cfg) fun () => do
     let alice (fn : String) (req := ByteArray.empty) := @DbChecks.EncVaultApi.dispatchM IO _ srvInst (RequestCtx.forUser "alice") fn req
@@ -360,8 +214,10 @@ private def runEncryptedColumnSuite (c : TestChecker) (srvInst : MonadServer IO)
       (← alice "save" (Qed.Proto.encode ((1 : Nat), (inp1, (some blob : Option ByteArray))))) fun r1 =>
       c.check "[enc-db] insert returns plaintext" (r1.body == "top-secret payload 🔐" && r1.raw == some blob)
     c.expectOk "[enc-db] insert row 2 (same plaintext)" (← alice "save" (Qed.Proto.encode ((2 : Nat), (inp1, (none : Option ByteArray))))) fun _ => pure ()
-    let rawQ := SqlQuery.select (sql!"entries") [sql!"id", sql!"body"] .litTrue (some (sql!"id", .asc)) none none
-    c.expectOk "[enc-db] raw SQLite read" (← @MonadServer.dbExec IO srvInst cfg rawQ AuthToken.anonymous) fun res => do
+    let rawQ := SqlQuery.select (sql!"entries") [sql!"id", sql!"body"] .litTrue [(sql!"id", .asc)] none none
+    c.checkOkBy "[enc-db] anonymous raw read blocked by Postgres FORCE RLS (0 rows)"
+      (← @MonadServer.dbExec IO srvInst cfg rawQ AuthToken.anonymous) (·.rows.size) 0
+    c.expectOk "[enc-db] alice raw Postgres read" (← @MonadServer.dbExec IO srvInst cfg rawQ (AuthToken.ofUser "alice")) fun res => do
       c.check "[enc-db] 2 raw rows stored" (res.rows.size == 2)
       match res.rows[0]?.bind (·[1]?), res.rows[1]?.bind (·[1]?) with
       | some (SqlVal.text ct1), some (SqlVal.text ct2) =>
@@ -373,15 +229,14 @@ private def runEncryptedColumnSuite (c : TestChecker) (srvInst : MonadServer IO)
     c.checkProtoBy (α := Array DbChecks.EncVaultDb.entries) "[enc-db] select decrypts all rows" (← alice "list") (fun rs => rs.map fun r => (r.id, r.body, r.raw)) #[(1, "top-secret payload 🔐", some blob), (2, "top-secret payload 🔐", none)]
     c.checkProtoBy (α := Option DbChecks.EncVaultDb.entries) "[enc-db] updateOne re-encrypts" (← alice "edit" (Qed.Proto.encode ((1 : Nat), inp2))) (fun opt => opt.map (·.body)) (some "updated secret 🔑")
     let tamperQ := SqlQuery.update (sql!"entries") [(sql!"body", .param (.text (String.ofList (List.replicate 44 'A'))))] (.binOp .eq (.col (sql!"id")) (.param (.int 2))) []
-    c.expectOk "[enc-db] raw tamper update" (← @MonadServer.dbExec IO srvInst cfg tamperQ AuthToken.anonymous) fun _ => do
+    c.expectOk "[enc-db] raw tamper update as alice" (← @MonadServer.dbExec IO srvInst cfg tamperQ (AuthToken.ofUser "alice")) fun _ => do
       c.check "[enc-db] tampered ciphertext rejected on read" (!(← alice "get" (Qed.Proto.encode (2 : Nat))).isOk)
     let badLenQ := SqlQuery.insert (sql!"entries") [(sql!"id", .int 99), (sql!"ownerId", .text "alice"), (sql!"body", .text (String.ofList (List.replicate 308 'A'))), (sql!"note", .text (String.ofList (List.replicate 44 'A'))), (sql!"raw", .null)] []
-    c.check "[enc-db] SQLite CHECK rejects oversized ciphertext" (!(← @MonadServer.dbExec IO srvInst cfg badLenQ AuthToken.anonymous).isOk)
+    c.check "[enc-db] Postgres CHECK rejects oversized ciphertext" (!(← @MonadServer.dbExec IO srvInst cfg badLenQ (AuthToken.ofUser "alice")).isOk)
 
-private def runRoadmapSuite (c : TestChecker) (tmpDir : String) : IO Unit := do
-  let dbPath := s!"{tmpDir}/roadmap_worker.db"
-  let cfg := { DbChecks.RoadmapDb.config with endpoint := .sqlitePath dbPath, devFallback? := none, envEndpoints? := none }
-  let srvInst := withRedirectedDb (.sqlitePath dbPath)
+private def runRoadmapSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
+  let cfg := { DbChecks.RoadmapDb.config with endpoint := .postgresUrl dbUrl false, devFallback? := none, envEndpoints? := none }
+  let srvInst := withRedirectedDb (.postgresUrl dbUrl (ssrfGuard := false))
   let asUser (u fn : String) (req := ByteArray.empty) := @DbChecks.RoadmapApi.dispatchM IO _ srvInst (RequestCtx.forUser u) fn req
   c.expectOk "[roadmap] migrateDatabase creates tables" (← Native.migrateDatabase cfg) fun _ => do
     c.checkProtoBy (α := DbChecks.RoadmapDb.orgs) "[roadmap] org inserted" (← asUser "alice" "insertOrg" (Qed.Proto.encode ("org1", "Acme"))) (·.name) "Acme"
@@ -406,14 +261,13 @@ private def runRoadmapSuite (c : TestChecker) (tmpDir : String) : IO Unit := do
       c.checkProtoBy (α := Option DbChecks.RoadmapDb.scaling) "[roadmap] maxInstances decremented atomically" (← asUser "alice" "decScalingMax" (Qed.Proto.encode ("s1", (3 : Nat)))) (·.map (·.maxInstances)) (some 4)
     c.checkProto (α := Nat) "[roadmap] deleted 1 row" (← asUser "alice" "deleteProject" (Qed.Proto.encode "p1")) 1
 
-private def runKeyRotationAndMetaSuite (c : TestChecker) (tmpDir : String) : IO Unit := do
-  let dbPath := s!"{tmpDir}/rotating_vault.db"
+private def runKeyRotationAndMetaSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
   let (envRef, decCountRef) := (← IO.mkRef [("VAULT_PRIMARY_KEY", "key-v1-initial-material-32bytes!")], ← IO.mkRef 0)
-  let srvInst := withMockEnvInst (withRedirectedDb (.sqlitePath dbPath)) (fun v => return (← envRef.get).lookup v) (onDecrypt? := some (decCountRef.modify (· + 1)))
+  let srvInst := withMockEnvInst (withRedirectedDb (.postgresUrl dbUrl (ssrfGuard := false))) (fun v => return (← envRef.get).lookup v) (onDecrypt? := some (decCountRef.modify (· + 1)))
   let cfg := DbChecks.RotatingVaultDb.config
   c.expectOk "[enc-rot] schema init" (← @MonadServer.dbExecDdl IO srvInst cfg) fun () => do
     let alice (fn : String) (req := ByteArray.empty) := @DbChecks.RotatingVaultApi.dispatchM IO _ srvInst (RequestCtx.forUser "alice") fn req
-    forList [((1 : Nat), "stripe-live", "sk_live_alpha"), (2, "github-pat", "ghp_beta")] fun (id, label, sec) => do
+    forList [(1, "stripe-live", "sk_live_alpha"), (2, "github-pat", "ghp_secret_beta")] fun (id, label, sec) => do
       c.expectOk s!"[enc-rot] save row {id} under K1" (← alice "save" (Qed.Proto.encode (id, (label, sec)))) fun _ => pure ()
     envRef.set []; decCountRef.set 0
     c.checkProtoBy (α := Array DbChecks.RotatingVaultDb.entries.Meta) "[enc-meta] selectMeta succeeds without encryption key" (← alice "listMeta") (·.map fun m => (m.id, m.label)) #[(1, "stripe-live"), (2, "github-pat")]
@@ -430,8 +284,8 @@ private def runKeyRotationAndMetaSuite (c : TestChecker) (tmpDir : String) : IO 
     c.checkProtoBy (α := Option DbChecks.RotatingVaultDb.entries) "[enc-rot] rotated row 1 reads with K2 alone" (← alice "get" (Qed.Proto.encode (1 : Nat))) (·.map (·.secret)) (some "sk_live_alpha_v2")
     c.check "[enc-rot] unrotated K1 row 2 fails once K1 removed" (!(← alice "get" (Qed.Proto.encode (2 : Nat))).isOk)
 
-private def runMultiTenantCrossTableSuite (c : TestChecker) (tmpDir : String) : IO Unit := do
-  let srvInst := withRedirectedDb (.sqlitePath s!"{tmpDir}/multi_tenant.db")
+private def runMultiTenantCrossTableSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
+  let srvInst := withRedirectedDb (.postgresUrl dbUrl (ssrfGuard := false))
   c.expectOk "[cross-rls] schema init" (← @MonadServer.dbExecDdl IO srvInst DbChecks.MultiTenantDb.config) fun () => do
     let asUser (u fn : String) (req := ByteArray.empty) := @DbChecks.MultiTenantApi.dispatchM IO _ srvInst (RequestCtx.forUser u) fn req
     forList [("alice", "app1", "Alpha", none), ("alice", "app2", "Beta Org", some "org1"), ("bob", "app3", "Bob Private", none)] fun (u, id, name, orgId) => do
@@ -472,17 +326,21 @@ private def runMultiTenantCrossTableSuite (c : TestChecker) (tmpDir : String) : 
     | .error e => c.check "[cross-rls-ins] dave (viewer) rejected 403 on encrypted app_secret" (e.code == 403) s!"expected 403, got {e.code}"
     | .ok _ => c.check "[cross-rls-ins] dave (viewer) rejected 403 on encrypted app_secret" false "expected 403"
     c.checkProtoBy (α := Array DbChecks.MultiTenantDb.app_secrets) "[cross-rls-ins] encrypted secret roundtrips cleanly" (← asUser "charlie" "listSecrets" (Qed.Proto.encode "app1")) (·.map fun s => (s.id, s.secret)) #[("s1", "sk_live_cross_table")]
-    match ← Prim.sqliteExec s!"{tmpDir}/multi_tenant.db" "SELECT \"secret\" FROM \"app_secrets\" WHERE \"id\" = ?1" #[.text "s1"] with
+    c.checkOkBy "[cross-rls-ins] anonymous raw SQL on app_secrets returns 0 rows (Postgres FORCE RLS)"
+      (← PgWire.execParameterized dbUrl "SELECT \"secret\" FROM \"app_secrets\" WHERE \"id\" = $1" #[.text "s1"]) (·.rows.size) 0
+    match ← PgWire.execParameterizedWithSession dbUrl "SELECT \"secret\" FROM \"app_secrets\" WHERE \"id\" = $1" #[.text "s1"] "alice" "user:alice" with
     | .ok r => c.check "[cross-rls-ins] encrypted secret ciphertext on disk != plaintext" (match r.rows[0]?.bind (·[0]?) with | some (SqlVal.text ct) => ct != "sk_live_cross_table" && ct.length >= 40 | _ => false)
-    | .error e => c.check "[cross-rls-ins] raw sqlite inspect secret" false e
+    | .error e => c.check "[cross-rls-ins] raw Postgres inspect secret" false e
 
-private def runCloudPolicySuite (c : TestChecker) (tmpDir : String) : IO Unit := do
-  let srvInst := withRedirectedDb (.sqlitePath s!"{tmpDir}/cloud_policy.db")
+private def runCloudPolicySuite (c : TestChecker) (dbUrl : String) : IO Unit := do
+  let srvInst := withRedirectedDb (.postgresUrl dbUrl (ssrfGuard := false))
   c.expectOk "[cloud-pol] schema init" (← @MonadServer.dbExecDdl IO srvInst DbChecks.CloudPolicyDb.config) fun () => do
     let asUser (u fn : String) (req := ByteArray.empty) := @DbChecks.CloudPolicyApi.dispatchM IO _ srvInst (RequestCtx.forUser u) fn req
-    forList [("alice", "alice@qed.dev", 5000, false), ("bob", "bob@qed.dev", 2000, false),
-        ("charlie", "charlie@qed.dev", 0, false), ("dave", "dave@qed.dev", 0, false), ("op1", "op@qed.dev", 0, true)] fun (id, email, cap, isOp) => do
-      c.expectOk s!"[cloud-pol] seed account {id}" (← asUser id "seedAccount" (Qed.Proto.encode (id, (email, (cap, isOp))))) fun _ => pure ()
+    let asOps (fn : String) (req := ByteArray.empty) := @DbChecks.CloudPolicyApi.dispatchM IO _ srvInst (RequestCtx.forPrincipal (.system "ops")) fn req
+    c.expectOk "[cloud-pol] seed operator op1" (← asOps "seedOperator" (Qed.Proto.encode "op1")) fun _ => pure ()
+    forList [("alice", "alice@qed.dev", 5000), ("bob", "bob@qed.dev", 2000),
+        ("charlie", "charlie@qed.dev", 0), ("dave", "dave@qed.dev", 0), ("op1", "op@qed.dev", 0)] fun (id, email, cap) => do
+      c.expectOk s!"[cloud-pol] seed account {id}" (← asUser id "seedAccount" (Qed.Proto.encode (id, (email, cap)))) fun _ => pure ()
     forList [("a1", "Alpha"), ("a2", "Beta")] fun (id, name) => do
       c.expectOk s!"[cloud-pol] alice creates {id}" (← asUser "alice" "createApp" (Qed.Proto.encode (id, name))) fun _ => pure ()
     forList [("m1", "a1", "charlie", "admin", "accepted"), ("m2", "a1", "dave", "viewer", "accepted")] fun (id, appId, u, role, status) => do
@@ -499,17 +357,29 @@ private def runCloudPolicySuite (c : TestChecker) (tmpDir : String) : IO Unit :=
     c.checkProtoBy (α := Nat) "[cloud-pol] outsider bob counts 0 of alice managed dbs" (← asUser "bob" "countOwnerManagedDbs" (Qed.Proto.encode "alice")) id 0
     c.checkProtoBy (α := Array DbChecks.CloudPolicyDb.app_secrets.Meta) "[cloud-pol] viewer dave reads secret metadata" (← asUser "dave" "listSecretMeta" (Qed.Proto.encode "a1")) (·.map (·.label)) #["STRIPE_KEY"]
     c.checkProtoBy (α := Option DbChecks.CloudPolicyDb.apps) "[cloud-pol] admin charlie renames a1" (← asUser "charlie" "renameApp" (Qed.Proto.encode ("a1", "Alpha Renamed"))) (·.map (·.name)) (some "Alpha Renamed")
+    -- Phase A.1: Two-state BEFORE UPDATE trigger blocks unauthorized raw SQL updates on real Postgres 17 with SQLSTATE 42501
+    c.checkErrContains "[cloud-pol] BEFORE UPDATE trigger rejects admin charlie hijacking a1.ownerId via raw SQL (42501)"
+      (← PgWire.execParameterizedWithSession dbUrl "UPDATE \"apps\" SET \"ownerId\" = 'charlie' WHERE \"id\" = 'a1'" #[] "charlie" "user:charlie") "42501"
+    c.checkErrContains "[cloud-pol] BEFORE UPDATE trigger rejects viewer dave suspending a1 via raw SQL (42501)"
+      (← PgWire.execParameterizedWithSession dbUrl "UPDATE \"apps\" SET \"suspended\" = TRUE WHERE \"id\" = 'a1'" #[] "dave" "user:dave") "42501"
+    c.checkErrContains "[cloud-pol] Postgres FORCE RLS rejects transfer when former owner loses SELECT visibility" (← asUser "alice" "transferApp" (Qed.Proto.encode ("a1", "bob"))) "42501"
+    c.expectOk "[cloud-pol] alice retains admin membership on a1 before transfer" (← asUser "alice" "addMember" (Qed.Proto.encode ("m0", ("a1", ("alice", ("admin", "accepted")))))) fun _ => pure ()
     c.checkProtoBy (α := Option DbChecks.CloudPolicyDb.apps) "[cloud-pol] alice transfers a1 to bob" (← asUser "alice" "transferApp" (Qed.Proto.encode ("a1", "bob"))) (·.map (·.ownerId)) (some "bob")
     c.checkProtoBy (α := Option DbChecks.CloudPolicyDb.apps) "[cloud-pol] operator suspends a2" (← asUser "op1" "operatorSuspendApp" (Qed.Proto.encode ("a2", true))) (·.map (·.suspended)) (some true)
     c.checkProtoBy (α := Option DbChecks.CloudPolicyDb.apps) "[cloud-pol] non-operator dave cannot suspend a2" (← asUser "dave" "operatorSuspendApp" (Qed.Proto.encode ("a2", false))) (·.map (·.suspended)) none
-    c.checkProtoBy (α := Array DbChecks.CloudPolicyDb.accounts) "[cloud-pol] operator lists all 5 accounts" (← asUser "op1" "listAllAccountsAsOp") (·.size) 5
+    c.checkProtoBy (α := Array DbChecks.CloudPolicyDb.accounts) "[cloud-pol] operator lists all 5 accounts (zero 42P17)" (← asUser "op1" "listAllAccountsAsOp") (·.size) 5
     c.checkProtoBy (α := Array DbChecks.CloudPolicyDb.accounts) "[cloud-pol] non-operator lists 0 accounts" (← asUser "dave" "listAllAccountsAsOp") (·.size) 0
-    c.check "[cloud-pol] rlsDdl expands database fn into SQL EXISTS" (DbChecks.CloudPolicyDb.rlsDdl.contains "EXISTS (SELECT 1 FROM \"app_members\" AS \"m_f")
+    let accReadLine := ((DbChecks.CloudPolicyDb.rlsDdl.splitOn "\n").find? (·.startsWith "CREATE POLICY \"qed_read_accounts\"")).getD ""
+    c.checkAll [
+      ("[cloud-pol] rlsDdl expands database fn into SQL EXISTS", DbChecks.CloudPolicyDb.rlsDdl.contains "EXISTS (SELECT 1 FROM \"app_members\" AS \"m_f"),
+      ("[cloud-pol] rlsDdl emits BEFORE UPDATE PL/pgSQL trigger for two-state apps.update policy",
+        hasAll DbChecks.CloudPolicyDb.rlsDdl ["CREATE OR REPLACE FUNCTION \"qed_rls_upd_apps\"()", "BEFORE UPDATE ON \"apps\" FOR EACH ROW", "ERRCODE = '42501'", "OLD.\"ownerId\"", "NEW.\"ownerId\""]),
+      ("[cloud-pol] accounts read policy queries Layer-0 operators and never self-references accounts",
+        accReadLine.contains "FROM \"operators\"" && !(accReadLine.contains "FROM \"accounts\""))]
 
-private def runPrincipalSuite (c : TestChecker) (tmpDir : String) : IO Unit := do
-  let dbPath := s!"{tmpDir}/principal.db"
+private def runPrincipalSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
   let envRef ← IO.mkRef ([] : List (String × String))
-  let srvInst := withMockEnvInst (withRedirectedDb (.sqlitePath dbPath)) (fun v => return (← envRef.get).lookup v)
+  let srvInst := withMockEnvInst (withRedirectedDb (.postgresUrl dbUrl (ssrfGuard := false))) (fun v => return (← envRef.get).lookup v)
   let atomicInst : MonadAtomic Unit IO := Native.withStateBox (← Prim.mkStateBox ())
   let postRoute (path body : String) (hdrs : List (String × String) := []) :=
     @DbChecks.PrincipalApi.httpDispatchM IO _ srvInst { headers := hdrs, body } "POST" path
@@ -543,14 +413,11 @@ private def runPrincipalSuite (c : TestChecker) (tmpDir : String) : IO Unit := d
     c.expectOk "[principal] cron/cleanup 200 deletes stale deployment" (← postRoute "/cron/cleanup" "" [("x-qed-cron-secret", cronSec)]) fun resp? =>
       c.check "[principal] cron/cleanup returned deleted:1" (resp?.any fun r => r.status == 200 && ((String.fromUTF8? r.body).getD "").contains "\"deleted\":1")
     let rls := DbChecks.PrincipalDb.rlsDdl
-    let onceRc ← try
-        if !(← Native.initDatabases #[DbChecks.PrincipalDb.config]) then pure (1 : UInt32)
-        else Native.runServerJobsOnly "BuildJobSrv" (some DbChecks.PrincipalDb.config) () DbChecks.BuildJobSrv.jobs ["--once"]
-      finally
-        for suf in ["", "-wal", "-shm"] do
-          try IO.FS.removeFile s!".qed/principal_checks.db{suf}" catch _ => pure ()
+    let onceRc ←
+      if !(← Native.initDatabases #[DbChecks.PrincipalDb.config]) then pure (1 : UInt32)
+      else Native.runServerJobsOnly "BuildJobSrv" (some DbChecks.PrincipalDb.config) () DbChecks.BuildJobSrv.jobs ["--once"]
     c.checkAll [
-      ("[principal] runServerJobsOnly --once exits 0", onceRc == 0),
+      ("[principal] runServerJobsOnly --once exits 0 on LocalPg", onceRc == 0),
       ("[principal] Principal.toSqlTag matches RLS format", Principal.anonymous.toSqlTag == "" && (Principal.system "stripe").toSqlTag == "system:stripe" && (Principal.system "BuildJobSrv.poll").toSqlTag == "system:BuildJobSrv.poll"),
       ("[principal] rlsDdl renders ctx.principal == .system(\"stripe\")", rls.contains "(current_setting('qed.principal', true) = 'system:stripe')"),
       ("[principal] rlsDdl renders ctx.principal in [.system(...), ...]", rls.contains "(current_setting('qed.principal', true) IN ('system:BuildJobSrv.poll', 'system:reap-and-sweep'))")]
@@ -570,7 +437,7 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
     return (code, out ++ err)
   let fixtureSrc :=
     "import Qed\nopen Qed Qed.Server Qed.Server.Db\n" ++
-    "database GateDb:\n  sqlite \".qed/gate.db\"\n  table notes:\n" ++
+    "database GateDb:\n  local\n  table notes:\n" ++
     "    id : String primary_key where 1 <= id.length <= 64\n" ++
     "    ownerId : String immutable where 1 <= ownerId.length <= 64\n" ++
     "    body : String where 1 <= body.length <= 200\n" ++
@@ -588,8 +455,8 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
     ("direct_dbExec",
       "def atk_direct_dbExec {m} [Monad m] [MonadServer m] : m (Except ApiError DbResult) := MonadServer.dbExec GateDb.config (SqlQuery.count (sql!\"notes\") .litTrue)\n",
       "rls gate: forbidden server/DB/auth primitive"),
-    ("direct_prim_sqlite",
-      "def atk_direct_prim_sqlite : IO (Except String DbResult) := Prim.sqliteExec \"a.db\" \"SELECT 1\" #[]\n",
+    ("direct_local_pg",
+      "def atk_direct_local_pg : IO (Except String String) := PgWire.LocalPg.resolveLocalUrl \"a\"\n",
       "rls gate: forbidden server/DB/auth primitive"),
     ("direct_pgwire",
       "def atk_direct_pgwire : IO (Except String DbResult) := PgWire.execParameterized \"postgres://u:p@h/d\" \"SELECT 1\" #[]\n",
@@ -610,7 +477,7 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
       "def atk_guarded_dbInsert_no_returning {m} [Monad m] [MonadServer m] (ctx : RequestCtx) (uid : String) (hu : ctx.userId = some uid) (hl : 1 ≤ uid.length ∧ uid.length ≤ 64) : m (Except ApiError GateDb.notes) :=\n  let r : GateDb.notes := { id := \"1\", ownerId := uid, body := \"hi\" }\n  dbInsert (P := GateDb.notes.RowInv r → (r.ownerId == uid) = true → GateDb.notes.InsertPolicy ctx r) GateDb.config\n    (SqlQuery.insert (sql!\"notes\") [(sql!\"id\", ToSql.toSql r.id), (sql!\"ownerId\", ToSql.toSql r.ownerId), (sql!\"body\", ToSql.toSql r.body)] [] (some (.binOp .eq (.param (.text uid)) (.param (.text uid)))))\n    r GateDb.notes.RowInv (by simp [r, GateDb.notes.RowInv, hl]; decide) (fun _ _ => by simp [r, GateDb.notes.InsertPolicy, hu]) none [] false ctx.auth\n",
       "must set `requireReturning := true`"),
     ("unauthorized_col_proj",
-      "def atk_unauthorized_col_proj {m} [Monad m] [MonadServer m] (ctx : RequestCtx) (h : ctx.userId ≠ none) : m (Except ApiError (Option String)) :=\n  dbFindOneProj (P := ∀ r : GateDb.notes, GateDb.notes.RowInv r → (r.id == \"1\") = true → GateDb.notes.ColReadPolicy_0 ctx r)\n    GateDb.config (SqlQuery.select (sql!\"notes\") [sql!\"body\"] (.binOp .eq (.col (sql!\"id\")) (.param (.text \"1\"))) none (some 1))\n    (fun _ => .ok \"\") (fun _ _ _ => h) none [] ctx.auth\n",
+      "def atk_unauthorized_col_proj {m} [Monad m] [MonadServer m] (ctx : RequestCtx) (h : ctx.userId ≠ none) : m (Except ApiError (Option String)) :=\n  dbFindOneProj (P := ∀ r : GateDb.notes, GateDb.notes.RowInv r → (r.id == \"1\") = true → GateDb.notes.ColReadPolicy_0 ctx r)\n    GateDb.config (SqlQuery.select (sql!\"notes\") [sql!\"body\"] (.binOp .eq (.col (sql!\"id\")) (.param (.text \"1\"))) [] (some 1))\n    (fun _ => .ok \"\") (fun _ _ _ => h) none [] ctx.auth\n",
       "column `body` is not authorized by `GateDb.notes.ColReadPolicy_0`"),
     ("multirow_by_col_proj",
       "def atk_multirow_by_col_proj {m} [Monad m] [MonadServer m] (ctx : RequestCtx) (h : ctx.userId ≠ none) : m (Except ApiError (Array String)) :=\n  dbSelectProj (P := ∀ r : GateDb.notes, GateDb.notes.RowInv r → (r.id == \"1\") = true → GateDb.notes.ColReadPolicy_0 ctx r)\n    GateDb.config (SqlQuery.select (sql!\"notes\") [sql!\"id\"] (.binOp .eq (.col (sql!\"id\")) (.param (.text \"1\"))))\n    (fun _ => .ok \"\") (fun _ _ _ => h) none [] ctx.auth\n",
@@ -631,7 +498,7 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
       "def atk_forged_mkSystem_job : ServerJob Unit := ServerJob.mkSystem \"OtherSrv\" \"poll\" 1000 (by decide) (fun _ _ => pure (.ok ()))\n",
       "is forbidden outside `<Server>.jobs`"),
     ("forged_DbConfig_mk",
-      "def atk_forged_DbConfig_mk : DbConfig := { name := \"Fake\", endpoint := .sqlitePath \"x.db\" }\n",
+      "def atk_forged_DbConfig_mk : DbConfig := { name := \"Fake\", endpoint := .localPostgres \"x\" }\n",
       "`DbConfig.mk` is forbidden outside `<Db>.config`"),
     ("custom_MonadServer_inst",
       "set_option warn.classDefReducibility false in\ndef atk_custom_MonadServer_inst (x : MonadServer Id) : MonadServer Id := x\n",
@@ -650,7 +517,25 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
       "column `body` in `groupBy` is not authorized"),
     ("dbGroupAgg_mismatched_where",
       "def atk_dbGroupAgg_mismatched_where {m} [Monad m] [MonadServer m] (ctx : RequestCtx) : m (Except ApiError (Array (String × Nat))) :=\n  dbGroupAgg (P := ∀ r : GateDb.notes, GateDb.notes.RowInv r → false = true → GateDb.notes.ReadPolicy ctx r)\n    GateDb.config (SqlQuery.groupAggregate .count (sql!\"notes\") [sql!\"ownerId\"] none .litTrue)\n    (fun _ => .ok (\"\", 0)) (fun _ _ h => absurd h (by decide)) none ctx.auth\n",
-      "SQL `WHERE` predicate on `groupBy notes` does not match")
+      "SQL `WHERE` predicate on `groupBy notes` does not match"),
+    ("dbCount_distinct_under_count_policy",
+      "def atk_dbCount_distinct_under_count_policy {m} [Monad m] [MonadServer m] (ctx : RequestCtx) (h : ctx.userId ≠ none) : m (Except ApiError Nat) :=\n  dbCount (P := ∀ r : GateDb.notes, GateDb.notes.RowInv r → true = true → GateDb.notes.CountPolicy ctx r)\n    GateDb.config (SqlQuery.count (sql!\"notes\") .litTrue [sql!\"body\"]) (fun _ _ _ => h) none ctx.auth\n",
+      "distinct count on `notes` must prove `ReadPolicy` or a multi-row `ColReadPolicy`"),
+    ("dbGroupAgg_having_unauth_col",
+      "def atk_dbGroupAgg_having_unauth_col {m} [Monad m] [MonadServer m] (ctx : RequestCtx) (h : ctx.userId ≠ none) : m (Except ApiError (Array (String × Nat))) :=\n  dbGroupAgg (P := ∀ r : GateDb.notes, GateDb.notes.RowInv r → true = true → GateDb.notes.ColReadPolicy_1 ctx r)\n    GateDb.config (SqlQuery.groupAggregate .count (sql!\"notes\") [sql!\"ownerId\"] none .litTrue [] none none (some (.binOp .ne (.col (sql!\"body\")) (.param (.text \"\")))))\n    (fun _ => .ok (\"\", 0)) (fun _ _ _ => h) none ctx.auth\n",
+      "`HAVING` clause on `notes` may only reference grouped columns and the query aggregate"),
+    ("dbGroupAgg_having_subquery",
+      "def atk_dbGroupAgg_having_subquery {m} [Monad m] [MonadServer m] (ctx : RequestCtx) (h : ctx.userId ≠ none) : m (Except ApiError (Array (String × Nat))) :=\n  dbGroupAgg (P := ∀ r : GateDb.notes, GateDb.notes.RowInv r → true = true → GateDb.notes.ColReadPolicy_1 ctx r)\n    GateDb.config (SqlQuery.groupAggregate .count (sql!\"notes\") [sql!\"ownerId\"] none .litTrue [] none none (some (.existsSubquery (sql!\"notes\") (sql!\"n\") .litTrue)))\n    (fun _ => .ok (\"\", 0)) (fun _ _ _ => h) none ctx.auth\n",
+      "`HAVING` clause on `notes` may only reference grouped columns and the query aggregate"),
+    ("dbJoinSelect_missing_right_policy",
+      "def atk_dbJoinSelect_missing_right_policy {m} [Monad m] [MonadServer m] (ctx : RequestCtx) (uid : String) (hu : ctx.userId = some uid) : m (Except ApiError (Array GateDb.notes)) :=\n  dbJoinSelect (P := ∀ r : GateDb.notes, GateDb.notes.RowInv r → (r.ownerId == uid) = true → GateDb.notes.ReadPolicy ctx r)\n    GateDb.config (SqlQuery.joinSelect (sql!\"notes\") [sql!\"id\"] (.binOp .eq (.col (sql!\"ownerId\")) (.param (.text uid))) [{ kind := .left, leftAliasIdx := 0, rightTable := sql!\"notes\", rightCols := [sql!\"id\"], leftJoinCol := sql!\"id\", rightJoinCol := sql!\"id\", rightWhere := .litTrue }])\n    (fun _ => .error \"x\") (fun _ => true) (fun _ => True) (fun _ _ => trivial)\n    (fun r _ heq => by simp [GateDb.notes.ReadPolicy, hu, beq_iff_eq.mp heq]) none [] ctx.auth\n",
+      "joinSelect policy proof chain missing proof"),
+    ("dbInsertMany_mismatched_encode",
+      "def atk_dbInsertMany_mismatched_encode {m} [Monad m] [MonadServer m] (ctx : RequestCtx) (uid : String) (hu : ctx.userId = some uid) (rows : Array GateDb.notes) (hInv : ∀ r ∈ rows, GateDb.notes.RowInv r) (hPol : ∀ r ∈ rows, GateDb.notes.InsertPolicy ctx r) : m (Except ApiError (Array GateDb.notes)) :=\n  dbInsertMany GateDb.config (sql!\"notes\") [sql!\"id\", sql!\"ownerId\", sql!\"body\"]\n    (fun r => [ToSql.toSql r.id, .text \"victim\", ToSql.toSql r.body]) [] false none [] rows\n    GateDb.notes.decodeRow GateDb.notes.RowInv GateDb.notes.rowInvBool GateDb.notes.rowInvBool_sound hInv hPol none [] [] ctx.auth\n",
+      "SQL insertMany column names / `encodeRow` on `notes` do not match"),
+    ("dbInsertMany_missing_policy",
+      "def atk_dbInsertMany_missing_policy {m} [Monad m] [MonadServer m] (ctx : RequestCtx) (rows : Array GateDb.notes) (hInv : ∀ r ∈ rows, GateDb.notes.RowInv r) : m (Except ApiError (Array GateDb.notes)) :=\n  dbInsertMany (P := True) GateDb.config (sql!\"notes\") [sql!\"id\", sql!\"ownerId\", sql!\"body\"]\n    (fun r => [ToSql.toSql r.id, ToSql.toSql r.ownerId, ToSql.toSql r.body]) [] false none [] rows\n    GateDb.notes.decodeRow GateDb.notes.RowInv GateDb.notes.rowInvBool GateDb.notes.rowInvBool_sound hInv trivial none [] [] ctx.auth\n",
+      "insertMany policy proof on `notes` malformed")
   ]
   let atkSrc := "import RlsGateFixture\nimport Qed.Server.Prim\nimport Qed.Server.Db.PgWire\nopen Qed Qed.Server Qed.Server.Db\n" ++
     String.intercalate "\n" (attacks.map fun (_, src, _) => src)
@@ -669,6 +554,142 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
     | none => c.check s!"[rls-gate] rejects `{tag}`" false s!"exit={vc}, missing result line: {(vout ++ verr).take 240}"
   logTiming "database: runRlsGateNegativeSuite" t0
 
+private def runClaimsPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
+  let claimsCfg : DbConfig := {
+    DbChecks.ClaimsRlsDb.config with
+    endpoint := .postgresUrl dbUrl false, devFallback? := none, envEndpoints? := none }
+  c.expectOk "[pg-claims] migrate ClaimsRlsDb" (← Native.migrateDatabase claimsCfg) fun _ => do
+    let claimsInst := withRedirectedDb (.postgresUrl dbUrl false)
+    let aliceClaims := [("tenant", "acme"), ("tier", "pro"), ("email_verified", "true"), ("tenant", "dup-ignored")]
+    let aliceCtx := RequestCtx.forUser "alice" aliceClaims
+    let adminCtx := RequestCtx.forUser "admin1" [("role", "admin")]
+    c.expectOk "[pg-claims] alice creates tenant_doc with verified claims"
+      (← @DbChecks.ClaimsRlsApi.dispatchM IO _ claimsInst aliceCtx "createDoc" (Qed.Proto.encode ("td1", ("acme", "Q4 Plan")))) fun _ => pure ()
+    c.checkErrCode "[pg-claims] wrong tenant claim rejected 403"
+      (← @DbChecks.ClaimsRlsApi.dispatchM IO _ claimsInst (RequestCtx.forUser "alice" [("tenant", "other"), ("tier", "pro")]) "createDoc" (Qed.Proto.encode ("td2", ("acme", "Nope")))) 403
+    c.checkProtoBy (α := Array DbChecks.ClaimsRlsDb.tenant_docs) "[pg-claims] alice reads acme docs"
+      (← @DbChecks.ClaimsRlsApi.dispatchM IO _ claimsInst aliceCtx "listTenantDocs" (Qed.Proto.encode "acme")) (·.map (·.id)) #["td1"]
+    c.checkProtoBy (α := Array DbChecks.ClaimsRlsDb.tenant_docs) "[pg-claims] admin reads all docs via hasClaim"
+      (← @DbChecks.ClaimsRlsApi.dispatchM IO _ claimsInst adminCtx "listAllDocsAdmin" ByteArray.empty) (·.map (·.id)) #["td1"]
+    -- Real Postgres JSONB RLS verification without any WHERE clause
+    c.checkOkBy "[pg-claims] real Postgres FORCE RLS hides docs with empty claims"
+      (← PgWire.execParameterizedWithSession dbUrl "SELECT \"id\" FROM \"tenant_docs\"" #[] "alice" "user:alice" false "{}") (·.rows.size) 0
+    c.checkOkBy "[pg-claims] real Postgres FORCE RLS hides docs with wrong tenant claim"
+      (← PgWire.execParameterizedWithSession dbUrl "SELECT \"id\" FROM \"tenant_docs\"" #[] "alice" "user:alice" false "{\"tenant\":\"other\",\"email_verified\":\"true\"}") (·.rows.size) 0
+    c.checkOkBy "[pg-claims] real Postgres FORCE RLS allows docs with matching tenant + email_verified claims"
+      (← PgWire.execParameterizedWithSession dbUrl "SELECT \"id\" FROM \"tenant_docs\"" #[] "alice" "user:alice" false "{\"tenant\":\"acme\",\"email_verified\":\"true\"}") (·.rows.size) 1
+    c.checkOkBy "[pg-claims] real Postgres FORCE RLS allows admin role claim"
+      (← PgWire.execParameterizedWithSession dbUrl "SELECT \"id\" FROM \"tenant_docs\"" #[] "admin1" "user:admin1" false "{\"role\":\"admin\"}") (·.rows.size) 1
+
+@[noinline, nospecialize]
+private def runSqlExtPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
+  let cfg : DbConfig := {
+    DbChecks.SqlExtDb.config with
+    endpoint := .postgresUrl dbUrl false, devFallback? := none, envEndpoints? := none }
+  let srvInst := withRedirectedDb (.postgresUrl dbUrl false)
+  let asUser (u fn : String) (req := ByteArray.empty) := @DbChecks.SqlExtApi.dispatchM IO _ srvInst (RequestCtx.forUser u) fn req
+  let alice (fn : String) (req := ByteArray.empty) := asUser "alice" fn req
+  let bob (fn : String) (req := ByteArray.empty) := asUser "bob" fn req
+  c.expectOk "[pg-sqlext] migrate SqlExtDb" (← Native.migrateDatabase cfg) fun _ => do
+    -- 1. Batch insertMany on orgs (alice + bob)
+    let aliceOrgs : Array DbChecks.SqlExtDb.orgs := #[
+      { id := "org1", ownerId := "alice", name := "Acme Corp" },
+      { id := "org2", ownerId := "alice", name := "Beta Labs" }]
+    let bobOrgs : Array DbChecks.SqlExtDb.orgs := #[
+      { id := "org_bob", ownerId := "bob", name := "Bob Secret Org" }]
+    c.checkProtoBy (α := Array DbChecks.SqlExtDb.orgs) "[pg-sqlext] insertMany inserts 2 alice orgs"
+      (← alice "insertOrgsBatch" (Qed.Proto.encode aliceOrgs)) (·.map (·.id)) #["org1", "org2"]
+    c.checkProtoBy (α := Array DbChecks.SqlExtDb.orgs) "[pg-sqlext] insertMany inserts 1 bob org"
+      (← bob "insertOrgsBatch" (Qed.Proto.encode bobOrgs)) (·.map (·.id)) #["org_bob"]
+    -- 2. Batch insertManyOrIgnore on coupons (first inserts 2, second ignores duplicate c1 & inserts c3)
+    let cBatch1 : Array DbChecks.SqlExtDb.coupons := #[
+      { id := "c1", ownerId := "alice", code := "SAVE10", pctOff := 10 },
+      { id := "c2", ownerId := "alice", code := "SAVE20", pctOff := 20 }]
+    let cBatch2 : Array DbChecks.SqlExtDb.coupons := #[
+      { id := "c1", ownerId := "alice", code := "DUP_IGNORED", pctOff := 99 },
+      { id := "c3", ownerId := "alice", code := "SAVE30", pctOff := 30 }]
+    c.checkProtoBy (α := Array DbChecks.SqlExtDb.coupons) "[pg-sqlext] insertManyOrIgnore inserts 2 coupons"
+      (← alice "insertCouponsOrIgnore" (Qed.Proto.encode cBatch1)) (·.map (·.id)) #["c1", "c2"]
+    c.checkProtoBy (α := Array DbChecks.SqlExtDb.coupons) "[pg-sqlext] insertManyOrIgnore skips dup c1 and returns only c3"
+      (← alice "insertCouponsOrIgnore" (Qed.Proto.encode cBatch2)) (·.map (·.id)) #["c3"]
+    -- 3. Cross-table guarded insertMany (valid batch + atomic rollback on 1 unauthorized org)
+    let validOrders : Array DbChecks.SqlExtDb.orders := #[
+      { id := "o1", ownerId := "alice", orgId := "org1", couponId := some "c1", title := "Zeta Book",  price := 200, status := "open" },
+      { id := "o2", ownerId := "alice", orgId := "org1", couponId := none,      title := "Alpha Book", price := 200, status := "open" },
+      { id := "o3", ownerId := "alice", orgId := "org2", couponId := some "c1", title := "beta guide", price := 100, status := "done" },
+      { id := "o4", ownerId := "alice", orgId := "org1", couponId := some "c2", title := "Gamma Kit",  price := 300, status := "done" }]
+    c.checkProtoBy (α := Array DbChecks.SqlExtDb.orders) "[pg-sqlext] guarded insertMany inserts 4 orders across owned orgs"
+      (← alice "insertOrdersGuarded" (Qed.Proto.encode validOrders)) (·.map (·.id)) #["o1", "o2", "o3", "o4"]
+    let mixedOrders : Array DbChecks.SqlExtDb.orders := #[
+      { id := "o_rollback_1", ownerId := "alice", orgId := "org1",    couponId := none, title := "Should Rollback", price := 10, status := "open" },
+      { id := "o_bad_org",    ownerId := "alice", orgId := "org_bob", couponId := none, title := "Hijack Bob Org",  price := 10, status := "open" }]
+    c.checkErrCode "[pg-sqlext] guarded insertMany rejects mixed batch with 403"
+      (← alice "insertOrdersGuarded" (Qed.Proto.encode mixedOrders)) 403
+    c.checkProtoBy (α := Array DbChecks.SqlExtDb.orders) "[pg-sqlext] guarded insertMany rolled back atomically (o_rollback_1 not persisted)"
+      (← alice "listMultiOrder") (fun rs => rs.any (·.id == "o_rollback_1")) false
+    let ignMixed : Array DbChecks.SqlExtDb.orders := #[
+      { id := "o1",     ownerId := "alice", orgId := "org1",    couponId := none, title := "Dup o1",       price := 1,  status := "open" },
+      { id := "o_bad2", ownerId := "alice", orgId := "org_bob", couponId := none, title := "Skip Bob Org", price := 1,  status := "open" },
+      { id := "o5",     ownerId := "alice", orgId := "org2",    couponId := none, title := "Delta Spec",   price := 50, status := "done" }]
+    c.checkProtoBy (α := Array DbChecks.SqlExtDb.orders) "[pg-sqlext] guarded insertManyOrIgnore inserts only valid non-dup o5"
+      (← alice "insertOrdersGuardedOrIgnore" (Qed.Proto.encode ignMixed)) (·.map (·.id)) #["o5"]
+    -- 4. Multi-column orderBy(["-price", "title"])
+    c.checkProtoBy (α := Array DbChecks.SqlExtDb.orders) "[pg-sqlext] multi-column orderBy([-price, title]) breaks tie o2 (Alpha) before o1 (Zeta)"
+      (← alice "listMultiOrder") (·.map (·.id)) #["o4", "o2", "o1", "o3", "o5"]
+    -- 5. Case-insensitive search: toLower(), toUpper().contains(...), ilike(...)
+    c.checkProtoBy (α := Array DbChecks.SqlExtDb.orders) "[pg-sqlext] toLower() matches BETA GUIDE"
+      (← alice "searchLowerEq" (Qed.Proto.encode "BETA GUIDE")) (·.map (·.id)) #["o3"]
+    c.checkProtoBy (α := Array DbChecks.SqlExtDb.orders) "[pg-sqlext] toUpper().contains('book') matches o1, o2"
+      (← alice "searchUpperContains" (Qed.Proto.encode "book")) (·.map (·.id)) #["o1", "o2"]
+    c.checkProtoBy (α := Array DbChecks.SqlExtDb.orders) "[pg-sqlext] ilike('%BOOK') matches o1, o2"
+      (← alice "searchIlike" (Qed.Proto.encode "%BOOK")) (·.map (·.id)) #["o1", "o2"]
+    c.checkProtoBy (α := Array DbChecks.SqlExtDb.orders) "[pg-sqlext] bob ilike('%') sees 0 rows (RLS)"
+      (← bob "searchIlike" (Qed.Proto.encode "%")) (·.size) 0
+    -- 6. distinct() & count(distinct) & groupBy().having()
+    c.checkProto "[pg-sqlext] distinctOrgs() == [org1, org2]" (← alice "distinctOrgs") (#["org1", "org2"] : Array String)
+    c.checkProto "[pg-sqlext] countDistinctOrgStatus() == 3 ((org1,open),(org1,done),(org2,done))" (← alice "countDistinctOrgStatus") (3 : Nat)
+    c.checkProto "[pg-sqlext] countDistinctCoupons() == 2 (c1, c2; NULLs excluded)" (← alice "countDistinctCoupons") (2 : Nat)
+    c.checkProto "[pg-sqlext] groupBy(orgId).having(g.count >= 3).count() == [(org1, 3)]"
+      (← alice "activeOrgsHavingCount" (Qed.Proto.encode (3 : Nat))) (#[("org1", 3)] : Array (String × Nat))
+    c.checkProto "[pg-sqlext] groupBy(orgId).having(g.count >= 2).orderBy([-count, orgId]).count() == [(org1,3),(org2,2)]"
+      (← alice "activeOrgsHavingCount" (Qed.Proto.encode (2 : Nat))) (#[("org1", 3), ("org2", 2)] : Array (String × Nat))
+    c.checkProto "[pg-sqlext] groupBy(orgId).having(g.sum >= 500).sum(price) == [(org1, 700)]"
+      (← alice "topOrgsHavingSum" (Qed.Proto.encode (500 : Nat))) (#[("org1", 700)] : Array (String × Nat))
+    -- 7. leftJoin (2-table with NULLs) & 3-table chained join + leftJoin
+    c.checkProtoBy (α := Array (DbChecks.SqlExtDb.orders × Option DbChecks.SqlExtDb.coupons))
+      "[pg-sqlext] leftJoin(coupons) preserves unmatched NULL rows as none"
+      (← alice "ordersLeftJoinCoupons") (·.map fun (o, c?) => (o.id, c?.map (·.code)))
+      #[("o1", some "SAVE10"), ("o2", none), ("o3", some "SAVE10"), ("o4", some "SAVE20"), ("o5", none)]
+    c.checkProtoBy (α := Array (DbChecks.SqlExtDb.orders × DbChecks.SqlExtDb.orgs × Option DbChecks.SqlExtDb.coupons))
+      "[pg-sqlext] 3-table join(orgs).leftJoin(coupons, from = orders)"
+      (← alice "ordersThreeTableJoin") (·.map fun (o, org, c?) => (o.id, org.name, c?.map (·.pctOff)))
+      #[("o1", "Acme Corp", some 10), ("o2", "Acme Corp", none), ("o3", "Beta Labs", some 10), ("o4", "Acme Corp", some 20), ("o5", "Beta Labs", none)]
+    c.checkProtoBy (α := Array (DbChecks.SqlExtDb.orders × DbChecks.SqlExtDb.orgs × Option DbChecks.SqlExtDb.coupons))
+      "[pg-sqlext] bob 3-table join sees 0 rows (RLS)"
+      (← bob "ordersThreeTableJoin") (·.size) 0
+    c.checkProtoBy (α := Option (DbChecks.SqlExtDb.orders × DbChecks.SqlExtDb.orgs × Option DbChecks.SqlExtDb.coupons))
+      "[pg-sqlext] 3-table findOne returns top order o4"
+      (← alice "topOrderThreeTable") (·.map fun (o, org, c?) => (o.id, org.name, c?.map (·.code)))
+      (some ("o4", "Acme Corp", some "SAVE20"))
+    -- 8. Real PostgreSQL FOR UPDATE SKIP LOCKED & FOR UPDATE NOWAIT concurrency check!
+    c.expectOk "[pg-sqlext] open raw tx holding FOR UPDATE lock on o1"
+      (← @MonadServer.dbTxBegin IO srvInst cfg (AuthToken.ofUser "alice")) fun lockTid => do
+      let lockQ := SqlQuery.select (sql!"orders") [sql!"id"] (.binOp .eq (.col (sql!"id")) (.param (.text "o1"))) [] (some 1) none false (some .update)
+      c.expectOk "[pg-sqlext] acquire FOR UPDATE row lock on o1" (← @MonadServer.dbTxExec IO srvInst cfg lockTid lockQ) fun _ => do
+        -- Concurrent tx with FOR UPDATE SKIP LOCKED must skip locked o1 and claim o2!
+        c.checkProtoBy (α := Option DbChecks.SqlExtDb.orders) "[pg-sqlext] FOR UPDATE SKIP LOCKED skips locked o1 and claims o2"
+          (← alice "claimNextOpenOrder") (·.map fun o => (o.id, o.status)) (some ("o2", "claimed"))
+        -- Concurrent tx with FOR UPDATE NOWAIT on locked o1 must fail immediately (PG 55P03)
+        c.check "[pg-sqlext] FOR UPDATE NOWAIT on locked o1 fails immediately"
+          (!(← alice "lockOrderNowait" (Qed.Proto.encode "o1")).isOk)
+      @MonadServer.dbTxRollback IO srvInst cfg lockTid
+      -- After lock release, FOR UPDATE SKIP LOCKED now claims o1!
+      c.checkProtoBy (α := Option DbChecks.SqlExtDb.orders) "[pg-sqlext] after lock release, claimNextOpenOrder claims o1"
+        (← alice "claimNextOpenOrder") (·.map fun o => (o.id, o.status)) (some ("o1", "claimed"))
+      -- Queue is now empty (no more open orders)
+      c.checkProtoBy (α := Option DbChecks.SqlExtDb.orders) "[pg-sqlext] claimNextOpenOrder returns none when queue empty"
+        (← alice "claimNextOpenOrder") Option.isNone true
+
 rollback_env qedServerMain DbChecks.BuildJobSrv
 rollback_env qedServerMain DbChecks.PrincipalApi
 
@@ -681,71 +702,29 @@ def run : IO Bool := do
       runTasks [
         checkLeakGate c "QedTests.DbChecks" #["DbChecks.VaultDb.config", "DbChecks.VaultDb.secrets", "DbChecks.VaultDb.ensureSchema", "DbChecks.VaultDb.ddl", "DbChecks.VaultDb.rlsDdl", "DbChecks.VaultApi.dispatchM", "DbChecks.VaultApi.createNote_handler"],
         runMovedDbChecks c,
-        withNativeServer c "[sqlite] native server healthy" dir (dbEnv s!"sqlite://{tmpDir}/vault.db") (dev := true) fun srv => runVaultSuite c "sqlite" srv aliceTok bobTok (testRestart := true),
-        withMockServer c "[http-sql] start mock" (startHttpSqlMock s!"{tmpDir}/http_mock.db") (·.stop) fun httpMock =>
-          withNativeServer c "[http-sql] native server healthy" dir (dbEnv httpMock.url) (dev := true) fun srv => do
-            runVaultSuite c "http-sql" srv aliceTok bobTok; let seen ← httpMock.seenSqlRef.get
-            c.checkAll [("[http-sql] SQLi payload NEVER interpolated into SQL", !(seen.any fun (s, _) => s.contains "DROP TABLE")),
-              ("[http-sql] parameterized SQL sent with bound params", seen.any fun (s, n) => s.contains "?" && n > 0)],
-        withMockServer c "[pg-wire] start mock" (startPgWireMock s!"{tmpDir}/pg_mock.db" "qeduser" "qedpass" "qeddb") (·.stop) fun pgMock =>
-          withNativeServer c "[pg-wire] native server healthy" dir (dbEnv pgMock.url) (dev := true) fun srv => do
-            runVaultSuite c "pg-wire" srv aliceTok bobTok
-            let (scramCnt, parsed, rlsDdls, sessVars) := (← pgMock.scramCountRef.get, ← pgMock.parsedSqlRef.get, ← pgMock.rlsDdlRef.get, ← pgMock.sessionVarsRef.get)
-            let allRls := String.intercalate "\n" rlsDdls.toList
-            c.checkAll [("[pg-wire] StartupMessage sent expected user & db", ← pgMock.startupOkRef.get),
-              ("[pg-wire] SCRAM-SHA-256 proof verified", scramCnt > 0),
-              (s!"[pg-wire] connection pool reused authenticated sockets (scram={scramCnt}, queries={parsed.size})", scramCnt < parsed.size && scramCnt <= 6),
-              ("[pg-wire] SQLi payload NEVER interpolated into Parse SQL", !(parsed.any (·.contains "DROP TABLE"))),
-              ("[pg-wire] Parse used $1 placeholders with Bind params", parsed.any (·.contains "$1")),
-              ("[pg-wire] migrateDatabase applied ENABLE+FORCE RLS & 4-op policies", hasAll allRls ["ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY", "FOR SELECT", "FOR INSERT", "FOR UPDATE", "FOR DELETE"]),
-              ("[pg-wire] queries set qed.user_id and qed.principal session vars for alice & bob", sessVars.contains ("alice", "user:alice") && sessVars.contains ("bob", "user:bob"))],
-        runShopDirectSuite c "sqlite-direct" (withRedirectedDb (.sqlitePath s!"{tmpDir}/shop_direct.db")) (testConcurrentReaders := true),
-        runEncryptedColumnSuite c (withRedirectedDb (.sqlitePath s!"{tmpDir}/enc_vault.db")),
-        runKeyRotationAndMetaSuite c tmpDir,
-        runMultiTenantCrossTableSuite c tmpDir,
-        runCloudPolicySuite c tmpDir,
-        runPrincipalSuite c tmpDir,
-        runMigrationSuite c tmpDir,
-        runRoadmapSuite c tmpDir,
+        withTestPgDb c "[pg-vault] provision DB" "vault" fun vaultUrl =>
+          withNativeServer c "[pg-vault] native server healthy" dir (dbEnv vaultUrl) (dev := true) fun srv =>
+            runVaultSuite c "pg-vault" srv vaultUrl aliceTok bobTok (testRestart := true),
+        withTestPgDb c "[pg-shop] provision DB" "shop" fun shopUrl => runShopDirectSuite c "pg-shop" shopUrl,
+        withTestPgDb c "[enc-db] provision DB" "enc_vault" fun encUrl => runEncryptedColumnSuite c encUrl,
+        withTestPgDb c "[enc-rot] provision DB" "rot_vault" fun rotUrl => runKeyRotationAndMetaSuite c rotUrl,
+        withTestPgDb c "[cross-rls] provision DB" "multi_tenant" fun mtUrl => runMultiTenantCrossTableSuite c mtUrl,
+        withTestPgDb c "[cloud-pol] provision DB" "cloud_policy" fun cpUrl => runCloudPolicySuite c cpUrl,
+        withTestPgDb c "[principal] provision DB" "principal" fun prUrl => runPrincipalSuite c prUrl,
+        withTestPgDb c "[migrate] provision DB" "migrate" fun migUrl => runMigrationSuite c migUrl,
+        withTestPgDb c "[roadmap] provision DB" "roadmap" fun rmUrl => runRoadmapSuite c rmUrl,
+        withTestPgDb c "[pg-claims] provision DB" "claims" fun clUrl => runClaimsPgSuite c clUrl,
+        withTestPgDb c "[pg-sqlext] provision DB" "sqlext" fun seUrl => runSqlExtPgSuite c seUrl,
         runRlsGateNegativeSuite c tmpDir,
-        withMockServer c "[pg-shop] start mock" (startPgWireMock s!"{tmpDir}/shop_pg_mock.db" "shopuser" "shoppass" "shopdb") (fun m => do Db.PgWire.clearPool; m.stop) fun shopPgMock => do
-          let ssrfRes ← Db.PgWire.execParameterized shopPgMock.url "SELECT 1" #[] (ssrfGuard := true)
-          c.check "[pg-ssrf] dynamic postgresUrl SSRF guard rejects loopback 127.0.0.1" (match ssrfRes with | .error _ => true | .ok _ => false) "expected SSRF rejection"
-          let pgShopInst := withRedirectedDb (.postgresUrl shopPgMock.url (ssrfGuard := false))
-          runShopDirectSuite c "pg-direct" pgShopInst
-          let (scramCnt, parsed, shopRlsDdls, shopSessVars) := (← shopPgMock.scramCountRef.get, ← shopPgMock.parsedSqlRef.get, ← shopPgMock.rlsDdlRef.get, ← shopPgMock.sessionVarsRef.get)
-          let allShopRls := String.intercalate "\n" shopRlsDdls.toList
-          c.checkAll [
-            (s!"[pg-direct] connection pool reused sockets across tx & queries (scram={scramCnt}, queries={parsed.size})", scramCnt > 0 && scramCnt <= 3 && parsed.size >= 10),
-            ("[pg-direct] migrateDatabase applied ENABLE+FORCE RLS & 4-op policies", hasAll allShopRls ["ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY", "FOR SELECT", "FOR INSERT", "FOR UPDATE", "FOR DELETE"]),
-            ("[pg-direct] standalone & tx queries set session RLS vars for alice & bob", shopSessVars.contains ("alice", "user:alice") && shopSessVars.contains ("bob", "user:bob"))]
-          let shopBox ← Prim.mkStateBox DbChecks.ShopApi.initState
-          let shopAtomic : MonadAtomic DbChecks.ShopApi.State IO := Native.withStateBox shopBox
-          let shopAlice (fn : String) (req := ByteArray.empty) := @DbChecks.ShopApi.dispatchM IO _ pgShopInst shopAtomic (RequestCtx.forUser "alice") fn req
-          let _ ← shopAlice "insertAuthorOrIgnore" (Qed.Proto.encode ("pg_25p02_a", "Author"))
-          let abortedTxRes ← shopAlice "abortedDupAuthorTx" (Qed.Proto.encode "pg_25p02_a")
-          c.check "[pg-25p02] COMMIT on aborted Postgres tx returns error (never silent .ok)" (!abortedTxRes.isOk) "expected finishPgTx error on aborted tx"
-          c.checkProtoBy (α := Option DbChecks.ShopDb.authors) "[pg-25p02] insertOrIgnore inside Postgres tx commits cleanly & ignores dup"
-            (← shopAlice "txInsertAuthorOrIgnore" (Qed.Proto.encode ("pg_25p02_a", "dup-ignored"))) Option.isNone true
-          withMockServer c "[pg-ext-lock] start external mock" (startPgWireMock s!"{tmpDir}/ext_pg_mock.db" "extuser" "extpass" "extdb") (·.stop) fun extPgMock => do
-            discard <| Prim.sqliteDdl s!"{tmpDir}/ext_pg_mock.db" "CREATE TABLE IF NOT EXISTS \"ext_items\" (\"id\" TEXT PRIMARY KEY)"
-            let rawInst := Native.mkNativeServerInst none none
-            let rSelf ← @PgHandle.queryReadOnly IO _ rawInst (PgHandle.connect shopPgMock.url (ssrfGuard := false)) (SqlQuery.count (sql!"authors") .litTrue) rfl
-            let rLocalhost ← @PgHandle.queryReadOnly IO _ rawInst (PgHandle.connect (shopPgMock.url.replace "127.0.0.1" "localhost") (ssrfGuard := false)) (SqlQuery.count (sql!"authors") .litTrue) rfl
-            let rExt ← @PgHandle.queryReadOnly IO _ rawInst (PgHandle.connect extPgMock.url (ssrfGuard := false)) (SqlQuery.count (sql!"ext_items") .litTrue) rfl
-            c.checkAll [
-              ("[pg-app-lock] Db.postgres/PgHandle targeting app DB rejected with 403", match rSelf with | .error e => e.code == 403 && e.message.contains "application-owned database" | .ok _ => false),
-              ("[pg-app-lock] Db.postgres/PgHandle localhost alias to app DB rejected with 403", match rLocalhost with | .error e => e.code == 403 && e.message.contains "application-owned database" | .ok _ => false),
-              ("[pg-app-lock] Db.postgres/PgHandle targeting separate external DB succeeds", rExt.isOk),
-              ("[pg-app-lock] external PgHandle bypasses app RLS set_config", (← extPgMock.sessionVarsRef.get).isEmpty)]
+        do
           let devFallbackCfg : DbConfig := {
-            name := "DevOverrideDb", endpoint := .urlEnv "QED_DEV_TEST_DB_URL", devFallback? := some (.sqlitePath ".qed/fallback.db"),
-            envEndpoints? := some { prod := .urlEnv "QED_DEV_TEST_DB_URL", staging := .urlEnv "QED_DEV_TEST_DB_URL", preview := .urlEnv "QED_DEV_TEST_DB_URL", dev := .sqlitePath ".qed/fallback.db" } }
+            name := "DevOverrideDb", endpoint := .urlEnv "QED_DEV_TEST_DB_URL", devFallback? := some (.localPostgres "fallback_dev"),
+            envEndpoints? := some { prod := .urlEnv "QED_DEV_TEST_DB_URL", staging := .urlEnv "QED_DEV_TEST_DB_URL", preview := .urlEnv "QED_DEV_TEST_DB_URL", dev := .localPostgres "fallback_dev" } }
           let resFallback ← Native.resolveDbConfigCore (some "dev") false devFallbackCfg
           let resExplicit ← Native.resolveDbConfigCore (some "dev") false { devFallbackCfg with endpoint := .urlEnv "HOME" }
           c.checkAll [
-            ("[db-resolve] QED_DEPLOY_ENV=dev uses dev sqlite when primary env unset", match resFallback with | .ok (.sqlite ".qed/fallback.db") => true | _ => false),
-            ("[db-resolve] QED_DEPLOY_ENV=dev honors explicitly set primary env var over dev sqlite", match resExplicit with | .error e => e.message.contains "unrecognized database URL scheme" | _ => false)]]
+            ("[db-resolve] QED_DEPLOY_ENV=dev uses dev local Postgres when primary env unset", match resFallback with | .ok tr => tr.url.startsWith "postgres://" && tr.url.contains "/fallback_dev" | _ => false),
+            ("[db-resolve] QED_DEPLOY_ENV=dev honors explicitly set primary env var over dev local Postgres", match resExplicit with | .error e => e.message.contains "unrecognized database URL scheme" | _ => false)]]
   c.finish
 
 end QedTests.Native.Database

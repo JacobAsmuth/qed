@@ -81,9 +81,9 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
           c.checkHttp "dev-auth JWKS" (← httpReq devAuthPort "GET" "/jwks.json") (contains := ["\"P-256\""])
           let issuerUrl := s!"http://127.0.0.1:{devAuthPort}"
           let postTokenForm (pairs : List (String × String)) := httpReq devAuthPort "POST" "/token" #[("Content-Type", "application/x-www-form-urlencoded")] (encodeFormBody pairs).toUTF8
-          withTempDir "qed-auth-test" fun tmpDir =>
+          withTestPgDb c "AuthApp test PostgreSQL database provisioned" "auth_notes" fun authDbUrl =>
             withNativeServer c "AuthApp native server started cleanly" outDir #[("QED_AUTH_ISSUER", some issuerUrl), ("QED_AUTH_AUDIENCE", some "qed-cloud-test"),
-                ("QED_AUTH_CLIENT_ID", some "qed-cloud-test"), ("AUTH_NOTES_DB_URL", some s!"sqlite://{tmpDir}/auth.db")] (dev := true) fun appProc => do
+                ("QED_AUTH_CLIENT_ID", some "qed-cloud-test"), ("AUTH_NOTES_DB_URL", some authDbUrl)] (dev := true) fun appProc => do
               c.checkStatus "unauthenticated /_qed/auth/me returns 401" (← httpReq appProc.port "GET" "/_qed/auth/me") 401
               c.checkHttp "GET /_qed/auth/login open-redirect test" (← httpReq appProc.port "GET" "/_qed/auth/login?returnTo=//evil.com") (status? := some 302)
                 (extra := fun r => let loc := (r.header? "location").getD ""; c.check "login redirects to dev-auth /authorize with PKCE S256" (loc.startsWith (issuerUrl ++ "/authorize") && loc.contains "code_challenge_method=S256"))

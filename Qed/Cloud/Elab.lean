@@ -159,8 +159,8 @@ def elabDeployCmd : CommandElab := fun stx => do
       if let some d := def? then failIf depIdent (isLocalhostUrl d) s!"server `{srvInfo.shortName}` `env {nm}` (`{osKey}`) has a loopback default (`{d}`), which must not ship to production." else pure ()
     let dbs := ((Qed.Server.databaseRegistry.getState env).toList.filterMap fun (_, di) => if srvInfo.databases.contains di.configConst then some di else none).toArray
     Lang.foldlCmd dbs () fun () db => do
-      failIf depIdent db.envSpecs.prod.isEphemeral s!"database `{db.shortName}` uses ephemeral SQLite in `prod`, which loses all data when Cloud Run recycles containers.\n\nHint: Use `managed postgres` (or BYO `postgres` / `turso` / `d1`) for production."
-      failIf depIdent db.envSpecs.staging.isEphemeral s!"database `{db.shortName}` uses ephemeral SQLite in `staging`, which is forbidden on Cloud Run."
+      failIf depIdent db.envSpecs.prod.isEphemeral s!"database `{db.shortName}` uses ephemeral local PostgreSQL in `prod`, which loses all data when Cloud Run recycles containers.\n\nHint: Use `managed postgres` (or BYO `postgres` / `url`) for production."
+      failIf depIdent db.envSpecs.staging.isEphemeral s!"database `{db.shortName}` uses ephemeral local PostgreSQL in `staging`, which is forbidden on Cloud Run."
       Lang.foldlCmd DeployEnv.all.toArray () fun () e =>
         Lang.foldlCmd (db.envSpecs.get e).secrets.toArray () fun () sr =>
           failIf depIdent (!sr.allowedIn e) s!"database `{db.shortName}` binds pinned secret `{sr.envVar}` into `{e}`, violating environment secret isolation."

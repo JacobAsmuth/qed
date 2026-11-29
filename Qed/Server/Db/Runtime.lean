@@ -9,16 +9,8 @@ namespace Qed.Server.Db
 private def decodeRowErr {Row : Type} (decode : DbRow → Except String Row) (r : DbRow) : Except ApiError Row :=
   (decode r).mapError fun e => ApiError.internal s!"database row decode failed: {e}"
 
-private def decodeJoinRow {RowL RowR : Type} (leftColCount : Nat)
-    (decodeL : DbRow → Except String RowL) (decodeR : DbRow → Except String RowR) (r : DbRow) : Except String (RowL × RowR) :=
-  match decodeL (r.extract 0 leftColCount), decodeR (r.extract leftColCount r.size) with
-  | .error e, _ => .error s!"join left-row: {e}"
-  | _, .error e => .error s!"join right-row: {e}"
-  | .ok l, .ok r => .ok (l, r)
-
-private def decodeJoinRowErr {RowL RowR : Type} (leftColCount : Nat)
-    (decodeL : DbRow → Except String RowL) (decodeR : DbRow → Except String RowR) (r : DbRow) : Except ApiError (RowL × RowR) :=
-  decodeRowErr (decodeJoinRow leftColCount decodeL decodeR) r
+def decodeOptJoinSlice {Row : Type} (decode : DbRow → Except String Row) (slice : DbRow) : Except String (Option Row) :=
+  if slice.all (· == .null) then .ok none else (decode slice).map some
 
 private def decodeCheckedList {Row : Type} (decode : DbRow → Except ApiError Row) (check : Row → Bool) (errMsg : String) :
     List DbRow → Except ApiError (List Row)
@@ -101,6 +93,16 @@ private def mapExceptList {α β : Type} (f : α → m (Except ApiError β)) : L
   | x :: xs => f x >>= fun | .error e => pure (.error e) | .ok y => (·.map (y :: ·)) <$> mapExceptList f xs
 
 @[noinline, nospecialize]
+private def dbEncryptRowVals : List (Option EncColSpec) → List SqlVal → m (Except ApiError (List SqlVal))
+  | [], vs => pure (.ok vs)
+  | _, [] => pure (.ok [])
+  | none :: ss, v :: vs => (·.map (v :: ·)) <$> dbEncryptRowVals ss vs
+  | some spec :: ss, v :: vs =>
+      dbEncryptVal spec v >>= fun
+      | .error e => pure (.error e)
+      | .ok ev => (·.map (ev :: ·)) <$> dbEncryptRowVals ss vs
+
+@[noinline, nospecialize]
 def dbEncryptQuery (encWrite : List (String × EncColSpec)) (q : SqlQuery) : m (Except ApiError SqlQuery) :=
   let encCols (cols : List (SqlIdent × SqlVal)) := mapExceptList (fun (c, v) =>
     match encWrite.lookup c.raw with | some spec => (·.map (c, ·)) <$> dbEncryptVal spec v | none => pure (.ok (c, v))) cols
@@ -108,6 +110,9 @@ def dbEncryptQuery (encWrite : List (String × EncColSpec)) (q : SqlQuery) : m (
   else match q with
     | .insert tbl cols ret g? tys => (·.map fun cs => .insert tbl cs ret g? tys) <$> encCols cols
     | .insertOrIgnore tbl cols cc ret g? tys => (·.map fun cs => .insertOrIgnore tbl cs cc ret g? tys) <$> encCols cols
+    | .insertMany tbl colNames rows cc ign ret g? tys =>
+        let specs := colNames.map fun c => encWrite.lookup c.raw
+        (·.map fun rs => .insertMany tbl colNames rs cc ign ret g? tys) <$> mapExceptList (dbEncryptRowVals specs) rows
     | .upsert tbl cols cc uc cw ret => (·.map fun cs => .upsert tbl cs cc uc cw ret) <$> encCols cols
     | .update tbl sets w ret =>
         (·.map fun ss => .update tbl ss w ret) <$> mapExceptList (fun (c, e) =>
@@ -179,6 +184,106 @@ abbrev dbRun {α : Type} {P : Prop} {m : Type → Type} [Monad m] [MonadServer m
     (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError α) :=
   dbRunChecked (Q := fun _ => True) cfg q txId? post (fun _ => trivial) (fun _ => trivial) pf [] [] auth
 
+private def chunkListAux {α : Type} (n : Nat) : List α → Nat → List (List α)
+  | [], _ => []
+  | _, 0 => []
+  | xs, fuel + 1 => xs.take n :: chunkListAux n (xs.drop n) fuel
+
+private def chunkList {α : Type} (n : Nat) (xs : List α) : List (List α) :=
+  chunkListAux (max 1 n) xs xs.length
+
+private theorem mem_chunkListAux {α : Type} (n : Nat) :
+    ∀ (xs : List α) (fuel : Nat) (ch : List α), ch ∈ chunkListAux n xs fuel → ∀ r ∈ ch, r ∈ xs
+  | [], _, _, h => by simp [chunkListAux] at h
+  | _ :: _, 0, _, h => by simp [chunkListAux] at h
+  | x :: xs, fuel + 1, ch, h => by
+      simp only [chunkListAux, List.mem_cons] at h
+      rcases h with rfl | htl
+      · exact fun r hr => List.mem_of_mem_take hr
+      · exact fun r hr => List.mem_of_mem_drop (mem_chunkListAux n ((x :: xs).drop n) fuel ch htl r hr)
+
+private theorem mem_chunkList {α : Type} (n : Nat) (xs : List α) {ch : List α} (hch : ch ∈ chunkList n xs)
+    {r : α} (hr : r ∈ ch) : r ∈ xs :=
+  mem_chunkListAux _ xs xs.length ch hch r hr
+
+private def dbInsertManyChunkPost {Row : Type} (ch : List Row) (ignoreConflicts hasGuard : Bool)
+    (decode : DbRow → Except String Row) (rowInvBool : Row → Bool) (dbRes : DbResult) : Except ApiError (List Row) :=
+  if ignoreConflicts then
+    decodeCheckedList (decodeRowErr decode) rowInvBool "inserted database row violated verified table invariant" dbRes.rows.toList
+  else if hasGuard && dbRes.rows.size != ch.length then
+    .error (ApiError.forbidden "insertMany rejected by policy")
+  else
+    .ok ch
+
+private theorem dbInsertManyChunkPost_spec {Row : Type} {RowInv : Row → Prop} (ch : List Row)
+    (ignoreConflicts hasGuard : Bool) (decode : DbRow → Except String Row) (rowInvBool : Row → Bool)
+    (hInvSound : ∀ r, rowInvBool r = true → RowInv r) (hCh : ∀ r ∈ ch, RowInv r) (dbRes : DbResult) :
+    ∀ out, dbInsertManyChunkPost ch ignoreConflicts hasGuard decode rowInvBool dbRes = .ok out → ∀ r ∈ out, RowInv r := by
+  unfold dbInsertManyChunkPost
+  split
+  · intro out h r hr; exact hInvSound r (decodeCheckedList_sound _ _ _ _ out h r hr)
+  · split
+    · intro _ h; cases h
+    · intro out h r hr; cases h; exact hCh r hr
+
+@[noinline, nospecialize]
+private def dbInsertManyChunks {Row : Type} {m : Type → Type} [Monad m] [MonadServer m]
+    (cfg : DbConfig) (tbl : SqlIdent) (colNames : List SqlIdent) (encodeRow : Row → List SqlVal)
+    (conflictCols : List SqlIdent) (ignoreConflicts : Bool) (guard? : Option SqlExpr) (colTypes : List SqlColType)
+    (decode : DbRow → Except String Row) (rowInvBool : Row → Bool)
+    (txId? : Option UInt64) (encWrite : List (String × EncColSpec)) (encRead : List (Nat × EncColSpec))
+    (auth : AuthToken) : List (List Row) → m (Except ApiError (List Row))
+  | [] => pure (.ok [])
+  | ch :: rest =>
+      let ret := if ignoreConflicts then colNames else if guard?.isSome then colNames.take 1 else []
+      let q := SqlQuery.insertMany tbl colNames (ch.map encodeRow) conflictCols ignoreConflicts ret guard? colTypes
+      let decRead := if ignoreConflicts then encRead else []
+      dbEncryptQuery encWrite q >>= fun
+      | .error e => pure (.error e)
+      | .ok q' =>
+          execDbMaybeTx cfg q' txId? auth >>= fun
+          | .error e => pure (.error e)
+          | .ok rawRes =>
+              dbDecryptResult decRead rawRes >>= fun
+              | .error e => pure (.error e)
+              | .ok decRes =>
+                  match dbInsertManyChunkPost ch ignoreConflicts guard?.isSome decode rowInvBool decRes with
+                  | .error e => pure (.error e)
+                  | .ok outCh =>
+                      dbInsertManyChunks cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
+                        decode rowInvBool txId? encWrite encRead auth rest >>= fun
+                      | .error e => pure (.error e)
+                      | .ok outRest => pure (.ok (outCh ++ outRest))
+
+@[noinline, nospecialize]
+def dbInsertMany {Row : Type} {P : Prop} {m : Type → Type} [Monad m] [MonadServer m]
+    (cfg : DbConfig) (tbl : SqlIdent) (colNames : List SqlIdent) (encodeRow : Row → List SqlVal)
+    (conflictCols : List SqlIdent) (ignoreConflicts : Bool) (guard? : Option SqlExpr) (colTypes : List SqlColType)
+    (rows : Array Row) (decode : DbRow → Except String Row)
+    (RowInv : Row → Prop) (rowInvBool : Row → Bool) (_hInvSound : ∀ r, rowInvBool r = true → RowInv r)
+    (_hInv : ∀ r ∈ rows, RowInv r) (_hPolicy : P)
+    (txId? : Option UInt64 := none) (encWrite : List (String × EncColSpec) := [])
+    (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) :
+    m (Except ApiError (Array Row)) :=
+  if rows.isEmpty then pure (.ok #[])
+  else
+    let chunkSize := max 1 (32000 / max 1 colNames.length)
+    let chunks := chunkList chunkSize rows.toList
+    let runChunks (tid? : Option UInt64) :=
+      (·.map List.toArray) <$> dbInsertManyChunks cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
+        decode rowInvBool tid? encWrite encRead auth chunks
+    let needsTx := txId?.isNone && (chunks.length > 1 || (guard?.isSome && !ignoreConflicts))
+    if !needsTx then runChunks txId?
+    else MonadServer.dbTxBegin cfg auth >>= fun
+      | .error e => pure (.error e)
+      | .ok tid =>
+          runChunks (some tid) >>= fun
+          | .error e => MonadServer.dbTxRollback cfg tid >>= fun _ => pure (.error e)
+          | .ok out =>
+              MonadServer.dbTxCommit cfg tid >>= fun
+              | .ok () => pure (.ok out)
+              | .error e => MonadServer.dbTxRollback cfg tid >>= fun _ => pure (.error e)
+
 @[reducible] def dbExecEff (cfg : DbConfig) (q : SqlQuery) (txId? : Option UInt64)
     (auth : AuthToken := AuthToken.anonymous) : ServerEffect :=
   match txId? with | some tid => .dbTxExec cfg tid q | none => .dbExec cfg q auth
@@ -207,6 +312,17 @@ private theorem progEffSpec_dbEncryptVal (hEnc : ∀ k f a p, EffOk (.aeadEncryp
   | bytes bs => exact progEffSpec_map_triv _ (.io (.aeadEncrypt spec.keyEnv spec.fallback? spec.aad bs) _ (hEnc _ _ _ _) fun _ => .pure _ trivial)
   | _ => exact .pure _ trivial
 
+private theorem progEffSpec_dbEncryptRowVals (hEnc : ∀ k f a p, EffOk (.aeadEncrypt k f a p)) :
+    ∀ (ss : List (Option EncColSpec)) (vs : List SqlVal),
+      ProgEffSpec Inv A Step EffOk (fun _ => True) (dbEncryptRowVals (m := ThreadProg σ) ss vs)
+  | [], _ => .pure _ trivial
+  | _ :: _, [] => .pure _ trivial
+  | none :: ss, _ :: vs => progEffSpec_map_triv _ (progEffSpec_dbEncryptRowVals hEnc ss vs)
+  | some spec :: ss, v :: vs =>
+      progEffSpec_bind_triv (progEffSpec_dbEncryptVal hEnc spec v) fun
+        | .error _ => .pure _ trivial
+        | .ok _ => progEffSpec_map_triv _ (progEffSpec_dbEncryptRowVals hEnc ss vs)
+
 private theorem progEffSpec_dbEncryptQuery (encWrite : List (String × EncColSpec)) (q : SqlQuery)
     (hEnc : encWrite = [] ∨ q.isWrite = false ∨ ∀ k f a p, EffOk (.aeadEncrypt k f a p)) :
     ProgEffSpec Inv A Step EffOk (fun r => ∀ q', r = .ok q' → q'.isWrite = q.isWrite) (dbEncryptQuery (m := ThreadProg σ) encWrite q) := by
@@ -220,6 +336,9 @@ private theorem progEffSpec_dbEncryptQuery (encWrite : List (String × EncColSpe
         exact progEffSpec_map _ (progEffSpec_mapExceptList _ (fun (c, v) => by
           dsimp only; cases encWrite.lookup c.raw with
           | none => exact .pure _ trivial | some spec => exact progEffSpec_map_triv _ (progEffSpec_dbEncryptVal (getE rfl) spec v)) cols)
+          (fun r _ q' hq => by cases r <;> cases hq <;> rfl)
+    | insertMany _ colNames rows _ _ _ _ _ =>
+        exact progEffSpec_map _ (progEffSpec_mapExceptList _ (progEffSpec_dbEncryptRowVals (getE rfl) _) rows)
           (fun r _ q' hq => by cases r <;> cases hq <;> rfl)
     | update _ sets _ _ =>
         exact progEffSpec_map _ (progEffSpec_mapExceptList _ (fun (c, e) => by
@@ -306,7 +425,127 @@ theorem progEffSpec_dbRunChecked_bind {α β : Type} {P : Prop} {Q : Except ApiE
     (hk : ∀ a, Q a → ProgEffSpec Inv A Step EffOk Post (k a)) :
     ProgEffSpec Inv A Step EffOk Post (dbRunChecked (Q := Q) (m := ThreadProg σ) cfg q txId? post hQPost hQErr pf encWrite encRead auth >>= k) :=
   (progEffSpec_dbRunChecked cfg q txId? post hQPost hQErr pf encWrite encRead auth hEnc hDb hDec fun _ h => h).bind hk
+
+private theorem progEffSpec_dbInsertManyChunks {Row : Type} {RowInv : Row → Prop}
+    (cfg : DbConfig) (tbl : SqlIdent) (colNames : List SqlIdent) (encodeRow : Row → List SqlVal)
+    (conflictCols : List SqlIdent) (ignoreConflicts : Bool) (guard? : Option SqlExpr) (colTypes : List SqlColType)
+    (decode : DbRow → Except String Row) (rowInvBool : Row → Bool)
+    (hInvSound : ∀ r, rowInvBool r = true → RowInv r)
+    (txId? : Option UInt64) (encWrite : List (String × EncColSpec)) (encRead : List (Nat × EncColSpec)) (auth : AuthToken)
+    (hEnc : encWrite = [] ∨ ∀ k' f a p, EffOk (.aeadEncrypt k' f a p))
+    (hDb : ∀ q', q'.isWrite = true → EffOk (dbExecEff cfg q' txId? auth))
+    (hDec : (if ignoreConflicts then encRead else []) = [] ∨ ((∀ v, EffOk (.readEnv v)) ∧ (∀ k' f a c, EffOk (.aeadDecrypt k' f a c)))) :
+    ∀ chunks : List (List Row), (∀ ch ∈ chunks, ∀ r ∈ ch, RowInv r) →
+      ProgEffSpec Inv A Step EffOk (fun res => match res with | .ok out => ∀ r ∈ out, RowInv r | .error _ => True)
+        (dbInsertManyChunks (m := ThreadProg σ) cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
+          decode rowInvBool txId? encWrite encRead auth chunks)
+  | [], _ => .pure _ fun _ hm => nomatch hm
+  | ch :: rest, hChunks => by
+      dsimp only [dbInsertManyChunks]
+      have hCh : ∀ r ∈ ch, RowInv r := hChunks ch (List.mem_cons_self ..)
+      have hRest : ∀ c ∈ rest, ∀ r ∈ c, RowInv r := fun c hc => hChunks c (List.mem_cons_of_mem _ hc)
+      refine (progEffSpec_dbEncryptQuery encWrite _ (hEnc.elim .inl (fun h => .inr (.inr h)))).bind fun
+        | .error _, _ => .pure _ trivial
+        | .ok q', hq =>
+            progEffSpec_execDbMaybeTx cfg q' txId? auth (hDb q' (hq q' rfl)) _ fun
+              | .error _ => .pure _ trivial
+              | .ok raw => (progEffSpec_dbDecryptResult _ raw hDec).bind fun
+                  | .error _, _ => .pure _ trivial
+                  | .ok dec, _ => ?_
+      dsimp only
+      cases hp : dbInsertManyChunkPost ch ignoreConflicts guard?.isSome decode rowInvBool dec with
+      | error e => exact ProgEffSpec.pure (Except.error e) trivial
+      | ok outCh =>
+          have hOutCh := dbInsertManyChunkPost_spec ch ignoreConflicts guard?.isSome decode rowInvBool hInvSound hCh dec outCh hp
+          exact (progEffSpec_dbInsertManyChunks cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
+            decode rowInvBool hInvSound txId? encWrite encRead auth hEnc hDb hDec rest hRest).bind fun
+            | .error e, _ => ProgEffSpec.pure (Except.error e) trivial
+            | .ok outRest, hOutRest => ProgEffSpec.pure (Except.ok (outCh ++ outRest)) fun r hr => (List.mem_append.1 hr).elim (hOutCh r) (hOutRest r)
+
+theorem progEffSpec_dbInsertMany {Row : Type} {P : Prop} {Post : Except ApiError (Array Row) → Prop}
+    (cfg : DbConfig) (tbl : SqlIdent) (colNames : List SqlIdent) (encodeRow : Row → List SqlVal)
+    (conflictCols : List SqlIdent) (ignoreConflicts : Bool) (guard? : Option SqlExpr) (colTypes : List SqlColType)
+    (rows : Array Row) (decode : DbRow → Except String Row)
+    (RowInv : Row → Prop) (rowInvBool : Row → Bool) (hInvSound : ∀ r, rowInvBool r = true → RowInv r)
+    (hInv : ∀ r ∈ rows, RowInv r) (hPolicy : P)
+    (txId? : Option UInt64) (encWrite : List (String × EncColSpec)) (encRead : List (Nat × EncColSpec)) (auth : AuthToken)
+    (hEnc : encWrite = [] ∨ ∀ k' f a p, EffOk (.aeadEncrypt k' f a p))
+    (hDbExec : ∀ q', q'.isWrite = true → EffOk (.dbExec cfg q' auth))
+    (hDbTxExec : ∀ tid q', q'.isWrite = true → EffOk (.dbTxExec cfg tid q'))
+    (hBegin : EffOk (.dbTxBegin cfg auth))
+    (hCommit : ∀ tid, EffOk (.dbTxCommit cfg tid))
+    (hRollback : ∀ tid, EffOk (.dbTxRollback cfg tid))
+    (hDec : (if ignoreConflicts then encRead else []) = [] ∨ ((∀ v, EffOk (.readEnv v)) ∧ (∀ k' f a c, EffOk (.aeadDecrypt k' f a c))))
+    (hPost : ∀ a, dbArrPost RowInv a → Post a) :
+    ProgEffSpec Inv A Step EffOk Post
+      (dbInsertMany (m := ThreadProg σ) cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
+        rows decode RowInv rowInvBool hInvSound hInv hPolicy txId? encWrite encRead auth) := by
+  unfold dbInsertMany
+  split
+  · exact .pure _ (hPost _ fun _ hm => nomatch hm)
+  · have hChunks : ∀ ch ∈ chunkList (max 1 (32000 / max 1 colNames.length)) rows.toList, ∀ r ∈ ch, RowInv r :=
+      fun ch hch r hr => hInv r (Array.mem_def.2 (mem_chunkList _ rows.toList hch hr))
+    have hDbFor (tid? : Option UInt64) : ∀ q', q'.isWrite = true → EffOk (dbExecEff cfg q' tid? auth) := by
+      cases tid? with | none => exact hDbExec | some tid => exact hDbTxExec tid
+    have hRun (tid? : Option UInt64) :
+        ProgEffSpec Inv A Step EffOk (dbArrPost RowInv)
+          ((·.map List.toArray) <$> dbInsertManyChunks (m := ThreadProg σ) cfg tbl colNames encodeRow conflictCols
+            ignoreConflicts guard? colTypes decode rowInvBool tid? encWrite encRead auth
+            (chunkList (max 1 (32000 / max 1 colNames.length)) rows.toList)) :=
+      progEffSpec_map _ (progEffSpec_dbInsertManyChunks cfg tbl colNames encodeRow conflictCols ignoreConflicts guard?
+        colTypes decode rowInvBool hInvSound tid? encWrite encRead auth hEnc (hDbFor tid?) hDec _ hChunks)
+        fun | .error _, _ => trivial | .ok xs, hxs => fun r hr => hxs r (by simpa using hr)
+    dsimp only; split
+    · exact (hRun txId?).mono id (fun _ h => h) (fun _ _ _ _ h => h) (fun _ h => h) hPost
+    · exact .io (.dbTxBegin cfg auth) _ hBegin fun
+        | .error _ => .pure _ (hPost _ trivial)
+        | .ok tid => (hRun (some tid)).bind fun
+            | .error _, _ => .io (.dbTxRollback cfg tid) _ (hRollback tid) fun _ => .pure _ (hPost _ trivial)
+            | .ok out, hout => .io (.dbTxCommit cfg tid) _ (hCommit tid) fun
+                | .ok () => .pure _ (hPost _ hout)
+                | .error _ => .io (.dbTxRollback cfg tid) _ (hRollback tid) fun _ => .pure _ (hPost _ trivial)
+
+theorem progEffSpec_dbInsertMany_bind {Row β : Type} {P : Prop} {Post : β → Prop}
+    (cfg : DbConfig) (tbl : SqlIdent) (colNames : List SqlIdent) (encodeRow : Row → List SqlVal)
+    (conflictCols : List SqlIdent) (ignoreConflicts : Bool) (guard? : Option SqlExpr) (colTypes : List SqlColType)
+    (rows : Array Row) (decode : DbRow → Except String Row)
+    (RowInv : Row → Prop) (rowInvBool : Row → Bool) (hInvSound : ∀ r, rowInvBool r = true → RowInv r)
+    (hInv : ∀ r ∈ rows, RowInv r) (hPolicy : P)
+    (txId? : Option UInt64) (encWrite : List (String × EncColSpec)) (encRead : List (Nat × EncColSpec)) (auth : AuthToken)
+    {k : Except ApiError (Array Row) → ThreadProg σ β}
+    (hEnc : encWrite = [] ∨ ∀ k' f a p, EffOk (.aeadEncrypt k' f a p))
+    (hDbExec : ∀ q', q'.isWrite = true → EffOk (.dbExec cfg q' auth))
+    (hDbTxExec : ∀ tid q', q'.isWrite = true → EffOk (.dbTxExec cfg tid q'))
+    (hBegin : EffOk (.dbTxBegin cfg auth))
+    (hCommit : ∀ tid, EffOk (.dbTxCommit cfg tid))
+    (hRollback : ∀ tid, EffOk (.dbTxRollback cfg tid))
+    (hDec : (if ignoreConflicts then encRead else []) = [] ∨ ((∀ v, EffOk (.readEnv v)) ∧ (∀ k' f a c, EffOk (.aeadDecrypt k' f a c))))
+    (hk : ∀ a, dbArrPost RowInv a → ProgEffSpec Inv A Step EffOk Post (k a)) :
+    ProgEffSpec Inv A Step EffOk Post
+      (dbInsertMany (m := ThreadProg σ) cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
+        rows decode RowInv rowInvBool hInvSound hInv hPolicy txId? encWrite encRead auth >>= k) :=
+  (progEffSpec_dbInsertMany cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
+    rows decode RowInv rowInvBool hInvSound hInv hPolicy txId? encWrite encRead auth
+    hEnc hDbExec hDbTxExec hBegin hCommit hRollback hDec fun _ h => h).bind hk
 end ProgEff
+
+instance {σ Row : Type} {P : Prop}
+    (cfg : DbConfig) (tbl : SqlIdent) (colNames : List SqlIdent) (encodeRow : Row → List SqlVal)
+    (conflictCols : List SqlIdent) (ignoreConflicts : Bool) (guard? : Option SqlExpr) (colTypes : List SqlColType)
+    (rows : Array Row) (decode : DbRow → Except String Row)
+    (RowInv : Row → Prop) (rowInvBool : Row → Bool) (hInvSound : ∀ r, rowInvBool r = true → RowInv r)
+    (hInv : ∀ r ∈ rows, RowInv r) (hPolicy : P)
+    (txId? : Option UInt64) (encWrite : List (String × EncColSpec)) (encRead : List (Nat × EncColSpec)) (auth : AuthToken) :
+    SafeIOEnsures (dbInsertMany (m := ThreadProg σ) cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
+      rows decode RowInv rowInvBool hInvSound hInv hPolicy txId? encWrite encRead auth) (dbArrPost RowInv) where
+  noAtomic := progEffSpec_dbInsertMany cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
+    rows decode RowInv rowInvBool hInvSound hInv hPolicy txId? encWrite encRead auth
+    (.inr fun _ _ _ _ => trivial) (fun _ _ => trivial) (fun _ _ _ => trivial) trivial (fun _ => trivial) (fun _ => trivial)
+    (.inr ⟨fun _ => trivial, fun _ _ _ _ => trivial⟩) (fun _ _ => trivial)
+  ensures := progEffSpec_dbInsertMany cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
+    rows decode RowInv rowInvBool hInvSound hInv hPolicy txId? encWrite encRead auth
+    (.inr fun _ _ _ _ => trivial) (fun _ _ => trivial) (fun _ _ _ => trivial) trivial (fun _ => trivial) (fun _ => trivial)
+    (.inr ⟨fun _ => trivial, fun _ _ _ _ => trivial⟩) (fun _ h => h)
 
 instance {σ α : Type} {P : Prop} {Q : Except ApiError α → Prop}
     (cfg : DbConfig) (q : SqlQuery) (txId? : Option UInt64)
@@ -318,9 +557,35 @@ instance {σ α : Type} {P : Prop} {Q : Except ApiError α → Prop}
   ensures := progEffSpec_dbRunChecked cfg q txId? post hPost hErr pf encWrite encRead auth
     (.inr (.inr fun _ _ _ _ => trivial)) (fun _ _ => trivial) (.inr ⟨fun _ => trivial, fun _ _ _ _ => trivial⟩) (fun _ h => h)
 
-private theorem and_inv_pred {Row : Type} {RowInv : Row → Prop} {rowInvBool pred : Row → Bool}
+theorem and_inv_pred {Row : Type} {RowInv : Row → Prop} {rowInvBool pred : Row → Bool}
     (hInvSound : ∀ r, rowInvBool r = true → RowInv r) (r : Row) (h : (rowInvBool r && pred r) = true) :
     RowInv r ∧ pred r = true := by simp only [Bool.and_eq_true] at h; exact ⟨hInvSound r h.1, h.2⟩
+
+theorem joinAnd_sound {P Q : Prop} {a b : Bool} (ha : a = true → P) (hb : b = true → Q)
+    (h : (a && b) = true) : P ∧ Q := by
+  simp only [Bool.and_eq_true] at h; exact ⟨ha h.1, hb h.2⟩
+
+theorem joinBaseCheck_sound {Row : Type} {RowInv : Row → Prop} {rowInvBool : Row → Bool}
+    (pred : Row → Bool) (hInvSound : ∀ r, rowInvBool r = true → RowInv r) (r : Row)
+    (h : (rowInvBool r && pred r) = true) : RowInv r ∧ pred r = true :=
+  and_inv_pred hInvSound r h
+
+theorem joinStepCheck_sound {Row : Type} {RowInv : Row → Prop} {rowInvBool : Row → Bool}
+    (pred : Row → Bool) (hInvSound : ∀ r, rowInvBool r = true → RowInv r) (fkOk : Bool) (r : Row)
+    (h : (rowInvBool r && pred r && fkOk) = true) : RowInv r ∧ pred r = true := by
+  simp only [Bool.and_eq_true] at h; exact ⟨hInvSound r h.1.1, h.1.2⟩
+
+@[inline] def leftJoinStepCheck {Row : Type} (rowInvBool pred fkOk : Row → Bool) : Option Row → Bool
+  | none => true | some r => rowInvBool r && pred r && fkOk r
+
+@[reducible] def leftJoinStepPost {Row : Type} (RowInv : Row → Prop) (pred : Row → Bool) : Option Row → Prop
+  | none => True | some r => RowInv r ∧ pred r = true
+
+theorem leftJoinStepCheck_sound {Row : Type} {RowInv : Row → Prop} {rowInvBool : Row → Bool}
+    (pred : Row → Bool) (hInvSound : ∀ r, rowInvBool r = true → RowInv r) (fkOk : Row → Bool) :
+    ∀ (o : Option Row), leftJoinStepCheck rowInvBool pred fkOk o = true → leftJoinStepPost RowInv pred o
+  | none, _ => trivial
+  | some r, h => joinStepCheck_sound pred hInvSound (fkOk r) r h
 
 private theorem srvEnsPost_err_pf {α : Type} {P : α → Prop} (e : ApiError) : srvEnsPost P (.error e) := trivial
 private theorem srvEnsPostOpt_err_pf {α : Type} {P : α → Prop} (e : ApiError) : srvEnsPostOpt P (.error e) := trivial
@@ -451,41 +716,25 @@ abbrev dbGroupAgg {RowOut : Type} {m : Type → Type} [Monad m] [MonadServer m] 
     (fun dbRes => (dbRes.rows.toList.mapM (decodeRowErr decode)).map List.toArray)
     (fun _ => trivial) (fun _ => trivial) pf [] [] auth
 
-abbrev dbJoinSelect {RowL RowR Key : Type} [BEq Key] {m : Type → Type} [Monad m] [MonadServer m]
-    (cfg : DbConfig) (q : SqlQuery) (leftColCount : Nat)
-    (decodeL : DbRow → Except String RowL) (decodeR : DbRow → Except String RowR)
-    (RowInvL : RowL → Prop) (rowInvBoolL : RowL → Bool) (hInvSoundL : ∀ r, rowInvBoolL r = true → RowInvL r)
-    (RowInvR : RowR → Prop) (rowInvBoolR : RowR → Bool) (hInvSoundR : ∀ r, rowInvBoolR r = true → RowInvR r)
-    (wherePredL : RowL → Bool) (wherePredR : RowR → Bool) (keyL : RowL → Key) (keyR : RowR → Key)
-    (ReadPolicyL : RequestCtx → RowL → Prop) (ReadPolicyR : RequestCtx → RowR → Prop) (ctx : RequestCtx)
-    (hPolicyL : ∀ r, RowInvL r → wherePredL r = true → ReadPolicyL ctx r)
-    (hPolicyR : ∀ r, RowInvR r → wherePredR r = true → ReadPolicyR ctx r)
-    (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) : m (Except ApiError (Array (RowL × RowR))) :=
-  dbRunChecked (Q := dbArrPost fun p => RowInvL p.1 ∧ wherePredL p.1 = true ∧ RowInvR p.2 ∧ wherePredR p.2 = true) cfg q txId?
-    (decodeCheckedArr (decodeJoinRowErr leftColCount decodeL decodeR)
-      (fun p => rowInvBoolL p.1 && wherePredL p.1 && rowInvBoolR p.2 && wherePredR p.2 && (keyL p.1 == keyR p.2))
-      "database joined row violated verified table invariant or query predicate")
-    (decodeCheckedArr_post _ _ _ fun p h => by
-      simp only [Bool.and_eq_true] at h; exact ⟨hInvSoundL p.1 h.1.1.1.1, h.1.1.1.2, hInvSoundR p.2 h.1.1.2, h.1.2⟩)
-    (fun _ => trivial) (And.intro hPolicyL hPolicyR) [] encRead ctx.auth
+abbrev dbJoinSelect {Out : Type} {P : Prop} {m : Type → Type} [Monad m] [MonadServer m]
+    (cfg : DbConfig) (q : SqlQuery)
+    (decode : DbRow → Except String Out) (check : Out → Bool)
+    (RowPost : Out → Prop) (hCheckSound : ∀ r, check r = true → RowPost r) (pf : P)
+    (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := [])
+    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array Out)) :=
+  dbRunChecked (Q := dbArrPost RowPost) cfg q txId?
+    (decodeCheckedArr (decodeRowErr decode) check "database joined row violated verified table invariant or query predicate")
+    (decodeCheckedArr_post _ _ _ hCheckSound) (fun _ => trivial) pf [] encRead auth
 
-abbrev dbJoinFindOne {RowL RowR Key : Type} [BEq Key] {m : Type → Type} [Monad m] [MonadServer m]
-    (cfg : DbConfig) (q : SqlQuery) (leftColCount : Nat)
-    (decodeL : DbRow → Except String RowL) (decodeR : DbRow → Except String RowR)
-    (RowInvL : RowL → Prop) (rowInvBoolL : RowL → Bool) (hInvSoundL : ∀ r, rowInvBoolL r = true → RowInvL r)
-    (RowInvR : RowR → Prop) (rowInvBoolR : RowR → Bool) (hInvSoundR : ∀ r, rowInvBoolR r = true → RowInvR r)
-    (wherePredL : RowL → Bool) (wherePredR : RowR → Bool) (keyL : RowL → Key) (keyR : RowR → Key)
-    (ReadPolicyL : RequestCtx → RowL → Prop) (ReadPolicyR : RequestCtx → RowR → Prop) (ctx : RequestCtx)
-    (hPolicyL : ∀ r, RowInvL r → wherePredL r = true → ReadPolicyL ctx r)
-    (hPolicyR : ∀ r, RowInvR r → wherePredR r = true → ReadPolicyR ctx r)
-    (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) : m (Except ApiError (Option (RowL × RowR))) :=
-  dbRunChecked (Q := srvEnsPostOpt fun p => RowInvL p.1 ∧ wherePredL p.1 = true ∧ RowInvR p.2 ∧ wherePredR p.2 = true) cfg q txId?
-    (decodeCheckedOne (decodeJoinRow leftColCount decodeL decodeR)
-      (fun p => rowInvBoolL p.1 && wherePredL p.1 && rowInvBoolR p.2 && wherePredR p.2 && (keyL p.1 == keyR p.2))
-      "database joined row violated verified table invariant or query predicate")
-    (decodeCheckedOne_post _ _ _ fun p h => by
-      simp only [Bool.and_eq_true] at h; exact ⟨hInvSoundL p.1 h.1.1.1.1, h.1.1.1.2, hInvSoundR p.2 h.1.1.2, h.1.2⟩)
-    srvEnsPostOpt_err_pf (And.intro hPolicyL hPolicyR) [] encRead ctx.auth
+abbrev dbJoinFindOne {Out : Type} {P : Prop} {m : Type → Type} [Monad m] [MonadServer m]
+    (cfg : DbConfig) (q : SqlQuery)
+    (decode : DbRow → Except String Out) (check : Out → Bool)
+    (RowPost : Out → Prop) (hCheckSound : ∀ r, check r = true → RowPost r) (pf : P)
+    (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := [])
+    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Out)) :=
+  dbRunChecked (Q := srvEnsPostOpt RowPost) cfg q txId?
+    (decodeCheckedOne decode check "database joined row violated verified table invariant or query predicate")
+    (decodeCheckedOne_post _ _ _ hCheckSound) srvEnsPostOpt_err_pf pf [] encRead auth
 
 theorem some_getD_eq_self_iff {α : Type} (o : Option α) (d : α) : some (o.getD d) = o ↔ o ≠ none := by cases o <;> simp
 
@@ -551,40 +800,40 @@ qed_equiv_codec% proto [] (PgTableStat,
 /-! ### Verified Read-Only `pg_catalog` / `information_schema` `SqlQuery` Builders -/
 
 def pgSchemasQuery : SqlQuery :=
-  .selectSchema sql!"information_schema" sql!"schemata" [sql!"schema_name"] .litTrue (some (sql!"schema_name", .asc))
+  .selectSchema sql!"information_schema" sql!"schemata" [sql!"schema_name"] .litTrue [(sql!"schema_name", .asc)]
 
 def pgTablesQuery (schema : String := "public") : SqlQuery :=
   .selectSchema sql!"pg_catalog" sql!"pg_tables"
     [sql!"schemaname", sql!"tablename", sql!"tableowner"]
     (.binOp .eq (.col sql!"schemaname") (.param (.text schema)))
-    (some (sql!"tablename", .asc))
+    [(sql!"tablename", .asc)]
 
 def pgColumnsQuery (tableName : String) (schema : String := "public") : SqlQuery :=
   .selectSchema sql!"information_schema" sql!"columns"
     [sql!"column_name", sql!"data_type", sql!"is_nullable", sql!"column_default", sql!"ordinal_position"]
     (.binOp .and (.binOp .eq (.col sql!"table_schema") (.param (.text schema)))
                  (.binOp .eq (.col sql!"table_name") (.param (.text tableName))))
-    (some (sql!"ordinal_position", .asc))
+    [(sql!"ordinal_position", .asc)]
 
 def pgIndexesQuery (tableName : String) (schema : String := "public") : SqlQuery :=
   .selectSchema sql!"pg_catalog" sql!"pg_indexes"
     [sql!"indexname", sql!"indexdef"]
     (.binOp .and (.binOp .eq (.col sql!"schemaname") (.param (.text schema)))
                  (.binOp .eq (.col sql!"tablename") (.param (.text tableName))))
-    (some (sql!"indexname", .asc))
+    [(sql!"indexname", .asc)]
 
 def pgKeyColumnsQuery (tableName : String) (schema : String := "public") : SqlQuery :=
   .selectSchema sql!"information_schema" sql!"key_column_usage"
     [sql!"constraint_name", sql!"column_name", sql!"ordinal_position"]
     (.binOp .and (.binOp .eq (.col sql!"table_schema") (.param (.text schema)))
                  (.binOp .eq (.col sql!"table_name") (.param (.text tableName))))
-    (some (sql!"ordinal_position", .asc))
+    [(sql!"ordinal_position", .asc)]
 
 def pgTableStatsQuery (schema : String := "public") : SqlQuery :=
   .selectSchema sql!"pg_catalog" sql!"pg_stat_user_tables"
     [sql!"schemaname", sql!"relname", sql!"n_live_tup"]
     (.binOp .eq (.col sql!"schemaname") (.param (.text schema)))
-    (some (sql!"relname", .asc))
+    [(sql!"relname", .asc)]
 
 private def pgCell {α : Type} [FromSql α] (r : DbRow) (idx : Nat) (lbl : String) : Except String α :=
   match r[idx]? with
@@ -667,18 +916,18 @@ def countRowsInSchema (pg : PgHandle) (schema table : SqlIdent) : m (Except ApiE
 
 def selectRows (pg : PgHandle) (table : SqlIdent) (limit : Nat := 100) (offset : Nat := 0)
     (orderBy? : Option (SqlIdent × SqlOrderDir) := none) : m (Except ApiError (Array DbRow)) :=
-  pg.runReadOnly (.selectAll table .litTrue orderBy? (some limit) (if offset == 0 then none else some offset)) rfl
+  pg.runReadOnly (.selectAll table .litTrue orderBy?.toList (some limit) (if offset == 0 then none else some offset)) rfl
     fun res => .ok res.rows
 
 def selectCols (pg : PgHandle) (table : SqlIdent) (cols : List SqlIdent) (limit : Nat := 100) (offset : Nat := 0)
     (orderBy? : Option (SqlIdent × SqlOrderDir) := none) : m (Except ApiError (Array DbRow)) :=
-  pg.runReadOnly (.select table cols .litTrue orderBy? (some limit) (if offset == 0 then none else some offset)) rfl
+  pg.runReadOnly (.select table cols .litTrue orderBy?.toList (some limit) (if offset == 0 then none else some offset)) rfl
     fun res => .ok res.rows
 
 def selectSchema (pg : PgHandle) (schema table : SqlIdent) (cols : List SqlIdent := [])
     (whereExpr : SqlExpr := .litTrue) (orderBy? : Option (SqlIdent × SqlOrderDir) := none)
     (limit? : Option Nat := some 100) (offset? : Option Nat := none) : m (Except ApiError (Array DbRow)) :=
-  pg.runReadOnly (.selectSchema schema table cols whereExpr orderBy? limit? offset?) rfl
+  pg.runReadOnly (.selectSchema schema table cols whereExpr orderBy?.toList limit? offset?) rfl
     fun res => .ok res.rows
 
 end ReadOnlyOps

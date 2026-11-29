@@ -25,7 +25,7 @@ deriving Inhabited
 
 structure DeployDbManifest where
   (shortName : String) (secrets : List String := []) (hasDevFallback isManaged : Bool := false)
-  (envSpecs : EnvMap DbEnvSpec := EnvMap.ofDefault (.byoSqlite "")) (tables : List DeployTableManifest := [])
+  (envSpecs : EnvMap DbEnvSpec := EnvMap.ofDefault (.localPostgres "")) (tables : List DeployTableManifest := [])
 deriving Inhabited
 
 structure DeployMethodManifest where

@@ -171,7 +171,7 @@ deriving Inhabited
 structure DatabaseInfo where
   (dbName : Lean.Name) (shortName : String) (configConst ensureSchemaConst : Lean.Name) (snapTypeConst? : Option Lean.Name := none)
   (secrets : Array String) (hasDevFallback isManaged : Bool := false)
-  (envSpecs : Qed.Cloud.EnvMap Qed.Cloud.DbEnvSpec := Qed.Cloud.EnvMap.ofDefault (.byoSqlite ""))
+  (envSpecs : Qed.Cloud.EnvMap Qed.Cloud.DbEnvSpec := Qed.Cloud.EnvMap.ofDefault (.localPostgres ""))
   (tables : Array DbTableInfo) (fns : Array DbFnInfo := #[])
 deriving Inhabited
 initialize databaseRegistry : Lean.SimplePersistentEnvExtension DatabaseInfo (Lean.NameMap DatabaseInfo) ← Qed.Diag.mkNameMapExt (·.dbName)

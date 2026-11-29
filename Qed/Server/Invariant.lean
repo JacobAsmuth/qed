@@ -621,6 +621,7 @@ private def tryApply1 (g : MVarId) (c : Name) (k : MVarId → MetaM Bool) : Meta
     if ← tryApply1 g ``Or.inr fun gR => do
       if ← tryApply1 gR ``Or.inl tryReflGoal then return true
       if ← tryApply1 gR ``Or.inr (closeEffLeaf effCtx) then return true
+      if ← closeEffLeaf effCtx gR then return true
       let some [gA, gB] ← tryApplyConst gR ``And.intro | return false
       if ← closeEffLeaf effCtx gA then closeEffLeaf effCtx gB else return false
     then return true
@@ -628,7 +629,7 @@ private def tryApply1 (g : MVarId) (c : Name) (k : MVarId → MetaM Bool) : Meta
     match ← trySplitTarget g2 with | some sgs => closeAllGoals (closeEffLeaf effCtx) sgs | none => closeEffLeaf effCtx g2
 
 private def commonProgHeadSet : NameSet := mkNameSet (splitNms `Qed.Server "ThreadProg.pure ThreadProg.bind srvFinishM srvSeqM dbRunTx srvForFoldM srvForRangeM" ++ #[``Pure.pure, ``Bind.bind, ``ite, ``dite])
-private def effSkipExtraSet : NameSet := mkNameSet (splitNms `Qed.Server "MonadServer.exec Db.dbRunChecked MonadAtomic.runAtomic MonadAtomic.runAtomicRead")
+private def effSkipExtraSet : NameSet := mkNameSet (splitNms `Qed.Server "MonadServer.exec Db.dbRunChecked Db.dbInsertMany MonadAtomic.runAtomic MonadAtomic.runAtomicRead")
 
 private def isEffSkipUnfold (env : Environment) (c : Name) : Bool :=
   commonProgHeadSet.contains c || effSkipExtraSet.contains c ||
@@ -715,7 +716,8 @@ private def structuralRulesMap : NameMap (List RuleRow) := mkNameMap #[
   (srvNm "MonadServer.exec", effRuleRows "ProgEffSpec.exec" "ProgEffSpec.exec_bind"),
   (srvNm "execExternalRaw", effRuleRows "progEffSpec_execExternalRaw" "progEffSpec_execExternalRaw_bind"),
   (srvNm "Webhook.postRaw", effRuleRows "Webhook.progEffSpec_postRaw" "Webhook.progEffSpec_postRaw_bind"),
-  (srvNm "Db.dbRunChecked", [srvRow false [("Db.progEffSpec_dbRunChecked", [.eff, .eff, .eff, .dropDone])] true, srvRow true [("Db.progEffSpec_dbRunChecked_bind", [.eff, .eff, .eff, .norm 2])] true])]
+  (srvNm "Db.dbRunChecked", [srvRow false [("Db.progEffSpec_dbRunChecked", [.eff, .eff, .eff, .dropDone])] true, srvRow true [("Db.progEffSpec_dbRunChecked_bind", [.eff, .eff, .eff, .norm 2])] true]),
+  (srvNm "Db.dbInsertMany", [srvRow false [("Db.progEffSpec_dbInsertMany", [.eff, .eff, .eff, .eff, .eff, .eff, .eff, .dropDone])] true, srvRow true [("Db.progEffSpec_dbInsertMany_bind", [.eff, .eff, .eff, .eff, .eff, .eff, .eff, .norm 2])] true])]
 
 private def structuralRule? (isEff isPreserves isBind : Bool) (head : Name) : List (Name × List SubAct) :=
   match structuralRulesMap.get? head with

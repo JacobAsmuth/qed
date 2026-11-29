@@ -1,6 +1,7 @@
 import Qed.Server.Prim
 import Qed.Server.Http
 import Qed.Server.Net
+import Qed.Server.Db.PgWire
 import Qed.Proto.Lawful
 import Qed.Json.Lawful
 open System (FilePath)
@@ -198,10 +199,21 @@ def NativeServerProc.stop (s : NativeServerProc) : IO Unit := do
   let ch ← s.childRef.get; (try ch.kill catch _ => pure ()); try discard <| ch.wait catch _ => pure ()
 def NativeServerProc.restart (s : NativeServerProc) : IO Bool := do s.stop; IO.sleep 50; s.childRef.set (← spawnNullProc s.cmd s.args s.env); waitHealth s.port
 def withNativeBin (c : TestChecker) (label bin : String) (args : Array String) (port : UInt16) (extraEnv : Array (String × Option String) := #[]) (k : NativeServerProc → IO Unit) : IO Unit := do
-  let srv : NativeServerProc := { port, cmd := bin, args, env := extraEnv, childRef := ← IO.mkRef (← spawnNullProc bin args extraEnv) }
+  let effEnv ← match ← Qed.Server.Db.PgWire.LocalPg.getSharedBaseUrl? with
+    | some baseUrl =>
+        if extraEnv.any (·.1 == "QED_LOCAL_PG_URL") then pure extraEnv
+        else pure (extraEnv.push ("QED_LOCAL_PG_URL", some baseUrl))
+    | none => pure extraEnv
+  let srv : NativeServerProc := { port, cmd := bin, args, env := effEnv, childRef := ← IO.mkRef (← spawnNullProc bin args effEnv) }
   try let ok ← waitHealth port; c.check label ok; if ok then k srv finally srv.stop
 def withNativeServer (c : TestChecker) (label dir : String) (extraEnv : Array (String × Option String) := #[]) (dev : Bool := true) (k : NativeServerProc → IO Unit) : IO Unit := do
   let port ← Prim.freePort; withNativeBin c label (dir ++ "/server") (#[dir, toString port] ++ if dev then #["--dev"] else #[]) port extraEnv k
+/-- Provision a fresh isolated PostgreSQL database on the shared test cluster. -/
+def mkTestPgDbUrl (dbPrefix : String) : IO (Except String String) := do
+  let rand ← Prim.randomHex 4
+  Qed.Server.Db.PgWire.LocalPg.resolveLocalUrl s!"{dbPrefix}_{rand}"
+@[noinline, nospecialize] def withTestPgDb (c : TestChecker) (label dbPrefix : String) (k : String → IO Unit) : IO Unit := do
+  c.expectOk label (← mkTestPgDbUrl dbPrefix) k
 @[noinline, nospecialize] def withMockServer {α : Type} (c : TestChecker) (label : String) (start : IO (Except String α)) (stop : α → IO Unit) (k : α → IO Unit) : IO Unit := do c.expectOk label (← start) fun m => try k m finally stop m
 private partial def acceptMockLoop (lid : UInt64) (runningRef : IO.Ref Bool) (concurrent : Bool) (handle : UInt64 → IO Unit) : IO Unit := do
   if !(← runningRef.get) then return

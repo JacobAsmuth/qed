@@ -69,9 +69,25 @@ def anonymous : AuthToken := {}
   { principal := .user id, claims, authMethod := method }
 @[reducible] def ofPrincipal (p : Principal) : AuthToken :=
   { principal := p, claims := [], authMethod := .none }
+private def dedupClaimsFirst : List (String × String) → List String → List (String × String)
+  | [], _ => []
+  | (k, v) :: rest, seen =>
+      if seen.contains k then dedupClaimsFirst rest seen
+      else (k, v) :: dedupClaimsFirst rest (k :: seen)
+
 def rlsSessionPair (tok : AuthToken) : String × String :=
   let uid := match tok.principal with | .user id => id | _ => ""
   (uid, tok.principal.toSqlTag)
+
+def rlsClaimsJson (tok : AuthToken) : String :=
+  if tok.claims.isEmpty then "{}"
+  else Json.render (.obj ((dedupClaimsFirst tok.claims []).map fun (k, v) => (k, .str v)))
+
+def rlsSessionTriple (tok : AuthToken) : String × String × String :=
+  let (uid, ptag) := tok.rlsSessionPair
+  (uid, ptag, tok.rlsClaimsJson)
+
+theorem rlsClaimsJson_anonymous : AuthToken.anonymous.rlsClaimsJson = "{}" := rfl
 end AuthToken
 
 structure RequestCtx where

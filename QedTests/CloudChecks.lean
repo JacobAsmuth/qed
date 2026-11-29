@@ -21,7 +21,7 @@ database NotesDb:
 database EphemeralPreviewDb:
   managed postgres:
     preview ephemeral
-    dev sqlite ".qed/custom-dev.db"
+    dev local "custom_dev"
   table items:
     id   : Nat    primary_key
     name : String where 1 <= name.length <= 100
@@ -88,7 +88,7 @@ deploy CronDeploy:
 def multiEnvManifest : Qed.Deploy.DeployManifest := {
   version := 1, auth? := some ManagedAuth.config, databases := [{
     shortName := "ByoDb", secrets := ["PROD_DB_URL", "STAGING_DB_URL", "PREVIEW_DB_URL"],
-    envSpecs := { dev := .byoSqlite ".qed/dev.db", preview := .byoPostgres { envVar := "PREVIEW_DB_URL", scope := .pinned .preview },
+    envSpecs := { dev := .localPostgres "byodb_dev", preview := .byoPostgres { envVar := "PREVIEW_DB_URL", scope := .pinned .preview },
                   staging := .byoPostgres { envVar := "STAGING_DB_URL", scope := .pinned .staging }, prod := .byoPostgres { envVar := "PROD_DB_URL", scope := .pinned .prod } } }] }
 
 /-! ## 3. Negative Elaborator Guard Tests -/
@@ -101,14 +101,14 @@ bad_deploy "`deploy BadOverlap`: preview host `*.example.com` overlaps productio
 bad_deploy "`deploy BadPublicPreview`: `auth ManagedAuth` uses `managed` auth" BadPublicPreview NotesApp :
   preview:
     protection public
-database BadSqliteDb:
-  sqlite "/tmp/prod.db"
+database BadLocalDb:
+  local "prod_ephemeral"
   table t:
     id : Nat primary_key
-server BadSqliteSrv:
-  use db : BadSqliteDb
+server BadLocalSrv:
+  use db : BadLocalDb
   rpc ping() -> Bool: return true
-bad_deploy "`deploy BadSqlite`: database `BadSqliteDb` uses ephemeral SQLite in `prod`" BadSqlite BadSqliteSrv
+bad_deploy "`deploy BadLocal`: database `BadLocalDb` uses ephemeral local PostgreSQL in `prod`" BadLocal BadLocalSrv
 server LoopbackEnvSrv:
   env apiUrl = "API_URL" ?? "http://localhost:9000"
   rpc ping() -> String: return apiUrl
@@ -122,7 +122,7 @@ bad_db_raw "cannot combine a default endpoint with `prod` in `database BadDefaul
     id : Nat primary_key
 bad_db_raw "cannot override `prod` inside `managed postgres:` in `database BadManagedProdDb`" BadManagedProdDb :
   managed postgres:
-    prod sqlite "/tmp/bad.db"
+    prod local "bad_prod"
   || table t:
       id : Nat primary_key
 bad_deploy "Invariant `BadInv.wrongTier` failed" BadInv NotesApp : compute standard || invariant wrongTier: compute == xlarge

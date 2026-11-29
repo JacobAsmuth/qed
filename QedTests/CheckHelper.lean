@@ -87,14 +87,14 @@ macro_rules | `(bad_srv $msg:str $[[$k:ident]]? $nm:ident : $[$cs:srvClause]||*)
 macro "bad_db_tbl " msg:str nm:ident tbl:ident " : " cs:sepBy1(dbTableClause, " || ") : command => do
   wrapExpectErr msg (← `(command|
     database $nm:ident:
-      sqlite ".qed/bad.db"
+      local
       table $tbl:ident:
         $[$cs:dbTableClause]*))
 
 macro "bad_db_def " msg:str nm:ident " : " cs:sepBy1(dbClause, " || ") : command => do
   wrapExpectErr msg (← `(command|
     database $nm:ident:
-      sqlite ".qed/bad.db"
+      local
       $[$cs:dbClause]*))
 
 macro "bad_db_raw " msg:str nm:ident " : " cs:sepBy1(dbClause, " || ") : command => do

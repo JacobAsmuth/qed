@@ -23,7 +23,7 @@ external BillingApi:
   get "/status" status() -> Bool
 database AuthNotesDb:
   url secret("AUTH_NOTES_DB_URL")
-  dev sqlite ".qed/test_auth_notes.db"
+  dev local "test_auth_notes"
   table notes:
     id      : Nat    primary_key
     ownerId : String immutable where 1 <= ownerId.length <= 64

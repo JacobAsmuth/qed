@@ -1,6 +1,6 @@
 use std::{collections::HashMap, net::TcpListener, sync::{atomic::{AtomicU64, Ordering}, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard}, time::Instant};
 
-mod crypto; mod gzip; mod lean_ffi; mod outbound; mod server; mod sqlite; mod watch;
+mod crypto; mod gzip; mod lean_ffi; mod outbound; mod server; mod watch;
 
 pub(crate) fn last_errno() -> i32 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) }
 pub(crate) fn is_wouldblock(e: i32) -> bool { e == libc::EAGAIN || e == libc::EWOULDBLOCK }

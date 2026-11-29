@@ -321,7 +321,7 @@ external ItemSyncApi:
   base "https://items.example.com"
   post "/v1/sync/{id}" syncOne(id: String) -> String
 database ExVaultDb:
-  sqlite ".qed/ex_vault_checks.db"
+  local "ex_vault_checks"
   table vault_items:
     id      : String primary_key immutable where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 64

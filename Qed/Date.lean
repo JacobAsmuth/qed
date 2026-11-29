@@ -33,6 +33,24 @@ def contains (haystack needle : String) : Bool :=
 def containsCI (haystack needle : String) : Bool :=
   contains (toLower haystack) (toLower needle)
 
+/-- Pure SQL `LIKE` pattern matcher (`%` wildcard, `_` single char, `!` escape). -/
+def likeMatch (pat str : List Char) : Nat → Bool
+  | 0 => false
+  | fuel + 1 => match pat, str with
+      | [], [] => true
+      | '!' :: p :: ps, c :: cs => p == c && likeMatch ps cs fuel
+      | '%' :: ps, [] => likeMatch ps [] fuel
+      | '%' :: ps, _ :: cs => likeMatch ps str fuel || likeMatch ('%' :: ps) cs fuel
+      | '_' :: ps, _ :: cs => likeMatch ps cs fuel
+      | p :: ps, c :: cs => p == c && likeMatch ps cs fuel
+      | _, _ => false
+
+def like (s pat : String) : Bool :=
+  likeMatch pat.toList s.toList (pat.length + s.length + 2)
+
+def ilike (s pat : String) : Bool :=
+  like (toLower s) (toLower pat)
+
 def take (s : String) (n : Nat) : String := String.ofList (s.toList.take n)
 def drop (s : String) (n : Nat) : String := String.ofList (s.toList.drop n)
 
@@ -272,3 +290,6 @@ class AbsDiff (α : Type) where
 @[simp] theorem absDiff_int (a b : Int) : absDiff a b = (a - b).natAbs := rfl
 
 end Qed
+
+@[inline] abbrev String.like : String → String → Bool := Qed.Str.like
+@[inline] abbrev String.ilike : String → String → Bool := Qed.Str.ilike

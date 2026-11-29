@@ -300,7 +300,7 @@ private def testPureCloudValidators (c : TestChecker) (cfg : GcpExecConfig) (pro
       CloudChecks.NotesDeploy.spec.compute == .performance && CloudChecks.NotesDeploy.spec.timeoutSec? == some 300 && CloudChecks.NotesDeploy.spec.preview.ttlSec == 7 * 86400 &&
       CloudChecks.MinimalDeploy.spec.compute == .standard && CloudChecks.MinimalDeploy.spec.timeoutSec? == none && CloudChecks.NotesDb.config.isManaged && CloudChecks.ManagedAuth.config.isManaged &&
       CloudChecks.SplitPreviewSrv.secrets == #[] && CloudChecks.NotesDb.config.endpointForEnv .prod == .managedPostgres "NotesDb" .prod &&
-      CloudChecks.EphemeralPreviewDb.config.endpointForEnv .preview == .sqlitePath "/tmp/qed-preview-EphemeralPreviewDb.db" && CloudChecks.EphemeralPreviewDb.config.endpointForEnv .dev == .sqlitePath ".qed/custom-dev.db" &&
+      CloudChecks.EphemeralPreviewDb.config.endpointForEnv .preview == .localPostgres "preview_EphemeralPreviewDb" && CloudChecks.EphemeralPreviewDb.config.endpointForEnv .dev == .localPostgres "custom_dev" &&
       (CloudChecks.multiEnvManifest.footprintFor .preview).secrets.map (·.envVar) == ["PREVIEW_DB_URL"] &&
       (CloudChecks.multiEnvManifest.footprintFor .prod).secrets.map (·.envVar) == ["PROD_DB_URL", "QED_AUTH_CLIENT_SECRET"] && (CloudChecks.multiEnvManifest.footprintFor .dev).secrets == [] &&
       [.setEgressRules k ["https://a.com", "https://b.com"], .narrowEgressRules k ["https://a.com"], .deleteSecret k "OLD"].all acts.contains &&

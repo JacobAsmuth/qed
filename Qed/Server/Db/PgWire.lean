@@ -274,8 +274,10 @@ def execSimpleOnConnTag (conn : PgConn) (sql : String) : IO (Except String (Stri
 def execSimpleOnConn (conn : PgConn) (sql : String) : IO (Except String PgConn × PgConn) :=
   (fun (res, c) => (res.map Prod.snd, c)) <$> execSimpleOnConnTag conn sql
 
-def setSessionRlsOnConn (conn : PgConn) (userId principalTag : String) : IO (Except String PgConn × PgConn) := do
-  let (res, conn') ← execOnConn conn "SELECT set_config('qed.user_id', $1, true), set_config('qed.principal', $2, true)" #[.text userId, .text principalTag]
+def setSessionRlsOnConn (conn : PgConn) (userId principalTag : String) (claimsJson : String := "{}") : IO (Except String PgConn × PgConn) := do
+  let (res, conn') ← execOnConn conn
+    "SELECT set_config('qed.user_id', $1, true), set_config('qed.principal', $2, true), set_config('qed.claims', $3, true)"
+    #[.text userId, .text principalTag, .text claimsJson]
   return (res.map Prod.snd, conn')
 
 private def execParameterizedAttempt (cfg : PgConnParams) (sql : String) (params : Array SqlVal) : Nat → PgM DbResult
@@ -289,7 +291,7 @@ def execParameterized (pgUrl : String) (sql : String) (params : Array SqlVal) (s
   ExceptT.run do let cfg ← liftP (parsePgUrl pgUrl); execParameterizedAttempt { cfg with ssrfGuard } sql params 2
 
 private def execParameterizedWithSessionAttempt (cfg : PgConnParams) (sql : String) (params : Array SqlVal)
-    (userId principalTag : String) : Nat → PgM DbResult
+    (userId principalTag claimsJson : String) : Nat → PgM DbResult
   | 0 => throw "postgres query failed after retry"
   | attemptsLeft + 1 => do
       let rollbackAndThrow (c : PgConn) (msg : String) : PgM DbResult := do
@@ -300,10 +302,10 @@ private def execParameterizedWithSessionAttempt (cfg : PgConnParams) (sql : Stri
       | .error e =>
           releaseConn { c1 with healthy := false }
           if !c1.healthy && wasReused && attemptsLeft > 0 then
-            execParameterizedWithSessionAttempt cfg sql params userId principalTag attemptsLeft
+            execParameterizedWithSessionAttempt cfg sql params userId principalTag claimsJson attemptsLeft
           else throw s!"postgres BEGIN failed: {e}"
       | .ok cBegun =>
-          let (sRes, c2) ← setSessionRlsOnConn cBegun userId principalTag
+          let (sRes, c2) ← setSessionRlsOnConn cBegun userId principalTag claimsJson
           match sRes with
           | .error e => rollbackAndThrow c2 s!"postgres RLS session setup failed: {e}"
           | .ok cSession =>
@@ -320,8 +322,8 @@ private def execParameterizedWithSessionAttempt (cfg : PgConnParams) (sql : Stri
                   | .error e => releaseConn { c4 with healthy := false }; throw s!"postgres COMMIT failed: {e}"
 
 def execParameterizedWithSession (pgUrl : String) (sql : String) (params : Array SqlVal)
-    (userId principalTag : String) (ssrfGuard : Bool := false) : IO (Except String DbResult) :=
-  ExceptT.run do let cfg ← liftP (parsePgUrl pgUrl); execParameterizedWithSessionAttempt { cfg with ssrfGuard } sql params userId principalTag 2
+    (userId principalTag : String) (ssrfGuard : Bool := false) (claimsJson : String := "{}") : IO (Except String DbResult) :=
+  ExceptT.run do let cfg ← liftP (parsePgUrl pgUrl); execParameterizedWithSessionAttempt { cfg with ssrfGuard } sql params userId principalTag claimsJson 2
 def clearPool : IO Unit := do
   (← pgPoolBox.modifyGet fun m => (m.toList.foldl (init := []) (fun acc (_, arr) => arr.foldl (init := acc) fun a e => e.1 :: a), {})).forM (closePgHandle · true)
 def execDdl (pgUrl : String) (ddl : String) (ssrfGuard : Bool := false) : IO (Except String Unit) :=
@@ -330,4 +332,226 @@ def execDdl (pgUrl : String) (ddl : String) (ssrfGuard : Bool := false) : IO (Ex
     let cfg ← liftP (parsePgUrl pgUrl)
     let (conn, _) ← liftE (acquireConn { cfg with ssrfGuard })
     let (res, conn') ← execSimpleOnConn conn ddl; releaseConn conn'; discard <| liftP res
+
+/-! ## Auto-Managed Local PostgreSQL 17 Cluster (`LocalPg`) -/
+
+namespace LocalPg
+
+def pgVersion : String := "17.12.0"
+
+private def pgArchiveSpec (os arch : String) : Option (String × String) :=
+  match os, arch with
+  | "Linux", "x86_64" | "Linux", "amd64" =>
+      some ("postgresql-17.12.0-x86_64-unknown-linux-gnu.tar.gz",
+            "af316b6e42266ec0a153bdc9194e0b1b5f12c9ce4f0b13d9a96dfca77d9aaecc")
+  | "Linux", "aarch64" | "Linux", "arm64" =>
+      some ("postgresql-17.12.0-aarch64-unknown-linux-gnu.tar.gz",
+            "9b3ca376cbdecb297711f9b09bfe834ae0f7c231042de58b7cb4bb2c0a526301")
+  | "Darwin", "arm64" | "Darwin", "aarch64" =>
+      some ("postgresql-17.12.0-aarch64-apple-darwin.tar.gz",
+            "2f752033b208f9a6a12ef64a9ee23bf19149cff160841980db1e221bf7d24809")
+  | "Darwin", "x86_64" =>
+      some ("postgresql-17.12.0-x86_64-apple-darwin.tar.gz",
+            "34ba0eca0f15776b4ab9a07b2decc6fb0b1910a57870ad7d7dacb7399b43c9bd")
+  | _, _ => none
+
+private def runCmd (cmd : String) (args : Array String) : IO (Except String String) := do
+  let out ← IO.Process.output { cmd, args, stdin := .null }
+  if out.exitCode == 0 then return .ok out.stdout.trimAscii.toString
+  else
+    let err := out.stderr.trimAscii.toString
+    let msg := if err.isEmpty then out.stdout.trimAscii.toString else err
+    return .error s!"{cmd} failed (exit {out.exitCode}): {msg}"
+
+private def hasPgBins (binDir : String) : IO Bool := do
+  let hasInit ← System.FilePath.pathExists (System.FilePath.mk s!"{binDir}/initdb")
+  if !hasInit then return false
+  System.FilePath.pathExists (System.FilePath.mk s!"{binDir}/pg_ctl")
+
+private def pgCacheRoot : IO String := do
+  if let some dir ← IO.getEnv "QED_PG_CACHE_DIR" then
+    let t := dir.trimAscii.toString
+    if !t.isEmpty then return t
+  if let some home ← IO.getEnv "HOME" then
+    let t := home.trimAscii.toString
+    if !t.isEmpty then return s!"{t}/.qed/pg"
+  return "/tmp/qed-pg-cache"
+
+/-- Locate or auto-download pinned PostgreSQL 17.12.0 binaries (`initdb`, `pg_ctl`, `postgres`). -/
+def ensurePgBinDir : IO (Except String String) := ExceptT.run do
+  if let some custom ← IO.getEnv "QED_PG_BIN_DIR" then
+    let t := custom.trimAscii.toString
+    if !t.isEmpty then
+      if ← hasPgBins t then return t
+      throw s!"QED_PG_BIN_DIR `{t}` does not contain `initdb` and `pg_ctl`"
+  let cacheRoot ← pgCacheRoot
+  let verDir := s!"{cacheRoot}/{pgVersion}"
+  let binDir := s!"{verDir}/bin"
+  if ← hasPgBins binDir then return binDir
+  let os ← liftE (runCmd "uname" #["-s"])
+  let arch ← liftE (runCmd "uname" #["-m"])
+  let some (archive, expectedSha) := pgArchiveSpec os arch
+    | throw s!"no prebuilt PostgreSQL {pgVersion} binary for platform {os}/{arch} (set QED_PG_BIN_DIR to a local PostgreSQL bin directory)"
+  let url := s!"https://github.com/theseus-rs/postgresql-binaries/releases/download/{pgVersion}/{archive}"
+  let rand ← Prim.randomHex 8
+  let tmpDir := s!"{cacheRoot}/.tmp-{rand}"
+  let extractDir := s!"{tmpDir}/extract"
+  let tarPath := s!"{tmpDir}/{archive}"
+  IO.FS.createDirAll (System.FilePath.mk extractDir)
+  try
+    discard <| liftE (runCmd "curl" #["-fsSL", "--retry", "2", "-o", tarPath, url])
+    let bytes ← IO.FS.readBinFile (System.FilePath.mk tarPath)
+    let actualSha := Qed.Proto.encodeHex (← Prim.sha256 bytes)
+    if actualSha != expectedSha then
+      throw s!"SHA-256 mismatch for {archive}: expected {expectedSha}, got {actualSha}"
+    discard <| liftE (runCmd "tar" #["-xzf", tarPath, "--strip-components=1", "-C", extractDir])
+    if !(← hasPgBins binDir) then
+      try IO.FS.rename (System.FilePath.mk extractDir) (System.FilePath.mk verDir)
+      catch _ => pure ()
+    if ← hasPgBins binDir then return binDir
+    throw s!"downloaded PostgreSQL {pgVersion} into {verDir}, but `initdb`/`pg_ctl` not found"
+  finally
+    try IO.FS.removeDirAll (System.FilePath.mk tmpDir) catch _ => pure ()
+
+structure ClusterHandle where
+  binDir     : String
+  dataDir    : String
+  sockDir    : String
+  port       : UInt16
+  suUrl      : String
+  appBaseUrl : String
+deriving Inhabited
+
+def sanitizeDbName (raw : String) : String :=
+  let cleaned := String.ofList <| raw.toList.map fun c =>
+    let lc := c.toLower
+    let n := lc.toNat
+    if (97 ≤ n && n ≤ 122) || (48 ≤ n && n ≤ 57) || n == 95 then lc else '_'
+  let prefixed := match cleaned.toList with
+    | [] => "qed_local"
+    | c :: _ => if (97 ≤ c.toNat && c.toNat ≤ 122) || c == '_' then cleaned else "qed_" ++ cleaned
+  String.ofList (prefixed.toList.take 63)
+
+def replaceUrlDatabase (baseUrl newDb : String) : String :=
+  let (beforeQ, qPart) := match baseUrl.splitOn "?" with
+    | a :: b :: _ => (a, "?" ++ b)
+    | _ => (baseUrl, "")
+  let schemePrefix :=
+    if beforeQ.startsWith "postgresql://" then "postgresql://"
+    else if beforeQ.startsWith "postgres://" then "postgres://"
+    else ""
+  let rest := String.Pos.Raw.extract beforeQ ⟨schemePrefix.utf8ByteSize⟩ ⟨beforeQ.utf8ByteSize⟩
+  let authAndHost := match rest.splitOn "/" with | a :: _ => a | [] => rest
+  s!"{schemePrefix}{authAndHost}/{Qed.encodeSeg newDb}{qPart}"
+
+private def localSuPass : String := "qed_local_su"
+private def localAppUser : String := "qed_app"
+private def localAppPass : String := "qed_local"
+
+private def mkLocalUrl (user pass : String) (port : UInt16) (db : String := "postgres") : String :=
+  s!"postgres://{user}:{pass}@127.0.0.1:{port}/{db}?sslmode=disable"
+
+/-- Start (and initialize if needed) a local PostgreSQL 17 cluster with a non-superuser
+    `qed_app` role (`NOSUPERUSER NOBYPASSRLS CREATEDB`) so `FORCE ROW LEVEL SECURITY`
+    is genuinely enforced in local dev and tests. -/
+def startCluster (dataDir : String) : IO (Except String ClusterHandle) := ExceptT.run do
+  let binDir ← liftE ensurePgBinDir
+  let dataPath := System.FilePath.mk dataDir
+  let pgVerPath := System.FilePath.mk s!"{dataDir}/PG_VERSION"
+  let rand ← Prim.randomHex 6
+  let sockDir := s!"/tmp/qed-pg-{rand}"
+  IO.FS.createDirAll (System.FilePath.mk sockDir)
+  let logFile := s!"{dataDir}/qed-pg.log"
+  let needsInit := !(← pgVerPath.pathExists)
+  if needsInit then
+    IO.FS.createDirAll dataPath
+    let pwFile := s!"{sockDir}/pw"
+    IO.FS.writeFile (System.FilePath.mk pwFile) (localSuPass ++ "\n")
+    try
+      discard <| liftE (runCmd s!"{binDir}/initdb" #[
+        "-D", dataDir, "-U", "postgres", "--auth=scram-sha-256",
+        s!"--pwfile={pwFile}", "-E", "UTF8", "--no-locale", "--no-sync"])
+    finally
+      try IO.FS.removeFile (System.FilePath.mk pwFile) catch _ => pure ()
+  let port ← Prim.freePort
+  let pgOpts := s!"-k {sockDir} -h 127.0.0.1 -p {port} -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=100"
+  match ← (MonadLift.monadLift (m := IO) (runCmd s!"{binDir}/pg_ctl" #["-D", dataDir, "-l", logFile, "-w", "-t", "15", "-o", pgOpts, "start"]) : PgM (Except String String)) with
+  | .error e =>
+      let logTail ← try IO.FS.readFile (System.FilePath.mk logFile) catch _ => pure ""
+      try IO.FS.removeDirAll (System.FilePath.mk sockDir) catch _ => pure ()
+      throw s!"{e}{if logTail.isEmpty then "" else "\n" ++ logTail}"
+  | .ok _ => pure ()
+  let suUrl := mkLocalUrl "postgres" localSuPass port
+  let appBaseUrl := mkLocalUrl localAppUser localAppPass port
+  let ensureRoleSql :=
+    s!"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{localAppUser}') THEN " ++
+    s!"CREATE ROLE {localAppUser} LOGIN NOSUPERUSER NOBYPASSRLS CREATEDB NOCREATEROLE PASSWORD '{localAppPass}'; " ++
+    "END IF; END $$;"
+  if let .error e ← (MonadLift.monadLift (m := IO) (execDdl suUrl ensureRoleSql) : PgM (Except String Unit)) then
+    discard <| (MonadLift.monadLift (m := IO) (runCmd s!"{binDir}/pg_ctl" #["-D", dataDir, "-m", "immediate", "stop"]) : PgM (Except String String))
+    try IO.FS.removeDirAll (System.FilePath.mk sockDir) catch _ => pure ()
+    throw s!"failed creating local role `{localAppUser}`: {e}"
+  return { binDir, dataDir, sockDir, port, suUrl, appBaseUrl }
+
+def stopCluster (h : ClusterHandle) : IO Unit := do
+  clearPool
+  discard <| runCmd s!"{h.binDir}/pg_ctl" #["-D", h.dataDir, "-m", "immediate", "stop"]
+  try IO.FS.removeDirAll (System.FilePath.mk h.sockDir) catch _ => pure ()
+
+initialize sharedBaseUrlRef : IO.Ref (Option String) ← IO.mkRef none
+initialize ensuredDbsRef : IO.Ref (Std.HashMap String String) ← IO.mkRef {}
+
+def setSharedBaseUrl? (url? : Option String) : IO Unit := do
+  sharedBaseUrlRef.set url?
+  ensuredDbsRef.set {}
+
+def getSharedBaseUrl? : IO (Option String) := sharedBaseUrlRef.get
+
+/-- Ensure database `dbName` exists on the PostgreSQL server identified by `appBaseUrl`,
+    returning a connection URL targeting that database. -/
+def ensureDatabase (appBaseUrl dbName : String) : IO (Except String String) := ExceptT.run do
+  let safe := sanitizeDbName dbName
+  let cacheKey := s!"{appBaseUrl}|{safe}"
+  if let some cached := (← ensuredDbsRef.get)[cacheKey]? then
+    return cached
+  let checkRes ← liftE (execParameterized appBaseUrl "SELECT 1 FROM pg_database WHERE datname = $1" #[.text safe])
+  if checkRes.rows.isEmpty then
+    match ← (MonadLift.monadLift (m := IO) (execDdl appBaseUrl s!"CREATE DATABASE \"{safe}\"") : PgM (Except String Unit)) with
+    | .ok () => pure ()
+    | .error e =>
+        if !(e.contains "42P04" || e.contains "23505" || e.contains "already exists") then
+          throw s!"CREATE DATABASE \"{safe}\" failed: {e}"
+  let dbUrl := replaceUrlDatabase appBaseUrl safe
+  ensuredDbsRef.modify (·.insert cacheKey dbUrl)
+  return dbUrl
+
+private def ensurePersistentBaseUrl : IO (Except String String) := ExceptT.run do
+  let dataDir := ".qed/pgdata"
+  let portFile := System.FilePath.mk s!"{dataDir}/qed.port"
+  if ← portFile.pathExists then
+    let raw ← try IO.FS.readFile portFile catch _ => pure ""
+    if let some p := raw.trimAscii.toString.toNat? then
+      if p > 0 && p ≤ 65535 then
+        let cand := mkLocalUrl localAppUser localAppPass (UInt16.ofNat p)
+        let pingRes : Except String DbResult ← MonadLift.monadLift (m := IO) (execParameterized cand "SELECT 1" #[])
+        if pingRes.isOk then
+          sharedBaseUrlRef.set (some cand)
+          return cand
+  let h ← liftE (startCluster dataDir)
+  IO.FS.writeFile portFile (toString h.port ++ "\n")
+  sharedBaseUrlRef.set (some h.appBaseUrl)
+  return h.appBaseUrl
+
+/-- Resolve a `local` database endpoint to a live local PostgreSQL connection URL. -/
+def resolveLocalUrl (dbName : String) : IO (Except String String) := ExceptT.run do
+  let baseUrl ←
+    if let some u ← sharedBaseUrlRef.get then pure u
+    else if let some envU ← IO.getEnv "QED_LOCAL_PG_URL" then
+      let t := envU.trimAscii.toString
+      if !t.isEmpty then pure t else liftE ensurePersistentBaseUrl
+    else liftE ensurePersistentBaseUrl
+  liftE (ensureDatabase baseUrl dbName)
+
+end LocalPg
+
 end Qed.Server.Db.PgWire

@@ -250,7 +250,7 @@ private def isServerRlsForbiddenBase (env : Environment) (ownerDecl : Name) (tra
 private def dbVerifiedOpNames : Std.HashSet Name := mkNameSet "
   Qed.Server.Db.dbRunRows Qed.Server.Db.dbRunOneRow Qed.Server.Db.dbSelectProj Qed.Server.Db.dbFindOneProj
   Qed.Server.Db.dbCount Qed.Server.Db.dbSumNat Qed.Server.Db.dbSumInt Qed.Server.Db.dbAggOpt Qed.Server.Db.dbGroupAgg
-  Qed.Server.Db.dbDelete Qed.Server.Db.dbInsert Qed.Server.Db.dbInsertOrIgnore
+  Qed.Server.Db.dbDelete Qed.Server.Db.dbInsert Qed.Server.Db.dbInsertOrIgnore Qed.Server.Db.dbInsertMany
   Qed.Server.Db.dbUpsert Qed.Server.Db.dbJoinSelect Qed.Server.Db.dbJoinFindOne"
 
 private def restrictedServerExact : Std.HashSet Name := mkNameSet "
@@ -613,6 +613,14 @@ private def sqlExprMatchesLean (c : SqlMatchCtx) (sqlE leanE : Expr) : Nat → B
             sArgs.size == 1 && lArgs.size == 1 &&
             (lFn.isConstOf ``String.length || lFn.isConstOf ``ByteArray.size || lFn.isConstOf ``String.utf8ByteSize) &&
             sqlExprMatchesLean c sArgs[0]! lArgs[0]! f
+        | .const `Qed.Server.Db.SqlExpr.lower _ =>
+            sArgs.size == 1 && lArgs.size == 1 &&
+            (lFn.isConstOf ``String.toLower || lFn.isConstOf `Qed.Str.toLower) &&
+            sqlExprMatchesLean c sArgs[0]! lArgs[0]! f
+        | .const `Qed.Server.Db.SqlExpr.upper _ =>
+            sArgs.size == 1 && lArgs.size == 1 &&
+            (lFn.isConstOf ``String.toUpper || lFn.isConstOf `Qed.Str.toUpper) &&
+            sqlExprMatchesLean c sArgs[0]! lArgs[0]! f
         | .const `Qed.Server.Db.SqlExpr.param _ =>
             sArgs.size == 1 && (unwrapSqlParamVal? sArgs[0]!).any fun v => outerExprEq c 0 v leanE 512
         | .const `Qed.Server.Db.SqlExpr.not _ =>
@@ -649,7 +657,11 @@ private def sqlExprMatchesLean (c : SqlMatchCtx) (sqlE leanE : Expr) : Nat → B
                 let ew := p.getAppArgs[0]!.consumeMData
                 ew.getAppFn.consumeMData.isConstOf `Qed.Server.Db.endsWithLikeVal && ew.getAppArgs.size == 1 &&
                 sqlExprMatchesLean c sArgs[0]! a f && outerExprEq c 0 ew.getAppArgs[0]! b 512
-            | none => lFn.isConstOf `Qed.Str.like && lArgs.size == 2 && sqlExprMatchesLean c sArgs[0]! lArgs[0]! f && sqlExprMatchesLean c sArgs[1]! lArgs[1]! f
+            | none => (lFn.isConstOf `Qed.Str.like || lFn.isConstOf `String.like) && lArgs.size == 2 &&
+                sqlExprMatchesLean c sArgs[0]! lArgs[0]! f && sqlExprMatchesLean c sArgs[1]! lArgs[1]! f
+        | .const `Qed.Server.Db.SqlExpr.ilike _ =>
+            sArgs.size == 2 && (lFn.isConstOf `Qed.Str.ilike || lFn.isConstOf `String.ilike) && lArgs.size == 2 &&
+            sqlExprMatchesLean c sArgs[0]! lArgs[0]! f && sqlExprMatchesLean c sArgs[1]! lArgs[1]! f
         | .const `Qed.Server.Db.SqlExpr.inList _ =>
             sArgs.size == 2 && (unwrapToSqlList? sArgs[1]!).any fun sqlXs =>
               let checkPair (elem xs : Expr) : Bool := sqlExprMatchesLean c sArgs[0]! elem f && outerExprEq c 0 sqlXs xs 512
@@ -839,28 +851,79 @@ private def mkWhereMatchCtx (env : Environment) (tblName : String) (isCross : Bo
   else
     { env, sqlDepth := 0, leanDepth := 2, sqlToLean := #[], rowScopes := #[(some tblName, 0), (none, 0)], snapLevel? := none }
 
+private def checkFieldColVal (env : Environment) (expectedFld : String) (colE valE expectedBase : Expr) : Bool :=
+  extractSqlIdent? colE == some expectedFld &&
+  match unwrapSqlParamVal? valE with
+  | some v => match fieldProjName? env v with | some (base, fld) => fld == expectedFld && base == expectedBase | none => false
+  | none => false
+
 private def verifyRowInsertPairs (env : Environment) (tblPrefix : Name) (newRow pairsExpr : Expr) : Bool :=
   let fields := Lean.getStructureFields env tblPrefix
+  let base := newRow.consumeMData
   match extractListElems? pairsExpr with
   | none => false
   | some elems =>
-      if elems.size != fields.size then false
+      elems.size == fields.size &&
+      let rec go (i : Nat) : Bool :=
+        if h : i < elems.size then
+          match extractPair? elems[i] with
+          | some (colE, valE) => checkFieldColVal env fields[i]!.toString colE valE base && go (i + 1)
+          | none => false
+        else true
+      go 0
+
+private def verifyRowInsertManyEncode (env : Environment) (tblPrefix : Name) (colNamesExpr encodeExpr : Expr) : Bool :=
+  let fields := Lean.getStructureFields env tblPrefix
+  match extractListElems? colNamesExpr, encodeExpr.consumeMData with
+  | some colElems, .lam _ _ body _ =>
+      match extractListElems? body with
+      | some valElems =>
+          colElems.size == fields.size && valElems.size == fields.size &&
+          let rec go (i : Nat) : Bool :=
+            if h : i < fields.size then
+              checkFieldColVal env fields[i]!.toString colElems[i]! valElems[i]! (.bvar 0) && go (i + 1)
+            else true
+          go 0
+      | none => false
+  | _, _ => false
+
+private def verifyHavingExpr (allowedCols : Array String) (expectedOp expectedAggCol : Expr) (e : Expr) : Nat → Bool
+  | 0 => false
+  | f + 1 =>
+      let e := e.consumeMData.headBeta
+      if let .letE _ _ v b _ := e then verifyHavingExpr allowedCols expectedOp expectedAggCol (b.instantiate1 v) f
       else
-        let rec go (i : Nat) : Bool :=
-          if h : i < elems.size then
-            match extractPair? elems[i] with
-            | some (colE, valE) =>
-                let expectedFld := fields[i]!.toString
-                let valOk := match unwrapSqlParamVal? valE with
-                  | some v =>
-                      match fieldProjName? env v with
-                      | some (base, fld) => fld == expectedFld && base == newRow.consumeMData
-                      | none => false
-                  | none => false
-                extractSqlIdent? colE == some expectedFld && valOk && go (i + 1)
-            | none => false
-          else true
-        go 0
+        let fn := e.getAppFn.consumeMData; let args := e.getAppArgs
+        match fn with
+        | .const `Qed.Server.Db.SqlExpr.litTrue _ | .const `Qed.Server.Db.SqlExpr.litFalse _ => args.isEmpty
+        | .const `Qed.Server.Db.SqlExpr.param _ => args.size == 1
+        | .const `Qed.Server.Db.SqlExpr.col _ => args.size == 1 && (extractSqlIdent? args[0]!).any (allowedCols.contains ·)
+        | .const `Qed.Server.Db.SqlExpr.groupAgg _ =>
+            args.size == 2 && args[0]!.consumeMData == expectedOp.consumeMData && args[1]!.consumeMData == expectedAggCol.consumeMData
+        | .const `Qed.Server.Db.SqlExpr.not _ | .const `Qed.Server.Db.SqlExpr.isNull _ | .const `Qed.Server.Db.SqlExpr.isNotNull _
+        | .const `Qed.Server.Db.SqlExpr.strLen _ | .const `Qed.Server.Db.SqlExpr.lower _ | .const `Qed.Server.Db.SqlExpr.upper _ =>
+            args.size == 1 && verifyHavingExpr allowedCols expectedOp expectedAggCol args[0]! f
+        | .const `Qed.Server.Db.SqlExpr.binOp _ =>
+            args.size == 3 && verifyHavingExpr allowedCols expectedOp expectedAggCol args[1]! f && verifyHavingExpr allowedCols expectedOp expectedAggCol args[2]! f
+        | .const `Qed.Server.Db.SqlExpr.like _ | .const `Qed.Server.Db.SqlExpr.ilike _
+        | .const `Qed.Server.Db.SqlExpr.startsWith _ | .const `Qed.Server.Db.SqlExpr.contains _ =>
+            args.size == 2 && verifyHavingExpr allowedCols expectedOp expectedAggCol args[0]! f && verifyHavingExpr allowedCols expectedOp expectedAggCol args[1]! f
+        | .const `Qed.Server.Db.SqlExpr.inList _ =>
+            args.size == 2 && verifyHavingExpr allowedCols expectedOp expectedAggCol args[0]! f
+        | .const `Qed.Server.Db.sqlEqSome _ =>
+            args.size == 5 && verifyHavingExpr allowedCols expectedOp expectedAggCol args[2]! f
+        | _ =>
+            if let some (_, t, el, isDep) := extractBoolIte? e then
+              let chkBr (b : Expr) := if !isDep then verifyHavingExpr allowedCols expectedOp expectedAggCol b f
+                else match b.consumeMData with | .lam _ _ bb _ => verifyHavingExpr allowedCols expectedOp expectedAggCol bb f | _ => false
+              chkBr t && chkBr el
+            else if let some (_, alts) := extractCasesCall? e then
+              alts.all fun a =>
+                let rec peelLam (x : Expr) : Nat → Bool
+                  | 0 => false
+                  | r + 1 => match x.consumeMData with | .lam _ _ xb _ => peelLam xb r | x' => verifyHavingExpr allowedCols expectedOp expectedAggCol x' f
+                peelLam a 32
+            else false
 
 private def verifyUpdateSetsMatchNewRow (env : Environment) (tblPrefix : Name) (tblName : String) (isCross : Bool)
     (conclDepth : Nat) (sqlSetsExpr newRowExpr : Expr) : Bool :=
@@ -935,13 +998,36 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
         for cn in colNames do
           unless allowedCols.contains cn do
             err s!"column `{cn}`{colCtx} is not authorized by `{tblPrefix}.{leaf}`"
+  let checkMultiRowColRead (dbOwner : Name) (tblName : String) (sqlW pExpr ctxE : Expr) (colNames : Array String) (opDesc opShort : String) : Except String Unit := do
+    let tblPrefix := dbOwner ++ Name.mkSimple tblName
+    let some (isCross, predBody, concl, conclDepth) := extractRowPredGoal? dbOwner tblName pExpr
+      | err s!"{opDesc} policy obligation on `{tblName}` malformed"
+    unless sqlExprMatchesLean (mkWhereMatchCtx env tblName isCross) sqlW predBody 512 do
+      err s!"SQL `WHERE` predicate on `{opShort} {tblName}` does not match Lean proof predicate"
+    let rowBvar := Expr.bvar (conclDepth - (if isCross then 2 else 1))
+    if (checkPolicyApp tblPrefix #["ReadPolicy"] isCross ctxE conclDepth rowBvar concl).isSome then
+      pure ()
+    else
+      let some polLeaves := collectColReadOrChain tblPrefix isCross ctxE conclDepth rowBvar concl 32
+        | err s!"{opDesc} on `{tblName}` must prove `ReadPolicy` or a multi-row `ColReadPolicy` covering referenced columns"
+      verifyColPols tblPrefix polLeaves colNames (colCtx := s!" in `{opShort}`") fun leaf _ =>
+        err s!"`{tblPrefix}.{leaf}` with `by` columns cannot authorize multi-row `{opShort}`"
+  let rec peelJoinProofs (dbOwner : Name) (ctxE : Expr) : List (String × Expr) → Expr → Except String Unit
+    | [], _ => err "empty join table list"
+    | [(tblName, sqlW)], pExpr => checkSimpleSelectPolicy dbOwner tblName sqlW pExpr ctxE #["ReadPolicy"]
+    | (tblName, sqlW) :: rest, pExpr => do
+        let pC := pExpr.consumeMData
+        unless pC.getAppFn.consumeMData.isConstOf ``And && pC.getAppArgs.size == 2 do
+          err s!"joinSelect policy proof chain missing proof for `{tblName}` and joined tables"
+        checkSimpleSelectPolicy dbOwner tblName sqlW pC.getAppArgs[0]! ctxE #["ReadPolicy"]
+        peelJoinProofs dbOwner ctxE rest pC.getAppArgs[1]!
   match fnName with
   | `Qed.Server.Db.dbRunRows | `Qed.Server.Db.dbRunOneRow =>
       if args.size != 18 then err s!"expected 18 arguments, got {args.size}"
       let dbOwner ← requireCfg args[5]!
       let ctxE ← requireAuthCtx args[17]!
       let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      if qFn.isConstOf `Qed.Server.Db.SqlQuery.select && qArgs.size == 6 then
+      if qFn.isConstOf `Qed.Server.Db.SqlQuery.select && qArgs.size == 8 then
         let some tblName := extractSqlIdent? qArgs[0]! | err "expected static table identifier in `SqlQuery.select`"
         checkSimpleSelectPolicy dbOwner tblName qArgs[2]! args[4]! ctxE #["ReadPolicy"]
       else if qFn.isConstOf `Qed.Server.Db.SqlQuery.update && qArgs.size == 4 then
@@ -996,7 +1082,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
       let dbOwner ← requireCfg args[5]!
       let ctxE ← requireAuthCtx args[11]!
       let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.select && qArgs.size == 6 do err "expected `SqlQuery.select`"
+      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.select && qArgs.size == 8 do err "expected `SqlQuery.select`"
       let some tblName := extractSqlIdent? qArgs[0]! | err "expected static table identifier"
       let tblPrefix := dbOwner ++ Name.mkSimple tblName
       let some (isCross, predBody, concl, conclDepth) := extractRowPredGoal? dbOwner tblName args[4]!
@@ -1022,7 +1108,18 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
             unless sqlWhereHasTopEqCol bc qArgs[2]! 64 do
               err s!"`{tblPrefix}.{leaf}` requires top-level equality filter on `{bc}`"
   | `Qed.Server.Db.dbCount =>
-      checkSimpleQueryOp 9 3 4 5 8 `Qed.Server.Db.SqlQuery.count 2 0 1 #["CountPolicy", "ReadPolicy"]
+      if args.size != 9 then err s!"expected 9 arguments, got {args.size}"
+      let dbOwner ← requireCfg args[4]!
+      let ctxE ← requireAuthCtx args[8]!
+      let q := args[5]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
+      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.count && qArgs.size == 3 do err "expected `SqlQuery.count`"
+      let some tblName := extractSqlIdent? qArgs[0]! | err "expected static table identifier in `SqlQuery.count`"
+      let some distColExprs := extractListElems? qArgs[2]! | err "expected static `distinctCols` list in `SqlQuery.count`"
+      if distColExprs.isEmpty then
+        checkSimpleSelectPolicy dbOwner tblName qArgs[1]! args[3]! ctxE #["CountPolicy", "ReadPolicy"]
+      else
+        let some distColNames := distColExprs.mapM extractSqlIdent? | err "expected static distinct column identifiers in `SqlQuery.count`"
+        checkMultiRowColRead dbOwner tblName qArgs[1]! args[3]! ctxE distColNames "distinct count" "distinct().count()"
   | `Qed.Server.Db.dbSumNat | `Qed.Server.Db.dbSumInt =>
       checkSimpleQueryOp 9 3 4 5 8 `Qed.Server.Db.SqlQuery.aggregate 4 1 3 #["ReadPolicy"]
   | `Qed.Server.Db.dbAggOpt =>
@@ -1032,7 +1129,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
       let dbOwner ← requireCfg args[5]!
       let ctxE ← requireAuthCtx args[10]!
       let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.groupAggregate && qArgs.size == 8 do err "expected `SqlQuery.groupAggregate`"
+      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.groupAggregate && qArgs.size == 9 do err "expected `SqlQuery.groupAggregate`"
       let some tblName := extractSqlIdent? qArgs[1]! | err "expected static table identifier in `SqlQuery.groupAggregate`"
       let some gColExprs := extractListElems? qArgs[2]! | err "expected static group column list in `SqlQuery.groupAggregate`"
       let some gColNames := gColExprs.mapM extractSqlIdent? | err "expected static group column identifiers"
@@ -1041,20 +1138,11 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
       let aggCols ← match aggColOpt with
         | none => pure #[]
         | some ac => match extractSqlIdent? ac with | some n => pure #[n] | none => err "expected static aggregate column identifier"
-      let allReadCols := gColNames ++ aggCols
-      let tblPrefix := dbOwner ++ Name.mkSimple tblName
-      let some (isCross, predBody, concl, conclDepth) := extractRowPredGoal? dbOwner tblName args[4]!
-        | err s!"groupBy policy obligation on `{tblName}` malformed"
-      unless sqlExprMatchesLean (mkWhereMatchCtx env tblName isCross) qArgs[4]! predBody 512 do
-        err s!"SQL `WHERE` predicate on `groupBy {tblName}` does not match Lean proof predicate"
-      let rowBvar := Expr.bvar (conclDepth - (if isCross then 2 else 1))
-      if (checkPolicyApp tblPrefix #["ReadPolicy"] isCross ctxE conclDepth rowBvar concl).isSome then
-        pure ()
-      else
-        let some polLeaves := collectColReadOrChain tblPrefix isCross ctxE conclDepth rowBvar concl 32
-          | err s!"`groupBy` on `{tblName}` must prove `ReadPolicy` or a multi-row `ColReadPolicy` covering grouped/aggregated columns"
-        verifyColPols tblPrefix polLeaves allReadCols (colCtx := " in `groupBy`") fun leaf _ =>
-          err s!"`{tblPrefix}.{leaf}` with `by` columns cannot authorize multi-row `groupBy`"
+      let some havingOpt := extractOpt? qArgs[8]! | err "expected static `Option` HAVING expression in `SqlQuery.groupAggregate`"
+      if let some hExpr := havingOpt then
+        unless verifyHavingExpr gColNames qArgs[0]! qArgs[3]! hExpr 256 do
+          err s!"`HAVING` clause on `{tblName}` may only reference grouped columns and the query aggregate (no subqueries or ungrouped columns)"
+      checkMultiRowColRead dbOwner tblName qArgs[4]! args[4]! ctxE (gColNames ++ aggCols) "`groupBy`" "groupBy"
   | `Qed.Server.Db.dbDelete =>
       checkSimpleQueryOp 9 3 4 5 8 `Qed.Server.Db.SqlQuery.delete 3 0 1 #["DeletePolicy"]
   | `Qed.Server.Db.dbInsert | `Qed.Server.Db.dbInsertOrIgnore =>
@@ -1145,24 +1233,81 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
           unless sqlExprMatchesLean mCtx cwSql predBody 512 do
             err s!"upsert SQL `conflictWhere` on `{tblName}` does not match Lean `conflictPred`"
       | _ => err s!"upsert `conflictPred` on `{tblName}` must be a row lambda"
+  | `Qed.Server.Db.dbInsertMany =>
+      if args.size != 24 then err s!"expected 24 arguments, got {args.size}"
+      let dbOwner ← requireCfg args[5]!
+      let ctxE ← requireAuthCtx args[23]!
+      let some tblName := extractSqlIdent? args[6]! | err "expected static table identifier in `dbInsertMany`"
+      let tblPrefix := dbOwner ++ Name.mkSimple tblName
+      unless args[15]!.consumeMData.isConstOf (tblPrefix ++ `RowInv) do
+        err s!"insertMany `RowInv` must be `{tblPrefix}.RowInv`"
+      unless verifyRowInsertManyEncode env tblPrefix args[7]! args[8]! do
+        err s!"SQL insertMany column names / `encodeRow` on `{tblName}` do not match `{tblPrefix}` fields"
+      let some guard? := extractOpt? args[11]! | err "expected static `Option` insertMany guard"
+      let rowsE := args[13]!.consumeMData
+      let peelForallMem (depth : Nat) (e : Expr) : Option Expr :=
+        match e.consumeMData with
+        | .forallE _ rowTy (.forallE _ memTy body _) _ =>
+            let mFn := memTy.consumeMData.getAppFn.consumeMData; let mArgs := memTy.consumeMData.getAppArgs
+            if rowTy.consumeMData.isConstOf tblPrefix &&
+               mFn.isConstOf ``Membership.mem && mArgs.size == 5 &&
+               mArgs[3]!.consumeMData == rowsE.liftLooseBVars 0 (depth + 1) &&
+               mArgs[4]!.consumeMData == .bvar 0 then
+              some body
+            else none
+        | _ => none
+      let pExpr := args[1]!.consumeMData
+      let (isCross, bodyAfterMem, baseDepth) ← match pExpr with
+        | .forallE _ ty rest _ =>
+            if ty.consumeMData.isConstOf (dbOwner ++ `Snap) then
+              match peelForallMem 1 rest with
+              | some b => pure (true, b, 1)
+              | none => err s!"insertMany policy proof on `{tblName}` must quantify `∀ snap, ∀ r ∈ rows, ...`"
+            else
+              match peelForallMem 0 pExpr with
+              | some b => pure (false, b, 0)
+              | none => err s!"insertMany policy proof on `{tblName}` must quantify `∀ r ∈ rows, ...`"
+        | _ => err s!"insertMany policy proof on `{tblName}` malformed"
+      match guard? with
+      | none =>
+          unless (checkPolicyApp tblPrefix #["InsertPolicy"] isCross ctxE (baseDepth + 2) (.bvar 1) bodyAfterMem).isSome do
+            err s!"unguarded insertMany on `{tblName}` must prove `{tblPrefix}.InsertPolicy` for every `r ∈ rows` with matching `ctx`"
+      | some guardSql =>
+          match bodyAfterMem.consumeMData with
+          | .forallE _ rowInvTy (.forallE _ predEqTy concl _) _ =>
+              let rFn := rowInvTy.consumeMData.getAppFn.consumeMData; let rArgs := rowInvTy.consumeMData.getAppArgs
+              let pEq := predEqTy.consumeMData
+              unless rFn.isConstOf (tblPrefix ++ `RowInv) && rArgs.size == 1 && rArgs[0]!.consumeMData == .bvar 1 &&
+                     pEq.getAppFn.consumeMData.isConstOf ``Eq && pEq.getAppArgs.size == 3 &&
+                     extractBoolLit? pEq.getAppArgs[2]! == some true do
+                err s!"guarded insertMany proof shape on `{tblName}` malformed"
+              let conclDepth := baseDepth + 4
+              unless (checkPolicyApp tblPrefix #["InsertPolicy"] isCross ctxE conclDepth (.bvar 3) concl).isSome do
+                err s!"guarded insertMany on `{tblName}` must conclude `{tblPrefix}.InsertPolicy` for matching `ctx` and `r`"
+              let rowLvl := if isCross then 1 else 0
+              let mCtx : SqlMatchCtx := {
+                env, sqlDepth := 0, leanDepth := baseDepth + 3, sqlToLean := #[],
+                rowScopes := #[(some "_v", rowLvl), (none, rowLvl)], snapLevel? := if isCross then some 0 else none }
+              unless sqlExprMatchesLean mCtx guardSql pEq.getAppArgs[1]!.headBeta 512 do
+                err s!"SQL insertMany guard on `{tblName}` does not match Lean proof predicate"
+          | _ => err s!"guarded insertMany proof shape on `{tblName}` malformed"
   | `Qed.Server.Db.dbJoinSelect | `Qed.Server.Db.dbJoinFindOne =>
-      if args.size != 29 then err s!"expected 29 arguments, got {args.size}"
-      let dbOwner ← requireCfg args[7]!
-      let q := args[8]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.joinSelect && qArgs.size == 11 do err "expected `SqlQuery.joinSelect`"
-      let some tblL := extractSqlIdent? qArgs[0]! | err "expected static left table identifier in `SqlQuery.joinSelect`"
-      let some tblR := extractSqlIdent? qArgs[1]! | err "expected static right table identifier in `SqlQuery.joinSelect`"
-      let pfxL := dbOwner ++ Name.mkSimple tblL; let pfxR := dbOwner ++ Name.mkSimple tblR
-      unless args[12]!.consumeMData.isConstOf (pfxL ++ `RowInv) && args[15]!.consumeMData.isConstOf (pfxR ++ `RowInv) &&
-             args[22]!.consumeMData.isConstOf (pfxL ++ `ReadPolicy) && args[23]!.consumeMData.isConstOf (pfxR ++ `ReadPolicy) do
-        err s!"joinSelect RowInv/ReadPolicy arguments do not match `{tblL}` and `{tblR}`"
-      match args[18]!.consumeMData, args[19]!.consumeMData with
-      | .lam _ _ lPredBody _, .lam _ _ rPredBody _ =>
-          let mL : SqlMatchCtx := { env, sqlDepth := 0, leanDepth := 1, sqlToLean := #[], rowScopes := #[(some tblL, 0), (none, 0)] }
-          let mR : SqlMatchCtx := { env, sqlDepth := 0, leanDepth := 1, sqlToLean := #[], rowScopes := #[(some tblR, 0), (none, 0)] }
-          unless sqlExprMatchesLean mL qArgs[6]! lPredBody 512 do err s!"joinSelect left `WHERE` on `{tblL}` does not match Lean `wherePredL`"
-          unless sqlExprMatchesLean mR qArgs[7]! rPredBody 512 do err s!"joinSelect right `WHERE` on `{tblR}` does not match Lean `wherePredR`"
-      | _, _ => err "joinSelect `wherePredL` and `wherePredR` must be row lambdas"
+      if args.size != 15 then err s!"expected 15 arguments, got {args.size}"
+      let dbOwner ← requireCfg args[5]!
+      let ctxE ← requireAuthCtx args[14]!
+      let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
+      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.joinSelect && qArgs.size == 7 do err "expected `SqlQuery.joinSelect`"
+      let some baseTbl := extractSqlIdent? qArgs[0]! | err "expected static base table identifier in `SqlQuery.joinSelect`"
+      let some joinElems := extractListElems? qArgs[3]! | err "expected static join step list in `SqlQuery.joinSelect`"
+      if joinElems.isEmpty then err "expected at least one join step in `SqlQuery.joinSelect`"
+      let mut tableWheres : List (String × Expr) := [(baseTbl, qArgs[2]!)]
+      for je in joinElems do
+        let jC := je.consumeMData; let jFn := jC.getAppFn.consumeMData; let jArgs := jC.getAppArgs
+        unless jFn.isConstOf `Qed.Server.Db.SqlJoinStep.mk && jArgs.size == 7 do
+          err "expected static `SqlJoinStep.mk` in `SqlQuery.joinSelect`"
+        let some rTbl := extractSqlIdent? jArgs[2]! | err "expected static right table identifier in `SqlJoinStep`"
+        tableWheres := tableWheres ++ [(rTbl, jArgs[6]!)]
+      peelJoinProofs dbOwner ctxE tableWheres args[1]!
   | _ => err "unsupported database runner"
 
 private def verifyServerRlsExpr (env : Environment) (declName modName : Name) (root : Expr) : Except String Unit :=

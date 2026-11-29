@@ -46,16 +46,9 @@ lean_object *qed_lean_array_with_cap(size_t cap) { return lean_alloc_array(0, ca
 size_t qed_lean_array_size(lean_object *a) { return lean_array_size(a); }
 lean_object *qed_lean_array_get_core(lean_object *a, size_t i) { return lean_array_get_core(a, i); }
 lean_object *qed_lean_ctor_get(lean_object *o, unsigned i) { return lean_ctor_get(o, i); }
-uint8_t qed_lean_ctor_get_u8(lean_object *o, unsigned offset) { return lean_ctor_get_uint8(o, offset); }
 unsigned qed_lean_obj_tag(lean_object *o) { return lean_obj_tag(o); }
 lean_object *qed_lean_usize_to_nat(size_t n) { return lean_usize_to_nat(n); }
 size_t qed_lean_usize_of_nat(lean_object *o) { return lean_usize_of_nat(o); }
-lean_object *qed_lean_int64_to_int(int64_t n) { return lean_int64_to_int(n); }
-int qed_lean_int_to_i64_checked(lean_object *o, int64_t *out) {
-    int64_t v = (int64_t)lean_int64_of_int(o);
-    if (!lean_is_scalar(o)) { lean_object *rt = lean_int64_to_int(v); bool ok = lean_int_eq(o, rt); lean_dec(rt); if (!ok) return 0; }
-    return (*out = v, 1);
-}
 lean_object *qed_lean_box_u32(uint32_t n) { return lean_box_uint32(n); }
 lean_object *qed_lean_box_u64(uint64_t n) { return lean_box_uint64(n); }
 void qed_lean_inc(lean_object *o) { lean_inc(o); }

@@ -20,12 +20,9 @@ extern "C" {
     pub fn qed_lean_array_size(arr: *mut LeanObj) -> usize;
     pub fn qed_lean_array_get_core(arr: *mut LeanObj, i: usize) -> *mut LeanObj;
     pub fn qed_lean_ctor_get(o: *mut LeanObj, i: libc::c_uint) -> *mut LeanObj;
-    pub fn qed_lean_ctor_get_u8(o: *mut LeanObj, offset: libc::c_uint) -> u8;
     pub fn qed_lean_obj_tag(o: *mut LeanObj) -> libc::c_uint;
     pub fn qed_lean_usize_to_nat(n: usize) -> *mut LeanObj;
     pub fn qed_lean_usize_of_nat(o: *mut LeanObj) -> usize;
-    pub fn qed_lean_int64_to_int(n: i64) -> *mut LeanObj;
-    pub fn qed_lean_int_to_i64_checked(o: *mut LeanObj, out: *mut i64) -> libc::c_int;
     pub fn qed_lean_box_u32(n: u32) -> *mut LeanObj;
     pub fn qed_lean_box_u64(n: u64) -> *mut LeanObj;
     pub fn qed_lean_inc(o: *mut LeanObj);

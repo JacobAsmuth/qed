@@ -5,7 +5,7 @@ open Qed
 namespace DbChecks
 database VaultDb:
   url secret("QED_TEST_DB_URL")
-  dev sqlite ".qed/vault_checks.db"
+  dev local "vault_checks"
   table books:
     id    : String primary_key where 1 <= id.length <= 64
     title : String             where 1 <= title.length <= 200
@@ -23,7 +23,7 @@ database VaultDb:
     invariant statusFlow: transition row.status: "draft" -> "published" -> "archived"
     index (ownerId, version)
 
-def sameCompiledSql (q1 q2 : Qed.Server.Db.SqlQuery) : Bool := (q1.compile .postgres).1 == (q2.compile .postgres).1 && (q1.compile .sqlite).1 == (q2.compile .sqlite).1
+def sameCompiledSql (q1 q2 : Qed.Server.Db.SqlQuery) : Bool := q1.compile.1 == q2.compile.1
 server VaultApi:
   use db : VaultDb
   rpc listBooks() -> VaultDb.books[]!: return await db.books.orderBy("id").select()?
@@ -109,7 +109,7 @@ bad_comp_query "reactive `query bad` cannot call mutating server RPC `VaultApi.d
 /-! ## Extended Verified Database Layer: Richer SQL, FK Joins, Transactions & Migrations -/
 database ShopDb:
   url secret("QED_TEST_SHOP_URL")
-  dev sqlite ".qed/shop_checks.db"
+  dev local
   table authors:
     id   : String primary_key where 1 <= id.length <= 64
     name : String             where 1 <= name.length <= 120
@@ -229,7 +229,7 @@ schema PlainNoteInput:
   body : String where 1 <= body.length <= 2000
 database CipherDb:
   url secret("QED_TEST_CIPHER_URL")
-  dev sqlite ".qed/cipher_checks.db"
+  dev local
   table sealedNotes:
     id         : Nat    primary_key
     ownerId    : String immutable where 1 <= ownerId.length <= 64
@@ -327,7 +327,7 @@ mapping DriftMap:
 
 database EncVaultDb:
   url secret("QED_TEST_ENC_VAULT_URL")
-  dev sqlite ".qed/enc_vault_checks.db"
+  dev local
   table entries:
     id      : Nat    primary_key
     ownerId : String immutable where 1 <= ownerId.length <= 64
@@ -383,7 +383,7 @@ field ServiceSlug : String where s => 1 <= s.length <= 32
 field ServicePort : Nat where p => 1 <= p <= 65535
 
 database RoadmapDb:
-  sqlite ".qed/roadmap_checks.db"
+  local
   table orgs:
     id   : String primary_key where 1 <= id.length <= 64
     name : String where 1 <= name.length <= 120
@@ -507,7 +507,7 @@ bad_db_def "`on_delete set_null` on `bad.orgId` requires a nullable column (`T?`
 
 /-! ## Item 6: Encrypted Column Projections (`Meta`, `selectMeta`, `.columns(...)`) & `prevKeys` Rotation -/
 database RotatingVaultDb:
-  sqlite ".qed/rotating_vault_checks.db"
+  local
   table entries:
     id      : Nat primary_key immutable
     ownerId : String immutable where 1 <= ownerId.length <= 128
@@ -542,7 +542,7 @@ bad_db_auth "unknown column `nope` on table `entries`" RotatingVaultDb badProjCo
 
 /-! ## Item 4: Cross-Table `any m in tbl:` RLS Policies & Queries -/
 database MultiTenantDb:
-  sqlite ".qed/multi_tenant_checks.db"
+  local
   table apps:
     id      : String primary_key immutable where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 128
@@ -744,7 +744,7 @@ bad_db_def "cannot reference encrypted column `secrets.val` inside cross-table `
 
 /-! ## Item 5: Database `example` / `rejects` (rows, transitions, and policies) -/
 database VerifiedExamplesDb:
-  sqlite ".qed/verified_examples_checks.db"
+  local
   table orders:
     id       : String primary_key immutable where 1 <= id.length <= 64
     ownerId  : String immutable where 1 <= ownerId.length <= 64
@@ -806,7 +806,7 @@ bad_db_tbl "Database `rejects read badDeny`" BadDbPolDeny docs :
 
 /-! ## Transactional and Conditional-Where DB Upgrades -/
 database TxLeaseDb:
-  sqlite ".qed/tx_lease_checks.db"
+  local
   table leases:
     id      : String primary_key where 1 <= id.length <= 32
     ownerId : String immutable   where 1 <= ownerId.length <= 32
@@ -896,12 +896,12 @@ fn defaultBrowserCols() -> SqlIdent[]:
   example colCount: defaultBrowserCols.size == 3
   return [sql!"id", sql!"email", sql!"created_at"]
 
-example : ((Qed.Server.Db.SqlQuery.countSchema sql!"public" sql!"users" .litTrue).compile .postgres).1 ==
+example : (Qed.Server.Db.SqlQuery.countSchema sql!"public" sql!"users" .litTrue).compile.1 ==
     "SELECT COUNT(*) FROM \"public\".\"users\" WHERE TRUE" := rfl
-example : ((Qed.Server.Db.SqlQuery.selectSchema sql!"public" sql!"users" [sql!"id", sql!"email"] .litTrue none (some 25) none).compile .postgres).1 ==
+example : (Qed.Server.Db.SqlQuery.selectSchema sql!"public" sql!"users" [sql!"id", sql!"email"] .litTrue [] (some 25) none).compile.1 ==
     "SELECT \"id\", \"email\" FROM \"public\".\"users\" WHERE TRUE LIMIT 25" := rfl
-example : ((Qed.Server.Db.SqlQuery.selectSchema sql!"public" sql!"users" [] .litTrue none none none).compile .sqlite).1 ==
-    "SELECT * FROM \"public\".\"users\" WHERE 1" := rfl
+example : (Qed.Server.Db.SqlQuery.selectSchema sql!"public" sql!"users" [] .litTrue [] none none).compile.1 ==
+    "SELECT * FROM \"public\".\"users\" WHERE TRUE" := rfl
 example : (Qed.fromJson (α := Qed.Server.Db.SqlIdent) (Qed.toJson sql!"audit_logs")) = .ok sql!"audit_logs" := rfl
 example : (Qed.fromJson (α := Qed.Server.Db.SqlIdent) (.str "bad;ident")).isOk = false := rfl
 example : (Qed.FromProto.fromProtoMsg (α := Qed.Server.Db.SqlIdent) (Qed.ToProto.toProtoMsg sql!"audit_logs")) = .ok sql!"audit_logs" := rfl
@@ -1016,9 +1016,9 @@ expect_err "Tactic `decide` proved that the proposition" in
 
 /-! ## Phase 1 Policy Expressiveness: `database fn`, Two-State `policy update`, `policy count`, `policy read_meta`, `policy read(cols) [by ...]` -/
 database CloudPolicyDb:
-  sqlite ".qed/cloud_policy_checks.db"
+  local
   fn isOperator() -> Bool:
-    any acc in accounts: some(acc.id) == ctx.userId and acc.isOperator
+    any op in operators: some(op.userId) == ctx.userId
   fn canReadApp(appId: String, ownerId: String) -> Bool:
     some(ownerId) == ctx.userId or
     (any m in app_members: m.appId == appId and some(m.userId) == ctx.userId and m.status == "accepted")
@@ -1028,11 +1028,14 @@ database CloudPolicyDb:
   fn canReadOrOp(appId: String, ownerId: String) -> Bool:
     return canReadApp(appId, ownerId) or isOperator()
 
+  table operators:
+    userId : String primary_key immutable where 1 <= userId.length <= 64
+    policy read requires some(row.userId) == ctx.userId
+    policy insert, update, delete requires ctx.principal == .system("ops")
   table accounts:
-    id         : String primary_key immutable where 1 <= id.length <= 64
-    email      : String unique where 3 <= email.length <= 128
-    spendCap   : Nat
-    isOperator : Bool
+    id       : String primary_key immutable where 1 <= id.length <= 64
+    email    : String unique where 3 <= email.length <= 128
+    spendCap : Nat
     policy read requires some(row.id) == ctx.userId or isOperator()
     policy read(id, email) by email requires ctx.userId != none
     policy read(id, spendCap) requires
@@ -1058,18 +1061,18 @@ database CloudPolicyDb:
       user = "alice"
       old = app1
       row = app1ForBob
-      snap accounts = [CloudPolicyDb.accounts.mk("bob", "bob@qed.dev", 5000, false)]
+      snap accounts = [CloudPolicyDb.accounts.mk("bob", "bob@qed.dev", 5000)]
     rejects update adminCannotHijackOwner:
       user = "charlie"
       old = app1
       row = app1ForCharlie
       snap app_members = [CloudPolicyDb.app_members.mk("m1", "a1", "charlie", "admin", "accepted")]
-      snap accounts = [CloudPolicyDb.accounts.mk("charlie", "c@qed.dev", 0, false)]
+      snap accounts = [CloudPolicyDb.accounts.mk("charlie", "c@qed.dev", 0)]
     example update operatorCanSuspend:
       user = "op1"
       old = app1
       row = app1
-      snap accounts = [CloudPolicyDb.accounts.mk("op1", "op@qed.dev", 0, true)]
+      snap operators = [CloudPolicyDb.operators.mk("op1")]
   table app_members:
     id     : String primary_key immutable where 1 <= id.length <= 64
     appId  : String immutable references apps(id) on_delete cascade
@@ -1119,11 +1122,14 @@ database CloudPolicyDb:
 
 server stateless CloudPolicyApi:
   use db : CloudPolicyDb
-  rpc seedAccount(id: String, email: String, spendCap: Nat, isOp: Bool) -> CloudPolicyDb.accounts!:
+  rpc seedOperator(userId: String) -> CloudPolicyDb.operators!:
+    requires ctx.principal == .system("ops"), 1 <= userId.length <= 64
+    return await db.operators.insert(userId = userId)?
+  rpc seedAccount(id: String, email: String, spendCap: Nat) -> CloudPolicyDb.accounts!:
     requires auth, 1 <= id.length <= 64, 3 <= email.length <= 128
     return await db.accounts
       .where(r => some(r.id) == ctx.userId or db.isOperator())
-      .insert(id = id, email = email, spendCap = spendCap, isOperator = isOp)?
+      .insert(id = id, email = email, spendCap = spendCap)?
   rpc createApp(id: String, name: String) -> CloudPolicyDb.apps!:
     requires auth, 1 <= id.length <= 64, 1 <= name.length <= 120, 1 <= uid.length <= 64
     return await db.apps.insert(id = id, ownerId = uid, name = name, suspended = false)?
@@ -1184,20 +1190,20 @@ server stateless CloudPolicyApi:
       .groupBy("id").sum("spendCap")?
   example ownerTransfersAppToExistingAccount:
     with user "alice"
-    with db db.accounts = [{ id = "alice", email = "a@qed.dev", spendCap = 1000, isOperator = false }, { id = "bob", email = "b@qed.dev", spendCap = 2000, isOperator = false }]
+    with db db.accounts = [{ id = "alice", email = "a@qed.dev", spendCap = 1000 }, { id = "bob", email = "b@qed.dev", spendCap = 2000 }]
     with db db.apps = [{ id = "a1", ownerId = "alice", name = "Alpha", suspended = false }]
     call transferApp("a1", "bob")
     expect ok
     expect result.map(o => o.map(a => a.ownerId)) == .ok(some("bob"))
   example transferToNonexistentAccountNoOps:
     with user "alice"
-    with db db.accounts = [{ id = "alice", email = "a@qed.dev", spendCap = 1000, isOperator = false }]
+    with db db.accounts = [{ id = "alice", email = "a@qed.dev", spendCap = 1000 }]
     with db db.apps = [{ id = "a1", ownerId = "alice", name = "Alpha", suspended = false }]
     call transferApp("a1", "ghost")
     expect ok(none)
   example lookupEmailAndCollabSpendCapAndCount:
     with user "dave"
-    with db db.accounts = [{ id = "alice", email = "alice@qed.dev", spendCap = 9900, isOperator = false }, { id = "dave", email = "dave@qed.dev", spendCap = 0, isOperator = false }]
+    with db db.accounts = [{ id = "alice", email = "alice@qed.dev", spendCap = 9900 }, { id = "dave", email = "dave@qed.dev", spendCap = 0 }]
     with db db.apps = [{ id = "a1", ownerId = "alice", name = "Alpha", suspended = false }, { id = "a2", ownerId = "alice", name = "Beta", suspended = false }]
     with db db.app_members = [{ id = "m1", appId = "a1", userId = "dave", role = "viewer", status = "accepted" }]
     with db db.app_dbs = [{ id = "db1", appId = "a1", ownerId = "alice", managed = true }, { id = "db2", appId = "a2", ownerId = "alice", managed = true }]
@@ -1233,7 +1239,7 @@ bad_db_def "`row` is not in scope inside `database` `fn`" BadRowInDbFn :
 /-! ## Phase 2: Typed Principals, Cryptographic Webhook/Cron Route Guards & Job Principals -/
 
 database PrincipalDb:
-  sqlite ".qed/principal_checks.db"
+  local
   fn isBuildSystem() -> Bool:
     ctx.principal in [.system("BuildJobSrv.poll"), .system("reap-and-sweep")]
   table billing_events:
@@ -1459,7 +1465,7 @@ bad_db_tbl "cannot combine `principal = ...` with `user`/`role`/`session`" BadMi
 
 /-! ## Phase 3: Default-Deny Omitted Table Policies -/
 database DefaultDenyDb:
-  sqlite ".qed/default_deny_checks.db"
+  local
   table locked:
     id     : String primary_key where 1 <= id.length <= 64
     secret : String where 1 <= secret.length <= 128
@@ -1490,5 +1496,257 @@ bad_db_auth "omitted policies default to deny" DefaultDenyDb denyLockedDelete(id
 bad_db_auth "omitted policies default to deny" DefaultDenyDb denyNarrowFullRead() -> DefaultDenyDb.narrow[]! : return await db.narrow.where(r => r.ownerId == uid).select()?
 bad_db_auth "omitted policies default to deny" DefaultDenyDb denyNarrowUnlistedCol(targetId: String) -> (String, String)?! : return await db.narrow.where(r => r.id == targetId).columns(["id", "ownerId"]).findOne()?
 bad_db_auth "omitted policies default to deny" DefaultDenyDb denyNarrowMultiRowBy(targetId: String) -> String[]! : return await db.narrow.where(r => r.id == targetId).columns("id").select()?
+
+/-! ## Issue #23: PostgreSQL RLS Cycle Detection & Sealed Claims Forwarding -/
+
+-- Item 1: Single-role Postgres 42P17 cycle & dead-ref rejection + non-cycling positive control
+bad_db_def "PostgreSQL RLS infinite recursion (42P17) in `database BadSelfCycleDb`:\n  cycle: accounts (read) -> accounts" BadSelfCycleDb :
+  table accounts:
+    id : String primary_key where 1 <= id.length <= 64
+    isOp : Bool
+    policy read requires some(row.id) == ctx.userId or (any a in accounts: some(a.id) == ctx.userId and a.isOp)
+bad_db_def "PostgreSQL RLS infinite recursion (42P17) in `database BadTransCycleDb`:\n  cycle: alpha (read) -> beta (read) -> alpha" BadTransCycleDb :
+  table alpha:
+    id : String primary_key where 1 <= id.length <= 64
+    policy read requires any b in beta: b.id == row.id
+  || table beta:
+      id : String primary_key where 1 <= id.length <= 64
+      policy read requires any a in alpha: a.id == row.id
+bad_db_def "PostgreSQL RLS infinite recursion (42P17) in `database BadSelfInsertCycleDb`:\n  cycle: members (insert) -> members" BadSelfInsertCycleDb :
+  table members:
+    id : String primary_key where 1 <= id.length <= 64
+    policy read requires some(row.id) == ctx.userId
+    policy insert requires any m in members: m.id == row.id
+bad_db_def "PostgreSQL RLS infinite recursion (42P17) in `database BadInsertReadCycleDb`:\n  cycle: alpha (insert) -> beta (read) -> alpha" BadInsertReadCycleDb :
+  table alpha:
+    id : String primary_key where 1 <= id.length <= 64
+    policy read requires true
+    policy insert requires any b in beta: b.id == row.id
+  || table beta:
+      id : String primary_key where 1 <= id.length <= 64
+      policy read requires any a in alpha: a.id == row.id
+bad_db_def "queries `secret_roles`, which has no `policy read` (default-deny `USING (FALSE)`)" BadDeadRefDb :
+  table secret_roles:
+    userId : String primary_key where 1 <= userId.length <= 64
+    policy insert requires ctx.principal == .system("ops")
+  || table docs:
+      id : String primary_key where 1 <= id.length <= 64
+      policy read requires any r in secret_roles: some(r.userId) == ctx.userId
+
+-- Positive control: cross-insert A (insert) -> B and B (insert) -> A with leaf read policies is NOT a Postgres 42P17 cycle
+database NonCyclicInsertDb:
+  local
+  table alpha:
+    id : String primary_key where 1 <= id.length <= 64
+    policy read requires some(row.id) == ctx.userId
+    policy insert requires any b in beta: b.id == row.id
+  table beta:
+    id : String primary_key where 1 <= id.length <= 64
+    policy read requires some(row.id) == ctx.userId
+    policy insert requires any a in alpha: a.id == row.id
+
+-- Sealed claims forwarding in PostgreSQL RLS
+database ClaimsRlsDb:
+  url secret("QED_TEST_CLAIMS_DB_URL")
+  dev local
+  table tenant_docs:
+    id       : String primary_key immutable where 1 <= id.length <= 64
+    tenantId : String immutable where 1 <= tenantId.length <= 64
+    title    : String where 1 <= title.length <= 120
+    policy read requires
+      (ctx.isAuthenticated and ctx.claim("tenant") == some(row.tenantId) and ctx.emailVerified and ctx.claim("suspended") == none) or
+      ctx.hasClaim("role", "admin")
+    policy insert requires
+      ctx.claim("tenant") == some(row.tenantId) and
+      ctx.claim("tier") in [some("pro"), some("enterprise")] and
+      ctx.claim("region") not in [some("blocked")]
+    policy update requires ctx.claim("verified") == some("true") and ctx.claim("tenant") == some(row.tenantId)
+    policy delete requires ctx.hasClaim("role", "admin")
+
+server stateless ClaimsRlsApi:
+  use db : ClaimsRlsDb
+  rpc createDoc(id: String, tenantId: String, title: String) -> ClaimsRlsDb.tenant_docs!:
+    requires auth, 1 <= id.length <= 64, 1 <= tenantId.length <= 64, 1 <= title.length <= 120,
+      ctx.claim("tenant") == some(tenantId),
+      ctx.claim("tier") in [some("pro"), some("enterprise")],
+      ctx.claim("region") not in [some("blocked")]
+    return await db.tenant_docs.insert(id = id, tenantId = tenantId, title = title)?
+  read_only rpc listTenantDocs(tenantId: String) -> ClaimsRlsDb.tenant_docs[]!:
+    requires auth, ctx.claim("tenant") == some(tenantId), ctx.emailVerified, ctx.claim("suspended") == none
+    return await db.tenant_docs.where(r => r.tenantId == tenantId).orderBy("id").select()?
+  read_only rpc listAllDocsAdmin() -> ClaimsRlsDb.tenant_docs[]!:
+    requires ctx.hasClaim("role", "admin")
+    return await db.tenant_docs.orderBy("id").select()?
+
+-- Phase A.1: Fail-closed Postgres RLS rejects unrenderable policy expressions at compile time (no silent TRUE fallback)
+private def customOpaqueCheck (_s : String) : Bool := true
+bad_db_tbl "cannot compile `policy read` on `items` to PostgreSQL RLS SQL" BadUnrenderableRlsDb items :
+  id : String primary_key where 1 <= id.length <= 64 ||
+  policy read requires customOpaqueCheck(row.id)
+bad_db_tbl "cannot compile `policy update` on `items` to PostgreSQL RLS SQL" BadUnrenderableTwoStateDb items :
+  id : String primary_key where 1 <= id.length <= 64 ||
+  ownerId : String where 1 <= ownerId.length <= 64 ||
+  policy read requires some(row.ownerId) == ctx.userId ||
+  policy update requires some(old.ownerId) == ctx.userId and customOpaqueCheck(row.id)
+
+/-! ## Phase A.2: Verifiable SQL Extensions (Multi-Column OrderBy, Case-Insensitive Search,
+    Distinct & Having, ForUpdate, LeftJoin & Multi-Table Joins, Batch InsertMany) -/
+
+database SqlExtDb:
+  local
+  table orgs:
+    id      : String primary_key immutable where 1 <= id.length <= 64
+    ownerId : String immutable where 1 <= ownerId.length <= 64
+    name    : String where 1 <= name.length <= 120
+    policy read, write requires some(row.ownerId) == ctx.userId
+
+  table coupons:
+    id      : String primary_key immutable where 1 <= id.length <= 64
+    ownerId : String immutable where 1 <= ownerId.length <= 64
+    code    : String where 1 <= code.length <= 64
+    pctOff  : Nat where pctOff <= 100
+    policy read, write requires some(row.ownerId) == ctx.userId
+
+  table orders:
+    id       : String primary_key immutable where 1 <= id.length <= 64
+    ownerId  : String immutable where 1 <= ownerId.length <= 64
+    orgId    : String references orgs(id)
+    couponId : String? references coupons(id)
+    title    : String where 1 <= title.length <= 120
+    price    : Nat
+    status   : String where status in ["open", "claimed", "done"]
+    policy read requires some(row.ownerId) == ctx.userId
+    policy insert requires some(row.ownerId) == ctx.userId and (any o in orgs: o.id == row.orgId and some(o.ownerId) == ctx.userId)
+    policy update requires some(row.ownerId) == ctx.userId
+    policy delete requires some(row.ownerId) == ctx.userId
+
+server stateless SqlExtApi:
+  use db : SqlExtDb
+
+  rpc insertOrgsBatch(rows: SqlExtDb.orgs[]) -> SqlExtDb.orgs[]!:
+    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
+    return await db.orgs.insertMany(rows)?
+
+  rpc insertCouponsOrIgnore(rows: SqlExtDb.coupons[]) -> SqlExtDb.coupons[]!:
+    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.code.length <= 64 and r.pctOff <= 100 and r.ownerId == uid
+    return await db.coupons.insertManyOrIgnore(rows, on = "id")?
+
+  rpc insertOrdersGuarded(rows: SqlExtDb.orders[]) -> SqlExtDb.orders[]!:
+    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.title.length <= 120 and r.status in ["open", "claimed", "done"] and r.ownerId == uid
+    return await db.orders.where(r => any o in orgs: o.id == r.orgId and o.ownerId == uid).insertMany(rows)?
+
+  rpc insertOrdersGuardedOrIgnore(rows: SqlExtDb.orders[]) -> SqlExtDb.orders[]!:
+    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.title.length <= 120 and r.status in ["open", "claimed", "done"] and r.ownerId == uid
+    return await db.orders.where(r => any o in orgs: o.id == r.orgId and o.ownerId == uid).insertManyOrIgnore(rows, on = "id")?
+
+  read_only rpc listMultiOrder() -> SqlExtDb.orders[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid).orderBy(["-price", "title"]).select()?
+
+  read_only rpc searchLowerEq(q: String) -> SqlExtDb.orders[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid and r.title.toLower() == q.toLower()).orderBy("id").select()?
+
+  read_only rpc searchUpperContains(q: String) -> SqlExtDb.orders[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid and r.title.toUpper().contains(q.toUpper())).orderBy("id").select()?
+
+  read_only rpc searchIlike(pat: String) -> SqlExtDb.orders[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid and r.title.ilike(pat)).orderBy("id").select()?
+
+  read_only rpc distinctOrgs() -> String[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid).columns("orgId").distinct().orderBy("orgId").select()?
+
+  read_only rpc countDistinctOrgStatus() -> Nat!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid).columns(["orgId", "status"]).distinct().count()?
+
+  read_only rpc countDistinctCoupons() -> Nat!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid).columns("couponId").distinct().count()?
+
+  read_only rpc activeOrgsHavingCount(minN: Nat) -> (String, Nat)[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid).groupBy("orgId").having(g => g.count >= minN).orderBy(["-count", "orgId"]).count()?
+
+  read_only rpc topOrgsHavingSum(minSum: Nat) -> (String, Nat)[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid).groupBy("orgId").having(g => g.sum >= minSum and g.orgId != "").orderBy(["-sum", "orgId"]).sum("price")?
+
+  read_only rpc ordersLeftJoinCoupons() -> (SqlExtDb.orders, SqlExtDb.coupons?)[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid).leftJoin(coupons, c => c.ownerId == uid).orderBy("id").select()?
+
+  read_only rpc ordersThreeTableJoin() -> (SqlExtDb.orders, SqlExtDb.orgs, SqlExtDb.coupons?)[]!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid).join(orgs, o => o.ownerId == uid).leftJoin(coupons, c => c.ownerId == uid, from = "orders").orderBy("id").select()?
+
+  read_only rpc topOrderThreeTable() -> (SqlExtDb.orders, SqlExtDb.orgs, SqlExtDb.coupons?)?!:
+    requires auth
+    return await db.orders.where(r => r.ownerId == uid).join(orgs, o => o.ownerId == uid).leftJoin(coupons, c => c.ownerId == uid, from = "orders").orderBy(["-price", "id"]).findOne()?
+
+  rpc claimNextOpenOrder() -> SqlExtDb.orders?!:
+    requires auth
+    db.transaction:
+      let next? = await db.orders.where(r => r.ownerId == uid and r.status == "open").orderBy("id").forUpdate(skipLocked = true).findOne()?
+      if let some(ord) = next?:
+        return await db.orders.where(r => r.ownerId == uid and r.id == ord.id).updateOne({ status = "claimed" })?
+      return none
+
+  rpc lockOrderNowait(orderId: String) -> SqlExtDb.orders?!:
+    requires auth
+    db.transaction:
+      return await db.orders.where(r => r.ownerId == uid and r.id == orderId).forUpdate(nowait = true).findOne()?
+
+  example sqlExtInMemEval:
+    with user "alice"
+    with db db.orgs = [{ id = "org1", ownerId = "alice", name = "Acme" }, { id = "org2", ownerId = "alice", name = "Beta" }]
+    with db db.coupons = [{ id = "c1", ownerId = "alice", code = "SAVE10", pctOff = 10 }]
+    with db db.orders = [
+      { id = "o1", ownerId = "alice", orgId = "org1", couponId = some("c1"), title = "Alpha Book", price = 200, status = "open" },
+      { id = "o2", ownerId = "alice", orgId = "org1", couponId = none, title = "Zeta Book", price = 200, status = "open" },
+      { id = "o3", ownerId = "alice", orgId = "org2", couponId = none, title = "beta guide", price = 100, status = "done" }
+    ]
+    call listMultiOrder()
+    expect ok([
+      { id = "o1", ownerId = "alice", orgId = "org1", couponId = some("c1"), title = "Alpha Book", price = 200, status = "open" },
+      { id = "o2", ownerId = "alice", orgId = "org1", couponId = none, title = "Zeta Book", price = 200, status = "open" },
+      { id = "o3", ownerId = "alice", orgId = "org2", couponId = none, title = "beta guide", price = 100, status = "done" }
+    ])
+    call searchIlike("%BETA%")
+    expect ok([{ id = "o3", ownerId = "alice", orgId = "org2", couponId = none, title = "beta guide", price = 100, status = "done" }])
+    call distinctOrgs()
+    expect ok(["org1", "org2"])
+    call countDistinctOrgStatus()
+    expect ok(2)
+    call countDistinctCoupons()
+    expect ok(1)
+    call activeOrgsHavingCount(2)
+    expect ok([("org1", 2)])
+    call topOrgsHavingSum(300)
+    expect ok([("org1", 400)])
+    call claimNextOpenOrder()
+    expect ok(some({ id = "o1", ownerId = "alice", orgId = "org1", couponId = some("c1"), title = "Alpha Book", price = 200, status = "claimed" }))
+
+-- Phase A.2 compile-time negative tests
+bad_db_auth "can only be used inside a `db.transaction:` block" SqlExtDb badForUpdateOutsideTx() -> SqlExtDb.orders?! :
+  return await db.orders.where(r => r.ownerId == uid).forUpdate().findOne()?
+bad_db_auth "cannot be combined with `.distinct()`" SqlExtDb badDistinctForUpdate() -> SqlExtDb.orders[]! :
+  db.transaction:
+    return await db.orders.where(r => r.ownerId == uid).distinct().forUpdate().select()?
+bad_db_auth "requires `.columns(...)` to specify the distinct column(s)" SqlExtDb badDistinctCountNoCols() -> Nat! :
+  return await db.orders.where(r => r.ownerId == uid).distinct().count()?
+bad_db_auth "omitted policies default to deny" DefaultDenyDb badDistinctCountUnderCountPolicy() -> Nat! :
+  return await db.narrow.where(r => r.ownerId == uid).columns("ownerId").distinct().count()?
+bad_db_auth "cannot reference `g.price`" SqlExtDb badHavingUngroupedCol() -> (String, Nat)[]! :
+  return await db.orders.where(r => r.ownerId == uid).groupBy("orgId").having(g => g.price >= 10).count()?
+bad_db_auth "read policy `SqlExtDb.coupons.read` (joined table)" SqlExtDb badLeftJoinUnauthRight() -> (SqlExtDb.orders, SqlExtDb.coupons?)[]! :
+  return await db.orders.where(r => r.ownerId == uid).leftJoin(coupons).select()?
+bad_db_auth "table constraint `SqlExtDb.orgs.RowInv` failed" SqlExtDb badInsertManyUnprovedInv(rows: SqlExtDb.orgs[]) -> SqlExtDb.orgs[]! :
+  return await db.orgs.insertMany(rows)?
+bad_db_auth "insert policy `SqlExtDb.orgs.insert` failed" SqlExtDb badInsertManyUnprovedPolicy(rows: SqlExtDb.orgs[]) -> SqlExtDb.orgs[]! || all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 :
+  return await db.orgs.insertMany(rows)?
 
 end DbChecks

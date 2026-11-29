@@ -46,7 +46,7 @@ Lean app: schemas, routers, components, and optional external/database/server/fu
            • In-memory SSR via App.ssrRenderNativeBytes
            • /_qed/rpc/<Server>/<fn> binary Protobuf RPCs
            • /_qed/ws/<Server> multiplexed RFC 6455 WebSockets
-           • Embedded SQLite, PostgreSQL v3 wire protocol, and HTTP SQL
+           • PostgreSQL v3 wire protocol with SCRAM-SHA-256 auth and auto-managed local Postgres 17
 ```
 
 ### Browser rendering & DOM updates
@@ -61,10 +61,10 @@ are proved equivalent to fresh `Html.render`.
 ### Native server & in-memory SSR
 
 For both standalone `component` apps and `fullstack` apps, `qed build` compiles the client to
-`app.mjs` and links the server through Lean's C backend with the Rust I/O, TLS, and SQLite shim
+`app.mjs` and links the server through Lean's C backend with the Rust I/O and TLS shim
 in [`rust/qed_server/`](../rust/qed_server) into `dist/server`. HTTP/1.1 parsing and formatting,
 static path and MIME policy, CSRF/CSWSH origin checks, SSRF IP CIDR policy, RFC 6455 WebSocket
-framing, PostgreSQL v3 wire protocol, HTTP SQL codecs, and GCP RS256 OAuth2 all execute in total,
+framing, PostgreSQL v3 wire protocol, and GCP RS256 OAuth2 all execute in total,
 verified Lean in `Qed/Server/`. Worker threads run an `SO_REUSEPORT` + `epoll`/`kqueue` socket
 loop, share state through an `RwLock` `StateBox`, call `external` APIs over an outbound
 keep-alive `rustls` pool, serve binary Protobuf RPCs and multiplexed WebSockets, and execute SSR
@@ -124,9 +124,8 @@ Qed relies on:
 
 - Lean 4's kernel, macro and elaboration hygiene, compiler IR generator, and C backend.
 - Pretty-printing the typed JS AST to `.mjs` text in [`Js/Backend.lean`](../Js/Backend.lean).
-- The hand-written JS runtime in [`runtime/`](../runtime) and the native Rust I/O, crypto, and
-  SQLite shim in [`rust/qed_server/`](../rust/qed_server) and [`Qed/Server/Prim.lean`](../Qed/Server/Prim.lean).
-- Browser DOM and Web APIs, `rustls`/`ring`/`rusqlite`, and the OS kernel.
+- The hand-written JS runtime in [`runtime/`](../runtime) and the native Rust I/O and crypto shim in [`rust/qed_server/`](../rust/qed_server) and [`Qed/Server/Prim.lean`](../Qed/Server/Prim.lean).
+- Browser DOM and Web APIs, `rustls`/`ring`, PostgreSQL, and the OS kernel.
 
 Because real browsers, network I/O, and memory allocation sit outside pure Lean models, Qed pairs
 compile-time proofs with native end-to-end integration test suites.
@@ -160,7 +159,7 @@ alongside `dist/server`.
 
 - [`QedTests/Native/CliScaffold.lean`](../QedTests/Native/CliScaffold.lean): `qed new`, production builds with content-hashed assets, native SSR and `qed serve` traversal guards, and kernel/extern verification gates.
 - [`QedTests/Native/FullstackRpc.lean`](../QedTests/Native/FullstackRpc.lean): native Rust/Lean server RFC 9112 framing, concurrent handler pool, auth/expiring tokens/rotation, RS256 OAuth2 and TLS/HTTP external calls, SSR, and `/_qed/rpc/...` binary Protobuf RPCs.
-- [`QedTests/Native/Database.lean`](../QedTests/Native/Database.lean): multi-transport database integration tests running the same compiled server binary against embedded SQLite with restart durability, HTTP SQL, and PostgreSQL v3 wire protocol with SCRAM-SHA-256 auth, plus RLS isolation and client leak checks.
+- [`QedTests/Native/Database.lean`](../QedTests/Native/Database.lean): end-to-end PostgreSQL 17 integration tests running compiled server binaries and direct DB suites with SCRAM-SHA-256 auth, restart durability, `FORCE ROW LEVEL SECURITY` isolation, migrations, encrypted columns, and client leak checks.
 - [`QedTests/Native/WebSocket.lean`](../QedTests/Native/WebSocket.lean): RFC 6455 multiplexed server channels, CSWSH origin enforcement, cross-worker broadcasts, and transactional `emit` rollback.
 - Pipeline benchmarks live in [`Bench/`](../Bench) via `lake exe bench`.
 
@@ -177,7 +176,7 @@ alongside `dist/server`.
 | [`Qed/Json.lean`](../Qed/Json.lean) · [`Qed/Proto.lean`](../Qed/Proto.lean) | Total JSON and binary Protocol Buffers parsers and encoders under `Qed/Json/` and `Qed/Proto/` with `LawfulJson` and `LawfulProto` proofs. |
 | [`Qed/Date.lean`](../Qed/Date.lean) · [`Qed/Router.lean`](../Qed/Router.lean) · [`Qed/Schema.lean`](../Qed/Schema.lean) | Date utilities, `router` macro + `Router.round_trip`, and `schema` macro under `Qed/Schema/` generating `Field`, `Draft`, `formView`, `canSubmit_iff`, and JSON/Proto codecs. |
 | [`Qed/Component.lean`](../Qed/Component.lean) · [`Qed/Invariant.lean`](../Qed/Invariant.lean) | `component` macro under `Qed/Component/`, and automated state, `for_each`, and view/styling invariant provers under `Qed/Invariant/`. |
-| [`Qed/Server.lean`](../Qed/Server.lean) · [`Qed/Server/Db/`](../Qed/Server/Db) · [`rust/qed_server/`](../rust/qed_server) | `external`, `database`, `server`, and `fullstack` DSLs, invariant provers, HTTP/1.1 + WS + PostgreSQL/HTTP SQL stack in `Qed/Server/`, and the Rust `epoll`/`kqueue` + `rustls` + `rusqlite` + `openat2` shim. |
+| [`Qed/Server.lean`](../Qed/Server.lean) · [`Qed/Server/Db/`](../Qed/Server/Db) · [`rust/qed_server/`](../rust/qed_server) | `external`, `database`, `server`, and `fullstack` DSLs, invariant provers, HTTP/1.1 + WS + PostgreSQL v3 stack in `Qed/Server/`, and the Rust `epoll`/`kqueue` + `rustls` + `openat2` shim. |
 | [`Js/Backend.lean`](../Js/Backend.lean) · [`Js/VerifyEnv.lean`](../Js/VerifyEnv.lean) · [`Js/Proofs.lean`](../Js/Proofs.lean) · [`Js/Main.lean`](../Js/Main.lean) | Total Lean IR → typed JS AST compiler, `qedjs` CLI, kernel/client-leak gates, and lowering soundness proofs. |
 | [`Cli.lean`](../Cli.lean) | `qed` CLI under `Cli/`: `dev`, `build`, `start`, `preview`, `test`, `check`, `clean`, `new`, `doctor`. |
 | [`runtime/`](../runtime) | Browser runtime ES modules: `qed_rt.mjs`, `qed_dom.mjs`, `qed_host.mjs`. |

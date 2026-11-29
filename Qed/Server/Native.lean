@@ -268,56 +268,46 @@ private def requireSecretEnv (envVar : String) : IO (Except ApiError String) := 
       | .ok saJson => bearer <$> ((·.mapError fun e => ApiError.internal s!"GCP OAuth2 token exchange failed: {e}") <$> fetchGcpBearerToken gcpCache? saJson scope (ssrfGuard := ssrfGuard))
   | .gcpMetadata audience? => bearer <$> ((·.mapError fun e => ApiError.internal s!"GCP metadata token fetch failed: {e}") <$> fetchGcpMetadataToken gcpCache? audience?)
 
-inductive ResolvedDbTransport where
-  | sqlite (path : String) | postgres (url : String) (ssrfGuard : Bool := false) | httpSql (url : String) (bearer? : Option String)
-  | d1 (accountId dbId token : String) | turso (url token : String)
-private def stripSqliteScheme (u : String) : String :=
-  match [("sqlite://", 9), ("sqlite:", 7), ("file:", 5)].find? fun (p, _) => u.startsWith p with | some (_, n) => String.ofList (u.toList.drop n) | none => u
-private def classifyDbUrl (raw : String) (tok? : Option String) : Except String ResolvedDbTransport :=
+structure ResolvedDbTransport where
+  url       : String
+  ssrfGuard : Bool := false
+deriving Inhabited
+
+private def classifyDbUrl (raw : String) : Except String ResolvedDbTransport :=
   let t := trimWs raw
-  if t.startsWith "postgres://" || t.startsWith "postgresql://" then .ok (.postgres t false)
-  else if t.startsWith "sqlite:" || t.startsWith "file:" || t == ":memory:" || t.endsWith ".db" || t.endsWith ".sqlite" || t.endsWith ".sqlite3" then .ok (.sqlite (stripSqliteScheme t))
-  else if t.startsWith "http://" || t.startsWith "https://" then .ok (.httpSql t tok?)
-  else .error s!"unrecognized database URL scheme: `{t}` (expected postgres://, sqlite://, or https://)"
+  if t.startsWith "postgres://" || t.startsWith "postgresql://" then .ok { url := t }
+  else .error s!"unrecognized database URL scheme: `{t}` (expected postgres:// or postgresql://)"
 @[noinline] private def reqEnvE (envVar label : String) (default? : Option String := none) : ExceptT String IO String := do
   match ← liftIO (resolveEnvWithDefault envVar default?) with | some v => return v | none => throw s!"missing {label} `{envVar}`"
 @[noinline] private def resolveDbEndpoint (ep : Db.DbEndpoint) : IO (Except String ResolvedDbTransport) := ExceptT.run do
   match ep with
-  | .urlEnv v => liftP (classifyDbUrl (← reqEnvE v "database URL environment variable") (← liftIO (loadNonEmptyEnv (v ++ "_TOKEN"))))
-  | .postgresEnv v => return .postgres (← reqEnvE v "PostgreSQL URL environment variable") false
-  | .postgresUrl u g => return .postgres (trimWs u) g
-  | .sqlitePath p => return .sqlite (stripSqliteScheme p)
-  | .sqliteEnv v d? => return .sqlite (stripSqliteScheme (← reqEnvE v "SQLite path environment variable" d?))
-  | .cloudflareD1 aE aD dE dD tS => return .d1 (← reqEnvE aE "Cloudflare account env" aD) (← reqEnvE dE "Cloudflare D1 database env" dD) (← reqEnvE tS "Cloudflare D1 token secret")
-  | .turso uE tS => return .turso (← reqEnvE uE "Turso URL env") (← reqEnvE tS "Turso token secret")
-  | .httpSql uE tS? => return .httpSql (← reqEnvE uE "HTTP SQL URL env") (← liftIO (tS?.bindM loadNonEmptyEnv))
-  | .managedPostgres dbName _ => return .postgres (← reqEnvE (Qed.Cloud.managedPostgresSecretVar dbName) "managed PostgreSQL secret") false
+  | .urlEnv v => liftP (classifyDbUrl (← reqEnvE v "database URL environment variable"))
+  | .postgresEnv v => return { url := ← reqEnvE v "PostgreSQL URL environment variable" }
+  | .postgresUrl u g => return { url := trimWs u, ssrfGuard := g }
+  | .localPostgres dbName => return { url := ← liftE (Db.PgWire.LocalPg.resolveLocalUrl dbName) }
+  | .managedPostgres dbName _ => return { url := ← reqEnvE (Qed.Cloud.managedPostgresSecretVar dbName) "managed PostgreSQL secret" }
 private def isExplicitEnvEndpointSet : Db.DbEndpoint → IO Bool
-  | .urlEnv v | .postgresEnv v | .sqliteEnv v _ | .turso v _ | .httpSql v _ => (·.isSome) <$> loadNonEmptyEnv v
-  | .cloudflareD1 aE _ dE _ tS => [aE, dE, tS].allM fun k => (·.isSome) <$> loadNonEmptyEnv k
+  | .urlEnv v | .postgresEnv v => (·.isSome) <$> loadNonEmptyEnv v
   | .managedPostgres dbName _ => (·.isSome) <$> loadNonEmptyEnv (Qed.Cloud.managedPostgresSecretVar dbName)
-  | .postgresUrl _ _ | .sqlitePath _ => pure false
+  | .postgresUrl _ _ | .localPostgres _ => pure false
 private def canonicalPgHost (h : String) : String :=
   let lo := h.toLower
   if lo == "localhost" || lo == "::1" || lo == "[::1]" then "127.0.0.1" else lo
 
-private def canonicalTransportKey : ResolvedDbTransport → Option String
-  | .postgres url _ =>
-      match Db.PgWire.parsePgUrl url with
-      | .ok p => some s!"pg:{canonicalPgHost p.host}:{p.port}/{p.database}"
-      | .error _ => some s!"pgraw:{trimWs url}"
-  | .sqlite path => some s!"sqlite:{trimWs path}"
-  | _ => none
+private def canonicalTransportKey (tr : ResolvedDbTransport) : String :=
+  match Db.PgWire.parsePgUrl tr.url with
+  | .ok p => s!"pg:{canonicalPgHost p.host}:{p.port}/{p.database}"
+  | .error _ => s!"pgraw:{trimWs tr.url}"
 
 initialize appDbRegistry : IO.Ref (Std.HashSet String) ← IO.mkRef {}
 
 private def checkOrRegisterAppDb (isDynamicExternal : Bool) (tr : ResolvedDbTransport) : IO (Except ApiError ResolvedDbTransport) := do
-  if let some k := canonicalTransportKey tr then
-    if isDynamicExternal then
-      if (← appDbRegistry.get).contains k then
-        return .error (ApiError.forbidden "dynamic read-only database handle cannot target an application-owned database")
-    else
-      appDbRegistry.modify (·.insert k)
+  let k := canonicalTransportKey tr
+  if isDynamicExternal then
+    if (← appDbRegistry.get).contains k then
+      return .error (ApiError.forbidden "dynamic read-only database handle cannot target an application-owned database")
+  else
+    appDbRegistry.modify (·.insert k)
   return .ok tr
 
 def resolveDbConfigCore (rawDeployEnv? : Option String) (onCloudRun : Bool) (cfg : Db.DbConfig) : IO (Except ApiError ResolvedDbTransport) := do
@@ -369,78 +359,26 @@ private def resolveDbConfig (cfg : Db.DbConfig) (cache? : Option DbResolveCache 
 private def withResolvedDb {α : Type} (cfg : Db.DbConfig) (cache? : Option DbResolveCache) (f : ResolvedDbTransport → IO (Except ApiError α)) : IO (Except ApiError α) := do
   match ← resolveDbConfig cfg cache? with | .error e => return .error e | .ok tr => f tr
 
-private def execHttpSqlRaw (url : String) (bearer? : Option String) (body : ByteArray) : IO (Except ApiError String) := do
-  match ← execHttpCall "POST" url (mkBearerHeaders (bearer?.map sanitizeHeader) (some "application/json") #[("Accept", "application/json")]) body false with
-  | .error e => return .error (ApiError.internal s!"HTTP SQL transport error: {e}")
-  | .ok (st, respBody, _) => let txt := (String.fromUTF8? respBody).getD ""; return if 200 ≤ st && st < 300 then .ok txt else .error (ApiError.internal s!"HTTP SQL error {st}: {txt}")
-private def httpTransportSpec (tr : ResolvedDbTransport) (sql : String) (params : Array Db.SqlVal) (d1Cols : List String) :
-    Option (String × Option String × ByteArray × String × (String → Except String Db.DbResult)) :=
-  match tr with
-  | .httpSql url bearer? => some (url, bearer?, Db.HttpSql.encodeGenericQueryBody sql params .sqlite, "HTTP SQL result decode failed", Db.decodeTaggedResultJson)
-  | .d1 acc db tok => some (s!"https://api.cloudflare.com/client/v4/accounts/{Qed.encodeSeg acc}/d1/database/{Qed.encodeSeg db}/query", some tok, Db.HttpSql.encodeD1QueryBody sql params, "Cloudflare D1 result decode failed", (Db.HttpSql.decodeD1Response · d1Cols))
-  | .turso baseUrl tok => some (stripTrailingSlashes baseUrl ++ "/v2/pipeline", some tok, Db.HttpSql.encodeTursoPipelineBody sql params, "Turso result decode failed", Db.HttpSql.decodeTursoResponse)
-  | _ => none
-private def execRawOnTransport (tr : ResolvedDbTransport) (sqlSqlite sqlPg : String) (params : Array Db.SqlVal)
-    (d1Cols : List String) (sqlHttp? : Option String := none) (decodeErrPrefix? : Option String := none) : IO (Except ApiError Db.DbResult) := do
-  match tr with
-  | .sqlite path => mapApi (Prim.sqliteExec path sqlSqlite params)
-  | .postgres url ssrfGuard => mapApi (Db.PgWire.execParameterized url sqlPg params ssrfGuard)
-  | _ =>
-      let some (url, bearer?, body, defPfx, dec) := httpTransportSpec tr (sqlHttp?.getD sqlSqlite) params d1Cols
-        | return .error (ApiError.internal "unexpected non-HTTP SQL transport")
-      return (← execHttpSqlRaw url bearer? body).bind fun raw => (dec raw).mapError fun e => ApiError.internal s!"{decodeErrPrefix?.getD defPfx}: {e}"
-private def execDdlOnTransport (tr : ResolvedDbTransport) (sqliteStmts : List String) (pgDdl : String) : IO (Except ApiError Unit) := do
-  match tr with
-  | .sqlite path => mapApi (Prim.sqliteDdl path (String.intercalate ";\n" sqliteStmts))
-  | .postgres url ssrfGuard => mapApi (Db.PgWire.execDdl url pgDdl ssrfGuard)
-  | _ => runListExcept (fun stmt => do
-      let some (url, bearer?, body, _, _) := httpTransportSpec tr stmt #[] [] | return .error (ApiError.internal "unexpected non-HTTP SQL transport")
-      (·.map fun _ => ()) <$> execHttpSqlRaw url bearer? body) sqliteStmts
-
-private def introspectTable (runQ : String → IO (Except String Db.DbResult)) (colSql idxSql : String) (colIdx : Nat) (ignoreIdxErr : Bool) : IO (Except String (Bool × List String × List String)) := do
-  let getCol (r : Db.DbRow) := match r[colIdx]? with | some (.text s) => some s | _ => none
-  match ← runQ colSql with
+private def introspectPgTable (url : String) (ssrfGuard : Bool) (tblName : String) : IO (Except String (Bool × List String × List String)) := do
+  let getCol (r : Db.DbRow) := match r[0]? with | some (Db.SqlVal.text s) => some s | _ => none
+  match ← Db.PgWire.execParameterized url
+      "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1"
+      #[.text tblName] ssrfGuard with
   | .error e => return .error e
   | .ok colRes =>
       if colRes.rows.isEmpty then return .ok (false, [], [])
-      match ← runQ idxSql with
+      match ← Db.PgWire.execParameterized url
+          "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1"
+          #[.text tblName] ssrfGuard with
       | .ok r => return .ok (true, colRes.rows.toList.filterMap getCol, r.rows.toList.filterMap getCol)
-      | .error e => return if ignoreIdxErr then .ok (true, colRes.rows.toList.filterMap getCol, []) else .error e
-private def applyMigrationSteps (dialect : Db.SqlDialect) (steps : List Db.MigrationStep) (runDdl : String → IO (Except String Unit)) : IO (Except ApiError (List Db.MigrationStep)) := do
+      | .error e => return .error e
+
+private def applyMigrationSteps (steps : List Db.MigrationStep) (runDdl : String → IO (Except String Unit)) : IO (Except ApiError (List Db.MigrationStep)) := do
   match Db.verifyMigrationSafe steps with
   | .error e => return .error (ApiError.internal e)
   | .ok () =>
-      let ddl := Db.renderMigrationDdl dialect steps
+      let ddl := Db.renderMigrationDdl steps
       if ddl.isEmpty then return .ok steps else (·.map fun _ => steps) <$> mapApi (runDdl ddl)
-
-@[noinline] def migrateDatabase (cfg : Db.DbConfig) : IO (Except ApiError (List Db.MigrationStep)) := do
-  if cfg.tables.isEmpty then return .ok []
-  withResolvedDb cfg none fun tr => do
-    let introspectAll (runTbl : Db.TableSchema → IO (Except String (Bool × List String × List String))) : IO (Except String (List Db.MigrationStep)) :=
-      cfg.tables.foldlM (init := .ok []) fun acc tbl => match acc with
-        | .error e => pure (.error e) | .ok steps => (·.map fun (ex, cols, idxs) => steps ++ Db.diffTableSchema cols idxs tbl ex) <$> runTbl tbl
-    let (dialect, steps) ← match tr with
-      | .sqlite path =>
-          match ← introspectAll fun tbl => introspectTable (Prim.sqliteExec path · #[]) ("PRAGMA table_info(" ++ tbl.name.quoteIdent ++ ")") ("PRAGMA index_list(" ++ tbl.name.quoteIdent ++ ")") 1 false with
-          | .error e => return .error (ApiError.internal s!"sqlite introspection failed: {e}")
-          | .ok allSteps => match ← applyMigrationSteps .sqlite allSteps (Prim.sqliteDdl path) with | .ok s => pure (.sqlite, s) | .error e => return .error e
-      | .postgres url ssrfGuard =>
-          let res ← match ← introspectAll fun tbl => introspectTable (Db.PgWire.execParameterized url · #[.text tbl.name.raw] ssrfGuard)
-              "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1"
-              "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1" 0 true with
-            | .ok allSteps => applyMigrationSteps .postgres allSteps (Db.PgWire.execDdl url · ssrfGuard)
-            | .error _ => (·.map fun _ => cfg.tables.map .createTable) <$> mapApi (Db.PgWire.execDdl url (Db.renderDatabaseDdl .postgres cfg.tables) ssrfGuard)
-          match res with | .ok s => pure (.postgres, s) | .error e => return .error e
-      | _ => match ← execDdlOnTransport tr (cfg.tables.flatMap (·.renderDdlStatements .sqlite)) "" with | .ok () => pure (.sqlite, cfg.tables.map .createTable) | .error e => return .error e
-    if let .error e ← runListExcept (fun q => do
-        let (sql, params) := q.compile dialect; let (sq, pg) := match dialect with | .postgres => ("", sql) | .sqlite => (sql, "")
-        (·.map fun _ => ()) <$> execRawOnTransport tr sq pg params []) cfg.backfills then return .error e
-    if let .postgres url ssrfGuard := tr then
-      let chkDdl := Db.renderDatabaseCheckDdl cfg.tables
-      if !chkDdl.isEmpty then if let .error e ← mapApi (Db.PgWire.execDdl url chkDdl ssrfGuard) then return .error e
-      let rlsDdl := Db.renderDatabaseRlsDdl cfg.tables
-      if !rlsDdl.isEmpty then if let .error e ← mapApi (Db.PgWire.execDdl url rlsDdl ssrfGuard) then return .error e
-    return .ok steps
 
 initialize pgTxBox : IO.Ref (UInt64 × Std.HashMap UInt64 Db.PgWire.PgConn) ← IO.mkRef (1, {})
 private def popPgTx (txId : UInt64) : IO (Option Db.PgWire.PgConn) :=
@@ -449,9 +387,6 @@ private def putPgTx (txId : UInt64) (c : Db.PgWire.PgConn) : IO Unit := pgTxBox.
 private def withPgTx {α : Type} (txId : UInt64) (f : Db.PgWire.PgConn → IO (Except ApiError α)) : IO (Except ApiError α) := do
   let some conn ← popPgTx txId | return .error (ApiError.internal "unknown or closed PostgreSQL transaction")
   f conn
-private def withTxTransport {α : Type} (dbCache? : Option DbResolveCache) (cfg : Db.DbConfig)
-    (onSqlite : String → IO (Except ApiError α)) (onPg : String → Bool → IO (Except ApiError α)) : IO (Except ApiError α) :=
-  withResolvedDb cfg dbCache? fun | .sqlite p => onSqlite p | .postgres u g => onPg u g | _ => pure (.error (ApiError.internal "multi-statement transactions require SQLite or PostgreSQL transport"))
 private def execPgTagAndRelease (conn : Db.PgWire.PgConn) (cmd : String) : IO (Except String String) := do
   let (res, conn') ← Db.PgWire.execSimpleOnConnTag conn cmd
   match res with | .ok (tag, cFinal) => Db.PgWire.releaseConn cFinal; return .ok tag | .error e => Db.PgWire.releaseConn { conn' with healthy := false }; return .error e
@@ -461,6 +396,61 @@ private def finishPgTx (conn : Db.PgWire.PgConn) (cmd : String) : IO (Except Api
   match ← execPgTagAndRelease conn cmd with
   | .ok tag => return if cmd == "COMMIT" && !tag.isEmpty && tag != "COMMIT" then .error (ApiError.internal s!"postgres COMMIT was rolled back by server (tag `{tag}`, aborted transaction 25P02)") else .ok ()
   | .error e => return .error (ApiError.internal s!"postgres {cmd} failed: {e}")
+
+/-- Run compile-time verified `backfill` updates inside a single atomic transaction,
+    temporarily disabling RLS on the targeted table(s) under `ACCESS EXCLUSIVE` lock
+    and re-enabling before `COMMIT` (automatically rolled back on any failure). -/
+private def runPgBackfills (url : String) (ssrfGuard : Bool) (backfills : List Db.SqlQuery) : IO (Except ApiError Unit) := do
+  if backfills.isEmpty then return .ok ()
+  let pgCfg ← match Db.PgWire.parsePgUrl url with | .ok c => pure c | .error e => return .error (ApiError.internal e)
+  let (conn, _) ← match ← Db.PgWire.acquireConn { pgCfg with ssrfGuard } with | .ok c => pure c | .error e => return .error (ApiError.internal e)
+  let abort (c : Db.PgWire.PgConn) (msg : String) : IO (Except ApiError Unit) := do
+    discard <| execPgTagAndRelease c "ROLLBACK"
+    return .error (ApiError.internal msg)
+  let (bRes, c1) ← Db.PgWire.execSimpleOnConn conn "BEGIN"
+  let cBegun ← match bRes with
+    | .ok c => pure c
+    | .error e => Db.PgWire.releaseConn { c1 with healthy := false }; return .error (ApiError.internal s!"backfill BEGIN failed: {e}")
+  let tbls := backfills.filterMap fun | .update tbl _ _ _ => some tbl | _ => none
+  let disableDdl := String.intercalate "; " (tbls.map fun t => s!"ALTER TABLE {t.quoteIdent} DISABLE ROW LEVEL SECURITY; ALTER TABLE {t.quoteIdent} DISABLE TRIGGER USER")
+  let cDis ← if disableDdl.isEmpty then pure cBegun else
+    match ← Db.PgWire.execSimpleOnConn cBegun disableDdl with
+    | (.ok c, _) => pure c
+    | (.error e, cErr) => return ← abort cErr s!"backfill DISABLE RLS failed: {e}"
+  let rec runEach (c : Db.PgWire.PgConn) : List Db.SqlQuery → IO (Except (String × Db.PgWire.PgConn) Db.PgWire.PgConn)
+    | [] => pure (.ok c)
+    | q :: qs => do
+        let (sql, params) := q.compile
+        let (res, c') ← Db.PgWire.execOnConn c sql params
+        match res with
+        | .ok (_, cNext) => runEach cNext qs
+        | .error e => pure (.error (s!"backfill failed: {e}", c'))
+  match ← runEach cDis backfills with
+  | .error (msg, cErr) => abort cErr msg
+  | .ok cAfter =>
+      let enableDdl := String.intercalate "; " (tbls.map fun t => s!"ALTER TABLE {t.quoteIdent} ENABLE TRIGGER USER; ALTER TABLE {t.quoteIdent} ENABLE ROW LEVEL SECURITY")
+      let cEn ← if enableDdl.isEmpty then pure cAfter else
+        match ← Db.PgWire.execSimpleOnConn cAfter enableDdl with
+        | (.ok c, _) => pure c
+        | (.error e, cErr) => return ← abort cErr s!"backfill ENABLE RLS failed: {e}"
+      finishPgTx cEn "COMMIT"
+
+@[noinline] def migrateDatabase (cfg : Db.DbConfig) : IO (Except ApiError (List Db.MigrationStep)) := do
+  if cfg.tables.isEmpty then return .ok []
+  withResolvedDb cfg none fun tr => do
+    let allSteps ← match ← cfg.tables.foldlM (init := (Except.ok [] : Except String (List Db.MigrationStep))) fun acc tbl => match acc with
+        | .error e => pure (.error e)
+        | .ok steps => (·.map fun (ex, cols, idxs) => steps ++ Db.diffTableSchema cols idxs tbl ex) <$> introspectPgTable tr.url tr.ssrfGuard tbl.name.raw with
+      | .error e => return .error (ApiError.internal s!"postgres introspection failed: {e}")
+      | .ok s => pure s
+    let steps ← match ← applyMigrationSteps allSteps (Db.PgWire.execDdl tr.url · tr.ssrfGuard) with
+      | .ok s => pure s | .error e => return .error e
+    if let .error e ← runPgBackfills tr.url tr.ssrfGuard cfg.backfills then return .error e
+    let chkDdl := Db.renderDatabaseCheckDdl cfg.tables
+    if !chkDdl.isEmpty then if let .error e ← mapApi (Db.PgWire.execDdl tr.url chkDdl tr.ssrfGuard) then return .error e
+    let rlsDdl := Db.renderDatabaseRlsDdl cfg.tables
+    if !rlsDdl.isEmpty then if let .error e ← mapApi (Db.PgWire.execDdl tr.url rlsDdl tr.ssrfGuard) then return .error e
+    return .ok steps
 
 private def runAead (op : ByteArray → ByteArray → ByteArray → IO (Except String ByteArray)) (keyEnv : String) (fallback? : Option String) (aad data : ByteArray) : IO (Except ApiError ByteArray) := do
   match ← resolveEnvWithDefault keyEnv (fallback?.bind fun s => if s.isEmpty then none else some s) with
@@ -483,8 +473,8 @@ private def runAead (op : ByteArray → ByteArray → ByteArray → IO (Except S
   match res with
   | .error e => Db.PgWire.releaseConn { conn' with healthy := false }; return .error s!"postgres BEGIN failed: {e}"
   | .ok cBegun =>
-      let (uid, ptag) := auth.rlsSessionPair
-      let (sRes, c2) ← Db.PgWire.setSessionRlsOnConn cBegun uid ptag
+      let (uid, ptag, claimsJson) := auth.rlsSessionTriple
+      let (sRes, c2) ← Db.PgWire.setSessionRlsOnConn cBegun uid ptag claimsJson
       match sRes with
       | .error e =>
           let (_, cRb) ← Db.PgWire.execSimpleOnConn c2 "ROLLBACK"
@@ -504,29 +494,22 @@ private def runNativeIo {α : Type} (act : IO α) : IO (Except ApiError α) :=
     (dbCache? : Option DbResolveCache := none) (ssrfGuard : Bool := true) : MonadServer IO where
   exec
     | .httpCall req => execNativeHttp gcpCache? ssrfGuard req
-    | .dbExec cfg q auth => withResolvedDb cfg dbCache? fun
-        | .postgres url pgSsrf =>
-            let (sqlPg, pPg) := q.compile .postgres
-            if cfg.isDynamicExternal then
-              mapApi (Db.PgWire.execParameterized url sqlPg pPg pgSsrf)
-            else
-              let (uid, ptag) := auth.rlsSessionPair
-              mapApi (Db.PgWire.execParameterizedWithSession url sqlPg pPg uid ptag pgSsrf)
-        | tr => let (sqlSq, pSq) := q.compile .sqlite; execRawOnTransport tr sqlSq "" pSq (Db.HttpSql.queryExpectedCols q)
+    | .dbExec cfg q auth => withResolvedDb cfg dbCache? fun tr =>
+        let (sqlPg, pPg) := q.compile
+        if cfg.isDynamicExternal then
+          mapApi (Db.PgWire.execParameterized tr.url sqlPg pPg tr.ssrfGuard)
+        else
+          let (uid, ptag, claimsJson) := auth.rlsSessionTriple
+          mapApi (Db.PgWire.execParameterizedWithSession tr.url sqlPg pPg uid ptag tr.ssrfGuard claimsJson)
     | .dbExecDdl cfg => (·.map fun _ => ()) <$> migrateDatabase cfg
-    | .dbTxBegin cfg auth => withTxTransport dbCache? cfg (mapApi ∘ Prim.sqliteTxBegin) (fun u g => execPgTxBegin u g auth)
-    | .dbTxExec cfg tid q => withTxTransport dbCache? cfg
-        (fun _ => let (s, p) := q.compile .sqlite; mapApi (Prim.sqliteTxExec tid s p))
-        (fun _ _ => withPgTx tid fun conn => do
-          let (s, p) := q.compile .postgres; let (res, conn') ← Db.PgWire.execOnConn conn s p
-          match res with
-          | .ok (dbRes, cNext) => putPgTx tid cNext; return .ok dbRes
-          | .error e => (if conn'.healthy then putPgTx tid conn' else Db.PgWire.releaseConn conn'); return .error (ApiError.internal e))
-    | .dbTxCommit cfg tid => withTxTransport dbCache? cfg (fun _ => mapApi (Prim.sqliteTxCommit tid)) (fun _ _ => withPgTx tid (finishPgTx · "COMMIT"))
-    | .dbTxRollback cfg tid => do match ← resolveDbConfig cfg dbCache? with
-        | .ok (.sqlite _) => Prim.sqliteTxRollback tid
-        | .ok (.postgres _ _) => if let some conn ← popPgTx tid then discard <| finishPgTx conn "ROLLBACK"
-        | _ => pure ()
+    | .dbTxBegin cfg auth => withResolvedDb cfg dbCache? fun tr => execPgTxBegin tr.url tr.ssrfGuard auth
+    | .dbTxExec _ tid q => withPgTx tid fun conn => do
+        let (s, p) := q.compile; let (res, conn') ← Db.PgWire.execOnConn conn s p
+        match res with
+        | .ok (dbRes, cNext) => putPgTx tid cNext; return .ok dbRes
+        | .error e => (if conn'.healthy then putPgTx tid conn' else Db.PgWire.releaseConn conn'); return .error (ApiError.internal e)
+    | .dbTxCommit _ tid => withPgTx tid (finishPgTx · "COMMIT")
+    | .dbTxRollback _ tid => do if let some conn ← popPgTx tid then discard <| finishPgTx conn "ROLLBACK"
     | .setCookie c => if let some ref := cookieSink? then ref.modify (·.push c) else pure ()
     | .sendSse ev => if let some ref := sseSink? then ref.modify (·.push ev) else pure ()
     | .readEnv v => Prim.getEnv v | .nowMs => Prim.nowMs | .sleep ms => IO.sleep ms.toUInt32
@@ -569,20 +552,19 @@ def initDatabases (dbs : Array Db.DbConfig) : IO Bool :=
   checkAllStartup dbs (fun cfg => (·.map fun _ => ()) <$> migrateDatabase cfg) fun cfg e => s!"✗ database `{cfg.name}` initialization failed: {e.message}"
 
 private def ensureAuthUsersTable (cfg : Db.DbConfig) : IO (Except ApiError Unit) :=
-  let ddl (intTy : String) := s!"CREATE TABLE IF NOT EXISTS \"_qed_auth_users\" (\"sub\" TEXT PRIMARY KEY, \"created_at\" {intTy} NOT NULL)"
-  withResolvedDb cfg none fun tr => execDdlOnTransport tr [ddl "INTEGER"] (ddl "BIGINT")
+  withResolvedDb cfg none fun tr =>
+    mapApi (Db.PgWire.execDdl tr.url "CREATE TABLE IF NOT EXISTS \"_qed_auth_users\" (\"sub\" TEXT PRIMARY KEY, \"created_at\" BIGINT NOT NULL)" tr.ssrfGuard)
 private def claimAuthUser (primaryDb? : Option Db.DbConfig) (memSeen : Prim.StateBox (Std.HashSet String)) (sub : String) : IO (Except ApiError Bool) := do
   match primaryDb? with
   | none => .ok <$> Prim.atomicModify memSeen fun s => if s.contains sub then (s, false) else (s.insert sub, true)
   | some cfg => withResolvedDb cfg none fun tr => do
-      let sqlSq := "INSERT OR IGNORE INTO \"_qed_auth_users\" (\"sub\", \"created_at\") VALUES (?1, ?2)"
       let sqlPg := "INSERT INTO \"_qed_auth_users\" (\"sub\", \"created_at\") VALUES ($1, $2) ON CONFLICT (\"sub\") DO NOTHING RETURNING \"sub\""
-      (·.map fun res => match tr with | .sqlite _ => res.affected > 0 | .postgres _ _ => !res.rows.isEmpty | _ => !res.rows.isEmpty || res.affected > 0) <$>
-        execRawOnTransport tr sqlSq sqlPg #[.text sub, .int (Int.ofNat (← Prim.nowMs).toNat)] ["sub"] (some (sqlSq ++ " RETURNING \"sub\"")) (some "auth user claim decode failed")
+      (·.map fun res => !res.rows.isEmpty) <$>
+        mapApi (Db.PgWire.execParameterized tr.url sqlPg #[.text sub, .int (Int.ofNat (← Prim.nowMs).toNat)] tr.ssrfGuard)
 private def releaseAuthUser (primaryDb? : Option Db.DbConfig) (memSeen : Prim.StateBox (Std.HashSet String)) (sub : String) : IO Unit := do
   match primaryDb? with
   | none => Prim.atomicModify memSeen fun s => (s.erase sub, ())
-  | some cfg => if let .ok tr ← resolveDbConfig cfg then discard <| execRawOnTransport tr "DELETE FROM \"_qed_auth_users\" WHERE \"sub\" = ?1" "DELETE FROM \"_qed_auth_users\" WHERE \"sub\" = $1" #[.text sub] []
+  | some cfg => if let .ok tr ← resolveDbConfig cfg then discard <| Db.PgWire.execParameterized tr.url "DELETE FROM \"_qed_auth_users\" WHERE \"sub\" = $1" #[.text sub] tr.ssrfGuard
 
 /-! ## Full-Stack Native Server Runner (HTTP/1.1 + Static + RFC 6455 WS + SSR) -/
 

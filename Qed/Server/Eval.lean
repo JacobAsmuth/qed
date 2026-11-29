@@ -66,12 +66,6 @@ private def sqlValToBool : SqlVal → Bool | .bool b => b | .int i => i != 0 | .
 private def sqlValToInt? : SqlVal → Option Int | .int i => some i | .bool b => some (if b then 1 else 0) | .text s => Qed.Str.parseInt? s | _ => none
 private def sqlValCmp : SqlVal → SqlVal → Option Ordering
   | .int x, .int y => some (compare x y) | .text x, .text y => some (compare x y) | .bool x, .bool y => some (compare x y) | _, _ => none
-private def sqlLikeMatch (pat str : List Char) : Nat → Bool
-  | 0 => false
-  | fuel + 1 => match pat, str with
-      | [], [] => true | '!' :: p :: ps, c :: cs => p == c && sqlLikeMatch ps cs fuel | '%' :: ps, [] => sqlLikeMatch ps [] fuel
-      | '%' :: ps, _ :: cs => sqlLikeMatch ps str fuel || sqlLikeMatch ('%' :: ps) cs fuel
-      | '_' :: ps, _ :: cs => sqlLikeMatch ps cs fuel | p :: ps, c :: cs => p == c && sqlLikeMatch ps cs fuel | _, _ => false
 private def lookupEnvCol (env : List (String × List String × DbRow)) (tbl? : Option String) (col : String) : SqlVal :=
   ((tbl?.bind fun t => env.find? (·.1 == t)) <|> env.head?).elim .null fun (_, cols, row) => getRowCol cols row col
 private def evalBinOp (op : SqlBinOp) (lv rv : SqlVal) : SqlVal :=
@@ -80,29 +74,43 @@ private def evalBinOp (op : SqlBinOp) (lv rv : SqlVal) : SqlVal :=
   match op with
   | .eq => .bool (lv == rv) | .ne => .bool (lv != rv) | .lt => cmpOk (· == .lt) | .le => cmpOk (· != .gt)
   | .gt => cmpOk (· == .gt) | .ge => cmpOk (· != .lt) | .add => intOp (· + ·) | .sub => intOp (· - ·) | .mul => intOp (· * ·) | .and | .or => .bool false
-private def evalSqlExpr (db : MemDb) (env : List (String × List String × DbRow)) : Nat → SqlExpr → SqlVal
+private def evalSqlExpr (db : MemDb) (env : List (String × List String × DbRow)) (aggVal? : Option SqlVal := none) : Nat → SqlExpr → SqlVal
   | 0, _ => .bool false
   | fuel + 1, e =>
-      let recEv := evalSqlExpr db env fuel
+      let recEv := evalSqlExpr db env aggVal? fuel
       let strOp (l r : SqlExpr) (f : String → String → Bool) : SqlVal := match recEv l, recEv r with | .text s, .text p => .bool (f s p) | _, _ => .bool false
       match e with
       | .litTrue => .bool true | .litFalse => .bool false | .param v => v
       | .col c => lookupEnvCol env none c.raw | .qualCol tbl c => lookupEnvCol env (some tbl.raw) c.raw
       | .not inner => .bool (!sqlValToBool (recEv inner)) | .isNull inner => .bool (recEv inner == .null) | .isNotNull inner => .bool (recEv inner != .null)
       | .strLen inner => match recEv inner with | .text s => .int (Int.ofNat s.length) | .bytes bs => .int (Int.ofNat bs.size) | _ => .int 0
+      | .lower inner => match recEv inner with | .text s => .text (Qed.Str.toLower s) | v => v
+      | .upper inner => match recEv inner with | .text s => .text (Qed.Str.toUpper s) | v => v
       | .startsWith l r => strOp l r Qed.Str.startsWith | .contains l r => strOp l r Qed.Str.contains
-      | .like l r => strOp l r fun s p => sqlLikeMatch p.toList s.toList (p.length + s.length + 2)
+      | .like l r => strOp l r Qed.Str.like
+      | .ilike l r => strOp l r Qed.Str.ilike
       | .inList l vs => let lv := recEv l; .bool (vs.any (· == lv))
-      | .existsSubquery subTbl al pred => (db.findTable subTbl.raw).elim (.bool false) fun st => .bool (st.rows.any fun r => sqlValToBool (evalSqlExpr db ((al.raw, st.columns, r) :: env) fuel pred))
+      | .existsSubquery subTbl al pred => (db.findTable subTbl.raw).elim (.bool false) fun st => .bool (st.rows.any fun r => sqlValToBool (evalSqlExpr db ((al.raw, st.columns, r) :: env) none fuel pred))
+      | .groupAgg _ _ => aggVal?.getD .null
       | .binOp .and l r => .bool (sqlValToBool (recEv l) && sqlValToBool (recEv r))
       | .binOp .or l r => .bool (sqlValToBool (recEv l) || sqlValToBool (recEv r)) | .binOp op l r => evalBinOp op (recEv l) (recEv r)
 
-private def insertSortedBy {α : Type} (le : α → α → Bool) (x : α) : List α → List α | [] => [x] | y :: ys => if le x y then x :: y :: ys else y :: insertSortedBy le x ys
-private def sortRowsBy (cols : List String) (ob? : Option (SqlIdent × SqlOrderDir)) (rows : List DbRow) : List DbRow :=
-  ob?.elim rows fun (col, dir) =>
-    let le (a b : DbRow) : Bool := match sqlValCmp (getRowCol cols a col.raw) (getRowCol cols b col.raw), dir with
-      | some .lt, .asc | some .eq, .asc | some .gt, .desc | some .eq, .desc => true | _, _ => false
-    rows.foldl (init := []) fun acc r => insertSortedBy le r acc
+private def insertSortedBy {α : Type} (lt : α → α → Bool) (x : α) : List α → List α | [] => [x] | y :: ys => if lt x y then x :: y :: ys else y :: insertSortedBy lt x ys
+private def rowLtBy (cols : List String) (a b : DbRow) : List (SqlIdent × SqlOrderDir) → Bool
+  | [] => false
+  | (col, dir) :: rest =>
+      match sqlValCmp (getRowCol cols a col.raw) (getRowCol cols b col.raw), dir with
+      | some .lt, .asc | some .gt, .desc => true
+      | some .gt, .asc | some .lt, .desc => false
+      | some .eq, _ => rowLtBy cols a b rest
+      | none, .asc => getRowCol cols a col.raw != .null && getRowCol cols b col.raw == .null
+      | none, .desc => getRowCol cols a col.raw == .null && getRowCol cols b col.raw != .null
+private def sortRowsBy (cols : List String) (obs : List (SqlIdent × SqlOrderDir)) (rows : List DbRow) : List DbRow :=
+  if obs.isEmpty then rows else rows.foldl (init := []) fun acc r => insertSortedBy (fun a b => rowLtBy cols a b obs) r acc
+private def dedupeRowsAux : List DbRow → List DbRow → List DbRow
+  | [], acc => acc.reverse
+  | r :: rs, acc => if acc.any (· == r) then dedupeRowsAux rs acc else dedupeRowsAux rs (r :: acc)
+private def dedupeRows (rows : List DbRow) : List DbRow := dedupeRowsAux rows []
 private def sliceRows (limit? offset? : Option Nat) (rows : List DbRow) : List DbRow := let a := offset?.elim rows rows.drop; limit?.elim a a.take
 private def projectRow (cols : List String) (proj : List SqlIdent) (row : DbRow) : DbRow := (proj.map (getRowCol cols row ·.raw)).toArray
 private def conflictMatches (cols : List String) (conflictCols : List SqlIdent) (existing candidate : DbRow) : Bool :=
@@ -115,6 +123,66 @@ private def transformRows (cols : List String) (ret : List SqlIdent) (step : DbR
       | none => (r :: tailRows, tailRet, tailAff)
       | some (kept?, retSrc) => (kept?.elim tailRows (· :: tailRows), if ret.isEmpty then tailRet else projectRow cols ret retSrc :: tailRet, tailAff + 1)
 
+private def evalJoinSteps (db : MemDb) (idx : Nat) :
+    List SqlJoinStep → List (Array (Option (MemTable × DbRow))) → Except ApiError (List (Array (Option (MemTable × DbRow))))
+  | [], acc => .ok acc
+  | st :: rest, acc =>
+      match db.findTable st.rightTable.raw with
+      | none => .error (ApiError.internal s!"unknown table `{st.rightTable.raw}` in in-memory evaluator")
+      | some tR =>
+          let rAl := "_j" ++ toString idx
+          let nextAcc := acc.flatMap fun tuple =>
+            let lv := match tuple[st.leftAliasIdx]? with
+              | some (some (tL, rL)) => getRowCol tL.columns rL st.leftJoinCol.raw
+              | _ => .null
+            let envBase := tuple.toList.zipIdx.filterMap fun (entry?, i) =>
+              entry?.map fun (t, r) => ("_j" ++ toString i, t.columns, r)
+            let matched := if lv == .null then [] else tR.rows.filterMap fun rr =>
+              let rv := getRowCol tR.columns rr st.rightJoinCol.raw
+              if rv != .null && rv == lv &&
+                 sqlValToBool (evalSqlExpr db ((rAl, tR.columns, rr) :: (st.rightTable.raw, tR.columns, rr) :: envBase) none 64 st.rightWhere)
+              then some (tuple.push (some (tR, rr))) else none
+            match st.kind with
+            | .inner => matched
+            | .left => if matched.isEmpty then [tuple.push none] else matched
+          evalJoinSteps db (idx + 1) rest nextAcc
+
+private def projectJoinTuple (bCols : List SqlIdent) (joins : List SqlJoinStep) (tuple : Array (Option (MemTable × DbRow))) : DbRow :=
+  let baseCells := match tuple[0]? with
+    | some (some (t0, r0)) => bCols.map (getRowCol t0.columns r0 ·.raw)
+    | _ => bCols.map fun _ => .null
+  let joinCells := joins.zipIdx.flatMap fun (st, i) =>
+    match tuple[i + 1]? with
+    | some (some (tR, rR)) => st.rightCols.map (getRowCol tR.columns rR ·.raw)
+    | _ => st.rightCols.map fun _ => .null
+  (baseCells ++ joinCells).toArray
+
+private def evalInsertManyRows (db : MemDb) (t : MemTable) (tn : SqlIdent) (colNames : List SqlIdent)
+    (conflictCols ret : List SqlIdent) (ignoreConflicts : Bool) (guard? : Option SqlExpr)
+    (hasSingle : List DbRow → DbRow → Bool) :
+    List (List SqlVal) → List DbRow → List DbRow → Nat → Except ApiError (List DbRow × List DbRow × Nat)
+  | [], curRows, retAcc, aff => .ok (curRows, retAcc.reverse, aff)
+  | rowVals :: rest, curRows, retAcc, aff =>
+      let newRow := buildRowFromPairs t.columns (colNames.zip rowVals)
+      let guardOk := guard?.all fun g =>
+        sqlValToBool (evalSqlExpr db [("_v", t.columns, newRow), (tn.raw, t.columns, newRow)] none 64 g)
+      if !guardOk then
+        evalInsertManyRows db t tn colNames conflictCols ret ignoreConflicts guard? hasSingle rest curRows retAcc aff
+      else if ignoreConflicts then
+        let hit := if !conflictCols.isEmpty then curRows.any (conflictMatches t.columns conflictCols · newRow)
+                   else hasSingle curRows newRow
+        if hit then
+          evalInsertManyRows db t tn colNames conflictCols ret ignoreConflicts guard? hasSingle rest curRows retAcc aff
+        else
+          let retAcc' := if ret.isEmpty then retAcc else projectRow t.columns ret newRow :: retAcc
+          evalInsertManyRows db t tn colNames conflictCols ret ignoreConflicts guard? hasSingle rest (curRows ++ [newRow]) retAcc' (aff + 1)
+      else
+        if hasSingle curRows newRow then
+          .error ⟨409, s!"unique constraint violation on `{tn.raw}`"⟩
+        else
+          let retAcc' := if ret.isEmpty then retAcc else projectRow t.columns ret newRow :: retAcc
+          evalInsertManyRows db t tn colNames conflictCols ret ignoreConflicts guard? hasSingle rest (curRows ++ [newRow]) retAcc' (aff + 1)
+
 def evalSqlQuery (cfg : DbConfig) (db0 : MemDb) (q : SqlQuery) : MemDb × Except ApiError DbResult :=
   let db := db0.ensureTables cfg.tables
   let withTbl (tn : SqlIdent) (f : MemTable → MemDb × Except ApiError DbResult) :=
@@ -122,7 +190,7 @@ def evalSqlQuery (cfg : DbConfig) (db0 : MemDb) (q : SqlQuery) : MemDb × Except
   let withSchemaTbl (sc tn : SqlIdent) (f : MemTable → MemDb × Except ApiError DbResult) :=
     ((db.findTable (sc.raw ++ "." ++ tn.raw)).orElse fun _ => db.findTable tn.raw).elim
       (db, .error (ApiError.internal s!"unknown table `{sc.raw}.{tn.raw}` in in-memory evaluator")) f
-  let evalWhere (t : MemTable) (tn : SqlIdent) (w : SqlExpr) (r : DbRow) : Bool := sqlValToBool (evalSqlExpr db [(tn.raw, t.columns, r)] 64 w)
+  let evalWhere (t : MemTable) (tn : SqlIdent) (w : SqlExpr) (r : DbRow) : Bool := sqlValToBool (evalSqlExpr db [(tn.raw, t.columns, r)] none 64 w)
   let filterRows (t : MemTable) (tn : SqlIdent) (w : SqlExpr) : List DbRow := t.rows.filter (evalWhere t tn w)
   let uniqueCols (tn : SqlIdent) : List SqlIdent :=
     (cfg.tables.find? (·.name.raw == tn.raw)).elim [] fun ts => (ts.columns.filter fun (c : ColumnSchema) => c.isPrimaryKey || c.isUnique).map (·.name)
@@ -130,28 +198,34 @@ def evalSqlQuery (cfg : DbConfig) (db0 : MemDb) (q : SqlQuery) : MemDb × Except
     cols.any fun pc => t.rows.any fun r => getRowCol t.columns r pc.raw == getRowCol t.columns newRow pc.raw
   let appendRow (t : MemTable) (newRow : DbRow) (ret : List SqlIdent) : MemDb × Except ApiError DbResult :=
     (db.upsertTable { t with rows := t.rows ++ [newRow] }, .ok { rows := if ret.isEmpty then #[] else #[projectRow t.columns ret newRow], affected := 1 })
-  let runSelectOn (t : MemTable) (tn : SqlIdent) (cols? : Option (List SqlIdent)) (w : SqlExpr) (ob : Option (SqlIdent × SqlOrderDir)) (lim off : Option Nat) :=
-    let sliced := sliceRows lim off (sortRowsBy t.columns ob (filterRows t tn w))
-    let out := cols?.elim sliced fun cols => sliced.map (projectRow t.columns cols); (db, .ok { rows := out.toArray, affected := out.length })
-  let runSelect (tn : SqlIdent) (cols? : Option (List SqlIdent)) (w : SqlExpr) (ob : Option (SqlIdent × SqlOrderDir)) (lim off : Option Nat) :=
-    withTbl tn fun t => runSelectOn t tn cols? w ob lim off
+  let runSelectOn (t : MemTable) (tn : SqlIdent) (cols? : Option (List SqlIdent)) (w : SqlExpr) (ob : List (SqlIdent × SqlOrderDir)) (lim off : Option Nat) (distinct : Bool := false) :=
+    let sorted := sortRowsBy t.columns ob (filterRows t tn w)
+    let proj := cols?.elim sorted fun cols => sorted.map (projectRow t.columns cols)
+    let out := sliceRows lim off (if distinct then dedupeRows proj else proj)
+    (db, .ok { rows := out.toArray, affected := out.length })
+  let runSelect (tn : SqlIdent) (cols? : Option (List SqlIdent)) (w : SqlExpr) (ob : List (SqlIdent × SqlOrderDir)) (lim off : Option Nat) (distinct : Bool := false) :=
+    withTbl tn fun t => runSelectOn t tn cols? w ob lim off distinct
   let runTransform (t : MemTable) (ret : List SqlIdent) (useRetLen : Bool) (step : DbRow → Option (Option DbRow × DbRow)) :=
     let (outRows, retRows, aff) := transformRows t.columns ret step t.rows
     (db.upsertTable { t with rows := outRows }, .ok { rows := retRows.toArray, affected := if useRetLen then retRows.length else aff })
   let withInsertGuard (tn : SqlIdent) (guard? : Option SqlExpr) (f : MemTable → MemDb × Except ApiError DbResult) :=
-    withTbl tn fun t => if guard?.all (fun g => sqlValToBool (evalSqlExpr db [] 64 g)) then f t else (db, .ok { rows := #[], affected := 0 })
+    withTbl tn fun t => if guard?.all (fun g => sqlValToBool (evalSqlExpr db [] none 64 g)) then f t else (db, .ok { rows := #[], affected := 0 })
   match q with
-  | .select tn cols w ob lim off => runSelect tn (some cols) w ob lim off
-  | .selectAll tn w ob lim off => runSelect tn none w ob lim off
-  | .selectSchema sc tn cols w ob lim off => withSchemaTbl sc tn fun t => runSelectOn t tn (if cols.isEmpty then none else some cols) w ob lim off
-  | .count tn w => withTbl tn fun t => (db, .ok { rows := #[#[.int (Int.ofNat (filterRows t tn w).length)]], affected := 1 })
+  | .select tn cols w ob lim off distinct _ => runSelect tn (some cols) w ob lim off distinct
+  | .selectAll tn w ob lim off => runSelect tn none w ob lim off false
+  | .selectSchema sc tn cols w ob lim off => withSchemaTbl sc tn fun t => runSelectOn t tn (if cols.isEmpty then none else some cols) w ob lim off false
+  | .count tn w distinctCols => withTbl tn fun t =>
+      let filtered := filterRows t tn w
+      let n := if distinctCols.isEmpty then filtered.length
+        else (dedupeRows ((filtered.map (projectRow t.columns distinctCols)).filter fun r => r.any (· != .null))).length
+      (db, .ok { rows := #[#[.int (Int.ofNat n)]], affected := 1 })
   | .countSchema sc tn w => withSchemaTbl sc tn fun t => (db, .ok { rows := #[#[.int (Int.ofNat (filterRows t tn w).length)]], affected := 1 })
   | .aggregate op tn col w => withTbl tn fun t =>
       let vals := (filterRows t tn w).filterMap fun r => sqlValToInt? (getRowCol t.columns r col.raw)
       let aggVal : SqlVal := match op, vals with
         | .sum, vs => .int (vs.foldl (· + ·) 0) | .min, [] | .max, [] => .null | .min, v :: vs => .int (vs.foldl min v) | .max, v :: vs => .int (vs.foldl max v)
       (db, .ok { rows := #[#[aggVal]], affected := 1 })
-  | .groupAggregate op tn gCols aggCol? w ob lim off => withTbl tn fun t =>
+  | .groupAggregate op tn gCols aggCol? w ob lim off having? => withTbl tn fun t =>
       let insertGrp (acc : List (List SqlVal × List DbRow)) (k : List SqlVal) (r : DbRow) : List (List SqlVal × List DbRow) :=
         if acc.any (·.1 == k) then acc.map fun (k', rs) => if k' == k then (k', rs ++ [r]) else (k', rs)
         else acc ++ [(k, [r])]
@@ -165,16 +239,29 @@ def evalSqlQuery (cfg : DbConfig) (db0 : MemDb) (q : SqlQuery) : MemDb × Except
             let nonNull := grp.filterMap fun r => aggCol?.bind fun c => match getRowCol t.columns r c.raw with | .null => none | v => some v
             match nonNull with | [] => .null | v :: vs => vs.foldl pick v
       let aggIdent : SqlIdent := ⟨"__qed_agg", by decide⟩
-      let resCols := gCols.map (·.raw) ++ [aggIdent.raw]
+      let gColNames := gCols.map (·.raw)
+      let resCols := gColNames ++ [aggIdent.raw]
       let ob' := ob.map fun | .col c d => (c, d) | .agg d => (aggIdent, d)
-      let out := sliceRows lim off (sortRowsBy resCols ob' (groups.map fun (k, grp) => (k ++ [aggOf grp]).toArray))
+      let kept := groups.filterMap fun (k, grp) =>
+        let av := aggOf grp
+        let pass := match having? with
+          | none => true
+          | some h => sqlValToBool (evalSqlExpr db [(tn.raw, gColNames, k.toArray)] (some av) 64 h)
+        if pass then some (k ++ [av]).toArray else none
+      let out := sliceRows lim off (sortRowsBy resCols ob' kept)
       (db, .ok { rows := out.toArray, affected := out.length })
-  | .joinSelect lt rt lCols rCols lJc rJc lW rW ob lim off => withTbl lt fun tL => withTbl rt fun tR =>
-      let pairs := tL.rows.flatMap fun rl =>
-        if !evalWhere tL lt lW rl then [] else let lv := getRowCol tL.columns rl lJc.raw
-          tR.rows.filterMap fun rr => if getRowCol tR.columns rr rJc.raw == lv && sqlValToBool (evalSqlExpr db [(rt.raw, tR.columns, rr), (lt.raw, tL.columns, rl)] 64 rW) then some (rl, rr) else none
-      let out := sliceRows lim off (sortRowsBy (lCols.map (·.raw) ++ rCols.map (·.raw)) ob (pairs.map fun (rl, rr) => (lCols.map (getRowCol tL.columns rl ·.raw) ++ rCols.map (getRowCol tR.columns rr ·.raw)).toArray))
-      (db, .ok { rows := out.toArray, affected := out.length })
+  | .joinSelect bt bCols bWhere joins ob lim off => withTbl bt fun t0 =>
+      let initTuples := t0.rows.filterMap fun r0 =>
+        if sqlValToBool (evalSqlExpr db [("_j0", t0.columns, r0), (bt.raw, t0.columns, r0)] none 64 bWhere) then
+          some #[some (t0, r0)]
+        else none
+      match evalJoinSteps db 1 joins initTuples with
+      | .error e => (db, .error e)
+      | .ok tuples =>
+          let allCols := bCols.map (·.raw) ++ joins.flatMap fun st => st.rightCols.map (·.raw)
+          let projected := tuples.map (projectJoinTuple bCols joins)
+          let out := sliceRows lim off (sortRowsBy allCols ob projected)
+          (db, .ok { rows := out.toArray, affected := out.length })
   | .insert tn pairs ret guard? _ => withInsertGuard tn guard? fun t =>
       let newRow := buildRowFromPairs t.columns pairs
       if hasSingleColConflict t (uniqueCols tn) newRow then (db, .error ⟨409, s!"unique constraint violation on `{tn.raw}`"⟩) else appendRow t newRow ret
@@ -182,6 +269,13 @@ def evalSqlQuery (cfg : DbConfig) (db0 : MemDb) (q : SqlQuery) : MemDb × Except
       let newRow := buildRowFromPairs t.columns pairs
       let hit := if !conflictCols.isEmpty then t.rows.any (conflictMatches t.columns conflictCols · newRow) else hasSingleColConflict t (uniqueCols tn) newRow
       if hit then (db, .ok { rows := #[], affected := 0 }) else appendRow t newRow ret
+  | .insertMany tn colNames rows conflictCols ignoreConflicts ret guard? _ => withTbl tn fun t =>
+      let uCols := uniqueCols tn
+      let hasSingle (curRows : List DbRow) (nr : DbRow) : Bool :=
+        uCols.any fun pc => curRows.any fun r => getRowCol t.columns r pc.raw == getRowCol t.columns nr pc.raw
+      match evalInsertManyRows db t tn colNames conflictCols ret ignoreConflicts guard? hasSingle rows t.rows [] 0 with
+      | .error e => (db, .error e)
+      | .ok (outRows, retRows, aff) => (db.upsertTable { t with rows := outRows }, .ok { rows := retRows.toArray, affected := aff })
   | .upsert tn pairs conflictCols updateCols conflictWhere? ret => withTbl tn fun t =>
       let newRow := buildRowFromPairs t.columns pairs
       if t.rows.any (conflictMatches t.columns conflictCols · newRow) then
@@ -193,7 +287,7 @@ def evalSqlQuery (cfg : DbConfig) (db0 : MemDb) (q : SqlQuery) : MemDb × Except
       else appendRow t newRow ret
   | .update tn sets w ret => withTbl tn fun t => runTransform t ret false fun r =>
       if evalWhere t tn w r then
-        let r' := (t.columns.zipIdx.map fun (c, i) => match sets.find? (·.1.raw == c) with | some (_, ex) => evalSqlExpr db [(tn.raw, t.columns, r)] 64 ex | none => r.toList[i]?.getD .null).toArray
+        let r' := (t.columns.zipIdx.map fun (c, i) => match sets.find? (·.1.raw == c) with | some (_, ex) => evalSqlExpr db [(tn.raw, t.columns, r)] none 64 ex | none => r.toList[i]?.getD .null).toArray
         some (some r', r')
       else none
   | .delete tn w ret => withTbl tn fun t => runTransform t ret false fun r => if evalWhere t tn w r then some (none, r) else none

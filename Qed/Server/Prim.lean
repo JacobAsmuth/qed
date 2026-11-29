@@ -42,14 +42,6 @@ def nowSec : IO Nat := return (← nowMs).toNat / 1000
 @[extern "qed_server_aead_decrypt"]       opaque aeadDecrypt      (key aad ct : @& ByteArray) : IO (Except String ByteArray)
 @[extern "qed_server_gzip_compress"]      opaque gzipCompress     (data : @& ByteArray) : IO ByteArray
 
--- Pooled SQLite WAL queries & pinned transactions
-@[extern "qed_server_sqlite_exec"]        opaque sqliteExec       (path sql : @& String) (params : @& Array Qed.Server.Db.SqlVal) : IO (Except String Qed.Server.Db.DbResult)
-@[extern "qed_server_sqlite_ddl"]         opaque sqliteDdl        (path ddl : @& String) : IO (Except String Unit)
-@[extern "qed_server_sqlite_tx_begin"]    opaque sqliteTxBegin    (path : @& String) : IO (Except String UInt64)
-@[extern "qed_server_sqlite_tx_exec"]     opaque sqliteTxExec     (txId : UInt64) (sql : @& String) (params : @& Array Qed.Server.Db.SqlVal) : IO (Except String Qed.Server.Db.DbResult)
-@[extern "qed_server_sqlite_tx_commit"]   opaque sqliteTxCommit   (txId : UInt64) : IO (Except String Unit)
-@[extern "qed_server_sqlite_tx_rollback"] opaque sqliteTxRollback (txId : UInt64) : IO Unit
-
 -- Outbound TCP/TLS (`rustls`) pool & test TCP listener
 @[extern "qed_server_outbound_acquire"]     opaque outboundAcquire    (isTls : UInt8) (host : @& String) (port : UInt16) (ssrfGuard : UInt8) (isBlockedIp : @& (ByteArray → Bool)) : IO (Except String (Nat × Nat))
 @[extern "qed_server_outbound_write_all"]   opaque outboundWriteAll   (handle : UInt64) (data : @& ByteArray) : IO (Except String Unit)

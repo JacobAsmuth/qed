@@ -111,7 +111,7 @@ A `database` block declares your connection, tables, column constraints, row-lev
 ```lean
 database NotesDb:
   url secret("DATABASE_URL")
-  dev sqlite ".qed/dev.db"
+  dev local
 
   table notes:
     id      : Nat    primary_key
@@ -152,7 +152,7 @@ Hint: Ensure `.where(r => ...)` (together with `requires` / `if` guards) implies
 - **Row-level policies:** `policy read` / `write` / `insert` / `update` / `delete` are checked on every query against `ctx` and `row`.
 - **Column & transition checks:** Column `where` rules, `immutable` fields, `old(...)` invariants, and `transition` rules are proved on every `insert` and `update`, and `where` constraints connect through `requires` back to client RPC callers.
 - **Parameterized queries:** Query values are always sent as bound parameters, never interpolated into SQL strings.
-- **Swappable backends:** `DATABASE_URL` selects PostgreSQL, embedded SQLite, or HTTP SQL (including Cloudflare D1 and Turso) with the same server code, and tables and indexes are created automatically on startup.
+- **PostgreSQL-native:** Production runs on PostgreSQL over Qed's verified v3 wire protocol with automatic migrations and `FORCE ROW LEVEL SECURITY`; local development and tests (`dev local` / `local`) auto-manage an isolated local PostgreSQL 17 server with identical RLS enforcement.
 
 See [DbChecks](QedTests/DbChecks.lean) for positive and negative compile-time examples.
 
@@ -216,7 +216,7 @@ Each `style` compiles to a scoped, build-time-extracted class. The `exactlyOne` 
 `qed build` writes build outputs to `dist/`:
 
 - **Frontend:** JavaScript ES modules and extracted CSS. Proofs are erased at compile time so no Lean ships to the browser.
-- **Native server:** A compiled `server` binary serving static assets, in-memory SSR, RPCs, WebSockets, and SQLite, PostgreSQL, or HTTP SQL databases.
+- **Native server:** A compiled `server` binary serving static assets, in-memory SSR, RPCs, WebSockets, and PostgreSQL databases.
 
 See [How Qed works](docs/architecture.md) and [Rendering & DOM proofs](docs/rendering.md) for the compilation pipeline and proof architecture.
 

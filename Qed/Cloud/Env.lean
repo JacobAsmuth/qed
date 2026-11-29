@@ -58,26 +58,21 @@ def managedPostgresSecretVar (dbName : String) : String :=
 
 inductive DbEnvSpec where
   | managedPostgres (dbName : String) (env : DeployEnv)
-  | ephemeralSqlite (path : String)
+  | localPostgres   (dbName : String)
   | byoPostgres     (secret : SecretRef)
   | byoUrl          (secret : SecretRef)
-  | byoSqlite       (path : String)
-  | byoSqliteEnv    (envVar : String) (defaultPath? : Option String := none)
-  | byoD1           (accountEnv : String) (dbEnv : String) (token : SecretRef)
-  | byoTurso        (urlEnv : String) (token : SecretRef)
-  | byoHttpSql      (urlEnv : String) (token? : Option SecretRef := none)
 deriving Inhabited, DecidableEq
 
-def DbEnvSpec.isEphemeral : DbEnvSpec → Bool | .ephemeralSqlite _ | .byoSqlite _ | .byoSqliteEnv _ _ => true | _ => false
+def DbEnvSpec.isEphemeral : DbEnvSpec → Bool | .localPostgres _ => true | _ => false
 def DbEnvSpec.cluster? : DbEnvSpec → Option DbCluster | .managedPostgres _ .prod => some .prodCluster | .managedPostgres _ _ => some .nonProdCluster | _ => none
 def DbEnvSpec.secrets : DbEnvSpec → List SecretRef
   | .managedPostgres dbName env => [{ envVar := managedPostgresSecretVar dbName, scope := .pinned env }]
-  | .byoPostgres s | .byoUrl s | .byoD1 _ _ s | .byoTurso _ s | .byoHttpSql _ (some s) => [s] | _ => []
-def DbEnvSpec.egressOrigins : DbEnvSpec → List String | .byoD1 _ _ _ => ["https://api.cloudflare.com"] | _ => []
+  | .byoPostgres s | .byoUrl s => [s] | .localPostgres _ => []
+def DbEnvSpec.egressOrigins : DbEnvSpec → List String | _ => []
 
 def managedPostgresTargets (dbName : String) (previewEphemeral : Bool := false) (devOverride? : Option DbEnvSpec := none) : EnvMap DbEnvSpec :=
-  { dev     := devOverride?.getD (.byoSqlite s!".qed/dev/{dbName}.db")
-    preview := if previewEphemeral then .ephemeralSqlite s!"/tmp/qed-preview-{dbName}.db" else .managedPostgres dbName .preview
+  { dev     := devOverride?.getD (.localPostgres dbName)
+    preview := if previewEphemeral then .localPostgres ("preview_" ++ dbName) else .managedPostgres dbName .preview
     staging := .managedPostgres dbName .staging, prod := .managedPostgres dbName .prod }
 
 theorem managedPostgresTargets_prod_durable (dbName : String) (ephem : Bool) (devOv? : Option DbEnvSpec) :
@@ -91,7 +86,8 @@ theorem managedPostgresTargets_nonprod_never_prod_cluster (dbName : String) (eph
   cases e <;> cases ephem <;> simp_all [managedPostgresTargets, EnvMap.get, DbEnvSpec.cluster?]
 theorem managedPostgresTargets_env_disjoint (dbName : String) (ephem : Bool) {e₁ e₂ : DeployEnv} (hne : e₁ ≠ e₂) :
     (managedPostgresTargets dbName ephem none).get e₁ ≠ (managedPostgresTargets dbName ephem none).get e₂ := by
-  cases e₁ <;> cases e₂ <;> cases ephem <;> simp_all [managedPostgresTargets, EnvMap.get]
+  cases e₁ <;> cases e₂ <;> cases ephem <;> simp_all [managedPostgresTargets, EnvMap.get] <;>
+    (intro h; have hl := congrArg String.length h; simp [String.length_append] at hl)
 theorem managedPostgresTargets_secrets_scoped (dbName : String) (ephem : Bool) (e : DeployEnv) (s : SecretRef)
     (hs : s ∈ ((managedPostgresTargets dbName ephem none).get e).secrets) : s.allowedIn e = true := by
   cases e <;> cases ephem <;> simp_all [managedPostgresTargets, EnvMap.get, DbEnvSpec.secrets, SecretRef.allowedIn]

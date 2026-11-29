@@ -49,6 +49,7 @@ private def loadEnv (mods : List String) (loadExts : Bool := false) : IO Environ
 private structure JsCliFlags where
   min : Bool := false
   sourceMap : Bool := false
+  skipVerify : Bool := false
   rt? : Option String := none
   css? : Option (String × String) := none
   assetsDir? : Option String := none
@@ -59,6 +60,7 @@ private def parseJsFlags : List String → JsCliFlags → Except String (JsCliFl
   | [], f => .ok (f, [])
   | "--min" :: r, f => parseJsFlags r { f with min := true }
   | "--sourcemap" :: r, f => parseJsFlags r { f with sourceMap := true }
+  | "--skip-verify" :: r, f => parseJsFlags r { f with skipVerify := true }
   | "--rt" :: p :: r, f => parseJsFlags r { f with rt? := some p }
   | "--assets-dir" :: d :: r, f => parseJsFlags r { f with assetsDir? := some d }
   | "--deploy" :: n :: r, f => parseJsFlags r { f with deployName? := some n }
@@ -229,42 +231,56 @@ private def prepareDeployManifest (rootMod : String) (rest : List String) :
 private def extractDbSchemaBaseline (rootMod : String) (rest : List String) : IO Qed.Server.Db.Migrate.SchemaBaseline := do
   let (flags, mods) ← orThrow (parseJsFlags rest {})
   let targetMods := if mods.isEmpty then [rootMod] else mods
-  discard <| orThrow (Js.verifyProjectEnv (← loadEnv targetMods (loadExts := false)) (skipFramework := false))
+  if !flags.skipVerify then
+    discard <| orThrow (Js.verifyProjectEnv (← loadEnv targetMods (loadExts := false)) (skipFramework := false))
   let env ← loadEnv targetMods (loadExts := true)
-  let deploy? ← if flags.dbName?.isSome && flags.deployName?.isNone then pure none else orThrow (findDeploySpec env rootMod flags.deployName?)
   let srvReg := Qed.serverRegistry.getState env
   let dbReg := Qed.Server.databaseRegistry.getState env
-  let modIdx? := env.getModuleIdx? rootMod.toName
-  let inRootMod (c : Name) : Bool := match modIdx?, env.getModuleIdxFor? c with
-    | some ri, some di => ri == di | _, _ => rootMod.isEmpty || c.toString == rootMod || c.toString.startsWith (rootMod ++ ".")
-  let server? : Option Qed.ServerInfo := match resolveDeployServer env deploy? with
-    | some srvName => srvReg.find? srvName
-    | none => if deploy?.isSome then none else (srvReg.toList.find? fun (_, si) => inRootMod (si.serverName ++ `dispatchM)).map Prod.snd
-  let rawDbs : List Qed.Server.DatabaseInfo := match server? with
-    | some si =>
+  let isUserConst (c : Name) : Bool :=
+    match env.getModuleIdxFor? c with
+    | some idx =>
+        match env.header.moduleNames[idx.toNat]? with
+        | some mn => !Js.isFrameworkModule mn && !Js.isToolchainModule mn
+        | none => false
+    | none => true
+  let (activeServers, rawDbs) ← match flags.deployName? with
+    | some wantDeploy =>
+        let deploy? ← orThrow (findDeploySpec env rootMod (some wantDeploy))
+        let some srvName := resolveDeployServer env deploy?
+          | fail s!"`deploy {wantDeploy}` does not reference a server in `{rootMod}`"
+        let some si := srvReg.find? srvName
+          | fail s!"unknown server `{srvName}` for `deploy {wantDeploy}`"
         let srvDbs := dbReg.toList.filterMap fun (_, di) => if si.databases.contains di.configConst then some di else none
-        let extraDbs := dbReg.toList.filterMap fun (_, di) =>
-          if inRootMod di.configConst && !srvDbs.any (·.configConst == di.configConst) then some di else none
-        srvDbs ++ extraDbs
-    | none => dbReg.toList.filterMap fun (_, di) => if inRootMod di.configConst then some di else none
+        pure ([si], srvDbs)
+    | none =>
+        let userSrvs := srvReg.toList.filterMap fun (_, si) =>
+          if isUserConst (si.serverName ++ `dispatchM) then some si else none
+        let srvDbConsts := userSrvs.flatMap (·.databases.toList)
+        let allUserDbs := dbReg.toList.filterMap fun (_, di) =>
+          if srvDbConsts.contains di.configConst || isUserConst di.configConst then some di else none
+        pure (userSrvs, allUserDbs)
+  let sortedRaw := (rawDbs.toArray.qsort fun a b => a.shortName < b.shortName || (a.shortName == b.shortName && a.dbName.toString < b.dbName.toString)).toList
   let dbs ← match flags.dbName? with
-    | none => pure rawDbs
+    | none => pure sortedRaw
     | some want =>
-        let matched := rawDbs.filter fun di => di.shortName == want || di.dbName.toString == want
+        let matched := sortedRaw.filter fun di => di.shortName == want || di.dbName.toString == want
         if !matched.isEmpty then pure matched
         else
           let anyMatched := dbReg.toList.filterMap fun (_, di) =>
             if di.shortName == want || di.dbName.toString == want then some di else none
           if !anyMatched.isEmpty then pure anyMatched
           else fail s!"unknown database `{want}` in `{rootMod}`"
+  let authPrimaryConsts : List Name := activeServers.filterMap fun si =>
+    if si.hasOnCreateAccount then si.databases[0]? else none
   let snaps ← dbs.mapM fun di => do
     let cfg ← evalDbConfig env di.configConst
     let encCols : List (String × List Qed.Server.Db.Migrate.EncColMeta) := di.tables.toList.filterMap fun t =>
       let ems := t.columns.toList.filterMap fun c =>
         c.encKey?.map fun ek =>
-          { colName := c.name, keyEnv := ek.keyEnv, fallback? := ek.fallback?, isBytes := ek.isBytes, prevKeys := ek.prevKeys : Qed.Server.Db.Migrate.EncColMeta }
+          { colName := c.name, keyEnv := ek.keyEnv, fallback? := ek.fallback?, prevKeys := ek.prevKeys : Qed.Server.Db.Migrate.EncColMeta }
       if ems.isEmpty then none else some (t.tableName, ems)
-    return Qed.Server.Db.Migrate.DbSchemaSnap.ofDbConfig cfg encCols
+    let hasAuthUsers := authPrimaryConsts.contains di.configConst
+    return Qed.Server.Db.Migrate.DbSchemaSnap.ofDbConfig cfg encCols hasAuthUsers
   return Qed.Server.Db.Migrate.SchemaBaseline.mkChecked rootMod snaps
 
 def main (args : List String) : IO Unit := do

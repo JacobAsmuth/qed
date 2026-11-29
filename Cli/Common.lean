@@ -129,6 +129,7 @@ private def paint (enabled : Bool) (code s : String) : String := if enabled then
 def bold (s : String) : String := paint true "1" s
 def green (s : String) : String := paint true "32" s
 def red (s : String) : String := paint true "31" s
+def yellow (s : String) : String := paint true "33" s
 def step (s : String) : IO Unit := do IO.println (bold s!"▸ {s}"); (← IO.getStdout).flush
 def runExceptCmd (act : ExceptT String IO UInt32) : IO UInt32 := do match ← act.run with | .ok c => return c | .error e => IO.eprintln (red s!"✗ {e}"); return 1
 private def spaces (n : Nat) : String := String.ofList (List.replicate n ' ')

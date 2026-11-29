@@ -238,15 +238,22 @@ private def runProdMigrationPureChecks (c : TestChecker) : IO Unit := do
       { name := sql!"score", colType := .int },
       { name := sql!"views", colType := .int, nullable := false }]
     checks := ["\"score\" >= 10"] }
+  let bfSpec : Migrate.BackfillSpec := {
+    table := "items", sql := "UPDATE \"items\" SET \"summary\" = $1 WHERE (\"summary\" IS NULL)",
+    setSql := "\"summary\" = $1", whereSql := "(\"summary\" IS NULL)", params := [.text "none"] }
   let snapV1 : Migrate.DbSchemaSnap := {
-    name := "ProdMigDb", endpoint := .localPostgres "prod_mig",
+    name := "ProdMigDb", endpoint := .postgresUrl "postgres://u:supersecret@db.internal:5432/prod" true,
     tables := [itemTblV1, orgTbl],
+    backfills := [bfSpec],
     encCols := [("items", [{ colName := "secret", keyEnv := "QED_MIG_TEST_KEY", fallback? := some "migrate-test-aead-key-32bytes!!!" }])] }
   let snapV2 : Migrate.DbSchemaSnap := {
     snapV1 with
     tables := [itemTblV2, orgTbl],
     encCols := [("items", [{ colName := "secret_v2", keyEnv := "QED_MIG_TEST_KEY", fallback? := some "migrate-test-aead-key-32bytes!!!" }])] }
-  let base := Migrate.SchemaBaseline.mkChecked "TestMod" [snapV1]
+  let snapOther : Migrate.DbSchemaSnap := { name := "AnalyticsDb", endpoint := .localPostgres "an", tables := [orgTbl] }
+  let base := Migrate.SchemaBaseline.mkChecked "TestMod" [snapV1.redactedForBaseline]
+  let mergedBase := Migrate.SchemaBaseline.mergeUpdate (some base) "TestMod" [snapOther]
+  let baseJson := (Qed.toJson mergedBase).render
   let rtOk := match Qed.Json.parse (Qed.toJson base).render >>= Qed.fromJson (α := Migrate.SchemaBaseline) with
     | .ok b => b.schemaHash == base.schemaHash && b.databases.length == 1 && b.databases[0]!.tables.length == 2
     | .error _ => false
@@ -262,33 +269,336 @@ private def runProdMigrationPureChecks (c : TestChecker) : IO Unit := do
   let liveV1 := Migrate.LiveDbCatalog.ofSchemaSnap snapV1
   let compatSame := Migrate.verifyRuntimeCompat liveV1 snapV1.toDbConfig
   let compatMiss := Migrate.verifyRuntimeCompat liveV1 snapV2.toDbConfig
+  -- Check verifyRuntimeCompat catches nullable-in-code/NOT-NULL-in-DB, extra NOT NULL col without DEFAULT, stale RLS policy
+  let liveStrictNull : Migrate.LiveDbCatalog := {
+    liveV1 with
+    tables := liveV1.tables.map fun lt =>
+      if lt.name == "items" then
+        { lt with
+          columns := lt.columns.map (fun c => if c.name == "summary" then { c with nullable := false } else c) ++
+            [{ name := "extra_req", pgType := "TEXT", colType? := some .text, nullable := false, hasDefault := false }],
+          policyNames := lt.policyNames ++ ["qed_delete_stale"] }
+      else lt }
+  let compatStrictErrs := Migrate.verifyRuntimeCompat liveStrictNull snapV1.toDbConfig (requireAuthUsers := true)
+  -- SQL statement splitter checks (dollar quotes, single/double quotes, nested block comments, line comments)
+  let splitScript :=
+    "-- header comment only;\n" ++
+    "BEGIN;\nSET LOCAL lock_timeout = '5000ms';\n" ++
+    "DO $qed_chk$ BEGIN /* nested /* ; */ comment */ PERFORM 'a;b''c'; END $qed_chk$;\n" ++
+    "COMMIT;\n" ++
+    "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"idx_a;b\" ON \"t\" (\"x\");\n" ++
+    "-- trailing comment only"
+  let splitStmts := Migrate.splitSqlStatements splitScript
+  -- Untouched orgs table must NOT get syncRls when only items changes
+  let orgsSynced := diffV2.ops.any fun | .syncRls t _ => t.name.raw == "orgs" | _ => false
+  -- syncRls emits ONE atomic SqlExecStep per table
+  let rlsSteps := (Migrate.SchemaOp.syncRls itemTblV1 []).toSqlSteps .online
+  -- Backfill scheduled before SET NOT NULL (phase 4 < phase 6)
+  let liveNoBf : Migrate.LiveDbCatalog := { liveV1 with appliedBackfills := [] }
+  let bfPlan := Migrate.planMigration liveNoBf snapV2 ren
+  let bfIdx := bfPlan.ops.findIdx? fun | .runBackfill _ => true | _ => false
+  let nnIdx := bfPlan.ops.findIdx? fun | .setColumnNotNull _ _ => true | _ => false
+  -- Long identifier capped cleanly to <= 63 bytes
+  let longName := fitPgIdent ("qed_fk_" ++ String.ofList (List.replicate 40 'a') ++ "_" ++ String.ofList (List.replicate 40 'b'))
+  let longName2 := fitPgIdent ("qed_fk_" ++ String.ofList (List.replicate 40 'a') ++ "_" ++ String.ofList (List.replicate 40 'c'))
   c.checkAll [
-    ("[prod-mig-pure] parsePgType handles PG format_type and SqlColType.render",
+    ("[prod-mig-pure] parsePgType handles PG format_type, arbitrary schemas, and whitespace before []",
       Migrate.parsePgType "timestamp with time zone" == some .timestamptz &&
       Migrate.parsePgType "double precision" == some .float &&
       Migrate.parsePgType "bigint[]" == some (.array .int) &&
-      Migrate.parsePgType "public.vector(1536)" == some (.vector 1536) &&
+      Migrate.parsePgType " public.vector(1536) " == some (.vector 1536) &&
+      Migrate.parsePgType "extensions.vector(768)" == some (.vector 768) &&
+      Migrate.parsePgType "text []" == some (.array .text) &&
       Migrate.parsePgType "TEXT[][]" == some (.array (.array .text))),
-    ("[prod-mig-pure] SchemaBaseline JSON roundtrip preserves hash and tables", rtOk),
-    ("[prod-mig-pure] parseRenameSpec validates safe identifiers and rejects SQLi",
+    ("[prod-mig-pure] isSafeExtName allows hyphenated PG extensions and rejects SQLi",
+      isSafeExtName "uuid-ossp" && isSafeExtName "pg_trgm" && isSafeExtName "vector" && !isSafeExtName "a;DROP"),
+    ("[prod-mig-pure] fitPgIdent keeps short names verbatim and caps long names to <= 63 chars without collision",
+      fitPgIdent "qed_fk_items_org_id" == "qed_fk_items_org_id" &&
+      longName.length <= 63 && longName2.length <= 63 && longName != longName2),
+    ("[prod-mig-pure] SchemaBaseline merge preserves untouched DBs and redacts URLs & encryption fallbacks",
+      rtOk && mergedBase.databases.length == 2 &&
+      !baseJson.contains "supersecret" && !baseJson.contains "migrate-test-aead-key-32bytes!!!"),
+    ("[prod-mig-pure] parseRenameSpec & validateRenames reject SQLi and unmatched renames",
       (Migrate.parseRenameSpec "items.old_col=new_col").isOk &&
       !(Migrate.parseRenameSpec "items.a;DROP=b").isOk &&
       !(Migrate.parseRenameSpec "items.a=a").isOk &&
-      !(Migrate.parseRenameSpec "badformat").isOk),
+      !(Migrate.parseRenameSpec "badformat").isOk &&
+      (Migrate.validateRenames liveV1 snapV2 ren).isOk &&
+      !(Migrate.validateRenames liveV1 snapV2 [{ table := "items", oldCol := "typo_col", newCol := "secret_v2" }]).isOk),
     ("[prod-mig-pure] topoSortTables orders parent before child and flags FK cycles",
       !hasCyc && sorted.map (·.name.raw) == ["orgs", "items"] && cycFlag && cycSorted.length == 2),
-    ("[prod-mig-pure] self-diff against own snapshot is empty no-op", selfPlan.isEmpty),
-    ("[prod-mig-pure] v1->v2 diff flags breaking, encrypted rename, and pre-flight checks",
-      diffV2.hasBreaking && !diffV2.hasDestructive && diffV2.hasEncryptedRename && diffV2.preFlightChecks.length == 2),
-    ("[prod-mig-pure] online SQL uses lock_timeout, NOT VALID + VALIDATE, and PG 12+ NOT NULL",
-      hasAll onlineSql ["SET lock_timeout = '5000ms'", "qed_nn_items_summary", "VALIDATE CONSTRAINT", "RENAME COLUMN \"secret\" TO \"secret_v2\""]),
+    ("[prod-mig-pure] self-diff against own snapshot (with backfills) is 0-op idempotent", selfPlan.isEmpty),
+    ("[prod-mig-pure] v1->v2 diff flags breaking, encrypted rename, does not lock untouched orgs, and orders backfill before SET NOT NULL",
+      diffV2.hasBreaking && !diffV2.hasDestructive && diffV2.hasEncryptedRename &&
+      diffV2.preFlightChecks.length == 2 && !orgsSynced && rlsSteps.length == 1 &&
+      match bfIdx, nnIdx with | some bi, some ni => bi < ni | _, _ => false),
+    ("[prod-mig-pure] online SQL scopes SET LOCAL lock_timeout per tx (never global before CONCURRENTLY/VALIDATE)",
+      hasAll onlineSql ["SET LOCAL lock_timeout = '5000ms'", "qed_nn_items_summary", "VALIDATE CONSTRAINT", "RENAME COLUMN \"secret\" TO \"secret_v2\""] &&
+      !onlineSql.contains "\nSET lock_timeout ="),
     ("[prod-mig-pure] atomic SQL wraps plan in BEGIN/COMMIT",
-      hasAll atomicSql ["BEGIN;", "COMMIT;", "SET NOT NULL"]),
-    ("[prod-mig-pure] verifyRuntimeCompat passes on matching catalog and rejects missing/nullable/mismatched cols",
-      compatSame.isEmpty && !compatMiss.isEmpty)]
+      hasAll atomicSql ["BEGIN;", "COMMIT;", "SET LOCAL lock_timeout", "SET NOT NULL"]),
+    ("[prod-mig-pure] splitSqlStatements splits multi-statement scripts respecting quotes, comments, and dollar tags",
+      splitStmts.length == 5 &&
+      splitStmts[0]! == "BEGIN" &&
+      splitStmts[2]!.startsWith "DO $qed_chk$" &&
+      splitStmts[4]!.startsWith "CREATE INDEX CONCURRENTLY"),
+    ("[prod-mig-pure] verifyRuntimeCompat passes on matching catalog and catches both nullability directions, extra NOT NULL, stale RLS, and missing auth_users",
+      compatSame.isEmpty && !compatMiss.isEmpty &&
+      compatStrictErrs.any (·.contains "NOT NULL in DB, expected nullable") &&
+      compatStrictErrs.any (·.contains "extra column `items.extra_req`") &&
+      compatStrictErrs.any (·.contains "stale Qed RLS policies") &&
+      compatStrictErrs.any (·.contains "_qed_auth_users"))]
+
+private def runProdMigrationHardeningSuite (c : TestChecker) (tmpDir : String) : IO Unit := do
+  -- 1. Real --emit-sql -> --file roundtrip with CREATE INDEX CONCURRENTLY, CHECK, RLS & verify 0-op after!
+  let idxTbl : TableSchema := {
+    name := sql!"articles"
+    columns := [
+      { name := sql!"id", colType := .int, isPrimaryKey := true },
+      { name := sql!"slug", colType := .text, isUnique := true },
+      { name := sql!"views", colType := .int, checkSql? := some "\"views\" >= 0" },
+      { name := sql!"title", colType := .text }]
+    indexes := [IndexSchema.ofCols [sql!"title"]]
+    checks := ["LENGTH(\"title\") > 0"]
+    rlsRead? := some "TRUE", rlsInsert? := some "TRUE", rlsUpdate? := some "TRUE", rlsDelete? := some "TRUE" }
+  let snapArt : Migrate.DbSchemaSnap := { name := "ArtDb", endpoint := .localPostgres "art", tables := [idxTbl] }
+  withTestPgDb c "[prod-mig-hard] provision ArtDb for --emit-sql -> --file roundtrip" "pm_hard_1" fun artUrl => do
+    c.expectOk "[prod-mig-hard] introspect empty ArtDb" (← MigrateExec.introspectPgCatalog artUrl false (some "ArtDb")) fun live0 => do
+      let plan := Migrate.planMigration live0 snapArt []
+      let emitted := plan.renderSql .online 5000 0
+      c.check "[prod-mig-hard] emitted SQL contains CREATE INDEX CONCURRENTLY" (emitted.contains "CREATE INDEX CONCURRENTLY")
+      c.expectOk "[prod-mig-hard] executeSqlFile runs emitted online SQL with CONCURRENTLY cleanly"
+        (← MigrateExec.executeSqlFile artUrl snapArt emitted [] { lockTimeoutMs := 5000 }) fun rem => do
+          c.checkEq "[prod-mig-hard] post---file remaining plan is 0 ops" rem.ops.length 0
+    -- Test partial SQL file records 'partial' (NOT 'applied')
+    c.expectOk "[prod-mig-hard] partial SQL file leaves non-empty remaining plan and does not mark applied"
+      (← MigrateExec.executeSqlFile artUrl { snapArt with tables := [{ idxTbl with columns := idxTbl.columns ++ [{ name := sql!"tag", colType := .text, nullable := true }] }] } "SELECT 1;" []) fun rem => do
+        c.check "[prod-mig-hard] partial SQL file reports remaining ops" (!rem.isEmpty)
+    -- Test RLS removal (drop rlsDelete?, then drop ALL RLS) + alterColumnType on RLS-referenced column + CHECK/index/FK edits!
+    let idxTblDropDel : TableSchema := { idxTbl with rlsDelete? := none }
+    let snapDropDel : Migrate.DbSchemaSnap := { snapArt with tables := [idxTblDropDel] }
+    c.expectOk "[prod-mig-hard] remove rlsDelete? drops qed_delete_articles"
+      (← MigrateExec.executeMigrationPlan artUrl snapDropDel [] { mode := .online }) fun _ => pure ()
+    c.expectOk "[prod-mig-hard] verify qed_delete_articles gone & 0-op idempotent" (← MigrateExec.introspectPgCatalog artUrl false (some "ArtDb")) fun liveD => do
+      let pols := (liveD.tables.find? (·.name == "articles")).map (·.policyNames) |>.getD []
+      c.checkAll [
+        ("[prod-mig-hard] qed_delete_articles dropped from pg_policies", !pols.contains "qed_delete_articles"),
+        ("[prod-mig-hard] re-plan after rlsDelete? removal is 0 ops", (Migrate.planMigration liveD snapDropDel []).ops.length == 0)]
+    -- Alter column type on a column referenced by an RLS policy (views: BIGINT -> TEXT) without [0A000]!
+    let idxTblRlsCol : TableSchema := {
+      idxTblDropDel with
+      rlsRead? := some "\"views\" IS NOT NULL" }
+    c.expectOk "[prod-mig-hard] set RLS referencing views column"
+      (← MigrateExec.executeMigrationPlan artUrl { snapArt with tables := [idxTblRlsCol] } [] { mode := .online }) fun _ => pure ()
+    let idxTblAlterType : TableSchema := {
+      idxTblRlsCol with
+      columns := idxTblRlsCol.columns.map fun col =>
+        if col.name.raw == "views" then { col with colType := .text, checkSql? := some "LENGTH(\"views\") > 0" } else col
+      indexes := [IndexSchema.ofCols [sql!"title"] (isUnique := true)]
+      checks := ["LENGTH(\"title\") >= 2"] }
+    c.expectOk "[prod-mig-hard] alterColumnType on RLS-referenced col + edit CHECK + edit index succeeds"
+      (← MigrateExec.executeMigrationPlan artUrl { snapArt with tables := [idxTblAlterType] } [] { mode := .online }) fun _ => pure ()
+    c.expectOk "[prod-mig-hard] post-alter/edit re-plan is 0 ops" (← MigrateExec.introspectPgCatalog artUrl false (some "ArtDb")) fun liveA => do
+      c.checkEq "[prod-mig-hard] 0 ops after type+CHECK+index edits" (Migrate.planMigration liveA { snapArt with tables := [idxTblAlterType] } []).ops.length 0
+    -- Remove ALL RLS from table -> relrowsecurity = false, 0 policies
+    let idxTblNoRls : TableSchema := {
+      idxTblAlterType with rlsRead? := none, rlsInsert? := none, rlsUpdate? := none, rlsDelete? := none, rlsUpdateTrigger? := none }
+    c.expectOk "[prod-mig-hard] removing all RLS disables RLS cleanly"
+      (← MigrateExec.executeMigrationPlan artUrl { snapArt with tables := [idxTblNoRls] } [] { mode := .online }) fun _ => pure ()
+    c.expectOk "[prod-mig-hard] verify RLS disabled on articles" (← MigrateExec.introspectPgCatalog artUrl false (some "ArtDb")) fun liveN => do
+      let tbl? := liveN.tables.find? (·.name == "articles")
+      c.check "[prod-mig-hard] relrowsecurity=false and 0 policies" (tbl?.any fun t => !t.rlsEnabled && !t.rlsForced && t.policyNames.isEmpty)
+    -- Backfill on a NON-RLS table as NOBYPASSRLS (qed_app) must NOT enable RLS lockout!
+    discard <| PgWire.execParameterized artUrl "INSERT INTO \"articles\" (\"id\", \"slug\", \"views\", \"title\") VALUES (1, 's1', '0', 'ab'), (2, 's2', '0', 'cd')" #[]
+    let bfNonRls : Migrate.BackfillSpec := {
+      table := "articles",
+      sql := "UPDATE \"articles\" SET \"views\" = $1 WHERE (\"id\" > $2)",
+      setSql := "\"views\" = $1", whereSql := "(\"id\" > $2)", params := [.text "42", .int 0] }
+    let snapWithBf : Migrate.DbSchemaSnap := { snapArt with tables := [idxTblNoRls], backfills := [bfNonRls] }
+    c.expectOk "[prod-mig-hard] executeMigrationPlan with backfill on non-RLS table succeeds"
+      (← MigrateExec.executeMigrationPlan artUrl snapWithBf [] { mode := .online, batchSize := 1 }) fun _ => pure ()
+    c.expectOk "[prod-mig-hard] non-RLS table stays RLS-disabled & backfill is idempotent (0 ops on re-plan)"
+      (← MigrateExec.introspectPgCatalog artUrl false (some "ArtDb")) fun liveBf => do
+        let tbl? := liveBf.tables.find? (·.name == "articles")
+        let cntRes ← PgWire.execParameterized artUrl "SELECT COUNT(*) FROM \"articles\" WHERE \"views\" = '42'" #[]
+        let cnt := match cntRes with | .ok r => (r.rows[0]?.bind (·[0]?)) == some (.int 2) | .error _ => false
+        c.checkAll [
+          ("[prod-mig-hard] non-RLS table did NOT get locked out by ENABLE RLS", tbl?.any fun t => !t.rlsEnabled && !t.rlsForced),
+          ("[prod-mig-hard] backfill referencing PK column updated all 2 rows", cnt),
+          ("[prod-mig-hard] re-plan with applied backfill is 0-op idempotent", (Migrate.planMigration liveBf snapWithBf []).ops.length == 0)]
+
+  -- 2. FK cycle on fresh DB + FK onDelete edit + >63-char long table/col names + resetDevDatabase stale table cleanup!
+  let longTblName := sql!"very_long_table_name_for_postgresql_namedatalen_boundary_test"
+  let longColName := sql!"very_long_column_name_for_postgresql_namedatalen_boundary"
+  let cycA : TableSchema := {
+    name := sql!"cyc_a"
+    columns := [
+      { name := sql!"id", colType := .int, isPrimaryKey := true },
+      { name := sql!"b_id", colType := .int, nullable := true, references? := some (sql!"cyc_b", sql!"id"), onDelete := .noAction }] }
+  let cycB : TableSchema := {
+    name := sql!"cyc_b"
+    columns := [
+      { name := sql!"id", colType := .int, isPrimaryKey := true },
+      { name := sql!"a_id", colType := .int, nullable := true, references? := some (sql!"cyc_a", sql!"id"), onDelete := .noAction }] }
+  let longTbl : TableSchema := {
+    name := longTblName
+    columns := [
+      { name := sql!"id", colType := .int, isPrimaryKey := true },
+      { name := longColName, colType := .int, isUnique := true, nullable := true,
+        references? := some (sql!"cyc_a", sql!"id"), checkSql? := some s!"\"{longColName.raw}\" >= 0" }]
+    checks := [s!"\"{longColName.raw}\" < 1000"]
+    rlsRead? := some "TRUE", rlsUpdateTrigger? := some "TRUE" }
+  let snapCyc : Migrate.DbSchemaSnap := { name := "CycDb", endpoint := .localPostgres "cyc", tables := [cycA, cycB, longTbl] }
+  withTestPgDb c "[prod-mig-hard] provision CycDb" "pm_hard_2" fun cycUrl => do
+    c.expectOk "[prod-mig-hard] FK cycle + >63-byte names migrate cleanly on fresh DB"
+      (← MigrateExec.executeMigrationPlan cycUrl snapCyc [] { mode := .online }) fun _ => pure ()
+    c.expectOk "[prod-mig-hard] FK cycle + >63-byte names re-plan is 0-op idempotent"
+      (← MigrateExec.introspectPgCatalog cycUrl false (some "CycDb")) fun liveC => do
+        c.checkEq "[prod-mig-hard] 0 ops on CycDb re-plan" (Migrate.planMigration liveC snapCyc []).ops.length 0
+    -- Change FK onDelete from noAction -> cascade on cyc_a.b_id
+    let cycACasc : TableSchema := {
+      cycA with columns := cycA.columns.map fun col => if col.name.raw == "b_id" then { col with onDelete := .cascade } else col }
+    let snapCyc2 : Migrate.DbSchemaSnap := { snapCyc with tables := [cycACasc, cycB, longTbl] }
+    c.expectOk "[prod-mig-hard] FK onDelete edit (noAction -> cascade) applies cleanly"
+      (← MigrateExec.executeMigrationPlan cycUrl snapCyc2 [] { mode := .online }) fun _ => pure ()
+    c.expectOk "[prod-mig-hard] FK onDelete edit verified in catalog & 0-op on re-plan"
+      (← MigrateExec.introspectPgCatalog cycUrl false (some "CycDb")) fun liveC2 => do
+        let fkCasc := (liveC2.tables.find? (·.name == "cyc_a")).any fun t =>
+          t.foreignKeys.any fun fk => fk.col == "b_id" && fk.onDelete == .cascade && fk.validated
+        c.checkAll [
+          ("[prod-mig-hard] cyc_a.b_id FK now ON DELETE CASCADE & validated", fkCasc),
+          ("[prod-mig-hard] 0 ops after FK onDelete change", (Migrate.planMigration liveC2 snapCyc2 []).ops.length == 0)]
+    -- Drop cyc_b from target snap, then resetDevDatabase must STILL drop stale cyc_b + trigger functions!
+    let snapReduced : Migrate.DbSchemaSnap := { snapCyc2 with tables := [cycA] }
+    c.expectOk "[prod-mig-hard] resetDevDatabase drops stale live tables and trigger functions"
+      (← MigrateExec.resetDevDatabase cycUrl false snapReduced) fun _ => pure ()
+    c.expectOk "[prod-mig-hard] post-reset catalog has 0 user tables"
+      (← MigrateExec.introspectPgCatalog cycUrl false (some "CycDb")) fun liveRst => do
+        c.checkEq "[prod-mig-hard] 0 tables after resetDevDatabase" liveRst.tables.length 0
+
+  -- 3. Lossless copyDatabase: DOUBLE PRECISION (15+ digits, 1e-9, NaN, Infinity, -Infinity), BYTEA,
+  --    same-URL rejection, pre-migrated empty target NOT skipped, --force refresh, PK-less table, sequence sync!
+  let lossTbl : TableSchema := {
+    name := sql!"metrics"
+    columns := [
+      { name := sql!"id", colType := .int, isPrimaryKey := true },
+      { name := sql!"val", colType := .float },
+      { name := sql!"raw", colType := .bytes }] }
+  let noPkTbl : TableSchema := {
+    name := sql!"events_nopk"
+    columns := [
+      { name := sql!"tag", colType := .text },
+      { name := sql!"n", colType := .int }] }
+  let snapLoss : Migrate.DbSchemaSnap := { name := "LossDb", endpoint := .localPostgres "loss", tables := [lossTbl, noPkTbl] }
+  withTestPgDb c "[prod-mig-hard] provision LossDb src" "pm_hard_loss_src" fun lSrc => do
+    -- Create metrics with BIGSERIAL id to test sequence sync + events_nopk without PK
+    discard <| PgWire.execDdl lSrc "CREATE TABLE \"metrics\" (\"id\" BIGSERIAL PRIMARY KEY, \"val\" DOUBLE PRECISION NOT NULL, \"raw\" BYTEA NOT NULL); CREATE TABLE \"events_nopk\" (\"tag\" TEXT NOT NULL, \"n\" BIGINT NOT NULL);"
+    discard <| PgWire.execDdl lSrc
+      "INSERT INTO \"metrics\" (\"id\", \"val\", \"raw\") VALUES (10, 1.234567890123456, '\\x0001feff'), (20, 1e-9, '\\xdeadbeef'), (30, 'NaN'::double precision, '\\x'), (40, 'Infinity'::double precision, '\\x42'), (50, '-Infinity'::double precision, '\\x99');"
+    discard <| PgWire.execDdl lSrc "INSERT INTO \"events_nopk\" (\"tag\", \"n\") VALUES ('a', 1), ('b', 2), ('b', 2);"
+    c.checkErrContains "[prod-mig-hard] copyDatabase rejects fromUrl == toUrl"
+      (← MigrateExec.copyDatabase lSrc lSrc snapLoss []) "same PostgreSQL database"
+    withTestPgDb c "[prod-mig-hard] provision LossDb dst" "pm_hard_loss_dst" fun lDst => do
+      -- Pre-migrate empty target DB via online mode -> copyDatabase MUST NOT falsely skip it!
+      c.expectOk "[prod-mig-hard] pre-migrate empty target schema"
+        (← MigrateExec.executeMigrationPlan lDst snapLoss [] { mode := .online }) fun _ => pure ()
+      -- Also attach a BIGSERIAL sequence to metrics.id on target to test sequence sync
+      discard <| PgWire.execDdl lDst "CREATE SEQUENCE IF NOT EXISTS metrics_id_seq OWNED BY \"metrics\".\"id\"; ALTER TABLE \"metrics\" ALTER COLUMN \"id\" SET DEFAULT nextval('metrics_id_seq');"
+      c.expectOk "[prod-mig-hard] copyDatabase does NOT skip pre-migrated empty target & preserves floats/NaN/Inf/bytes/no-PK"
+        (← MigrateExec.copyDatabase lSrc lDst snapLoss [] { batchSize := 2 }) fun rep => do
+          c.checkAll [
+            ("[prod-mig-hard] pre-migrated empty target was copied (not skipped)", !rep.skipped),
+            ("[prod-mig-hard] copied 5 metrics + 3 PK-less events = 8 rows", rep.rowsCopied == 8)]
+      c.expectOk "[prod-mig-hard] verify exact DOUBLE PRECISION + NaN/Inf + BYTEA on target"
+        (← PgWire.execParameterized lDst "SELECT \"id\", \"val\"::text, encode(\"raw\", 'hex') FROM \"metrics\" ORDER BY \"id\" ASC" #[]) fun res => do
+          let ok1 := res.rows[0]? == some #[.int 10, .text "1.234567890123456", .text "0001feff"]
+          let ok2 := res.rows[1]? == some #[.int 20, .text "1e-09", .text "deadbeef"]
+          let ok3 := res.rows[2]? == some #[.int 30, .text "NaN", .text ""]
+          let ok4 := res.rows[3]? == some #[.int 40, .text "Infinity", .text "42"]
+          let ok5 := res.rows[4]? == some #[.int 50, .text "-Infinity", .text "99"]
+          c.check "[prod-mig-hard] all 5 float/NaN/Inf/bytea rows preserved bit-for-bit" (ok1 && ok2 && ok3 && ok4 && ok5)
+      -- Verify sequence synced past MAX(id)=50
+      c.expectOk "[prod-mig-hard] BIGSERIAL sequence synced past MAX(id)=50"
+        (← PgWire.execParameterized lDst "INSERT INTO \"metrics\" (\"val\", \"raw\") VALUES (3.5, '\\x01') RETURNING \"id\"" #[]) fun res => do
+          let nextId : Nat := match res.rows[0]?.bind (·[0]?) with | some (SqlVal.int n) => n.toNat | _ => 0
+          c.check "[prod-mig-hard] nextval > 50" (Nat.blt 50 nextId)
+      -- Verify --force refreshes target cleanly (removes the extra row id=51 and produces exact 3 PK-less rows, zero duplicates!)
+      c.expectOk "[prod-mig-hard] copyDatabase --force refreshes stale rows and avoids PK-less duplicates"
+        (← MigrateExec.copyDatabase lSrc lDst snapLoss [] { batchSize := 2 } (force := true)) fun rep => do
+          c.check "[prod-mig-hard] --force copied exact 8 rows" (!rep.skipped && rep.rowsCopied == 8)
+
+  -- 4. Missing encryption key fails BEFORE RENAME COLUMN, and interrupted AEAD re-encryption is idempotent!
+  let encTblV1 : TableSchema := {
+    name := sql!"secrets"
+    columns := [{ name := sql!"id", colType := .int, isPrimaryKey := true }, { name := sql!"s1", colType := .text }] }
+  let encTblV2 : TableSchema := {
+    name := sql!"secrets"
+    columns := [{ name := sql!"id", colType := .int, isPrimaryKey := true }, { name := sql!"s2", colType := .text }] }
+  let encKey := "hardening-aead-key-32bytes!!!!!!"
+  let snapEnc1 : Migrate.DbSchemaSnap := {
+    name := "EncHardDb", endpoint := .localPostgres "eh", tables := [encTblV1],
+    encCols := [("secrets", [{ colName := "s1", keyEnv := "QED_NONEXISTENT_KEY_XYZ" }])] }
+  let snapEnc2NoKey : Migrate.DbSchemaSnap := {
+    name := "EncHardDb", endpoint := .localPostgres "eh", tables := [encTblV2],
+    encCols := [("secrets", [{ colName := "s2", keyEnv := "QED_NONEXISTENT_KEY_XYZ" }])] }
+  let encMetaOk : Migrate.EncColMeta := { colName := "s2", keyEnv := "QED_NONEXISTENT_KEY_XYZ", fallback? := some encKey }
+  let snapEnc2Ok : Migrate.DbSchemaSnap := {
+    name := "EncHardDb", endpoint := .localPostgres "eh", tables := [encTblV2],
+    encCols := [("secrets", [encMetaOk])] }
+  withTestPgDb c "[prod-mig-hard] provision EncHardDb" "pm_hard_enc" fun encUrl => do
+    c.expectOk "[prod-mig-hard] init EncHardDb" (← MigrateExec.executeMigrationPlan encUrl snapEnc1 [] { mode := .online }) fun _ => pure ()
+    let ct1 ← match ← Prim.aeadEncrypt encKey.toUTF8 "secrets.s1".toUTF8 "alpha".toUTF8 with | .ok b => pure (Qed.Base64.encode b) | .error _ => pure ""
+    let ct2 ← match ← Prim.aeadEncrypt encKey.toUTF8 "secrets.s2".toUTF8 "beta".toUTF8 with | .ok b => pure (Qed.Base64.encode b) | .error _ => pure ""
+    discard <| PgWire.execParameterized encUrl "INSERT INTO \"secrets\" (\"id\", \"s1\") VALUES (1, $1), (2, $2)" #[.text ct1, .text ct2]
+    let renS : List Migrate.RenameSpec := [{ table := "secrets", oldCol := "s1", newCol := "s2" }]
+    c.checkErrContains "[prod-mig-hard] missing encryption key aborts BEFORE RENAME COLUMN"
+      (← MigrateExec.executeMigrationPlan encUrl snapEnc2NoKey renS { mode := .atomic }) "missing required encryption key"
+    c.expectOk "[prod-mig-hard] column s1 still intact after key pre-flight abort"
+      (← MigrateExec.introspectPgCatalog encUrl false (some "EncHardDb")) fun liveE => do
+        let hasS1 := (liveE.tables.find? (·.name == "secrets")).any fun t => t.columns.any (·.name == "s1")
+        c.check "[prod-mig-hard] s1 was not renamed before key check" hasS1
+    -- Row 1 has oldAad (secrets.s1) while row 2 ALREADY has newAad (secrets.s2) -> atomic rename + idempotent resume succeeds!
+    c.expectOk "[prod-mig-hard] --atomic encrypted rename with mixed oldAad/newAad rows succeeds idempotently"
+      (← MigrateExec.executeMigrationPlan encUrl snapEnc2Ok renS { mode := .atomic }) fun _ => pure ()
+    c.expectOk "[prod-mig-hard] both rows decrypt cleanly under secrets.s2"
+      (← PgWire.execParameterized encUrl "SELECT \"s2\" FROM \"secrets\" ORDER BY \"id\" ASC" #[]) fun res => do
+        let decAt (i : Nat) : IO (Option String) := do
+          match res.rows[i]?.bind (·[0]?) with
+          | some (SqlVal.text b64) =>
+              let raw := (Qed.Base64.decode b64).toOption.getD ByteArray.empty
+              match ← Prim.aeadDecrypt encKey.toUTF8 "secrets.s2".toUTF8 raw with
+              | .ok pt => return String.fromUTF8? pt
+              | .error _ => return none
+          | _ => return none
+        let p1 ← decAt 0
+        let p2 ← decAt 1
+        c.check "[prod-mig-hard] row 1='alpha', row 2='beta' under new AAD" (p1 == some "alpha" && p2 == some "beta")
+
+  -- 5. CLI flag conflict rejection + multi-DB baseline merge + secret redaction
+  let (cwd, qedBin, lp) := (← IO.currentDir, ← qedBinPath, ← getLeanPath)
+  let cliEnv := #[("QED_HOME", some cwd.toString), ("QED_PREBUILT", some "1"), ("LEAN_PATH", some lp)]
+  let conflictCases : List (String × Array String) := [
+    ("--file --dry-run", #["migrate", "--file", s!"{tmpDir}/x.sql", "--dry-run", "--skip-build"]),
+    ("--snapshot --dry-run", #["migrate", "--snapshot", "--dry-run", "--skip-build"]),
+    ("--dev --reset --emit-sql", #["migrate", "--dev", "--reset", "--emit-sql", s!"{tmpDir}/x.sql", "--skip-build"]),
+    ("--dry-run --check", #["migrate", "--dry-run", "--check", "--skip-build"]),
+    ("--from/--to --offline", #["migrate", "--from", "postgres://127.0.0.1/a", "--to", "postgres://127.0.0.1/b", "--offline", "--skip-build"])]
+  forList conflictCases fun (lbl, args) => do
+    let (code, _, err) ← runCmd qedBin args (cwd := some cwd) (env := cliEnv)
+    c.check s!"[cli-migrate-hard] rejects conflicting flags `{lbl}`" (code != 0) err
+  -- Multi-DB snapshot merge: snapshotting VaultDb then EncVaultDb preserves BOTH DBs and redacts secrets!
+  let multiSnap := s!"{tmpDir}/multi_schema.json"
+  let (c1, _, e1) ← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build", "--baseline", multiSnap] (cwd := some cwd) (env := cliEnv)
+  let (c2, _, e2) ← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecks", "--db", "EncVaultDb", "--skip-build", "--baseline", multiSnap] (cwd := some cwd) (env := cliEnv)
+  let multiTxt ← IO.FS.readFile multiSnap
+  let hasBoth := multiTxt.contains "\"VaultDb\"" && multiTxt.contains "\"EncVaultDb\""
+  let noFallbackSecret := !multiTxt.contains "dev-enc-vault-key"
+  c.check "[cli-migrate-hard] --snapshot --db merges without wiping other DBs and redacts encryption fallbacks"
+    (c1 == 0 && c2 == 0 && hasBoth && noFallbackSecret) (e1 ++ e2)
 
 private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Unit := do
   runProdMigrationPureChecks c
+  runProdMigrationHardeningSuite c tmpDir
   let encKey := "migrate-test-aead-key-32bytes!!!"
   let encMetaV1 : Migrate.EncColMeta := { colName := "secret", keyEnv := "QED_MIG_TEST_KEY", fallback? := some encKey }
   let encMetaV2 : Migrate.EncColMeta := { colName := "secret_v2", keyEnv := "QED_MIG_TEST_KEY", fallback? := some encKey }
@@ -329,10 +639,7 @@ private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Uni
     tables := [itemTblV2, orgTbl], encCols := [("items", [encMetaV2])] }
   withTestPgDb c "[prod-mig] provision source PG DB" "pm_src" fun srcUrl => do
     -- 1. Online initial creation + idempotent no-op + read-only startup verify
-    let live0 ← match ← MigrateExec.introspectPgCatalog srcUrl false (some "ProdMigDb") with
-      | .ok l => pure l | .error e => c.check "[prod-mig] introspect empty" false e; return
-    let pInit := Migrate.planMigration live0 snapV1 []
-    c.expectOk "[prod-mig] online v1 init" (← MigrateExec.executeMigrationPlan srcUrl snapV1 pInit { mode := .online }) fun n => do
+    c.expectOk "[prod-mig] online v1 init" (← MigrateExec.executeMigrationPlan srcUrl snapV1 [] { mode := .online }) fun n => do
       c.check "[prod-mig] online v1 applied ops" (n >= 4)
     c.expectOk "[prod-mig] introspect after v1" (← MigrateExec.introspectPgCatalog srcUrl false (some "ProdMigDb")) fun live1 => do
       let pNoop := Migrate.planMigration live1 snapV1 []
@@ -360,22 +667,18 @@ private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Uni
       seedRow id owner sum? score s!"top-secret-{id}"
     -- 3. Pre-flight catches NULL summary (6 rows) AND score < 10 (1 row) BEFORE mutating schema!
     let renV2 : List Migrate.RenameSpec := [{ table := "items", oldCol := "secret", newCol := "secret_v2" }]
-    c.expectOk "[prod-mig] introspect before v2" (← MigrateExec.introspectPgCatalog srcUrl false (some "ProdMigDb")) fun livePre => do
-      let pV2 := Migrate.planMigration livePre snapV2 renV2
-      c.checkErrContains "[prod-mig] pre-flight aborts v2 before mutating on violating rows"
-        (← MigrateExec.executeMigrationPlan srcUrl snapV2 pV2 { mode := .online }) "pre-flight data checks failed"
+    c.checkErrContains "[prod-mig] pre-flight aborts v2 before mutating on violating rows"
+      (← MigrateExec.executeMigrationPlan srcUrl snapV2 renV2 { mode := .online }) "pre-flight data checks failed"
     -- 4. Fix violating rows using keyset-batched backfill (batchSize := 3 across 12 rows!)
     let bfSum : Migrate.BackfillSpec := { table := "items", sql := "UPDATE \"items\" SET \"summary\" = $1 WHERE (\"summary\" IS NULL)", params := [.text "backfilled"] }
     let bfScore : Migrate.BackfillSpec := { table := "items", sql := "UPDATE \"items\" SET \"score\" = $1 WHERE (\"score\" < $2)", params := [.int 10, .int 10] }
     c.checkOkBy "[prod-mig] keyset-batched backfill updates all 6 NULL summaries (batchSize=3)"
-      (← MigrateExec.runBatchedBackfill srcUrl false false itemTblV1 bfSum (batchSize := 3)) id 6
+      (← MigrateExec.runBatchedBackfill srcUrl false false true itemTblV1 bfSum (batchSize := 3)) id 6
     c.checkOkBy "[prod-mig] keyset-batched backfill fixes score < 10 row"
-      (← MigrateExec.runBatchedBackfill srcUrl false false itemTblV1 bfScore (batchSize := 3)) id 1
+      (← MigrateExec.runBatchedBackfill srcUrl false false true itemTblV1 bfScore (batchSize := 3)) id 1
     -- 5. Now online v2 migration succeeds (PG 12+ NOT NULL, VALIDATE CHECK, add column, rename + AEAD re-encryption!)
-    c.expectOk "[prod-mig] introspect after backfill" (← MigrateExec.introspectPgCatalog srcUrl false (some "ProdMigDb")) fun liveReady => do
-      let pV2 := Migrate.planMigration liveReady snapV2 renV2
-      c.expectOk "[prod-mig] online v1->v2 apply succeeds" (← MigrateExec.executeMigrationPlan srcUrl snapV2 pV2 { mode := .online, batchSize := 4 }) fun n => do
-        c.check "[prod-mig] v1->v2 applied ops" (n >= 4)
+    c.expectOk "[prod-mig] online v1->v2 apply succeeds" (← MigrateExec.executeMigrationPlan srcUrl snapV2 renV2 { mode := .online, batchSize := 4 }) fun n => do
+      c.check "[prod-mig] v1->v2 applied ops" (n >= 4)
     c.expectOk "[prod-mig] post-v2 catalog matches cleanly" (← MigrateExec.introspectPgCatalog srcUrl false (some "ProdMigDb")) fun livePost => do
       let pAfter := Migrate.planMigration livePost snapV2 []
       c.checkEq "[prod-mig] post-v2 re-plan is 0-op no-op" pAfter.ops.length 0
@@ -407,9 +710,9 @@ private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Uni
       let pDrop := Migrate.planMigration liveV2 snapV3 []
       c.check "[prod-mig] v3 plan marked destructive" pDrop.hasDestructive
       c.checkErrContains "[prod-mig] destructive plan rejected without --allow-destructive"
-        (← MigrateExec.executeMigrationPlan srcUrl snapV3 pDrop { mode := .atomic, allowDestructive := false }) "allow-destructive"
+        (← MigrateExec.executeMigrationPlan srcUrl snapV3 [] { mode := .atomic, allowDestructive := false }) "allow-destructive"
       c.expectOk "[prod-mig] destructive drop succeeds in --atomic mode with --allow-destructive"
-        (← MigrateExec.executeMigrationPlan srcUrl snapV3 pDrop { mode := .atomic, allowDestructive := true }) fun _ => pure ()
+        (← MigrateExec.executeMigrationPlan srcUrl snapV3 [] { mode := .atomic, allowDestructive := true }) fun _ => pure ()
     -- 7. Resumable FK-ordered `--from` -> `--to` new-DB copy (with RLS source + AEAD rename + `_qed_auth_users` + resume!)
     let itemTblNewDb : TableSchema := {
       itemTblV2 with
@@ -453,7 +756,7 @@ private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Uni
       discard <| PgWire.execParameterizedWithSession dstUrl "DELETE FROM \"items\" WHERE \"id\" > 6" #[] "alice" "user:alice"
       discard <| PgWire.execParameterizedWithSession dstUrl "DELETE FROM \"items\" WHERE \"id\" > 6" #[] "bob" "user:bob"
       discard <| PgWire.execParameterized dstUrl
-        "UPDATE \"_qed_migration_state\" SET \"last_cursor\" = '[6]', \"rows_copied\" = 6, \"completed\" = FALSE WHERE \"db_name\" = 'ProdMigDb' AND \"table_name\" = 'items'" #[]
+        "UPDATE \"_qed_migration_state\" SET \"last_cursor\" = '[\"6\"]', \"rows_copied\" = 6, \"completed\" = FALSE WHERE \"db_name\" = 'ProdMigDb' AND \"table_name\" = 'items'" #[]
       discard <| PgWire.execParameterized dstUrl "DELETE FROM \"_qed_migrations\"" #[]
       c.expectOk "[prod-mig] copyDatabase resumes cleanly from partial cursor"
         (← MigrateExec.copyDatabase srcUrl dstUrl snapNewDb copyRen { batchSize := 3 }) fun rep => do
@@ -464,7 +767,8 @@ private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Uni
     let snapFile := s!"{tmpDir}/vault_schema.json"
     let sqlFile := s!"{tmpDir}/vault_plan.sql"
     let (snCode, snOut, snErr) ← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build", "--baseline", snapFile] (cwd := some cwd) (env := cliEnv)
-    c.check "[cli-migrate] --snapshot writes qed_schema.json" (snCode == 0 && (← System.FilePath.pathExists snapFile)) (snOut ++ snErr)
+    let snapExists ← System.FilePath.pathExists snapFile
+    c.check "[cli-migrate] --snapshot writes qed_schema.json" (snCode == 0 && snapExists) (snOut ++ snErr)
     let (rstCode, _, rstErr) ← runCmd qedBin #["migrate", "--reset", "--env", "prod", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
     c.check "[cli-migrate] --reset strictly rejected on --env prod" (rstCode != 0 && rstErr.contains "strictly restricted to `--env dev`") rstErr
     withTestPgDb c "[cli-migrate] provision VaultDb live DB" "cli_vault_1" fun v1Url => do
@@ -473,27 +777,28 @@ private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Uni
       let (chkPreCode, _, _) ← runCmd qedBin #["migrate", "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
       c.check "[cli-migrate] --check exits 1 before migration" (chkPreCode != 0)
       let (emCode, _, emErr) ← runCmd qedBin #["migrate", "--emit-sql", sqlFile, "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
-      c.check "[cli-migrate] --emit-sql writes SQL file" (emCode == 0 && (← System.FilePath.pathExists sqlFile)) emErr
-      let (appCode, appOut, appErr) ← runCmd qedBin #["migrate", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build", "--baseline", snapFile] (cwd := some cwd) (env := cliEnv)
-      c.check "[cli-migrate] default apply migrates VaultDb" (appCode == 0 && appOut.contains "migrated `VaultDb`") (appOut ++ appErr)
+      let sqlExists ← System.FilePath.pathExists sqlFile
+      c.check "[cli-migrate] --emit-sql writes SQL file" (emCode == 0 && sqlExists) emErr
+      -- Apply the emitted SQL file directly via `--file` (real end-to-end roundtrip with CREATE INDEX CONCURRENTLY!)
+      let (fEmCode, fEmOut, fEmErr) ← runCmd qedBin #["migrate", "--file", sqlFile, "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
+      c.check "[cli-migrate] --emit-sql -> --file roundtrip succeeds on VaultDb with CONCURRENTLY" (fEmCode == 0 && fEmOut.contains "matches compiled schema") (fEmOut ++ fEmErr)
       let (chkPostCode, chkPostOut, chkPostErr) ← runCmd qedBin #["migrate", "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
-      c.check "[cli-migrate] --check exits 0 after migration" (chkPostCode == 0 && chkPostOut.contains "up to date") (chkPostOut ++ chkPostErr)
+      c.check "[cli-migrate] --check exits 0 after --file migration" (chkPostCode == 0 && chkPostOut.contains "up to date") (chkPostOut ++ chkPostErr)
       let (noopCode, noopOut, noopErr) ← runCmd qedBin #["migrate", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
       c.check "[cli-migrate] second run is clean no-op" (noopCode == 0 && noopOut.contains "no migration needed") (noopOut ++ noopErr)
-      -- Seed 1 note and test CLI `--from` -> `--to` into a fresh DB!
+      -- Seed 1 note and test CLI `--from` -> `--to` with `--check` (before & after) into a fresh DB!
       discard <| PgWire.execParameterizedWithSession v1Url
         "INSERT INTO \"notes\" (\"id\", \"ownerId\", \"body\", \"version\", \"status\") VALUES (1, 'alice', 'cli-copied-note', 0, 'draft')" #[] "alice" "user:alice"
       withTestPgDb c "[cli-migrate] provision VaultDb target DB" "cli_vault_2" fun v2Url => do
+        let (cpChkPre, _, _) ← runCmd qedBin #["migrate", "--from", v1Url, "--to", v2Url, "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
+        c.check "[cli-migrate] --from/--to --check exits 1 before copy (read-only)" (cpChkPre != 0)
         let (cpCode, cpOut, cpErr) ← runCmd qedBin #["migrate", "--from", v1Url, "--to", v2Url, "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
         c.check "[cli-migrate] --from -> --to migrates live VaultDb via CLI" (cpCode == 0 && cpOut.contains "migrated `VaultDb` to new DB") (cpOut ++ cpErr)
+        let (cpChkPost, _, cpChkPostErr) ← runCmd qedBin #["migrate", "--from", v1Url, "--to", v2Url, "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
+        c.check "[cli-migrate] --from/--to --check exits 0 after copy" (cpChkPost == 0) cpChkPostErr
         c.checkOkBy "[cli-migrate] copied VaultDb note readable under FORCE RLS"
           (← PgWire.execParameterizedWithSession v2Url "SELECT \"body\" FROM \"notes\" WHERE \"id\" = 1" #[] "alice" "user:alice")
           (·.rows == #[#[.text "cli-copied-note"]]) true
-      -- Test `--file` custom SQL execution
-      let customSqlFile := s!"{tmpDir}/custom.sql"
-      IO.FS.writeFile customSqlFile "SELECT 1;\n"
-      let (fCode, fOut, fErr) ← runCmd qedBin #["migrate", "--file", customSqlFile, "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
-      c.check "[cli-migrate] --file executes custom SQL and verifies schema match" (fCode == 0 && fOut.contains "matches compiled schema") (fOut ++ fErr)
       -- Test `--offline --check` against matching baseline (exit 0) and modified baseline (exit 1)
       let (offOkCode, _, offOkErr) ← runCmd qedBin #["migrate", "--offline", "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build", "--baseline", snapFile] (cwd := some cwd) (env := cliEnv)
       c.check "[cli-migrate] --offline --check exits 0 against matching baseline" (offOkCode == 0) offOkErr

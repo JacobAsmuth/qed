@@ -8,7 +8,7 @@ namespace Qed.Cli
 def defaultBaselinePath : FilePath := "qed_schema.json"
 
 structure MigrateCliOpts where
-  (dryRun checkOnly snapshot offline allowDestructive force reset skipBuild showHelp : Bool := false)
+  (dryRun checkOnly snapshot offline allowDestructive force reset skipBuild showHelp envExplicit : Bool := false)
   mode          : MigrationMode := .online
   envStr        : String := "prod"
   lockTimeoutMs : Nat := 5000
@@ -33,13 +33,13 @@ def parseMigrateOpts (args : List String) : Except String MigrateCliOpts :=
       .bool ["--offline"] ({ · with offline := true }),
       .bool ["--online"] ({ · with mode := .online }),
       .bool ["--atomic", "--transactional"] ({ · with mode := .atomic }),
-      .bool ["--dev"] ({ · with envStr := "dev" }),
+      .bool ["--dev"] ({ · with envStr := "dev", envExplicit := true }),
       .bool ["--allow-destructive"] ({ · with allowDestructive := true }),
       .bool ["--force"] ({ · with force := true }),
       .bool ["--reset"] ({ · with reset := true }),
       .bool ["--skip-build"] ({ · with skipBuild := true }),
       .bool ["--help", "-h"] ({ · with showHelp := true }),
-      .valOk ["--env"] (fun o v => { o with envStr := v.toLower }),
+      .valOk ["--env"] (fun o v => { o with envStr := v.toLower, envExplicit := true }),
       .valOk ["--url"] (fun o v => { o with url? := some v }),
       .valOk ["--from"] (fun o v => { o with fromUrl? := some v }),
       .valOk ["--to"] (fun o v => { o with toUrl? := some v }),
@@ -56,20 +56,58 @@ def parseMigrateOpts (args : List String) : Except String MigrateCliOpts :=
       .val ["--retries"] (fun o v => (parseNatFlag "--retries" v).map fun n => { o with retries := n })],
     allowEq := true, allowPos := false, unknownErr := bad, missingErr := bad } {} args
 
-def redactPgUrl (raw : String) : String :=
-  match raw.splitOn "://" with
-  | [scheme, rest] =>
-      match rest.splitOn "@" with
-      | [_, hostAndDb] => s!"{scheme}://<redacted>@{hostAndDb}"
-      | _ => raw
-  | _ => raw
+/-- Validate mutually exclusive CLI mode flags BEFORE touching any database or file. -/
+def validateMigrateOpts (opts : MigrateCliOpts) : Except String Unit := do
+  if opts.showHelp then return ()
+  if Qed.Cloud.DeployEnv.parse? opts.envStr |>.isNone then
+    throw s!"invalid `--env` value `{opts.envStr}` (expected dev, preview, staging, or prod)"
+  if (opts.fromUrl?.isSome && opts.toUrl?.isNone) || (opts.fromUrl?.isNone && opts.toUrl?.isSome) then
+    throw "`--from` and `--to` must be provided together"
+  if opts.dryRun && opts.checkOnly then
+    throw "`--dry-run` and `--check` cannot be combined"
+  let hasCopy := opts.fromUrl?.isSome
+  let hasFile := opts.applyFile?.isSome
+  let hasEmit := opts.emitSql?.isSome
+  if opts.snapshot && (opts.dryRun || opts.checkOnly || opts.offline || hasEmit || hasFile || opts.reset || hasCopy) then
+    throw "`--snapshot` cannot be combined with `--dry-run`, `--check`, `--offline`, `--emit-sql`, `--file`, `--reset`, or `--from`/`--to`"
+  if hasFile && (opts.dryRun || opts.checkOnly || opts.offline || hasEmit || opts.reset || hasCopy) then
+    throw "`--file` cannot be combined with `--dry-run`, `--check`, `--offline`, `--emit-sql`, `--reset`, or `--from`/`--to`"
+  if hasEmit && (opts.dryRun || opts.checkOnly || opts.reset || hasCopy) then
+    throw "`--emit-sql` cannot be combined with `--dry-run`, `--check`, `--reset`, or `--from`/`--to`"
+  if hasCopy && (opts.offline || opts.url?.isSome || opts.reset) then
+    throw "`--from`/`--to` cannot be combined with `--offline`, `--url`, or `--reset`"
+  if opts.reset then
+    if !opts.envExplicit || opts.envStr != "dev" then
+      throw "`--reset` is strictly restricted to `--env dev` (or `--dev`)"
+    if opts.dryRun || opts.checkOnly || opts.offline || hasEmit || hasFile || hasCopy then
+      throw "`--reset` cannot be combined with `--dry-run`, `--check`, `--offline`, `--emit-sql`, `--file`, or `--from`/`--to`"
+  if opts.offline then
+    if !(opts.dryRun || opts.checkOnly || hasEmit) then
+      throw "`--offline` requires `--dry-run`, `--check`, or `--emit-sql`"
+    if opts.url?.isSome then
+      throw "`--offline` cannot be combined with `--url`"
 
-private def isLoopbackPgUrl (url : String) : Bool :=
-  match PgWire.parsePgUrl url with
-  | .ok p =>
-      let h := p.host.toLower
-      h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
-  | .error _ => false
+/-- Redact userinfo credentials (including passwords containing `@`) and `password=` query parameters. -/
+def redactPgUrl (raw : String) : String :=
+  let redactQuery (q : String) : String :=
+    "&".intercalate <| (q.splitOn "&").map fun kv =>
+      match kv.splitOn "=" with
+      | k :: _ :: _ => if k.toLower == "password" then s!"{k}=<redacted>" else kv
+      | _ => kv
+  match raw.splitOn "://" with
+  | scheme :: restParts@(_ :: _) =>
+      let rest := "://".intercalate restParts
+      let (beforeQ, qPart) := match rest.splitOn "?" with
+        | a :: b :: bs => (a, "?" ++ redactQuery ("?".intercalate (b :: bs)))
+        | _ => (rest, "")
+      let (authority, pathPart) := match beforeQ.splitOn "/" with
+        | a :: b :: bs => (a, "/" ++ "/".intercalate (b :: bs))
+        | _ => (beforeQ, "")
+      let redactedAuth := match (authority.splitOn "@").reverse with
+        | hostPort :: _ :: _ => s!"<redacted>@{hostPort}"
+        | _ => authority
+      s!"{scheme}://{redactedAuth}{pathPart}{qPart}"
+  | _ => raw
 
 private def migrateUsage : String :=
   "Usage: qed migrate [options]\n\n" ++
@@ -81,7 +119,7 @@ private def migrateUsage : String :=
   "  --file <file>             Apply a custom/edited SQL file under advisory lock + migration ledger\n" ++
   "  --from <url> --to <url>   Resumable FK-ordered copy & transform into a new Postgres DB\n\n" ++
   "Options:\n" ++
-  "  --env <env>               dev | preview | staging | prod (default: prod; shorthand: --dev)\n" ++
+  "  --env <env>               dev | preview | staging | prod (shorthand: --dev; auto-uses dev locally if no prod URL set)\n" ++
   "  --url <pg-url>            Explicit PostgreSQL connection URL\n" ++
   "  --db <name>               Target a specific `database` block\n" ++
   "  --mod <module>            Root Lean module (default: auto-detected)\n" ++
@@ -94,20 +132,21 @@ private def migrateUsage : String :=
   "  --lock-timeout <ms>       DDL lock timeout in ms (default: 5000; 0 to disable)\n" ++
   "  --statement-timeout <ms>  Statement timeout in ms (default: 0)\n" ++
   "  --batch-size <n>          Batch size for backfills and --from/--to copy (default: 1000)\n" ++
-  "  --retries <n>             Lock-timeout retry attempts (default: 3)\n" ++
+  "  --retries <n>             Lock-timeout/deadlock retry attempts (default: 3)\n" ++
   "  --force                   Force --from/--to copy even if target matches schema hash\n" ++
-  "  --reset                   Wipe & recreate local dev tables (--env dev + localhost only)\n" ++
+  "  --reset                   Wipe & recreate local dev tables (--dev / --env dev + localhost only)\n" ++
   "  --skip-build              Reuse existing .olean without rebuilding the module\n"
 
-def emitDbSchemaBaseline (q : QedjsEnv) (mod : String) (deployName? dbName? : Option String := none) :
-    ExceptT String IO SchemaBaseline := do
+def emitDbSchemaBaseline (q : QedjsEnv) (mod : String) (deployName? dbName? : Option String := none)
+    (skipVerify : Bool := false) : ExceptT String IO SchemaBaseline := do
   let planDir : FilePath := ".qed" / "plans"
   IO.FS.createDirAll planDir
   let planDirReal ← IO.FS.realPath planDir
   let outPath : FilePath := planDir / s!"db_schema_{← Qed.Server.Prim.randomHex 16}.json"
   let args := #["--emit-db-schema", outPath.toString, mod] ++
+    (if skipVerify then #["--skip-verify"] else #[]) ++
     (deployName?.elim #[] fun d => #["--deploy", d]) ++
-    (dbName?.elim #[] fun d => #["--db", d]) ++ #[mod]
+    (dbName?.elim #[] fun d => #["--db", d])
   let res ← liftIO <| try
     let out ← IO.Process.output { cmd := q.bin.toString, args, env := #[("LEAN_PATH", some q.leanPath)] }
     if out.exitCode != 0 then pure (.error s!"failed to extract compiled database schema: {(out.stderr ++ out.stdout).cliTrim}")
@@ -127,70 +166,108 @@ def loadSchemaBaselineFile (path : FilePath) : ExceptT String IO SchemaBaseline 
   liftP ((Json.parse raw.cliTrim).mapError (s!"invalid baseline JSON `{path}`: {·}") >>= fromJson)
 
 def writeSchemaBaselineFile (path : FilePath) (b : SchemaBaseline) : ExceptT String IO Unit := do
+  let safe := SchemaBaseline.mkChecked b.rootModule (b.databases.map DbSchemaSnap.redactedForBaseline)
   if let some parent := path.parent then
     if !parent.toString.isEmpty then IO.FS.createDirAll parent
-  IO.FS.writeFile path ((toJson b).render ++ "\n")
+  IO.FS.writeFile path ((toJson safe).render ++ "\n")
+
+private def mergeWriteBaselineFile (path : FilePath) (rootMod : String) (updatedDbs : List DbSchemaSnap)
+    (createIfMissing : Bool) : ExceptT String IO (Option SchemaBaseline) := do
+  let existsNow ← liftIO path.pathExists
+  if !existsNow && !createIfMissing then return none
+  let existing? ← if existsNow then some <$> loadSchemaBaselineFile path else pure none
+  let merged := SchemaBaseline.mergeUpdate existing? rootMod updatedDbs
+  writeSchemaBaselineFile path merged
+  return some merged
 
 /-- Compare compiled schemas against `qed_schema.json` (if present).
     Returns `true` if no baseline exists or all changes are safe/compatible;
-    returns `false` on breaking/destructive drift when `strict = true`. -/
+    returns `false` on breaking/destructive drift when `strict = true` (unless `QED_ALLOW_SCHEMA_DRIFT=1`). -/
 def checkBaselineCompat (q : QedjsEnv) (mod : String) (baselinePath : FilePath := defaultBaselinePath)
-    (strict : Bool := true) (renames : List RenameSpec := []) : IO Bool := do
+    (strict : Bool := true) (renames : List RenameSpec := []) (skipVerify : Bool := true) : IO Bool := do
   if !(← baselinePath.pathExists) then return true
+  let allowDrift := match (← IO.getEnv "QED_ALLOW_SCHEMA_DRIFT").map (fun s => s.cliTrim.toLower) with
+    | some "1" | some "true" => true
+    | _ => false
   match ← (do
     let base ← loadSchemaBaselineFile baselinePath
-    let cur ← emitDbSchemaBaseline q mod
-    return (base, cur)).run with
+    let effMod := if !base.rootModule.isEmpty then base.rootModule else mod
+    let cur ← emitDbSchemaBaseline q effMod (skipVerify := skipVerify)
+    return (base, effMod, cur)).run with
   | .error e =>
       IO.eprintln (red s!"✗ schema baseline check failed: {e}")
-      return false
-  | .ok (base, cur) =>
+      return !strict || allowDrift
+  | .ok (base, effMod, cur) =>
       let checkOne (curDb : DbSchemaSnap) : IO Bool := do
         match base.databases.find? (·.name == curDb.name) with
         | none => return true
         | some baseDb =>
             let liveBase := LiveDbCatalog.ofSchemaSnap baseDb
-            let plan := planMigration liveBase curDb renames
+            let dbRenames := renames.filter fun r => curDb.tables.any (·.name.raw == r.table)
+            let plan := planMigration liveBase curDb dbRenames
             if plan.isEmpty then return true
             if !plan.hasBreaking && !plan.hasDestructive then
               IO.println s!"  schema `{curDb.name}`: {plan.ops.length} additive change(s) vs `{baselinePath}` (run `qed migrate` before prod deploy)"
               return true
-            IO.eprintln (red s!"✗ breaking/destructive schema change vs `{baselinePath}` in `{curDb.name}`:")
+            let prefixLbl := if strict && !allowDrift then red "✗ breaking/destructive" else yellow "! warning: breaking/destructive"
+            IO.eprintln s!"{prefixLbl} schema change vs `{baselinePath}` in `{curDb.name}`:"
             IO.eprintln (plan.formatReport .online)
             IO.eprintln "  Hint: Run `qed migrate --dry-run` to inspect hazards, `qed migrate --emit-sql plan.sql` to customize rollout order, or `qed migrate --from <old> --to <new>` to migrate into a new DB."
+            if strict && allowDrift then
+              IO.eprintln (yellow "  ! continuing prod build because QED_ALLOW_SCHEMA_DRIFT=1 is set")
+              return true
             return !strict
       let okCur ← cur.databases.foldlM (init := true) fun ok db => do
         let dOk ← checkOne db
         return ok && dOk
       let okDropped ← base.databases.foldlM (init := okCur) fun ok bdb => do
         if cur.databases.any (·.name == bdb.name) then return ok
-        IO.eprintln (red s!"✗ database `{bdb.name}` present in `{baselinePath}` was removed from `{mod}`")
-        return ok && !strict
+        let prefixLbl := if strict && !allowDrift then red "✗" else yellow "!"
+        IO.eprintln s!"{prefixLbl} database `{bdb.name}` present in `{baselinePath}` was removed from `{effMod}`"
+        return ok && (!strict || allowDrift)
       return okDropped
 
-private def resolveTargetUrl (opts : MigrateCliOpts) (snap : DbSchemaSnap) : ExceptT String IO (String × Bool) := do
+private def resolveTargetUrl (opts : MigrateCliOpts) (snap : DbSchemaSnap) : ExceptT String IO (String × String × Bool) := do
   match opts.url? with
   | some u =>
       let t := u.cliTrim
       if !(t.startsWith "postgres://" || t.startsWith "postgresql://") then
         throw s!"invalid `--url` scheme (expected postgres:// or postgresql://)"
-      return (t, false)
+      return ("url", t, false)
   | none =>
-      match ← liftIO (Qed.Server.Native.resolveDbConfigCore (some opts.envStr) false snap.toDbConfig) with
-      | .ok tr => return (tr.url, tr.ssrfGuard)
-      | .error e => throw e.message
+      if opts.envExplicit then
+        match ← liftIO (Qed.Server.Native.resolveDbConfigCore (some opts.envStr) false snap.toDbConfig) with
+        | .ok tr => return (opts.envStr, tr.url, tr.ssrfGuard)
+        | .error e => throw e.message
+      else
+        let envVar? := (← liftIO (IO.getEnv "QED_DEPLOY_ENV")).bind fun s =>
+          let t := s.cliTrim.toLower; if t.isEmpty then none else some t
+        match envVar? with
+        | some ev =>
+            match ← liftIO (Qed.Server.Native.resolveDbConfigCore (some ev) false snap.toDbConfig) with
+            | .ok tr => return (ev, tr.url, tr.ssrfGuard)
+            | .error e => throw e.message
+        | none =>
+            match ← liftIO (Qed.Server.Native.resolveDbConfigCore (some "prod") false snap.toDbConfig) with
+            | .ok tr => return ("prod", tr.url, tr.ssrfGuard)
+            | .error prodErr =>
+                if snap.devFallback?.isSome || snap.envEndpoints?.isSome then
+                  match ← liftIO (Qed.Server.Native.resolveDbConfigCore (some "dev") false snap.toDbConfig) with
+                  | .ok tr =>
+                      liftIO (IO.println s!"  info: `{snap.name}` defaulting to --env dev (local Postgres); pass --env prod or --url <url> for production")
+                      return ("dev", tr.url, tr.ssrfGuard)
+                  | .error _ => throw prodErr.message
+                else throw prodErr.message
+
+private def checkRenamesMatchAnyDb (dbs : List DbSchemaSnap) (renames : List RenameSpec) : Except String Unit :=
+  renames.forM fun r => do
+    if !dbs.any (fun db => db.tables.any (·.name.raw == r.table)) then
+      throw s!"`--rename {r.table}.{r.oldCol}={r.newCol}`: table `{r.table}` does not exist in any targeted database"
 
 private def runMigrate (args : List String) : ExceptT String IO UInt32 := do
   let opts ← liftP (parseMigrateOpts args)
   if opts.showHelp then liftIO (IO.print migrateUsage); return 0
-  if (opts.fromUrl?.isSome && opts.toUrl?.isNone) || (opts.fromUrl?.isNone && opts.toUrl?.isSome) then
-    throw "`--from` and `--to` must be provided together"
-  if Qed.Cloud.DeployEnv.parse? opts.envStr |>.isNone then
-    throw s!"invalid `--env` value `{opts.envStr}` (expected dev, preview, staging, or prod)"
-  if opts.reset && opts.envStr != "dev" then
-    throw "`--reset` is strictly restricted to `--env dev` (refusing to reset non-dev database)"
-  if opts.reset && (opts.dryRun || opts.checkOnly || opts.fromUrl?.isSome) then
-    throw "`--reset` cannot be combined with `--dry-run`, `--check`, or `--from`/`--to`"
+  liftP (validateMigrateOpts opts)
   let mod ← opts.mod?.elim (liftIO jsRoot) pure
   if !opts.skipBuild then
     liftIO (step s!"building `{mod}`")
@@ -201,23 +278,35 @@ private def runMigrate (args : List String) : ExceptT String IO UInt32 := do
     liftIO (IO.println s!"no `database` blocks found in `{mod}`; nothing to migrate")
     return 0
   let basePath : FilePath := opts.baselinePath
-  -- 1. Snapshot-only mode
+  -- 1. Snapshot-only mode (merges & redacts secrets; never wipes untouched DBs)
   if opts.snapshot then
-    writeSchemaBaselineFile basePath baseline
-    liftIO (IO.println (green s!"✓ wrote schema baseline `{basePath}` ({baseline.databases.length} database(s), hash {baseline.schemaHash})"))
+    let some merged ← mergeWriteBaselineFile basePath baseline.rootModule baseline.databases (createIfMissing := true)
+      | throw "internal error writing baseline"
+    liftIO (IO.println (green s!"✓ wrote schema baseline `{basePath}` ({merged.databases.length} database(s), hash {merged.schemaHash})"))
     return 0
+  liftP (checkRenamesMatchAnyDb baseline.databases opts.renames)
   -- 2. Fresh-DB copy mode (`--from` -> `--to`)
   if let (some fromRaw, some toRaw) := (opts.fromUrl?, opts.toUrl?) then
     let targetDb ← match baseline.databases with
       | [db] => pure db
       | _ => throw s!"multiple databases in `{mod}` ({", ".intercalate (baseline.databases.map (·.name))}); pass `--db <Name>` with `--from`/`--to`"
+    let fromLive ← liftE (introspectPgCatalog fromRaw false (some targetDb.name))
+    let toLive ← liftE (introspectPgCatalog toRaw false (some targetDb.name))
+    liftP (validateCopyCompatibility fromLive targetDb opts.renames)
+    let toPlan := planMigration toLive targetDb []
+    if opts.checkOnly then
+      if toLive.appliedCopyHash? == some targetDb.schemaHash && toPlan.isEmpty then
+        liftIO (IO.println (green s!"✓ `{targetDb.name}`: target DB matches source copy & schema hash {targetDb.schemaHash}"))
+        return 0
+      else
+        liftIO (IO.eprintln (red s!"✗ `{targetDb.name}`: target DB has not completed copy for schema hash {targetDb.schemaHash}"))
+        if !toPlan.isEmpty then liftIO (IO.eprintln (toPlan.formatReport opts.mode))
+        return 1
     if opts.dryRun then
-      let fromLive ← liftE (introspectPgCatalog fromRaw false (some targetDb.name))
-      let toLive ← liftE (introspectPgCatalog toRaw false (some targetDb.name))
-      let plan := planMigration toLive targetDb opts.renames
       liftIO <| IO.println s!"Copy plan for `{targetDb.name}`: {redactPgUrl fromRaw} -> {redactPgUrl toRaw}"
       liftIO <| IO.println s!"  source tables: {fromLive.tables.length}, target tables: {targetDb.tables.length}, target hash: {targetDb.schemaHash}"
-      liftIO <| IO.println (plan.formatReport opts.mode)
+      liftIO <| IO.println "  ✓ source-to-target schema copy compatibility verified"
+      liftIO <| IO.println (toPlan.formatReport opts.mode)
       return 0
     liftIO (step s!"migrating `{targetDb.name}` from {redactPgUrl fromRaw} to {redactPgUrl toRaw}")
     let execOpts : ExecOpts := {
@@ -229,7 +318,7 @@ private def runMigrate (args : List String) : ExceptT String IO UInt32 := do
       liftIO (IO.println (green s!"✓ `{targetDb.name}` already migrated on target DB (no-op)"))
     else
       liftIO (IO.println (green s!"✓ migrated `{targetDb.name}` to new DB ({rep.tablesCopied} table(s), {rep.rowsCopied} row(s))"))
-      if ← liftIO basePath.pathExists then writeSchemaBaselineFile basePath baseline
+      discard <| mergeWriteBaselineFile basePath baseline.rootModule [targetDb] (createIfMissing := false)
     return 0
   -- 3. Custom SQL file mode (`--file <path>`)
   if let some sqlPathStr := opts.applyFile? then
@@ -239,70 +328,68 @@ private def runMigrate (args : List String) : ExceptT String IO UInt32 := do
     let targetDb ← match baseline.databases with
       | [db] => pure db
       | _ => throw s!"multiple databases in `{mod}`; pass `--db <Name>` with `--file`"
-    let (url, ssrf) ← resolveTargetUrl opts targetDb
+    let (_, url, ssrf) ← resolveTargetUrl opts targetDb
     liftIO (step s!"applying custom SQL file `{sqlPath}` to `{targetDb.name}` ({redactPgUrl url})")
     let execOpts : ExecOpts := { lockTimeoutMs := opts.lockTimeoutMs, stmtTimeoutMs := opts.stmtTimeoutMs, ssrfGuard := ssrf, log := IO.println }
-    liftE (executeSqlFile url targetDb.name targetDb.schemaHash sqlText execOpts)
-    let liveAfter ← liftE (introspectPgCatalog url ssrf (some targetDb.name))
-    let remPlan := planMigration liveAfter targetDb opts.renames
+    let remPlan ← liftE (executeSqlFile url targetDb sqlText opts.renames execOpts)
     if remPlan.isEmpty then
       liftIO (IO.println (green s!"✓ `{targetDb.name}` now matches compiled schema (hash {targetDb.schemaHash})"))
-      if ← liftIO basePath.pathExists then writeSchemaBaselineFile basePath baseline
+      discard <| mergeWriteBaselineFile basePath baseline.rootModule [targetDb] (createIfMissing := false)
       return 0
     else
-      liftIO (IO.println s!"✓ applied `{sqlPath}`; remaining diff vs compiled schema:")
+      liftIO (IO.println s!"✓ applied `{sqlPath}` (recorded as partial); remaining diff vs compiled schema:")
       liftIO (IO.println (remPlan.formatReport opts.mode))
       return 0
-  if opts.offline && !(opts.dryRun || opts.checkOnly || opts.emitSql?.isSome) then
-    throw "`--offline` requires `--dry-run`, `--check`, or `--emit-sql`"
   let baseFileOpt? ← if opts.offline then some <$> loadSchemaBaselineFile basePath else pure none
   -- 4. Standard live (or --offline baseline) diff / dry-run / check / emit-sql / reset / apply per database
-  let rec processDbs (sqlAcc : List String) (pending : Bool) (didApply : Bool) : List DbSchemaSnap → ExceptT String IO (List String × Bool × Bool)
-    | [] => return (sqlAcc, pending, didApply)
+  let rec processDbs (sqlAcc : List String) (pending : Bool) (appliedProdDbs : List DbSchemaSnap) :
+      List DbSchemaSnap → ExceptT String IO (List String × Bool × List DbSchemaSnap)
+    | [] => return (sqlAcc, pending, appliedProdDbs)
     | db :: rest => do
-        let (live, urlAndSsrf?) ← match baseFileOpt? with
+        let dbRenames := opts.renames.filter fun r => db.tables.any (·.name.raw == r.table)
+        let (effEnv, live, urlAndSsrf?) ← match baseFileOpt? with
           | some bf =>
               let l := match bf.databases.find? (·.name == db.name) with
                 | some bdb => LiveDbCatalog.ofSchemaSnap bdb
                 | none => {}
-              pure (l, none)
+              pure ("baseline", l, none)
           | none =>
-              let (url, ssrf) ← resolveTargetUrl opts db
+              let (ev, url, ssrf) ← resolveTargetUrl opts db
               if opts.reset then
                 if !isLoopbackPgUrl url then
                   throw s!"refusing `--reset` on non-localhost database URL `{redactPgUrl url}`"
                 liftIO (step s!"resetting local dev database `{db.name}` ({redactPgUrl url})")
                 liftE (resetDevDatabase url ssrf db)
-              pure (← liftE (introspectPgCatalog url ssrf (some db.name)), some (url, ssrf))
-        let plan := planMigration live db opts.renames
+              pure (ev, ← liftE (introspectPgCatalog url ssrf (some db.name)), some (url, ssrf))
+        let plan ← liftP (planMigrationChecked live db dbRenames)
         if opts.emitSql?.isSome then
-          processDbs (sqlAcc ++ [plan.renderSql opts.mode opts.lockTimeoutMs opts.stmtTimeoutMs]) (pending || !plan.isEmpty) didApply rest
+          processDbs (sqlAcc ++ [plan.renderSql opts.mode opts.lockTimeoutMs opts.stmtTimeoutMs]) (pending || !plan.isEmpty) appliedProdDbs rest
         else if opts.checkOnly then
           if plan.isEmpty then
-            liftIO (IO.println (green s!"✓ `{db.name}` ({if opts.offline then "baseline" else opts.envStr}): up to date (hash {db.schemaHash})"))
-            processDbs sqlAcc pending didApply rest
+            liftIO (IO.println (green s!"✓ `{db.name}` ({effEnv}): up to date (hash {db.schemaHash})"))
+            processDbs sqlAcc pending appliedProdDbs rest
           else
-            liftIO (IO.eprintln (red s!"✗ `{db.name}` ({if opts.offline then "baseline" else opts.envStr}): migration required"))
+            liftIO (IO.eprintln (red s!"✗ `{db.name}` ({effEnv}): migration required"))
             liftIO (IO.eprintln (plan.formatReport opts.mode))
-            processDbs sqlAcc true didApply rest
+            processDbs sqlAcc true appliedProdDbs rest
         else if opts.dryRun then
           liftIO (IO.println (plan.formatReport opts.mode))
           let preFail ← if !plan.preFlightChecks.isEmpty then
               match urlAndSsrf? with
               | some (url, ssrf) =>
-                  let pre ← liftE (runPreFlightChecks url ssrf live plan.preFlightChecks (allowRlsFallback := false))
+                  let pre ← liftE (runPreFlightChecks url ssrf live plan.preFlightChecks (allowRlsFallback := false) (isDryRun := true) opts.lockTimeoutMs)
                   pre.skipped.forM fun s => liftIO (IO.println s!"  ! {s}")
                   pre.failures.forM fun (ck, cnt) => liftIO (IO.eprintln (red s!"  ✗ pre-flight violation: {ck.label} ({cnt} row(s))"))
                   pure (!pre.failures.isEmpty)
               | none => pure false
             else pure false
           liftIO (IO.println ("\n" ++ plan.renderSql opts.mode opts.lockTimeoutMs opts.stmtTimeoutMs))
-          processDbs sqlAcc (pending || preFail) didApply rest
+          processDbs sqlAcc (pending || preFail) appliedProdDbs rest
         else
           let some (url, ssrf) := urlAndSsrf? | throw "internal error: missing live DB URL"
           if plan.isEmpty then
-            liftIO (IO.println (green s!"✓ `{db.name}` ({opts.envStr}): already up to date (hash {db.schemaHash}); no migration needed"))
-            processDbs sqlAcc pending didApply rest
+            liftIO (IO.println (green s!"✓ `{db.name}` ({effEnv}): already up to date (hash {db.schemaHash}); no migration needed"))
+            processDbs sqlAcc pending appliedProdDbs rest
           else
             liftIO (IO.println (plan.formatReport opts.mode))
             liftIO (step s!"applying {plan.ops.length} step(s) to `{db.name}` ({redactPgUrl url}, {opts.mode.toString} mode)")
@@ -310,10 +397,11 @@ private def runMigrate (args : List String) : ExceptT String IO UInt32 := do
               mode := opts.mode, lockTimeoutMs := opts.lockTimeoutMs, stmtTimeoutMs := opts.stmtTimeoutMs,
               batchSize := opts.batchSize, retries := opts.retries, allowDestructive := opts.allowDestructive,
               ssrfGuard := ssrf, log := IO.println }
-            let n ← liftE (executeMigrationPlan url db plan execOpts)
+            let n ← liftE (executeMigrationPlan url db dbRenames execOpts)
             liftIO (IO.println (green s!"✓ migrated `{db.name}` ({n} step(s), hash {db.schemaHash})"))
-            processDbs sqlAcc pending true rest
-  let (allSql, hasPending, didApply) ← processDbs [] false false baseline.databases
+            let nextApplied := if effEnv == "prod" && opts.url?.isNone then appliedProdDbs ++ [db] else appliedProdDbs
+            processDbs sqlAcc pending nextApplied rest
+  let (allSql, hasPending, appliedProdDbs) ← processDbs [] false [] baseline.databases
   if let some outFile := opts.emitSql? then
     let p : FilePath := outFile
     if let some parent := p.parent then
@@ -323,9 +411,9 @@ private def runMigrate (args : List String) : ExceptT String IO UInt32 := do
     return 0
   if opts.checkOnly || opts.dryRun then
     return if hasPending then 1 else 0
-  if didApply && opts.envStr == "prod" then
-    writeSchemaBaselineFile basePath baseline
-    liftIO (IO.println s!"  updated `{basePath}` (hash {baseline.schemaHash})")
+  if !appliedProdDbs.isEmpty then
+    if let some merged ← mergeWriteBaselineFile basePath baseline.rootModule appliedProdDbs (createIfMissing := false) then
+      liftIO (IO.println s!"  updated `{basePath}` (hash {merged.schemaHash})")
   return 0
 
 def cmdMigrate (args : List String) : IO UInt32 := runExceptCmd (runMigrate args)

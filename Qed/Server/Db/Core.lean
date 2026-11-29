@@ -179,6 +179,45 @@ def endsWithLikeVal (s : String) : SqlVal := .text ("%" ++ escapeLikePattern s)
 def isSafeSqlIdent (s : String) : Bool :=
   match s.toList with | [] => false | c :: cs => isSqlIdentHeadChar c && cs.all isSqlIdentBodyChar && decide (cs.length < 63)
 
+/-- Extension names in PostgreSQL (e.g. `pg_trgm`, `vector`, `uuid-ossp`) allow hyphens in addition to identifier characters. -/
+def isSafeExtName (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | c :: cs => isSqlIdentHeadChar c && cs.all (fun ch => isSqlIdentBodyChar ch || ch == '-') && decide (cs.length < 63)
+
+def quotePgIdent (s : String) : String :=
+  "\"" ++ s.replace "\"" "\"\"" ++ "\""
+
+def escapeSqlLit (s : String) : String :=
+  s.replace "'" "''"
+
+def mkDollarTag (pfx body : String) : String :=
+  let rec go (idx : Nat) : Nat → String
+    | 0 => s!"${pfx}_{idx}$"
+    | fuel + 1 =>
+        let tag := if idx == 0 then s!"${pfx}$" else s!"${pfx}_{idx}$"
+        if !body.contains tag then tag else go (idx + 1) fuel
+  go 0 1000
+
+def takeUtf8Bytes : List Char → Nat → List Char
+  | [], _ => []
+  | c :: cs, rem =>
+      let w := c.utf8Size
+      if w ≤ rem then c :: takeUtf8Bytes cs (rem - w) else []
+
+def fnv1aHexN (digits : Nat) (bytes : ByteArray) : String :=
+  let h : UInt64 := bytes.data.foldl (init := 14695981039346656037) fun acc b => (acc ^^^ b.toUInt64) * 1099511628211
+  let hex : Array Char := #['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']
+  String.ofList <| (List.range digits).map fun i => hex[((h >>> UInt64.ofNat ((digits - 1 - i) * 4)) &&& 0xF).toNat]!
+
+def fnv1aHex8 (bytes : ByteArray) : String := fnv1aHexN 8 bytes
+
+/-- Fit a generated PostgreSQL identifier within `NAMEDATALEN` (63 bytes) without silent collision-prone truncation.
+    Short ASCII identifiers (`≤ 63` chars and bytes) are returned unchanged. -/
+def fitPgIdent (s : String) : String :=
+  if s.length ≤ 63 && s.utf8ByteSize ≤ 63 then s
+  else String.ofList (takeUtf8Bytes s.toList 54) ++ "_" ++ fnv1aHex8 s.toUTF8
+
 structure SqlIdent where
   raw   : String
   valid : isSafeSqlIdent raw = true
@@ -1446,6 +1485,14 @@ def SqlQuery.compile : SqlQuery → String × Array SqlVal
       let (wSql, params) := whereExpr.compile #[]
       ("DELETE FROM " ++ tbl.quoteIdent ++ " WHERE " ++ wSql ++ renderReturning ret, params)
 
+/-- Compile an `UPDATE` query into `(table, setClauseSql, whereClauseSql, params)` for keyset-batched backfills. -/
+def SqlQuery.compileUpdateParts? : SqlQuery → Option (SqlIdent × String × String × Array SqlVal)
+  | .update tbl sets whereExpr _ =>
+      let (setSql, p1) := compileSets sets #[]
+      let (wSql, p2) := whereExpr.compile p1
+      some (tbl, setSql, wSql, p2)
+  | _ => none
+
 private theorem compileInsertHead_eraseVals (tbl : SqlIdent) (cols : List (SqlIdent × SqlVal))
     (guard? : Option SqlExpr := none) (colTypes : List SqlColType := []) :
     SameCompile (compileInsertHead tbl cols guard? colTypes)
@@ -1823,18 +1870,22 @@ private def ColumnSchema.renderCore (c : ColumnSchema) (mid : String) : String :
   c.name.quoteIdent ++ " " ++ c.colType.render ++ (if c.nullable then "" else " NOT NULL") ++
     mid ++ optClause c.checkSql? (" CHECK (" ++ · ++ ")")
 
-def ColumnSchema.renderDef (c : ColumnSchema) (skipPk : Bool := false) : String :=
+def ColumnSchema.renderDef (c : ColumnSchema) (skipPk : Bool := false) (skipFk : Bool := false) : String :=
   c.renderCore <| (if c.isPrimaryKey && !skipPk then " PRIMARY KEY" else "") ++
     (if c.isUnique && (!c.isPrimaryKey || skipPk) then " UNIQUE" else "") ++
-    optClause c.references? fun (rt, rc) => " REFERENCES " ++ rt.quoteIdent ++ "(" ++ rc.quoteIdent ++ ")" ++ c.onDelete.render
-def TableSchema.chkName (t : TableSchema) (i : Nat) : String := "qed_chk_" ++ t.name.raw ++ "_" ++ toString i
-def TableSchema.renderCreateTable (t : TableSchema) : String :=
+    (if skipFk then "" else optClause c.references? fun (rt, rc) => " REFERENCES " ++ rt.quoteIdent ++ "(" ++ rc.quoteIdent ++ ")" ++ c.onDelete.render)
+def TableSchema.chkName (t : TableSchema) (i : Nat) : String := fitPgIdent ("qed_chk_" ++ t.name.raw ++ "_" ++ toString i)
+def TableSchema.rlsPolicyName (t : TableSchema) (opTag : String) : String := fitPgIdent ("qed_" ++ opTag ++ "_" ++ t.name.raw)
+def TableSchema.rlsUpdFnName (t : TableSchema) : String := fitPgIdent ("qed_rls_upd_" ++ t.name.raw)
+def TableSchema.rlsUpdTrgName (t : TableSchema) : String := fitPgIdent ("qed_rls_upd_" ++ t.name.raw ++ "_trg")
+def TableSchema.renderCreateTableWith (t : TableSchema) (deferFks : Bool := false) : String :=
   let hasTablePk := !t.primaryKey.isEmpty
   let pkDefs := if hasTablePk then ["PRIMARY KEY (" ++ SqlIdent.joinQuoted t.primaryKey ++ ")"] else []
-  let chkDefs := t.checks.zipIdx.map fun (chk, i) => "CONSTRAINT \"" ++ t.chkName i ++ "\" CHECK (" ++ chk ++ ")"
-  let defs := t.columns.map (·.renderDef hasTablePk) ++ pkDefs ++ chkDefs
+  let chkDefs := t.checks.zipIdx.map fun (chk, i) => "CONSTRAINT " ++ quotePgIdent (t.chkName i) ++ " CHECK (" ++ chk ++ ")"
+  let defs := t.columns.map (·.renderDef hasTablePk deferFks) ++ pkDefs ++ chkDefs
   "CREATE TABLE IF NOT EXISTS " ++ t.name.quoteIdent ++ " (" ++ String.intercalate ", " defs ++ ")"
-def TableSchema.idxName (t : TableSchema) (i : Nat) : String := "idx_" ++ t.name.raw ++ "_" ++ toString i
+def TableSchema.renderCreateTable (t : TableSchema) : String := t.renderCreateTableWith false
+def TableSchema.idxName (t : TableSchema) (i : Nat) : String := fitPgIdent ("idx_" ++ t.name.raw ++ "_" ++ toString i)
 private def IndexMethod.renderUsing : IndexMethod → String
   | .btree => ""
   | .gin | .trgm | .search _ => " USING GIN"
@@ -1858,19 +1909,20 @@ private def wrapIdxExpr (e : String) : String :=
   if s.startsWith "\"" && s.endsWith "\"" && ((s.drop 1).dropEnd 1).all isSqlIdentBodyChar then s
   else if isSingleParenExpr s then s
   else "(" ++ s ++ ")"
-private def renderCreateIndex (tbl : SqlIdent) (idxName : String) (idx : IndexSchema) : String :=
+def renderCreateIndex (tbl : SqlIdent) (idxName : String) (idx : IndexSchema) (concurrently : Bool := false) : String :=
   let uniq := if idx.isUnique then "UNIQUE " else ""
+  let conc := if concurrently then "CONCURRENTLY " else ""
   let items := match idx.method with
     | .search lang =>
         let joined := String.intercalate " || ' ' || " (idx.exprs.map fun e => "COALESCE(" ++ e ++ ", '')")
-        "to_tsvector('" ++ lang ++ "', " ++ joined ++ ")"
+        "to_tsvector('" ++ escapeSqlLit lang ++ "', " ++ joined ++ ")"
     | .trgm =>
         String.intercalate ", " (idx.exprs.map fun e => wrapIdxExpr e ++ " gin_trgm_ops")
     | .hnsw opClass | .ivfflat opClass =>
         String.intercalate ", " (idx.exprs.map fun e => wrapIdxExpr e ++ " " ++ opClass)
     | .btree | .gin =>
         String.intercalate ", " (idx.exprs.map wrapIdxExpr)
-  "CREATE " ++ uniq ++ "INDEX IF NOT EXISTS \"" ++ idxName ++ "\" ON " ++ tbl.quoteIdent ++
+  "CREATE " ++ uniq ++ "INDEX " ++ conc ++ "IF NOT EXISTS " ++ quotePgIdent idxName ++ " ON " ++ tbl.quoteIdent ++
     idx.method.renderUsing ++ " (" ++ items ++ ")" ++ optClause idx.whereSql? (" WHERE (" ++ · ++ ")")
 def TableSchema.renderIndexes (t : TableSchema) : List String :=
   t.indexes.zipIdx.map fun (idx, i) => renderCreateIndex t.name (t.idxName i) idx
@@ -1879,35 +1931,51 @@ def TableSchema.renderDdlStatements (t : TableSchema) : List String :=
 def TableSchema.renderPostgresChecks (t : TableSchema) : List String :=
   t.checks.zipIdx.map fun (chk, i) =>
     let cn := t.chkName i
-    s!"DO $qed_chk$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = '{cn}' AND conrelid = '{t.name.quoteIdent}'::regclass) THEN ALTER TABLE {t.name.quoteIdent} ADD CONSTRAINT \"{cn}\" CHECK ({chk}) NOT VALID; END IF; END $qed_chk$"
-def TableSchema.renderPostgresRls (t : TableSchema) : List String :=
+    let body := s!"BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = '{escapeSqlLit cn}' AND conrelid = '{escapeSqlLit t.name.quoteIdent}'::regclass) THEN ALTER TABLE {t.name.quoteIdent} ADD CONSTRAINT {quotePgIdent cn} CHECK ({chk}) NOT VALID; END IF; END"
+    let tag := mkDollarTag "qed_chk" body
+    s!"DO {tag} {body} {tag}"
+def TableSchema.renderPostgresRlsSync (t : TableSchema) (extraDropPolicies : List String := []) : List String :=
+  let hasAny := t.rlsRead?.isSome || t.rlsInsert?.isSome || t.rlsUpdate?.isSome || t.rlsDelete?.isSome || t.rlsUpdateTrigger?.isSome
   let mkPol (opTag sqlOp clause : String) (expr? : Option String) : List String :=
+    let pName := t.rlsPolicyName opTag
     match expr? with
-    | none => []
+    | none => [s!"DROP POLICY IF EXISTS {quotePgIdent pName} ON {t.name.quoteIdent}"]
     | some e =>
-        let pName := s!"qed_{opTag}_{t.name.raw}"
         let body := if clause == "USING_CHECK" then s!"USING ({e}) WITH CHECK ({e})" else s!"{clause} ({e})"
-        [s!"DROP POLICY IF EXISTS \"{pName}\" ON {t.name.quoteIdent}",
-         s!"CREATE POLICY \"{pName}\" ON {t.name.quoteIdent} FOR {sqlOp} {body}"]
+        [s!"DROP POLICY IF EXISTS {quotePgIdent pName} ON {t.name.quoteIdent}",
+         s!"CREATE POLICY {quotePgIdent pName} ON {t.name.quoteIdent} FOR {sqlOp} {body}"]
+  let extraDrops := extraDropPolicies.map fun pn => s!"DROP POLICY IF EXISTS {quotePgIdent pn} ON {t.name.quoteIdent}"
   let pols :=
+    extraDrops ++
     mkPol "read" "SELECT" "USING" t.rlsRead? ++
     mkPol "insert" "INSERT" "WITH CHECK" t.rlsInsert? ++
     mkPol "update" "UPDATE" "USING_CHECK" t.rlsUpdate? ++
     mkPol "delete" "DELETE" "USING" t.rlsDelete?
-  let fnName := s!"qed_rls_upd_{t.name.raw}"
-  let trgName := s!"{fnName}_trg"
+  let fnName := t.rlsUpdFnName
+  let trgName := t.rlsUpdTrgName
   let trgStmts := match t.rlsUpdateTrigger? with
     | some pred =>
-        [s!"CREATE OR REPLACE FUNCTION \"{fnName}\"() RETURNS TRIGGER LANGUAGE plpgsql AS $qed_rls_upd$ BEGIN IF ({pred}) IS NOT TRUE THEN RAISE EXCEPTION 'row-level update policy violation on table \"{t.name.raw}\"' USING ERRCODE = '42501'; END IF; RETURN NEW; END; $qed_rls_upd$",
-         s!"DROP TRIGGER IF EXISTS \"{trgName}\" ON {t.name.quoteIdent}",
-         s!"CREATE TRIGGER \"{trgName}\" BEFORE UPDATE ON {t.name.quoteIdent} FOR EACH ROW EXECUTE FUNCTION \"{fnName}\"()"]
+        let fnBody := s!"BEGIN IF ({pred}) IS NOT TRUE THEN RAISE EXCEPTION 'row-level update policy violation on table \"{escapeSqlLit t.name.raw}\"' USING ERRCODE = '42501'; END IF; RETURN NEW; END;"
+        let tag := mkDollarTag "qed_rls_upd" fnBody
+        [s!"CREATE OR REPLACE FUNCTION {quotePgIdent fnName}() RETURNS TRIGGER LANGUAGE plpgsql AS {tag} {fnBody} {tag}",
+         s!"DROP TRIGGER IF EXISTS {quotePgIdent trgName} ON {t.name.quoteIdent}",
+         s!"CREATE TRIGGER {quotePgIdent trgName} BEFORE UPDATE ON {t.name.quoteIdent} FOR EACH ROW EXECUTE FUNCTION {quotePgIdent fnName}()"]
     | none =>
-        if pols.isEmpty then [] else [s!"DROP TRIGGER IF EXISTS \"{trgName}\" ON {t.name.quoteIdent}"]
-  if pols.isEmpty && trgStmts.isEmpty then []
-  else ("ALTER TABLE " ++ t.name.quoteIdent ++ " ENABLE ROW LEVEL SECURITY") ::
-       ("ALTER TABLE " ++ t.name.quoteIdent ++ " FORCE ROW LEVEL SECURITY") :: (pols ++ trgStmts)
+        [s!"DROP TRIGGER IF EXISTS {quotePgIdent trgName} ON {t.name.quoteIdent}",
+         s!"DROP FUNCTION IF EXISTS {quotePgIdent fnName}()"]
+  if hasAny then
+    ("ALTER TABLE " ++ t.name.quoteIdent ++ " ENABLE ROW LEVEL SECURITY") ::
+    ("ALTER TABLE " ++ t.name.quoteIdent ++ " FORCE ROW LEVEL SECURITY") :: (pols ++ trgStmts)
+  else
+    pols ++ trgStmts ++
+    ["ALTER TABLE " ++ t.name.quoteIdent ++ " NO FORCE ROW LEVEL SECURITY",
+     "ALTER TABLE " ++ t.name.quoteIdent ++ " DISABLE ROW LEVEL SECURITY"]
+def TableSchema.renderPostgresRls (t : TableSchema) : List String :=
+  if t.rlsRead?.isSome || t.rlsInsert?.isSome || t.rlsUpdate?.isSome || t.rlsDelete?.isSome || t.rlsUpdateTrigger?.isSome then
+    t.renderPostgresRlsSync []
+  else []
 def renderDatabaseExtensionsDdl (exts : List String) : String :=
-  joinSqlStmts (exts.filterMap fun e => if isSafeSqlIdent e then some ("CREATE EXTENSION IF NOT EXISTS \"" ++ e ++ "\"") else none)
+  joinSqlStmts (exts.filterMap fun e => if isSafeExtName e then some ("CREATE EXTENSION IF NOT EXISTS " ++ quotePgIdent e) else none)
 def renderDatabaseDdl (tables : List TableSchema) : String := joinSqlStmts (tables.flatMap (·.renderDdlStatements))
 def renderDatabaseCheckDdl (tables : List TableSchema) : String := joinSqlStmts (tables.flatMap (·.renderPostgresChecks))
 def renderDatabaseRlsDdl (tables : List TableSchema) : String := joinSqlStmts (tables.flatMap (·.renderPostgresRls))

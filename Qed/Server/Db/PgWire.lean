@@ -27,7 +27,10 @@ def encodeSaslInitialResponse (mech : String) (initialResp : ByteArray) : ByteAr
 def sqlValToPgText : SqlVal → Option ByteArray
   | .null => none | .int i => some (toString i).toUTF8 | .text s => some s.toUTF8
   | .bool b => some (if b then "t" else "f").toUTF8 | .bytes bs => some ("\\x" ++ Proto.encodeHex bs).toUTF8
-  | .float b => some (toString (Float.ofBits b)).toUTF8
+  | .float b =>
+      let f := Float.ofBits b
+      let txt := if f.isNaN then "NaN" else if f.isInf then (if f < 0.0 then "-Infinity" else "Infinity") else toString f
+      some txt.toUTF8
 def encodeParse (sql : String) : ByteArray := encodeMsg 0x50 (pushU16BE (pushCString (pushCString ByteArray.empty "") sql) 0)
 def encodeBind (params : Array SqlVal) : ByteArray :=
   let p0 := pushU16BE (pushU16BE (pushCString (pushCString ByteArray.empty "") "") 0) params.size
@@ -96,7 +99,12 @@ def decodePgCell (oid : Nat) (raw : ByteArray) : Except String SqlVal :=
   | some s =>
       if oid == 16 then .ok (.bool (s == "t" || s == "true" || s == "1"))
       else if oid == 20 || oid == 21 || oid == 23 then (s.toInt?).elim (.error s!"postgres invalid int cell: {s}") (.ok ∘ .int)
-      else if oid == 700 || oid == 701 then (Qed.Str.parseFloat? s).elim (.error s!"postgres invalid float cell: {s}") (.ok ∘ SqlVal.ofFloat)
+      else if oid == 700 || oid == 701 then
+        let sl := s.toLower
+        if sl == "nan" then .ok (.float 0x7ff8000000000000)
+        else if sl == "infinity" || sl == "+infinity" || sl == "inf" || sl == "+inf" then .ok (.float 0x7ff0000000000000)
+        else if sl == "-infinity" || sl == "-inf" then .ok (.float 0xfff0000000000000)
+        else (Qed.Str.parseFloat? s).elim (.error s!"postgres invalid float cell: {s}") (.ok ∘ SqlVal.ofFloat)
       else if oid == 17 then if s.startsWith "\\x" then (decodeSqlHex s).map .bytes else .ok (.bytes raw)
       else .ok (.text s)
 def parseDataRow (oids : Array Nat) (payload : ByteArray) : Except String DbRow :=
@@ -175,7 +183,7 @@ private def authLoop (handle : UInt64) (cfg : PgConnParams) (buf : ByteArray) (o
     (clientNonce clientFirstBare : String) : Nat → PgM (ByteArray × Nat)
   | 0 => throw "postgres auth loop exceeded limit"
   | fuel + 1 => do
-      let (f, b1, o1) ← readNextFrame handle buf off 4096
+      let (f, b1, o1) ← readNextFrame handle buf off 65536
       let sendNext (wire : ByteArray) (cNonce := clientNonce) (cBare := clientFirstBare) := do
         liftE (Prim.outboundWriteAll handle wire); authLoop handle cfg b1 o1 cNonce cBare fuel
       match f.tag with
@@ -215,7 +223,7 @@ private def collectQueryResultLoop (handle : UInt64) (buf : ByteArray) (off : Na
     Nat → PgM (WireOutcome × ByteArray × Nat)
   | 0 => throw "postgres query response exceeded frame limit"
   | fuel + 1 => do
-      let (f, b1, o1) ← readNextFrame handle buf off 4096
+      let (f, b1, o1) ← readNextFrame handle buf off 65536
       let next (st := stepIdx) (o := oids) (rs := rows) (aff := affected) (tag := lastTag) (e := err?) :=
         collectQueryResultLoop handle b1 o1 captureStep st o rs aff tag e fuel
       match f.tag with
@@ -317,7 +325,7 @@ private def runWireProj {α : Type} (conn : PgConn) (wire : ByteArray) (errPfx :
 def execOnConn (conn : PgConn) (sql : String) (params : Array SqlVal) : IO (Except String (DbResult × PgConn) × PgConn) :=
   runWireProj conn (encodeExtStep sql params true ++ syncBytes) "postgres query write failed" 65536 fun r _ c => (r, c)
 def execSimpleOnConnTag (conn : PgConn) (sql : String) : IO (Except String (String × PgConn) × PgConn) :=
-  runWireProj conn (encodeMsg 0x51 (pushCString ByteArray.empty sql)) "postgres simple query write failed" 4096 fun _ tag c => (tag, c)
+  runWireProj conn (encodeMsg 0x51 (pushCString ByteArray.empty sql)) "postgres simple query write failed" 65536 fun _ tag c => (tag, c)
 def execSimpleOnConn (conn : PgConn) (sql : String) : IO (Except String PgConn × PgConn) :=
   (fun (res, c) => (res.map Prod.snd, c)) <$> execSimpleOnConnTag conn sql
 

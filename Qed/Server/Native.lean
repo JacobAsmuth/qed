@@ -331,7 +331,7 @@ def resolveDbConfigCore (rawDeployEnv? : Option String) (onCloudRun : Bool) (cfg
           | some fb => run fb fun fbErr => s!"database `{cfg.name}` unavailable: {primaryErr} (fallback: {fbErr})"
           | none => return .error (ApiError.internal s!"database `{cfg.name}` unavailable: {primaryErr}")
 private def loadDeployEnvFlags : IO (Option String × Bool) := do
-  let r ← Prim.getEnv "QED_DEPLOY_ENV"
+  let r ← loadNonEmptyEnv "QED_DEPLOY_ENV"
   let onCr ← if r.isNone then (·.isSome) <$> loadNonEmptyEnv "K_SERVICE" else pure false
   return (r, onCr)
 private abbrev DbCfgKey := Db.DbEndpoint × Option Db.DbEndpoint × Option (Qed.Cloud.EnvMap Db.DbEndpoint)
@@ -407,9 +407,9 @@ private def finishPgTxEntry (entry : PgTxEntry) (cmd : String) : IO (Except ApiE
   | .active conn => finishPgTx conn cmd
 
 /-- Run compile-time verified `backfill` updates inside a single atomic transaction,
-    temporarily disabling RLS on the targeted table(s) under `ACCESS EXCLUSIVE` lock
+    temporarily disabling RLS / user update triggers ONLY on tables that actually declare them,
     and re-enabling before `COMMIT` (automatically rolled back on any failure). -/
-private def runPgBackfills (url : String) (ssrfGuard : Bool) (backfills : List Db.SqlQuery) : IO (Except ApiError Unit) := do
+private def runPgBackfills (url : String) (ssrfGuard : Bool) (tables : List Db.TableSchema) (backfills : List Db.SqlQuery) : IO (Except ApiError Unit) := do
   if backfills.isEmpty then return .ok ()
   let pgCfg ← match Db.PgWire.parsePgUrl url with | .ok c => pure c | .error e => return .error (ApiError.internal e)
   let (conn, _) ← match ← Db.PgWire.acquireConn { pgCfg with ssrfGuard } with | .ok c => pure c | .error e => return .error (ApiError.internal e)
@@ -420,8 +420,17 @@ private def runPgBackfills (url : String) (ssrfGuard : Bool) (backfills : List D
   let cBegun ← match bRes with
     | .ok c => pure c
     | .error e => Db.PgWire.releaseConn { c1 with healthy := false }; return .error (ApiError.internal s!"backfill BEGIN failed: {e}")
-  let tbls := backfills.filterMap fun | .update tbl _ _ _ => some tbl | _ => none
-  let disableDdl := String.intercalate "; " (tbls.map fun t => s!"ALTER TABLE {t.quoteIdent} DISABLE ROW LEVEL SECURITY; ALTER TABLE {t.quoteIdent} DISABLE TRIGGER USER")
+  let tbls := (backfills.filterMap fun | .update tbl _ _ _ => some tbl | _ => none).eraseDups
+  let mkToggle (enable : Bool) : List String :=
+    let verb := if enable then "ENABLE" else "DISABLE"
+    tbls.flatMap fun t =>
+      match tables.find? (·.name == t) with
+      | none => []
+      | some ts =>
+          let rlsStmt := if ts.hasAnyRls then [s!"ALTER TABLE {t.quoteIdent} {verb} ROW LEVEL SECURITY"] else []
+          let trgStmt := if ts.rlsUpdateTrigger?.isSome then [s!"ALTER TABLE {t.quoteIdent} {verb} TRIGGER USER"] else []
+          if enable then trgStmt ++ rlsStmt else rlsStmt ++ trgStmt
+  let disableDdl := String.intercalate "; " (mkToggle false)
   let cDis ← if disableDdl.isEmpty then pure cBegun else
     match ← Db.PgWire.execSimpleOnConn cBegun disableDdl with
     | (.ok c, _) => pure c
@@ -437,7 +446,7 @@ private def runPgBackfills (url : String) (ssrfGuard : Bool) (backfills : List D
   match ← runEach cDis backfills with
   | .error (msg, cErr) => abort cErr msg
   | .ok cAfter =>
-      let enableDdl := String.intercalate "; " (tbls.map fun t => s!"ALTER TABLE {t.quoteIdent} ENABLE TRIGGER USER; ALTER TABLE {t.quoteIdent} ENABLE ROW LEVEL SECURITY")
+      let enableDdl := String.intercalate "; " (mkToggle true)
       let cEn ← if enableDdl.isEmpty then pure cAfter else
         match ← Db.PgWire.execSimpleOnConn cAfter enableDdl with
         | (.ok c, _) => pure c
@@ -468,7 +477,7 @@ private def ensurePgTrgmOnUrl (url : String) (ssrfGuard : Bool) : IO (Except Api
       | .ok s => pure s
     let steps ← match ← applyMigrationSteps allSteps (Db.PgWire.execDdl tr.url · tr.ssrfGuard) with
       | .ok s => pure s | .error e => return .error e
-    if let .error e ← runPgBackfills tr.url tr.ssrfGuard cfg.backfills then return .error e
+    if let .error e ← runPgBackfills tr.url tr.ssrfGuard cfg.tables cfg.backfills then return .error e
     let chkDdl := Db.renderDatabaseCheckDdl cfg.tables
     if !chkDdl.isEmpty then if let .error e ← mapApi (Db.PgWire.execDdl tr.url chkDdl tr.ssrfGuard) then return .error e
     let rlsDdl := Db.renderDatabaseRlsDdl cfg.tables
@@ -573,7 +582,7 @@ private def checkAllStartup {α β ε : Type} (xs : Array α) (run : α → IO (
 def verifyRequiredSecrets (secrets : Array String) : IO Bool :=
   checkAllStartup secrets requireSecretEnv fun name _ => s!"✗ missing required secret `{name}` (set `{name}` before starting the server)"
 private def shouldReadOnlyVerifyOnBoot : IO Bool := do
-  match ← loadNonEmptyEnv "QED_AUTO_MIGRATE" with
+  match (← loadNonEmptyEnv "QED_AUTO_MIGRATE").map (fun s => (trimWs s).toLower) with
   | some "1" | some "true" => return false
   | some "0" | some "false" => return true
   | _ =>
@@ -592,9 +601,13 @@ def initDatabases (dbs : Array Db.DbConfig) : IO Bool := do
       (·.map fun _ => ()) <$> migrateDatabase cfg)
     fun cfg e => s!"✗ database `{cfg.name}` initialization failed: {e.message}"
 
-private def ensureAuthUsersTable (cfg : Db.DbConfig) : IO (Except ApiError Unit) :=
+private def ensureAuthUsersTable (cfg : Db.DbConfig) : IO (Except ApiError Unit) := do
+  let readOnly ← shouldReadOnlyVerifyOnBoot
   withResolvedDb cfg none fun tr =>
-    mapApi (Db.PgWire.execDdl tr.url "CREATE TABLE IF NOT EXISTS \"_qed_auth_users\" (\"sub\" TEXT PRIMARY KEY, \"created_at\" BIGINT NOT NULL)" tr.ssrfGuard)
+    if readOnly then
+      Db.MigrateExec.verifyAuthUsersTable tr.url tr.ssrfGuard cfg.name
+    else
+      mapApi (Db.PgWire.execDdl tr.url "CREATE TABLE IF NOT EXISTS \"_qed_auth_users\" (\"sub\" TEXT PRIMARY KEY, \"created_at\" BIGINT NOT NULL)" tr.ssrfGuard)
 private def claimAuthUser (primaryDb? : Option Db.DbConfig) (memSeen : Prim.StateBox (Std.HashSet String)) (sub : String) : IO (Except ApiError Bool) := do
   match primaryDb? with
   | none => .ok <$> Prim.atomicModify memSeen fun s => if s.contains sub then (s, false) else (s.insert sub, true)

@@ -333,26 +333,26 @@ def execDdl (pgUrl : String) (ddl : String) (ssrfGuard : Bool := false) : IO (Ex
     let (conn, _) ← liftE (acquireConn { cfg with ssrfGuard })
     let (res, conn') ← execSimpleOnConn conn ddl; releaseConn conn'; discard <| liftP res
 
-/-! ## Auto-Managed Local PostgreSQL 17 Cluster (`LocalPg`) -/
+/-! ## Auto-Managed Local PostgreSQL 19 Cluster (`LocalPg`) -/
 
 namespace LocalPg
 
-def pgVersion : String := "17.12.0"
+def pgVersion : String := "19.0.0"
 
 private def pgArchiveSpec (os arch : String) : Option (String × String) :=
   match os, arch with
   | "Linux", "x86_64" | "Linux", "amd64" =>
-      some ("postgresql-17.12.0-x86_64-unknown-linux-gnu.tar.gz",
-            "af316b6e42266ec0a153bdc9194e0b1b5f12c9ce4f0b13d9a96dfca77d9aaecc")
+      some ("postgresql-19.0.0-x86_64-unknown-linux-gnu.tar.gz",
+            "ec7044fb9e2f1126383a869e463c8028d403d161c6a4a88501f43ca64112b623")
   | "Linux", "aarch64" | "Linux", "arm64" =>
-      some ("postgresql-17.12.0-aarch64-unknown-linux-gnu.tar.gz",
-            "9b3ca376cbdecb297711f9b09bfe834ae0f7c231042de58b7cb4bb2c0a526301")
+      some ("postgresql-19.0.0-aarch64-unknown-linux-gnu.tar.gz",
+            "256ae47d0e9e0e6e22586643e10ed554b54d5679b6f401ef63d09a0fbc3368d2")
   | "Darwin", "arm64" | "Darwin", "aarch64" =>
-      some ("postgresql-17.12.0-aarch64-apple-darwin.tar.gz",
-            "2f752033b208f9a6a12ef64a9ee23bf19149cff160841980db1e221bf7d24809")
+      some ("postgresql-19.0.0-aarch64-apple-darwin.tar.gz",
+            "3165a453906bb345f54e189f65db828a76d60e7696191afd26fca6dc73ba51a4")
   | "Darwin", "x86_64" =>
-      some ("postgresql-17.12.0-x86_64-apple-darwin.tar.gz",
-            "34ba0eca0f15776b4ab9a07b2decc6fb0b1910a57870ad7d7dacb7399b43c9bd")
+      some ("postgresql-19.0.0-x86_64-apple-darwin.tar.gz",
+            "f255a9c1a3489b4125794c7d2221ff6d82466d5da24876a3a9655c5a596e2efd")
   | _, _ => none
 
 private def runCmd (cmd : String) (args : Array String) : IO (Except String String) := do
@@ -377,7 +377,7 @@ private def pgCacheRoot : IO String := do
     if !t.isEmpty then return s!"{t}/.qed/pg"
   return "/tmp/qed-pg-cache"
 
-/-- Locate or auto-download pinned PostgreSQL 17.12.0 binaries (`initdb`, `pg_ctl`, `postgres`). -/
+/-- Locate or auto-download pinned PostgreSQL 19.0.0 binaries (`initdb`, `pg_ctl`, `postgres`). -/
 def ensurePgBinDir : IO (Except String String) := ExceptT.run do
   if let some custom ← IO.getEnv "QED_PG_BIN_DIR" then
     let t := custom.trimAscii.toString

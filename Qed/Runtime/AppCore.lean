@@ -3,8 +3,23 @@ import Qed.Runtime.LocalCore
 import Qed.Render
 import Qed.View.Core
 import Qed.Router.Basic
+import Qed.Proto.Lawful
 
 namespace Qed
+
+private def decodeRouteSegs [Router R] (segs : List String) : Except String R := (Router.parse segs).elim (.error "invalid route") .ok
+instance [Router R] : ToJson R := .ofEquiv Router.print
+instance [Router R] : FromJson R := .ofRetract decodeRouteSegs
+instance [Router R] : LawfulJson R := .ofRetract Router.print decodeRouteSegs fun r => by simp [decodeRouteSegs, Router.round_trip]
+instance [Router R] : NonNullJson R := ⟨nofun⟩
+instance [Router R] : ToProto R := .ofEquiv Router.print
+instance [Router R] : FromProto R := .ofRetract decodeRouteSegs
+instance [Router R] : LawfulProto R := .ofRetract Router.print decodeRouteSegs fun r => by simp [decodeRouteSegs, Router.round_trip]
+instance (priority := low) {α : Type} [LawfulJson α] : LawfulKey α where
+  toKey a := Json.render (toJson a)
+  injective a₁ a₂ h := Except.ok.inj <|
+    (h ▸ LawfulJson.parse_render_toJson a₁ (maxDepth := LawfulJson.depthBound α) (Nat.le_refl _)).symm.trans
+      (LawfulJson.parse_render_toJson a₂ (maxDepth := LawfulJson.depthBound α) (Nat.le_refl _))
 
 structure HeadMeta where
   (title description : Option String := none) (metaTags : List (String × String) := []) (canonical redirect : Option String := none)

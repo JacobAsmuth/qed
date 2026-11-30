@@ -37,10 +37,15 @@ private def copyTreeIfExists (src dst : FilePath) : IO Unit := do if ← src.pat
 private def copyWithSufs (srcDir dstDir : FilePath) (base : String) (sufs : List String) : IO Unit := do
   for suf in sufs do copyFileIfExists (srcDir / (base ++ suf)) (dstDir / (base ++ suf))
 
-def renderStagedLakefile (lakeSrc : String) : Except String String :=
-  let block := ((lakeSrc.splitOn "\n").dropWhile (!·.startsWith "lean_lib QedServer")).takeWhile (!·.cliTrim.isEmpty)
-  if block.isEmpty then .error "could not find `lean_lib QedServer` block in source lakefile.lean"
-  else .ok <| "import Lake\nopen Lake DSL\n\npackage qed where\n\nextern_lib libqed_server pkg := do\n  inputBinFile (pkg.staticLibDir / nameToStaticLib \"qed_server\")\n\n@[default_target]\nlean_lib Qed where\n\n" ++ "\n".intercalate block ++ "\n"
+private def extractLeanLibBlock (lakeSrc libName : String) : Except String String :=
+  let block := ((lakeSrc.splitOn "\n").dropWhile (!·.startsWith s!"lean_lib {libName}")).takeWhile (!·.cliTrim.isEmpty)
+  if block.isEmpty then .error s!"could not find `lean_lib {libName}` block in source lakefile.lean"
+  else .ok ("\n".intercalate block)
+
+def renderStagedLakefile (lakeSrc : String) : Except String String := do
+  let rtBlock ← extractLeanLibBlock lakeSrc "QedRuntime"
+  let srvBlock ← extractLeanLibBlock lakeSrc "QedServer"
+  pure <| "import Lake\nopen Lake DSL\n\npackage qed where\n\nextern_lib libqed_server pkg := do\n  inputBinFile (pkg.staticLibDir / nameToStaticLib \"qed_server\")\n\n@[default_target]\nlean_lib Qed where\n\n" ++ rtBlock ++ "\n\n" ++ srvBlock ++ "\n"
 
 def cmdStageSdk (args : List String) : IO UInt32 := do
   let (flags, pos) := args.partition (·.startsWith "-")
@@ -49,13 +54,13 @@ def cmdStageSdk (args : List String) : IO UInt32 := do
   unless ← lakePath.pathExists do IO.eprintln (red s!"cannot find Qed framework lakefile.lean at `{lakePath}` (set QED_HOME)"); return 1
   let libDir := home / ".lake" / "build" / "lib"
   for req in [libDir / "libqed_server.a", libDir / "lean" / "Qed.olean"] do
-    unless ← req.pathExists do IO.eprintln (red s!"missing prebuilt artifact `{req}`; run `lake build Qed QedServer` first"); return 1
+    unless ← req.pathExists do IO.eprintln (red s!"missing prebuilt artifact `{req}`; run `lake build Qed QedRuntime QedServer` first"); return 1
   let stagedLake ← match renderStagedLakefile (← IO.FS.readFile lakePath) with | .ok s => pure s | .error e => IO.eprintln (red e); return 1
   step s!"staging prebuilt Qed SDK into {dst}"; IO.FS.createDirAll dst; IO.FS.writeFile (dst / "lakefile.lean") stagedLake
   for rel in [FilePath.mk "lean-toolchain", "Qed.lean", FilePath.mk "scripts" / "axioms.lean"] do copyFileIfExists (home / rel) (dst / rel)
   for dir in ["Qed", "runtime"] do copyTreeIfExists (home / dir) (dst / dir)
   let dstLib := dst / ".lake" / "build" / "lib"
-  for base in ["libqed_server.a", "libqed_Qed.a", "libqed_QedServer.a"] do copyWithSufs libDir dstLib base ["", ".hash", ".rsp", ".trace"]
+  for base in ["libqed_server.a", "libqed_Qed.a", "libqed_QedRuntime.a", "libqed_QedServer.a"] do copyWithSufs libDir dstLib base ["", ".hash", ".rsp", ".trace"]
   for (sub, sufs) in [(FilePath.mk "lib" / "lean", [".olean", ".olean.private", ".olean.server", ".ilean", ".trace"]),
       (FilePath.mk "ir", [".c", ".c.o", ".c.o.export", ".c.o.noexport", ".setup.json", ".trace", ".c.trace"])] do
     let (sDir, dDir) := (home / ".lake" / "build" / sub, dst / ".lake" / "build" / sub)
@@ -81,7 +86,7 @@ def usage : IO UInt32 := do
     ("secrets", "manage app secrets (`list` | `set` | `delete`)"),
     ("rollback", "roll back an app to a previous deployment"),
     ("dev-auth [p]", "run local ES256 OIDC dev identity provider"),
-    ("stage-sdk <d>", "stage prebuilt Qed SDK (`Qed`, `QedServer`, `libqed_server.a`) for containers"),
+    ("stage-sdk <d>", "stage prebuilt Qed SDK (`Qed`, `QedRuntime`, `QedServer`, `libqed_server.a`) for containers"),
     ("test", "run the native test suite (if present)"), ("check", "verify proofs + no-sorry + axioms"),
     ("clean", "remove build outputs"), ("new <dir>", "scaffold a new app"),
     ("doctor", "report which dependencies are present")].map fun (c, d) => s!"  {c}{String.ofList (List.replicate (15 - c.length) ' ')}{d}\n")

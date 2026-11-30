@@ -29,9 +29,21 @@ extern_lib libqed_server pkg := do
     createParentDirs libFile
     let built := crateDir / "target" / "release" / nameToStaticLib "qed_server"
     IO.FS.writeBinFile libFile (← IO.FS.readBinFile built)
+    let _ ← IO.Process.output { cmd := "strip", args := #["-S", libFile.toString] }
 
 @[default_target]
 lean_lib Qed where
+
+lean_lib QedRuntime where
+  roots := #[
+    `Qed.Auth.Core, `Qed.Base64, `Qed.Cloud.Env, `Qed.Cloud.Gcp, `Qed.Collection,
+    `Qed.Date, `Qed.Dict, `Qed.Diff, `Qed.Field, `Qed.Html, `Qed.Json, `Qed.Json.Basic,
+    `Qed.Json.Lawful, `Qed.Json.Proofs, `Qed.Notation, `Qed.Proto.Basic, `Qed.Proto.Lawful,
+    `Qed.Proto.Proofs, `Qed.Render, `Qed.Resource, `Qed.Resource.Basic, `Qed.Router.Basic,
+    `Qed.Runtime.App, `Qed.Runtime.AppCore, `Qed.Runtime.Cmd, `Qed.Runtime.LocalCore,
+    `Qed.Schema.Codec, `Qed.Server.Core, `Qed.Server.Db.Core, `Qed.Server.Db.Runtime,
+    `Qed.Server.Eval, `Qed.Server.ExternalCore, `Qed.Socket, `Qed.Socket.Basic,
+    `Qed.Speculative.Core, `Qed.Ssr, `Qed.Style.Contrast, `Qed.Style.Core, `Qed.View.Core]
 
 lean_lib QedServer where
   roots := #[`Qed.Server.Net, `Qed.Server.Http, `Qed.Server.Prim,

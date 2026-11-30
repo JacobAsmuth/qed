@@ -39,6 +39,7 @@ import Qed.Server.Db.Core
 import Qed.Server.Db.Runtime
 import Qed.Server.Db.Elab
 import Qed.Server.Db.QueryLower
+import Qed.Server.ExternalCore
 import Qed.Server.External
 import Qed.Server.Invariant
 import Qed.Server.Elab

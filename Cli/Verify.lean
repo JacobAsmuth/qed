@@ -583,8 +583,8 @@ def buildGraphClean : IO Bool := do
   let adj ← files.foldlM (init := ({} : Std.HashMap String (Array String))) fun m f => do
     match pathToModule qh f with | some mod => return m.insert mod (parseLeanImports (← IO.FS.readFile f)) | none => return m
   let reaches (start target : String) : Bool := reachesGraph adj target [start] {}
-  let pureExact := #["Qed.Html", "Qed.Render", "Qed.View.Core", "Qed.Ssr", "Qed.Resource", "Qed.Socket", "Qed.Driver",
-    "Qed.Schema.Codec", "Qed.Runtime.AppCore", "Qed.Runtime.LocalCore", "Qed.Runtime.Cmd", "Qed.Server.Core", "Qed.Server.Eval", "Qed.Server.Http", "Qed.Server.Net",
+  let pureExact := #["Qed.Html", "Qed.Notation", "Qed.Router.Basic", "Qed.Diff", "Qed.Render", "Qed.View.Core", "Qed.Ssr", "Qed.Style.Contrast", "Qed.Auth.Core", "Qed.Resource", "Qed.Socket", "Qed.Driver",
+    "Qed.Schema.Codec", "Qed.Runtime.AppCore", "Qed.Runtime.LocalCore", "Qed.Runtime.Cmd", "Qed.Server.Core", "Qed.Server.ExternalCore", "Qed.Server.Eval", "Qed.Server.Http", "Qed.Server.Net",
     "Qed.Server.Prim", "Qed.Server.Native", "Qed.Server.Db.Core", "Qed.Server.Db.Runtime", "Qed.Server.Db.PgWire",
     "Qed.Server.Db.Migrate", "Qed.Server.Db.MigrateExec",
     "Qed.Deploy", "Qed.Cloud.Env", "Qed.Cloud.Gcp", "Qed.Cloud.Protocol", "Qed.Cloud.Compile", "Qed.Cloud.Proofs", "Qed.Cloud.GcpApi", "Qed.Cloud.Executor"]
@@ -676,23 +676,21 @@ def verify (checkExterns : Bool := true) (extraLakeTargets : Array String := #[]
     | some bin, some leanPath => pure (some { bin, leanPath : QedjsEnv }) | _, _ => resolveQedjsEnv (needBuild := false)
   let tAxiom ← IO.asTask (axiomClean (q?.map (·.leanPath)))
   let tExt ← spawnIf checkExterns (externsCovered q? (alreadyBuilt := true))
+  let tBaseline ← spawnIf q?.isSome do
+    let some q := q? | return true
+    if !(← defaultBaselinePath.pathExists) then return true
+    let checkMod ← match targetMod? with | some tm => pure tm | none => jsRoot
+    checkBaselineCompat q checkMod defaultBaselinePath (strict := strictBaseline)
   let okKernel ← kernelEnvClean q? (alreadyBuilt := true) (targetMod? := targetMod?)
-  let okBaseline ← match q? with
-    | some q =>
-        if ← defaultBaselinePath.pathExists then
-          let checkMod ← match targetMod? with | some tm => pure tm | none => jsRoot
-          checkBaselineCompat q checkMod defaultBaselinePath (strict := strictBaseline)
-        else pure true
-    | none => pure true
-  return (← waitAllOk [tEff, tGraph, tAxiom, tExt]) && okKernel && okBaseline
+  return (← waitAllOk [tEff, tGraph, tAxiom, tExt, tBaseline]) && okKernel
 
 def cmdCheck : IO UInt32 := do
   if ← verify (checkExterns := true) (strictBaseline := false) then IO.println (green "✓ verified"); return 0
   else IO.eprintln (red "✗ verification failed"); return 1
 
 def cmdTest : IO UInt32 := do
-  let targets := #["qedtest", "qed/QedServer:static", "qed/Qed:static", "qed/libqed_server"] ++
-    (if ← isInRepo then #["+QedTests.CheckHelper:c.o", "+QedTests.AuthChecks:c.o",
+  let targets := #["qedtest", "qed/QedServer:static", "qed/QedRuntime:static", "qed/libqed_server"] ++
+    (if ← isInRepo then #["+QedTests.AuthChecks:c.o",
       "+QedTests.DbChecks:c.o", "+QedTests.WebEssentialsFixture:c.o", "+Examples.CloudBooks:c.o", "+Examples.LiveRoom:c.o"] else #[])
   if !(← verify (extraLakeTargets := targets) (strictBaseline := false)) then IO.eprintln (red "✗ verification failed"); return 1
   step "running tests"

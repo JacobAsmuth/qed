@@ -1,6 +1,4 @@
-import Qed.Router.Basic
-import Qed.Json
-import Qed.Proto.Lawful
+import Qed.Runtime.AppCore
 import Qed.Lang
 import Lean
 
@@ -103,20 +101,6 @@ private structure RouteAltInfo where mk ::
   let cmds ← Lang.runPQ (mkRouterCmdsPure doc? t alts markedCtor)
   Lang.foldlCmd cmds () fun _ c => elabCmdWithVis isPrivate c
 end RouterElab
-
-private def decodeRouteSegs [Router R] (segs : List String) : Except String R := (Router.parse segs).elim (.error "invalid route") .ok
-instance [Router R] : ToJson R := .ofEquiv Router.print
-instance [Router R] : FromJson R := .ofRetract decodeRouteSegs
-instance [Router R] : LawfulJson R := .ofRetract Router.print decodeRouteSegs fun r => by simp [decodeRouteSegs, Router.round_trip]
-instance [Router R] : NonNullJson R := ⟨nofun⟩
-instance [Router R] : ToProto R := .ofEquiv Router.print
-instance [Router R] : FromProto R := .ofRetract decodeRouteSegs
-instance [Router R] : LawfulProto R := .ofRetract Router.print decodeRouteSegs fun r => by simp [decodeRouteSegs, Router.round_trip]
-instance (priority := low) {α : Type} [LawfulJson α] : LawfulKey α where
-  toKey a := Json.render (toJson a)
-  injective a₁ a₂ h := Except.ok.inj <|
-    (h ▸ LawfulJson.parse_render_toJson a₁ (maxDepth := LawfulJson.depthBound α) (Nat.le_refl _)).symm.trans
-      (LawfulJson.parse_render_toJson a₂ (maxDepth := LawfulJson.depthBound α) (Nat.le_refl _))
 
 private theorem unhex_hexDigit (n : UInt8) (hn : n.toNat < 16) : unhex (hexDigit n) = some n := by
   simp only [unhex, hexDigit, Option.map_eq_some_iff]; exact ⟨n.toNat, unhexNat?_hexDigitUpper hn, UInt8.ofNat_toNat⟩

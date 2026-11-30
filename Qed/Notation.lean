@@ -58,4 +58,20 @@ def src {msg α : Type} [ToHref α] (v : α) : Attr msg := .attr "src" (ToHref.t
 def action {msg α : Type} [ToHref α] (v : α) : Attr msg := .attr "action" (ToHref.toHref v)
 @[simp] theorem Attr.valid_action {msg α : Type} [ToHref α] (v : α) : (action v : Attr msg).valid = true := ToHref.valid_attr "action" v rfl
 
+namespace Lang
+
+structure QedAndProp (P : Prop) (Q : P → Prop) : Prop where mk :: (fst : P) (snd : Q fst)
+instance {P : Prop} {Q : P → Prop} [Decidable P] [∀ h, Decidable (Q h)] : Decidable (QedAndProp P Q) :=
+  if hp : P then if hq : Q hp then isTrue ⟨hp, hq⟩ else isFalse fun ⟨_, hq'⟩ => hq hq' else isFalse fun ⟨hp', _⟩ => hp hp'
+@[simp] theorem not_qedAndProp {P : Prop} {Q : P → Prop} : (¬ QedAndProp P Q) ↔ ∀ h : P, ¬ Q h :=
+  ⟨fun h hp hq => h ⟨hp, hq⟩, fun h ⟨hp, hq⟩ => h hp hq⟩
+
+inductive QedOrProp (P : Prop) (Q : ¬ P → Prop) : Prop where | inl (h : P) | inr (hnp : ¬ P) (hq : Q hnp)
+instance {P : Prop} {Q : ¬ P → Prop} [Decidable P] [∀ h, Decidable (Q h)] : Decidable (QedOrProp P Q) :=
+  if hp : P then isTrue (.inl hp) else if hq : Q hp then isTrue (.inr hp hq) else isFalse fun | .inl h => hp h | .inr _ h => hq h
+@[simp] theorem not_qedOrProp {P : Prop} {Q : ¬ P → Prop} : (¬ QedOrProp P Q) ↔ ¬ P ∧ ∀ h : ¬ P, ¬ Q h :=
+  ⟨fun h => ⟨fun hp => h (.inl hp), fun hnp hq => h (.inr hnp hq)⟩, fun ⟨hnp, hnq⟩ => fun | .inl hp => hnp hp | .inr hnp' hq => hnq hnp' hq⟩
+
+end Lang
+
 end Qed

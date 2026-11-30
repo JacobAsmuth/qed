@@ -95,6 +95,9 @@ Qed.Server.Http: parseRequestHead_rejects_nul parseOneHeaderLine_rejects_bad_nam
   parseRequestHead_http11_has_host parseRequestHead_contentLen_le safeContentType_no_crlf
   isContentHashedAsset_hashed isContentHashedAsset_plain classifyStaticPath_rejects_dotdot sha1_size
   base64Encode_rfc6455_accept decodeWsFrame_rejects_unmasked decodeWsFrame_rejects_rsv
+  isOriginMatchingHost_rejects_empty_host isOriginMatchingHost_rejects_bad_scheme
+  checkOriginAndFetchSite_rejects_dup checkOriginAndFetchSite_rejects_cross_origin
+  checkOriginAndFetchSite_rejects_cross_site
 CloudBooks.Catalog: inv_init list_readOnly findAt_readOnly cover_inv order_inv order_twoInv0
   order_mutInv0 addBook_inv addBook_twoInv0 addBook_mutInv0 concurrent_linearizable findAt_ensures
   order_ensures addBook_ensures
@@ -155,6 +158,12 @@ Qed.Auth: parseJwtAlg_rejects_none parseJwtAlg_rejects_hs256 validateJwtClaims_r
   validateJwtClaims_rejects_wrong_issuer validateJwtClaims_rejects_wrong_audience
   validateJwtClaims_rejects_empty_sub isSafeReturnTo_rejects_protocol_relative
   isSafeReturnTo_rejects_javascript sanitizeReturnTo_safe
+Qed.Auth.Oidc: envelopeTagInfo_domain_separation parseEnvelopeBounds_domain_separation
+  verifyHmacEnvelopePrepared_domain_separation verifyHmacEnvelope_domain_separation
+  verifySessionCookieV2Prepared_rejects_tx1_ot1 verifySessionCookieV2_rejects_tx1_ot1
+  checkNotExpired_rejects_expired parseEnvelopeBounds_rejects_expired
+  verifyHmacEnvelopePrepared_rejects_expired verifyHmacEnvelope_rejects_expired
+  verifySessionCookieV2Prepared_rejects_expired verifySessionCookieV2_rejects_expired
 Qed.Deploy: validate_rejects_bad_version validate_rejects_unsafe_auth_callback validate_default_ok
 Qed.Base64: decode_encode encode_length encodeUrl_length encode_eq_fast encodeUrl_eq_fast
   decode_eq_fast decodeUrl_eq_fast
@@ -200,6 +209,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 458 do
-    throwError "expected 458 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 475 do
+    throwError "expected 475 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

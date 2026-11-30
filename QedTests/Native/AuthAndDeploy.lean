@@ -58,6 +58,18 @@ private def testCryptoAndJwtCore (c : TestChecker) : IO Unit := do
       ("qed-tx: prefixed tx1.* replay", s!"qed-tx:{txDomTok}", 1700000000), ("NUL-separated qed-tx\\0 replay", s!"qed-tx\x00{txBody}.{← signHex s!"qed-tx\x00{txBody}"}", 1700000000), ("expired v2.* cookie", v2Tok, 9999999999)] fun (lbl, tok, now) => do
     c.checkEq s!"verifyUserTokenWithNow rejects {lbl}" (← Qed.Server.Native.verifyUserTokenWithNow [testSecret] tok now) none
   c.checkEq "verifySessionCookieV2 rejects expired v2.* cookie" (← verifySessionCookieV2 [testSecret] v2Tok 9999999999) none
+  let (legacyTok, expV1Tok) := (← signSessionToken testSecret "usr_legacy", ← signExpiringSessionToken testSecret "usr_v1" 1700003600)
+  forList [("accepts legacy when requireExpiring=false", legacyTok, false, some "usr_legacy"),
+      ("rejects legacy when requireExpiring=true", legacyTok, true, none),
+      ("accepts v1 when requireExpiring=true", expV1Tok, true, some "usr_v1")] fun (lbl, tok, reqExp, want) => do
+    c.checkEq s!"verifyUserTokenWithNow {lbl}" (← Qed.Server.Native.verifyUserTokenWithNow [testSecret] tok 1700000000 (requireExpiring := reqExp)) want
+  c.checkAll [
+    ("isOriginExplicitlyAllowed exact, CI, list, wildcard, reject",
+      Native.isOriginExplicitlyAllowed "https://a.test, https://b.test" "https://a.test" &&
+      Native.isOriginExplicitlyAllowed "https://a.test, https://b.test" "HTTPS://B.TEST" &&
+      Native.isOriginExplicitlyAllowed "*" "https://any.test" &&
+      !Native.isOriginExplicitlyAllowed "https://a.test" "https://evil.test" &&
+      !Native.isOriginExplicitlyAllowed "" "https://a.test")]
 
 private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
   withDevApp c "QedTests.AuthChecks" fun outDir => do
@@ -121,8 +133,19 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
                     | some prof => k prof | none => c.check s!"profile exists after {tag}" false "got none")
               let sessionCookie ← doOidcLogin "OIDC" "/dashboard" aliceParams (fullChecks := true)
               if !sessionCookie.isEmpty then
+                let sameOrig := s!"http://127.0.0.1:{appProc.port}"
                 c.checkHttp "authenticated /_qed/auth/me" (← httpReq appProc.port "GET" "/_qed/auth/me" #[("Cookie", sessionCookie)]) (contains := ["\"usr_alice\"", "\"admin\"", "\"org_42\""])
                 c.checkStatus "admin RPC with OIDC v2 cookie returns 200" (← authRpc "adminAction" none #[("Cookie", sessionCookie)]) 200
+                -- Runtime AuthChecks: requires auth(user), ctx.isSession, user.emailVerified
+                c.checkStatusAll [
+                  ("unauth whoamiUser rejected 401", authRpc "whoamiUser", 401),
+                  ("unauth approveInteractive rejected 401", authRpc "approveInteractive", 401),
+                  ("duplicate Origin on RPC rejected 400", authRpc "whoamiUser" none #[("Cookie", sessionCookie), ("Origin", sameOrig), ("Origin", sameOrig)], 400),
+                  ("duplicate Sec-Fetch-Site on RPC rejected 400", authRpc "whoamiUser" none #[("Cookie", sessionCookie), ("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "same-origin")], 400),
+                  ("duplicate Origin on POST logout rejected 400", httpReq appProc.port "POST" "/_qed/auth/logout" #[("Cookie", sessionCookie), ("Origin", sameOrig), ("Origin", sameOrig)], 400),
+                  ("duplicate Sec-Fetch-Site on GET logout rejected 400", httpReq appProc.port "GET" "/_qed/auth/logout" #[("Cookie", sessionCookie), ("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "same-origin")], 400)]
+                c.checkRpcProto "whoamiUser (requires auth(user)) with OIDC session" (← authRpc "whoamiUser" none #[("Cookie", sessionCookie)]) "usr_alice:admin"
+                c.checkRpcProto "approveInteractive (ctx.isSession + emailVerified) with verified OIDC session" (← authRpc "approveInteractive" none #[("Cookie", sessionCookie)]) "usr_alice"
                 checkProfile "1st sign-in" sessionCookie fun prof => c.checkEq "onCreateAccount(0)+onSignIn(+1) stored profile" (prof.id, prof.email, prof.logins) ("usr_alice", "alice@qed.dev", 1)
                 let logoutRaw := (AuthChecks.CloudAuth.logoutUrl "/").raw
                 c.checkHttp "GET logoutUrl(/) rejects Sec-Fetch-Site: cross-site (403)" (← httpReq appProc.port "GET" logoutRaw #[("Cookie", sessionCookie), ("Sec-Fetch-Site", "cross-site")])
@@ -130,25 +153,62 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
                 forList [("same-origin", #[("Sec-Fetch-Site", "same-origin")]), ("none", #[("Sec-Fetch-Site", "none")]), ("direct", #[])] fun (lbl, extraHdrs) => do
                   c.checkHttp s!"GET logoutUrl(/) allows {lbl} (302)" (← httpReq appProc.port "GET" logoutRaw (#[("Cookie", sessionCookie)] ++ extraHdrs))
                     (status? := some 302) (headers := [("location", some "/")]) (extra := (·.checkCookieFlag c s!"{lbl} GET logout emits Max-Age=0 clear cookie" ["qed_session=", "Max-Age=0"]))
-                c.checkHttp "POST /_qed/auth/logout" (← httpReq appProc.port "POST" "/_qed/auth/logout" #[("Cookie", sessionCookie), ("Origin", s!"http://127.0.0.1:{appProc.port}")])
+                c.checkHttp "POST /_qed/auth/logout" (← httpReq appProc.port "POST" "/_qed/auth/logout" #[("Cookie", sessionCookie), ("Origin", sameOrig)])
                   (extra := (·.checkCookieFlag c "logout emits Max-Age=0 clear cookie" ["qed_session=", "Max-Age=0"]))
                 let sessCookie2 ← doOidcLogin "2nd OIDC" "/" aliceParams
-                if !sessCookie2.isEmpty then checkProfile "2nd sign-in" sessCookie2 fun prof2 => c.checkEq "2nd sign-in skips onCreateAccount and increments logins == 2" prof2.logins 2
+                if !sessCookie2.isEmpty then
+                  checkProfile "2nd sign-in" sessCookie2 fun prof2 => c.checkEq "2nd sign-in skips onCreateAccount and increments logins == 2" prof2.logins 2
+                  c.checkRpcProtoBy (α := Option AuthChecks.AuthNotesDb.profiles) "doubleLogins doubles logins 2 -> 4"
+                    (← authRpc "doubleLogins" none #[("Cookie", sessCookie2)]) (·.map (·.logins)) (some 4)
+                let unverifiedCookie ← doOidcLogin "unverified OIDC" "/" "&auto=1&sub=usr_unver&role=member&email=unver%40qed.dev&verified=0"
+                if !unverifiedCookie.isEmpty then
+                  c.checkRpcProto "whoamiUser succeeds for unverified session" (← authRpc "whoamiUser" none #[("Cookie", unverifiedCookie)]) "usr_unver:member"
+                  c.checkStatus "approveInteractive rejects unverified email session (403)" (← authRpc "approveInteractive" none #[("Cookie", unverifiedCookie)]) 403
               forList [("usr_bob", "member", 403, true), ("usr_root", "admin", 200, false)] fun (sub, role, checkAdminWant, checkWhoami) => do
                 let tok? := match ← postTokenForm [("grant_type", "direct_dev_token"), ("audience", "qed-cloud-test"), ("sub", sub), ("role", role), ("email", s!"{sub}@qed.dev")] with
                   | .ok r => if r.status == 200 then (Qed.Json.parse r.bodyStr).toOption.bind (·.strAt? "id_token") else none | .error _ => none
                 match tok? with
                 | none => c.check s!"mint {role} ES256 JWT" false
                 | some jwt =>
-                    if checkWhoami then c.checkStatus s!"{role} Bearer ES256 JWT passes whoami (200)" (← authRpc "whoami" (some jwt)) 200
+                    if checkWhoami then
+                      c.checkStatus s!"{role} Bearer ES256 JWT passes whoami (200)" (← authRpc "whoami" (some jwt)) 200
+                      c.checkRpcProto s!"{role} Bearer ES256 JWT passes whoamiUser" (← authRpc "whoamiUser" (some jwt)) s!"{sub}:{role}"
+                      c.checkStatus s!"{role} Bearer ES256 JWT rejected by ctx.isSession approveInteractive (403)" (← authRpc "approveInteractive" (some jwt)) 403
                     c.checkStatus s!"{role} Bearer ES256 JWT adminAction ({checkAdminWant})" (← authRpc "adminAction" (some jwt)) checkAdminWant
               let chal := base64UrlEncode (← Prim.sha256 "correct-verifier-123".toUTF8)
               c.expectOk "PKCE authorize setup" (← httpReq devAuthPort "GET" s!"/authorize?auto=1&client_id=qed-cloud-test&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&state=s1&nonce=n1&code_challenge={chal}") fun r => do
                 let code := ((parseQueryParams (splitPathQuery ((r.header? "location").getD "")).2).lookup "code").getD ""
-                c.checkStatus "PKCE S256 rejects wrong code_verifier (400)" (← postTokenForm [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", "http://127.0.0.1:9999/cb"), ("client_id", "qed-cloud-test"), ("code_verifier", "WRONG-verifier")]) 400)]
+                c.checkStatus "PKCE S256 rejects wrong code_verifier (400)" (← postTokenForm [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", "http://127.0.0.1:9999/cb"), ("client_id", "qed-cloud-test"), ("code_verifier", "WRONG-verifier")]) 400),
+      (do
+        -- Live QED_AUTH_REQUIRE_EXP=1 & QED_RPC_ALLOWED_ORIGINS server checks (parallel with OIDC flow)
+        let (strictSec, nowS) := ("strict-exp-and-origin-secret", (← Prim.nowMs).toNat / 1000)
+        let (legacyTok, validV1, expiredV1) := (← signSessionToken strictSec "usr_legacy", ← signExpiringSessionToken strictSec "usr_v1" (nowS + 3600), ← signExpiringSessionToken strictSec "usr_exp" 1)
+        let mintInst := withMockEnvInst (inferInstance : MonadServer IO) fun v => pure (if v == "QED_AUTH_SECRET" then some strictSec else none)
+        let validV3 := match ← @Qed.Server.mintBearerToken IO _ mintInst "usr_v3" 3600 "QED_AUTH_SECRET" with | .ok t => t | .error _ => ""
+        withTestPgDb c "strict AuthApp test PostgreSQL database provisioned" "auth_strict" fun strictDbUrl =>
+          withNativeServer c "strict AuthApp native server healthy" outDir
+              #[("QED_WORKERS", some "1"), ("QED_AUTH_SECRET", some strictSec), ("QED_AUTH_REQUIRE_EXP", some "1"),
+                ("QED_RPC_ALLOWED_ORIGINS", some "https://app.allowed.test, https://admin.allowed.test"), ("AUTH_NOTES_DB_URL", some strictDbUrl)] (dev := true) fun sProc => do
+            let callWho (tok : String) (hdrs : Array (String × String) := #[]) := httpRpc sProc.port "AuthApi" "whoamiUser" (Qed.Proto.encode ()) (some tok) hdrs
+            c.checkStatusAll [
+              ("[strict-exp] legacy non-expiring HMAC token rejected 401", callWho legacyTok, 401),
+              ("[strict-exp] expired v1 token rejected 401", callWho expiredV1, 401),
+              ("[rpc-origins] allowlisted Origin + cross-site Sec-Fetch-Site accepted 200", callWho validV1 #[("Origin", "https://app.allowed.test"), ("Sec-Fetch-Site", "cross-site")], 200),
+              ("[rpc-origins] allowlisted Origin case-insensitive accepted 200", callWho validV1 #[("Origin", "https://ADMIN.ALLOWED.TEST")], 200),
+              ("[rpc-origins] unlisted Origin rejected 403", callWho validV1 #[("Origin", "https://evil.test")], 403),
+              ("[rpc-origins] same-host Origin rejected 403 when not in explicit allowlist", callWho validV1 #[("Origin", s!"http://127.0.0.1:{sProc.port}")], 403),
+              ("[rpc-origins] duplicate allowlisted Origin rejected 400", callWho validV1 #[("Origin", "https://app.allowed.test"), ("Origin", "https://app.allowed.test")], 400),
+              ("[rpc-origins] duplicate Sec-Fetch-Site rejected 400", callWho validV1 #[("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "same-origin")], 400)]
+            c.checkRpcProto "[strict-exp] expiring v1 token accepted" (← callWho validV1) "usr_v1:member"
+            c.checkRpcProto "[strict-exp] expiring v3 token accepted" (← callWho validV3) "usr_v3:member")]
 
 private def testRoadmapRuntimeFeatures (c : TestChecker) : IO Unit := do
   let inst := Native.withStateBox (← Prim.mkStateBox ServerChecks.GuardedApi.initState)
+  let authBox ← Prim.mkStateBox AuthChecks.AuthApi.initState
+  let billingInst := withMockEnvInst (Native.mkNativeServerInst none none) (fun _ => pure none)
+    (onHttp? := some fun req => return if req.pathAndQuery == "/status" then .ok { status := 200, body := "true".toUTF8 } else .ok { status := 404, body := ByteArray.empty })
+  c.checkProto "[auth-rpc] AuthApi.pingBilling exercises BillingApi.status"
+    (← @AuthChecks.AuthApi.dispatchM IO _ billingInst (Native.withStateBox authBox) {} "pingBilling" (Qed.Proto.encode ())) true
   let okCtx : RequestCtx := { RequestCtx.forUser "usr_alice" with headers := [("authorization", "Bearer good_tok")] }
   let revCtx : RequestCtx := { RequestCtx.forUser "usr_alice" with headers := [("authorization", "Bearer bad_tok")] }
   let rpc (ctx : RequestCtx) (fn : String) (body := ByteArray.empty) := @ServerChecks.GuardedApi.dispatchM IO _ _ inst ctx fn body

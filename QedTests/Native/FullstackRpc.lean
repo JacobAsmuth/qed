@@ -110,15 +110,141 @@ private def runMovedServerChecks (c : TestChecker) : IO Unit := do
       ({ data := "line1\nline2", event := some "msg" : SseEvent }).render == "event: msg\ndata: line1\ndata: line2\n\n" &&
       Qed.Server.encodeMultiSeg "/a/b c" == .ok "a/b%20c" && !(Qed.Server.encodeMultiSeg "/a/b c/").isOk)]
 
+private def runStaticEdgeChecks (c : TestChecker) (port : UInt16) (jsContent plainContent tinyContent : String) : IO Unit := do
+  let etagRef ← IO.mkRef ""
+  let gzLenRef ← IO.mkRef 0
+  forList [1, 2] fun pass => do
+    let res ← httpReq port "GET" "/bundle.deadbeef.mjs" #[("Accept-Encoding", "gzip")]
+    checkGzipResp c s!"[web-essentials] hashed JS gzip pass {pass}" res jsContent
+    if pass == 1 then if let .ok r := res then gzLenRef.set r.body.size
+  c.checkHttp "[web-essentials] hashed JS plain" (← httpReq port "GET" "/bundle.deadbeef.mjs")
+    (headers := [("content-encoding", none), ("cache-control", some "public, max-age=31536000, immutable"), ("vary", some "Accept-Encoding")])
+    (bodyEq? := some jsContent) (extra := fun r => do
+      let et := (r.header? "etag").getD ""
+      c.check "[web-essentials] hashed JS emits weak ETag" (et.startsWith "W/\"" && et.endsWith "\"") et
+      etagRef.set et)
+  let etag ← etagRef.get
+  if !etag.isEmpty then
+    let strongEtag := if etag.startsWith "W/" then dropChars etag 2 else etag
+    forList [("exact ETag", etag, 304), ("strong form matching W/ ETag", strongEtag, 304),
+        ("comma list with W/ prefix", s!"\"other\", {etag}", 304), ("wildcard *", "*", 304), ("mismatch", "\"stale-etag\"", 200)] fun (lbl, inm, wantSt) => do
+      c.checkHttp s!"[static-etag] hashed If-None-Match {lbl}" (← httpReq port "GET" "/bundle.deadbeef.mjs" #[("If-None-Match", inm)])
+        (status? := some wantSt) (bodyEq? := if wantSt == 304 then some "" else some jsContent)
+  c.checkHttp "[static-head] HEAD hashed JS plain" (← httpReq port "HEAD" "/bundle.deadbeef.mjs")
+    (headers := [("content-length", some (toString jsContent.utf8ByteSize)), ("content-encoding", none)]) (bodyEq? := some "")
+  c.checkHttp "[static-head] HEAD hashed JS gzip" (← httpReq port "HEAD" "/bundle.deadbeef.mjs" #[("Accept-Encoding", "gzip")])
+    (headers := [("content-encoding", some "gzip"), ("content-length", some (toString (← gzLenRef.get)))]) (bodyEq? := some "")
+  let plainEtagRef ← IO.mkRef ""
+  c.checkHttp "[static-nonhash] plain JS GET" (← httpReq port "GET" "/app_plain.js")
+    (headers := [("cache-control", some "public, max-age=0, must-revalidate"), ("content-encoding", none)])
+    (bodyEq? := some plainContent) (extra := fun r => plainEtagRef.set ((r.header? "etag").getD ""))
+  let plainEtag ← plainEtagRef.get
+  c.checkHttp "[static-nonhash] plain JS If-None-Match 304" (← httpReq port "GET" "/app_plain.js" #[("If-None-Match", plainEtag)])
+    (status? := some 304) (bodyEq? := some "")
+  checkGzipResp c "[static-nonhash] plain JS gzip" (← httpReq port "GET" "/app_plain.js" #[("Accept-Encoding", "gzip")]) plainContent
+  c.checkHttp "[static-head] HEAD plain JS" (← httpReq port "HEAD" "/app_plain.js")
+    (headers := [("content-length", some (toString plainContent.utf8ByteSize))]) (bodyEq? := some "")
+  c.checkHttp "[static-small] tiny JS (<256B) skips gzip" (← httpReq port "GET" "/tiny.js" #[("Accept-Encoding", "gzip")])
+    (headers := [("content-encoding", none)]) (bodyEq? := some tinyContent)
+  c.checkHttp "[static-favicon] GET /favicon.ico 204" (← httpReq port "GET" "/favicon.ico")
+    (status? := some 204) (headers := [("cache-control", some "public, max-age=86400")]) (bodyEq? := some "")
+  c.checkHttp "[static-favicon] HEAD /favicon.ico 204" (← httpReq port "HEAD" "/favicon.ico") (status? := some 204) (bodyEq? := some "")
+  c.checkHttp "[static-head] HEAD /robots.txt dynamic route" (← httpReq port "HEAD" "/robots.txt")
+    (headers := [("content-length", some (toString "User-agent: *\nAllow: /\n".utf8ByteSize))]) (bodyEq? := some "")
+  -- Verify keep-alive framing stays aligned across bodyless responses (HEAD, 304, 204) + GET on one socket.
+  withKeepAliveConn c "[static-ka] connect" port fun ka => do
+    c.checkHttp "[static-ka] 1 HEAD /bundle.deadbeef.mjs" (← ka.req port "HEAD" "/bundle.deadbeef.mjs")
+      (headers := [("connection", some "keep-alive"), ("content-length", some (toString jsContent.utf8ByteSize))]) (bodyEq? := some "")
+    c.checkHttp "[static-ka] 2 304 /bundle.deadbeef.mjs" (← ka.req port "GET" "/bundle.deadbeef.mjs" #[("If-None-Match", etag)])
+      (status? := some 304) (headers := [("connection", some "keep-alive")]) (bodyEq? := some "")
+    c.checkHttp "[static-ka] 3 204 /favicon.ico" (← ka.req port "GET" "/favicon.ico")
+      (status? := some 204) (headers := [("connection", some "keep-alive")]) (bodyEq? := some "")
+    c.checkHttp "[static-ka] 4 GET /_qed/health" (← ka.req port "GET" "/_qed/health" (close := true))
+      (headers := [("connection", some "close")]) (bodyEq? := some "{\"ok\":true}")
+
+private def runKeepAliveAndFramingChecks (c : TestChecker) (port : UInt16) : IO Unit := do
+  -- 1. Multi-request HTTP/1.1 keep-alive connection reuse (GET + POST RPC + GET /stats + GET /hits on one TCP socket)
+  withKeepAliveConn c "[http-ka] connect" port fun ka => do
+    c.checkHttp "[http-ka] 1 GET /_qed/health" (← ka.req port "GET" "/_qed/health")
+      (headers := [("connection", some "keep-alive")]) (bodyEq? := some "{\"ok\":true}")
+    c.checkHttp "[http-ka] 2 POST RPC login" (← ka.rpc port "WebEssentialsSrv" "login" (Qed.Proto.encode "ka_sess_1"))
+      (headers := [("connection", some "keep-alive")]) (extra := fun r => do
+        c.checkEq "[http-ka] 2 RPC login payload" (Qed.Proto.decode (α := String) r.body) (.ok "ok")
+        r.checkCookieFlag c "[http-ka] 2 RPC login Set-Cookie" ["qed_session=ka_sess_1", "HttpOnly"])
+    c.checkHttp "[http-ka] 3 GET /stats" (← ka.req port "GET" "/stats")
+      (headers := [("connection", some "keep-alive")]) (bodyEq? := some "{\"ok\":true,\"hits\":2}")
+    c.checkHttp "[http-ka] 4 GET /hits" (← ka.req port "GET" "/hits")
+      (headers := [("connection", some "keep-alive")]) (bodyEq? := some "2")
+    -- 2. Split/fragmented header + body TCP writes on the SAME keep-alive socket (splits \r\n\r\n and body)
+    let splitChunks := [
+      "POST /echo-cookie HTTP/1.".toUTF8,
+      s!"1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: ".toUTF8,
+      "11\r\n\r".toUTF8,
+      "\nhello".toUTF8,
+      "-world".toUTF8]
+    c.expectOk "[http-split] write fragmented header+body" (← ka.writeChunks splitChunks) fun () => do
+      c.checkHttp "[http-split] fragmented POST /echo-cookie" (← ka.readResp)
+        (headers := [("connection", some "keep-alive")]) (bodyEq? := some "{\"ok\":true}")
+        (extra := (·.checkCookieFlag c "[http-split] Set-Cookie echo_ck=hello-world" ["echo_ck=hello-world", "HttpOnly"]))
+    let rpcBody := Qed.Proto.encode "split_rpc_tok"
+    let rpcRaw := formatRawHttpReq port "POST" "/_qed/rpc/WebEssentialsSrv/login" (rpcHeaders none) rpcBody
+    let splitAt := rpcRaw.size - rpcBody.size
+    c.expectOk "[http-split] write split RPC" (← ka.writeChunks [rpcRaw.extract 0 splitAt, rpcRaw.extract splitAt rpcRaw.size]) fun () => do
+      c.checkHttp "[http-split] split RPC login" (← ka.readResp) (extra := fun r =>
+        c.checkEq "[http-split] split RPC payload" (Qed.Proto.decode (α := String) r.body) (.ok "ok"))
+    c.checkHttp "[http-ka] 5 GET /hits after split POST" (← ka.req port "GET" "/hits" (close := true))
+      (headers := [("connection", some "close")]) (bodyEq? := some "3")
+    c.check "[http-ka] server closed after Connection: close" (← ka.waitClosed)
+  -- 3. HTTP/1.1 Pipelining (3 requests in a single TCP write)
+  withKeepAliveConn c "[http-pipe] connect" port fun ka => do
+    let pipeReq :=
+      formatRawHttpReq port "GET" "/_qed/health" ++
+      formatRawHttpReq port "POST" "/_qed/rpc/WebEssentialsSrv/login" (rpcHeaders none) (Qed.Proto.encode "pipe_tok") ++
+      formatRawHttpReq port "GET" "/hits" (close := true)
+    c.expectOk "[http-pipe] write 3 pipelined requests" (← ka.writeRaw pipeReq) fun () => do
+      c.checkHttp "[http-pipe] resp 1 GET /_qed/health" (← ka.readResp) (headers := [("connection", some "keep-alive")]) (bodyEq? := some "{\"ok\":true}")
+      c.checkHttp "[http-pipe] resp 2 POST RPC login" (← ka.readResp) (headers := [("connection", some "keep-alive")]) (extra := fun r =>
+        c.checkEq "[http-pipe] resp 2 RPC payload" (Qed.Proto.decode (α := String) r.body) (.ok "ok"))
+      c.checkHttp "[http-pipe] resp 3 GET /hits" (← ka.readResp) (headers := [("connection", some "close")]) (bodyEq? := some "3")
+      c.check "[http-pipe] server closed after final pipelined Connection: close" (← ka.waitClosed)
+  -- 4. HTTP/1.0 default close (no Host required) & explicit HTTP/1.0 keep-alive reuse
+  withKeepAliveConn c "[http10] connect default close" port fun ka => do
+    c.checkHttp "[http10] GET /_qed/health without Host" (← ka.req port "GET" "/_qed/health" (httpVer := "HTTP/1.0") (includeHost := false))
+      (headers := [("connection", some "close")]) (bodyEq? := some "{\"ok\":true}")
+    c.check "[http10] server closed default HTTP/1.0 socket" (← ka.waitClosed)
+  withKeepAliveConn c "[http10] connect keep-alive" port fun ka => do
+    c.checkHttp "[http10] GET 1 with Connection: keep-alive"
+      (← ka.req port "GET" "/_qed/health" #[("Connection", "keep-alive")] (httpVer := "HTTP/1.0") (includeHost := false))
+      (headers := [("connection", some "keep-alive")]) (bodyEq? := some "{\"ok\":true}")
+    c.checkHttp "[http10] GET 2 reused HTTP/1.0 socket"
+      (← ka.req port "GET" "/robots.txt" (httpVer := "HTTP/1.0") (includeHost := false))
+      (headers := [("connection", some "close")]) (bodyEq? := some "User-agent: *\nAllow: /\n")
+    c.check "[http10] server closed after 2nd HTTP/1.0 req" (← ka.waitClosed)
+  -- 5. Malformed framing matrix (413, 431 too many / too large headers, 501 TE, conflicting CL, bare LF, NUL byte)
+  let manyHdrs := String.join (List.replicate 97 "X-H: 1\r\n")
+  let bigHdr := String.ofList (List.replicate 66000 'a')
+  let nulHdr := ("GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bad: a" ++ String.singleton (Char.ofNat 0) ++ "b\r\nConnection: close\r\n\r\n").toUTF8
+  forList [
+      ("413 Content-Length > 32MB", s!"POST /echo-cookie HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 33554433\r\nConnection: close\r\n\r\n".toUTF8, 413),
+      ("431 too many headers (>=96)", s!"GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{manyHdrs}Connection: close\r\n\r\n".toUTF8, 431),
+      ("431 header block > 64KB", s!"GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Big: {bigHdr}\r\nConnection: close\r\n\r\n".toUTF8, 431),
+      ("501 Transfer-Encoding unsupported", s!"POST /echo-cookie HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".toUTF8, 501),
+      ("400 conflicting Content-Length", s!"POST /echo-cookie HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nab".toUTF8, 400),
+      ("400 bare LF line ending", s!"GET /_qed/health HTTP/1.1\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".toUTF8, 400),
+      ("400 NUL byte in headers", nulHdr, 400)] fun (lbl, raw, wantSt) =>
+    c.checkRawStatus port s!"[http-malformed] {lbl}" raw wantSt
+
 private def runWebEssentialsSuite (c : TestChecker) : IO Unit :=
   withDevApp c "QedTests.WebEssentialsFixture" fun dir => do
     let jsContent := String.join (List.replicate 40 "export function qedHello(x) { return 'hello-' + x; }\n")
-    let hashedFile := s!"{dir}/bundle.deadbeef.mjs"; IO.FS.writeFile hashedFile jsContent
+    let plainContent := String.join (List.replicate 25 "export const plainAsset = 'qed-non-hashed-static';\n")
+    let tinyContent := "export const tiny = 1;\n"
+    let (hashedFile, plainFile, tinyFile) := (s!"{dir}/bundle.deadbeef.mjs", s!"{dir}/app_plain.js", s!"{dir}/tiny.js")
+    IO.FS.writeFile hashedFile jsContent; IO.FS.writeFile plainFile plainContent; IO.FS.writeFile tinyFile tinyContent
     let authSecret := "web-essentials-hmac-secret"; let aliceTok ← signSessionToken authSecret "alice"
     try
       withNativeServer c "[web-essentials] child native server healthy" dir #[("QED_WORKERS", some "2"), ("QED_AUTH_SECRET", some authSecret)] (dev := false) fun srv => do
-        forList [1, 2] fun pass => do checkGzipResp c s!"[web-essentials] hashed JS gzip pass {pass}" (← httpReq srv.port "GET" "/bundle.deadbeef.mjs" #[("Accept-Encoding", "gzip")]) jsContent
-        c.checkHttp "[web-essentials] hashed JS plain" (← httpReq srv.port "GET" "/bundle.deadbeef.mjs") (headers := [("content-encoding", none)]) (bodyEq? := some jsContent)
+        runStaticEdgeChecks c srv.port jsContent plainContent tinyContent
         c.checkHttp "[web-essentials] GET /robots.txt" (← httpReq srv.port "GET" "/robots.txt") (bodyEq? := some "User-agent: *\nAllow: /\n")
         c.checkStatus "[web-essentials] unauth POST /webhook rejected 401" (← httpReq srv.port "POST" "/webhook" #[] "{}".toUTF8) 401
         forList [
@@ -128,6 +254,7 @@ private def runWebEssentialsSuite (c : TestChecker) : IO Unit :=
         c.checkHttp "[web-essentials] RPC login" (← httpRpc srv.port "WebEssentialsSrv" "login" (Qed.Proto.encode "sess_tok_42")) (extra := fun r => do
           c.checkEq "[web-essentials] RPC login payload" (Qed.Proto.decode (α := String) r.body) (.ok "ok")
           r.checkCookieFlag c "[web-essentials] RPC login emitted Set-Cookie qed_session" ["qed_session=sess_tok_42", "HttpOnly", "SameSite=Lax"])
+        runKeepAliveAndFramingChecks c srv.port
         c.checkHttp "[web-essentials] GET /events SSE" (← httpReq srv.port "GET" "/events")
           (headers := [("content-type", some "text/event-stream; charset=utf-8"), ("cache-control", some "no-cache")]) (bodyEq? := some "event: greeting\nid: 1\ndata: hello\n\ndata: world\n\n")
         c.checkHttp "[web-essentials] SSR GET /" (← httpReq srv.port "GET" "/")
@@ -135,7 +262,7 @@ private def runWebEssentialsSuite (c : TestChecker) : IO Unit :=
           (notContains := ["<script>alert(1)</script>"]) (extra := (·.checkDefaultCsp c "[web-essentials] SSR GET / has strict default CSP"))
         c.checkHttp "[web-essentials] SSR GET /missing" (← httpReq srv.port "GET" "/missing") (status? := some 404) (contains := ["<title>404 Not Found</title>"])
         c.checkHttp "[web-essentials] SSR GET /old" (← httpReq srv.port "GET" "/old") (status? := some 302) (headers := [("location", some "/new")])
-    finally rmRf hashedFile
+    finally rmRf hashedFile; rmRf plainFile; rmRf tinyFile
 
 private def runServiceAndExternalSuite (c : TestChecker) : IO Unit := do
   let logRef ← IO.mkRef (#[] : Array (String × String × Option String × Option String × String))

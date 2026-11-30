@@ -964,7 +964,7 @@ private def runCloudPolicySuite (c : TestChecker) (dbUrl : String) : IO Unit := 
     c.checkProtoBy (α := Nat) "[cloud-pol] outsider bob counts 0 of alice managed dbs" (← asUser "bob" "countOwnerManagedDbs" (Qed.Proto.encode "alice")) id 0
     c.checkProtoBy (α := Array DbChecks.CloudPolicyDb.app_secrets.Meta) "[cloud-pol] viewer dave reads secret metadata" (← asUser "dave" "listSecretMeta" (Qed.Proto.encode "a1")) (·.map (·.label)) #["STRIPE_KEY"]
     c.checkProtoBy (α := Option DbChecks.CloudPolicyDb.apps) "[cloud-pol] admin charlie renames a1" (← asUser "charlie" "renameApp" (Qed.Proto.encode ("a1", "Alpha Renamed"))) (·.map (·.name)) (some "Alpha Renamed")
-    -- Phase A.1: Two-state BEFORE UPDATE trigger blocks unauthorized raw SQL updates on real Postgres 17 with SQLSTATE 42501
+    -- Phase A.1: Two-state BEFORE UPDATE trigger blocks unauthorized raw SQL updates on real Postgres 19 with SQLSTATE 42501
     c.checkErrContains "[cloud-pol] BEFORE UPDATE trigger rejects admin charlie hijacking a1.ownerId via raw SQL (42501)"
       (← PgWire.execParameterizedWithSession dbUrl "UPDATE \"apps\" SET \"ownerId\" = 'charlie' WHERE \"id\" = 'a1'" #[] "charlie" "user:charlie") "42501"
     c.checkErrContains "[cloud-pol] BEFORE UPDATE trigger rejects viewer dave suspending a1 via raw SQL (42501)"
@@ -1800,6 +1800,58 @@ private def runPipelineRttSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
           Prim.tcpCloseListener lid
           for h in (← handlesRef.get) do Prim.outboundRelease h 0
           discard <| IO.wait acceptTask
+    -- 3. PgWire URL parser edge cases, sslmode=require TLS rejection, and concurrent pool + RLS isolation checks
+    c.checkAll [
+      ("[pg-url] IPv6 + percent-encoded creds + sslmode=require",
+        match PgWire.parsePgUrl "postgres://u%3A1:p%40ss@[::1]:5433/my%20db?sslmode=require" with
+        | .ok p => p.user == "u:1" && p.password == "p@ss" && p.host == "::1" && p.port == 5433 && p.database == "my db" && p.sslMode == .require
+        | .error _ => false),
+      ("[pg-url] postgresql:// defaults & sslmode=disable/verify-full + bad scheme rejected",
+        (match PgWire.parsePgUrl "postgresql://localhost/app?sslmode=disable" with | .ok p => p.user == "postgres" && p.port == 5432 && p.sslMode == .disable | .error _ => false) &&
+        (match PgWire.parsePgUrl "postgres://h/d?sslmode=verify-full" with | .ok p => p.sslMode == .require | .error _ => false) &&
+        !(PgWire.parsePgUrl "mysql://h/d").isOk)]
+    let reqTlsUrl := (dbUrl.replace "sslmode=disable" "sslmode=require") |> fun u => if u.contains "sslmode=require" then u else u ++ (if u.contains "?" then "&" else "?") ++ "sslmode=require"
+    c.checkErrContains "[pg-pool] sslmode=require rejects non-TLS local Postgres ('N')"
+      (← PgWire.execParameterized reqTlsUrl "SELECT 1" #[]) "rejected TLS"
+    let countFor (uid : String) : IO (Except String Int) := do
+      match ← PgWire.execParameterizedWithSession dbUrl "SELECT COUNT(*) FROM \"pipe_items\"" #[] uid s!"user:{uid}" false "{}" true with
+      | .ok r => return match r.rows[0]?.bind (·[0]?) with | some (SqlVal.int n) => .ok n | _ => .error "missing count"
+      | .error e => return .error e
+    -- Wave 1: 12 concurrent mixed reads (alice=3, bob=1) + writes (charlie inserts 4 rows) exercising pool growth & RLS
+    c.check "[pg-pool] 12 concurrent mixed read/write pooled queries preserve strict per-tenant RLS"
+      (← runParallelAllIdx 12 fun i => do
+        match i % 3 with
+        | 0 => return (← countFor "alice") == .ok 3
+        | 1 => return (← countFor "bob") == .ok 1
+        | _ =>
+            let pid := s!"pool_c_{i}"
+            match ← PgWire.execParameterizedWithSession dbUrl
+                "INSERT INTO \"pipe_items\" (\"id\", \"owner\", \"val\") VALUES ($1, 'charlie', $2) RETURNING \"val\""
+                #[.text pid, .int (Int.ofNat i)] "charlie" "user:charlie" with
+            | .ok r => return r.rows == #[#[.int (Int.ofNat i)]]
+            | .error _ => return false)
+    -- Wave 2: 12 concurrent queries reusing pooled connections across rotated tenants (alice=3, bob=1, charlie=4)
+    c.check "[pg-pool] 12 concurrent pooled reuse queries show zero cross-tenant RLS bleed"
+      (← runParallelAllIdx 12 fun i => do
+        match i % 3 with
+        | 0 => return (← countFor "charlie") == .ok 4
+        | 1 => return (← countFor "alice") == .ok 3
+        | _ => return (← countFor "bob") == .ok 1)
+    -- Wave 3: 6 concurrent explicit transactions (commit + rollback) exercising tx pool checkout/return
+    let poolInst := withRedirectedDb (.postgresUrl dbUrl (ssrfGuard := false))
+    let poolCfg : DbConfig := { name := "PoolTxDb", endpoint := .postgresUrl dbUrl (ssrfGuard := false) }
+    c.check "[pg-pool] 6 concurrent pooled transactions (commit + rollback) succeed with RLS"
+      (← runParallelAllIdx 6 fun i => do
+        let (uid, want) := if i % 2 == 0 then ("alice", (3 : Int)) else ("bob", 1)
+        match ← @MonadServer.dbTxBegin IO poolInst poolCfg (AuthToken.ofUser uid) with
+        | .error _ => return false
+        | .ok tid =>
+            let okQ ← match ← @MonadServer.dbTxExec IO poolInst poolCfg tid (SqlQuery.count (sql!"pipe_items") .litTrue) with
+              | .ok r => pure (r.rows == #[#[.int want]])
+              | .error _ => pure false
+            let okEnd ← if i % 3 == 0 then (do @MonadServer.dbTxRollback IO poolInst poolCfg tid; pure true)
+              else (·.isOk) <$> @MonadServer.dbTxCommit IO poolInst poolCfg tid
+            return okQ && okEnd)
 
 rollback_env qedServerMain DbChecks.BuildJobSrv
 rollback_env qedServerMain DbChecks.PrincipalApi

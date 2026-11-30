@@ -4,14 +4,19 @@ open Qed Qed.Server Qed.Server.Http
 
 namespace QedTests.Native.WebSocket
 
-private def encodeClientWsFrame (opcode : UInt8) (payload : ByteArray) : ByteArray := Id.run do
+private def encodeClientWsFrame (opcode : UInt8) (payload : ByteArray) (fin : Bool := true) (masked : Bool := true) (rsv : UInt8 := 0) : ByteArray := Id.run do
   let (len, mask) := (payload.size, (#[0x37, 0xFA, 0x21, 0x3D] : Array UInt8))
-  let hdr := ByteArray.empty.push (0x80 ||| (opcode &&& 0x0F))
-  let mut out := if len < 126 then hdr.push (0x80 ||| UInt8.ofNat len)
-    else if len < 65536 then Net.pushU16BE (hdr.push (0x80 ||| 126)) len
-    else Net.pushU32BE (Net.pushU32BE (hdr.push (0x80 ||| 127)) (len >>> 32)) len
-  for m in mask do out := out.push m
-  for i in [0 : len] do out := out.push (payload[i]! ^^^ mask[i % 4]!)
+  let b0 : UInt8 := (if fin then (0x80 : UInt8) else 0) ||| ((rsv &&& 0x07) <<< 4) ||| (opcode &&& 0x0F)
+  let maskBit : UInt8 := if masked then 0x80 else 0
+  let hdr := ByteArray.empty.push b0
+  let mut out := if len < 126 then hdr.push (maskBit ||| UInt8.ofNat len)
+    else if len < 65536 then Net.pushU16BE (hdr.push (maskBit ||| 126)) len
+    else Net.pushU32BE (Net.pushU32BE (hdr.push (maskBit ||| 127)) (len >>> 32)) len
+  if masked then
+    for m in mask do out := out.push m
+    for i in [0 : len] do out := out.push (payload[i]! ^^^ mask[i % 4]!)
+  else
+    out := out ++ payload
   return out
 private def decodeServerWsFrame (buf : ByteArray) : Option (UInt8 × ByteArray × ByteArray) := do
   if buf.size < 2 then failure
@@ -22,17 +27,27 @@ private def decodeServerWsFrame (buf : ByteArray) : Option (UInt8 × ByteArray �
   return (op, buf.extract off (off + len), buf.extract (off + len) buf.size)
 
 structure WsClient where (handle : UInt64) (bufRef : IO.Ref ByteArray)
-private def WsClient.sendBin (ws : WsClient) (payload : ByteArray) : IO Unit := discard <| Prim.outboundWriteAll ws.handle (encodeClientWsFrame 0x02 payload)
+private def WsClient.sendRaw (ws : WsClient) (raw : ByteArray) : IO Unit := discard <| Prim.outboundWriteAll ws.handle raw
+private def WsClient.sendBin (ws : WsClient) (payload : ByteArray) : IO Unit := ws.sendRaw (encodeClientWsFrame 0x02 payload)
 private def WsClient.close (ws : WsClient) : IO Unit := do
-  (try discard <| Prim.outboundWriteAll ws.handle (encodeClientWsFrame 0x08 ByteArray.empty) catch _ => pure ()); Prim.outboundRelease ws.handle 0
-private def WsClient.recvMux (ws : WsClient) (maxReads : Nat := 12) : IO (Option WsMuxFrame) := do
+  (try ws.sendRaw (encodeClientWsFrame 0x08 ByteArray.empty) catch _ => pure ()); Prim.outboundRelease ws.handle 0
+private def WsClient.recvFrame (ws : WsClient) (maxReads : Nat := 16) : IO (Option (UInt8 × ByteArray)) := do
   for _ in [0 : maxReads] do
     let buf ← ws.bufRef.get
     if let some (op, payload, rest) := decodeServerWsFrame buf then
       ws.bufRef.set rest
-      if op == 0x09 then discard <| Prim.outboundWriteAll ws.handle (encodeClientWsFrame 0x0A payload)
-      else if op == 0x02 then return (WsMuxFrame.decode payload).toOption
-    else match ← Prim.outboundReadSome ws.handle 16384 with | .ok c => if c.size == 0 then return none else ws.bufRef.set (buf ++ c) | .error _ => return none
+      return some (op, payload)
+    else match ← Prim.outboundReadSome ws.handle 65536 with
+      | .ok c => if c.size == 0 then return none else ws.bufRef.set (buf ++ c)
+      | .error _ => return none
+  return none
+private def WsClient.recvMux (ws : WsClient) (maxReads : Nat := 16) : IO (Option WsMuxFrame) := do
+  for _ in [0 : maxReads] do
+    match ← ws.recvFrame maxReads with
+    | none => return none
+    | some (0x09, payload) => ws.sendRaw (encodeClientWsFrame 0x0A payload)
+    | some (0x02, payload) => return (WsMuxFrame.decode payload).toOption
+    | some _ => pure ()
   return none
 
 private def connectWs (port : UInt16) (wsPath : String) (origin? : Option String) (extraHdrs : Array (String × String) := #[]) : IO (Except String (Nat × String × Option WsClient)) := do
@@ -77,9 +92,16 @@ def run : IO Bool := do
           | _ => c.check s!"{label} received event" false
         let expectChat (label : String) (ws : WsClient) (wantSid? : Option UInt32) (wantBody : String) :=
           expectEvent (α := LiveRoom.ChatMsg) label ws wantSid? (·.body.val) wantBody
-        forList [("CSWSH cross-origin WS upgrade rejected 403", some "https://evil.example.com", #[("Authorization", s!"Bearer {aliceTok}")]),
-            ("cross-site Sec-Fetch-Site WS upgrade rejected 403", none, #[("Sec-Fetch-Site", "cross-site"), ("Authorization", s!"Bearer {aliceTok}")])] fun (lbl, orig?, hdrs) => do
-          c.expectOk lbl (← connectWs srv.port "/_qed/ws/Hub" orig? hdrs) fun (st, _, _) => c.checkEq lbl st 403
+        forList [("CSWSH cross-origin WS upgrade rejected 403", some "https://evil.example.com", #[("Authorization", s!"Bearer {aliceTok}")], 403),
+            ("cross-site Sec-Fetch-Site WS upgrade rejected 403", none, #[("Sec-Fetch-Site", "cross-site"), ("Authorization", s!"Bearer {aliceTok}")], 403),
+            ("duplicate Origin WS upgrade rejected 400", some sameOrigin, #[("Origin", sameOrigin), ("Authorization", s!"Bearer {aliceTok}")], 400),
+            ("duplicate Sec-Fetch-Site WS upgrade rejected 400", some sameOrigin, #[("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "same-origin"), ("Authorization", s!"Bearer {aliceTok}")], 400)] fun (lbl, orig?, hdrs, wantSt) => do
+          c.expectOk lbl (← connectWs srv.port "/_qed/ws/Hub" orig? hdrs) fun (st, _, _) => c.checkEq lbl st wantSt
+        let waitOnline (want : Nat) : IO Bool :=
+          waitUntil 40 10 do
+            match ← hubRpc "onlineCount" with
+            | .ok r => return Qed.Proto.decode (α := Nat) r.body == .ok want
+            | .error _ => return false
         withWsConn c "alice" srv.port sameOrigin #[("Authorization", s!"Bearer {aliceTok}")] fun accA wsA => do
           c.checkEq "RFC 6455 Sec-WebSocket-Accept matches" accA ((wsComputeAccept "dGhlIHNhbXBsZSBub25jZQ==").getD ""); subJoin "alice" wsA 1
           withWsConn c "bob" srv.port sameOrigin #[("Authorization", s!"Bearer {bobTok}")] fun _ wsB => do
@@ -93,8 +115,56 @@ def run : IO Bool := do
             c.checkStatus "broadcastSecret RPC status 200" (← hubRpc "broadcastSecret" (Qed.Proto.encode ((1 : Nat), ("Casino", "bob"))) (some aliceTok)) 200
             expectEvent (α := LiveRoom.SecretView) "alice projected" wsA (some 3) (·.secret) (some "Casino")
             expectEvent (α := LiveRoom.SecretView) "bob projected" wsB (some 4) (·.secret) none
-            wsB.sendBin (WsMuxFrame.encode (.unsub 2)); IO.sleep 60
+            -- Extended 16-bit frame lengths (126..65535): ~1KB client->server & server->client via WsMuxFrame.send (on_send)
+            let bigChat := String.ofList (List.replicate 260 '🚀')
+            wsA.sendBin (WsMuxFrame.encode (.send 1 (Qed.Proto.encode bigChat)))
+            expectChat "alice 1KB extended on_send" wsA (some 1) bigChat
+            expectChat "bob 1KB extended on_send" wsB (some 2) bigChat
+            -- Extended 16-bit frame length: 4KB server->client broadcast + 4KB client->server masked frame
+            let bigSecret := String.ofList (List.replicate 4096 'S')
+            c.checkStatus "broadcastSecret 4KB status 200" (← hubRpc "broadcastSecret" (Qed.Proto.encode ((1 : Nat), (bigSecret, "bob"))) (some aliceTok)) 200
+            expectEvent (α := LiveRoom.SecretView) "alice 4KB extended secret" wsA (some 3) (·.secret) (some bigSecret)
+            expectEvent (α := LiveRoom.SecretView) "bob 4KB redacted" wsB (some 4) (·.secret) none
+            wsA.sendBin (WsMuxFrame.encode (.sub 88 "room" (ByteArray.mk (Array.replicate 4096 0x41))))
+            match ← wsA.recvMux with
+            | some (.err sid _) => c.checkEq "4KB client->server extended frame decoded cleanly" sid 88
+            | _ => c.check "4KB client->server extended frame decoded cleanly" false
+            -- Client Ping (0x09) -> server Pong (0x0A)
+            let pingData := "qed-ping-42".toUTF8
+            wsA.sendRaw (encodeClientWsFrame 0x09 pingData)
+            c.checkEq "client Ping (0x09) gets Pong (0x0A) with exact payload" (← wsA.recvFrame) (some (0x0A, pingData))
+            -- Fragmented binary message (fin=false + interleaved Ping + continuation 0x00 + final 0x00)
+            let fragWire := WsMuxFrame.encode (.send 1 (Qed.Proto.encode "fragmented-live-msg"))
+            let (p1, p2, p3) := (fragWire.extract 0 5, fragWire.extract 5 12, fragWire.extract 12 fragWire.size)
+            wsA.sendRaw (encodeClientWsFrame 0x02 p1 (fin := false)); IO.sleep 2
+            let midPing := "mid-frag".toUTF8
+            wsA.sendRaw (encodeClientWsFrame 0x09 midPing)
+            c.checkEq "interleaved Ping during fragmented message gets Pong" (← wsA.recvFrame) (some (0x0A, midPing))
+            wsA.sendRaw (encodeClientWsFrame 0x00 p2 (fin := false)); IO.sleep 2
+            wsA.sendRaw (encodeClientWsFrame 0x00 p3 (fin := true))
+            expectChat "alice reassembled fragmented send" wsA (some 1) "fragmented-live-msg"
+            expectChat "bob reassembled fragmented send" wsB (some 2) "fragmented-live-msg"
+            wsB.sendBin (WsMuxFrame.encode (.unsub 2)); discard <| waitOnline 1
             c.checkRpcProto "onlineCount == 1 after bob unsub" (← hubRpc "onlineCount") (1 : Nat)
+          -- Abrupt TCP disconnect (no unsub, no Close frame) triggers onWsLeave
+          c.expectOk "abrupt-drop WS connect" (← connectWs srv.port "/_qed/ws/Hub" (some sameOrigin) #[("Authorization", s!"Bearer {bobTok}")]) fun
+            | (_, _, some wsDrop) => do
+                subJoin "drop" wsDrop 5
+                c.checkRpcProto "onlineCount == 2 before abrupt disconnect" (← hubRpc "onlineCount") (2 : Nat)
+                Prim.outboundRelease wsDrop.handle 0
+                c.check "abrupt TCP disconnect triggered onWsLeave (onlineCount -> 1)" (← waitOnline 1)
+            | (st, _, none) => c.checkEq "abrupt-drop WS upgrade returns 101" st 101
+        -- Protocol error close (1002): unmasked frame, non-zero RSV, stray continuation, fragmented control frame
+        forList [
+            ("unmasked client frame", encodeClientWsFrame 0x02 "hi".toUTF8 (masked := false)),
+            ("non-zero RSV1 bit", encodeClientWsFrame 0x02 "hi".toUTF8 (rsv := 1)),
+            ("unexpected continuation 0x00", encodeClientWsFrame 0x00 "orphan".toUTF8 (fin := true)),
+            ("fragmented Ping control frame", encodeClientWsFrame 0x09 "bad".toUTF8 (fin := false))] fun (lbl, badFrame) =>
+          withWsConn c s!"protoErr-{lbl}" srv.port sameOrigin #[("Authorization", s!"Bearer {aliceTok}")] fun _ wsBad => do
+            wsBad.sendRaw badFrame
+            match ← wsBad.recvFrame with
+            | some (0x08, payload) => c.checkEq s!"protocol error ({lbl}) closes with 1002" (Net.readU16BE payload 0) (some 1002)
+            | other => c.check s!"protocol error ({lbl}) closes with 1002" false (toString other.isSome)
         withWsConn c "anon" srv.port sameOrigin #[] fun _ wsAnon => do
           wsAnon.sendBin (WsMuxFrame.encode (.sub 9 "room" (Qed.Proto.encode (1 : Nat))))
           match ← wsAnon.recvMux with | some (.err sid _) => c.checkEq "unauth room subscribe rejected with mux err" sid 9 | _ => c.check "unauth room subscribe rejected" false]

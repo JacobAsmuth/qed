@@ -60,7 +60,7 @@ def main (args : List String) : IO UInt32 := do
   let pgDataDir := s!"/tmp/qed-test-pg-{← Qed.Server.Prim.randomHex 8}"
   match ← Qed.Server.Db.PgWire.LocalPg.startCluster pgDataDir with
   | .error e =>
-      IO.eprintln s!"\x1b[31m✗ failed starting local PostgreSQL 17 cluster: {e}\x1b[0m"
+      IO.eprintln s!"\x1b[31m✗ failed starting local PostgreSQL 19 cluster: {e}\x1b[0m"
       (← IO.getStderr).flush
       return 1
   | .ok handle =>

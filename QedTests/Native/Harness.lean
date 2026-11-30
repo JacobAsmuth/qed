@@ -136,20 +136,89 @@ def parseHttpResp (raw : ByteArray) : Except String HttpResp := do
   let some hdrEnd := Net.findCrlfCrlf raw | .error "missing CRLFCRLF in HTTP response"
   let head ← Net.parseHttpResponseHead (raw.extract 0 hdrEnd)
   return { status := head.status, headers := head.headers, body := raw.extract (hdrEnd + 4) raw.size }
-def httpReq (port : UInt16) (method path : String) (headers : Array (String × String) := #[]) (body : ByteArray := ByteArray.empty) : IO (Except String HttpResp) := do
+def formatRawHttpReq (port : UInt16) (method path : String) (headers : Array (String × String) := #[]) (body : ByteArray := ByteArray.empty)
+    (httpVer : String := "HTTP/1.1") (close : Bool := false) (includeHost : Bool := true) : ByteArray :=
+  let hostHdr := if includeHost then s!"Host: 127.0.0.1:{port}\r\n" else ""
   let cl := if body.size > 0 || method == "POST" then s!"Content-Length: {body.size}\r\n" else ""
+  let connHdr := if close then "Connection: close\r\n" else ""
   let hdrStr := headers.foldl (init := "") fun acc (k, v) => acc ++ s!"{k}: {v}\r\n"
-  return (← rawTcpReq port (s!"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{cl}{hdrStr}\r\n".toUTF8 ++ body)).bind parseHttpResp
+  s!"{method} {path} {httpVer}\r\n{hostHdr}{connHdr}{cl}{hdrStr}\r\n".toUTF8 ++ body
+def rpcHeaders (tok? : Option String := none) (extraHdrs : Array (String × String) := #[]) : Array (String × String) :=
+  #[("Content-Type", "application/x-protobuf")] ++ (tok?.map (fun t => #[("Authorization", s!"Bearer {t}")]) |>.getD #[]) ++ extraHdrs
+def httpReq (port : UInt16) (method path : String) (headers : Array (String × String) := #[]) (body : ByteArray := ByteArray.empty) : IO (Except String HttpResp) := do
+  return (← rawTcpReq port (formatRawHttpReq port method path headers body (close := true))).bind parseHttpResp
 def httpRpc (port : UInt16) (srv fn : String) (body : ByteArray := ByteArray.empty) (tok? : Option String := none) (extraHdrs : Array (String × String) := #[]) : IO (Except String HttpResp) :=
-  httpReq port "POST" s!"/_qed/rpc/{srv}/{fn}" (#[("Content-Type", "application/x-protobuf")] ++ (tok?.map (fun t => #[("Authorization", s!"Bearer {t}")]) |>.getD #[]) ++ extraHdrs) body
+  httpReq port "POST" s!"/_qed/rpc/{srv}/{fn}" (rpcHeaders tok? extraHdrs) body
+
+structure KeepAliveConn where (handle : UInt64) (bufRef : IO.Ref ByteArray)
+def KeepAliveConn.connect (port : UInt16) : IO (Except String KeepAliveConn) := do
+  match ← Prim.outboundAcquire 0 "127.0.0.1" port 0 (fun _ => false) with
+  | .error e => return .error e
+  | .ok (hNat, _) => return .ok { handle := hNat.toUInt64, bufRef := ← IO.mkRef ByteArray.empty }
+def KeepAliveConn.close (k : KeepAliveConn) : IO Unit := Prim.outboundRelease k.handle 0
+def KeepAliveConn.writeRaw (k : KeepAliveConn) (bs : ByteArray) : IO (Except String Unit) := Prim.outboundWriteAll k.handle bs
+def KeepAliveConn.writeChunks (k : KeepAliveConn) (chunks : List ByteArray) (delayMs : UInt32 := 2) : IO (Except String Unit) :=
+  let rec go : List ByteArray → IO (Except String Unit)
+    | [] => pure (.ok ())
+    | [last] => Prim.outboundWriteAll k.handle last
+    | c :: rest => do
+        match ← Prim.outboundWriteAll k.handle c with
+        | .error e => return .error e
+        | .ok () => do if delayMs > 0 then IO.sleep delayMs
+                       go rest
+  go chunks
+def KeepAliveConn.readResp (k : KeepAliveConn) (headOnly : Bool := false) : IO (Except String HttpResp) := do
+  let buf0 ← k.bufRef.get
+  let some buf ← readSocketUntil k.handle buf0 (fun b => (Net.findCrlfCrlf b).isSome) 64 | return .error "truncated HTTP response headers"
+  let some hdrEnd := Net.findCrlfCrlf buf | return .error "missing CRLFCRLF in HTTP response"
+  match Net.parseHttpResponseHead (buf.extract 0 hdrEnd) with
+  | .error e => return .error e
+  | .ok head =>
+      let afterHdr := buf.extract (hdrEnd + 4) buf.size
+      if headOnly || head.status == 204 || head.status == 304 then
+        k.bufRef.set afterHdr
+        return .ok { status := head.status, headers := head.headers, body := ByteArray.empty }
+      else if let some cl := head.contentLen then
+        match ← readExact k.handle afterHdr cl with
+        | none => return .error s!"truncated HTTP response body (wanted {cl} bytes)"
+        | some full =>
+            k.bufRef.set (full.extract cl full.size)
+            return .ok { status := head.status, headers := head.headers, body := full.extract 0 cl }
+      else
+        let body ← readAllSocketLoop k.handle 100000 afterHdr
+        k.bufRef.set ByteArray.empty
+        return .ok { status := head.status, headers := head.headers, body }
+def KeepAliveConn.req (k : KeepAliveConn) (port : UInt16) (method path : String) (headers : Array (String × String) := #[]) (body : ByteArray := ByteArray.empty)
+    (httpVer : String := "HTTP/1.1") (close : Bool := false) (includeHost : Bool := true) : IO (Except String HttpResp) := do
+  match ← k.writeRaw (formatRawHttpReq port method path headers body httpVer close includeHost) with
+  | .error e => return .error e
+  | .ok () => k.readResp (headOnly := method == "HEAD")
+def KeepAliveConn.rpc (k : KeepAliveConn) (port : UInt16) (srv fn : String) (body : ByteArray := ByteArray.empty) (tok? : Option String := none) (extraHdrs : Array (String × String) := #[]) : IO (Except String HttpResp) :=
+  k.req port "POST" s!"/_qed/rpc/{srv}/{fn}" (rpcHeaders tok? extraHdrs) body
+def waitUntil (maxTries : Nat) (delayMs : UInt32) (pred : IO Bool) : IO Bool :=
+  let rec go : Nat → IO Bool
+    | 0 => pure false
+    | n + 1 => do if ← pred then return true else IO.sleep delayMs; go n
+  go maxTries
+def KeepAliveConn.waitClosed (k : KeepAliveConn) (maxTries : Nat := 25) : IO Bool := do
+  if !(← k.bufRef.get).isEmpty then return false
+  waitUntil maxTries 5 do
+    if !(← Prim.outboundIsAlive k.handle) then
+      return match ← Prim.outboundReadSome k.handle 1 with | .ok b => b.isEmpty | .error _ => true
+    return false
+@[noinline, nospecialize] def withKeepAliveConn (c : TestChecker) (label : String) (port : UInt16) (f : KeepAliveConn → IO Unit) : IO Unit := do
+  c.expectOk label (← KeepAliveConn.connect port) fun conn => try f conn finally conn.close
 
 def TestChecker.checkStatus (c : TestChecker) (label : String) (res : Except String HttpResp) (want : Nat) : IO Unit := c.expectOk label res fun r => c.checkEq label r.status want
 def TestChecker.checkStatusAll (c : TestChecker) (cases : List (String × IO (Except String HttpResp) × Nat)) : IO Unit := cases.forM fun (lbl, act, want) => do c.checkStatus lbl (← act) want
 def TestChecker.checkHttp (c : TestChecker) (label : String) (res : Except String HttpResp) (status? : Option Nat := some 200) (headers : List (String × Option String) := [])
     (bodyEq? : Option String := none) (contains : List String := []) (notContains : List String := []) (extra : HttpResp → IO Unit := fun _ => pure ()) : IO Unit :=
   c.expectOk label res fun r => do r.check c label status? headers bodyEq? contains notContains; extra r
-def TestChecker.checkRaw400 (c : TestChecker) (port : UInt16) (label raw : String) : IO Unit := do
-  c.expectOk label (← rawTcpReq port raw.toUTF8) fun resp => c.check label ((utf8Str resp).startsWith "HTTP/1.1 400 ")
+def TestChecker.checkRawStatus (c : TestChecker) (port : UInt16) (label : String) (raw : ByteArray) (wantStatus : Nat) : IO Unit := do
+  let want := s!"HTTP/1.1 {wantStatus} "
+  c.expectOk label (← rawTcpReq port raw) fun resp => let s := utf8Str resp; c.check label (s.startsWith want) (s.take 80).toString
+def TestChecker.checkRaw400 (c : TestChecker) (port : UInt16) (label raw : String) : IO Unit :=
+  c.checkRawStatus port label raw.toUTF8 400
 def TestChecker.checkRawNoLeak (c : TestChecker) (port : UInt16) (label reqPath forbidden : String) : IO Unit := do
   c.expectOk label (← rawTcpReq port s!"GET {reqPath} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".toUTF8) fun resp => let s := utf8Str resp; c.check label (!s.contains forbidden) s
 def TestChecker.checkCliCases (c : TestChecker) (run : Array String → IO (UInt32 × String)) (cases : List (String × Array String × Bool × List String × List String))
@@ -256,9 +325,10 @@ def withMockEnvInst (base : MonadServer IO) (getEnv : String → IO (Option Stri
 def rmRf (path : String) : IO Unit := discard <| runCmd "rm" #["-rf", path]
 @[noinline, nospecialize] def withTempDir {α : Type} (prefixStr : String) (k : String → IO α) : IO α := do let dir := s!"/tmp/{prefixStr}-{← Prim.randomHex 8}"; IO.FS.createDirAll dir; try k dir finally rmRf dir
 def withSymlink (target link : String) (k : IO Unit) : IO Unit := do rmRf link; discard <| runCmd "ln" #["-sf", target, link]; try k finally rmRf link
-def runParallelAll (n : Nat) (f : IO Bool) : IO Bool := do
-  let tasks ← (Array.range n).mapM fun _ => IO.asTask (prio := .dedicated) f
+def runParallelAllIdx (n : Nat) (f : Nat → IO Bool) : IO Bool := do
+  let tasks ← (Array.range n).mapM fun i => IO.asTask (prio := .dedicated) (f i)
   tasks.allM fun t => return (← IO.wait t).toOption == some true
+def runParallelAll (n : Nat) (f : IO Bool) : IO Bool := runParallelAllIdx n fun _ => f
 def runTasks (acts : List (IO Unit)) : IO Unit := do
   let ts ← acts.mapM fun a => (IO.asTask (prio := .dedicated) a : IO (Task (Except IO.Error Unit)))
   ts.forM fun t => do if let .error e ← IO.wait t then throw e

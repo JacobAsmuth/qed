@@ -15,6 +15,378 @@ def hasSafeUrlPrefix : List Char → Bool
 
 def isSafeUrl (s : String) : Bool := let cs := s.toList; hasSafeUrlPrefix cs && cs.all isSafeUrlChar
 
+/-! ## UTF-8 Byte-Level Helpers & Fast-Path `@[csimp]` Equivalences -/
+
+@[inline] def strByteAt (s : String) (i : Nat) (h : i < s.utf8ByteSize) : UInt8 := s.getUTF8Byte ⟨i⟩ h
+
+@[specialize 2] def hasAsciiByteLoop (s : String) (p : UInt8 → Bool) (sz : Nat) (hsz : sz = s.utf8ByteSize) (i : Nat) : Bool :=
+  if h : i < sz then
+    if p (strByteAt s i (hsz ▸ h)) then true else hasAsciiByteLoop s p sz hsz (i + 1)
+  else false
+termination_by sz - i
+decreasing_by exact Nat.sub_succ_lt_self sz i h
+
+@[inline] def hasAsciiByte (s : String) (p : UInt8 → Bool) : Bool := hasAsciiByteLoop s p s.utf8ByteSize rfl 0
+@[inline] def allAsciiBytes (s : String) (p : UInt8 → Bool) : Bool := !hasAsciiByte s (!p ·)
+@[inline] private def asciiLowerByte (b : UInt8) : UInt8 := if 65 ≤ b && b ≤ 90 then b ||| 32 else b
+
+def Str.listStartsWith {α : Type} [BEq α] : List α → List α → Bool | _, [] => true | [], _ :: _ => false | a :: as, b :: bs => a == b && Str.listStartsWith as bs
+
+private def eqLowerBytesFrom (s pat : String) (i : Nat) (hs : s.utf8ByteSize = pat.utf8ByteSize) : Bool :=
+  if h : i < s.utf8ByteSize then
+    if asciiLowerByte (strByteAt s i h) == strByteAt pat i (hs ▸ h) then eqLowerBytesFrom s pat (i + 1) hs else false
+  else true
+termination_by s.utf8ByteSize - i
+decreasing_by exact Nat.sub_succ_lt_self s.utf8ByteSize i h
+
+private def eqBytesAtLoop (s pat : String) (off i : Nat) (hle : off + pat.utf8ByteSize ≤ s.utf8ByteSize) : Bool :=
+  if h : i < pat.utf8ByteSize then
+    if strByteAt s (off + i) (by omega) == strByteAt pat i h then eqBytesAtLoop s pat off (i + 1) hle else false
+  else true
+termination_by pat.utf8ByteSize - i
+decreasing_by exact Nat.sub_succ_lt_self pat.utf8ByteSize i h
+
+theorem char_utf8Size_eq (c : Char) : (String.utf8EncodeChar c).length = c.utf8Size := by
+  unfold String.utf8EncodeChar Char.utf8Size; dsimp only; simp only [UInt32.le_iff_toNat_le, UInt32.toNat_ofNatLT]
+  split <;> try split <;> try split
+  all_goals rfl
+
+def utf8Len (cs : List Char) : Nat := (cs.flatMap String.utf8EncodeChar).length
+
+@[simp] theorem utf8Len_nil : utf8Len [] = 0 := rfl
+@[simp] theorem utf8Len_cons (c : Char) (cs : List Char) : utf8Len (c :: cs) = c.utf8Size + utf8Len cs := by
+  simp only [utf8Len, List.flatMap_cons, List.length_append, char_utf8Size_eq]
+@[simp] theorem utf8Len_append (xs ys : List Char) : utf8Len (xs ++ ys) = utf8Len xs + utf8Len ys := by
+  simp only [utf8Len, List.flatMap_append, List.length_append]
+
+private theorem string_toByteArray_data (s : String) : s.toByteArray.data.toList = s.toList.flatMap String.utf8EncodeChar := by
+  rw [show s.toByteArray = s.toList.utf8Encode by rw [← String.toByteArray_ofList, String.ofList_toList], List.utf8Encode, List.data_toByteArray, List.toList_toArray]
+private theorem string_bytes_len (s : String) : s.toByteArray.data.toList.length = s.utf8ByteSize := Array.length_toList.trans String.size_toByteArray
+theorem utf8Len_toList (s : String) : utf8Len s.toList = s.utf8ByteSize := by rw [utf8Len, ← string_toByteArray_data, string_bytes_len]
+
+theorem utf8EncodeChar_le_127 (c : Char) (hc : c.toNat ≤ 127) : String.utf8EncodeChar c = [UInt8.ofNat c.toNat] := by
+  unfold String.utf8EncodeChar; simp only [show c.val.toNat ≤ 127 from hc, ↓reduceIte]; rfl
+
+private theorem uint8_ofNat_mod_add_ge_128 {x m base : Nat} (hm : 0 < m) (hb : 128 ≤ base) (hlt : m + base ≤ 256) :
+    (UInt8.ofNat (x % m + base)).toNat ≥ 128 := by
+  change (x % m + base) % 256 ≥ 128; have := Nat.mod_lt x hm; rw [Nat.mod_eq_of_lt (by omega)]; omega
+
+theorem utf8EncodeChar_gt_127 (c : Char) (h : c.toNat > 127) : ∀ b ∈ String.utf8EncodeChar c, b.toNat ≥ 128 := by
+  unfold String.utf8EncodeChar; simp only [show ¬(c.val.toNat ≤ 127) from Nat.not_le_of_gt h, ↓reduceIte]
+  split <;> try split
+  all_goals (intro b hb; simp only [List.mem_cons, List.not_mem_nil, or_false] at hb; repeat (rcases hb with rfl | hb; · apply uint8_ofNat_mod_add_ge_128 <;> decide); try (subst hb; apply uint8_ofNat_mod_add_ge_128 <;> decide))
+
+theorem utf8EncodeChar_ne_nil (c : Char) : String.utf8EncodeChar c ≠ [] := by unfold String.utf8EncodeChar; dsimp only; repeat (split <;> try simp)
+
+private theorem flatMap_utf8_ascii : ∀ cs : List Char, (∀ c ∈ cs, c.toNat ≤ 127) →
+    cs.flatMap String.utf8EncodeChar = cs.map (fun c => UInt8.ofNat c.toNat)
+  | [], _ => rfl
+  | c :: rest, hc => by
+      rw [List.flatMap_cons, utf8EncodeChar_le_127 c (hc c List.mem_cons_self), List.singleton_append,
+          List.map_cons, flatMap_utf8_ascii rest fun x hx => hc x (List.mem_cons_of_mem _ hx)]
+
+theorem asciiByte_beq_char (c : Char) (hc : c.toNat ≤ 127) (target : Char) (ht : target.toNat ≤ 127) :
+    (UInt8.ofNat c.toNat == UInt8.ofNat target.toNat) = (c == target) := by
+  by_cases h : c = target
+  · subst h; simp
+  · rw [beq_eq_false_iff_ne.2 h, beq_eq_false_iff_ne]; intro heq; apply h
+    have : c.toNat % 256 = target.toNat % 256 := congrArg UInt8.toNat heq
+    have hnat : c.toNat = target.toNat := by omega
+    exact Char.ext (UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hnat))
+
+private theorem extract_go2_eq : ∀ (ys zs : List Char) (k : Nat),
+    String.Pos.Raw.extract.go₂ (ys ++ zs) ⟨k⟩ ⟨k + utf8Len ys⟩ = ys
+  | [], [], _ => by simp only [List.nil_append, utf8Len_nil, Nat.add_zero]; exact String.Pos.Raw.extract.go₂.eq_1 _ _
+  | [], _ :: _, _ => by rw [List.nil_append, utf8Len_nil, Nat.add_zero, String.Pos.Raw.extract.go₂.eq_2]; simp
+  | c :: ys, zs, k => by
+      have hpos := Char.utf8Size_pos c
+      have hne : (⟨k⟩ : String.Pos.Raw) ≠ ⟨k + utf8Len (c :: ys)⟩ := fun h => by
+        have := congrArg String.Pos.Raw.byteIdx h; simp only [utf8Len_cons] at this; omega
+      rw [List.cons_append, String.Pos.Raw.extract.go₂.eq_2, ite_eq_right hne, show (⟨k⟩ : String.Pos.Raw) + c = ⟨k + c.utf8Size⟩ from String.Pos.Raw.ext rfl,
+          show k + utf8Len (c :: ys) = (k + c.utf8Size) + utf8Len ys by simp only [utf8Len_cons]; omega, extract_go2_eq ys zs (k + c.utf8Size)]
+
+private theorem extract_go1_eq : ∀ (xs ys zs : List Char) (k : Nat),
+    String.Pos.Raw.extract.go₁ (xs ++ ys ++ zs) ⟨k⟩ ⟨k + utf8Len xs⟩ ⟨k + utf8Len xs + utf8Len ys⟩ = ys
+  | [], [], [], _ => by simp only [List.nil_append, utf8Len_nil, Nat.add_zero]; exact String.Pos.Raw.extract.go₁.eq_1 _ _ _
+  | [], [], _ :: _, _ => by simp only [List.nil_append, utf8Len_nil, Nat.add_zero, String.Pos.Raw.extract.go₁.eq_2, ↓reduceIte, String.Pos.Raw.extract.go₂.eq_2]
+  | [], c :: ys, zs, k => by
+      simp only [List.nil_append, utf8Len_nil, Nat.add_zero, List.cons_append]
+      rw [String.Pos.Raw.extract.go₁.eq_2, ite_eq_left rfl]; exact extract_go2_eq (c :: ys) zs k
+  | c :: xs, ys, zs, k => by
+      have hpos := Char.utf8Size_pos c
+      have hne : (⟨k⟩ : String.Pos.Raw) ≠ ⟨k + utf8Len (c :: xs)⟩ := fun h => by
+        have := congrArg String.Pos.Raw.byteIdx h; simp only [utf8Len_cons] at this; omega
+      rw [List.cons_append, List.cons_append, String.Pos.Raw.extract.go₁.eq_2, ite_eq_right hne,
+          show (⟨k⟩ : String.Pos.Raw) + c = ⟨k + c.utf8Size⟩ from String.Pos.Raw.ext rfl,
+          show k + utf8Len (c :: xs) = (k + c.utf8Size) + utf8Len xs by simp only [utf8Len_cons]; omega]
+      exact extract_go1_eq xs ys zs (k + c.utf8Size)
+
+theorem extract_slice_eq {s : String} {xs ys zs : List Char} (h : s.toList = xs ++ ys ++ zs) :
+    String.Pos.Raw.extract s ⟨utf8Len xs⟩ ⟨utf8Len xs + utf8Len ys⟩ = String.ofList ys := by
+  unfold String.Pos.Raw.extract; dsimp only
+  cases ys with
+  | nil => simp only [utf8Len_nil, Nat.add_zero, Nat.le_refl, ↓reduceIte]
+  | cons c ys' =>
+      have hpos := Char.utf8Size_pos c
+      rw [ite_eq_right (show ¬ (utf8Len xs ≥ utf8Len xs + utf8Len (c :: ys')) by simp only [utf8Len_cons]; omega), h]
+      have hgo := extract_go1_eq xs (c :: ys') zs 0; simp only [Nat.zero_add] at hgo
+      exact congrArg String.ofList hgo
+
+theorem strByteAt_of_toList {s : String} {xs : List Char} {c : Char} {zs : List Char}
+    (h : s.toList = xs ++ c :: zs) (j : Nat) (hj : j < (String.utf8EncodeChar c).length) :
+    strByteAt s (utf8Len xs + j) (by rw [← utf8Len_toList, h, utf8Len_append, utf8Len_cons, ← char_utf8Size_eq]; omega) =
+      (String.utf8EncodeChar c)[j] := by
+  have hbytes : s.toByteArray.data.toList = xs.flatMap String.utf8EncodeChar ++ String.utf8EncodeChar c ++ zs.flatMap String.utf8EncodeChar := by
+    rw [string_toByteArray_data, h, List.flatMap_append, List.flatMap_cons, List.append_assoc]
+  change s.toByteArray.data.toList[utf8Len xs + j]'_ = _
+  simp only [hbytes, List.append_assoc]
+  rw [List.getElem_append_right (by change (xs.flatMap String.utf8EncodeChar).length ≤ utf8Len xs + j; simp only [utf8Len]; omega)]
+  simp only [show utf8Len xs + j - (xs.flatMap String.utf8EncodeChar).length = j by simp only [utf8Len]; omega, List.getElem_append_left hj]
+
+private theorem hasAsciiByteLoop_eq (s : String) (p : UInt8 → Bool) (i : Nat) :
+    hasAsciiByteLoop s p s.utf8ByteSize rfl i = (s.toByteArray.data.toList.drop i).any p := by
+  fun_induction hasAsciiByteLoop s p s.utf8ByteSize rfl i with
+  | case1 i h hp => rw [List.drop_eq_getElem_cons (string_bytes_len s ▸ h), List.any_cons, show s.toByteArray.data.toList[i] = strByteAt s i h from rfl, hp]; rfl
+  | case2 i h hp ih => rw [List.drop_eq_getElem_cons (string_bytes_len s ▸ h), List.any_cons, show s.toByteArray.data.toList[i] = strByteAt s i h from rfl, Bool.eq_false_iff.2 hp, Bool.false_or, ih]
+  | case3 i h => rw [List.drop_eq_nil_of_le (Nat.le_of_not_lt (string_bytes_len s ▸ h))]; rfl
+
+theorem hasAsciiByte_eq_any (s : String) (p : UInt8 → Bool) (q : Char → Bool)
+    (hhi : ∀ b : UInt8, b.toNat ≥ 128 → p b = false) (hlo : ∀ c : Char, c.toNat ≤ 127 → p (UInt8.ofNat c.toNat) = q c)
+    (hqhi : ∀ c : Char, c.toNat > 127 → q c = false) : hasAsciiByte s p = s.toList.any q := by
+  rw [show hasAsciiByte s p = s.toByteArray.data.toList.any p by simpa [hasAsciiByte] using hasAsciiByteLoop_eq s p 0, string_toByteArray_data, List.any_flatMap]
+  congr 1; funext c
+  by_cases hc : c.toNat ≤ 127
+  · rw [utf8EncodeChar_le_127 c hc, List.any_cons, List.any_nil, Bool.or_false]; exact hlo c hc
+  · have hgt : c.toNat > 127 := by omega
+    rw [hqhi c hgt, List.any_eq_false]; exact fun b hb => by simp [hhi b (utf8EncodeChar_gt_127 c hgt b hb)]
+
+private theorem not_any_not_eq_all {α : Type} (p : α → Bool) : ∀ xs : List α, (!xs.any (!p ·)) = xs.all p
+  | [] => rfl | x :: xs => by simp only [List.any_cons, List.all_cons, Bool.not_or, Bool.not_not, not_any_not_eq_all p xs]
+
+theorem allAsciiBytes_eq_all (s : String) (p : UInt8 → Bool) (q : Char → Bool)
+    (hhi : ∀ b : UInt8, b.toNat ≥ 128 → p b = false) (hlo : ∀ c : Char, c.toNat ≤ 127 → p (UInt8.ofNat c.toNat) = q c)
+    (hqhi : ∀ c : Char, c.toNat > 127 → q c = false) : allAsciiBytes s p = s.toList.all q := by
+  rw [show allAsciiBytes s p = (!s.toByteArray.data.toList.any (!p ·)) by simpa [allAsciiBytes, hasAsciiByte] using congrArg (!·) (hasAsciiByteLoop_eq s (!p ·) 0),
+      not_any_not_eq_all, string_toByteArray_data, List.all_flatMap]
+  congr 1; funext c
+  by_cases hc : c.toNat ≤ 127
+  · rw [utf8EncodeChar_le_127 c hc, List.all_cons, List.all_nil, Bool.and_true]; exact hlo c hc
+  · have hgt : c.toNat > 127 := by omega
+    rw [hqhi c hgt, List.all_eq_false]
+    cases hne : String.utf8EncodeChar c with
+    | nil => exact absurd hne (utf8EncodeChar_ne_nil c)
+    | cons b _ => exact ⟨b, List.mem_cons_self, by rw [hhi b (utf8EncodeChar_gt_127 c hgt b (hne ▸ List.mem_cons_self))]; decide⟩
+
+private theorem eqLowerBytesFrom_eq (s pat : String) (i : Nat) (hs : s.utf8ByteSize = pat.utf8ByteSize) :
+    eqLowerBytesFrom s pat i hs = ((s.toByteArray.data.toList.drop i).map asciiLowerByte == pat.toByteArray.data.toList.drop i) := by
+  fun_induction eqLowerBytesFrom s pat i hs with
+  | case1 i h hmatch ih =>
+      rw [List.drop_eq_getElem_cons (l := s.toByteArray.data.toList) (string_bytes_len s ▸ h),
+          List.drop_eq_getElem_cons (l := pat.toByteArray.data.toList) (string_bytes_len pat ▸ (hs ▸ h)), List.map_cons,
+          show s.toByteArray.data.toList[i]'(string_bytes_len s ▸ h) = strByteAt s i h from rfl,
+          show pat.toByteArray.data.toList[i]'(string_bytes_len pat ▸ (hs ▸ h)) = strByteAt pat i (hs ▸ h) from rfl,
+          show ((asciiLowerByte (strByteAt s i h) :: _) == (strByteAt pat i (hs ▸ h) :: _)) = (asciiLowerByte (strByteAt s i h) == strByteAt pat i (hs ▸ h) && _) from rfl, hmatch, Bool.true_and, ih]; rfl
+  | case2 i h hmiss =>
+      rw [List.drop_eq_getElem_cons (l := s.toByteArray.data.toList) (string_bytes_len s ▸ h),
+          List.drop_eq_getElem_cons (l := pat.toByteArray.data.toList) (string_bytes_len pat ▸ (hs ▸ h)), List.map_cons,
+          show s.toByteArray.data.toList[i]'(string_bytes_len s ▸ h) = strByteAt s i h from rfl,
+          show pat.toByteArray.data.toList[i]'(string_bytes_len pat ▸ (hs ▸ h)) = strByteAt pat i (hs ▸ h) from rfl,
+          show ((asciiLowerByte (strByteAt s i h) :: _) == (strByteAt pat i (hs ▸ h) :: _)) = (asciiLowerByte (strByteAt s i h) == strByteAt pat i (hs ▸ h) && _) from rfl, Bool.eq_false_iff.2 hmiss]; rfl
+  | case3 i h =>
+      rw [List.drop_eq_nil_of_le (as := s.toByteArray.data.toList) (Nat.le_of_not_lt (string_bytes_len s ▸ h)),
+          List.drop_eq_nil_of_le (as := pat.toByteArray.data.toList) (Nat.le_of_not_lt (string_bytes_len pat ▸ (hs ▸ h)))]; rfl
+
+private theorem eqLowerBytes_cons (k pat : String) (b0 : UInt8) (bs : List UInt8) (h : k.utf8ByteSize = pat.utf8ByteSize)
+    (hpos : 0 < k.utf8ByteSize) (hpat : 0 < pat.utf8ByteSize := by decide)
+    (hbs : bs = pat.toByteArray.data.toList := by rfl) (hb0 : strByteAt pat 0 hpat = b0 := by rfl) :
+    (k.toByteArray.data.toList.map asciiLowerByte == bs) =
+      (asciiLowerByte (strByteAt k 0 hpos) == b0 && eqLowerBytesFrom k pat 1 h) := by
+  subst hbs; have heq := (eqLowerBytesFrom_eq k pat 0 h).symm
+  simp only [List.drop_zero] at heq; rw [heq]; conv => lhs; unfold eqLowerBytesFrom
+  simp only [hpos, ↓reduceDIte, hb0]; cases (asciiLowerByte (strByteAt k 0 hpos) == b0) <;> rfl
+
+private theorem eqBytesAtLoop_eq_startsWith (h n : String) (off i : Nat) (hle : off + n.utf8ByteSize ≤ h.utf8ByteSize) :
+    eqBytesAtLoop h n off i hle = Str.listStartsWith (h.toByteArray.data.toList.drop (off + i)) (n.toByteArray.data.toList.drop i) := by
+  fun_induction eqBytesAtLoop h n off i hle with
+  | case1 i hi hmatch ih =>
+      rw [List.drop_eq_getElem_cons (l := h.toByteArray.data.toList) (string_bytes_len h ▸ (show off + i < h.utf8ByteSize by omega)),
+          List.drop_eq_getElem_cons (l := n.toByteArray.data.toList) (string_bytes_len n ▸ hi)]
+      simp only [Str.listStartsWith, show h.toByteArray.data.toList[off + i]'(string_bytes_len h ▸ (by omega)) = strByteAt h (off + i) (by omega) from rfl,
+                 show n.toByteArray.data.toList[i]'(string_bytes_len n ▸ hi) = strByteAt n i hi from rfl, hmatch, Bool.true_and, show off + i + 1 = off + (i + 1) by omega, ih]
+  | case2 i hi hmiss =>
+      rw [List.drop_eq_getElem_cons (l := h.toByteArray.data.toList) (string_bytes_len h ▸ (show off + i < h.utf8ByteSize by omega)),
+          List.drop_eq_getElem_cons (l := n.toByteArray.data.toList) (string_bytes_len n ▸ hi)]
+      simp only [Str.listStartsWith, show h.toByteArray.data.toList[off + i]'(string_bytes_len h ▸ (by omega)) = strByteAt h (off + i) (by omega) from rfl,
+                 show n.toByteArray.data.toList[i]'(string_bytes_len n ▸ hi) = strByteAt n i hi from rfl, Bool.eq_false_iff.2 hmiss, Bool.false_and]
+  | case3 i hi =>
+      rw [List.drop_eq_nil_of_le (as := n.toByteArray.data.toList) (Nat.le_of_not_lt (string_bytes_len n ▸ hi))]
+      simp only [Str.listStartsWith]
+
+@[inline] private def isUnsafeUrlByte (b : UInt8) : Bool := b ≤ 32 || b == 127
+
+@[inline] private def hasSafeAfterAsciiPrefix (s pat : String) : Bool :=
+  if h : pat.utf8ByteSize + 1 ≤ s.utf8ByteSize then
+    if eqBytesAtLoop s pat 0 1 (by omega) then
+      let b := strByteAt s pat.utf8ByteSize (by omega); b != 47 && b != 92
+    else false
+  else false
+
+private def hasSafeUrlPrefixFast (s : String) : Bool :=
+  let sz := s.utf8ByteSize
+  if h0 : sz = 0 then false
+  else
+    let b0 := strByteAt s 0 (by omega)
+    if b0 == 47 then
+      if h1 : sz = 1 then true else let b1 := strByteAt s 1 (by omega); b1 != 47 && b1 != 92
+    else if b0 == 35 || b0 == 63 then true
+    else if b0 == 104 then hasSafeAfterAsciiPrefix s "https://" || hasSafeAfterAsciiPrefix s "http://"
+    else if b0 == 109 then hasSafeAfterAsciiPrefix s "mailto:"
+    else if b0 == 116 then hasSafeAfterAsciiPrefix s "tel:"
+    else false
+
+def isSafeUrlFast (s : String) : Bool := hasSafeUrlPrefixFast s && !hasAsciiByte s isUnsafeUrlByte
+
+private theorem firstByte_eq_ascii {c t : Char} (ht : t.toNat ≤ 127) (b : UInt8)
+    (hb : String.utf8EncodeChar c = b :: rest) : (b == UInt8.ofNat t.toNat) = (c == t) := by
+  by_cases hc : c.toNat ≤ 127
+  · rw [utf8EncodeChar_le_127 c hc] at hb; cases hb; exact asciiByte_beq_char c hc t ht
+  · have hge := utf8EncodeChar_gt_127 c (by omega) b (hb ▸ List.mem_cons_self)
+    rw [beq_eq_false_iff_ne.2 (fun h => by have := congrArg UInt8.toNat h; change b.toNat = t.toNat % 256 at this; omega),
+        beq_eq_false_iff_ne.2 (fun h => by subst h; omega)]
+
+private theorem firstByte_ne_slash_bslash (c : Char) (b : UInt8) (hb : String.utf8EncodeChar c = b :: rest) :
+    (b != 47 && b != 92) = (c != '/' && c != '\\') := by
+  change (!(b == UInt8.ofNat '/'.toNat) && !(b == UInt8.ofNat '\\'.toNat)) = (!(c == '/') && !(c == '\\'))
+  rw [firstByte_eq_ascii (by decide) b hb, firstByte_eq_ascii (by decide) b hb]
+
+private theorem listStartsWith_utf8_ascii : ∀ (ps cs : List Char), (∀ p ∈ ps, p.toNat ≤ 127) →
+    (Str.listStartsWith (cs.flatMap String.utf8EncodeChar) (ps.map fun p => UInt8.ofNat p.toNat) = true ↔ ∃ rest, cs = ps ++ rest)
+  | [], cs, _ => ⟨fun _ => ⟨cs, rfl⟩, fun _ => by simp [Str.listStartsWith]⟩
+  | _ :: _, [], _ => ⟨(fun h => nomatch h), fun ⟨_, h⟩ => by cases h⟩
+  | p :: ps, c :: cs, hps => by
+      have hp := hps p List.mem_cons_self
+      cases hce : String.utf8EncodeChar c with
+      | nil => exact absurd hce (utf8EncodeChar_ne_nil c)
+      | cons b bt =>
+          simp only [List.flatMap_cons, hce, List.cons_append, List.map_cons, Str.listStartsWith, Bool.and_eq_true, firstByte_eq_ascii hp b hce, beq_iff_eq]
+          constructor
+          · rintro ⟨rfl, hrest⟩; rw [utf8EncodeChar_le_127 c hp] at hce; cases hce
+            obtain ⟨rest, hr⟩ := (listStartsWith_utf8_ascii ps cs fun x hx => hps x (List.mem_cons_of_mem _ hx)).1 hrest
+            exact ⟨rest, congrArg (c :: ·) hr⟩
+          · rintro ⟨rest, hr⟩; obtain ⟨rfl, hcs⟩ := List.cons.inj hr
+            rw [utf8EncodeChar_le_127 c hp] at hce; cases hce
+            exact ⟨rfl, (listStartsWith_utf8_ascii ps cs fun x hx => hps x (List.mem_cons_of_mem _ hx)).2 ⟨rest, hcs⟩⟩
+
+private theorem hasSafeAfterAsciiPrefix_iff (s pat : String) (hpat : ∀ c ∈ pat.toList, c.toNat ≤ 127)
+    (hpos : 0 < pat.utf8ByteSize) (hposS : 0 < s.utf8ByteSize) (hb0 : strByteAt s 0 hposS = strByteAt pat 0 hpos) :
+    hasSafeAfterAsciiPrefix s pat = true ↔ ∃ c rest, s.toList = pat.toList ++ c :: rest ∧ (c != '/' && c != '\\') = true := by
+  have hmatch (hle : 0 + pat.utf8ByteSize ≤ s.utf8ByteSize) :
+      eqBytesAtLoop s pat 0 1 hle = true ↔ ∃ rest, s.toList = pat.toList ++ rest := by
+    have hstep : eqBytesAtLoop s pat 0 0 hle = eqBytesAtLoop s pat 0 1 hle := by
+      conv => lhs; unfold eqBytesAtLoop; simp only [hpos, ↓reduceDIte, Nat.zero_add, hb0, beq_self_eq_true, ↓reduceIte]
+    rw [← hstep, eqBytesAtLoop_eq_startsWith]; simp only [Nat.add_zero, List.drop_zero, string_toByteArray_data, flatMap_utf8_ascii pat.toList hpat]
+    exact listStartsWith_utf8_ascii pat.toList s.toList hpat
+  unfold hasSafeAfterAsciiPrefix
+  by_cases hle : pat.utf8ByteSize + 1 ≤ s.utf8ByteSize
+  · rw [dite_eq_left hle]
+    cases h1 : eqBytesAtLoop s pat 0 1 (by omega)
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      constructor
+      · intro hf; cases hf
+      · rintro ⟨c, rest, hsl, _⟩; have ht := (hmatch (by omega)).2 ⟨c :: rest, hsl⟩; rw [h1] at ht; cases ht
+    · simp only [↓reduceIte]
+      obtain ⟨tail, htail⟩ := (hmatch (by omega)).1 h1
+      cases tail with
+      | nil => have : s.utf8ByteSize = pat.utf8ByteSize := by rw [← utf8Len_toList, htail, List.append_nil, utf8Len_toList]
+               omega
+      | cons c rest =>
+          cases hce : String.utf8EncodeChar c with
+          | nil => exact absurd hce (utf8EncodeChar_ne_nil c)
+          | cons b _ =>
+              have hb : strByteAt s pat.utf8ByteSize (by omega) = b := by
+                have hget := strByteAt_of_toList (xs := pat.toList) htail 0 (by rw [hce]; exact Nat.zero_lt_succ _)
+                have hget' : strByteAt s (utf8Len pat.toList + 0) (by rw [utf8Len_toList]; omega) = b := by simpa only [hce, List.getElem_cons_zero] using hget
+                simpa only [utf8Len_toList, Nat.add_zero] using hget'
+              rw [hb, firstByte_ne_slash_bslash c b hce]
+              exact ⟨fun hok => ⟨c, rest, htail, hok⟩, fun ⟨_, _, htail', hok⟩ => by cases List.append_cancel_left (htail.symm.trans htail'); exact hok⟩
+  · rw [dite_eq_right hle]
+    constructor
+    · intro hf; cases hf
+    · rintro ⟨c, _, hsl, _⟩
+      have : pat.utf8ByteSize + 1 ≤ s.utf8ByteSize := by rw [← utf8Len_toList s, hsl, utf8Len_append, utf8Len_cons, utf8Len_toList]; have := Char.utf8Size_pos c; omega
+      omega
+
+private theorem hasSafeUrlPrefix_eq_fast (s : String) : hasSafeUrlPrefix s.toList = hasSafeUrlPrefixFast s := by
+  cases hsl : s.toList with
+  | nil => have hsz : s.utf8ByteSize = 0 := by rw [← utf8Len_toList, hsl]; rfl
+           simp only [hasSafeUrlPrefix, hasSafeUrlPrefixFast, hsz, ↓reduceDIte]
+  | cons c0 rest0 =>
+      have hpos : 0 < s.utf8ByteSize := by rw [← utf8Len_toList, hsl, utf8Len_cons]; exact Nat.add_pos_left (Char.utf8Size_pos c0) _
+      cases hce0 : String.utf8EncodeChar c0 with
+      | nil => exact absurd hce0 (utf8EncodeChar_ne_nil c0)
+      | cons b0 _ =>
+          have hb0 : strByteAt s 0 hpos = b0 := by
+            simpa only [utf8Len_nil, Nat.zero_add, hce0, List.getElem_cons_zero] using strByteAt_of_toList (xs := []) hsl 0 (by rw [hce0]; exact Nat.zero_lt_succ _)
+          have hc0Of (t : Char) (ht : t.toNat ≤ 127) (hb : b0 = UInt8.ofNat t.toNat) : c0 = t :=
+            beq_iff_eq.1 ((firstByte_eq_ascii ht b0 hce0).symm.trans (beq_iff_eq.2 hb))
+          have hnc0Of (t : Char) (ht : t.toNat ≤ 127) (hb : b0 ≠ UInt8.ofNat t.toNat) : c0 ≠ t :=
+            fun h => hb (beq_iff_eq.1 ((firstByte_eq_ascii ht b0 hce0).trans (beq_iff_eq.2 h)))
+          unfold hasSafeUrlPrefixFast; dsimp only; rw [dite_eq_right (show s.utf8ByteSize ≠ 0 by omega), hb0]
+          by_cases hslash : b0 = 47
+          · obtain rfl := hc0Of '/' (by decide) hslash; simp only [hslash, beq_self_eq_true, ↓reduceIte]
+            cases rest0 with
+            | nil => have hsz1 : s.utf8ByteSize = 1 := by rw [← utf8Len_toList, hsl]; decide
+                     simp only [hasSafeUrlPrefix, hsz1, ↓reduceDIte]
+            | cons c1 _ =>
+                have hslashSz : '/'.utf8Size = 1 := rfl
+                have hszGe2 : 2 ≤ s.utf8ByteSize := by rw [← utf8Len_toList, hsl, utf8Len_cons, utf8Len_cons, hslashSz]; have := Char.utf8Size_pos c1; omega
+                rw [dite_eq_right (show s.utf8ByteSize ≠ 1 by omega)]
+                cases hce1 : String.utf8EncodeChar c1 with
+                | nil => exact absurd hce1 (utf8EncodeChar_ne_nil c1)
+                | cons b1 _ =>
+                    have hb1 : strByteAt s 1 (by omega) = b1 := by
+                      simpa only [utf8Len_cons, utf8Len_nil, hslashSz, Nat.add_zero, hce1, List.getElem_cons_zero] using strByteAt_of_toList (xs := ['/']) hsl 0 (by rw [hce1]; exact Nat.zero_lt_succ _)
+                    rw [hb1, firstByte_ne_slash_bslash c1 b1 hce1]; rfl
+          · rw [ite_eq_right (by simp [hslash])]
+            by_cases hhq : b0 = 35 ∨ b0 = 63
+            · rcases hhq with rfl | rfl
+              · obtain rfl := hc0Of '#' (by decide) rfl; rfl
+              · obtain rfl := hc0Of '?' (by decide) rfl; rfl
+            · rw [ite_eq_right (by simp only [Bool.or_eq_true, beq_iff_eq]; exact hhq)]
+              by_cases hh : b0 = 104
+              · obtain rfl := hc0Of 'h' (by decide) hh; simp only [hh, beq_self_eq_true, ↓reduceIte]
+                apply Bool.eq_iff_iff.2; rw [Bool.or_eq_true,
+                  hasSafeAfterAsciiPrefix_iff s "https://" (by decide) (by decide) hpos (hb0.trans hh),
+                  hasSafeAfterAsciiPrefix_iff s "http://" (by decide) (by decide) hpos (hb0.trans hh), hsl]
+                exact ⟨fun h => by unfold hasSafeUrlPrefix at h; split at h <;> (try cases h) <;> (rename_i heq; cases heq <;> first | exact .inl ⟨_, _, rfl, h⟩ | exact .inr ⟨_, _, rfl, h⟩),
+                       fun h => by rcases h with ⟨_, _, heq, hok⟩ | ⟨_, _, heq, hok⟩ <;> (rw [heq]; exact hok)⟩
+              · rw [ite_eq_right (by simp [hh])]
+                by_cases hm : b0 = 109
+                · obtain rfl := hc0Of 'm' (by decide) hm; simp only [hm, beq_self_eq_true, ↓reduceIte]
+                  apply Bool.eq_iff_iff.2; rw [hasSafeAfterAsciiPrefix_iff s "mailto:" (by decide) (by decide) hpos (hb0.trans hm), hsl]
+                  exact ⟨fun h => by unfold hasSafeUrlPrefix at h; split at h <;> (try cases h) <;> (rename_i heq; cases heq <;> exact ⟨_, _, rfl, h⟩),
+                         fun ⟨_, _, heq, hok⟩ => by rw [heq]; exact hok⟩
+                · rw [ite_eq_right (by simp [hm])]
+                  by_cases ht : b0 = 116
+                  · obtain rfl := hc0Of 't' (by decide) ht; simp only [ht, beq_self_eq_true, ↓reduceIte]
+                    apply Bool.eq_iff_iff.2; rw [hasSafeAfterAsciiPrefix_iff s "tel:" (by decide) (by decide) hpos (hb0.trans ht), hsl]
+                    exact ⟨fun h => by unfold hasSafeUrlPrefix at h; split at h <;> (try cases h) <;> (rename_i heq; cases heq <;> exact ⟨_, _, rfl, h⟩),
+                           fun ⟨_, _, heq, hok⟩ => by rw [heq]; exact hok⟩
+                  · rw [ite_eq_right (by simp [ht])]
+                    unfold hasSafeUrlPrefix; split
+                    all_goals try rfl
+                    all_goals (rename_i heq; have hc := (List.cons.inj heq).1; first | exact absurd hc (hnc0Of '/' (by decide) hslash) | exact absurd hc (hnc0Of '#' (by decide) (fun h => hhq (.inl h))) | exact absurd hc (hnc0Of '?' (by decide) (fun h => hhq (.inr h))) | exact absurd hc (hnc0Of 'h' (by decide) hh) | exact absurd hc (hnc0Of 'm' (by decide) hm) | exact absurd hc (hnc0Of 't' (by decide) ht))
+
+@[csimp] theorem isSafeUrl_eq_fast : @isSafeUrl = @isSafeUrlFast := by
+  funext s; unfold isSafeUrl isSafeUrlFast; dsimp only
+  have hchars : (!hasAsciiByte s isUnsafeUrlByte) = s.toList.all isSafeUrlChar := by
+    rw [hasAsciiByte_eq_any s isUnsafeUrlByte (!isSafeUrlChar ·)
+      (fun b => (by decide : ∀ x : BitVec 8, x.toNat ≥ 128 → isUnsafeUrlByte ⟨x⟩ = false) b.toBitVec)
+      (fun c hc => by simpa [Char.ofNat_toNat] using (by decide : ∀ n : Fin 128, isUnsafeUrlByte (UInt8.ofNat n.val) = !isSafeUrlChar (Char.ofNat n.val)) ⟨c.toNat, by omega⟩)
+      (fun c hgt => by simp only [isSafeUrlChar, Bool.not_eq_false', Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne]; omega),
+      not_any_not_eq_all]
+  rw [hasSafeUrlPrefix_eq_fast, hchars]
+
 structure Url where
   raw  : String
   safe : isSafeUrl raw = true
@@ -61,15 +433,6 @@ def escapeCloseSeqLoop (afterLt : Bool) : List Char → List Char
 
 def escapeRawText (s : String) : String :=
   if !containsCloseSeq s.toList then s else String.ofList (escapeCloseSeqLoop false s.toList)
-
-@[specialize 2] def hasAsciiByteLoop (s : String) (p : UInt8 → Bool) (sz : Nat) (hsz : sz = s.utf8ByteSize) (i : Nat) : Bool :=
-  if h : i < sz then
-    if p (s.getUTF8Byte ⟨i⟩ (show i < s.utf8ByteSize from hsz ▸ h)) then true else hasAsciiByteLoop s p sz hsz (i + 1)
-  else false
-termination_by sz - i
-decreasing_by exact Nat.sub_succ_lt_self sz i h
-
-@[inline] def hasAsciiByte (s : String) (p : UInt8 → Bool) : Bool := hasAsciiByteLoop s p s.utf8ByteSize rfl 0
 
 private def escapeCloseSeqBytesSpec (afterLt : Bool) : List UInt8 → List UInt8
   | [] => []
@@ -189,7 +552,135 @@ def isSafeRenderedKey (k : String) : Bool :=
   !low.isEmpty && !hasOnPrefix low && !isSrcdocChars low
 def isSafeAttrName (k : String) : Bool := k.toList.all isKeyChar && isSafeRenderedKey k
 
-@[inline] private def asciiLowerByte (b : UInt8) : UInt8 := if 65 ≤ b && b ≤ 90 then b ||| 32 else b
+@[inline] def isKeyByte (b : UInt8) : Bool :=
+  (97 ≤ b && b ≤ 122) || (65 ≤ b && b ≤ 90) || (48 ≤ b && b ≤ 57) || b == 45 || b == 95 || b == 58 || b == 46
+
+theorem allAsciiBytes_isKeyByte (s : String) : allAsciiBytes s isKeyByte = s.toList.all isKeyChar :=
+  allAsciiBytes_eq_all s isKeyByte isKeyChar
+    (fun b => (by decide : ∀ x : BitVec 8, x.toNat ≥ 128 → isKeyByte ⟨x⟩ = false) b.toBitVec)
+    (fun c hc => by simpa [Char.ofNat_toNat] using (by decide : ∀ n : Fin 128, isKeyByte (UInt8.ofNat n.val) = isKeyChar (Char.ofNat n.val)) ⟨c.toNat, by omega⟩)
+    (fun c hgt => by
+      have hgt' : c.val.toNat > 127 := hgt
+      have hu : c.isUpper = false := by simp only [Char.isUpper, decide_eq_false_iff_not]; intro h; have : c.val.toNat ≤ 90 := h.2; omega
+      have hl : c.isLower = false := by simp only [Char.isLower, Bool.and_eq_false_iff, decide_eq_false_iff_not]; right; change ¬ c.val.toNat ≤ 122; omega
+      have hd : c.isDigit = false := by simp only [Char.isDigit, Bool.and_eq_false_iff, decide_eq_false_iff_not]; right; change ¬ c.val.toNat ≤ 57; omega
+      have hne (t : Char) (ht : t.toNat ≤ 127) : (c == t) = false := beq_eq_false_iff_ne.2 fun h => by subst h; omega
+      simp only [isKeyChar, Char.isAlphanum, Char.isAlpha, hu, hl, hd, hne '-' (by decide), hne '_' (by decide), hne ':' (by decide), hne '.' (by decide), Bool.or_self])
+
+def isSafeRenderedKeyFast (k : String) : Bool :=
+  let sz := k.utf8ByteSize
+  if h0 : sz = 0 then false
+  else if h2 : 2 ≤ sz then
+    let b0 := asciiLowerByte (strByteAt k 0 (by omega))
+    if b0 == 111 && asciiLowerByte (strByteAt k 1 (by omega)) == 110 then false
+    else if h6 : sz = 6 then !(b0 == 115 && eqLowerBytesFrom k "srcdoc" 1 h6)
+    else true
+  else true
+
+def isSafeAttrNameFast (k : String) : Bool := allAsciiBytes k isKeyByte && isSafeRenderedKeyFast k
+
+private theorem asciiLowerByte_firstByte_eq {c t : Char} (ht : t.toNat ≤ 127) (b : UInt8)
+    (hb : String.utf8EncodeChar c = b :: rest) : (asciiLowerByte b == UInt8.ofNat t.toNat) = (asciiLowerChar c == t) := by
+  by_cases hc : c.toNat ≤ 127
+  · rw [utf8EncodeChar_le_127 c hc] at hb; cases hb
+    have hlow : asciiLowerByte (UInt8.ofNat c.toNat) = UInt8.ofNat (asciiLowerChar c).toNat := by
+      simpa [Char.ofNat_toNat] using (by decide : ∀ n : Fin 128, asciiLowerByte (UInt8.ofNat n.val) = UInt8.ofNat (asciiLowerChar (Char.ofNat n.val)).toNat) ⟨c.toNat, by omega⟩
+    have hlowLe : (asciiLowerChar c).toNat ≤ 127 := by
+      simpa [Char.ofNat_toNat] using (by decide : ∀ n : Fin 128, (asciiLowerChar (Char.ofNat n.val)).toNat ≤ 127) ⟨c.toNat, by omega⟩
+    rw [hlow]
+    exact firstByte_eq_ascii (c := asciiLowerChar c) (t := t) ht (UInt8.ofNat (asciiLowerChar c).toNat) (utf8EncodeChar_le_127 _ hlowLe)
+  · have hgt : c.toNat > 127 := by omega
+    have hge := utf8EncodeChar_gt_127 c hgt b (hb ▸ List.mem_cons_self)
+    have hlb : asciiLowerByte b = b := by unfold asciiLowerByte; rw [ite_eq_right]; simp only [Bool.and_eq_true, decide_eq_true_eq]; intro h; have : b.toNat ≤ 90 := h.2; omega
+    have hlc : asciiLowerChar c = c := by unfold asciiLowerChar; rw [ite_eq_right]; simp only [Bool.and_eq_true, decide_eq_true_eq]; intro h; have : c.toNat ≤ 90 := h.2; omega
+    rw [hlb, hlc]; exact firstByte_eq_ascii ht b hb
+
+private theorem map_asciiLowerByte_eq_ascii : ∀ (cs ts : List Char), (∀ t ∈ ts, t.toNat ≤ 127) →
+    ((cs.flatMap String.utf8EncodeChar).map asciiLowerByte == ts.map (fun t => UInt8.ofNat t.toNat)) = (cs.map asciiLowerChar == ts)
+  | [], [], _ => rfl
+  | [], _ :: _, _ => rfl
+  | c :: _, [], _ => by cases h : String.utf8EncodeChar c with | nil => exact absurd h (utf8EncodeChar_ne_nil c) | cons _ _ => simp [List.flatMap_cons, h]
+  | c :: cs, t :: ts, hts => by
+      have ht := hts t List.mem_cons_self
+      cases hce : String.utf8EncodeChar c with
+      | nil => exact absurd hce (utf8EncodeChar_ne_nil c)
+      | cons b bt =>
+          simp only [List.flatMap_cons, hce, List.cons_append, List.map_cons]
+          change ((asciiLowerByte b == UInt8.ofNat t.toNat) && _) = ((asciiLowerChar c == t) && _)
+          rw [asciiLowerByte_firstByte_eq ht b hce]
+          cases hmatch : (asciiLowerChar c == t)
+          · simp
+          · simp only [Bool.true_and]
+            have hcle : c.toNat ≤ 127 := by
+              by_cases hc : c.toNat ≤ 127
+              · exact hc
+              · have hlc : asciiLowerChar c = c := by unfold asciiLowerChar; rw [ite_eq_right]; simp only [Bool.and_eq_true, decide_eq_true_eq]; intro h; have : c.toNat ≤ 90 := h.2; omega
+                rw [hlc, beq_iff_eq] at hmatch; subst hmatch; omega
+            rw [utf8EncodeChar_le_127 c hcle] at hce; cases hce
+            exact map_asciiLowerByte_eq_ascii cs ts fun x hx => hts x (List.mem_cons_of_mem _ hx)
+
+@[csimp] theorem isSafeRenderedKey_eq_fast : @isSafeRenderedKey = @isSafeRenderedKeyFast := by
+  funext k; unfold isSafeRenderedKey isSafeRenderedKeyFast; dsimp only
+  cases hkl : k.toList with
+  | nil => have hsz : k.utf8ByteSize = 0 := by rw [← utf8Len_toList, hkl]; rfl
+           simp [hsz]
+  | cons c0 rest0 =>
+      have hpos : 0 < k.utf8ByteSize := by rw [← utf8Len_toList, hkl, utf8Len_cons]; exact Nat.add_pos_left (Char.utf8Size_pos c0) _
+      rw [dite_eq_right (show k.utf8ByteSize ≠ 0 by omega)]
+      have hsrc : isSrcdocChars ((c0 :: rest0).map asciiLowerChar) =
+          (k.toByteArray.data.toList.map asciiLowerByte == "srcdoc".toByteArray.data.toList) := by
+        have hm := map_asciiLowerByte_eq_ascii k.toList ['s', 'r', 'c', 'd', 'o', 'c'] (by decide)
+        rw [← string_toByteArray_data, hkl] at hm; exact hm.symm
+      cases hce0 : String.utf8EncodeChar c0 with
+      | nil => exact absurd hce0 (utf8EncodeChar_ne_nil c0)
+      | cons b0 _ =>
+          by_cases h2 : 2 ≤ k.utf8ByteSize
+          · rw [dite_eq_left h2]
+            have hb0 : strByteAt k 0 (by omega) = b0 := by
+              simpa only [utf8Len_nil, Nat.zero_add, hce0, List.getElem_cons_zero] using strByteAt_of_toList (xs := []) hkl 0 (by rw [hce0]; exact Nat.zero_lt_succ _)
+            have hon : (asciiLowerByte (strByteAt k 0 (by omega)) == 111 && asciiLowerByte (strByteAt k 1 (by omega)) == 110) = hasOnPrefix ((c0 :: rest0).map asciiLowerChar) := by
+              have h0o : (asciiLowerByte b0 == 111) = (asciiLowerChar c0 == 'o') := asciiLowerByte_firstByte_eq (t := 'o') (by decide) b0 hce0
+              rw [hb0, h0o]
+              cases ho : (asciiLowerChar c0 == 'o')
+              · simp only [Bool.false_and, List.map_cons]
+                cases rest0 with
+                | nil => simp [hasOnPrefix]
+                | cons _ _ => simp only [List.map_cons, hasOnPrefix]; split <;> first | rfl | (next _ _ heq => rw [(List.cons.inj heq).1] at ho; cases ho)
+              · have hc0le : c0.toNat ≤ 127 := by
+                  by_cases hc : c0.toNat ≤ 127
+                  · exact hc
+                  · have hlc : asciiLowerChar c0 = c0 := by unfold asciiLowerChar; rw [ite_eq_right]; simp only [Bool.and_eq_true, decide_eq_true_eq]; intro h; have : c0.toNat ≤ 90 := h.2; omega
+                    rw [hlc, beq_iff_eq] at ho; subst ho; exact absurd (by decide : 'o'.toNat ≤ 127) hc
+                have hsz0 : c0.utf8Size = 1 := by rw [← char_utf8Size_eq, utf8EncodeChar_le_127 c0 hc0le]; rfl
+                cases rest0 with
+                | nil => have : k.utf8ByteSize = 1 := by rw [← utf8Len_toList, hkl, utf8Len_cons, utf8Len_nil, hsz0]
+                         omega
+                | cons c1 _ =>
+                    cases hce1 : String.utf8EncodeChar c1 with
+                    | nil => exact absurd hce1 (utf8EncodeChar_ne_nil c1)
+                    | cons b1 _ =>
+                        have hb1 : strByteAt k 1 (by omega) = b1 := by
+                          simpa only [utf8Len_cons, utf8Len_nil, hsz0, Nat.add_zero, hce1, List.getElem_cons_zero] using strByteAt_of_toList (xs := [c0]) hkl 0 (by rw [hce1]; exact Nat.zero_lt_succ _)
+                        have h1n : (asciiLowerByte b1 == 110) = (asciiLowerChar c1 == 'n') := asciiLowerByte_firstByte_eq (t := 'n') (by decide) b1 hce1
+                        rw [hb1, Bool.true_and, h1n, List.map_cons, List.map_cons, beq_iff_eq.1 ho]
+                        cases hn : (asciiLowerChar c1 == 'n')
+                        · simp only [hasOnPrefix]; split <;> first | rfl | (next _ _ heq => rw [(List.cons.inj (List.cons.inj heq).2).1] at hn; cases hn)
+                        · rw [beq_iff_eq.1 hn]; rfl
+            rw [hon]; cases hasOnPrefix ((c0 :: rest0).map asciiLowerChar)
+            · simp only [Bool.false_eq_true, ↓reduceIte, Bool.not_false]
+              by_cases h6 : k.utf8ByteSize = 6
+              · rw [dite_eq_left h6, hsrc, eqLowerBytes_cons k "srcdoc" 115 _ h6 (by omega)]; rfl
+              · rw [dite_eq_right h6, hsrc, beq_eq_false_iff_ne.2 fun h => h6 (by have := congrArg List.length h; simp only [List.length_map, string_bytes_len] at this; exact this)]; rfl
+            · simp
+          · rw [dite_eq_right h2]
+            have hrest : rest0 = [] := by
+              have hsz1 : utf8Len (c0 :: rest0) = 1 := by rw [← hkl, utf8Len_toList]; omega
+              cases rest0 with | nil => rfl | cons c1 _ => simp only [utf8Len_cons] at hsz1; have := Char.utf8Size_pos c0; have := Char.utf8Size_pos c1; omega
+            subst hrest; simp [hasOnPrefix, isSrcdocChars]
+
+@[csimp] theorem isSafeAttrName_eq_fast : @isSafeAttrName = @isSafeAttrNameFast := by
+  funext k; simp only [isSafeAttrName, isSafeAttrNameFast, allAsciiBytes_isKeyByte, isSafeRenderedKey_eq_fast]
+
 def isUrlAttrName (k : String) : Bool :=
   match k.utf8ByteSize with
   | 3 => k.toByteArray.data.toList.map asciiLowerByte == [115, 114, 99]
@@ -200,6 +691,63 @@ def isUrlAttrName (k : String) : Bool :=
   | 10 => let b := k.toByteArray.data.toList.map asciiLowerByte
           b == [102, 111, 114, 109, 97, 99, 116, 105, 111, 110] || b == [120, 108, 105, 110, 107, 58, 104, 114, 101, 102]
   | _ => false
+
+def isUrlAttrNameFast (k : String) : Bool :=
+  let sz := k.utf8ByteSize
+  if h : sz = 3 then eqLowerBytesFrom k "src" 0 h
+  else if h : sz = 4 then
+    let b0 := asciiLowerByte (strByteAt k 0 (by omega))
+    if b0 == 104 then eqLowerBytesFrom k "href" 1 h
+    else if b0 == 100 then eqLowerBytesFrom k "data" 1 h
+    else if b0 == 99 then eqLowerBytesFrom k "cite" 1 h
+    else false
+  else if h : sz = 6 then
+    let b0 := asciiLowerByte (strByteAt k 0 (by omega))
+    if b0 == 97 then eqLowerBytesFrom k "action" 1 h
+    else if b0 == 112 then eqLowerBytesFrom k "poster" 1 h
+    else if b0 == 115 then eqLowerBytesFrom k "srcset" 1 h
+    else false
+  else if h : sz = 10 then
+    let b0 := asciiLowerByte (strByteAt k 0 (by omega))
+    if b0 == 102 then eqLowerBytesFrom k "formaction" 1 h
+    else if b0 == 120 then eqLowerBytesFrom k "xlink:href" 1 h
+    else false
+  else false
+
+private theorem ite_or2 {x a b : UInt8} {p q : Bool} (hab : a ≠ b) :
+    ((x == a && p) || (x == b && q)) = (if x == a then p else if x == b then q else false) := by
+  by_cases h1 : x = a
+  · subst h1; simp [beq_eq_false_iff_ne.2 hab]
+  · rw [beq_eq_false_iff_ne.2 h1]; by_cases h2 : x = b
+    · subst h2; simp
+    · simp [beq_eq_false_iff_ne.2 h2]
+
+private theorem ite_or3 {x a b c : UInt8} {p q r : Bool} (hab : a ≠ b) (hac : a ≠ c) (hbc : b ≠ c) :
+    ((x == a && p) || (x == b && q) || (x == c && r)) = (if x == a then p else if x == b then q else if x == c then r else false) := by
+  by_cases h1 : x = a
+  · subst h1; simp [beq_eq_false_iff_ne.2 hab, beq_eq_false_iff_ne.2 hac]
+  · rw [beq_eq_false_iff_ne.2 h1]; simp only [Bool.false_and, Bool.false_or, Bool.false_eq_true, ↓reduceIte]; exact ite_or2 hbc
+
+@[csimp] theorem isUrlAttrName_eq_fast : @isUrlAttrName = @isUrlAttrNameFast := by
+  funext k; unfold isUrlAttrName isUrlAttrNameFast; dsimp only
+  by_cases h3 : k.utf8ByteSize = 3
+  · rw [dite_eq_left h3]; simp only [h3]; exact (eqLowerBytesFrom_eq k "src" 0 h3).symm
+  · rw [dite_eq_right h3]
+    by_cases h4 : k.utf8ByteSize = 4
+    · rw [dite_eq_left h4]; simp only [h4]
+      rw [eqLowerBytes_cons k "href" 104 _ h4 (by omega), eqLowerBytes_cons k "data" 100 _ h4 (by omega), eqLowerBytes_cons k "cite" 99 _ h4 (by omega)]
+      exact ite_or3 (by decide) (by decide) (by decide)
+    · rw [dite_eq_right h4]
+      by_cases h6 : k.utf8ByteSize = 6
+      · rw [dite_eq_left h6]; simp only [h6]
+        rw [eqLowerBytes_cons k "action" 97 _ h6 (by omega), eqLowerBytes_cons k "poster" 112 _ h6 (by omega), eqLowerBytes_cons k "srcset" 115 _ h6 (by omega)]
+        exact ite_or3 (by decide) (by decide) (by decide)
+      · rw [dite_eq_right h6]
+        by_cases h10 : k.utf8ByteSize = 10
+        · rw [dite_eq_left h10]; simp only [h10]
+          rw [eqLowerBytes_cons k "formaction" 102 _ h10 (by omega), eqLowerBytes_cons k "xlink:href" 120 _ h10 (by omega)]
+          exact ite_or2 (by decide)
+        · rw [dite_eq_right h10]; split <;> first | rfl | (exfalso; omega)
 
 def Attr.validKeyValue (k v : String) : Bool := isSafeAttrName k && (!isUrlAttrName k || isSafeUrl v)
 
@@ -481,48 +1029,6 @@ theorem Html.canonicalList_eq_map (cs : List (Html msg)) : Html.canonicalList cs
 
 /-! ## Fast-Path `@[csimp]` Equivalences & ASCII Byte Helpers -/
 
-private theorem string_toByteArray_data (s : String) : s.toByteArray.data.toList = s.toList.flatMap String.utf8EncodeChar := by
-  rw [show s.toByteArray = s.toList.utf8Encode by rw [← String.toByteArray_ofList, String.ofList_toList], List.utf8Encode, List.data_toByteArray, List.toList_toArray]
-private theorem string_bytes_len (s : String) : s.toByteArray.data.toList.length = s.utf8ByteSize := Array.length_toList.trans String.size_toByteArray
-
-private theorem utf8EncodeChar_le_127 (c : Char) (hc : c.toNat ≤ 127) : String.utf8EncodeChar c = [UInt8.ofNat c.toNat] := by
-  unfold String.utf8EncodeChar; simp only [show c.val.toNat ≤ 127 from hc, ↓reduceIte]; rfl
-
-private theorem uint8_ofNat_mod_add_ge_128 {x m base : Nat} (hm : 0 < m) (hb : 128 ≤ base) (hlt : m + base ≤ 256) :
-    (UInt8.ofNat (x % m + base)).toNat ≥ 128 := by
-  change (x % m + base) % 256 ≥ 128; have := Nat.mod_lt x hm; rw [Nat.mod_eq_of_lt (by omega)]; omega
-
-private theorem utf8EncodeChar_gt_127 (c : Char) (h : c.toNat > 127) : ∀ b ∈ String.utf8EncodeChar c, b.toNat ≥ 128 := by
-  unfold String.utf8EncodeChar; simp only [show ¬(c.val.toNat ≤ 127) from Nat.not_le_of_gt h, ↓reduceIte]
-  split <;> try split
-  all_goals (intro b hb; simp only [List.mem_cons, List.not_mem_nil, or_false] at hb; repeat (rcases hb with rfl | hb; · apply uint8_ofNat_mod_add_ge_128 <;> decide); try (subst hb; apply uint8_ofNat_mod_add_ge_128 <;> decide))
-
-private theorem utf8EncodeChar_ne_nil (c : Char) : String.utf8EncodeChar c ≠ [] := by unfold String.utf8EncodeChar; dsimp only; repeat (split <;> try simp)
-
-private theorem hasAsciiByteLoop_eq (s : String) (p : UInt8 → Bool) (i : Nat) :
-    hasAsciiByteLoop s p s.utf8ByteSize rfl i = (s.toByteArray.data.toList.drop i).any p := by
-  fun_induction hasAsciiByteLoop s p s.utf8ByteSize rfl i with
-  | case1 i h hp => rw [List.drop_eq_getElem_cons (string_bytes_len s ▸ h), List.any_cons, show s.toByteArray.data.toList[i] = s.getUTF8Byte ⟨i⟩ h from rfl, hp]; rfl
-  | case2 i h hp ih => rw [List.drop_eq_getElem_cons (string_bytes_len s ▸ h), List.any_cons, show s.toByteArray.data.toList[i] = s.getUTF8Byte ⟨i⟩ h from rfl, Bool.eq_false_iff.2 hp, Bool.false_or, ih]
-  | case3 i h => rw [List.drop_eq_nil_of_le (Nat.le_of_not_lt (string_bytes_len s ▸ h))]; rfl
-
-theorem hasAsciiByte_eq_any (s : String) (p : UInt8 → Bool) (q : Char → Bool)
-    (hhi : ∀ b : UInt8, b.toNat ≥ 128 → p b = false) (hlo : ∀ c : Char, c.toNat ≤ 127 → p (UInt8.ofNat c.toNat) = q c)
-    (hqhi : ∀ c : Char, c.toNat > 127 → q c = false) : hasAsciiByte s p = s.toList.any q := by
-  rw [show hasAsciiByte s p = s.toByteArray.data.toList.any p by simpa [hasAsciiByte] using hasAsciiByteLoop_eq s p 0, string_toByteArray_data, List.any_flatMap]
-  congr 1; funext c
-  by_cases hc : c.toNat ≤ 127
-  · rw [utf8EncodeChar_le_127 c hc, List.any_cons, List.any_nil, Bool.or_false]; exact hlo c hc
-  · have hgt : c.toNat > 127 := by omega
-    rw [hqhi c hgt, List.any_eq_false]; exact fun b hb => by simp [hhi b (utf8EncodeChar_gt_127 c hgt b hb)]
-
-private theorem flatMap_utf8_ascii : ∀ cs : List Char, (∀ c ∈ cs, c.toNat ≤ 127) →
-    cs.flatMap String.utf8EncodeChar = cs.map (fun c => UInt8.ofNat c.toNat)
-  | [], _ => rfl
-  | c :: rest, hc => by
-      rw [List.flatMap_cons, utf8EncodeChar_le_127 c (hc c List.mem_cons_self), List.singleton_append,
-          List.map_cons, flatMap_utf8_ascii rest fun x hx => hc x (List.mem_cons_of_mem _ hx)]
-
 private theorem bytes_all_toList {s : String} {p : UInt8 → Bool}
     (hhi : ∀ b : UInt8, b.toNat ≥ 128 → p b = false) (h : s.toByteArray.data.toList.all p = true) :
     (∀ c ∈ s.toList, c.toNat ≤ 127 ∧ p (UInt8.ofNat c.toNat) = true) ∧
@@ -600,15 +1106,6 @@ theorem isSafeAttrName_of_bytes (k : String) (h : isSafeLowerAttrBytes k = true)
       · cases hon
   · cases hsd : isSrcdocChars k.toList with | false => rfl | true =>
       rw [beq_iff_eq.1 hsd] at hmap; rw [hmap] at hnoSrc; cases hnoSrc
-
-theorem asciiByte_beq_char (c : Char) (hc : c.toNat ≤ 127) (target : Char) (ht : target.toNat ≤ 127) :
-    (UInt8.ofNat c.toNat == UInt8.ofNat target.toNat) = (c == target) := by
-  by_cases h : c = target
-  · subst h; simp
-  · rw [beq_eq_false_iff_ne.2 h, beq_eq_false_iff_ne]; intro heq; apply h
-    have : c.toNat % 256 = target.toNat % 256 := congrArg UInt8.toNat heq
-    have hnat : c.toNat = target.toNat := by omega
-    exact Char.ext (UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hnat))
 
 private theorem escapeCloseSeqBytes_hi (xs ys : List UInt8) (hhi : ∀ b ∈ xs, b.toNat ≥ 128) (hne : xs ≠ []) :
     ∀ afterLt, escapeCloseSeqBytesSpec afterLt (xs ++ ys) = xs ++ escapeCloseSeqBytesSpec false ys := by
@@ -1157,15 +1654,217 @@ theorem ite_eq_cases.{u} {α : Sort u} {c : Prop} [Decidable c] {t e v : α} {P 
 theorem eq_ite_cases.{u} {α : Sort u} {c : Prop} [Decidable c] {t e v : α} {P : Prop} (heq : v = (if c then t else e)) (ht : c → v = t → P) (hf : ¬c → v = e → P) : P :=
   ite_eq_cases heq.symm (fun h htv => ht h htv.symm) (fun h hev => hf h hev.symm)
 
+private def splitAsciiLoop (s : String) (sepB : UInt8) (sz : Nat) (hsz : sz = s.utf8ByteSize) (segStart i : Nat) (acc : List String) : List String :=
+  if h : i < sz then
+    if strByteAt s i (hsz ▸ h) == sepB then
+      splitAsciiLoop s sepB sz hsz (i + 1) (i + 1) (String.Pos.Raw.extract s ⟨segStart⟩ ⟨i⟩ :: acc)
+    else splitAsciiLoop s sepB sz hsz segStart (i + 1) acc
+  else if segStart == 0 && acc.isEmpty then [s]
+  else (String.Pos.Raw.extract s ⟨segStart⟩ ⟨sz⟩ :: acc).reverse
+termination_by sz - i
+decreasing_by all_goals exact Nat.sub_succ_lt_self sz i h
+
+def splitCharFast (s : String) (sep : Char) : List String :=
+  if sep.toNat ≤ 127 then splitAsciiLoop s (UInt8.ofNat sep.toNat) s.utf8ByteSize rfl 0 0 []
+  else splitCharAux sep [] [] s.toList
+
+private theorem splitAsciiLoop_skip (s : String) (sepB : UInt8) (segStart i : Nat) (acc : List String) :
+    ∀ (k : Nat) (hle : i + k ≤ s.utf8ByteSize), (∀ j (hj : j < k), strByteAt s (i + j) (by omega) ≠ sepB) →
+      splitAsciiLoop s sepB s.utf8ByteSize rfl segStart i acc = splitAsciiLoop s sepB s.utf8ByteSize rfl segStart (i + k) acc
+  | 0, _, _ => rfl
+  | k + 1, hle, hne => by
+      have hi : i < s.utf8ByteSize := by omega
+      conv => lhs; unfold splitAsciiLoop
+      rw [dite_eq_left hi, ite_eq_right (by simpa [beq_iff_eq] using hne 0 (Nat.zero_lt_succ k))]
+      have hrec := splitAsciiLoop_skip s sepB segStart (i + 1) acc k (by omega) fun j hj => by
+        have hstep := hne (j + 1) (Nat.succ_lt_succ hj)
+        have heq : i + 1 + j = i + (j + 1) := by omega
+        simpa only [heq] using hstep
+      simpa only [show i + 1 + k = i + (k + 1) by omega] using hrec
+
+private theorem splitAsciiLoop_eq (s : String) (sep : Char) (hsep : sep.toNat ≤ 127) :
+    ∀ (rem pre cur : List Char) (acc : List String),
+      s.toList = pre ++ cur ++ rem → (pre = [] → acc = []) →
+      splitAsciiLoop s (UInt8.ofNat sep.toNat) s.utf8ByteSize rfl (utf8Len pre) (utf8Len pre + utf8Len cur) acc =
+        splitCharAux sep cur.reverse acc rem
+  | [], pre, cur, acc, hsl, _ => by
+      have hsz : utf8Len pre + utf8Len cur = s.utf8ByteSize := by
+        rw [← utf8Len_toList, hsl, List.append_nil, utf8Len_append]
+      unfold splitAsciiLoop; rw [dite_eq_right (by omega)]
+      have hex : String.Pos.Raw.extract s ⟨utf8Len pre⟩ ⟨s.utf8ByteSize⟩ = String.ofList cur := by
+        rw [← hsz]; exact extract_slice_eq hsl
+      rw [hex]
+      by_cases h0 : (utf8Len pre == 0 && acc.isEmpty) = true
+      · rw [ite_eq_left h0]
+        simp only [Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff] at h0
+        rcases h0 with ⟨hplen, rfl⟩
+        have hpreNil : pre = [] := by cases pre with | nil => rfl | cons c _ => simp only [utf8Len_cons] at hplen; have := Char.utf8Size_pos c; omega
+        subst hpreNil; simp only [List.nil_append, List.append_nil] at hsl
+        rw [← hsl]; simp only [splitCharAux, List.reverse_reverse, String.ofList_toList, List.reverse_singleton]
+      · rw [ite_eq_right h0]; simp only [splitCharAux, List.reverse_reverse]
+  | c :: rem, pre, cur, acc, hsl, hpreAcc => by
+      have hsplit : s.toList = (pre ++ cur) ++ c :: rem := by simpa only [List.append_assoc] using hsl
+      by_cases hc : c.toNat ≤ 127
+      · have hce := utf8EncodeChar_le_127 c hc
+        have hcsz : c.utf8Size = 1 := by rw [← char_utf8Size_eq, hce]; rfl
+        have hlt : utf8Len pre + utf8Len cur < s.utf8ByteSize := by
+          rw [← utf8Len_toList, hsl, utf8Len_append, utf8Len_append, utf8Len_cons, hcsz]; omega
+        have hb : strByteAt s (utf8Len pre + utf8Len cur) hlt = UInt8.ofNat c.toNat := by
+          have hget := strByteAt_of_toList hsplit 0 (by rw [hce]; exact Nat.zero_lt_succ 0)
+          simpa only [utf8Len_append, Nat.add_zero, hce, List.getElem_cons_zero] using hget
+        conv => lhs; unfold splitAsciiLoop
+        rw [dite_eq_left hlt, hb, firstByte_eq_ascii hsep (UInt8.ofNat c.toNat) hce]
+        cases hceq : (c == sep)
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          have hcur' : utf8Len pre + utf8Len (cur ++ [c]) = utf8Len pre + utf8Len cur + 1 := by
+            simp only [utf8Len_append, utf8Len_cons, utf8Len_nil, hcsz]; omega
+          have hsl' : s.toList = pre ++ (cur ++ [c]) ++ rem := by simpa only [List.append_assoc, List.cons_append, List.nil_append] using hsl
+          rw [← hcur', splitAsciiLoop_eq s sep hsep rem pre (cur ++ [c]) acc hsl' hpreAcc]
+          simp only [splitCharAux, hceq, Bool.false_eq_true, ↓reduceIte, List.reverse_append, List.reverse_singleton, List.singleton_append]
+        · simp only [↓reduceIte]
+          have hex : String.Pos.Raw.extract s ⟨utf8Len pre⟩ ⟨utf8Len pre + utf8Len cur⟩ = String.ofList cur := extract_slice_eq hsl
+          rw [hex]
+          have hpre' : utf8Len (pre ++ cur ++ [c]) = utf8Len pre + utf8Len cur + 1 := by
+            simp only [utf8Len_append, utf8Len_cons, utf8Len_nil, hcsz]
+          have hsl' : s.toList = (pre ++ cur ++ [c]) ++ [] ++ rem := by
+            simpa only [List.append_nil, List.append_assoc, List.cons_append, List.nil_append] using hsl
+          have hnePre : (pre ++ cur ++ [c]) = [] → String.ofList cur :: acc = [] := fun h => by simp at h
+          have hih := splitAsciiLoop_eq s sep hsep rem (pre ++ cur ++ [c]) [] (String.ofList cur :: acc) hsl' hnePre
+          simp only [utf8Len_nil, Nat.add_zero, hpre', List.reverse_nil] at hih
+          rw [hih]; simp only [splitCharAux, hceq, ↓reduceIte, List.reverse_reverse]
+      · have hgt : c.toNat > 127 := by omega
+        have hneC : (c == sep) = false := beq_eq_false_iff_ne.2 fun h => by subst h; omega
+        have hlen : utf8Len pre + utf8Len cur + c.utf8Size ≤ s.utf8ByteSize := by
+          rw [← utf8Len_toList, hsl, utf8Len_append, utf8Len_append, utf8Len_cons]; omega
+        have hskip := splitAsciiLoop_skip s (UInt8.ofNat sep.toNat) (utf8Len pre) (utf8Len pre + utf8Len cur) acc c.utf8Size hlen fun j hj => by
+          have hj' : j < (String.utf8EncodeChar c).length := char_utf8Size_eq c ▸ hj
+          have hget := strByteAt_of_toList hsplit j hj'
+          have hge := utf8EncodeChar_gt_127 c hgt _ (List.getElem_mem hj')
+          intro heq
+          have hget' : strByteAt s (utf8Len pre + utf8Len cur + j) (by omega) = (String.utf8EncodeChar c)[j] := by
+            simpa only [utf8Len_append] using hget
+          rw [hget'] at heq
+          have hmod : (String.utf8EncodeChar c)[j].toNat = sep.toNat % 256 := congrArg UInt8.toNat heq
+          omega
+        rw [hskip]
+        have hcur' : utf8Len pre + utf8Len (cur ++ [c]) = utf8Len pre + utf8Len cur + c.utf8Size := by
+          simp only [utf8Len_append, utf8Len_cons, utf8Len_nil]; omega
+        have hsl' : s.toList = pre ++ (cur ++ [c]) ++ rem := by simpa only [List.append_assoc, List.cons_append, List.nil_append] using hsl
+        rw [← hcur', splitAsciiLoop_eq s sep hsep rem pre (cur ++ [c]) acc hsl' hpreAcc]
+        simp only [splitCharAux, hneC, Bool.false_eq_true, ↓reduceIte, List.reverse_append, List.reverse_singleton, List.singleton_append]
+
+@[csimp] theorem splitChar_eq_fast : @splitChar = @splitCharFast := by
+  funext s sep; unfold splitChar splitCharFast
+  by_cases hsep : sep.toNat ≤ 127
+  · rw [ite_eq_left hsep]
+    have h := splitAsciiLoop_eq s sep hsep s.toList [] [] [] (by simp) (fun _ => rfl)
+    simpa only [utf8Len_nil, Nat.add_zero, List.reverse_nil] using h.symm
+  · rw [ite_eq_right hsep]
+
 attribute [irreducible] splitChar
 
-def listStartsWith {α : Type} [BEq α] : List α → List α → Bool | _, [] => true | [], _ :: _ => false | a :: as, b :: bs => a == b && listStartsWith as bs
 def listContains {α : Type} [BEq α] (needle : List α) : List α → Bool | [] => needle.isEmpty | xs@(_ :: tl) => listStartsWith xs needle || listContains needle tl
 def containsBytes (haystack needle : String) : Bool := if needle.utf8ByteSize == 0 then true else listContains needle.toByteArray.data.toList haystack.toByteArray.data.toList
-def containsAllBytes (haystack : String) (needles : List String) : Bool :=
-  let hbs := haystack.toByteArray.data.toList; needles.all fun n => if n.utf8ByteSize == 0 then true else listContains n.toByteArray.data.toList hbs
-def containsNoneBytes (haystack : String) (needles : List String) : Bool :=
-  let hbs := haystack.toByteArray.data.toList; needles.all fun n => if n.utf8ByteSize == 0 then false else !listContains n.toByteArray.data.toList hbs
+
+private def containsBytesLoop (h n : String) (n0 nLast : UInt8) (nSz hSz : Nat)
+    (hn : nSz = n.utf8ByteSize) (hh : hSz = h.utf8ByteSize) (hnPos : 0 < nSz) (i : Nat) : Bool :=
+  if hi : i + nSz ≤ hSz then
+    if strByteAt h i (by omega) == n0 && strByteAt h (i + nSz - 1) (by omega) == nLast &&
+       eqBytesAtLoop h n i 1 (by omega) then true
+    else containsBytesLoop h n n0 nLast nSz hSz hn hh hnPos (i + 1)
+  else false
+termination_by hSz - i
+decreasing_by exact Nat.sub_succ_lt_self hSz i (by omega)
+
+def containsBytesFast (haystack needle : String) : Bool :=
+  let nSz := needle.utf8ByteSize
+  if h0 : nSz = 0 then true
+  else
+    let hSz := haystack.utf8ByteSize
+    if hSz < nSz then false
+    else
+      let hnPos : 0 < nSz := Nat.pos_of_ne_zero h0
+      containsBytesLoop haystack needle (strByteAt needle 0 hnPos) (strByteAt needle (nSz - 1) (by omega)) nSz hSz rfl rfl hnPos 0
+
+private theorem listStartsWith_getElem {xs ys : List UInt8} (h : listStartsWith xs ys = true) :
+    ∀ k (hk : k < ys.length), ∃ hxk : k < xs.length, xs[k]'hxk = ys[k]'hk := by
+  induction ys generalizing xs with
+  | nil => intro _ hk; cases hk
+  | cons y ys ih =>
+      cases xs with
+      | nil => cases h
+      | cons x xs =>
+          simp only [listStartsWith, Bool.and_eq_true, beq_iff_eq] at h
+          intro k hk; cases k with
+          | zero => exact ⟨Nat.zero_lt_succ _, h.1⟩
+          | succ k' => obtain ⟨hxk, heq⟩ := ih h.2 k' (Nat.lt_of_succ_lt_succ hk); exact ⟨Nat.succ_lt_succ hxk, heq⟩
+
+private theorem listContains_of_length_lt {xs ys : List UInt8} (hne : ys ≠ []) (hlt : xs.length < ys.length) :
+    listContains ys xs = false := by
+  induction xs with
+  | nil => cases ys with | nil => exact absurd rfl hne | cons _ _ => rfl
+  | cons x xs ih =>
+      have hsw : listStartsWith (x :: xs) ys = false := by
+        cases hsw' : listStartsWith (x :: xs) ys with
+        | false => rfl
+        | true =>
+            have hpos : 0 < ys.length := by cases ys with | nil => exact absurd rfl hne | cons _ _ => exact Nat.zero_lt_succ _
+            obtain ⟨hx, _⟩ := listStartsWith_getElem hsw' (ys.length - 1) (by omega); omega
+      simp only [listContains, hsw, Bool.false_or]; exact ih (by simp only [List.length_cons] at hlt; omega)
+
+private theorem containsBytesLoop_eq (h n : String) (hnPos : 0 < n.utf8ByteSize) (i : Nat) :
+    containsBytesLoop h n (strByteAt n 0 hnPos) (strByteAt n (n.utf8ByteSize - 1) (by omega))
+      n.utf8ByteSize h.utf8ByteSize rfl rfl hnPos i =
+    listContains n.toByteArray.data.toList (h.toByteArray.data.toList.drop i) := by
+  have hnNe : n.toByteArray.data.toList ≠ [] := fun he => by have hl := congrArg List.length he; rw [string_bytes_len] at hl; change n.utf8ByteSize = 0 at hl; omega
+  have hnCons : n.toByteArray.data.toList = strByteAt n 0 hnPos :: n.toByteArray.data.toList.drop 1 := by
+    have hd := List.drop_eq_getElem_cons (l := n.toByteArray.data.toList) (i := 0) (string_bytes_len n ▸ hnPos)
+    simpa only [List.drop_zero, Nat.zero_add, show n.toByteArray.data.toList[0]'(string_bytes_len n ▸ hnPos) = strByteAt n 0 hnPos from rfl] using hd
+  fun_induction containsBytesLoop h n (strByteAt n 0 hnPos) (strByteAt n (n.utf8ByteSize - 1) (by omega)) n.utf8ByteSize h.utf8ByteSize rfl rfl hnPos i with
+  | case1 i hi hhit =>
+      have hsw : listStartsWith (h.toByteArray.data.toList.drop i) n.toByteArray.data.toList = true := by
+        simp only [Bool.and_eq_true] at hhit
+        rw [List.drop_eq_getElem_cons (l := h.toByteArray.data.toList) (string_bytes_len h ▸ (by omega)), hnCons]
+        simp only [listStartsWith, show h.toByteArray.data.toList[i]'(string_bytes_len h ▸ (by omega)) = strByteAt h i (by omega) from rfl,
+                   hhit.1.1, Bool.true_and, ← eqBytesAtLoop_eq_startsWith h n i 1 (by omega), hhit.2]
+      rw [List.drop_eq_getElem_cons (l := h.toByteArray.data.toList) (string_bytes_len h ▸ (by omega)), listContains,
+          ← List.drop_eq_getElem_cons (l := h.toByteArray.data.toList) (string_bytes_len h ▸ (by omega)), hsw]; rfl
+  | case2 i hi hmiss ih =>
+      have hsw : listStartsWith (h.toByteArray.data.toList.drop i) n.toByteArray.data.toList = false := by
+        cases hsw' : listStartsWith (h.toByteArray.data.toList.drop i) n.toByteArray.data.toList with
+        | false => rfl
+        | true =>
+            exfalso; apply hmiss
+            obtain ⟨_, h0⟩ := listStartsWith_getElem hsw' 0 (string_bytes_len n ▸ hnPos)
+            obtain ⟨_, hlast⟩ := listStartsWith_getElem hsw' (n.utf8ByteSize - 1) (by rw [string_bytes_len]; omega)
+            simp only [List.getElem_drop, Nat.add_zero] at h0 hlast
+            have hlast' : (strByteAt h (i + n.utf8ByteSize - 1) (by omega) == strByteAt n (n.utf8ByteSize - 1) (by omega)) = true :=
+              beq_iff_eq.2 ((show strByteAt h (i + n.utf8ByteSize - 1) (by omega) = h.toByteArray.data.toList[i + (n.utf8ByteSize - 1)]'(by rw [string_bytes_len]; omega) by change h.toByteArray.data.toList[i + n.utf8ByteSize - 1]'_ = _; congr 1; omega).trans hlast)
+            have hrest : eqBytesAtLoop h n i 1 (by omega) = true := by
+              rw [eqBytesAtLoop_eq_startsWith]
+              rw [List.drop_eq_getElem_cons (l := h.toByteArray.data.toList) (string_bytes_len h ▸ (by omega)), hnCons, listStartsWith, Bool.and_eq_true] at hsw'
+              exact hsw'.2
+            have h0' : (strByteAt h i (by omega) == strByteAt n 0 hnPos) = true := beq_iff_eq.2 h0
+            simp [h0', hlast', hrest]
+      rw [List.drop_eq_getElem_cons (l := h.toByteArray.data.toList) (string_bytes_len h ▸ (by omega)), listContains,
+          ← List.drop_eq_getElem_cons (l := h.toByteArray.data.toList) (string_bytes_len h ▸ (by omega)), hsw, Bool.false_or, ih]
+  | case3 i hi =>
+      exact (listContains_of_length_lt hnNe (by rw [List.length_drop, string_bytes_len, string_bytes_len]; omega)).symm
+
+@[csimp] theorem containsBytes_eq_fast : @containsBytes = @containsBytesFast := by
+  funext h n; unfold containsBytes containsBytesFast; dsimp only
+  by_cases h0 : n.utf8ByteSize = 0
+  · simp [h0]
+  · rw [dite_eq_right h0, ite_eq_right (by simp [h0])]
+    by_cases hlt : h.utf8ByteSize < n.utf8ByteSize
+    · rw [ite_eq_left hlt]
+      have hnNe : n.toByteArray.data.toList ≠ [] := fun he => by have hl := congrArg List.length he; rw [string_bytes_len] at hl; change n.utf8ByteSize = 0 at hl; omega
+      exact listContains_of_length_lt hnNe (by rw [string_bytes_len, string_bytes_len]; exact hlt)
+    · rw [ite_eq_right hlt]
+      simpa only [List.drop_zero] using (containsBytesLoop_eq h n (Nat.pos_of_ne_zero h0) 0).symm
+
+def containsAllBytes (haystack : String) (needles : List String) : Bool := needles.all (containsBytes haystack ·)
+def containsNoneBytes (haystack : String) (needles : List String) : Bool := needles.all fun n => if n.utf8ByteSize == 0 then false else !containsBytes haystack n
 
 end Str
 

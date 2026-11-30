@@ -2,17 +2,39 @@ import Qed.Runtime.AppCore
 
 namespace Qed
 
-private def renderChildrenWith {m : Type} (renderOne : Html m → String) (acc : String) : List (Html m) → String
-  | [] => acc | c :: cs => renderChildrenWith renderOne (acc ++ renderOne c) cs
+private def findLocalCell : List (Attr m) → Option (String × Option String × String)
+  | [] => none
+  | .localCell _ comp init p _ :: _ => some (comp, init, p)
+  | _ :: rest => findLocalCell rest
 
-def renderWithLocals {m : Type} (locals : List LocalDef) : Nat → Html m → String
-  | 0, _ => "" | _ + 1, .text s => escapeHtml s
-  | fuel + 1, .element tag attrs children =>
-      match attrs.findSome? (fun | .localCell _ comp init p _ => some (comp, init, p) | _ => none) with
+@[specialize 1] private def foldHtmlAcc {m : Type} (f : String → Html m → String) (acc : String) : List (Html m) → String
+  | [] => acc | c :: cs => foldHtmlAcc f (f acc c) cs
+
+private def renderWithLocalsAcc {m : Type} (locals : List LocalDef) : Nat → String → Html m → String
+  | 0, acc, _ => acc
+  | _ + 1, acc, .text s => escapeHtmlAcc acc s
+  | fuel + 1, acc, .element tag attrs children =>
+      let acc1 := (renderElemAttrsStrAcc 0 ((acc.push '<') ++ tag) attrs).1
+      match findLocalCell attrs with
       | some (comp, init?, p) =>
-          let childStr := match locals.find? (·.id == comp) with | some ldef => renderWithLocals locals fuel (ldef.viewForProps p (init?.getD ldef.init)) | none => ""
-          s!"<{tag}{(renderAttrs #[] (normalizeAttrs attrs)).1}>{childStr}</{tag}>"
-      | none => (renderElement (fun hs => (renderChildrenWith (renderWithLocals locals fuel) "" children, hs)) #[] tag attrs children).1
+          let acc2 := match locals.find? (·.id == comp) with
+            | some ldef => renderWithLocalsAcc locals fuel (acc1.push '>') (ldef.viewForProps p (init?.getD ldef.init))
+            | none => acc1.push '>'
+          ((acc2 ++ "</") ++ tag).push '>'
+      | none =>
+          if tag == "style" || tag == "script" then
+            ((((acc1.push '>') ++ escapeRawText (String.join (children.map fun | .text s => s | _ => ""))) ++ "</") ++ tag).push '>'
+          else if isVoidTag tag then acc1.push '>'
+          else if tag == "textarea" then
+            let childStr := foldHtmlAcc (renderWithLocalsAcc locals fuel) "" children
+            let acc2 := if childStr.front? == some '\n' then (acc1.push '>').push '\n' else acc1.push '>'
+            (((acc2 ++ childStr) ++ "</") ++ tag).push '>'
+          else
+            let acc2 := foldHtmlAcc (renderWithLocalsAcc locals fuel) (acc1.push '>') children
+            ((acc2 ++ "</") ++ tag).push '>'
+
+def renderWithLocals {m : Type} (locals : List LocalDef) (fuel : Nat) (h : Html m) : String :=
+  renderWithLocalsAcc locals fuel "" h
 
 def Html.renderWith (locals : List LocalDef) (h : Html msg) (fuel : Nat := 64) : String := renderWithLocals locals fuel h
 def App.renderModel (app : App Model Msg) (m : Model) : String := if app.locals.isEmpty then Html.render (app.view m) else Html.renderWith app.locals (app.view m)
@@ -137,19 +159,22 @@ def App.ssrStep (app : App Model Msg) (path title script resultsJson : String) :
   ssrDrainQueueM app dispatchBytes dispatchText fuel m1 queue
 
 structure PrebuiltDocShell where mk ::
-  (css : String) (headWithCssBytes headNoCssBytes afterAppBytes afterStateBytes noStateTailBytes : ByteArray)
+  (css : String) (stylesheetsHtml : String) (styleTag : String)
+  (headWithCssBytes headNoCssBytes afterAppBytes afterStateBytes noStateTailBytes : ByteArray)
 
 def mkPrebuiltDocShell (title : String) (script : String := "/qed_host.mjs") (css : String := "") (stylesheets : List String := []) : PrebuiltDocShell :=
-  let baseHead := docHeadPrefix title (renderStylesheetLinks stylesheets); let scriptTag := docScriptTag script
-  { css, headWithCssBytes := (baseHead ++ docStyleTag css ++ "</head>\n<body><div id=\"app\">").toUTF8
+  let stylesheetsHtml := renderStylesheetLinks stylesheets
+  let styleTag := docStyleTag css
+  let baseHead := docHeadPrefix title stylesheetsHtml; let scriptTag := docScriptTag script
+  { css, stylesheetsHtml, styleTag
+    headWithCssBytes := (baseHead ++ styleTag ++ "</head>\n<body><div id=\"app\">").toUTF8
     headNoCssBytes := (baseHead ++ "</head>\n<body><div id=\"app\">").toUTF8
     afterAppBytes := "</div>\n<script id=\"qed-state\" type=\"application/json\">".toUTF8
     afterStateBytes := ("</script>\n" ++ scriptTag).toUTF8, noStateTailBytes := ("</div>\n" ++ scriptTag).toUTF8 }
 
 @[inline] private def appendSlice (dst src : ByteArray) : ByteArray := src.copySlice 0 dst dst.size src.size false
 
-def PrebuiltDocShell.renderBytes (sh : PrebuiltDocShell) (appHtml state : String) : ByteArray :=
-  let headB := if sh.css.isEmpty || appHtml.contains sh.css then sh.headNoCssBytes else sh.headWithCssBytes
+@[inline] private def PrebuiltDocShell.renderWithHeadBytes (sh : PrebuiltDocShell) (headB : ByteArray) (appHtml state : String) : ByteArray :=
   let appB := appHtml.toUTF8
   if state.isEmpty then
     appendSlice (appendSlice (appendSlice (ByteArray.emptyWithCapacity (headB.size + appB.size + sh.noStateTailBytes.size)) headB) appB) sh.noStateTailBytes
@@ -157,8 +182,12 @@ def PrebuiltDocShell.renderBytes (sh : PrebuiltDocShell) (appHtml state : String
     let cap := headB.size + appB.size + sh.afterAppBytes.size + state.utf8ByteSize + sh.afterStateBytes.size + 16
     appendSlice (escapeRawTextBytesInto (appendSlice (appendSlice (appendSlice (ByteArray.emptyWithCapacity cap) headB) appB) sh.afterAppBytes) state) sh.afterStateBytes
 
+def PrebuiltDocShell.renderBytes (sh : PrebuiltDocShell) (appHtml state : String) : ByteArray :=
+  let headB := if sh.css.isEmpty || Str.containsBytes appHtml sh.css then sh.headNoCssBytes else sh.headWithCssBytes
+  sh.renderWithHeadBytes headB appHtml state
+
 @[specialize] def App.ssrRenderNativeWithStatus {Model Msg : Type} {m : Type → Type} [Monad m]
-    (app : App Model Msg) (sh : PrebuiltDocShell) (defaultTitle script path : String)
+    (app : App Model Msg) (sh : PrebuiltDocShell) (defaultTitle _script path : String)
     (dispatchBytes : String → String → ByteArray → m (Except String ByteArray))
     (dispatchText  : String → String → String → m (Except String String) := fun _ _ _ => pure (.error "no external JSON handler registered for SSR"))
     (fuel : Nat := 32) (sessionUser : Option String := none) : m (Nat × HeadMeta × ByteArray) := do
@@ -167,7 +196,10 @@ def PrebuiltDocShell.renderBytes (sh : PrebuiltDocShell) (appHtml state : String
   let status := if 100 ≤ rawStatus && rawStatus ≤ 599 then rawStatus else 200
   let appHtml := app.renderModel mdl; let state := app.dehydrate mdl
   let htmlBytes := if hm == {} then sh.renderBytes appHtml state
-    else (renderDocument defaultTitle appHtml script (state := state) (css := sh.css) (stylesheets := app.stylesheets) (headMeta := hm)).toUTF8
+    else
+      let styleTag := if sh.css.isEmpty || Str.containsBytes appHtml sh.css then "" else sh.styleTag
+      let headB := (docHeadPrefix (hm.title.getD defaultTitle) (renderHeadMeta hm ++ sh.stylesheetsHtml) ++ styleTag ++ "</head>\n<body><div id=\"app\">").toUTF8
+      sh.renderWithHeadBytes headB appHtml state
   return (status, hm, htmlBytes)
 
 @[specialize] def App.ssrRenderNativeBytes {Model Msg : Type} {m : Type → Type} [Monad m]

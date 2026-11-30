@@ -46,17 +46,11 @@ theorem parse_depth_le (s : String) (maxDepth : Nat) (j : Json) (h : parse s max
 
 private theorem digit_spec_fin : ∀ k : Fin 10, (Char.ofNat ('0'.toNat + k.val)).toNat - '0'.toNat = k.val ∧ isDigit (Char.ofNat ('0'.toNat + k.val)) = true := by decide
 
-private theorem natDigitsAux_append (n : Nat) : ∀ acc : List Char, natDigitsAux n acc = natDigitsAux n [] ++ acc := by
-  induction n using Nat.strongRecOn with | _ n ih =>
-    intro acc; rw [natDigitsAux.eq_def (acc := acc), natDigitsAux.eq_def (acc := [])]
-    by_cases h : n < 10; · simp only [ite_eq_left h, List.singleton_append]
-    simp only [ite_eq_right h]; rw [ih (n / 10) (by omega), ih (n / 10) (by omega) [_], List.append_assoc, List.singleton_append]
-
 private theorem natDigits_spec (n : Nat) :
     natDigitsAux n [] ≠ [] ∧ (∀ c ∈ natDigitsAux n [], isDigit c = true) ∧ (natDigitsAux n []).foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) 0 = n := by
   induction n using Nat.strongRecOn with | _ n ih =>
     have hunf : natDigitsAux n [] = (if n < 10 then [] else natDigitsAux (n / 10) []) ++ [Char.ofNat ('0'.toNat + n % 10)] := by
-      rw [natDigitsAux.eq_def]; by_cases h : n < 10; (simp only [ite_eq_left h, List.nil_append]); simp only [ite_eq_right h]; exact natDigitsAux_append (n / 10) [_]
+      rw [natDigitsAux.eq_def]; by_cases h : n < 10; (simp only [ite_eq_left h, List.nil_append]); simp only [ite_eq_right h]; exact Json.natDigitsAux_append (n / 10) [_]
     rw [hunf]; have hd := digit_spec_fin ⟨n % 10, Nat.mod_lt _ (by decide)⟩
     refine ⟨List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _),
       fun c hc => (List.mem_append.1 hc).elim (fun h => if h10 : n < 10 then by rw [ite_eq_left h10] at h; cases h else (ih (n / 10) (by omega)).2.1 c (by rw [ite_eq_right h10] at h; exact h)) (fun h => List.mem_singleton.1 h ▸ hd.2), ?_⟩

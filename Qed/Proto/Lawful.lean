@@ -201,18 +201,179 @@ instance [LawfulProto α] [LawfulProto β] : LawfulProto (α × β) := .ofFields
   (by rintro ⟨_, _⟩; simp [encodeProdFields, decodeProdFields, decodeFieldVal, lookupField, Except.bind, Except.map])
 
 @[noinline, nospecialize] private def encodeRepeatedField1 [ToProto α] (xs : List α) : List (Nat × WireVal) := xs.map fun x => (1, ToProto.toProtoVal x)
-@[noinline, nospecialize] private def decodeRepeatedField1 [FromProto α] (fs : List (Nat × WireVal)) : Except String (List α) := (lookupRepeated 1 fs).mapM FromProto.fromProtoVal
-private theorem lookupRepeated_map_one [ToProto α] : ∀ xs : List α, lookupRepeated 1 (encodeRepeatedField1 xs) = xs.map ToProto.toProtoVal
-  | [] => rfl | x :: rest => congrArg (ToProto.toProtoVal x :: ·) (lookupRepeated_map_one rest)
+private def decodeRepeatedField1Loop [FromProto α] : List (Nat × WireVal) → List α → Except String (List α)
+  | [], acc => .ok acc.reverse
+  | (k, w) :: rest, acc =>
+      if k == 1 then
+        match FromProto.fromProtoVal w with
+        | .ok v => decodeRepeatedField1Loop rest (v :: acc)
+        | .error e => .error e
+      else decodeRepeatedField1Loop rest acc
+@[noinline, nospecialize] private def decodeRepeatedField1 [FromProto α] (fs : List (Nat × WireVal)) : Except String (List α) :=
+  decodeRepeatedField1Loop fs []
+private theorem decodeRepeatedField1Loop_enc [LawfulProto α] : ∀ (xs acc : List α),
+    decodeRepeatedField1Loop (encodeRepeatedField1 xs) acc = .ok (acc.reverse ++ xs)
+  | [], acc => by simp [encodeRepeatedField1, decodeRepeatedField1Loop]
+  | x :: rest, acc => by
+      change decodeRepeatedField1Loop ((1, ToProto.toProtoVal x) :: encodeRepeatedField1 rest) acc = _
+      simp only [decodeRepeatedField1Loop, beq_self_eq_true, ↓reduceIte, LawfulProto.fromProtoVal_toProtoVal,
+        decodeRepeatedField1Loop_enc rest (x :: acc), List.reverse_cons, List.append_assoc, List.singleton_append]
 instance [ToProto α] : ToProto (List α) := .ofFields encodeRepeatedField1
 instance [FromProto α] : FromProto (List α) := .ofFields decodeRepeatedField1
 instance [LawfulProto α] : LawfulProto (List α) := .ofFields encodeRepeatedField1 decodeRepeatedField1
   (by intro _ _ h; rcases List.mem_map.1 h with ⟨_, _, rfl⟩; exact Nat.zero_lt_succ _)
-  (fun xs => by rw [decodeRepeatedField1, lookupRepeated_map_one]; exact list_mapM_map_ok _ _ LawfulProto.fromProtoVal_toProtoVal xs)
+  (fun xs => by simpa [decodeRepeatedField1] using decodeRepeatedField1Loop_enc xs [])
 
-instance [ToProto α] : ToProto (Array α) := .ofEquiv Array.toList
-instance [FromProto α] : FromProto (Array α) := .ofEquiv List.toArray
-instance [LawfulProto α] : LawfulProto (Array α) := .ofEquiv Array.toList List.toArray fun ⟨_⟩ => rfl
+private def encodeArrayFieldsLoop [ToProto α] (xs : @& Array α) (i : Nat) (acc : List (Nat × WireVal)) : List (Nat × WireVal) :=
+  match i with
+  | 0 => acc
+  | j + 1 =>
+      if h : j < xs.size then encodeArrayFieldsLoop xs j ((1, ToProto.toProtoVal xs[j]) :: acc)
+      else encodeArrayFieldsLoop xs j acc
+@[noinline, nospecialize] private def encodeArrayFields [ToProto α] (xs : Array α) : List (Nat × WireVal) :=
+  encodeArrayFieldsLoop xs xs.size []
+
+private def decodeArrayFieldsLoop [FromProto α] : List (Nat × WireVal) → Array α → Except String (Array α)
+  | [], out => .ok out
+  | (k, w) :: rest, out =>
+      if k == 1 then
+        match FromProto.fromProtoVal w with
+        | .ok v => decodeArrayFieldsLoop rest (out.push v)
+        | .error e => .error e
+      else decodeArrayFieldsLoop rest out
+@[noinline, nospecialize] private def decodeArrayFields [FromProto α] (fs : List (Nat × WireVal)) : Except String (Array α) :=
+  decodeArrayFieldsLoop fs #[]
+
+private def encodeArrayBytesLoop [ToProto α] (xs : @& Array α) : Nat → Nat → ByteArray → ByteArray
+  | 0, _, buf => buf
+  | rem + 1, i, buf =>
+      if h : i < xs.size then
+        let w := ToProto.toProtoVal xs[i]
+        encodeArrayBytesLoop xs rem (i + 1) (writePayload (buf.push (UInt8.ofNat (8 + w.wireType))) w)
+      else buf
+@[noinline, nospecialize] private def encodeArrayBytes [ToProto α] (xs : Array α) : ByteArray :=
+  encodeArrayBytesLoop xs xs.size 0 (ByteArray.emptyWithCapacity (xs.size * 4))
+
+private def decodeArrayBytesLoop [FromProto α] (fuel : Nat) (buf : @& ByteArray) (pos limit : Nat) (out : Array α) : Except String (Array α) :=
+  if pos == limit then .ok out
+  else match fuel with
+    | 0 => .error "protobuf: field budget exhausted"
+    | fuel' + 1 =>
+        match readFieldAt buf pos limit with
+        | .error e => .error e
+        | .ok ((k, w), pos') =>
+            if k == 1 then
+              match FromProto.fromProtoVal w with
+              | .ok v => decodeArrayBytesLoop fuel' buf pos' limit (out.push v)
+              | .error e => .error e
+            else decodeArrayBytesLoop fuel' buf pos' limit out
+@[noinline, nospecialize] private def decodeArrayBytes [FromProto α] (buf : ByteArray) : Except String (Array α) :=
+  decodeArrayBytesLoop buf.size buf 0 buf.size (Array.mkEmpty (buf.size >>> 2))
+
+private theorem encodeArrayFieldsLoop_eq [ToProto α] (xs : Array α) (i : Nat) (hi : i ≤ xs.size) (acc : List (Nat × WireVal)) :
+    encodeArrayFieldsLoop xs i acc = encodeRepeatedField1 (xs.toList.take i) ++ acc := by
+  induction i generalizing acc with
+  | zero => simp [encodeArrayFieldsLoop, encodeRepeatedField1]
+  | succ j ih =>
+      unfold encodeArrayFieldsLoop; rw [dite_eq_left (by omega), ih (by omega)]
+      have hj : j < xs.toList.length := by simpa using (by omega : j < xs.size)
+      rw [List.take_succ_eq_append_getElem hj]
+      simp [encodeRepeatedField1, List.map_append, List.append_assoc]
+
+private theorem encodeArrayFields_eq [ToProto α] (xs : Array α) : encodeArrayFields xs = encodeRepeatedField1 xs.toList := by
+  unfold encodeArrayFields; rw [encodeArrayFieldsLoop_eq xs xs.size (Nat.le_refl _) [], show xs.size = xs.toList.length from rfl, List.take_length, List.append_nil]
+
+private theorem tag1_varint (w : WireVal) : encodeVarintList (8 + w.wireType) = [UInt8.ofNat (8 + w.wireType)] := by
+  have hwt : w.wireType < 8 := by cases w <;> dsimp only [WireVal.wireType] <;> decide
+  unfold encodeVarintList; rw [ite_eq_left (by omega)]
+
+private theorem decodeArrayFieldsLoop_enc [LawfulProto α] : ∀ (xs : List α) (out : Array α),
+    decodeArrayFieldsLoop (encodeRepeatedField1 xs) out = .ok (out ++ xs.toArray)
+  | [], out => by simp [encodeRepeatedField1, decodeArrayFieldsLoop]
+  | x :: rest, out => by
+      change decodeArrayFieldsLoop ((1, ToProto.toProtoVal x) :: encodeRepeatedField1 rest) out = _
+      simp only [decodeArrayFieldsLoop, beq_self_eq_true, ↓reduceIte, LawfulProto.fromProtoVal_toProtoVal,
+        decodeArrayFieldsLoop_enc rest (out.push x)]
+      congr 1; apply Array.ext'; simp
+
+private theorem encodeArrayBytesLoop_toList [ToProto α] (xs : Array α) : ∀ (rem i : Nat) (buf : ByteArray),
+    rem + i = xs.size →
+    bytesToList (encodeArrayBytesLoop xs rem i buf) = bytesToList buf ++ encodeFieldsList (encodeRepeatedField1 (xs.toList.drop i))
+  | 0, i, buf, h => by
+      rw [encodeArrayBytesLoop, List.drop_eq_nil_of_le (show xs.toList.length ≤ i by simpa using (by omega : xs.size ≤ i)), encodeRepeatedField1, List.map_nil, encodeFieldsList, List.append_nil]
+  | rem + 1, i, buf, h => by
+      unfold encodeArrayBytesLoop; rw [dite_eq_left (by omega)]; dsimp only
+      have hdrop : xs.toList.drop i = xs[i] :: xs.toList.drop (i + 1) := by
+        rw [List.drop_eq_getElem_cons (by simpa using (by omega : i < xs.size))]; rfl
+      rw [encodeArrayBytesLoop_toList xs rem (i + 1) _ (by omega), hdrop]
+      change bytesToList (writePayload (buf.push (UInt8.ofNat (8 + (ToProto.toProtoVal xs[i]).wireType))) (ToProto.toProtoVal xs[i])) ++
+          encodeFieldsList (encodeRepeatedField1 (xs.toList.drop (i + 1))) =
+        bytesToList buf ++ (encodeFieldList 1 (ToProto.toProtoVal xs[i]) ++ encodeFieldsList (encodeRepeatedField1 (xs.toList.drop (i + 1))))
+      rw [encodeFieldList, Nat.one_mul, tag1_varint, writePayload_toList, bytesToList_push]
+      simp [List.append_assoc]
+
+private theorem encodeArrayBytes_toList [ToProto α] (xs : Array α) :
+    bytesToList (encodeArrayBytes xs) = encodeFieldsList (encodeRepeatedField1 xs.toList) := by
+  unfold encodeArrayBytes; rw [encodeArrayBytesLoop_toList xs xs.size 0 _ (Nat.add_zero _), show bytesToList (ByteArray.emptyWithCapacity (xs.size * 4)) = [] from rfl, List.nil_append, List.drop_zero]
+
+private theorem decodeArrayBytesLoop_enc [LawfulProto α] (buf : ByteArray) (limit : Nat) (hlim : limit ≤ buf.size) :
+    ∀ (ys : List α) (fuel pos : Nat) (out : Array α),
+      pos ≤ limit → (encodeFieldsList (encodeRepeatedField1 ys)).length ≤ fuel →
+      sliceList buf pos limit = encodeFieldsList (encodeRepeatedField1 ys) →
+      decodeArrayBytesLoop fuel buf pos limit out = .ok (out ++ ys.toArray)
+  | [], fuel, pos, out, hp, _, hsl => by
+      have heq : pos = limit := match Nat.lt_or_eq_of_le hp with
+        | .inr h => h
+        | .inl hlt => by rw [sliceList_cons ⟨hlt, hlim⟩] at hsl; cases hsl
+      subst heq; unfold decodeArrayBytesLoop; simp
+  | x :: rest, 0, pos, out, _, hfuel, _ => by
+      simp [encodeRepeatedField1, encodeFieldsList, encodeFieldList, tag1_varint] at hfuel
+  | x :: rest, fuel' + 1, pos, out, hp, hfuel, hsl => by
+      have hne : pos ≠ limit := by
+        rintro rfl; rw [sliceList_eq_nil (Nat.le_refl _)] at hsl
+        simp [encodeRepeatedField1, encodeFieldsList, encodeFieldList, tag1_varint] at hsl
+      have hrf := readFieldAt_eq_spec buf pos limit hlim
+      rw [hsl, show encodeFieldsList (encodeRepeatedField1 (x :: rest)) =
+          encodeFieldList 1 (ToProto.toProtoVal x) ++ encodeFieldsList (encodeRepeatedField1 rest) from rfl,
+          decodeFieldList_append (Nat.zero_lt_succ 0)] at hrf
+      cases hread : readFieldAt buf pos limit with
+      | error e => rw [hread] at hrf; cases hrf
+      | ok fwp =>
+          rcases fwp with ⟨⟨k, w⟩, pos'⟩
+          rw [hread] at hrf; simp only [Except.map, Except.ok.injEq, Prod.mk.injEq] at hrf
+          rcases hrf with ⟨⟨rfl, rfl⟩, hsl'⟩
+          have hp' : pos' ≤ limit := (cursor_strictly_advances buf pos limit hread).2
+          have hflen : (encodeFieldsList (encodeRepeatedField1 rest)).length ≤ fuel' := by
+            rw [show encodeFieldsList (encodeRepeatedField1 (x :: rest)) =
+                encodeFieldList 1 (ToProto.toProtoVal x) ++ encodeFieldsList (encodeRepeatedField1 rest) from rfl,
+                encodeFieldList, Nat.one_mul, tag1_varint] at hfuel
+            simp only [List.length_append, List.length_cons, List.length_nil] at hfuel; omega
+          unfold decodeArrayBytesLoop
+          rw [ite_eq_right (by simp [hne])]; dsimp only
+          rw [hread]; simp only [beq_self_eq_true, ↓reduceIte, LawfulProto.fromProtoVal_toProtoVal]
+          rw [decodeArrayBytesLoop_enc buf limit hlim rest fuel' pos' (out.push x) hp' hflen hsl']
+          congr 1; apply Array.ext'; simp
+
+instance [ToProto α] : ToProto (Array α) where
+  toProtoVal xs := .bytes (encodeArrayBytes xs)
+  toProtoMsg xs := encodeArrayFields xs
+instance [FromProto α] : FromProto (Array α) where
+  fromProtoVal | .bytes b => decodeArrayBytes b | _ => .error "protobuf: expected embedded message bytes"
+  fromProtoMsg fs := decodeArrayFields fs
+instance [LawfulProto α] : LawfulProto (Array α) where
+  msg_tags_pos xs kw h := by change kw ∈ encodeArrayFields xs at h; rw [encodeArrayFields_eq] at h; rcases List.mem_map.1 h with ⟨_, _, rfl⟩; exact Nat.zero_lt_succ _
+  fromProtoMsg_toProtoMsg xs := by
+    change decodeArrayFields (encodeArrayFields xs) = .ok xs
+    rw [encodeArrayFields_eq, decodeArrayFields, decodeArrayFieldsLoop_enc]; simp
+  fromProtoVal_toProtoVal xs := by
+    change decodeArrayBytes (encodeArrayBytes xs) = .ok xs
+    unfold decodeArrayBytes
+    have hsz : (encodeFieldsList (encodeRepeatedField1 xs.toList)).length ≤ (encodeArrayBytes xs).size := by
+      rw [← encodeArrayBytes_toList]; exact Nat.le_refl _
+    have hsl : sliceList (encodeArrayBytes xs) 0 (encodeArrayBytes xs).size = encodeFieldsList (encodeRepeatedField1 xs.toList) := by
+      rw [sliceList_full, encodeArrayBytes_toList]
+    rw [decodeArrayBytesLoop_enc _ _ (Nat.le_refl _) xs.toList _ 0 _ (Nat.zero_le _) hsz hsl]
+    congr 1; apply Array.ext'; simp
 end
 
 private def parseUrlWire (pfx s : String) : Except String Url := (Url.parse? s).elim (.error s!"{pfx}unsafe URL `{s}`") .ok

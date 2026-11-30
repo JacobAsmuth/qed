@@ -852,4 +852,108 @@ bad_srv "`Time.nowMs` is a server effect and cannot be used inside an `atomic:` 
 bad_srv "`Uuid.v4` is a server effect and cannot be used inside a pure lambda" BadLocalInLambda : rpc f(xs: String[]) -> Uuid[]: return xs.map(_ => Uuid.v4())
 bad_srv "unhandled fallible expression" BadUnhandledLocalFallible : rpc f(u: String) -> String: let _t = Qed.Server.mintBearerToken(u, 60); return "ok"
 bad_srv "async service method `BillingSvc.openCheckout` requires `await`" BadMissingAwaitAsyncSvc : use billing : BillingSvc || rpc f(req: StripeCheckoutReq) -> Json!: return billing.openCheckout(req)?
+
+/-! ## Codec Fast-Path Regression Tests (JSON, Base64/Base64Url, Proto) -/
+
+private def eqEx [BEq α] : Except String α → Except String α → Bool
+  | .ok a, .ok b => a == b | .error e1, .error e2 => e1 == e2 | _, _ => false
+
+private def jsonValidCases : List (String × Json) :=
+  [ ("null", .null), ("true", .bool true), ("false", .bool false),
+    ("0", .num ⟨0, 0⟩), ("-0", .num ⟨0, 0⟩), ("-42", .num ⟨-42, 0⟩),
+    ("123456789", .num ⟨123456789, 0⟩), ("0.005", .num ⟨5, -3⟩),
+    ("1.2e-3", .num ⟨12, -4⟩), ("1E+2", .num ⟨1, 2⟩),
+    ("\"plain\"", .str "plain"), ("\"café 🚀\"", .str "café 🚀"),
+    ("\"a\\\"b\\\\c\\/d\\ne\\rf\\tg\"", .str "a\"b\\c/d\ne\rf\tg"),
+    ("\"\\b\\f\\u0041\\u03b1\\u0008\"", .str (String.ofList [Char.ofNat 8, Char.ofNat 12, 'A', 'α', Char.ofNat 8])),
+    ("\"café\\n🚀\"", .str "café\n🚀"),
+    ("[]", .arr []), ("{}", .obj []),
+    (" [ 1 , true , false , null , \"x\" ] ", .arr [.num ⟨1, 0⟩, .bool true, .bool false, .null, .str "x"]),
+    ("{\"a\":[1,2],\"b\":{\"c\":null}}", .obj [("a", .arr [.num ⟨1, 0⟩, .num ⟨2, 0⟩]), ("b", .obj [("c", .null)])]) ]
+
+private def jsonInvalidCases : List String :=
+  [ "", "   ", "1 2", "true x", "[1,]", "{1:2}", "\"unterminated", "\"\\x\"",
+    "\"\\u12\"", "\"\\u123z\"", "nul", "tru", "fals", "-", ".5", "{\"a\":1" ]
+
+private def jsonRenderCases : List Json :=
+  [ .null, .bool true, .bool false, .num ⟨0, 0⟩, .num ⟨9, 0⟩, .num ⟨42, 0⟩,
+    .num ⟨123456789, 0⟩, .num ⟨-987654321, 0⟩, .num ⟨12, -3⟩,
+    .str "", .str "hello café 🚀",
+    .str (String.ofList ['"', '\\', '\n', '\r', '\t', Char.ofNat 0, Char.ofNat 7, Char.ofNat 0x1f, 'z']),
+    .arr [.num ⟨1, 0⟩, .str "a\"b", .obj [("k", .bool false)]] ]
+
+private def b64Cases : List (List UInt8 × String × String) :=
+  [ ([], "", ""),
+    ([0x66], "Zg==", "Zg"),
+    ([0x66, 0x6f], "Zm8=", "Zm8"),
+    ([0x66, 0x6f, 0x6f], "Zm9v", "Zm9v"),
+    ([0x66, 0x6f, 0x6f, 0x62], "Zm9vYg==", "Zm9vYg"),
+    ([0x66, 0x6f, 0x6f, 0x62, 0x61], "Zm9vYmE=", "Zm9vYmE"),
+    ([0x66, 0x6f, 0x6f, 0x62, 0x61, 0x72], "Zm9vYmFy", "Zm9vYmFy"),
+    ([0x00, 0xfb, 0xff, 0xfe, 0x80, 0x3f], "APv//oA/", "APv__oA_"),
+    ([0xfb, 0xff], "+/8=", "-_8") ]
+
+private def b64BadStd : List String := ["A", "AAAAA", "AB==", "ABC=", "AB$C", "-_==", "éabc", "Zg=a"]
+private def b64BadUrl : List String := ["A", "AAAAA", "AB==", "ABC=", "AB$C", "++//", "éabc", "Zg=a"]
+
+private def protoHexCases : List (List UInt8 × String) :=
+  [ ([], ""), ([0x00, 0x0f, 0x10, 0xab, 0xff], "000f10abff") ]
+
+private def protoBadHex : List String := ["a", "abc", "zz", "0g", "éa"]
+
+private def checkJsonCodecs : Bool :=
+  jsonValidCases.all (fun (s, j) => eqEx (Json.parseFast s) (.ok j) && eqEx (Json.parse s) (.ok j)) &&
+  jsonInvalidCases.all (fun s => match Json.parseFast s, Json.parse s with | .error e1, .error e2 => e1 == e2 | _, _ => false) &&
+  (match Json.parseFast "[[[1]]]" 2, Json.parseFast "[[1]]" 2 with | .error "maximum depth exceeded", .ok _ => true | _, _ => false) &&
+  jsonRenderCases.all (fun j => let r := j.renderFast; r == j.render && eqEx (Json.parseFast r) (.ok j))
+
+private def checkBase64Codecs : Bool :=
+  b64Cases.all (fun (bs, std, url) =>
+    let ba := ByteArray.mk bs.toArray
+    let eStd := Base64.encodeFast ba; let eUrl := Base64.encodeUrlFast ba
+    eStd == std && eStd == Base64.encode ba && eUrl == url && eUrl == Base64.encodeUrl ba &&
+    eqEx ((Base64.decodeFast std).map (·.data.toList)) (.ok bs) &&
+    eqEx ((Base64.decodeUrlFast url).map (·.data.toList)) (.ok bs) &&
+    eqEx ((Base64.decodeUrlFast (url ++ (if url.length % 4 == 2 then "==" else if url.length % 4 == 3 then "=" else ""))).map (·.data.toList)) (.ok bs)) &&
+  b64BadStd.all (fun s => match Base64.decodeFast s, Base64.decode s with | .error e1, .error e2 => e1 == e2 | _, _ => false) &&
+  b64BadUrl.all (fun s => match Base64.decodeUrlFast s, Base64.decodeUrl s with | .error e1, .error e2 => e1 == e2 | _, _ => false)
+
+private def checkProtoCodecs : Bool :=
+  protoHexCases.all (fun (bs, hx) =>
+    let ba := ByteArray.mk bs.toArray
+    Proto.encodeHexFast ba == hx && Proto.encodeHex ba == hx &&
+    eqEx ((Proto.decodeHexFast hx).map (·.data.toList)) (.ok bs) &&
+    eqEx ((Proto.decodeHexFast hx.toUpper).map (·.data.toList)) (.ok bs)) &&
+  protoBadHex.all (fun s => match Proto.decodeHexFast s, Proto.decodeHex s with | .error e1, .error e2 => e1 == e2 | _, _ => false) &&
+  (let arrs : List (Array Nat) := [#[], #[42], #[0, 1, 127, 128, 300, 100000]]
+   arrs.all fun xs =>
+     eqEx (Proto.decode (Proto.encode xs)) (.ok xs) &&
+     eqEx (FromProto.fromProtoVal (ToProto.toProtoVal xs)) (.ok xs) &&
+     eqEx (Proto.decode (Proto.encode xs.toList)) (.ok xs.toList)) &&
+  (let nested : Array (Array Nat) := #[#[], #[1, 2], #[300]]
+   eqEx (Proto.decode (Proto.encode nested)) (.ok nested) &&
+   eqEx (FromProto.fromProtoVal (ToProto.toProtoVal nested)) (.ok nested)) &&
+  (let strs : Array String := #["", "hello", "café"]
+   eqEx (Proto.decode (Proto.encode strs)) (.ok strs) &&
+   eqEx (FromProto.fromProtoVal (ToProto.toProtoVal strs)) (.ok strs)) &&
+  (let withUnknown := Proto.encodeFieldsFast [(99, .varint 7), (1, .varint 42), (98, .fixed64 123), (97, .bytes (ByteArray.mk #[1, 2])), (96, .fixed32 9), (1, .varint 99)]
+   eqEx (Proto.decode (α := Array Nat) withUnknown) (.ok #[42, 99]))
+
+check_decls [Qed.parse_eq_parseFast, Qed.Json.render_eq_renderFast,
+  Qed.Base64.encode_eq_fast, Qed.Base64.encodeUrl_eq_fast, Qed.Base64.decode_eq_fast, Qed.Base64.decodeUrl_eq_fast,
+  Qed.Proto.encodeHex_eq_fast, Qed.Proto.decodeHex_eq_fast, Qed.Proto.encodeFieldsSpec_eq_fast, Qed.Proto.decodeFieldsSpec_eq_fast]
+
+service CodecFastChecksSvc:
+  fn runJson() -> Bool: return checkJsonCodecs
+  fn runBase64() -> Bool: return checkBase64Codecs
+  fn runProto() -> Bool: return checkProtoCodecs
+  example jsonFastCodecs:
+    call runJson()
+    expect result == true
+  example base64FastCodecs:
+    call runBase64()
+    expect result == true
+  example protoFastCodecs:
+    call runProto()
+    expect result == true
 end ServerChecks

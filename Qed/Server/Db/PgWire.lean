@@ -1,6 +1,5 @@
 import Std.Data.HashMap.Basic
 import Std.Sync.Mutex
-import Std.Sync.SharedMutex
 import Qed.Server.Core
 import Qed.Server.Db.Core
 import Qed.Server.Net
@@ -16,28 +15,34 @@ abbrev readU16BE := Net.readU16BE
 abbrev readU32BE := Net.readU32BE
 
 @[inline] private def u16BEAt (ba : ByteArray) (off : Nat) (h : off + 2 ≤ ba.size) : Nat :=
-  ((ba[off]'(by omega)).toNat <<< 8) ||| (ba[off + 1]'(by omega)).toNat
+  (((ba[off]'(by omega)).toUInt32 <<< 8) ||| (ba[off + 1]'(by omega)).toUInt32).toNat
 
-@[inline] private def u32BEAt (ba : ByteArray) (off : Nat) (h : off + 4 ≤ ba.size) : Nat :=
-  ((ba[off]'(by omega)).toNat <<< 24) ||| ((ba[off + 1]'(by omega)).toNat <<< 16) |||
-    ((ba[off + 2]'(by omega)).toNat <<< 8) ||| (ba[off + 3]'(by omega)).toNat
+@[inline] private def u32BEAtU32 (ba : ByteArray) (off : Nat) (h : off + 4 ≤ ba.size) : UInt32 :=
+  ((ba[off]'(by omega)).toUInt32 <<< 24) ||| ((ba[off + 1]'(by omega)).toUInt32 <<< 16) |||
+    ((ba[off + 2]'(by omega)).toUInt32 <<< 8) ||| (ba[off + 3]'(by omega)).toUInt32
+
+@[inline] private def pushU16BEU (ba : ByteArray) (v : UInt32) : ByteArray :=
+  (ba.push (v >>> 8).toUInt8).push v.toUInt8
+
+@[inline] private def pushU32BEU (ba : ByteArray) (v : UInt32) : ByteArray :=
+  (((ba.push (v >>> 24).toUInt8).push (v >>> 16).toUInt8).push (v >>> 8).toUInt8).push v.toUInt8
+
+@[inline] private def setU32BEU (ba : ByteArray) (off : Nat) (v : UInt32) : ByteArray :=
+  (((ba.set! off (v >>> 24).toUInt8).set! (off + 1) (v >>> 16).toUInt8).set!
+    (off + 2) (v >>> 8).toUInt8).set! (off + 3) v.toUInt8
 
 @[inline] private def appendBytes (dst src : ByteArray) : ByteArray :=
-  if src.size == 0 then dst else src.copySlice 0 dst dst.size src.size
+  if src.size == 0 then dst else src.copySlice 0 dst dst.size src.size false
 
 @[inline] private def appendStrUtf8 (dst : ByteArray) (s : String) : ByteArray :=
   let n := s.utf8ByteSize
   if n == 0 then dst
-  else if n >= 256 then appendBytes dst s.toUTF8
+  else if n >= 64 then appendBytes dst s.toUTF8
   else
     let rec go (i : Nat) (acc : ByteArray) : Nat → ByteArray
       | 0 => acc
       | rem + 1 => if h : i < s.utf8ByteSize then go (i + 1) (acc.push (s.getUTF8Byte ⟨i⟩ h)) rem else acc
     go 0 dst n
-
-@[inline] private def setU32BE (ba : ByteArray) (off n : Nat) : ByteArray :=
-  (((ba.set! off (UInt8.ofNat ((n >>> 24) &&& 0xFF))).set! (off + 1) (UInt8.ofNat ((n >>> 16) &&& 0xFF))).set!
-    (off + 2) (UInt8.ofNat ((n >>> 8) &&& 0xFF))).set! (off + 3) (UInt8.ofNat (n &&& 0xFF))
 
 def pushI32BE (ba : ByteArray) (i : Int) : ByteArray := pushU32BE ba (if 0 ≤ i then i.toNat else (4294967296 + i).toNat)
 def pushCString (ba : ByteArray) (s : String) : ByteArray := (appendStrUtf8 ba s).push 0
@@ -56,76 +61,86 @@ private def floatToPgStr (b : UInt64) : String :=
   let f := Float.ofBits b
   if f.isNaN then "NaN" else if f.isInf then (if f < 0.0 then "-Infinity" else "Infinity") else toString f
 
-private def natDecLenAux (n acc : Nat) : Nat :=
-  if _ : n < 10 then acc else natDecLenAux (n / 10) (acc + 1)
-termination_by n
+private def u64DecLenAux (n : UInt64) (acc : Nat) : Nat → Nat
+  | 0 => acc | fuel + 1 => if n < 10 then acc else u64DecLenAux (n / 10) (acc + 1) fuel
 
 @[inline] private def natDecLen (n : Nat) : Nat :=
-  if n < 10 then 1 else if n < 100 then 2 else if n < 1000 then 3 else natDecLenAux (n / 1000) 4
+  if n < 10 then 1 else if n < 100 then 2 else if n < 1000 then 3
+  else if n < 18446744073709551615 then u64DecLenAux (UInt64.ofNat n / 1000) 4 20
+  else (toString n).utf8ByteSize
 
-@[inline] private def intDecLen (i : Int) : Nat :=
-  if i < 0 then 1 + natDecLen i.natAbs else natDecLen i.toNat
+@[inline] private def intDecLen (i : Int) : Nat := if i < 0 then 1 + natDecLen i.natAbs else natDecLen i.toNat
 
-private def pushNatAsciiPos (dst : ByteArray) (n : Nat) : ByteArray :=
-  if _ : n < 10 then dst.push (UInt8.ofNat (48 + n))
-  else (pushNatAsciiPos dst (n / 10)).push (UInt8.ofNat (48 + n % 10))
-termination_by n
+private def pushU64Ascii (dst : ByteArray) (n : UInt64) : Nat → ByteArray
+  | 0 => dst | fuel + 1 => if n < 10 then dst.push (48 + n.toUInt8) else (pushU64Ascii dst (n / 10) fuel).push (48 + (n % 10).toUInt8)
+
+@[inline] private def pushNatAsciiPos (dst : ByteArray) (n : Nat) : ByteArray :=
+  if n < 18446744073709551615 then pushU64Ascii dst (UInt64.ofNat n) 20 else appendStrUtf8 dst (toString n)
 
 @[inline] private def pushIntAscii (dst : ByteArray) (i : Int) : ByteArray :=
   if i < 0 then pushNatAsciiPos (dst.push 45) i.natAbs else pushNatAsciiPos dst i.toNat
 
-@[inline] private def hexNibble (v : UInt8) : UInt8 :=
-  if v < 10 then 48 + v else 87 + v
+@[inline] private def hexNibble (v : UInt8) : UInt8 := if v < 10 then 48 + v else 87 + v
 
 private def pushBytesPgHex (dst bs : ByteArray) : ByteArray :=
   let rec go (i : Nat) (acc : ByteArray) : Nat → ByteArray
     | 0 => acc
     | rem + 1 =>
         if h : i < bs.size then
-          let b := bs[i]
-          go (i + 1) ((acc.push (hexNibble (b >>> 4))).push (hexNibble (b &&& 0x0f))) rem
+          let b := bs[i]; go (i + 1) ((acc.push (hexNibble (b >>> 4))).push (hexNibble (b &&& 0x0f))) rem
         else acc
   go 0 ((dst.push 0x5c).push 0x78) bs.size
 
 private def pushCloseStmtInto (dst : ByteArray) (stmtName : String) : ByteArray :=
-  pushCString ((pushU32BE (dst.push 0x43) (stmtName.utf8ByteSize + 6)).push 0x53) stmtName
+  pushCString ((pushU32BEU (dst.push 0x43) (UInt32.ofNat (stmtName.utf8ByteSize + 6))).push 0x53) stmtName
 
 private def pushParseNamedInto (dst : ByteArray) (stmtName sql : String) : ByteArray :=
-  let d := pushCString (pushCString (pushU32BE (dst.push 0x50) (stmtName.utf8ByteSize + sql.utf8ByteSize + 8)) stmtName) sql
+  let d := pushCString (pushCString (pushU32BEU (dst.push 0x50) (UInt32.ofNat (stmtName.utf8ByteSize + sql.utf8ByteSize + 8))) stmtName) sql
   (d.push 0).push 0
 
 private def pushDescribeStmtInto (dst : ByteArray) (stmtName : String) : ByteArray :=
-  pushCString ((pushU32BE (dst.push 0x44) (stmtName.utf8ByteSize + 6)).push 0x53) stmtName
+  pushCString ((pushU32BEU (dst.push 0x44) (UInt32.ofNat (stmtName.utf8ByteSize + 6))).push 0x53) stmtName
+
+@[inline] private def oneParamWireLen : SqlVal → Nat
+  | .null => 4 | .bool _ => 5 | .int v => 4 + intDecLen v
+  | .text s => 4 + s.utf8ByteSize | .bytes bs => 6 + bs.size * 2 | .float _ => 28
+
+private def paramsWireLen (params : Array SqlVal) : Nat :=
+  if h1 : params.size = 1 then oneParamWireLen params[0]
+  else if h2 : params.size = 2 then oneParamWireLen params[0] + oneParamWireLen params[1]
+  else
+    let rec go (i acc : Nat) : Nat → Nat
+      | 0 => acc | rem + 1 => if h : i < params.size then go (i + 1) (acc + oneParamWireLen params[i]) rem else acc
+    go 0 0 params.size
+
+private def pushOneParam (acc : ByteArray) : SqlVal → ByteArray
+  | .null => (((acc.push 0xFF).push 0xFF).push 0xFF).push 0xFF
+  | .bool b => (pushU32BEU acc 1).push (if b then 0x74 else 0x66)
+  | .int v => pushIntAscii (pushU32BEU acc (UInt32.ofNat (intDecLen v))) v
+  | .text s => appendStrUtf8 (pushU32BEU acc (UInt32.ofNat s.utf8ByteSize)) s
+  | .bytes bs => pushBytesPgHex (pushU32BEU acc (UInt32.ofNat (2 + bs.size * 2))) bs
+  | .float b => let t := floatToPgStr b; appendStrUtf8 (pushU32BEU acc (UInt32.ofNat t.utf8ByteSize)) t
+
+private def pushParamsLoop (params : Array SqlVal) (i : Nat) (acc : ByteArray) : Nat → ByteArray
+  | 0 => acc
+  | rem + 1 => if h : i < params.size then pushParamsLoop params (i + 1) (pushOneParam acc params[i]) rem else acc
 
 private def pushBindNamedInto (dst : ByteArray) (stmtName : String) (params : Array SqlVal) : ByteArray :=
   if params.isEmpty then
-    let d := pushCString ((pushU32BE (dst.push 0x42) (stmtName.utf8ByteSize + 12)).push 0) stmtName
+    let d := pushCString ((pushU32BEU (dst.push 0x42) (UInt32.ofNat (stmtName.utf8ByteSize + 12))).push 0) stmtName
     (((((d.push 0).push 0).push 0).push 0).push 0).push 0
   else
     let lenOff := dst.size + 1
-    let d0 := pushU16BE (((pushCString ((pushU32BE (dst.push 0x42) 0).push 0) stmtName).push 0).push 0) params.size
-    let rec go (i : Nat) (acc : ByteArray) : Nat → ByteArray
-      | 0 => acc
-      | rem + 1 =>
-          if h : i < params.size then
-            let acc' := match params[i] with
-              | .null => (((acc.push 0xFF).push 0xFF).push 0xFF).push 0xFF
-              | .bool b => (pushU32BE acc 1).push (if b then 0x74 else 0x66)
-              | .int v => pushIntAscii (pushU32BE acc (intDecLen v)) v
-              | .text s => appendStrUtf8 (pushU32BE acc s.utf8ByteSize) s
-              | .bytes bs => pushBytesPgHex (pushU32BE acc (2 + bs.size * 2)) bs
-              | .float b => let t := floatToPgStr b; appendStrUtf8 (pushU32BE acc t.utf8ByteSize) t
-            go (i + 1) acc' rem
-          else acc
-    let out := ((go 0 d0 params.size).push 0).push 0
-    setU32BE out lenOff (out.size - lenOff)
+    let d0 := pushU16BEU (((pushCString ((pushU32BEU (dst.push 0x42) 0).push 0) stmtName).push 0).push 0) (UInt32.ofNat params.size)
+    let out := ((pushParamsLoop params 0 d0 params.size).push 0).push 0
+    setU32BEU out lenOff (UInt32.ofNat (out.size - lenOff))
 
 private def pushBind3TextsNamedInto (dst : ByteArray) (stmtName a b c : String) : ByteArray :=
   let payloadSz := 20 + stmtName.utf8ByteSize + a.utf8ByteSize + b.utf8ByteSize + c.utf8ByteSize
-  let d := ((((pushCString ((pushU32BE (dst.push 0x42) (payloadSz + 4)).push 0) stmtName).push 0).push 0).push 0).push 3
-  let d := appendStrUtf8 (pushU32BE d a.utf8ByteSize) a
-  let d := appendStrUtf8 (pushU32BE d b.utf8ByteSize) b
-  let d := appendStrUtf8 (pushU32BE d c.utf8ByteSize) c
+  let d := ((((pushCString ((pushU32BEU (dst.push 0x42) (UInt32.ofNat (payloadSz + 4))).push 0) stmtName).push 0).push 0).push 0).push 3
+  let d := appendStrUtf8 (pushU32BEU d (UInt32.ofNat a.utf8ByteSize)) a
+  let d := appendStrUtf8 (pushU32BEU d (UInt32.ofNat b.utf8ByteSize)) b
+  let d := appendStrUtf8 (pushU32BEU d (UInt32.ofNat c.utf8ByteSize)) c
   (d.push 0).push 0
 
 private def describePortalBytes : ByteArray := encodeMsg 0x44 (pushCString (ByteArray.empty.push 0x50) "")
@@ -152,7 +167,7 @@ def encodeSessionPipeline (userId principalTag claimsJson sql : String) (params 
   let out := appendBytes (pushBind3TextsNamedInto (appendBytes out beginAndRlsParseBytes) "" userId principalTag claimsJson) executePortalBytes
   appendBytes (appendBytes (pushBindNamedInto (pushParseNamedInto out "" sql) "" params) describeExecuteBytes) tailBytes
 
-/-! ### Per-Connection Prepared Statement Cache -/
+/-! ### Per-Connection Prepared Statement Cache & Pre-Encoded Wire Templates -/
 
 private def pgStmtCacheMax : Nat := 64
 private def pgStmtMaxSqlBytes : Nat := 4096
@@ -162,91 +177,117 @@ private def rlsInitParsesBytes : ByteArray :=
   pushParseNamedInto (pushParseNamedInto (pushParseNamedInto ByteArray.empty "q_b" "BEGIN") "q_r" rlsSetConfigSql) "q_c" "COMMIT"
 private def beginBindExecBytes : ByteArray := appendBytes (pushBindNamedInto ByteArray.empty "q_b" #[]) executePortalBytes
 private def commitBindExecSyncBytes : ByteArray := appendBytes (appendBytes (pushBindNamedInto ByteArray.empty "q_c" #[]) executePortalBytes) syncBytes
+/-- Pre-encoded `Bind(q_b) + Exec(q_b) + Bind(q_r) header` up to first param length (patch 4-byte Bind len at `beginQrLenOff`). -/
+private def beginQrLenOff : Nat := beginBindExecBytes.size + 1
+private def beginAndQrBindHeadBytes : ByteArray :=
+  ((((pushCString ((pushU32BEU (beginBindExecBytes.push 0x42) 0).push 0) "q_r").push 0).push 0).push 0).push 3
+/-- Pre-encoded `resultFmt=0 + Exec("")`. -/
+private def bindTrailExecBytes : ByteArray := appendBytes (ByteArray.mk #[0, 0]) executePortalBytes
+/-- Pre-encoded `claims="{}" + resultFmt=0 + Exec("")` for the common empty-claims RLS case. -/
+private def rlsEmptyClaimsExecBytes : ByteArray := appendBytes (ByteArray.mk #[0, 0, 0, 2, 0x7b, 0x7d, 0, 0]) executePortalBytes
+/-- Pre-encoded `resultFmt=0 + Exec("") + Sync` and `resultFmt=0 + Exec("") + Bind(q_c) + Exec(q_c) + Sync`. -/
+private def bindTrailExecSyncBytes : ByteArray := appendBytes bindTrailExecBytes syncBytes
+private def bindTrailExecCommitSyncBytes : ByteArray := appendBytes bindTrailExecBytes commitBindExecSyncBytes
+private def execSyncExtraLen : Nat := executePortalBytes.size + syncBytes.size
+private def execCommitSyncExtraLen : Nat := executePortalBytes.size + commitBindExecSyncBytes.size
+private def pgStmtBindHeads : Array ByteArray :=
+  pgStmtNames.map fun nm => ((pushCString ((pushU32BEU (ByteArray.empty.push 0x42) 0).push 0) nm).push 0).push 0
+private def pgStmtBind1Heads : Array ByteArray := pgStmtBindHeads.map fun h => (h.push 0).push 1
+private def pgStmtBind2Heads : Array ByteArray := pgStmtBindHeads.map fun h => (h.push 0).push 2
+private def pgStmtZeroSync : Array ByteArray :=
+  pgStmtNames.map fun nm => appendBytes (appendBytes (pushBindNamedInto ByteArray.empty nm #[]) executePortalBytes) syncBytes
+private def pgStmtZeroCommitSync : Array ByteArray :=
+  pgStmtNames.map fun nm => appendBytes (appendBytes (pushBindNamedInto ByteArray.empty nm #[]) executePortalBytes) commitBindExecSyncBytes
 
-private structure PgStmtEntry where
-  sql  : String
-  name : String
-  oids : Array Nat
-
-structure PgStmtCache where
-  rlsReady  : Bool := false
-  nextEvict : Nat := 0
-  entries   : Array PgStmtEntry := #[]
-
-private structure StmtPlan where
-  initRls      : Bool
-  sql          : String
-  stmtName     : String
-  slot         : Nat
-  needClose    : Bool
-  needParse    : Bool
-  needDescribe : Bool
-  initOids     : Array Nat
+private structure PgStmtEntry where (sql name : String) (slot : Nat) (colKinds : ByteArray)
+structure PgStmtCache where (rlsReady : Bool := false) (nextEvict : Nat := 0) (entries : Array PgStmtEntry := #[])
+private structure StmtMiss where (initRls : Bool) (sql stmtName : String) (slot : Nat) (needClose needParse needDescribe : Bool)
 
 private def sqlMayReturnRows (sql : String) : Bool :=
   !((sql.startsWith "INSERT " || sql.startsWith "UPDATE " || sql.startsWith "DELETE ") &&
     !Qed.Str.containsBytes sql "RETURNING" && !Qed.Str.containsBytes sql "returning" && !Qed.Str.containsBytes sql "Returning")
 
+@[inline, specialize] private def findArrIdx0 {α : Type} (arr : Array α) (p : α → Bool) : Option Nat :=
+  if h0 : 0 < arr.size then
+    if p arr[0] then some 0
+    else
+      let rec go (i : Nat) : Nat → Option Nat
+        | 0 => none | rem + 1 => if h : i < arr.size then if p arr[i] then some i else go (i + 1) rem else none
+      go 1 (arr.size - 1)
+  else none
+
 private def findStmtEntry (entries : Array PgStmtEntry) (sql : String) : Option PgStmtEntry :=
-  let rec go (i : Nat) : Nat → Option PgStmtEntry
-    | 0 => none
-    | rem + 1 =>
-        if h : i < entries.size then
-          let e := entries[i]
-          if e.sql == sql then some e else go (i + 1) rem
-        else none
-  go 0 entries.size
+  (findArrIdx0 entries (·.sql == sql)).bind (entries[·]?)
 
-private def planStmt (cache : PgStmtCache) (sql : String) (withSession : Bool) : StmtPlan :=
-  let initRls := withSession && !cache.rlsReady
+@[inline] private def pushFastBindExecTail (dst : ByteArray) (slot : Nat) (params : Array SqlVal) (withCommit : Bool) : ByteArray :=
+  if params.isEmpty then
+    appendBytes dst (if withCommit then pgStmtZeroCommitSync.getD slot ByteArray.empty else pgStmtZeroSync.getD slot ByteArray.empty)
+  else
+    let lenOff := dst.size + 1
+    let d1 :=
+      if h1 : params.size = 1 then pushOneParam (appendBytes dst (pgStmtBind1Heads.getD slot ByteArray.empty)) params[0]
+      else if h2 : params.size = 2 then pushOneParam (pushOneParam (appendBytes dst (pgStmtBind2Heads.getD slot ByteArray.empty)) params[0]) params[1]
+      else pushParamsLoop params 0 (pushU16BEU (appendBytes dst (pgStmtBindHeads.getD slot ByteArray.empty)) (UInt32.ofNat params.size)) params.size
+    let out := appendBytes d1 (if withCommit then bindTrailExecCommitSyncBytes else bindTrailExecSyncBytes)
+    setU32BEU out lenOff (UInt32.ofNat (out.size - lenOff - if withCommit then execCommitSyncExtraLen else execSyncExtraLen))
+
+@[noinline] private def mkMissPlan (cache : PgStmtCache) (sql : String) (initRls : Bool) : StmtMiss :=
+  let needDescribe := sqlMayReturnRows sql
+  if sql.utf8ByteSize == 0 || sql.utf8ByteSize > pgStmtMaxSqlBytes then
+    { initRls, sql, stmtName := "", slot := 0, needClose := false, needParse := true, needDescribe }
+  else if cache.entries.size < pgStmtCacheMax then
+    let slot := cache.entries.size; { initRls, sql, stmtName := pgStmtNames.getD slot "", slot, needClose := false, needParse := true, needDescribe }
+  else
+    let slot := cache.nextEvict % pgStmtCacheMax; { initRls, sql, stmtName := pgStmtNames.getD slot "", slot, needClose := true, needParse := true, needDescribe }
+
+@[noinline] private def pushMissStepAndTail (dst : ByteArray) (m : StmtMiss) (params : Array SqlVal) (withCommit : Bool) : ByteArray :=
+  let d := if m.needClose then pushCloseStmtInto dst m.stmtName else dst
+  let d := if m.needParse then pushParseNamedInto d m.stmtName m.sql else d
+  let d := if m.needDescribe then pushDescribeStmtInto d m.stmtName else d
+  appendBytes (appendBytes (pushBindNamedInto d m.stmtName params) executePortalBytes) (if withCommit then commitBindExecSyncBytes else syncBytes)
+
+@[inline] private def pushRlsHeader (dst : ByteArray) (initRls : Bool) (userId principalTag claimsJson : String) (uSz pSz cSz : Nat) : ByteArray :=
+  let d := if initRls then appendBytes dst rlsInitParsesBytes else dst
+  let qrLenOff := d.size + beginQrLenOff
+  let d := setU32BEU (appendBytes d beginAndQrBindHeadBytes) qrLenOff (UInt32.ofNat (27 + uSz + pSz + cSz))
+  let d := appendStrUtf8 (pushU32BEU d (UInt32.ofNat uSz)) userId
+  let d := appendStrUtf8 (pushU32BEU d (UInt32.ofNat pSz)) principalTag
+  if claimsJson == "{}" then appendBytes d rlsEmptyClaimsExecBytes
+  else appendBytes (appendStrUtf8 (pushU32BEU d (UInt32.ofNat cSz)) claimsJson) bindTrailExecBytes
+
+private def encodeCachedExtStep (cache : PgStmtCache) (sql : String) (params : Array SqlVal) : ByteArray × ByteArray × Option StmtMiss :=
+  let pLen := paramsWireLen params
   match findStmtEntry cache.entries sql with
-  | some e =>
-      { initRls, sql, stmtName := e.name, slot := 0, needClose := false, needParse := false, needDescribe := false, initOids := e.oids }
+  | some e => (pushFastBindExecTail (ByteArray.emptyWithCapacity (20 + pLen + execSyncExtraLen)) e.slot params false, e.colKinds, none)
   | none =>
-      let needDescribe := sqlMayReturnRows sql
-      if sql.utf8ByteSize == 0 || sql.utf8ByteSize > pgStmtMaxSqlBytes then
-        { initRls, sql, stmtName := "", slot := 0, needClose := false, needParse := true, needDescribe, initOids := #[] }
-      else if cache.entries.size < pgStmtCacheMax then
-        let slot := cache.entries.size
-        { initRls, sql, stmtName := pgStmtNames.getD slot "", slot, needClose := false, needParse := true, needDescribe, initOids := #[] }
-      else
-        let slot := cache.nextEvict % pgStmtCacheMax
-        { initRls, sql, stmtName := pgStmtNames.getD slot "", slot, needClose := true, needParse := true, needDescribe, initOids := #[] }
-
-private def pushPlannedStepInto (dst : ByteArray) (plan : StmtPlan) (params : Array SqlVal) : ByteArray :=
-  let d := if plan.needClose then pushCloseStmtInto dst plan.stmtName else dst
-  let d := if plan.needParse then pushParseNamedInto d plan.stmtName plan.sql else d
-  let d := if plan.needDescribe then pushDescribeStmtInto d plan.stmtName else d
-  appendBytes (pushBindNamedInto d plan.stmtName params) executePortalBytes
-
-private def encodeCachedExtStep (cache : PgStmtCache) (sql : String) (params : Array SqlVal) : ByteArray × StmtPlan :=
-  let plan := planStmt cache sql false
-  let cap := (if plan.needParse then sql.utf8ByteSize + 36 else 24) + params.size * 24 + executePortalBytes.size + syncBytes.size
-  (appendBytes (pushPlannedStepInto (ByteArray.emptyWithCapacity cap) plan params) syncBytes, plan)
+      let m := mkMissPlan cache sql false
+      (pushMissStepAndTail (ByteArray.emptyWithCapacity (sql.utf8ByteSize + 40 + pLen + execSyncExtraLen)) m params false, ByteArray.empty, some m)
 
 private def encodeCachedSessionPipeline (cache : PgStmtCache) (userId principalTag claimsJson sql : String)
-    (params : Array SqlVal) (withCommit : Bool) : ByteArray × StmtPlan :=
-  let plan := planStmt cache sql true
-  let tailBytes := if withCommit then commitBindExecSyncBytes else syncBytes
-  let cap := (if plan.initRls then rlsInitParsesBytes.size else 0) + beginBindExecBytes.size +
-    28 + userId.utf8ByteSize + principalTag.utf8ByteSize + claimsJson.utf8ByteSize + executePortalBytes.size +
-    (if plan.needParse then sql.utf8ByteSize + 36 else 24) + params.size * 24 + executePortalBytes.size + tailBytes.size
-  let d := ByteArray.emptyWithCapacity cap
-  let d := if plan.initRls then appendBytes d rlsInitParsesBytes else d
-  let d := appendBytes d beginBindExecBytes
-  let d := appendBytes (pushBind3TextsNamedInto d "q_r" userId principalTag claimsJson) executePortalBytes
-  (appendBytes (pushPlannedStepInto d plan params) tailBytes, plan)
+    (params : Array SqlVal) (withCommit : Bool) : ByteArray × ByteArray × Option StmtMiss :=
+  let initRls := !cache.rlsReady
+  let uSz := userId.utf8ByteSize; let pSz := principalTag.utf8ByteSize; let cSz := claimsJson.utf8ByteSize
+  let rlsHeadSz := (if initRls then rlsInitParsesBytes.size else 0) + beginAndQrBindHeadBytes.size + uSz + pSz + cSz + 24
+  let tailExtra := if withCommit then execCommitSyncExtraLen else execSyncExtraLen
+  let pLen := paramsWireLen params
+  match findStmtEntry cache.entries sql with
+  | some e =>
+      let d := pushRlsHeader (ByteArray.emptyWithCapacity (rlsHeadSz + 20 + pLen + tailExtra)) initRls userId principalTag claimsJson uSz pSz cSz
+      let miss? := if initRls then some { initRls := true, sql, stmtName := e.name, slot := e.slot, needClose := false, needParse := false, needDescribe := false } else none
+      (pushFastBindExecTail d e.slot params withCommit, e.colKinds, miss?)
+  | none =>
+      let m := mkMissPlan cache sql initRls
+      let d := pushRlsHeader (ByteArray.emptyWithCapacity (rlsHeadSz + sql.utf8ByteSize + 40 + pLen + tailExtra)) initRls userId principalTag claimsJson uSz pSz cSz
+      (pushMissStepAndTail d m params withCommit, ByteArray.empty, some m)
 
-/-! ### Backend Message Framing & Decoding -/
+/-! ### Backend Message Framing & Fast Column-Kind Decoding -/
 
-structure PgFrame where
-  tag     : UInt8
-  payload : ByteArray
+structure PgFrame where (tag : UInt8) (payload : ByteArray)
 inductive DecodeFrameRes where | needMore | frame (f : PgFrame) (nextOff : Nat) | err (msg : String)
 
 def decodeFrame (buf : ByteArray) (off : Nat) : DecodeFrameRes :=
   if h : off + 5 ≤ buf.size then
-    let len := u32BEAt buf (off + 1) (by omega)
+    let len := (u32BEAtU32 buf (off + 1) (by omega)).toNat
     if len < 4 then .err s!"invalid postgres frame length {len}"
     else if len > 64 * 1024 * 1024 then .err s!"postgres frame too large ({len} bytes)"
     else if off + 1 + len ≤ buf.size then .frame { tag := buf[off]'(by omega), payload := buf.extract (off + 5) (off + 1 + len) } (off + 1 + len)
@@ -257,17 +298,12 @@ private def findZeroByteInRange (ba : ByteArray) (i hi : Nat) : Nat :=
   let lim := min hi ba.size
   let rec go (k : Nat) : Nat → Nat
     | 0 => lim
-    | rem + 1 =>
-        if h : k < lim then
-          if ba[k]'(Nat.lt_of_lt_of_le h (Nat.min_le_right _ _)) == 0 then k else go (k + 1) rem
-        else lim
+    | rem + 1 => if h : k < lim then if ba[k]'(Nat.lt_of_lt_of_le h (Nat.min_le_right _ _)) == 0 then k else go (k + 1) rem else lim
   go i (lim - i)
 
 def parseErrorResponse (payload : ByteArray) : String :=
-  let finish (msg? sqlstate? : Option String) : String :=
-    match sqlstate?, msg? with
-    | some c, some m => s!"[{c}] {m}" | none, some m => m
-    | some c, none => s!"postgres error [{c}]" | none, none => "postgres error"
+  let finish (msg? sqlstate? : Option String) : String := match sqlstate?, msg? with
+    | some c, some m => s!"[{c}] {m}" | none, some m => m | some c, none => s!"postgres error [{c}]" | none, none => "postgres error"
   let rec go (off : Nat) (msg? sqlstate? : Option String) : Nat → String
     | 0 => finish msg? sqlstate?
     | fuel + 1 => if h : off < payload.size then
@@ -281,51 +317,58 @@ def parseErrorResponse (payload : ByteArray) : String :=
       else finish msg? sqlstate?
   go 0 none none (payload.size + 1)
 
-private def parseRowDescriptionSlice (buf : ByteArray) (pStart pEnd : Nat) : Array Nat :=
+/-- Compact column type code stored per prepared statement (`0=text, 1=int, 2=bool, 3=bytes, 4=float`). -/
+@[inline] private def oidToColKind (oid : UInt32) : UInt8 :=
+  if oid == 25 then 0
+  else if oid == 20 || oid == 23 || oid == 21 then 1
+  else if oid == 16 then 2
+  else if oid == 17 then 3
+  else if oid == 700 || oid == 701 then 4
+  else 0
+
+private def parseRowDescriptionSlice (buf : ByteArray) (pStart pEnd : Nat) : ByteArray :=
   let lim := min pEnd buf.size
   if h2 : pStart + 2 ≤ lim then
     let numCols := u16BEAt buf pStart (by omega)
-    let rec go (off : Nat) (acc : Array Nat) : Nat → Array Nat
+    let rec go (off : Nat) (acc : ByteArray) : Nat → ByteArray
       | 0 => acc
       | n + 1 =>
           if off >= lim then acc
           else
             let afterName := min (findZeroByteInRange buf off lim + 1) lim
-            let oid := if h10 : afterName + 10 ≤ lim then u32BEAt buf (afterName + 6) (by omega) else 25
-            go (afterName + 18) (acc.push oid) n
-    go (pStart + 2) (Array.mkEmpty (min numCols ((lim - pStart) / 19))) numCols
-  else #[]
+            let kind : UInt8 := if h10 : afterName + 10 ≤ lim then oidToColKind (u32BEAtU32 buf (afterName + 6) (by omega)) else 0
+            go (afterName + 18) (acc.push kind) n
+    go (pStart + 2) (ByteArray.emptyWithCapacity (min numCols ((lim - pStart) / 19))) numCols
+  else ByteArray.empty
 
-private def decodePgCellSlow (oid : Nat) (raw : ByteArray) : Except String SqlVal :=
+private def decodePgCellSlow (kind : UInt8) (raw : ByteArray) : Except String SqlVal :=
   match String.fromUTF8? raw with
   | none => .ok (.bytes raw)
   | some s =>
-      if oid == 16 then .ok (.bool (s == "t" || s == "true" || s == "1"))
-      else if oid == 20 || oid == 21 || oid == 23 then (s.toInt?).elim (.error s!"postgres invalid int cell: {s}") (.ok ∘ .int)
-      else if oid == 700 || oid == 701 then
+      if kind == 2 then .ok (.bool (s == "t" || s == "true" || s == "1"))
+      else if kind == 1 then (s.toInt?).elim (.error s!"postgres invalid int cell: {s}") (.ok ∘ .int)
+      else if kind == 4 then
         let sl := s.toLower
         if sl == "nan" then .ok (.float 0x7ff8000000000000)
         else if sl == "infinity" || sl == "+infinity" || sl == "inf" || sl == "+inf" then .ok (.float 0x7ff0000000000000)
         else if sl == "-infinity" || sl == "-inf" then .ok (.float 0xfff0000000000000)
         else (Qed.Str.parseFloat? s).elim (.error s!"postgres invalid float cell: {s}") (.ok ∘ SqlVal.ofFloat)
-      else if oid == 17 then if s.startsWith "\\x" then (decodeSqlHex s).map .bytes else .ok (.bytes raw)
+      else if kind == 3 then if s.startsWith "\\x" then (decodeSqlHex s).map .bytes else .ok (.bytes raw)
       else .ok (.text s)
 
-/-- Unboxed ASCII unsigned integer parser returning `0` on invalid input and `val + 1` on success. -/
-private def parseUIntAsciiPlus1 (buf : ByteArray) (i e acc : Nat) (he : e ≤ buf.size) : Nat → Nat
-  | 0 => acc + 1
+/-- Unboxed `UInt64` ASCII decimal parser for `≤ 18` digits; returns `0xFFFFFFFFFFFFFFFF` on non-digit. -/
+private def parseUInt64Ascii (buf : ByteArray) (i e : Nat) (acc : UInt64) (he : e ≤ buf.size) : Nat → UInt64
+  | 0 => acc
   | rem + 1 =>
       if h : i < e then
         let b := buf[i]'(Nat.lt_of_lt_of_le h he)
-        if 48 ≤ b && b ≤ 57 then parseUIntAsciiPlus1 buf (i + 1) e (acc * 10 + (b - 48).toNat) he rem
-        else 0
-      else acc + 1
+        if 48 ≤ b && b ≤ 57 then parseUInt64Ascii buf (i + 1) e (acc * 10 + (b - 48).toUInt64) he rem
+        else 0xFFFFFFFFFFFFFFFF
+      else acc
 
 @[inline] private def hexValByte (b : UInt8) : Option UInt8 :=
-  if 48 ≤ b && b ≤ 57 then some (b - 48)
-  else if 97 ≤ b && b ≤ 102 then some (b - 87)
-  else if 65 ≤ b && b ≤ 70 then some (b - 55)
-  else none
+  if 48 ≤ b && b ≤ 57 then some (b - 48) else if 97 ≤ b && b ≤ 102 then some (b - 87)
+  else if 65 ≤ b && b ≤ 70 then some (b - 55) else none
 
 private def decodeHexSlice (buf : ByteArray) (s e : Nat) (he : e ≤ buf.size) : Option ByteArray :=
   let len := e - s
@@ -344,48 +387,78 @@ private def decodeHexSlice (buf : ByteArray) (s e : Nat) (he : e ≤ buf.size) :
 @[inline] private def decodeTextSlice (buf : ByteArray) (s rawLen : Nat) : SqlVal :=
   if rawLen == 0 then .text ""
   else
-    let raw := buf.copySlice s (ByteArray.emptyWithCapacity (rawLen + 1)) 0 rawLen
+    let raw := buf.copySlice s (ByteArray.emptyWithCapacity (rawLen + 1)) 0 rawLen false
     match String.fromUTF8? raw with | some str => .text str | none => .bytes raw
 
-private def parseDataRowSlice (oids : Array Nat) (buf : ByteArray) (pStart pEnd : Nat) (he : pEnd ≤ buf.size) : Except String DbRow :=
+/-- Zero-`Except`-allocation fast path for `DataRow`. Returns `#[]` on 0 columns, float, >18-digit int, or malformed input,
+    signaling the caller to run `parseDataRowSlow`. -/
+private def parseDataRowFast (colKinds : ByteArray) (buf : ByteArray) (pStart pEnd : Nat) (he : pEnd ≤ buf.size) : DbRow :=
+  if h2 : pStart + 2 ≤ pEnd then
+    let numCols := u16BEAt buf pStart (by omega)
+    if numCols == 0 then #[]
+    else
+      let rec go (off colIdx : Nat) (acc : Array SqlVal) : Nat → DbRow
+        | 0 => acc
+        | rem + 1 =>
+            if h4 : off + 4 ≤ pEnd then
+              let rawLenU := u32BEAtU32 buf off (by omega)
+              if rawLenU >= 0x80000000 then go (off + 4) (colIdx + 1) (acc.push .null) rem
+              else
+                let rawLen := rawLenU.toNat
+                let s := off + 4; let e := s + rawLen
+                if hc : e ≤ pEnd then
+                  have he' : e ≤ buf.size := Nat.le_trans hc he
+                  let kind : UInt8 := if hk : colIdx < colKinds.size then colKinds[colIdx] else 0
+                  if kind == 0 then go e (colIdx + 1) (acc.push (decodeTextSlice buf s rawLen)) rem
+                  else if kind == 1 then
+                    if hs : s < e then
+                      let b0 := buf[s]'(Nat.lt_of_lt_of_le hs he')
+                      if 48 ≤ b0 && b0 ≤ 57 then
+                        if s + 1 == e then go e (colIdx + 1) (acc.push (.int (Int.ofNat (b0 - 48).toNat))) rem
+                        else if e - s ≤ 18 then
+                          let v := parseUInt64Ascii buf (s + 1) e (b0 - 48).toUInt64 he' (e - s - 1)
+                          if v != 0xFFFFFFFFFFFFFFFF then go e (colIdx + 1) (acc.push (.int (Int.ofNat v.toNat))) rem else #[]
+                        else #[]
+                      else if b0 == 45 then
+                        let dLen := e - s - 1
+                        if dLen > 0 && dLen ≤ 18 then
+                          let v := parseUInt64Ascii buf (s + 1) e 0 he' dLen
+                          if v != 0xFFFFFFFFFFFFFFFF then go e (colIdx + 1) (acc.push (.int (Int.negOfNat v.toNat))) rem else #[]
+                        else #[]
+                      else #[]
+                    else #[]
+                  else if kind == 2 then
+                    if h1 : rawLen = 1 then
+                      let b := buf[s]'(by omega)
+                      if b == 0x74 || b == 0x31 then go e (colIdx + 1) (acc.push (.bool true)) rem
+                      else if b == 0x66 || b == 0x30 then go e (colIdx + 1) (acc.push (.bool false)) rem
+                      else #[]
+                    else #[]
+                  else if kind == 3 then
+                    if h2b : s + 2 ≤ e then
+                      if buf[s]'(by omega) == 0x5c && buf[s + 1]'(by omega) == 0x78 then
+                        match decodeHexSlice buf (s + 2) e he' with
+                        | some bs => go e (colIdx + 1) (acc.push (.bytes bs)) rem
+                        | none => #[]
+                      else go e (colIdx + 1) (acc.push (.bytes (buf.extract s e))) rem
+                    else go e (colIdx + 1) (acc.push (.bytes (buf.extract s e))) rem
+                  else #[]
+                else #[]
+            else #[]
+      go (pStart + 2) 0 (Array.mkEmpty (min numCols ((pEnd - pStart) / 4))) numCols
+  else #[]
+
+private def parseDataRowSlow (colKinds : ByteArray) (buf : ByteArray) (pStart pEnd : Nat) (he : pEnd ≤ buf.size) : Except String DbRow :=
   if h2 : pStart + 2 ≤ pEnd then
     let numCols := u16BEAt buf pStart (by omega)
     let rec go (off colIdx : Nat) (acc : Array SqlVal) : Nat → Except String DbRow
       | 0 => .ok acc
-      | rem + 1 =>
-          if h4 : off + 4 ≤ pEnd then
-            let rawLen := u32BEAt buf off (by omega)
-            if rawLen >= 0x80000000 then go (off + 4) (colIdx + 1) (acc.push .null) rem
-            else
-              let s := off + 4
-              let e := s + rawLen
-              if hc : e ≤ pEnd then
-                have he' : e ≤ buf.size := Nat.le_trans hc he
-                let oid := if ho : colIdx < oids.size then oids[colIdx] else 25
-                if oid == 25 then go e (colIdx + 1) (acc.push (decodeTextSlice buf s rawLen)) rem
-                else if oid == 20 || oid == 23 || oid == 21 then
-                  let isNeg := if hs : s < e then buf[s]'(Nat.lt_of_lt_of_le hs he') == 45 else false
-                  let dStart := if isNeg then s + 1 else s
-                  let p1 := if dStart < e then parseUIntAsciiPlus1 buf dStart e 0 he' (e - dStart) else 0
-                  if p1 > 0 then
-                    go e (colIdx + 1) (acc.push (.int (if isNeg then Int.negOfNat (p1 - 1) else Int.ofNat (p1 - 1)))) rem
-                  else match decodePgCellSlow oid (buf.extract s e) with | .ok v => go e (colIdx + 1) (acc.push v) rem | .error err => .error err
-                else if oid == 16 then
-                  let b : UInt8 := if h1 : rawLen = 1 then buf[s]'(by omega) else 0
-                  if b == 0x74 || b == 0x31 then go e (colIdx + 1) (acc.push (.bool true)) rem
-                  else if b == 0x66 || b == 0x30 then go e (colIdx + 1) (acc.push (.bool false)) rem
-                  else match decodePgCellSlow 16 (buf.extract s e) with | .ok v => go e (colIdx + 1) (acc.push v) rem | .error err => .error err
-                else if oid == 17 then
-                  if h2b : s + 2 ≤ e then
-                    if buf[s]'(by omega) == 0x5c && buf[s + 1]'(by omega) == 0x78 then
-                      match decodeHexSlice buf (s + 2) e he' with
-                      | some bs => go e (colIdx + 1) (acc.push (.bytes bs)) rem
-                      | none => match decodePgCellSlow 17 (buf.extract s e) with | .ok v => go e (colIdx + 1) (acc.push v) rem | .error err => .error err
-                    else go e (colIdx + 1) (acc.push (.bytes (buf.extract s e))) rem
-                  else go e (colIdx + 1) (acc.push (.bytes (buf.extract s e))) rem
-                else if oid == 700 || oid == 701 then
-                  match decodePgCellSlow oid (buf.extract s e) with | .ok v => go e (colIdx + 1) (acc.push v) rem | .error err => .error err
-                else go e (colIdx + 1) (acc.push (decodeTextSlice buf s rawLen)) rem
+      | rem + 1 => if h4 : off + 4 ≤ pEnd then
+            let rawLenU := u32BEAtU32 buf off (by omega)
+            if rawLenU >= 0x80000000 then go (off + 4) (colIdx + 1) (acc.push .null) rem
+            else let s := off + 4; let e := s + rawLenU.toNat
+              if hc : e ≤ pEnd then match decodePgCellSlow (if hk : colIdx < colKinds.size then colKinds[colIdx] else 0) (buf.extract s e) with
+                | .ok v => go e (colIdx + 1) (acc.push v) rem | .error err => .error err
               else .error "truncated postgres DataRow column payload"
           else .error "truncated postgres DataRow column length"
     go (pStart + 2) 0 (Array.mkEmpty (min numCols ((pEnd - pStart) / 4))) numCols
@@ -394,23 +467,19 @@ private def parseDataRowSlice (oids : Array Nat) (buf : ByteArray) (pStart pEnd 
 @[inline] private def sliceTrimNulEnd (buf : ByteArray) (pStart pEnd : Nat) (he : pEnd ≤ buf.size) : Nat :=
   if h : pStart < pEnd then if buf[pEnd - 1]'(by omega) == 0 then pEnd - 1 else pEnd else pEnd
 
-private def eqSliceAscii (buf : ByteArray) (s e : Nat) (he : e ≤ buf.size) (lit : String) : Bool :=
-  if hlen : e - s = lit.utf8ByteSize then
-    let rec go (i : Nat) : Nat → Bool
-      | 0 => true
-      | rem + 1 =>
-          if h : i < lit.utf8ByteSize then
-            if buf[s + i]'(by omega) == lit.getUTF8Byte ⟨i⟩ h then go (i + 1) rem else false
-          else true
-    go 0 lit.utf8ByteSize
-  else false
-
 private def parseCommandTagSlice (buf : ByteArray) (pStart pEnd : Nat) (he : pEnd ≤ buf.size) : String :=
   let e := sliceTrimNulEnd buf pStart pEnd he
+  let n := e - pStart
   have he' : e ≤ buf.size := by unfold e sliceTrimNulEnd; split <;> first | (split <;> omega) | omega
-  if eqSliceAscii buf pStart e he' "COMMIT" then "COMMIT"
-  else if eqSliceAscii buf pStart e he' "BEGIN" then "BEGIN"
-  else if eqSliceAscii buf pStart e he' "SELECT 1" then "SELECT 1"
+  if h6 : n = 6 then
+    if u32BEAtU32 buf pStart (by omega) == 0x434F4D4D && u16BEAt buf (pStart + 4) (by omega) == 0x4954 then "COMMIT"
+    else (String.fromUTF8? (buf.extract pStart e)).getD ""
+  else if h5 : n = 5 then
+    if u32BEAtU32 buf pStart (by omega) == 0x42454749 && buf[pStart + 4]'(by omega) == 0x4E then "BEGIN"
+    else (String.fromUTF8? (buf.extract pStart e)).getD ""
+  else if h8 : n = 8 then
+    if u32BEAtU32 buf pStart (by omega) == 0x53454C45 && u32BEAtU32 buf (pStart + 4) (by omega) == 0x43542031 then "SELECT 1"
+    else (String.fromUTF8? (buf.extract pStart e)).getD ""
   else (String.fromUTF8? (buf.extract pStart e)).getD ""
 
 private def parseAffectedFromTagSlice (buf : ByteArray) (pStart pEnd : Nat) (he : pEnd ≤ buf.size) : Nat :=
@@ -418,27 +487,22 @@ private def parseAffectedFromTagSlice (buf : ByteArray) (pStart pEnd : Nat) (he 
   have he' : e ≤ buf.size := by unfold e sliceTrimNulEnd; split <;> first | (split <;> omega) | omega
   let rec findLastSpace (i : Nat) (hi : i ≤ e) : Nat → Nat
     | 0 => pStart
-    | rem + 1 =>
-        if h : pStart < i then
-          if buf[i - 1]'(by omega) == 0x20 then i else findLastSpace (i - 1) (by omega) rem
-        else pStart
+    | rem + 1 => if h : pStart < i then if buf[i - 1]'(by omega) == 0x20 then i else findLastSpace (i - 1) (by omega) rem else pStart
   let numStart := findLastSpace e (Nat.le_refl _) (e - pStart)
   if numStart >= e then 0
   else
-    let p1 := parseUIntAsciiPlus1 buf numStart e 0 he' (e - numStart)
-    if p1 > 0 then p1 - 1 else 0
+    let dLen := e - numStart
+    if dLen ≤ 18 then
+      let v := parseUInt64Ascii buf numStart e 0 he' dLen
+      if v != 0xFFFFFFFFFFFFFFFF then v.toNat else 0
+    else ((String.fromUTF8? (buf.extract numStart e)).bind String.toNat?).getD 0
 
 /-! ### `postgres://` URL Parser & SCRAM-SHA-256 Auth -/
 
 inductive PgSslMode where | disable | prefer | require deriving Inhabited, BEq
 structure PgConnParams where
-  user      : String := "postgres"
-  password  : String := ""
-  host      : String := "127.0.0.1"
-  port      : UInt16 := 5432
-  database  : String := "postgres"
-  sslMode   : PgSslMode := .prefer
-  ssrfGuard : Bool := false
+  (user : String := "postgres") (password : String := "") (host : String := "127.0.0.1") (port : UInt16 := 5432)
+  (database : String := "postgres") (sslMode : PgSslMode := .prefer) (ssrfGuard : Bool := false)
 deriving Inhabited
 
 def parsePgUrl (rawUrl : String) : Except String PgConnParams := do
@@ -514,93 +578,128 @@ private def authLoop (handle : UInt64) (cfg : PgConnParams) (buf : ByteArray) (o
       | _ => authLoop handle cfg b1 o1 clientNonce clientFirstBare fuel
 
 private structure WireOutcome where
-  res       : DbResult
-  oids      : Array Nat
-  gotDesc   : Bool
-  parses    : Nat
-  closes    : Nat
-  lastTag   : String
-  err?      : Option (Nat × String)
-  txStatus  : UInt8
-  completed : Nat
+  (res : DbResult) (colKinds : ByteArray) (gotDesc : Bool) (parses closes : Nat)
+  (lastTag : String) (err? : Option (Nat × String)) (txStatus : UInt8) (completed : Nat)
 
-private inductive WireRunRes where
-  | writeErr (msg : String)
-  | readErr  (msg : String)
-  | ok       (out : WireOutcome)
+private inductive WireRunRes where | writeErr (msg : String) | readErr (msg : String) | ok (out : WireOutcome)
 
 private inductive DrainRes where
   | done (out : WireOutcome) (nextBuf : ByteArray) (nextOff : Nat)
-  | needMore (off stepIdx parses closes : Nat) (gotDesc : Bool) (oids : Array Nat) (rows : Array DbRow)
+  | needMore (off stepIdx parses closes : Nat) (gotDesc : Bool) (colKinds : ByteArray) (rows : Array DbRow)
              (affected : Nat) (lastTag : String) (err? : Option (Nat × String)) (fuel : Nat)
   | err (msg : String)
 
-private def drainFramesPure (buf : ByteArray) (off captureStep stepIdx parses closes : Nat) (gotDesc : Bool)
-    (oids : Array Nat) (rows : Array DbRow) (affected : Nat) (lastTag : String)
-    (err? : Option (Nat × String)) : Nat → DrainRes
-  | 0 => .err "postgres query response exceeded frame limit"
-  | fuel + 1 =>
+@[inline] private def pushOneDataRow (colKinds : ByteArray) (buf : ByteArray) (pStart pEnd : Nat) (he : pEnd ≤ buf.size)
+    (rows : Array DbRow) (err? : Option (Nat × String)) (stepIdx : Nat) : Array DbRow × Option (Nat × String) :=
+  let row := parseDataRowFast colKinds buf pStart pEnd he
+  if !row.isEmpty then (rows.push row, err?)
+  else match parseDataRowSlow colKinds buf pStart pEnd he with
+    | .ok r => (rows.push r, err?)
+    | .error e => (rows, err?.orElse fun _ => some (stepIdx, e))
+
+/-- Tight inner loop over consecutive `0x44` DataRow frames in `buf`, strictly accounting for consumed frame fuel. -/
+private def drainDataRowsLoop (colKinds : ByteArray) (buf : ByteArray) (stepIdx : Nat)
+    (off : Nat) (rows : Array DbRow) (err? : Option (Nat × String)) :
+    Nat → Nat × Array DbRow × Option (Nat × String) × Nat
+  | 0 => (off, rows, err?, 0)
+  | rem + 1 =>
       if h5 : off + 5 ≤ buf.size then
-        let len := u32BEAt buf (off + 1) (by omega)
+        if buf[off]'(by omega) == 0x44 then
+          let len := (u32BEAtU32 buf (off + 1) (by omega)).toNat
+          if len >= 4 && len ≤ 64 * 1024 * 1024 then
+            if hEnd : off + 1 + len ≤ buf.size then
+              let row := parseDataRowFast colKinds buf (off + 5) (off + 1 + len) hEnd
+              if !row.isEmpty then
+                drainDataRowsLoop colKinds buf stepIdx (off + 1 + len) (rows.push row) err? rem
+              else match parseDataRowSlow colKinds buf (off + 5) (off + 1 + len) hEnd with
+                | .ok r => drainDataRowsLoop colKinds buf stepIdx (off + 1 + len) (rows.push r) err? rem
+                | .error e => drainDataRowsLoop colKinds buf stepIdx (off + 1 + len) rows (err?.orElse fun _ => some (stepIdx, e)) rem
+            else (off, rows, err?, rem + 1)
+          else (off, rows, err?, rem + 1)
+        else (off, rows, err?, rem + 1)
+      else (off, rows, err?, rem + 1)
+
+private theorem drainDataRowsLoop_fuel_le (colKinds : ByteArray) (buf : ByteArray) (stepIdx : Nat) :
+    ∀ (rem off : Nat) (rows : Array DbRow) (err? : Option (Nat × String)),
+      (drainDataRowsLoop colKinds buf stepIdx off rows err? rem).2.2.2 ≤ rem
+  | 0, _, _, _ => Nat.le_refl 0
+  | rem + 1, _, _, _ => by
+      unfold drainDataRowsLoop; dsimp only
+      repeat (split; rotate_left; exact Nat.le_refl _)
+      split
+      · exact Nat.le_trans (drainDataRowsLoop_fuel_le colKinds buf stepIdx rem _ _ _) (Nat.le_succ _)
+      · split <;> exact Nat.le_trans (drainDataRowsLoop_fuel_le colKinds buf stepIdx rem _ _ _) (Nat.le_succ _)
+
+private def drainFramesPure (buf : ByteArray) (off captureStep stepIdx parses closes : Nat) (gotDesc : Bool)
+    (colKinds : ByteArray) (rows : Array DbRow) (affected : Nat) (lastTag : String)
+    (err? : Option (Nat × String)) (fuel : Nat) : DrainRes :=
+  match fuel with
+  | 0 => .err "postgres query response exceeded frame limit"
+  | fuel' + 1 =>
+      if h5 : off + 5 ≤ buf.size then
+        let len := (u32BEAtU32 buf (off + 1) (by omega)).toNat
         if len < 4 then .err s!"invalid postgres frame length {len}"
         else if len > 64 * 1024 * 1024 then .err s!"postgres frame too large ({len} bytes)"
         else if hEnd : off + 1 + len ≤ buf.size then
           let tag := buf[off]'(by omega)
-          let pStart := off + 5
-          let pEnd := off + 1 + len
+          let pStart := off + 5; let pEnd := off + 1 + len
           match tag with
           | 0x5A =>
               let txStatus := if hp : pStart < pEnd then buf[pStart]'(by omega) else 0
               let (b1, o1) := if pEnd >= buf.size then (ByteArray.empty, 0) else (buf, pEnd)
-              .done { res := { rows, affected }, oids, gotDesc, parses, closes, lastTag, err?, txStatus, completed := stepIdx } b1 o1
-          | 0x31 =>
-              drainFramesPure buf pEnd captureStep stepIdx (parses + 1) closes gotDesc oids rows affected lastTag err? fuel
-          | 0x33 =>
-              drainFramesPure buf pEnd captureStep stepIdx parses (closes + 1) gotDesc oids rows affected lastTag err? fuel
+              .done { res := { rows, affected }, colKinds, gotDesc, parses, closes, lastTag, err?, txStatus, completed := stepIdx } b1 o1
+          | 0x31 => drainFramesPure buf pEnd captureStep stepIdx (parses + 1) closes gotDesc colKinds rows affected lastTag err? fuel'
+          | 0x33 => drainFramesPure buf pEnd captureStep stepIdx parses (closes + 1) gotDesc colKinds rows affected lastTag err? fuel'
           | 0x45 =>
               let err' := err?.orElse fun _ => some (stepIdx, parseErrorResponse (buf.extract pStart pEnd))
-              drainFramesPure buf pEnd captureStep stepIdx parses closes gotDesc oids rows affected lastTag err' fuel
+              drainFramesPure buf pEnd captureStep stepIdx parses closes gotDesc colKinds rows affected lastTag err' fuel'
           | 0x54 =>
               if stepIdx == captureStep then
-                drainFramesPure buf pEnd captureStep stepIdx parses closes true (parseRowDescriptionSlice buf pStart pEnd) rows affected lastTag err? fuel
-              else
-                drainFramesPure buf pEnd captureStep stepIdx parses closes gotDesc oids rows affected lastTag err? fuel
-          | 0x6E =>
-              drainFramesPure buf pEnd captureStep stepIdx parses closes (gotDesc || stepIdx == captureStep) oids rows affected lastTag err? fuel
+                drainFramesPure buf pEnd captureStep stepIdx parses closes true (parseRowDescriptionSlice buf pStart pEnd) rows affected lastTag err? fuel'
+              else drainFramesPure buf pEnd captureStep stepIdx parses closes gotDesc colKinds rows affected lastTag err? fuel'
+          | 0x6E => drainFramesPure buf pEnd captureStep stepIdx parses closes (gotDesc || stepIdx == captureStep) colKinds rows affected lastTag err? fuel'
           | 0x44 =>
               if stepIdx == captureStep then
-                match parseDataRowSlice oids buf pStart pEnd hEnd with
-                | .ok row =>
-                    let rows0 := if rows.isEmpty && pEnd < buf.size then
-                      Array.mkEmpty (min 128 (max 1 ((buf.size - off) / max 1 (pEnd - off))))
-                    else rows
-                    drainFramesPure buf pEnd captureStep stepIdx parses closes gotDesc oids (rows0.push row) affected lastTag err? fuel
-                | .error e =>
-                    let err' := err?.orElse fun _ => some (stepIdx, e)
-                    drainFramesPure buf pEnd captureStep stepIdx parses closes gotDesc oids rows affected lastTag err' fuel
-              else
-                drainFramesPure buf pEnd captureStep stepIdx parses closes gotDesc oids rows affected lastTag err? fuel
+                let hasMore := if hNext : pEnd < buf.size then buf[pEnd]'hNext == 0x44 else false
+                if !hasMore then
+                  let row := parseDataRowFast colKinds buf pStart pEnd hEnd
+                  if !row.isEmpty then
+                    let rows1 := if rows.isEmpty then #[row] else rows.push row
+                    drainFramesPure buf pEnd captureStep stepIdx parses closes gotDesc colKinds rows1 affected lastTag err? fuel'
+                  else
+                    let (rows1, err1) := match parseDataRowSlow colKinds buf pStart pEnd hEnd with
+                      | .ok r => (if rows.isEmpty then #[r] else rows.push r, err?)
+                      | .error e => (rows, err?.orElse fun _ => some (stepIdx, e))
+                    drainFramesPure buf pEnd captureStep stepIdx parses closes gotDesc colKinds rows1 affected lastTag err1 fuel'
+                else
+                  let rows0 := if rows.isEmpty then Array.mkEmpty (min 512 (((buf.size - off) / max 1 (pEnd - off)) + 8)) else rows
+                  let (rows1, err1) := pushOneDataRow colKinds buf pStart pEnd hEnd rows0 err? stepIdx
+                  match hDr : drainDataRowsLoop colKinds buf stepIdx pEnd rows1 err1 fuel' with
+                  | (off2, rows2, err2, fuel2) =>
+                      have hle : fuel2 ≤ fuel' := by have h := drainDataRowsLoop_fuel_le colKinds buf stepIdx fuel' pEnd rows1 err1; rw [hDr] at h; exact h
+                      drainFramesPure buf off2 captureStep stepIdx parses closes gotDesc colKinds rows2 affected lastTag err2 fuel2
+              else drainFramesPure buf pEnd captureStep stepIdx parses closes gotDesc colKinds rows affected lastTag err? fuel'
           | 0x43 =>
               let skipTag := if hn : pEnd < buf.size then let nb := buf[pEnd]'hn; nb == 0x31 || nb == 0x32 else false
               let tagStr := if skipTag then lastTag else parseCommandTagSlice buf pStart pEnd hEnd
               let aff' := if stepIdx == captureStep then parseAffectedFromTagSlice buf pStart pEnd hEnd else affected
-              drainFramesPure buf pEnd captureStep (stepIdx + 1) parses closes gotDesc oids rows aff' tagStr err? fuel
-          | 0x49 =>
-              drainFramesPure buf pEnd captureStep (stepIdx + 1) parses closes gotDesc oids rows affected lastTag err? fuel
-          | _ =>
-              drainFramesPure buf pEnd captureStep stepIdx parses closes gotDesc oids rows affected lastTag err? fuel
-        else .needMore off stepIdx parses closes gotDesc oids rows affected lastTag err? (fuel + 1)
-      else .needMore off stepIdx parses closes gotDesc oids rows affected lastTag err? (fuel + 1)
+              drainFramesPure buf pEnd captureStep (stepIdx + 1) parses closes gotDesc colKinds rows aff' tagStr err? fuel'
+          | 0x49 => drainFramesPure buf pEnd captureStep (stepIdx + 1) parses closes gotDesc colKinds rows affected lastTag err? fuel'
+          | _ => drainFramesPure buf pEnd captureStep stepIdx parses closes gotDesc colKinds rows affected lastTag err? fuel'
+        else .needMore off stepIdx parses closes gotDesc colKinds rows affected lastTag err? (fuel' + 1)
+      else .needMore off stepIdx parses closes gotDesc colKinds rows affected lastTag err? (fuel' + 1)
+termination_by fuel
+decreasing_by all_goals omega
 
 private def collectQueryResultLoop (handle : UInt64) (buf : ByteArray) (off captureStep stepIdx parses closes : Nat)
-    (gotDesc : Bool) (oids : Array Nat) (rows : Array DbRow) (affected : Nat) (lastTag : String)
+    (gotDesc : Bool) (colKinds : ByteArray) (rows : Array DbRow) (affected : Nat) (lastTag : String)
     (err? : Option (Nat × String)) (frameFuel : Nat) : Nat → PgM (WireOutcome × ByteArray × Nat)
   | 0 => throw "postgres read frame fuel exceeded"
   | readFuel + 1 => do
-      match drainFramesPure buf off captureStep stepIdx parses closes gotDesc oids rows affected lastTag err? frameFuel with
+      match drainFramesPure buf off captureStep stepIdx parses closes gotDesc colKinds rows affected lastTag err? frameFuel with
       | .done out b1 o1 => return (out, b1, o1)
       | .err msg => throw msg
-      | .needMore o1 st1 p1 c1 gd1 oids1 rows1 aff1 tag1 err1 fRem =>
+      | .needMore o1 st1 p1 c1 gd1 ck1 rows1 aff1 tag1 err1 fRem =>
           let chunk ← liftE (Prim.outboundReadSome handle 65536)
           if chunk.isEmpty then throw "unexpected EOF from PostgreSQL server"
           else
@@ -608,81 +707,48 @@ private def collectQueryResultLoop (handle : UInt64) (buf : ByteArray) (off capt
               if o1 >= buf.size then chunk
               else if o1 > 0 then appendBytes (buf.extract o1 buf.size) chunk
               else appendBytes buf chunk
-            collectQueryResultLoop handle nextBuf 0 captureStep st1 p1 c1 gd1 oids1 rows1 aff1 tag1 err1 fRem readFuel
+            collectQueryResultLoop handle nextBuf 0 captureStep st1 p1 c1 gd1 ck1 rows1 aff1 tag1 err1 fRem readFuel
 
 def PgConnParams.poolKey (cfg : PgConnParams) : String :=
   s!"{cfg.user}:{cfg.password}@{cfg.host.toLower}:{cfg.port}/{cfg.database}?ssl={match cfg.sslMode with | .disable => "disable" | .prefer => "prefer" | .require => "require"}&ssrf={if cfg.ssrfGuard then "1" else "0"}"
 
-private structure CachedPgUrl where
-  rawUrl   : String
-  cfgNoSsr : PgConnParams
-  keyNoSsr : String
-  cfgSsrf  : PgConnParams
-  keySsrf  : String
-
+private structure CachedPgUrl where (rawUrl : String) (cfgNoSsr : PgConnParams) (keyNoSsr : String) (cfgSsrf : PgConnParams) (keySsrf : String)
 private def pgUrlCacheMax : Nat := 128
-initialize pgUrlCacheBox : Std.SharedMutex (Array CachedPgUrl) ← Std.SharedMutex.new #[]
-
-@[inline, specialize] private def findArrIdx {α : Type} (arr : Array α) (p : α → Bool) : Option Nat :=
-  let rec go (i : Nat) : Nat → Option Nat
-    | 0 => none
-    | rem + 1 => if h : i < arr.size then if p arr[i] then some i else go (i + 1) rem else none
-  go 0 arr.size
-
-private def findCachedPgUrl (arr : Array CachedPgUrl) (rawUrl : String) : Option CachedPgUrl :=
-  (findArrIdx arr (·.rawUrl == rawUrl)).bind (arr[·]?)
-
-private def resolvePgUrlCached (rawUrl : String) (ssrfGuard : Bool) : IO (Except String (PgConnParams × String)) := do
-  let hit? ← pgUrlCacheBox.atomicallyRead (fun arr => pure (findCachedPgUrl arr rawUrl) : ReaderT (Array CachedPgUrl) IO (Option CachedPgUrl))
-  if let some hit := hit? then
-    return .ok (if ssrfGuard then (hit.cfgSsrf, hit.keySsrf) else (hit.cfgNoSsr, hit.keyNoSsr))
-  match parsePgUrl rawUrl with
-  | .error e => return .error e
-  | .ok cfg0 =>
-      let cfgNoSsr := { cfg0 with ssrfGuard := false }
-      let cfgSsrf := { cfg0 with ssrfGuard := true }
-      let entry : CachedPgUrl := { rawUrl, cfgNoSsr, keyNoSsr := cfgNoSsr.poolKey, cfgSsrf, keySsrf := cfgSsrf.poolKey }
-      pgUrlCacheBox.atomically fun ref => ref.modify fun arr =>
-        if (findCachedPgUrl arr rawUrl).isSome then arr
-        else if arr.size >= pgUrlCacheMax then (arr.extract (pgUrlCacheMax / 2) arr.size).push entry
-        else arr.push entry
-      return .ok (if ssrfGuard then (entry.cfgSsrf, entry.keySsrf) else (entry.cfgNoSsr, entry.keyNoSsr))
 
 structure PgConn where
-  poolKey        : String
-  handle         : UInt64
-  buf            : ByteArray
-  off            : Nat
-  txStatus       : UInt8 := 0x49
-  healthy        : Bool := true
-  stmts          : PgStmtCache := {}
-  closeOnRelease : Bool := false
-
-private structure PooledPgEntry where
-  handle   : UInt64
-  idleAtMs : Nat
-  stmts    : PgStmtCache
+  (poolKey : String) (handle : UInt64) (buf : ByteArray) (off : Nat)
+  (txStatus : UInt8 := 0x49) (healthy : Bool := true) (stmts : PgStmtCache := {}) (closeOnRelease : Bool := false)
+private structure PooledPgEntry where (handle : UInt64) (idleAtMs : Nat) (stmts : PgStmtCache)
+private structure PoolBucket where (key : String) (entries : Array PooledPgEntry)
+private structure PgPoolState where (urls : Array CachedPgUrl := #[]) (buckets : Array PoolBucket := #[]) deriving Inhabited
 
 private def pgPoolMaxIdlePerDsn : Nat := 64
 private def pgPoolIdleTimeoutMs : Nat := 60000
-initialize pgPoolBox : Std.Mutex (Array (String × Array PooledPgEntry)) ← Std.Mutex.new #[]
+private def emptyPoolBucket : PoolBucket := ⟨"", #[]⟩
+initialize pgPoolBox : Std.Mutex PgPoolState ← Std.Mutex.new {}
 
 private def closePgHandle (handle : UInt64) (sendTerm : Bool := true) : IO Unit := do
   if sendTerm then discard <| Prim.outboundWriteAll handle (encodeMsg 0x58 ByteArray.empty)
   Prim.outboundRelease handle 0
 
+private def findCachedPgUrl (arr : Array CachedPgUrl) (rawUrl : String) : Option CachedPgUrl := (findArrIdx0 arr (·.rawUrl == rawUrl)).bind (arr[·]?)
+private def findBucketIdx (buckets : Array PoolBucket) (key : String) : Option Nat := findArrIdx0 buckets (·.key == key)
+
+/-- O(1) fast path when the oldest (index 0) and newest (top) entries are within the idle TTL. -/
 private def partitionPoolEntries (arr : Array PooledPgEntry) (nowMs : Nat) : Array PooledPgEntry × List UInt64 :=
-  if (findArrIdx arr fun e => nowMs - e.idleAtMs > pgPoolIdleTimeoutMs).isNone then (arr, [])
-  else
-    let rec go (i : Nat) (live : Array PooledPgEntry) (ex : List UInt64) : Nat → Array PooledPgEntry × List UInt64
-      | 0 => (live, ex)
-      | rem + 1 =>
-          if h : i < arr.size then
-            let e := arr[i]
-            if nowMs - e.idleAtMs ≤ pgPoolIdleTimeoutMs then go (i + 1) (live.push e) ex rem
-            else go (i + 1) live (e.handle :: ex) rem
-          else (live, ex)
-    go 0 (Array.mkEmpty arr.size) [] arr.size
+  if h : 0 < arr.size then
+    if nowMs - arr[0].idleAtMs ≤ pgPoolIdleTimeoutMs && nowMs - arr[arr.size - 1].idleAtMs ≤ pgPoolIdleTimeoutMs then (arr, [])
+    else
+      let rec go (i : Nat) (live : Array PooledPgEntry) (ex : List UInt64) : Nat → Array PooledPgEntry × List UInt64
+        | 0 => (live, ex)
+        | rem + 1 =>
+            if hi : i < arr.size then
+              let e := arr[i]
+              if nowMs - e.idleAtMs ≤ pgPoolIdleTimeoutMs then go (i + 1) (live.push e) ex rem
+              else go (i + 1) live (e.handle :: ex) rem
+            else (live, ex)
+      go 0 (Array.mkEmpty arr.size) [] arr.size
+  else (arr, [])
 
 private def connectPg (cfg : PgConnParams) (key : String) : PgM PgConn := do
   let (handleNat, _) ← mapErr "postgres connect failed" <| liftE (Prim.outboundAcquire 0 cfg.host cfg.port (if cfg.ssrfGuard then 1 else 0) (if cfg.ssrfGuard then Net.isBlockedIpBytes else fun _ => false))
@@ -699,162 +765,185 @@ private def connectPg (cfg : PgConnParams) (key : String) : PgM PgConn := do
     return { poolKey := key, handle, buf := b, off := o, txStatus := 0x49, healthy := true }
   catch e => Prim.outboundRelease handle 0; throw e
 
-private def eraseBucketSwapPop (buckets : Array (String × Array PooledPgEntry)) (idx : Nat) : Array (String × Array PooledPgEntry) :=
+private def eraseBucketSwapPop (buckets : Array PoolBucket) (idx : Nat) : Array PoolBucket :=
   let lastIdx := buckets.size - 1
   if h : idx < lastIdx then (buckets.set idx (buckets[lastIdx]'(by omega)) (by omega)).pop else buckets.pop
 
-private def poolPop (key : String) (nowMs : Nat) : IO (Option PooledPgEntry × List UInt64) :=
-  pgPoolBox.atomically fun ref => ref.modifyGet fun buckets =>
-    match findArrIdx buckets (·.1 == key) with
-    | none => ((none, []), buckets)
-    | some idx =>
-        if h : idx < buckets.size then
-          let arr := buckets[idx].2
-          let buckets := buckets.set idx ("", #[]) h
-          let (live, ex) := partitionPoolEntries arr nowMs
-          if hl : live.size > 0 then
-            let entry := live[live.size - 1]
-            let rest := live.pop
-            let buckets' := if rest.isEmpty && buckets.size > 16 then eraseBucketSwapPop buckets idx
-                            else buckets.set idx (key, rest) (by simp [buckets]; omega)
-            ((some entry, ex), buckets')
-          else ((none, ex), eraseBucketSwapPop buckets idx)
-        else ((none, []), buckets)
+@[inline] private def popFromBuckets (buckets : Array PoolBucket) (key : String) (nowMs : Nat) :
+    (Option PooledPgEntry × List UInt64) × Array PoolBucket :=
+  match findBucketIdx buckets key with
+  | none => ((none, []), buckets)
+  | some idx =>
+      if h : idx < buckets.size then
+        let b := buckets[idx]
+        let buckets := buckets.set idx emptyPoolBucket h
+        match b with
+        | ⟨bKey, arr⟩ =>
+            let (live, ex) := partitionPoolEntries arr nowMs
+            if hl : live.size > 0 then
+              let entry := live[live.size - 1]; let rest := live.pop
+              let buckets' := if rest.isEmpty && buckets.size > 16 then eraseBucketSwapPop buckets idx
+                              else buckets.set idx ⟨bKey, rest⟩ (by simp [buckets]; omega)
+              ((some entry, ex), buckets')
+            else ((none, ex), eraseBucketSwapPop buckets idx)
+      else ((none, []), buckets)
 
-private def acquirePooledLoop (cfg : PgConnParams) (key : String) (nowMs : Nat) : Nat → PgM (PgConn × Bool)
+private def insertCachedUrl (urls : Array CachedPgUrl) (entry : CachedPgUrl) : Array CachedPgUrl :=
+  if (findCachedPgUrl urls entry.rawUrl).isSome then urls
+  else if urls.size >= pgUrlCacheMax then (urls.extract (pgUrlCacheMax / 2) urls.size).push entry else urls.push entry
+
+private def resolvePgUrlCached (rawUrl : String) (ssrfGuard : Bool) : IO (Except String (PgConnParams × String)) := do
+  let hit? ← pgPoolBox.atomically fun ref => ref.modifyGet fun st => (findCachedPgUrl st.urls rawUrl, st)
+  if let some hit := hit? then return .ok (if ssrfGuard then (hit.cfgSsrf, hit.keySsrf) else (hit.cfgNoSsr, hit.keyNoSsr))
+  match parsePgUrl rawUrl with
+  | .error e => return .error e
+  | .ok cfg0 =>
+      let cfgNoSsr := { cfg0 with ssrfGuard := false }; let cfgSsrf := { cfg0 with ssrfGuard := true }
+      let entry : CachedPgUrl := { rawUrl, cfgNoSsr, keyNoSsr := cfgNoSsr.poolKey, cfgSsrf, keySsrf := cfgSsrf.poolKey }
+      pgPoolBox.atomically fun ref => ref.modify fun st => match st with | ⟨urls, buckets⟩ => ⟨insertCachedUrl urls entry, buckets⟩
+      return .ok (if ssrfGuard then (entry.cfgSsrf, entry.keySsrf) else (entry.cfgNoSsr, entry.keyNoSsr))
+
+private def poolPop (key : String) (nowMs : Nat) : IO (Option PooledPgEntry × List UInt64) :=
+  pgPoolBox.atomically fun ref => ref.modifyGet fun st =>
+    match st with
+    | ⟨urls, buckets⟩ =>
+        let (res, buckets') := popFromBuckets buckets key nowMs
+        (res, ⟨urls, buckets'⟩)
+
+private def acquirePooledLoop (cfg : PgConnParams) (key : String) (nowMs skipAliveMs : Nat)
+    (initPop? : Option (Option PooledPgEntry × List UInt64) := none) : Nat → PgM (PgConn × Bool)
   | 0 => (·, false) <$> connectPg cfg key
   | fuel + 1 => do
-      let (cand?, expired) ← poolPop key nowMs
+      let (cand?, expired) ← match initPop? with | some p => pure p | none => poolPop key nowMs
       if !expired.isEmpty then expired.forM (closePgHandle · true)
       match cand? with
       | none => (·, false) <$> connectPg cfg key
       | some e =>
-          if ← Prim.outboundIsAlive e.handle then
+          if ← (if skipAliveMs > 0 && nowMs - e.idleAtMs < skipAliveMs then pure true else Prim.outboundIsAlive e.handle) then
             return ({ poolKey := key, handle := e.handle, buf := ByteArray.empty, off := 0, txStatus := 0x49, healthy := true, stmts := e.stmts }, true)
-          else closePgHandle e.handle false; acquirePooledLoop cfg key nowMs fuel
+          else closePgHandle e.handle false; acquirePooledLoop cfg key nowMs skipAliveMs none fuel
 
-private def acquireConnWithKey (cfg : PgConnParams) (key : String) : IO (Except String (PgConn × Bool)) := do
-  (acquirePooledLoop cfg key (← Prim.nowMs).toNat (pgPoolMaxIdlePerDsn + 2)).run
+/-- Single-lock URL lookup + pool pop on the hot path (eliminates separate URL cache lock acquisition). -/
+private def acquireUrlConn (rawUrl : String) (ssrfGuard : Bool) (skipAliveMs : Nat) :
+    IO (Except String (PgConnParams × String × PgConn × Bool)) := ExceptT.run do
+  let nowMs := (← Prim.nowMs).toNat
+  let fastHit ← pgPoolBox.atomically fun ref => ref.modifyGet fun st => match st with
+    | ⟨urls, buckets⟩ => match findCachedPgUrl urls rawUrl with
+        | none => (none, ⟨urls, buckets⟩)
+        | some hit =>
+            let (cfg, key) := if ssrfGuard then (hit.cfgSsrf, hit.keySsrf) else (hit.cfgNoSsr, hit.keyNoSsr)
+            let (popped, buckets') := popFromBuckets buckets key nowMs
+            (some (cfg, key, popped), ⟨urls, buckets'⟩)
+  match fastHit with
+  | some (cfg, key, popped) => let (c, r) ← acquirePooledLoop cfg key nowMs skipAliveMs (some popped) (pgPoolMaxIdlePerDsn + 2); return (cfg, key, c, r)
+  | none =>
+      let (cfg, key) ← liftE (resolvePgUrlCached rawUrl ssrfGuard)
+      let (c, r) ← acquirePooledLoop cfg key nowMs skipAliveMs none (pgPoolMaxIdlePerDsn + 2); return (cfg, key, c, r)
 
-def acquireConn (cfg : PgConnParams) : IO (Except String (PgConn × Bool)) :=
-  acquireConnWithKey cfg cfg.poolKey
+private def acquireConnWithKey (cfg : PgConnParams) (key : String) (skipAliveMs : Nat := 0) : IO (Except String (PgConn × Bool)) := do
+  (acquirePooledLoop cfg key (← Prim.nowMs).toNat skipAliveMs none (pgPoolMaxIdlePerDsn + 2)).run
+
+def acquireConn (cfg : PgConnParams) : IO (Except String (PgConn × Bool)) := acquireConnWithKey cfg cfg.poolKey
 
 def releaseConn (conn : PgConn) : IO Unit := do
-  if !conn.healthy || conn.closeOnRelease || conn.txStatus != 0x49 || conn.off < conn.buf.size then
-    closePgHandle conn.handle conn.healthy; return
+  if !conn.healthy || conn.closeOnRelease || conn.txStatus != 0x49 || conn.off < conn.buf.size then closePgHandle conn.handle conn.healthy; return
   let nowMs := (← Prim.nowMs).toNat
   let entry : PooledPgEntry := { handle := conn.handle, idleAtMs := nowMs, stmts := conn.stmts }
-  let evicted ← pgPoolBox.atomically fun ref => ref.modifyGet fun buckets =>
-    match findArrIdx buckets (·.1 == conn.poolKey) with
-    | none => ([], buckets.push (conn.poolKey, (Array.mkEmpty pgPoolMaxIdlePerDsn).push entry))
-    | some idx =>
-        if h : idx < buckets.size then
-          let arr := buckets[idx].2
-          let buckets := buckets.set idx ("", #[]) h
-          let (live, expired) := partitionPoolEntries arr nowMs
-          let (ev, kept) :=
-            if hl : pgPoolMaxIdlePerDsn ≤ live.size ∧ 0 < live.size then
-              (live[0].handle :: expired, live.extract 1 live.size)
-            else (expired, live)
-          (ev, buckets.set idx (conn.poolKey, kept.push entry) (by simp [buckets]; omega))
-        else ([], buckets)
+  let evicted ← pgPoolBox.atomically fun ref => ref.modifyGet fun st => match st with
+    | ⟨urls, buckets⟩ => match findBucketIdx buckets conn.poolKey with
+        | none => ([], ⟨urls, buckets.push ⟨conn.poolKey, (Array.mkEmpty pgPoolMaxIdlePerDsn).push entry⟩⟩)
+        | some idx =>
+            if h : idx < buckets.size then
+              let b := buckets[idx]; let buckets := buckets.set idx emptyPoolBucket h
+              match b with
+              | ⟨bKey, arr⟩ =>
+                  let (live, expired) := partitionPoolEntries arr nowMs
+                  let (ev, kept) := if hl : pgPoolMaxIdlePerDsn ≤ live.size ∧ 0 < live.size then (live[0].handle :: expired, live.extract 1 live.size) else (expired, live)
+                  (ev, ⟨urls, buckets.set idx ⟨bKey, kept.push entry⟩ (by simp [buckets]; omega)⟩)
+            else ([], ⟨urls, buckets⟩)
   if !evicted.isEmpty then evicted.forM (closePgHandle · true)
 
 def clearPool : IO Unit := do
-  let handles ← pgPoolBox.atomically fun ref => ref.modifyGet fun buckets =>
-    (buckets.foldl (init := []) (fun acc (_, arr) => arr.foldl (init := acc) fun a e => e.handle :: a), #[])
+  let handles ← pgPoolBox.atomically fun ref => ref.modifyGet fun st => match st with
+    | ⟨urls, buckets⟩ => (buckets.foldl (init := []) (fun acc b => b.entries.foldl (init := acc) fun a e => e.handle :: a), ⟨urls, #[]⟩)
   if !handles.isEmpty then handles.forM (closePgHandle · true)
 
 def clearPoolKey (key : String) : IO Unit := do
-  let handles ← pgPoolBox.atomically fun ref => ref.modifyGet fun buckets =>
-    match findArrIdx buckets (·.1 == key) with
-    | none => ([], buckets)
-    | some idx =>
-        if h : idx < buckets.size then
-          (buckets[idx].2.foldl (init := []) (fun a e => e.handle :: a), eraseBucketSwapPop buckets idx)
-        else ([], buckets)
+  let handles ← pgPoolBox.atomically fun ref => ref.modifyGet fun st => match st with
+    | ⟨urls, buckets⟩ => match findBucketIdx buckets key with
+        | none => ([], ⟨urls, buckets⟩)
+        | some idx => if h : idx < buckets.size then (buckets[idx].entries.foldl (init := []) (fun a e => e.handle :: a), ⟨urls, eraseBucketSwapPop buckets idx⟩) else ([], ⟨urls, buckets⟩)
   if !handles.isEmpty then handles.forM (closePgHandle · true)
 
-private def applyStmtPlan (conn : PgConn) (plan : StmtPlan) (out : WireOutcome) : PgConn :=
-  let initParses := if plan.initRls then 3 else 0
-  let (rlsReady', badInit) :=
-    if plan.initRls then if out.parses >= 3 then (true, false) else (false, true)
-    else (conn.stmts.rlsReady, false)
-  let (entries', nextEvict', badUser) :=
-    if plan.needParse && !plan.stmtName.isEmpty then
-      let userParseDone := out.parses >= initParses + 1
-      let closeDone := !plan.needClose || out.closes >= 1
-      if userParseDone && closeDone && (!plan.needDescribe || out.gotDesc) then
-        let e : PgStmtEntry := { sql := plan.sql, name := plan.stmtName, oids := if plan.needDescribe then out.oids else #[] }
-        if plan.slot < conn.stmts.entries.size then
-          (conn.stmts.entries.set! plan.slot e, (plan.slot + 1) % pgStmtCacheMax, false)
-        else
-          (conn.stmts.entries.push e, conn.stmts.nextEvict, false)
-      else if !userParseDone && (!plan.needClose || out.closes == 0) then
-        (conn.stmts.entries, conn.stmts.nextEvict, false)
-      else
-        let cleared := if plan.needClose && out.closes >= 1 && plan.slot < conn.stmts.entries.size then
-          conn.stmts.entries.set! plan.slot { sql := "", name := plan.stmtName, oids := #[] }
-        else conn.stmts.entries
-        (cleared, conn.stmts.nextEvict, true)
-    else (conn.stmts.entries, conn.stmts.nextEvict, false)
-  { conn with
-      stmts := { rlsReady := rlsReady', nextEvict := nextEvict', entries := entries' },
-      closeOnRelease := conn.closeOnRelease || badInit || badUser }
+private def applyStmtPlan (conn : PgConn) (miss? : Option StmtMiss) (out : WireOutcome) : PgConn :=
+  match miss? with
+  | none => conn
+  | some m =>
+      let initParses := if m.initRls then 3 else 0
+      let (rlsReady', badInit) := if m.initRls then if out.parses >= 3 then (true, false) else (false, true) else (conn.stmts.rlsReady, false)
+      let (entries', nextEvict', badUser) :=
+        if m.needParse && !m.stmtName.isEmpty then
+          let userParseDone := out.parses >= initParses + 1
+          let closeDone := !m.needClose || out.closes >= 1
+          if userParseDone && closeDone && (!m.needDescribe || out.gotDesc) then
+            let e : PgStmtEntry := { sql := m.sql, name := m.stmtName, slot := m.slot, colKinds := if m.needDescribe then out.colKinds else ByteArray.empty }
+            if m.slot < conn.stmts.entries.size then (conn.stmts.entries.set! m.slot e, (m.slot + 1) % pgStmtCacheMax, false)
+            else (conn.stmts.entries.push e, conn.stmts.nextEvict, false)
+          else if !userParseDone && (!m.needClose || out.closes == 0) then (conn.stmts.entries, conn.stmts.nextEvict, false)
+          else
+            let cleared := if m.needClose && out.closes >= 1 && m.slot < conn.stmts.entries.size then
+              conn.stmts.entries.set! m.slot { sql := "", name := m.stmtName, slot := m.slot, colKinds := ByteArray.empty }
+            else conn.stmts.entries
+            (cleared, conn.stmts.nextEvict, true)
+        else (conn.stmts.entries, conn.stmts.nextEvict, false)
+      { conn with
+          stmts := { rlsReady := rlsReady', nextEvict := nextEvict', entries := entries' },
+          closeOnRelease := conn.closeOnRelease || badInit || badUser }
 
 private def isStmtCacheErr (msg : String) : Bool :=
   Qed.Str.containsBytes msg "[26000]" || Qed.Str.containsBytes msg "[42P05]" ||
     (Qed.Str.containsBytes msg "[0A000]" && Qed.Str.containsBytes msg "cached plan")
 
-private def runWire (conn : PgConn) (wire : ByteArray) (captureStep : Nat) (initOids : Array Nat)
+private def runWire (conn : PgConn) (wire : ByteArray) (captureStep : Nat) (initColKinds : ByteArray)
     (errPfx : String) (fuel : Nat) : IO (WireRunRes × PgConn) := do
   match ← Prim.outboundWriteAll conn.handle wire with
   | .error e => return (.writeErr s!"{errPfx}: {e}", { conn with healthy := false })
   | .ok () =>
-      match ← (collectQueryResultLoop conn.handle conn.buf conn.off captureStep 0 0 0 false initOids #[] 0 "" none fuel 65536).run with
+      match ← (collectQueryResultLoop conn.handle conn.buf conn.off captureStep 0 0 0 false initColKinds #[] 0 "" none fuel 65536).run with
       | .error e => return (.readErr e, { conn with healthy := false })
       | .ok (out, b', o') => return (.ok out, { conn with buf := b', off := o', txStatus := out.txStatus, healthy := true })
 
 def execOnConn (conn : PgConn) (sql : String) (params : Array SqlVal) : IO (Except String (DbResult × PgConn) × PgConn) := do
-  let (wire, plan) := encodeCachedExtStep conn.stmts sql params
-  match ← runWire conn wire 0 plan.initOids "postgres query write failed" 65536 with
+  let (wire, colKinds, miss?) := encodeCachedExtStep conn.stmts sql params
+  match ← runWire conn wire 0 colKinds "postgres query write failed" 65536 with
   | (.writeErr e, c') | (.readErr e, c') => return (.error e, c')
   | (.ok out, c') =>
-      let c'' := applyStmtPlan c' plan out
+      let c'' := applyStmtPlan c' miss? out
       match out.err? with
       | some (_, e) =>
-          if isStmtCacheErr e then
-            clearPoolKey c''.poolKey
-            return (.error e, { c'' with closeOnRelease := true })
+          if isStmtCacheErr e then clearPoolKey c''.poolKey; return (.error e, { c'' with closeOnRelease := true })
           else return (.error e, c'')
       | none => return (.ok (out.res, c''), c'')
 
 def execSimpleOnConnTag (conn : PgConn) (sql : String) : IO (Except String (String × PgConn) × PgConn) := do
-  match ← runWire conn (encodeMsg 0x51 (pushCString ByteArray.empty sql)) 0 #[] "postgres simple query write failed" 65536 with
+  match ← runWire conn (encodeMsg 0x51 (pushCString ByteArray.empty sql)) 0 ByteArray.empty "postgres simple query write failed" 65536 with
   | (.writeErr e, c') | (.readErr e, c') => return (.error e, c')
   | (.ok out, c') =>
-      match out.err? with
-      | some (_, e) => return (.error e, c')
-      | none => return (.ok (out.lastTag, c'), c')
+      match out.err? with | some (_, e) => return (.error e, c') | none => return (.ok (out.lastTag, c'), c')
 
 def execSimpleOnConn (conn : PgConn) (sql : String) : IO (Except String PgConn × PgConn) :=
   (fun (res, c) => (res.map Prod.snd, c)) <$> execSimpleOnConnTag conn sql
 
-private def formatSessionStepErr (step : Nat) (msg : String) : String :=
-  match step with
-  | 0 => s!"postgres BEGIN failed: {msg}"
-  | 1 => s!"postgres RLS session setup failed: {msg}"
-  | 3 => s!"postgres COMMIT failed: {msg}"
-  | _ => msg
+private def formatSessionStepErr : Nat → String → String
+  | 0, msg => s!"postgres BEGIN failed: {msg}" | 1, msg => s!"postgres RLS session setup failed: {msg}"
+  | 3, msg => s!"postgres COMMIT failed: {msg}" | _, msg => msg
 
 private def cleanupSessionConn (c : PgConn) : IO Unit := do
-  if c.healthy && c.txStatus != 0x49 then
-    let (_, cRb) ← execSimpleOnConn c "ROLLBACK"
-    releaseConn cRb
+  if c.healthy && c.txStatus != 0x49 then let (_, cRb) ← execSimpleOnConn c "ROLLBACK"; releaseConn cRb
   else releaseConn c
 
 private def runPlannedWithRetry (cfg : PgConnParams) (poolKey : String) (initConn? : Option (PgConn × Bool))
-    (buildWire : PgStmtCache → ByteArray × StmtPlan) (captureStep fuel : Nat) (isReadOnly : Bool)
+    (buildWire : PgStmtCache → ByteArray × ByteArray × Option StmtMiss) (captureStep fuel : Nat) (isReadOnly : Bool)
     (forceFresh : Bool := false) : Nat → IO (Except String (WireOutcome × PgConn))
   | 0 => return .error "postgres query failed after retry"
   | attemptsLeft + 1 => do
@@ -864,17 +953,17 @@ private def runPlannedWithRetry (cfg : PgConnParams) (poolKey : String) (initCon
             if forceFresh then
               match ← (connectPg cfg poolKey).run with | .ok c => pure (c, false) | .error e => return .error e
             else
-              match ← acquireConnWithKey cfg poolKey with | .ok p => pure p | .error e => return .error e
-      let (wire, plan) := buildWire conn.stmts
-      let usedCache := !plan.needParse || (captureStep == 2 && !plan.initRls)
-      match ← runWire conn wire captureStep plan.initOids "postgres query write failed" fuel with
+              let skipAliveMs := if isReadOnly && attemptsLeft > 0 then 500 else 0
+              match ← acquireConnWithKey cfg poolKey skipAliveMs with | .ok p => pure p | .error e => return .error e
+      let (wire, colKinds, miss?) := buildWire conn.stmts
+      let usedCache := match miss? with | none => true | some m => !m.needParse || (captureStep == 2 && !m.initRls)
+      match ← runWire conn wire captureStep colKinds "postgres query write failed" fuel with
       | (.ok out, c') =>
-          let c'' := applyStmtPlan c' plan out
+          let c'' := applyStmtPlan c' miss? out
           match out.err? with
           | some (_, msg) =>
               if usedCache && isStmtCacheErr msg && attemptsLeft > 0 then
-                releaseConn { c'' with healthy := false }
-                clearPoolKey poolKey
+                releaseConn { c'' with healthy := false }; clearPoolKey poolKey
                 runPlannedWithRetry cfg poolKey none buildWire captureStep fuel isReadOnly true attemptsLeft
               else return .ok (out, c'')
           | none => return .ok (out, c'')
@@ -889,17 +978,16 @@ private def runPlannedWithRetry (cfg : PgConnParams) (poolKey : String) (initCon
 
 def execParameterized (pgUrl : String) (sql : String) (params : Array SqlVal) (ssrfGuard : Bool := false)
     (isReadOnly : Bool := false) : IO (Except String DbResult) := ExceptT.run do
-  let (cfg, key) ← liftE (resolvePgUrlCached pgUrl ssrfGuard)
-  let (out, c') ← liftE (runPlannedWithRetry cfg key none (fun st => encodeCachedExtStep st sql params) 0 65536 isReadOnly false 2)
+  let (cfg, key, conn, wasReused) ← liftE (acquireUrlConn pgUrl ssrfGuard (if isReadOnly then 500 else 0))
+  let (out, c') ← liftE (runPlannedWithRetry cfg key (some (conn, wasReused)) (fun st => encodeCachedExtStep st sql params) 0 65536 isReadOnly false 2)
   releaseConn c'
   match out.err? with | some (_, e) => throw e | none => return out.res
 
 def execParameterizedWithSession (pgUrl : String) (sql : String) (params : Array SqlVal)
     (userId principalTag : String) (ssrfGuard : Bool := false) (claimsJson : String := "{}")
     (isReadOnly : Bool := false) : IO (Except String DbResult) := ExceptT.run do
-  let (cfg, key) ← liftE (resolvePgUrlCached pgUrl ssrfGuard)
-  let build := fun st => encodeCachedSessionPipeline st userId principalTag claimsJson sql params true
-  let (out, c') ← liftE (runPlannedWithRetry cfg key none build 2 65568 isReadOnly false 2)
+  let (cfg, key, conn, wasReused) ← liftE (acquireUrlConn pgUrl ssrfGuard (if isReadOnly then 500 else 0))
+  let (out, c') ← liftE (runPlannedWithRetry cfg key (some (conn, wasReused)) (fun st => encodeCachedSessionPipeline st userId principalTag claimsJson sql params true) 2 65568 isReadOnly false 2)
   match out.err? with
   | some (step, msg) => cleanupSessionConn c'; throw (formatSessionStepErr step msg)
   | none =>
@@ -913,8 +1001,7 @@ def execParameterizedWithSession (pgUrl : String) (sql : String) (params : Array
 def beginSessionExec (cfg : PgConnParams) (conn : PgConn) (wasReused : Bool)
     (userId principalTag claimsJson sql : String) (params : Array SqlVal) (isReadOnly : Bool := false) :
     IO (Except (String × Option PgConn) (DbResult × PgConn)) := do
-  let build := fun st => encodeCachedSessionPipeline st userId principalTag claimsJson sql params false
-  match ← runPlannedWithRetry cfg conn.poolKey (some (conn, wasReused)) build 2 65568 isReadOnly false 2 with
+  match ← runPlannedWithRetry cfg conn.poolKey (some (conn, wasReused)) (fun st => encodeCachedSessionPipeline st userId principalTag claimsJson sql params false) 2 65568 isReadOnly false 2 with
   | .error e => return .error (e, none)
   | .ok (out, c') =>
       match out.err? with
@@ -926,15 +1013,11 @@ def beginSessionExec (cfg : PgConnParams) (conn : PgConn) (wasReused : Bool)
             cleanupSessionConn c'; return .error ("postgres transaction did not enter active state", none)
           return .ok (out.res, c')
 
-def execDdl (pgUrl : String) (ddl : String) (ssrfGuard : Bool := false) : IO (Except String Unit) :=
-  ExceptT.run do
-    if ddl.trimAscii.toString.isEmpty then return ()
-    let (cfg, key) ← liftE (resolvePgUrlCached pgUrl ssrfGuard)
-    let (conn, _) ← liftE (acquireConnWithKey cfg key)
-    let (res, conn') ← execSimpleOnConn conn ddl
-    releaseConn { conn' with closeOnRelease := true }
-    clearPoolKey key
-    discard <| liftP res
+def execDdl (pgUrl : String) (ddl : String) (ssrfGuard : Bool := false) : IO (Except String Unit) := ExceptT.run do
+  if ddl.trimAscii.toString.isEmpty then return ()
+  let (_, key, conn, _) ← liftE (acquireUrlConn pgUrl ssrfGuard 0)
+  let (res, conn') ← execSimpleOnConn conn ddl
+  releaseConn { conn' with closeOnRelease := true }; clearPoolKey key; discard <| liftP res
 
 /-! ## Auto-Managed Local PostgreSQL 19 Cluster (`LocalPg`) -/
 
@@ -942,67 +1025,47 @@ namespace LocalPg
 
 def pgVersion : String := "19.0.0"
 
-private def pgArchiveSpec (os arch : String) : Option (String × String) :=
-  match os, arch with
-  | "Linux", "x86_64" | "Linux", "amd64" =>
-      some ("postgresql-19.0.0-x86_64-unknown-linux-gnu.tar.gz", "ec7044fb9e2f1126383a869e463c8028d403d161c6a4a88501f43ca64112b623")
-  | "Linux", "aarch64" | "Linux", "arm64" =>
-      some ("postgresql-19.0.0-aarch64-unknown-linux-gnu.tar.gz", "256ae47d0e9e0e6e22586643e10ed554b54d5679b6f401ef63d09a0fbc3368d2")
-  | "Darwin", "arm64" | "Darwin", "aarch64" =>
-      some ("postgresql-19.0.0-aarch64-apple-darwin.tar.gz", "3165a453906bb345f54e189f65db828a76d60e7696191afd26fca6dc73ba51a4")
-  | "Darwin", "x86_64" =>
-      some ("postgresql-19.0.0-x86_64-apple-darwin.tar.gz", "f255a9c1a3489b4125794c7d2221ff6d82466d5da24876a3a9655c5a596e2efd")
+private def pgArchiveSpec : String → String → Option (String × String)
+  | "Linux", "x86_64" | "Linux", "amd64" => some ("postgresql-19.0.0-x86_64-unknown-linux-gnu.tar.gz", "ec7044fb9e2f1126383a869e463c8028d403d161c6a4a88501f43ca64112b623")
+  | "Linux", "aarch64" | "Linux", "arm64" => some ("postgresql-19.0.0-aarch64-unknown-linux-gnu.tar.gz", "256ae47d0e9e0e6e22586643e10ed554b54d5679b6f401ef63d09a0fbc3368d2")
+  | "Darwin", "arm64" | "Darwin", "aarch64" => some ("postgresql-19.0.0-aarch64-apple-darwin.tar.gz", "3165a453906bb345f54e189f65db828a76d60e7696191afd26fca6dc73ba51a4")
+  | "Darwin", "x86_64" => some ("postgresql-19.0.0-x86_64-apple-darwin.tar.gz", "f255a9c1a3489b4125794c7d2221ff6d82466d5da24876a3a9655c5a596e2efd")
   | _, _ => none
 
 private def runCmd (cmd : String) (args : Array String) : IO (Except String String) := do
   let out ← IO.Process.output { cmd, args, stdin := .null }
   if out.exitCode == 0 then return .ok out.stdout.trimAscii.toString
-  else
-    let err := out.stderr.trimAscii.toString
-    return .error s!"{cmd} failed (exit {out.exitCode}): {if err.isEmpty then out.stdout.trimAscii.toString else err}"
-
+  else let err := out.stderr.trimAscii.toString; return .error s!"{cmd} failed (exit {out.exitCode}): {if err.isEmpty then out.stdout.trimAscii.toString else err}"
 private def hasPgBins (binDir : String) : IO Bool := do
-  if !(← System.FilePath.pathExists ⟨s!"{binDir}/initdb"⟩) then return false
-  System.FilePath.pathExists ⟨s!"{binDir}/pg_ctl"⟩
-
+  if !(← System.FilePath.pathExists ⟨s!"{binDir}/initdb"⟩) then return false else System.FilePath.pathExists ⟨s!"{binDir}/pg_ctl"⟩
+private def getNonEmptyEnv (name : String) : IO (Option String) := do
+  match ← IO.getEnv name with | none => return none | some v => let t := v.trimAscii.toString; return if t.isEmpty then none else some t
+private def rmQuiet (p : String) (isDir := true) : IO Unit := do
+  try if isDir then IO.FS.removeDirAll ⟨p⟩ else IO.FS.removeFile ⟨p⟩ catch _ => pure ()
+private def readFileQuiet (p : System.FilePath) : IO String := try IO.FS.readFile p catch _ => pure ""
 private def pgCacheRoot : IO String := do
-  if let some dir ← IO.getEnv "QED_PG_CACHE_DIR" then
-    let t := dir.trimAscii.toString; if !t.isEmpty then return t
-  if let some home ← IO.getEnv "HOME" then
-    let t := home.trimAscii.toString; if !t.isEmpty then return s!"{t}/.qed/pg"
+  if let some dir ← getNonEmptyEnv "QED_PG_CACHE_DIR" then return dir
+  if let some home ← getNonEmptyEnv "HOME" then return s!"{home}/.qed/pg"
   return "/tmp/qed-pg-cache"
-
-private def withDownloadedTarball {α : Type} (cacheRoot tag archive url expectedSha label : String)
-    (extraDir? : Option String) (body : String → String → PgM α) : PgM α := do
-  let rand ← Prim.randomHex 8
-  let tmpDir := s!"{cacheRoot}/.tmp-{tag}-{rand}"
-  let tarPath := s!"{tmpDir}/{archive}"
+private def withDownloadedTarball {α : Type} (cacheRoot tag archive url expectedSha label : String) (extraDir? : Option String) (body : String → String → PgM α) : PgM α := do
+  let tmpDir := s!"{cacheRoot}/.tmp-{tag}-{← Prim.randomHex 8}"; let tarPath := s!"{tmpDir}/{archive}"
   IO.FS.createDirAll ⟨extraDir?.map (s!"{tmpDir}/{·}") |>.getD tmpDir⟩
   try
     discard <| liftE (runCmd "curl" #["-fsSL", "--retry", "2", "-o", tarPath, url])
     let actualSha := Qed.Proto.encodeHex (← Prim.sha256 (← IO.FS.readBinFile ⟨tarPath⟩))
     if actualSha != expectedSha then throw s!"SHA-256 mismatch for {label}: expected {expectedSha}, got {actualSha}"
     body tmpDir tarPath
-  finally
-    try IO.FS.removeDirAll ⟨tmpDir⟩ catch _ => pure ()
+  finally rmQuiet tmpDir
 
-/-- Locate or auto-download pinned PostgreSQL 19.0.0 binaries (`initdb`, `pg_ctl`, `postgres`). -/
 def ensurePgBinDir : IO (Except String String) := ExceptT.run do
-  if let some custom ← IO.getEnv "QED_PG_BIN_DIR" then
-    let t := custom.trimAscii.toString
-    if !t.isEmpty then
-      if ← hasPgBins t then return t
-      throw s!"QED_PG_BIN_DIR `{t}` does not contain `initdb` and `pg_ctl`"
-  let cacheRoot ← pgCacheRoot
-  let verDir := s!"{cacheRoot}/{pgVersion}"
-  let binDir := s!"{verDir}/bin"
+  if let some custom ← getNonEmptyEnv "QED_PG_BIN_DIR" then
+    if ← hasPgBins custom then return custom
+    throw s!"QED_PG_BIN_DIR `{custom}` does not contain `initdb` and `pg_ctl`"
+  let cacheRoot ← pgCacheRoot; let verDir := s!"{cacheRoot}/{pgVersion}"; let binDir := s!"{verDir}/bin"
   if ← hasPgBins binDir then return binDir
-  let os ← liftE (runCmd "uname" #["-s"])
-  let arch ← liftE (runCmd "uname" #["-m"])
-  let some (archive, expectedSha) := pgArchiveSpec os arch
-    | throw s!"no prebuilt PostgreSQL {pgVersion} binary for platform {os}/{arch} (set QED_PG_BIN_DIR to a local PostgreSQL bin directory)"
-  let url := s!"https://github.com/theseus-rs/postgresql-binaries/releases/download/{pgVersion}/{archive}"
-  withDownloadedTarball cacheRoot "pg" archive url expectedSha archive (some "extract") fun tmpDir tarPath => do
+  let os ← liftE (runCmd "uname" #["-s"]); let arch ← liftE (runCmd "uname" #["-m"])
+  let some (archive, expectedSha) := pgArchiveSpec os arch | throw s!"no prebuilt PostgreSQL {pgVersion} binary for platform {os}/{arch} (set QED_PG_BIN_DIR to a local PostgreSQL bin directory)"
+  withDownloadedTarball cacheRoot "pg" archive s!"https://github.com/theseus-rs/postgresql-binaries/releases/download/{pgVersion}/{archive}" expectedSha archive (some "extract") fun tmpDir tarPath => do
     let extractDir := s!"{tmpDir}/extract"
     discard <| liftE (runCmd "tar" #["-xzf", tarPath, "--strip-components=1", "-C", extractDir])
     if !(← hasPgBins binDir) then try IO.FS.rename ⟨extractDir⟩ ⟨verDir⟩ catch _ => pure ()
@@ -1012,153 +1075,91 @@ def ensurePgBinDir : IO (Except String String) := ExceptT.run do
 def pgvectorVersion : String := "0.8.7"
 private def pgvectorSha256 : String := "cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85"
 initialize pgvectorEnsuredRef : IO.Ref Bool ← IO.mkRef false
-
 private def ensureControlTrusted (controlPath : System.FilePath) : IO Unit := do
   if ← controlPath.pathExists then
-    let txt ← try IO.FS.readFile controlPath catch _ => pure ""
-    if !txt.isEmpty && !txt.contains "trusted = true" then
-      try IO.FS.writeFile controlPath (txt ++ "\ntrusted = true\n") catch _ => pure ()
+    let txt ← readFileQuiet controlPath
+    if !txt.isEmpty && !txt.contains "trusted = true" then try IO.FS.writeFile controlPath (txt ++ "\ntrusted = true\n") catch _ => pure ()
 
-/-- Auto-build and cache pinned `pgvector` against the local PostgreSQL 19 installation
-    on first use of a `Vector(N)` column. Marks `vector.control` trusted so the non-superuser
-    `qed_app` role can run `CREATE EXTENSION IF NOT EXISTS "vector"` under `FORCE RLS`. -/
 def ensurePgvectorInstalled : IO (Except String Unit) := ExceptT.run do
   if ← pgvectorEnsuredRef.get then return ()
-  let binDir ← liftE ensurePgBinDir
-  let pgConfig := s!"{binDir}/pg_config"
-  if !(← System.FilePath.pathExists ⟨pgConfig⟩) then
-    throw s!"`pg_config` not found in `{binDir}` (required to build `pgvector`)"
-  let shareDir ← liftE (runCmd pgConfig #["--sharedir"])
-  let libDir ← liftE (runCmd pgConfig #["--pkglibdir"])
+  let binDir ← liftE ensurePgBinDir; let pgConfig := s!"{binDir}/pg_config"
+  if !(← System.FilePath.pathExists ⟨pgConfig⟩) then throw s!"`pg_config` not found in `{binDir}` (required to build `pgvector`)"
+  let shareDir ← liftE (runCmd pgConfig #["--sharedir"]); let libDir ← liftE (runCmd pgConfig #["--pkglibdir"])
   let controlPath : System.FilePath := ⟨s!"{shareDir}/extension/vector.control"⟩
   let hasLib ← do if ← System.FilePath.pathExists ⟨s!"{libDir}/vector.so"⟩ then pure true else System.FilePath.pathExists ⟨s!"{libDir}/vector.dylib"⟩
-  if hasLib then
-    if ← controlPath.pathExists then ensureControlTrusted controlPath; pgvectorEnsuredRef.set true; return ()
-  let cacheRoot ← pgCacheRoot
-  let archive := s!"v{pgvectorVersion}.tar.gz"
-  let url := s!"https://github.com/pgvector/pgvector/archive/refs/tags/{archive}"
-  withDownloadedTarball cacheRoot "pgvector" archive url pgvectorSha256 s!"pgvector v{pgvectorVersion}" none fun tmpDir tarPath => do
+  if hasLib then if ← controlPath.pathExists then ensureControlTrusted controlPath; pgvectorEnsuredRef.set true; return ()
+  let cacheRoot ← pgCacheRoot; let archive := s!"v{pgvectorVersion}.tar.gz"
+  withDownloadedTarball cacheRoot "pgvector" archive s!"https://github.com/pgvector/pgvector/archive/refs/tags/{archive}" pgvectorSha256 s!"pgvector v{pgvectorVersion}" none fun tmpDir tarPath => do
     let srcDir := s!"{tmpDir}/pgvector-{pgvectorVersion}"
     discard <| liftE (runCmd "tar" #["-xzf", tarPath, "-C", tmpDir])
     discard <| liftE (runCmd "make" #["-C", srcDir, s!"PG_CONFIG={pgConfig}", "OPTFLAGS=", "-j4"])
     discard <| liftE (runCmd "make" #["-C", srcDir, s!"PG_CONFIG={pgConfig}", "OPTFLAGS=", "install"])
-    ensureControlTrusted controlPath
-    pgvectorEnsuredRef.set true
+    ensureControlTrusted controlPath; pgvectorEnsuredRef.set true
 
-structure ClusterHandle where
-  binDir     : String
-  dataDir    : String
-  sockDir    : String
-  port       : UInt16
-  suUrl      : String
-  appBaseUrl : String
-deriving Inhabited
+structure ClusterHandle where (binDir dataDir sockDir : String) (port : UInt16) (suUrl appBaseUrl : String) deriving Inhabited
 
 def sanitizeDbName (raw : String) : String :=
-  let cleaned := String.ofList <| raw.toList.map fun c =>
-    let lc := c.toLower; let n := lc.toNat
-    if (97 ≤ n && n ≤ 122) || (48 ≤ n && n ≤ 57) || n == 95 then lc else '_'
-  let prefixed := match cleaned.toList with
-    | [] => "qed_local"
-    | c :: _ => if (97 ≤ c.toNat && c.toNat ≤ 122) || c == '_' then cleaned else "qed_" ++ cleaned
+  let cleaned := String.ofList <| raw.toList.map fun c => let lc := c.toLower; let n := lc.toNat; if (97 ≤ n && n ≤ 122) || (48 ≤ n && n ≤ 57) || n == 95 then lc else '_'
+  let prefixed := match cleaned.toList with | [] => "qed_local" | c :: _ => if (97 ≤ c.toNat && c.toNat ≤ 122) || c == '_' then cleaned else "qed_" ++ cleaned
   String.ofList (prefixed.toList.take 63)
 
 def replaceUrlDatabase (baseUrl newDb : String) : String :=
   let (beforeQ, qPart) := match baseUrl.splitOn "?" with | a :: b :: _ => (a, "?" ++ b) | _ => (baseUrl, "")
-  let schemePrefix := if beforeQ.startsWith "postgresql://" then "postgresql://" else if beforeQ.startsWith "postgres://" then "postgres://" else ""
-  let rest := String.Pos.Raw.extract beforeQ ⟨schemePrefix.utf8ByteSize⟩ ⟨beforeQ.utf8ByteSize⟩
-  let authAndHost := match rest.splitOn "/" with | a :: _ => a | [] => rest
-  s!"{schemePrefix}{authAndHost}/{Qed.encodeSeg newDb}{qPart}"
+  let pfx := if beforeQ.startsWith "postgresql://" then "postgresql://" else if beforeQ.startsWith "postgres://" then "postgres://" else ""
+  let rest := String.Pos.Raw.extract beforeQ ⟨pfx.utf8ByteSize⟩ ⟨beforeQ.utf8ByteSize⟩
+  s!"{pfx}{match rest.splitOn "/" with | a :: _ => a | [] => rest}/{Qed.encodeSeg newDb}{qPart}"
 
 private def localSuPass : String := "qed_local_su"
 private def localAppUser : String := "qed_app"
 private def localAppPass : String := "qed_local"
-private def mkLocalUrl (user pass : String) (port : UInt16) (db : String := "postgres") : String :=
-  s!"postgres://{user}:{pass}@127.0.0.1:{port}/{db}?sslmode=disable"
+private def mkLocalUrl (user pass : String) (port : UInt16) (db : String := "postgres") : String := s!"postgres://{user}:{pass}@127.0.0.1:{port}/{db}?sslmode=disable"
 
-/-- Start (and initialize if needed) a local PostgreSQL 19 cluster with a non-superuser
-    `qed_app` role (`NOSUPERUSER NOBYPASSRLS CREATEDB`) so `FORCE ROW LEVEL SECURITY`
-    is genuinely enforced in local dev and tests. -/
 def startCluster (dataDir : String) : IO (Except String ClusterHandle) := ExceptT.run do
-  let binDir ← liftE ensurePgBinDir
-  let rand ← Prim.randomHex 6
-  let sockDir := s!"/tmp/qed-pg-{rand}"
-  IO.FS.createDirAll ⟨sockDir⟩
-  let logFile := s!"{dataDir}/qed-pg.log"
+  let binDir ← liftE ensurePgBinDir; let sockDir := s!"/tmp/qed-pg-{← Prim.randomHex 6}"; IO.FS.createDirAll ⟨sockDir⟩; let logFile := s!"{dataDir}/qed-pg.log"
   if !(← System.FilePath.pathExists ⟨s!"{dataDir}/PG_VERSION"⟩) then
-    IO.FS.createDirAll ⟨dataDir⟩
-    let pwFile := s!"{sockDir}/pw"
-    IO.FS.writeFile ⟨pwFile⟩ (localSuPass ++ "\n")
-    try
-      discard <| liftE (runCmd s!"{binDir}/initdb" #["-D", dataDir, "-U", "postgres", "--auth=scram-sha-256",
-        s!"--pwfile={pwFile}", "-E", "UTF8", "--no-locale", "--no-sync"])
-    finally
-      try IO.FS.removeFile ⟨pwFile⟩ catch _ => pure ()
+    IO.FS.createDirAll ⟨dataDir⟩; let pwFile := s!"{sockDir}/pw"; IO.FS.writeFile ⟨pwFile⟩ (localSuPass ++ "\n")
+    try discard <| liftE (runCmd s!"{binDir}/initdb" #["-D", dataDir, "-U", "postgres", "--auth=scram-sha-256", s!"--pwfile={pwFile}", "-E", "UTF8", "--no-locale", "--no-sync"])
+    finally rmQuiet pwFile false
   let port ← Prim.freePort
   let pgOpts := s!"-k {sockDir} -h 127.0.0.1 -p {port} -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=100"
   if let .error e ← liftIO (runCmd s!"{binDir}/pg_ctl" #["-D", dataDir, "-l", logFile, "-w", "-t", "15", "-o", pgOpts, "start"]) then
-    let logTail ← try IO.FS.readFile ⟨logFile⟩ catch _ => pure ""
-    try IO.FS.removeDirAll ⟨sockDir⟩ catch _ => pure ()
-    throw s!"{e}{if logTail.isEmpty then "" else "\n" ++ logTail}"
-  let suUrl := mkLocalUrl "postgres" localSuPass port
-  let appBaseUrl := mkLocalUrl localAppUser localAppPass port
-  let ensureRoleSql :=
-    s!"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{localAppUser}') THEN " ++
-    s!"CREATE ROLE {localAppUser} LOGIN NOSUPERUSER NOBYPASSRLS CREATEDB NOCREATEROLE PASSWORD '{localAppPass}'; END IF; END $$;"
+    let logTail ← readFileQuiet ⟨logFile⟩; rmQuiet sockDir; throw s!"{e}{if logTail.isEmpty then "" else "\n" ++ logTail}"
+  let suUrl := mkLocalUrl "postgres" localSuPass port; let appBaseUrl := mkLocalUrl localAppUser localAppPass port
+  let ensureRoleSql := s!"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{localAppUser}') THEN CREATE ROLE {localAppUser} LOGIN NOSUPERUSER NOBYPASSRLS CREATEDB NOCREATEROLE PASSWORD '{localAppPass}'; END IF; END $$;"
   if let .error e ← liftIO (execDdl suUrl ensureRoleSql) then
-    discard <| liftIO (runCmd s!"{binDir}/pg_ctl" #["-D", dataDir, "-m", "immediate", "stop"])
-    try IO.FS.removeDirAll ⟨sockDir⟩ catch _ => pure ()
+    discard <| liftIO (runCmd s!"{binDir}/pg_ctl" #["-D", dataDir, "-m", "immediate", "stop"]); rmQuiet sockDir
     throw s!"failed creating local role `{localAppUser}`: {e}"
   return { binDir, dataDir, sockDir, port, suUrl, appBaseUrl }
 
 def stopCluster (h : ClusterHandle) : IO Unit := do
-  clearPool
-  discard <| runCmd s!"{h.binDir}/pg_ctl" #["-D", h.dataDir, "-m", "immediate", "stop"]
-  try IO.FS.removeDirAll ⟨h.sockDir⟩ catch _ => pure ()
+  clearPool; discard <| runCmd s!"{h.binDir}/pg_ctl" #["-D", h.dataDir, "-m", "immediate", "stop"]; rmQuiet h.sockDir
 
 initialize sharedBaseUrlRef : IO.Ref (Option String) ← IO.mkRef none
 initialize ensuredDbsRef : IO.Ref (Std.HashMap String String) ← IO.mkRef {}
-
 def setSharedBaseUrl? (url? : Option String) : IO Unit := do sharedBaseUrlRef.set url?; ensuredDbsRef.set {}
 def getSharedBaseUrl? : IO (Option String) := sharedBaseUrlRef.get
 
-/-- Ensure database `dbName` exists on the PostgreSQL server identified by `appBaseUrl`,
-    returning a connection URL targeting that database. -/
 def ensureDatabase (appBaseUrl dbName : String) : IO (Except String String) := ExceptT.run do
-  let safe := sanitizeDbName dbName
-  let cacheKey := s!"{appBaseUrl}|{safe}"
+  let safe := sanitizeDbName dbName; let cacheKey := s!"{appBaseUrl}|{safe}"
   if let some cached := (← ensuredDbsRef.get)[cacheKey]? then return cached
   let checkRes ← liftE (execParameterized appBaseUrl "SELECT 1 FROM pg_database WHERE datname = $1" #[.text safe])
   if checkRes.rows.isEmpty then
     if let .error e ← liftIO (execDdl appBaseUrl s!"CREATE DATABASE \"{safe}\"") then
-      if !(e.contains "42P04" || e.contains "23505" || e.contains "already exists") then
-        throw s!"CREATE DATABASE \"{safe}\" failed: {e}"
-  let dbUrl := replaceUrlDatabase appBaseUrl safe
-  ensuredDbsRef.modify (·.insert cacheKey dbUrl)
-  return dbUrl
+      if !(e.contains "42P04" || e.contains "23505" || e.contains "already exists") then throw s!"CREATE DATABASE \"{safe}\" failed: {e}"
+  let dbUrl := replaceUrlDatabase appBaseUrl safe; ensuredDbsRef.modify (·.insert cacheKey dbUrl); return dbUrl
 
 private def ensurePersistentBaseUrl : IO (Except String String) := ExceptT.run do
-  let dataDir := ".qed/pgdata"
-  let portFile : System.FilePath := ⟨s!"{dataDir}/qed.port"⟩
+  let dataDir := ".qed/pgdata"; let portFile : System.FilePath := ⟨s!"{dataDir}/qed.port"⟩
   if ← portFile.pathExists then
-    let raw ← try IO.FS.readFile portFile catch _ => pure ""
-    if let some p := raw.trimAscii.toString.toNat? then
+    if let some p := (← readFileQuiet portFile).trimAscii.toString.toNat? then
       if p > 0 && p ≤ 65535 then
         let cand := mkLocalUrl localAppUser localAppPass (UInt16.ofNat p)
-        if (← liftIO (execParameterized cand "SELECT 1" #[])).isOk then
-          sharedBaseUrlRef.set (some cand); return cand
+        if (← liftIO (execParameterized cand "SELECT 1" #[])).isOk then sharedBaseUrlRef.set (some cand); return cand
   let h ← liftE (startCluster dataDir)
-  IO.FS.writeFile portFile (toString h.port ++ "\n")
-  sharedBaseUrlRef.set (some h.appBaseUrl)
-  return h.appBaseUrl
+  IO.FS.writeFile portFile (toString h.port ++ "\n"); sharedBaseUrlRef.set (some h.appBaseUrl); return h.appBaseUrl
 
-/-- Resolve a `local` database endpoint to a live local PostgreSQL connection URL. -/
 def resolveLocalUrl (dbName : String) : IO (Except String String) := ExceptT.run do
-  let baseUrl ←
-    if let some u ← sharedBaseUrlRef.get then pure u
-    else if let some envU ← IO.getEnv "QED_LOCAL_PG_URL" then
-      let t := envU.trimAscii.toString; if !t.isEmpty then pure t else liftE ensurePersistentBaseUrl
-    else liftE ensurePersistentBaseUrl
+  let baseUrl ← if let some u ← sharedBaseUrlRef.get then pure u else if let some envU ← getNonEmptyEnv "QED_LOCAL_PG_URL" then pure envU else liftE ensurePersistentBaseUrl
   liftE (ensureDatabase baseUrl dbName)
 
 end LocalPg

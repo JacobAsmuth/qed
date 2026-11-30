@@ -15,6 +15,7 @@ private def decodeRowErr {Row : Type} (decode : DbRow → Except String Row) (r 
 def decodeOptJoinSlice {Row : Type} (decode : DbRow → Except String Row) (slice : DbRow) : Except String (Option Row) :=
   if slice.all (· == .null) then .ok none else (decode slice).map some
 
+@[specialize 1 2]
 private def decodeCheckedArrLoop {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool)
     (errMsg : String) (rows : Array DbRow) (idx : Nat) (acc : Array Row) : Nat → Except ApiError (Array Row)
   | 0 => .ok acc
@@ -22,17 +23,13 @@ private def decodeCheckedArrLoop {Row : Type} (decode : DbRow → Except String 
       if h : idx < rows.size then
         match decode rows[idx] with
         | .error e => .error (ApiError.internal s!"database row decode failed: {e}")
-        | .ok row =>
-            if check row then decodeCheckedArrLoop decode check errMsg rows (idx + 1) (acc.push row) rem
-            else .error (ApiError.internal errMsg)
+        | .ok row => if check row then decodeCheckedArrLoop decode check errMsg rows (idx + 1) (acc.push row) rem else .error (ApiError.internal errMsg)
       else .ok acc
 
 private theorem decodeCheckedArrLoop_sound {Row : Type} (decode : DbRow → Except String Row)
     (check : Row → Bool) (errMsg : String) (rows : Array DbRow) :
-    ∀ (rem idx : Nat) (acc out : Array Row),
-      (∀ r ∈ acc.toList, check r = true) →
-      decodeCheckedArrLoop decode check errMsg rows idx acc rem = .ok out →
-      ∀ r ∈ out.toList, check r = true
+    ∀ (rem idx : Nat) (acc out : Array Row), (∀ r ∈ acc.toList, check r = true) →
+      decodeCheckedArrLoop decode check errMsg rows idx acc rem = .ok out → ∀ r ∈ out.toList, check r = true
   | 0, _, _, _, hacc, h => by cases h; exact hacc
   | rem + 1, idx, acc, out, hacc, h => by
       unfold decodeCheckedArrLoop at h; split at h
@@ -139,13 +136,12 @@ private def dbDecryptRow : List (Nat × EncColSpec) → DbRow → m (Except ApiE
 def dbDecryptResult (encRead : List (Nat × EncColSpec)) (res : DbResult) : m (Except ApiError DbResult) :=
   if encRead.isEmpty then pure (.ok res)
   else (·.map fun rs => { res with rows := rs.toArray }) <$> mapExceptList (dbDecryptRow encRead) res.rows.toList
-
 end DbEnc
 
 private abbrev dbArrPost {Row : Type} (P : Row → Prop) : Except ApiError (Array Row) → Prop
   | .ok rows => ∀ r ∈ rows.toList, P r | .error _ => True
 
-private def decodeCheckedArr {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool) (errMsg : String) (dbRes : DbResult) : Except ApiError (Array Row) :=
+@[inline] private def decodeCheckedArr {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool) (errMsg : String) (dbRes : DbResult) : Except ApiError (Array Row) :=
   decodeCheckedArrLoop decode check errMsg dbRes.rows 0 (Array.mkEmpty dbRes.rows.size) dbRes.rows.size
 
 def decodeRowsArr {Row : Type} (decode : DbRow → Except String Row) (dbRes : DbResult) : Except ApiError (Array Row) :=
@@ -164,8 +160,7 @@ private theorem decodeCheckedArr_post {Row : Type} (decode : DbRow → Except St
   | ok out => exact fun r hr => hP r (decodeCheckedArrLoop_sound decode check errMsg dbRes.rows dbRes.rows.size 0 _ out (fun _ hm => by simp at hm) hd r hr)
 
 private theorem decodeCheckedOne_post {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool) (errMsg : String)
-    {P : Row → Prop} (hP : ∀ r, check r = true → P r) (dbRes : DbResult) :
-    srvEnsPostOpt P (decodeCheckedOne decode check errMsg dbRes) := by
+    {P : Row → Prop} (hP : ∀ r, check r = true → P r) (dbRes : DbResult) : srvEnsPostOpt P (decodeCheckedOne decode check errMsg dbRes) := by
   unfold srvEnsPostOpt decodeCheckedOne
   cases dbRes.rows[0]? with
   | none => trivial
@@ -202,10 +197,8 @@ private def chunkList {α : Type} (n : Nat) (xs : List α) : List (List α) := c
 private theorem mem_chunkListAux {α : Type} (n : Nat) :
     ∀ (xs : List α) (fuel : Nat) (ch : List α), ch ∈ chunkListAux n xs fuel → ∀ r ∈ ch, r ∈ xs
   | [], _, _, h | _ :: _, 0, _, h => by simp [chunkListAux] at h
-  | x :: xs, fuel + 1, ch, h => by
-      rcases List.mem_cons.1 h with rfl | htl
-      · exact fun _ => List.mem_of_mem_take
-      · exact fun r hr => List.mem_of_mem_drop (mem_chunkListAux n ((x :: xs).drop n) fuel ch htl r hr)
+  | x :: xs, fuel + 1, ch, h => (List.mem_cons.1 h).elim (fun heq => heq ▸ fun _ => List.mem_of_mem_take)
+      (fun htl r hr => List.mem_of_mem_drop (mem_chunkListAux n ((x :: xs).drop n) fuel ch htl r hr))
 
 private def dbInsertManyChunkPost {Row : Type} (ch : List Row) (ignoreConflicts hasGuard : Bool)
     (decode : DbRow → Except String Row) (rowInvBool : Row → Bool) (dbRes : DbResult) : Except ApiError (List Row) :=
@@ -298,8 +291,7 @@ private theorem progEffSpec_mapExceptList {α β : Type} (f : α → ThreadProg 
 private theorem progEffSpec_dbEncryptVal (hEnc : ∀ k f a p, EffOk (.aeadEncrypt k f a p)) (spec : EncColSpec) (v : SqlVal) :
     ProgEffSpec Inv A Step EffOk (fun _ => True) (dbEncryptVal (m := ThreadProg σ) spec v) := by
   cases v with
-  | text s => exact progEffSpec_map_triv _ (.io (.aeadEncrypt spec.keyEnv spec.fallback? spec.aad s.toUTF8) _ (hEnc _ _ _ _) fun _ => .pure _ trivial)
-  | bytes bs => exact progEffSpec_map_triv _ (.io (.aeadEncrypt spec.keyEnv spec.fallback? spec.aad bs) _ (hEnc _ _ _ _) fun _ => .pure _ trivial)
+  | text s | bytes s => exact progEffSpec_map_triv _ (.io (.aeadEncrypt spec.keyEnv spec.fallback? spec.aad _) _ (hEnc _ _ _ _) fun _ => .pure _ trivial)
   | _ => exact .pure _ trivial
 
 private theorem progEffSpec_dbEncryptRowVals (hEnc : ∀ k f a p, EffOk (.aeadEncrypt k f a p)) :
@@ -500,33 +492,30 @@ theorem progEffSpec_dbInsertMany_bind {β : Type} {P : Prop} {Post : β → Prop
 end InsertManyProofs
 end ProgEff
 
+private theorem safeIOEnsures_of_progEff {σ α : Type} {p : ThreadProg σ α} {Q : α → Prop}
+    (h : ∀ {Inv : σ → Prop} {A : Prop} {Step : σ → σ → Prop} {Post : α → Prop}, (∀ a, Q a → Post a) → ProgEffSpec Inv A Step (fun _ => True) Post p) :
+    SafeIOEnsures p Q := ⟨h (fun _ _ => trivial), h (fun _ hq => hq)⟩
+
 instance {σ Row : Type} {P : Prop}
     (cfg : DbConfig) (tbl : SqlIdent) (colNames : List SqlIdent) (encodeRow : Row → List SqlVal)
     (conflictCols : List SqlIdent) (ignoreConflicts : Bool) (guard? : Option SqlExpr) (colTypes : List SqlColType)
-    (rows : Array Row) (decode : DbRow → Except String Row)
-    (RowInv : Row → Prop) (rowInvBool : Row → Bool) (hInvSound : ∀ r, rowInvBool r = true → RowInv r)
-    (hInv : ∀ r ∈ rows, RowInv r) (hPolicy : P)
+    (rows : Array Row) (decode : DbRow → Except String Row) (RowInv : Row → Prop) (rowInvBool : Row → Bool)
+    (hInvSound : ∀ r, rowInvBool r = true → RowInv r) (hInv : ∀ r ∈ rows, RowInv r) (hPolicy : P)
     (txId? : Option UInt64) (encWrite : List (String × EncColSpec)) (encRead : List (Nat × EncColSpec)) (auth : AuthToken) :
     SafeIOEnsures (dbInsertMany (m := ThreadProg σ) cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
-      rows decode RowInv rowInvBool hInvSound hInv hPolicy txId? encWrite encRead auth) (dbArrPost RowInv) where
-  noAtomic := progEffSpec_dbInsertMany cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
+      rows decode RowInv rowInvBool hInvSound hInv hPolicy txId? encWrite encRead auth) (dbArrPost RowInv) :=
+  safeIOEnsures_of_progEff fun hP => progEffSpec_dbInsertMany cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
     decode RowInv rowInvBool hInvSound txId? encWrite encRead auth rows hInv hPolicy
     (.inr fun _ _ _ _ => trivial) (fun _ _ => trivial) (fun _ _ _ => trivial) trivial (fun _ => trivial) (fun _ => trivial)
-    (.inr ⟨fun _ => trivial, fun _ _ _ _ => trivial⟩) (fun _ _ => trivial)
-  ensures := progEffSpec_dbInsertMany cfg tbl colNames encodeRow conflictCols ignoreConflicts guard? colTypes
-    decode RowInv rowInvBool hInvSound txId? encWrite encRead auth rows hInv hPolicy
-    (.inr fun _ _ _ _ => trivial) (fun _ _ => trivial) (fun _ _ _ => trivial) trivial (fun _ => trivial) (fun _ => trivial)
-    (.inr ⟨fun _ => trivial, fun _ _ _ _ => trivial⟩) (fun _ h => h)
+    (.inr ⟨fun _ => trivial, fun _ _ _ _ => trivial⟩) hP
 
 instance {σ α : Type} {P : Prop} {Q : Except ApiError α → Prop}
-    (cfg : DbConfig) (q : SqlQuery) (txId? : Option UInt64)
-    (post : DbResult → Except ApiError α) (hPost : ∀ r, Q (post r)) (hErr : ∀ e, Q (.error e)) (pf : P)
+    (cfg : DbConfig) (q : SqlQuery) (txId? : Option UInt64) (post : DbResult → Except ApiError α)
+    (hPost : ∀ r, Q (post r)) (hErr : ∀ e, Q (.error e)) (pf : P)
     (encWrite : List (String × EncColSpec)) (encRead : List (Nat × EncColSpec)) (auth : AuthToken) :
-    SafeIOEnsures (dbRunChecked (Q := Q) (m := ThreadProg σ) cfg q txId? post hPost hErr pf encWrite encRead auth) Q where
-  noAtomic := progEffSpec_dbRunChecked cfg q txId? post hPost hErr pf encWrite encRead auth
-    (.inr (.inr fun _ _ _ _ => trivial)) (fun _ _ => trivial) (.inr ⟨fun _ => trivial, fun _ _ _ _ => trivial⟩) (fun _ _ => trivial)
-  ensures := progEffSpec_dbRunChecked cfg q txId? post hPost hErr pf encWrite encRead auth
-    (.inr (.inr fun _ _ _ _ => trivial)) (fun _ _ => trivial) (.inr ⟨fun _ => trivial, fun _ _ _ _ => trivial⟩) (fun _ h => h)
+    SafeIOEnsures (dbRunChecked (Q := Q) (m := ThreadProg σ) cfg q txId? post hPost hErr pf encWrite encRead auth) Q :=
+  safeIOEnsures_of_progEff fun hP => progEffSpec_dbRunChecked cfg q txId? post hPost hErr pf encWrite encRead auth
+    (.inr (.inr fun _ _ _ _ => trivial)) (fun _ _ => trivial) (.inr ⟨fun _ => trivial, fun _ _ _ _ => trivial⟩) hP
 
 theorem and_inv_pred {Row : Type} {RowInv : Row → Prop} {rowInvBool pred : Row → Bool}
     (hInvSound : ∀ r, rowInvBool r = true → RowInv r) (r : Row) (h : (rowInvBool r && pred r) = true) :
@@ -610,20 +599,15 @@ abbrev dbFindOneProj {Proj : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (d
     (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Proj)) :=
   dbRunChecked (Q := fun _ => True) cfg q txId? (decodeRowOpt decode) (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
 
-abbrev dbCount {P : Prop} (cfg : DbConfig) (q : SqlQuery) (pf : P) (txId? : Option UInt64 := none)
-    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError Nat) :=
+abbrev dbCount {P : Prop} (cfg : DbConfig) (q : SqlQuery) (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError Nat) :=
   dbRun cfg q txId? (decodeFirstCell (α := Nat) id none 0 "COUNT") pf auth
-abbrev dbSumNat {P : Prop} (cfg : DbConfig) (q : SqlQuery) (pf : P) (txId? : Option UInt64 := none)
-    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError Nat) :=
+abbrev dbSumNat {P : Prop} (cfg : DbConfig) (q : SqlQuery) (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError Nat) :=
   dbRun cfg q txId? (decodeFirstCell (α := Nat) id (some 0) 0 "SUM") pf auth
-abbrev dbSumInt {P : Prop} (cfg : DbConfig) (q : SqlQuery) (pf : P) (txId? : Option UInt64 := none)
-    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError Int) :=
+abbrev dbSumInt {P : Prop} (cfg : DbConfig) (q : SqlQuery) (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError Int) :=
   dbRun cfg q txId? (decodeFirstCell (α := Int) id (some 0) 0 "SUM") pf auth
-abbrev dbAggOpt {Val : Type} [FromSql Val] {P : Prop} (cfg : DbConfig) (q : SqlQuery) (_proj : Row → Val) (pf : P) (txId? : Option UInt64 := none)
-    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Val)) :=
+abbrev dbAggOpt {Val : Type} [FromSql Val] {P : Prop} (cfg : DbConfig) (q : SqlQuery) (_proj : Row → Val) (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Val)) :=
   dbRun cfg q txId? (decodeFirstCell (α := Val) some (some none) none "aggregate") pf auth
-abbrev dbDelete {P : Prop} (cfg : DbConfig) (q : SqlQuery) (pf : P) (txId? : Option UInt64 := none)
-    (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError Nat) :=
+abbrev dbDelete {P : Prop} (cfg : DbConfig) (q : SqlQuery) (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError Nat) :=
   dbRun cfg q txId? (fun dbRes => .ok dbRes.affected) pf auth
 
 @[inline] def fromSqlOfField {R α : Type} [FromSql α] (_ : R → α) (v : SqlVal) : Except String α := FromSql.fromSql v
@@ -641,16 +625,14 @@ abbrev dbInsert {P : Prop} (cfg : DbConfig) (q : SqlQuery) (newRow : Row) (RowIn
     (hInv : RowInv newRow) (hPolicy : P) (txId? : Option UInt64 := none)
     (encWrite : List (String × EncColSpec) := []) (requireReturning : Bool := false)
     (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError Row) :=
-  dbRunChecked (Q := srvEnsPost fun r => r = newRow ∧ RowInv r)
-    cfg q txId? (dbInsertPost newRow requireReturning) (dbInsertPost_spec newRow requireReturning hInv)
-    srvEnsPost_err_pf hPolicy encWrite [] auth
+  dbRunChecked (Q := srvEnsPost fun r => r = newRow ∧ RowInv r) cfg q txId?
+    (dbInsertPost newRow requireReturning) (dbInsertPost_spec newRow requireReturning hInv) srvEnsPost_err_pf hPolicy encWrite [] auth
 
 abbrev dbInsertOrIgnore {P : Prop} (cfg : DbConfig) (q : SqlQuery) (newRow : Row) (RowInv : Row → Prop)
     (hInv : RowInv newRow) (hPolicy : P) (txId? : Option UInt64 := none)
     (encWrite : List (String × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Row)) :=
-  dbRunChecked (Q := srvEnsPostOpt fun r => r = newRow ∧ RowInv r)
-    cfg q txId? (dbInsertOrIgnorePost newRow) (dbInsertOrIgnorePost_spec newRow hInv)
-    srvEnsPostOpt_err_pf hPolicy encWrite [] auth
+  dbRunChecked (Q := srvEnsPostOpt fun r => r = newRow ∧ RowInv r) cfg q txId?
+    (dbInsertOrIgnorePost newRow) (dbInsertOrIgnorePost_spec newRow hInv) srvEnsPostOpt_err_pf hPolicy encWrite [] auth
 
 abbrev dbUpsert (cfg : DbConfig) (q : SqlQuery) (newRow : Row) (decode : DbRow → Except String Row)
     (RowInv : Row → Prop) (rowInvBool : Row → Bool) (hInvSound : ∀ r, rowInvBool r = true → RowInv r)
@@ -662,56 +644,36 @@ abbrev dbUpsert (cfg : DbConfig) (q : SqlQuery) (newRow : Row) (decode : DbRow �
     (txId? : Option UInt64 := none) (encWrite : List (String × EncColSpec) := []) (encRead : List (Nat × EncColSpec) := []) : m (Except ApiError Row) :=
   dbRunChecked (Q := srvEnsPost RowInv) cfg q txId? (dbUpsertPost decode rowInvBool) (dbUpsertPost_spec decode rowInvBool hInvSound)
     srvEnsPost_err_pf (And.intro hInv (And.intro hInsPol (And.intro hUpdPolNew (And.intro hUpdPolOld hTrans)))) encWrite encRead ctx.auth
-
 end DbOps
 
 section DbExtraOps
 variable {m : Type → Type} [Monad m] [MonadServer m]
 
-abbrev dbGroupAgg {RowOut : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String RowOut)
-    (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array RowOut)) :=
+abbrev dbGroupAgg {RowOut : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String RowOut) (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array RowOut)) :=
   dbRunChecked (Q := fun _ => True) cfg q txId? (decodeRowsArr decode) (fun _ => trivial) (fun _ => trivial) pf [] [] auth
-abbrev dbMultiAgg {RowOut : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String RowOut)
-    (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array RowOut)) :=
+abbrev dbMultiAgg {RowOut : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String RowOut) (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array RowOut)) :=
   dbRunChecked (Q := fun _ => True) cfg q txId? (decodeRowsArr decode) (fun _ => trivial) (fun _ => trivial) pf [] [] auth
-abbrev dbMultiAggOne {Val : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decodeCell : SqlVal → Except String Val) (emptyVal : Val)
-    (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError Val) :=
-  dbRun cfg q txId? (fun dbRes => match dbRes.rows[0]?.bind (·[0]?) with
-    | none => .ok emptyVal | some v => (decodeCell v).mapError fun e => ApiError.internal s!"database aggregate decode failed: {e}") pf auth
-abbrev dbWindowSelect {Out : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out)
-    (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array Out)) :=
+abbrev dbMultiAggOne {Val : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decodeCell : SqlVal → Except String Val) (emptyVal : Val) (pf : P) (txId? : Option UInt64 := none) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError Val) :=
+  dbRunChecked (Q := fun _ => True) cfg q txId? (fun dbRes => match dbRes.rows[0]?.bind (·[0]?) with | none => .ok emptyVal | some v => (decodeCell v).mapError fun e => ApiError.internal s!"database aggregate decode failed: {e}") (fun _ => trivial) (fun _ => trivial) pf [] [] auth
+abbrev dbWindowSelect {Out : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out) (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array Out)) :=
   dbRunChecked (Q := fun _ => True) cfg q txId? (decodeRowsArr decode) (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
-abbrev dbWindowFindOne {Out : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out)
-    (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Out)) :=
+abbrev dbWindowFindOne {Out : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out) (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Out)) :=
   dbRunChecked (Q := fun _ => True) cfg q txId? (decodeRowOpt decode) (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
-abbrev dbSetOpSelect {Out : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out)
-    (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array Out)) :=
+abbrev dbSetOpSelect {Out : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out) (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array Out)) :=
   dbRunChecked (Q := fun _ => True) cfg q txId? (decodeRowsArr decode) (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
-abbrev dbSetOpFindOne {Out : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out)
-    (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Out)) :=
+abbrev dbSetOpFindOne {Out : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out) (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Out)) :=
   dbRunChecked (Q := fun _ => True) cfg q txId? (decodeRowOpt decode) (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
-abbrev dbRecurseSelect {Out : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out)
-    (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array Out)) :=
+abbrev dbRecurseSelect {Out : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out) (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array Out)) :=
   dbRunChecked (Q := fun _ => True) cfg q txId? (decodeRowsArr decode) (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
-abbrev dbRecurseFindOne {Out : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out)
-    (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Out)) :=
+abbrev dbRecurseFindOne {Out : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out) (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Out)) :=
   dbRunChecked (Q := fun _ => True) cfg q txId? (decodeRowOpt decode) (fun _ => trivial) (fun _ => trivial) pf [] encRead auth
+
 end DbExtraOps
 
-abbrev dbJoinSelect {Out : Type} {P : Prop} {m : Type → Type} [Monad m] [MonadServer m] (cfg : DbConfig) (q : SqlQuery)
-    (decode : DbRow → Except String Out) (check : Out → Bool)
-    (RowPost : Out → Prop) (hCheckSound : ∀ r, check r = true → RowPost r) (pf : P)
-    (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array Out)) :=
-  dbRunChecked (Q := dbArrPost RowPost) cfg q txId?
-    (decodeCheckedArr decode check "database joined row violated verified table invariant or query predicate")
-    (decodeCheckedArr_post _ _ _ hCheckSound) (fun _ => trivial) pf [] encRead auth
-abbrev dbJoinFindOne {Out : Type} {P : Prop} {m : Type → Type} [Monad m] [MonadServer m] (cfg : DbConfig) (q : SqlQuery)
-    (decode : DbRow → Except String Out) (check : Out → Bool)
-    (RowPost : Out → Prop) (hCheckSound : ∀ r, check r = true → RowPost r) (pf : P)
-    (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Out)) :=
-  dbRunChecked (Q := srvEnsPostOpt RowPost) cfg q txId?
-    (decodeCheckedOne decode check "database joined row violated verified table invariant or query predicate")
-    (decodeCheckedOne_post _ _ _ hCheckSound) srvEnsPostOpt_err_pf pf [] encRead auth
+abbrev dbJoinSelect {Out : Type} {P : Prop} {m : Type → Type} [Monad m] [MonadServer m] (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out) (check : Out → Bool) (RowPost : Out → Prop) (hCheckSound : ∀ r, check r = true → RowPost r) (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Array Out)) :=
+  dbRunChecked (Q := dbArrPost RowPost) cfg q txId? (decodeCheckedArr decode check "database joined row violated verified table invariant or query predicate") (decodeCheckedArr_post _ _ _ hCheckSound) (fun _ => trivial) pf [] encRead auth
+abbrev dbJoinFindOne {Out : Type} {P : Prop} {m : Type → Type} [Monad m] [MonadServer m] (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Out) (check : Out → Bool) (RowPost : Out → Prop) (hCheckSound : ∀ r, check r = true → RowPost r) (pf : P) (txId? : Option UInt64 := none) (encRead : List (Nat × EncColSpec) := []) (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError (Option Out)) :=
+  dbRunChecked (Q := srvEnsPostOpt RowPost) cfg q txId? (decodeCheckedOne decode check "database joined row violated verified table invariant or query predicate") (decodeCheckedOne_post _ _ _ hCheckSound) srvEnsPostOpt_err_pf pf [] encRead auth
 
 theorem some_getD_eq_self_iff {α : Type} (o : Option α) (d : α) : some (o.getD d) = o ↔ o ≠ none := by cases o <;> simp
 
@@ -735,16 +697,13 @@ qed_equiv_codec% proto [] (PgIndexInfo, fun x => (x.name, x.definition), fun p :
 qed_equiv_codec% proto [] (PgConstraintInfo, fun x => (x.name, x.columnName, x.ordinalPos), fun p : String × String × Nat => ⟨p.1, p.2.1, p.2.2⟩, fun ⟨_, _, _⟩ => rfl)
 qed_equiv_codec% proto [] (PgTableStat, fun s => (s.schemaName, s.name, s.liveRows), fun p : String × String × Int => ⟨p.1, p.2.1, p.2.2⟩, fun ⟨_, _, _⟩ => rfl)
 
-/-! ### Verified Read-Only `pg_catalog` / `information_schema` `SqlQuery` Builders -/
-
 private def pgCatalogQuery (sc tbl : SqlIdent) (cols : List SqlIdent) (scCol : SqlIdent) (schema : String)
     (tblFilter? : Option (SqlIdent × String)) (ordCol : SqlIdent) : SqlQuery :=
   let scEq := SqlExpr.binOp .eq (.col scCol) (.param (.text schema))
   let w := match tblFilter? with | none => scEq | some (tc, tn) => .binOp .and scEq (.binOp .eq (.col tc) (.param (.text tn)))
   .selectSchema sc tbl cols w [(ordCol, .asc)]
 
-def pgSchemasQuery : SqlQuery :=
-  .selectSchema sql!"information_schema" sql!"schemata" [sql!"schema_name"] .litTrue [(sql!"schema_name", .asc)]
+def pgSchemasQuery : SqlQuery := .selectSchema sql!"information_schema" sql!"schemata" [sql!"schema_name"] .litTrue [(sql!"schema_name", .asc)]
 def pgTablesQuery (schema : String := "public") : SqlQuery :=
   pgCatalogQuery sql!"pg_catalog" sql!"pg_tables" [sql!"schemaname", sql!"tablename", sql!"tableowner"] sql!"schemaname" schema none sql!"tablename"
 def pgColumnsQuery (tableName : String) (schema : String := "public") : SqlQuery :=
@@ -769,14 +728,12 @@ private def pgNullableCell (r : DbRow) (idx : Nat) : Except String Bool :=
   | some _ => .error "expected boolean or YES/NO text for is_nullable"
   | none => .error s!"missing column {idx} (is_nullable)"
 
-/-- Read-only handle for a dynamic runtime PostgreSQL connection URL (SSRF-guarded by default). -/
 structure PgHandle where
   private mk ::
   config : DbConfig
 
 namespace PgHandle
 
-/-- Build a dynamic read-only PostgreSQL handle for a runtime connection URL. -/
 @[noinline] def connect (url : String) (ssrfGuard : Bool := true) (name : String := "dynamic_pg") : PgHandle :=
   ⟨DbConfig.forPostgresUrl url ssrfGuard name⟩
 instance : Inhabited PgHandle := ⟨connect ""⟩
@@ -835,7 +792,6 @@ instance (pg : PgHandle) (sc t : SqlIdent) (cols : List SqlIdent) (w : SqlExpr) 
 end SafeIOInstances
 end PgHandle
 
-/-- Shorthand constructor for a dynamic read-only PostgreSQL handle. -/
 @[inline] def postgres (url : String) (ssrfGuard : Bool := true) (name : String := "dynamic_pg") : PgHandle :=
   PgHandle.connect url ssrfGuard name
 

@@ -6,7 +6,79 @@ import Qed.Router.Basic
 import Qed.Collection
 import Qed.Server.Db.Core
 
+namespace Qed.Server.Net
+
+/-! ## Shared Byte, ASCII Case-Insensitive & Big-Endian Helpers -/
+
+@[inline] def isOwsByte (b : UInt8) : Bool := b == 32 || b == 9
+@[inline] def isAsciiWsByte (b : UInt8) : Bool := b == 32 || b == 9 || b == 10 || b == 13
+@[inline] def asciiLowerByte (b : UInt8) : UInt8 := if b >= 65 && b <= 90 then b ||| 32 else b
+
+@[specialize 1] def rtrimPos (p : UInt8 → Bool) (s : String) (lo j : Nat) (hj : j ≤ s.utf8ByteSize) : Nat :=
+  if _ : lo < j then if p (s.getUTF8Byte ⟨j - 1⟩ (show j - 1 < s.utf8ByteSize by omega)) then rtrimPos p s lo (j - 1) (by omega) else j else j
+termination_by j
+
+@[specialize 1] private def ltrimPos (p : UInt8 → Bool) (s : String) (i hiCap : Nat) (hhi : hiCap ≤ s.utf8ByteSize) : Nat :=
+  if h : i < hiCap then if p (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h hhi)) then ltrimPos p s (i + 1) hiCap hhi else i else i
+termination_by hiCap - i
+
+@[inline] def trimRangeBytes (p : UInt8 → Bool) (s : String) (lo0 hi0 : Nat) : Nat × Nat :=
+  let hiCap := min hi0 s.utf8ByteSize
+  let lo := ltrimPos p s lo0 hiCap (Nat.min_le_right _ _)
+  (lo, rtrimPos p s lo hiCap (Nat.min_le_right _ _))
+
+@[inline] def trimWsRange (s : String) (lo hi : Nat) : Nat × Nat := trimRangeBytes isAsciiWsByte s lo hi
+@[inline] def trimOwsRange (s : String) (lo hi : Nat) : Nat × Nat := trimRangeBytes isOwsByte s lo hi
+
+@[inline] private def trimBy (p : UInt8 → Bool) (s : String) : String :=
+  let (lo, hi) := trimRangeBytes p s 0 s.utf8ByteSize
+  if lo == 0 && hi == s.utf8ByteSize then s else String.Pos.Raw.extract s ⟨lo⟩ ⟨hi⟩
+def trimWs  (s : String) : String := trimBy isAsciiWsByte s
+def trimOws (s : String) : String := trimBy isOwsByte s
+
+@[inline] def findByteInRange (s : String) (start hi : Nat) (target : UInt8) : Option Nat :=
+  let hiCap := min hi s.utf8ByteSize
+  let rec go (i : Nat) : Option Nat :=
+    if h : i < hiCap then if s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _)) == target then some i else go (i + 1) else none
+  termination_by min hi s.utf8ByteSize - i
+  go start
+@[inline] def findByte (s : String) (start : Nat) (target : UInt8) : Option Nat := findByteInRange s start s.utf8ByteSize target
+
+private def eqRangeGo (ci : Bool) (a : String) (aLo : Nat) (b : String) (bLo : Nat) (k : Nat) : Nat → Bool
+  | 0 => true
+  | rem + 1 =>
+      if h : aLo + k < a.utf8ByteSize ∧ bLo + k < b.utf8ByteSize then
+        let ba := a.getUTF8Byte ⟨aLo + k⟩ h.1; let bb := b.getUTF8Byte ⟨bLo + k⟩ h.2
+        if (if ci then asciiLowerByte ba == asciiLowerByte bb else ba == bb) then eqRangeGo ci a aLo b bLo (k + 1) rem else false
+      else false
+
+@[inline] def eqCIRange (a : String) (aLo aHi : Nat) (b : String) (bLo bHi : Nat) : Bool :=
+  let len := aHi - aLo
+  aLo ≤ aHi && bLo ≤ bHi && len == bHi - bLo && aHi ≤ a.utf8ByteSize && bHi ≤ b.utf8ByteSize && eqRangeGo true a aLo b bLo 0 len
+@[inline] def eqCI (a b : String) : Bool :=
+  a.utf8ByteSize == b.utf8ByteSize && eqCIRange a 0 a.utf8ByteSize b 0 b.utf8ByteSize
+@[inline] def eqBytesRange (a : String) (aLo aHi : Nat) (b : String) (bLo bHi : Nat) : Bool :=
+  let len := aHi - aLo
+  aLo ≤ aHi && bLo ≤ bHi && len == bHi - bLo && aHi ≤ a.utf8ByteSize && bHi ≤ b.utf8ByteSize && eqRangeGo false a aLo b bLo 0 len
+@[inline] def eqBytesAt (s : String) (off : Nat) (lit : String) : Bool :=
+  eqBytesRange s off (off + lit.utf8ByteSize) lit 0 lit.utf8ByteSize
+
+@[inline] def appendByteSlice (dst src : ByteArray) : ByteArray :=
+  if src.size == 0 then dst else src.copySlice 0 dst dst.size src.size false
+@[inline] def pushStr (dst : ByteArray) (s : String) : ByteArray := appendByteSlice dst s.toByteArray
+
+@[inline] def readU16BE (ba : ByteArray) (off : Nat) : Option Nat :=
+  if h : off + 1 < ba.size then some (((ba[off]'(by omega)).toNat <<< 8) ||| (ba[off + 1]'h).toNat) else none
+@[inline] def readU32BE (ba : ByteArray) (off : Nat) : Option Nat :=
+  if h : off + 3 < ba.size then
+    some (((ba[off]'(by omega)).toNat <<< 24) ||| ((ba[off + 1]'(by omega)).toNat <<< 16) |||
+          ((ba[off + 2]'(by omega)).toNat <<< 8) ||| (ba[off + 3]'h).toNat)
+  else none
+
+end Qed.Server.Net
+
 namespace Qed.Server
+open Qed.Server.Net
 
 /-! ## Structured Server Errors (`ApiError`) & Request Context (`RequestCtx`) -/
 
@@ -121,7 +193,7 @@ def forUser (id : String) (claims : List (String × String) := []) (method : Aut
 @[simp] theorem claims_forUser (id : String) (cs : List (String × String)) (m : AuthMethod) : (forUser id cs m).claims = cs := rfl
 @[simp] theorem authMethod_forUser (id : String) (cs : List (String × String)) (m : AuthMethod) : (forUser id cs m).authMethod = m := rfl
 def header (ctx : RequestCtx) (name : String) : Option String :=
-  let target := name.toLower; (ctx.headers.find? fun (k, _) => k.toLower == target).map Prod.snd
+  (ctx.headers.find? fun (k, _) => eqCI k name).map Prod.snd
 def cookie (ctx : RequestCtx) (name : String) : Option String := ctx.cookies.lookup name
 def claim (ctx : RequestCtx) (name : String) : Option String := Qed.lookupClaim ctx.claims name
 def hasClaim (ctx : RequestCtx) (name expected : String) : Bool := ctx.claim name == some expected
@@ -150,8 +222,32 @@ theorem WebhookUrl.isSafeUrl (u : WebhookUrl) : Qed.isSafeUrl u.raw = true := by
 
 instance : Qed.ToHref WebhookUrl := ⟨fun u => ⟨u.raw, u.isSafeUrl⟩⟩
 
-@[inline] def isSafeHeaderChar (c : Char) : Bool := let n := c.toNat; 32 ≤ n && n ≠ 127
-def sanitizeHeader (s : String) : String := String.ofList (s.toList.filter isSafeHeaderChar)
+@[inline] private def isSafeHeaderByte (b : UInt8) : Bool := b >= 32 && b != 127
+@[inline] private def isSafeCookieAtomByte (b : UInt8) : Bool :=
+  b >= 33 && b != 127 && b != 59 && b != 61 && b != 44 && b != 34
+@[inline] private def isSafeCookieValByte (b : UInt8) : Bool := b >= 32 && b != 127 && b != 59
+
+@[specialize 1] private def findUnsafeAsciiByte (p : UInt8 → Bool) (s : String) (i : Nat) : Option Nat :=
+  if h : i < s.utf8ByteSize then
+    if p (s.getUTF8Byte ⟨i⟩ h) then findUnsafeAsciiByte p s (i + 1) else some i
+  else none
+termination_by s.utf8ByteSize - i
+
+@[specialize 1] private def filterAsciiCopy (p : UInt8 → Bool) (src : ByteArray) (i : Nat) (out : ByteArray) : ByteArray :=
+  if h : i < src.size then
+    let b := src[i]
+    filterAsciiCopy p src (i + 1) (if p b then out.push b else out)
+  else out
+termination_by src.size - i
+
+@[inline] private def filterAsciiBytes (p : UInt8 → Bool) (s : String) : String :=
+  match findUnsafeAsciiByte p s 0 with
+  | none => s
+  | some _ =>
+      let src := s.toByteArray
+      (String.fromUTF8? (filterAsciiCopy p src 0 (ByteArray.emptyWithCapacity src.size))).getD ""
+
+def sanitizeHeader (s : String) : String := filterAsciiBytes isSafeHeaderByte s
 def defaultCsp : String :=
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
@@ -172,19 +268,64 @@ def isValidEnvVarName (s : String) : Bool :=
   | first :: rest => s.length <= 128 && isA first && rest.all (fun c => isA c || ('0' ≤ c && c ≤ '9')) && !isReservedEnvVarName s
 
 private def NoCrlf (s : String) : Prop := ∀ c ∈ s.toList, c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00'
-private theorem filter_no_crlf (p : Char → Bool) (hp : p '\r' = false ∧ p '\n' = false ∧ p '\x00' = false) (s : String) :
-    NoCrlf (String.ofList (s.toList.filter p)) := by
-  intro c hc; rw [String.toList_ofList, List.mem_filter] at hc
-  refine ⟨?_, ?_, ?_⟩ <;> (intro heq; subst heq; simp [hp] at hc)
+private theorem noCrlf_of_bytePred (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false)
+    (s : String) (hall : ∀ b ∈ s.toByteArray.data.toList, p b = true) : NoCrlf s :=
+  let ofB (b : UInt8) (hb : b.toNat < 128) (hpb : p b = false) :=
+    Db.noAsciiChar_of_bytes b hb s (List.all_eq_true.2 fun x hx =>
+      bne_iff_ne.2 fun heq => by subst heq; have := hall x hx; rw [hpb] at this; cases this)
+  fun c hc => ⟨ofB 13 (by decide) hp.1 c hc, ofB 10 (by decide) hp.2.1 c hc, ofB 0 (by decide) hp.2.2 c hc⟩
+private theorem findUnsafeAsciiByte_none (p : UInt8 → Bool) (s : String) (i : Nat)
+    (h : findUnsafeAsciiByte p s i = none) :
+    ∀ k, i ≤ k → (hk : k < s.toByteArray.size) → p s.toByteArray[k] = true := by
+  fun_induction findUnsafeAsciiByte p s i with
+  | case1 i hi hpi ih =>
+      intro k hle hk
+      by_cases heq : k = i
+      · subst heq; exact hpi
+      · exact ih h k (by omega) hk
+  | case2 => cases h
+  | case3 i hge => intro k hle hk; exact absurd (Nat.lt_of_le_of_lt hle hk) hge
+private theorem filterAsciiCopy_all (p : UInt8 → Bool) (src : ByteArray) (i : Nat) (out : ByteArray)
+    (hout : ∀ b ∈ out.data.toList, p b = true) :
+    ∀ b ∈ (filterAsciiCopy p src i out).data.toList, p b = true := by
+  fun_induction filterAsciiCopy p src i out with
+  | case1 i out hi _ ih =>
+      apply ih
+      intro b hb
+      split at hb
+      · rename_i hpb
+        rw [ByteArray.data_push, Array.toList_push, List.mem_append] at hb
+        rcases hb with h1 | h2
+        · exact hout b h1
+        · simp only [List.mem_singleton] at h2; subst h2; exact hpb
+      · exact hout b hb
+  | case2 => exact hout
+private theorem filterAsciiBytes_no_crlf (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false) (s : String) :
+    NoCrlf (filterAsciiBytes p s) := by
+  unfold filterAsciiBytes
+  cases h : findUnsafeAsciiByte p s 0 with
+  | none =>
+      refine noCrlf_of_bytePred p hp s fun b hb => ?_
+      rw [← Array.mem_def, Array.mem_iff_getElem] at hb
+      rcases hb with ⟨k, hk, rfl⟩
+      exact findUnsafeAsciiByte_none p s 0 h k (Nat.zero_le _) hk
+  | some _ =>
+      dsimp only
+      cases hf : String.fromUTF8? (filterAsciiCopy p s.toByteArray 0 (ByteArray.emptyWithCapacity s.toByteArray.size)) with
+      | none => exact fun _ h => nomatch h
+      | some r =>
+          have hba : r.toByteArray = filterAsciiCopy p s.toByteArray 0 (ByteArray.emptyWithCapacity s.toByteArray.size) := by
+            unfold String.fromUTF8? at hf; split at hf <;> cases hf; rfl
+          refine noCrlf_of_bytePred p hp r fun b hb => ?_
+          rw [hba] at hb
+          exact filterAsciiCopy_all p s.toByteArray 0 _ (fun _ hm => by simp [ByteArray.emptyWithCapacity] at hm; exact absurd hm (Array.not_mem_empty _)) b hb
 theorem header_no_crlf (s : String) : ∀ c ∈ (sanitizeHeader s).toList, c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00' :=
-  filter_no_crlf isSafeHeaderChar (by decide) s
+  filterAsciiBytes_no_crlf isSafeHeaderByte (by decide) s
 
 inductive SameSite where | lax | strict | none deriving Inhabited, DecidableEq
 def SameSite.render : SameSite → String | .lax => "Lax" | .strict => "Strict" | .none => "None"
-@[inline] def isSafeCookieAtomChar (c : Char) : Bool := let n := c.toNat; 33 ≤ n && n ≠ 127 && c ≠ ';' && c ≠ '=' && c ≠ ',' && c ≠ '"'
-@[inline] def isSafeCookieValChar  (c : Char) : Bool := let n := c.toNat; 32 ≤ n && n ≠ 127 && c ≠ ';'
-def sanitizeCookieName (s : String) : String := String.ofList (s.toList.filter isSafeCookieAtomChar)
-def sanitizeCookieVal  (s : String) : String := String.ofList (s.toList.filter isSafeCookieValChar)
+def sanitizeCookieName (s : String) : String := filterAsciiBytes isSafeCookieAtomByte s
+def sanitizeCookieVal  (s : String) : String := filterAsciiBytes isSafeCookieValByte s
 
 structure SetCookie where
   name     : String
@@ -195,7 +336,7 @@ structure SetCookie where
   secure   : Bool := false
   maxAge?  : Option Nat := none
   domain?  : Option String := none
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 namespace SetCookie
 def mkSafe (name value : String) (maxAge? : Option Nat := none) (secure : Bool := false)
@@ -203,24 +344,30 @@ def mkSafe (name value : String) (maxAge? : Option Nat := none) (secure : Bool :
   { name, value, path, httpOnly, sameSite, secure, maxAge? }
 def clear (name : String) (path : String := "/") : SetCookie :=
   { name, value := "", path, httpOnly := true, sameSite := .lax, maxAge? := some 0 }
+private abbrev defaultCookieTail : String := "; Path=/; HttpOnly; SameSite=Lax"
+
 def render (c : SetCookie) : String :=
-  let pth := sanitizeCookieVal (if c.path.isEmpty then "/" else c.path)
-  let dom := match c.domain? with
-    | some d => let sd := sanitizeCookieVal d; if sd.isEmpty then "" else "; Domain=" ++ sd | none => ""
-  let age := match c.maxAge? with | some n => "; Max-Age=" ++ toString n | none => ""
-  sanitizeCookieName c.name ++ "=" ++ sanitizeCookieVal c.value ++ "; Path=" ++ pth ++
-    dom ++ age ++ (if c.secure then "; Secure" else "") ++
-    (if c.httpOnly then "; HttpOnly" else "") ++ "; SameSite=" ++ c.sameSite.render
+  let sName := sanitizeCookieName c.name
+  let sVal := sanitizeCookieVal c.value
+  let isDefaultPath := c.path.isEmpty || c.path == "/"
+  let tail :=
+    if isDefaultPath && c.domain?.isNone && c.maxAge?.isNone && !c.secure && c.httpOnly && c.sameSite == .lax then
+      defaultCookieTail
+    else
+      let pth := if isDefaultPath then "/" else sanitizeCookieVal c.path
+      let dom := match c.domain? with
+        | some d => let sd := sanitizeCookieVal d; if sd.isEmpty then "" else "; Domain=" ++ sd | none => ""
+      let age := match c.maxAge? with | some n => "; Max-Age=" ++ toString n | none => ""
+      "; Path=" ++ pth ++ dom ++ age ++ (if c.secure then "; Secure" else "") ++
+        (if c.httpOnly then "; HttpOnly" else "") ++ "; SameSite=" ++ c.sameSite.render
+  (sName ++ "=") ++ sVal ++ tail
 
 private theorem noCrlfEmpty : NoCrlf "" := fun _ h => nomatch h
 private theorem cat {a b : String} (ha : NoCrlf a) (hb : NoCrlf b) : NoCrlf (a ++ b) := fun c hc =>
   (List.mem_append.1 (String.toList_append ▸ hc)).elim (ha c) (hb c)
 private theorem noCrlfIte (b : Bool) {t e : String} (ht : NoCrlf t) (he : NoCrlf e) : NoCrlf (if b then t else e) := by cases b <;> assumption
 private theorem noCrlfLit {s : String} (h : s.toByteArray.data.toList.all (fun b => b != 13 && b != 10 && b != 0) = true := by decide +kernel) : NoCrlf s :=
-  let ofB (b : UInt8) (hb : b.toNat < 128) (hp : (b != 13 && b != 10 && b != 0) = false) :=
-    Db.noAsciiChar_of_bytes b hb s (List.all_eq_true.2 fun x hx =>
-      bne_iff_ne.2 fun heq => by subst heq; have := List.all_eq_true.1 h x hx; rw [hp] at this; cases this)
-  fun c hc => ⟨ofB 13 (by decide) rfl c hc, ofB 10 (by decide) rfl c hc, ofB 0 (by decide) rfl c hc⟩
+  noCrlf_of_bytePred (fun b => b != 13 && b != 10 && b != 0) (by decide) s (List.all_eq_true.1 h)
 private theorem catL {a s : String} (ha : NoCrlf a) (h : s.toByteArray.data.toList.all (fun b => b != 13 && b != 10 && b != 0) = true := by decide +kernel) : NoCrlf (a ++ s) :=
   cat ha (noCrlfLit h)
 private theorem lCat {s b : String} (hb : NoCrlf b) (h : s.toByteArray.data.toList.all (fun b => b != 13 && b != 10 && b != 0) = true := by decide +kernel) : NoCrlf (s ++ b) :=
@@ -232,14 +379,17 @@ private theorem nat_toString_no_crlf (n : Nat) : NoCrlf (toString n) := fun c hc
 theorem render_no_crlf (c : SetCookie) : ∀ ch ∈ c.render.toList, ch ≠ '\r' ∧ ch ≠ '\n' ∧ ch ≠ '\x00' := by
   rcases c with ⟨name, val, path, ho, ss, sec, age, dom⟩
   unfold SetCookie.render; dsimp only
-  have hVal (s : String) : NoCrlf (sanitizeCookieVal s) := filter_no_crlf isSafeCookieValChar (by decide) s
+  have hVal (s : String) : NoCrlf (sanitizeCookieVal s) := filterAsciiBytes_no_crlf isSafeCookieValByte (by decide) s
+  have hPth : NoCrlf (if path.isEmpty || path == "/" then "/" else sanitizeCookieVal path) :=
+    noCrlfIte _ noCrlfLit (hVal path)
   have hDom : NoCrlf (match dom with | some d => let sd := sanitizeCookieVal d; if sd.isEmpty then "" else "; Domain=" ++ sd | none => "") := by
     cases dom with | none => exact noCrlfEmpty | some d => exact noCrlfIte _ noCrlfEmpty (lCat (hVal d))
   have hAge : NoCrlf (match age with | some n => "; Max-Age=" ++ toString n | none => "") := by
     cases age with | none => exact noCrlfEmpty | some n => exact lCat (nat_toString_no_crlf n)
-  exact filter_no_crlf isSafeCookieAtomChar (by decide) name |> catL |> (cat · (hVal val)) |> catL |> (cat · (hVal _))
-    |> (cat · hDom) |> (cat · hAge) |> (cat · (noCrlfIte sec noCrlfLit noCrlfEmpty))
-    |> (cat · (noCrlfIte ho noCrlfLit noCrlfEmpty)) |> catL |> (cat · (show NoCrlf ss.render by cases ss <;> exact noCrlfLit))
+  exact cat (cat (catL (filterAsciiBytes_no_crlf isSafeCookieAtomByte (by decide) name)) (hVal val))
+    (noCrlfIte _ noCrlfLit
+      (lCat hPth |> (cat · hDom) |> (cat · hAge) |> (cat · (noCrlfIte sec noCrlfLit noCrlfEmpty))
+        |> (cat · (noCrlfIte ho noCrlfLit noCrlfEmpty)) |> catL |> (cat · (show NoCrlf ss.render by cases ss <;> exact noCrlfLit))))
 end SetCookie
 
 /-! ## SSE Events & Custom HTTP Responses -/
@@ -254,12 +404,27 @@ deriving Inhabited, DecidableEq
 namespace SseEvent
 def msg (data : String) (event : Option String := none) (id : Option String := none) (retry : Option Nat := none) : SseEvent :=
   { data, event, id, retry }
+@[inline] private def isNotCrOrLf (b : UInt8) : Bool := b != 10 && b != 13
 def render (ev : SseEvent) : String :=
-  let line (k : String) (v? : Option String) := (v?.map (s!"{k}: {·}\n")).getD ""
-  let cleanData := Qed.Str.replace (Qed.Str.replace ev.data "\r\n" "\n") "\r" "\n"
-  line "event" (ev.event.map sanitizeHeader) ++ line "id" (ev.id.map sanitizeHeader) ++
-    line "retry" (ev.retry.map toString) ++ String.intercalate "" ((Qed.Str.splitChar cleanData '\n').map ("data: " ++ · ++ "\n")) ++ "\n"
-def formatStream (events : List SseEvent) : ByteArray := (String.intercalate "" (events.map SseEvent.render)).toUTF8
+  let line (k : String) (v? : Option String) := match v? with | some v => k ++ ": " ++ v ++ "\n" | none => ""
+  let pfx := line "event" (ev.event.map sanitizeHeader) ++ line "id" (ev.id.map sanitizeHeader) ++ line "retry" (ev.retry.map toString)
+  if (findUnsafeAsciiByte isNotCrOrLf ev.data 0).isNone then pfx ++ "data: " ++ ev.data ++ "\n\n"
+  else
+    let cleanData := Qed.Str.replace (Qed.Str.replace ev.data "\r\n" "\n") "\r" "\n"
+    pfx ++ String.intercalate "" ((Qed.Str.splitChar cleanData '\n').map ("data: " ++ · ++ "\n")) ++ "\n"
+private def pushSseEvent (dst : ByteArray) (ev : SseEvent) : ByteArray :=
+  let pushOpt (d : ByteArray) (pfx : String) (v? : Option String) :=
+    match v? with | some v => (pushStr (pushStr d pfx) v).push 10 | none => d
+  let dst := pushOpt (pushOpt (pushOpt dst "event: " (ev.event.map sanitizeHeader)) "id: " (ev.id.map sanitizeHeader)) "retry: " (ev.retry.map toString)
+  if (findUnsafeAsciiByte isNotCrOrLf ev.data 0).isNone then pushStr (pushStr (pushStr dst "data: ") ev.data) "\n\n"
+  else
+    let cleanData := Qed.Str.replace (Qed.Str.replace ev.data "\r\n" "\n") "\r" "\n"
+    ((Qed.Str.splitChar cleanData '\n').foldl (init := dst) fun acc ln => (pushStr (pushStr acc "data: ") ln).push 10).push 10
+
+def formatStream (events : List SseEvent) : ByteArray :=
+  events.foldl pushSseEvent (ByteArray.emptyWithCapacity (events.foldl (init := 0) fun acc ev => acc + ev.data.utf8ByteSize + 32))
+def formatStreamArray (events : Array SseEvent) : ByteArray :=
+  events.foldl pushSseEvent (ByteArray.emptyWithCapacity (events.foldl (init := 0) fun acc ev => acc + ev.data.utf8ByteSize + 32))
 end SseEvent
 
 structure HttpResponse where
@@ -405,8 +570,8 @@ def isValidBaseOrigin (base : String) : Bool := (Qed.Str.startsWith base "https:
 def isValidWsBaseOrigin (base : String) : Bool :=
   (Qed.Str.startsWith base "wss://" || Qed.Str.startsWith base "ws://" || Qed.Str.startsWith base "https://" || Qed.Str.startsWith base "http://") && hasValidOriginBody base
 def toWsOrigin (base : String) : String :=
-  if base.startsWith "https://" then "wss://" ++ String.ofList (base.toList.drop 8)
-  else if base.startsWith "http://" then "ws://" ++ String.ofList (base.toList.drop 7) else base
+  if base.startsWith "https://" then "wss://" ++ String.Pos.Raw.extract base ⟨8⟩ ⟨base.utf8ByteSize⟩
+  else if base.startsWith "http://" then "ws://" ++ String.Pos.Raw.extract base ⟨7⟩ ⟨base.utf8ByteSize⟩ else base
 
 private def concatStrings : List String → String
   | [] => "" | s :: ss => s ++ concatStrings ss
@@ -486,7 +651,7 @@ theorem external_ws_url_preserves_origin (base : String) (parts : List PathPart)
 inductive AuthSpec where
   | none | bearerSecret (envVar : String) | headerSecret (headerName envVar : String)
   | gcpServiceAccount (envVar scope : String) | gcpMetadata (audience? : Option String := none)
-deriving Inhabited, DecidableEq
+deriving Inhabited
 def AuthSpec.requiredSecrets : AuthSpec → List String
   | .none | .gcpMetadata _ => [] | .bearerSecret v | .headerSecret _ v | .gcpServiceAccount v _ => [v]
 
@@ -499,7 +664,7 @@ structure OutboundReq where
   body         : ByteArray
   auth         : AuthSpec := .none
   ssrfGuard    : Bool := true
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 def OutboundReq.url (r : OutboundReq) : String := r.baseOrigin ++ r.pathAndQuery
 def OutboundReq.bodyStr (r : OutboundReq) : String := (String.fromUTF8? r.body).getD ""
@@ -545,8 +710,11 @@ namespace Qed.Crypto
 private def rotr32 (x n : UInt32) : UInt32 := (x >>> n) ||| (x <<< (32 - n))
 
 private def readU32BE (bs : ByteArray) (off : Nat) : UInt32 :=
-  let b (i : Nat) : UInt32 := UInt32.ofNat (bs.data.getD (off + i) 0).toNat
-  (b 0 <<< 24) ||| (b 1 <<< 16) ||| (b 2 <<< 8) ||| b 3
+  match Qed.Server.Net.readU32BE bs off with
+  | some v => UInt32.ofNat v
+  | none =>
+      let b (i : Nat) : UInt32 := UInt32.ofNat (bs.data.getD (off + i) 0).toNat
+      (b 0 <<< 24) ||| (b 1 <<< 16) ||| (b 2 <<< 8) ||| b 3
 
 private def pushU32BE (bs : ByteArray) (w : UInt32) : ByteArray :=
   (((bs.push (UInt8.ofNat (w >>> 24).toNat)).push (UInt8.ofNat ((w >>> 16) &&& 0xFF).toNat)).push
@@ -1483,8 +1651,7 @@ end Uuid
 end Qed
 
 namespace Qed.Server
-
-/-! ## Built-In Cryptographic Route Authenticators (`requires system(...)`) -/
+open Qed.Server.Net
 
 class ToSecretStr (α : Type) where
   toSecretStr : α → String
@@ -1498,38 +1665,63 @@ inductive RouteAuthSpec where
   | bearerSecret (secretVal : String)
 deriving Inhabited
 
-private def isHexSigChar (c : Char) : Bool :=
-  ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f') || ('A' ≤ c && c ≤ 'F')
+@[inline] private def isHexSigByte (b : UInt8) : Bool :=
+  (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
 
-private def isHexSig (s : String) : Bool :=
-  !s.isEmpty && s.toList.all isHexSigChar
+private def isHexSigRange (s : String) (lo hi : Nat) : Bool :=
+  let hiCap := min hi s.utf8ByteSize
+  lo < hiCap &&
+    let rec go (i : Nat) : Bool :=
+      if h : i < hiCap then if isHexSigByte (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))) then go (i + 1) else false else true
+    termination_by min hi s.utf8ByteSize - i
+    go lo
 
-private def splitFirstEqChars : List Char → List Char → Option (String × String)
-  | [], _ => none
-  | '=' :: rest, acc => some (String.ofList acc.reverse, String.ofList rest)
-  | c :: rest, acc => splitFirstEqChars rest (c :: acc)
+private def parseNatRange (s : String) (lo hi : Nat) : Option Nat :=
+  let hiCap := min hi s.utf8ByteSize
+  if lo >= hiCap then none
+  else
+    let rec go (i acc : Nat) : Option Nat :=
+      if h : i < hiCap then
+        let b := s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))
+        if b >= 48 && b <= 57 then go (i + 1) (acc * 10 + (b - 48).toNat) else none
+      else some acc
+    termination_by min hi s.utf8ByteSize - i
+    go lo 0
 
-private def parseStripeParts : List String → Option Nat → List String → Option (Nat × List String)
-  | [], some ts, v1 :: rest => some (ts, (v1 :: rest).reverse)
-  | [], _, _ => none
-  | part :: more, ts?, v1s =>
-      let p := Qed.Str.trim part
-      if p.isEmpty then parseStripeParts more ts? v1s
-      else match splitFirstEqChars p.toList [] with
-        | none => none
-        | some (kRaw, vRaw) =>
-            let k := Qed.Str.trim kRaw; let v := Qed.Str.trim vRaw
-            if k == "t" then
-              match ts?, Qed.Str.parseNat? v with
-              | none, some ts => parseStripeParts more (some ts) v1s
-              | _, _ => none
-            else if k == "v1" then
-              if isHexSig v then parseStripeParts more ts? (Qed.Str.toLower v :: v1s) else none
-            else parseStripeParts more ts? v1s
+private def extractLowerAsciiRange (s : String) (lo hi : Nat) : String :=
+  let hiCap := min hi s.utf8ByteSize
+  let rec hasUpper (i : Nat) : Bool :=
+    if h : i < hiCap then let b := s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _)); if b >= 65 && b <= 90 then true else hasUpper (i + 1) else false
+  termination_by min hi s.utf8ByteSize - i
+  if !hasUpper lo then if lo == 0 && hiCap == s.utf8ByteSize then s else String.Pos.Raw.extract s ⟨lo⟩ ⟨hiCap⟩
+  else
+    let rec copy (i : Nat) (out : ByteArray) : ByteArray :=
+      if h : i < hiCap then copy (i + 1) (out.push (asciiLowerByte (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))))) else out
+    termination_by min hi s.utf8ByteSize - i
+    (String.fromUTF8? (copy lo (ByteArray.emptyWithCapacity (hiCap - lo)))).getD ""
+
+private def parseStripePartsLoop (hdr : String) (pos : Nat) (ts? : Option Nat) (v1s : List String) : Nat → Option (Nat × List String)
+  | 0 => none
+  | fuel + 1 =>
+      let n := hdr.utf8ByteSize
+      if pos > n then match ts?, v1s with | some ts, v1 :: rest => some (ts, (v1 :: rest).reverse) | _, _ => none
+      else
+        let (segEnd, nextPos) := match findByteInRange hdr pos n 44 with | some c => (c, c + 1) | none => (n, n + 1)
+        let (pLo, pHi) := trimWsRange hdr pos segEnd
+        if pLo >= pHi then parseStripePartsLoop hdr nextPos ts? v1s fuel
+        else match findByteInRange hdr pLo pHi 61 with
+          | none => none
+          | some eqPos =>
+              let (kLo, kHi) := trimWsRange hdr pLo eqPos; let (vLo, vHi) := trimWsRange hdr (eqPos + 1) pHi
+              if kHi - kLo == 1 && eqBytesAt hdr kLo "t" then
+                match ts?, parseNatRange hdr vLo vHi with | none, some ts => parseStripePartsLoop hdr nextPos (some ts) v1s fuel | _, _ => none
+              else if kHi - kLo == 2 && eqBytesAt hdr kLo "v1" then
+                if isHexSigRange hdr vLo vHi then parseStripePartsLoop hdr nextPos ts? (extractLowerAsciiRange hdr vLo vHi :: v1s) fuel else none
+              else parseStripePartsLoop hdr nextPos ts? v1s fuel
 
 /-- Parses a Stripe `Stripe-Signature` header (`t=<unix_sec>,v1=<hex>,...`) into `(tsSec, v1HexList)`. -/
 def parseStripeSigHdr (hdr : String) : Option (Nat × List String) :=
-  parseStripeParts (Qed.Str.splitChar hdr ',') none []
+  parseStripePartsLoop hdr 0 none [] (hdr.utf8ByteSize + 2)
 
 private def anyConstEqHex (sigs : List String) (expBytes : ByteArray) (acc : Bool := false) : Bool :=
   match sigs with
@@ -1547,7 +1739,7 @@ private def RouteAuthSpec.rawSecret : RouteAuthSpec → String
 @[noinline, nospecialize] def verifyRouteAuth {m : Type → Type} [Monad m] [MonadServer m]
     (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
     m (Except ApiError { c : RequestCtx // c.principal = p }) :=
-  let key := Qed.Str.trim spec.rawSecret
+  let key := trimWs spec.rawSecret
   if key.isEmpty then Pure.pure (.error (ApiError.internal "missing required authentication secret"))
   else
     let okMint : Except ApiError { c : RequestCtx // c.principal = p } := .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), rfl⟩
@@ -1559,12 +1751,15 @@ private def RouteAuthSpec.rawSecret : RouteAuthSpec → String
     | .headerSecret hdrName _ =>
         match ctx.header hdrName with
         | none => unauth "unauthorized"
-        | some got => finishConstEq "unauthorized" (Qed.Str.trim got)
+        | some got => finishConstEq "unauthorized" (trimWs got)
     | .bearerSecret _ =>
         let got? := ctx.bearerToken.orElse fun _ =>
           (ctx.header "authorization").bind fun h =>
-            let t := Qed.Str.trim h
-            if t.length >= 7 && Qed.Str.toLower (Qed.Str.take t 7) == "bearer " then some (Qed.Str.trim (Qed.Str.drop t 7)) else none
+            let (lo, hi) := trimWsRange h 0 h.utf8ByteSize
+            if hi - lo >= 7 && eqCIRange h lo (lo + 7) "bearer " 0 7 then
+              let (tLo, tHi) := trimWsRange h (lo + 7) hi
+              some (String.Pos.Raw.extract h ⟨tLo⟩ ⟨tHi⟩)
+            else none
         match got? with
         | none => unauth "unauthorized"
         | some got => finishConstEq "unauthorized" got
@@ -1572,12 +1767,14 @@ private def RouteAuthSpec.rawSecret : RouteAuthSpec → String
         match ctx.header hdrName with
         | none => unauth "invalid webhook signature"
         | some hdr =>
-            let trimmed := Qed.Str.trim hdr
-            if !Qed.Str.startsWith trimmed sigPfx then unauth "invalid webhook signature"
+            let trimmed := trimWs hdr
+            if !trimmed.startsWith sigPfx then unauth "invalid webhook signature"
             else
-              let gotHex := Qed.Str.toLower (Qed.Str.drop trimmed sigPfx.length)
-              if gotHex.length != 64 || !isHexSig gotHex then unauth "invalid webhook signature"
+              let pfxLen := sigPfx.utf8ByteSize
+              if trimmed.utf8ByteSize - pfxLen != 64 || !isHexSigRange trimmed pfxLen trimmed.utf8ByteSize then
+                unauth "invalid webhook signature"
               else
+                let gotHex := extractLowerAsciiRange trimmed pfxLen trimmed.utf8ByteSize
                 let expHex := Qed.Crypto.hmacSha256Hex key ctx.body
                 Pure.pure (if Qed.Crypto.constEqBytes gotHex.toUTF8 expHex.toUTF8 then okMint else .error (ApiError.unauthorized "invalid webhook signature"))
     | .stripe hdrName toleranceSec _ =>
@@ -1597,7 +1794,7 @@ private def RouteAuthSpec.rawSecret : RouteAuthSpec → String
 instance {σ : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
     SafeIO (verifyRouteAuth (m := ThreadProg σ) p spec ctx) := by
   refine ⟨?_⟩
-  by_cases hEmpty : (Qed.Str.trim spec.rawSecret).isEmpty = true
+  by_cases hEmpty : (trimWs spec.rawSecret).isEmpty = true
   · simp only [verifyRouteAuth, ite_eq_left hEmpty]; exact .pure _
   · simp only [verifyRouteAuth, ite_eq_right hEmpty]
     cases spec with

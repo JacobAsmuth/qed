@@ -19,9 +19,20 @@ structure OidcCacheState where
   (discovery? : Option OidcDiscovery := none) (jwks : Array JwkKey := #[]) (jwksFetchedAt lastMissRefresh : Nat := 0)
 deriving Inhabited
 
+structure PreparedAuthSecrets where
+  (rawKeys tx1Keys ot1Keys : Array ByteArray := #[])
+deriving Inhabited
+
+def PreparedAuthSecrets.isEmpty (p : PreparedAuthSecrets) : Bool := p.rawKeys.isEmpty
+
+def prepareAuthSecrets (secrets : List String) : IO PreparedAuthSecrets := do
+  if secrets.isEmpty then return {}
+  let rawKeys := secrets.toArray.map String.toUTF8
+  return { rawKeys, tx1Keys := ← rawKeys.mapM (Prim.hmacSha256 · "qed-tx-subkey-v1".toUTF8), ot1Keys := ← rawKeys.mapM (Prim.hmacSha256 · "qed-ot-subkey-v1".toUTF8) }
+
 structure ResolvedOidcConfig where
   (name issuer audience clientId : String) (clientSecret? : Option String := none)
-  (sessionSecrets : List String := []) (sessionTtlSec : Nat := 86400)
+  (sessionSecrets : List String := []) (preparedSecrets : PreparedAuthSecrets := {}) (sessionTtlSec : Nat := 86400)
   (loginPath : String := "/_qed/auth/login") (callbackPath : String := "/_qed/auth/callback")
   (logoutPath : String := "/_qed/auth/logout") (mePath : String := "/_qed/auth/me")
   (claimNames : List String := []) (devMode : Bool := false)
@@ -44,8 +55,9 @@ def initOidcRuntime (spec : OidcAuthSpec) (baseSecrets : List String) (devMode :
   let clientId := ((← spec.clientIdEnv?.bindM (resolveEnvWithDefault · spec.clientIdDefault?)).orElse fun _ => spec.clientIdDefault?).getD audience
   let clientSecret? ← spec.clientSecretEnv?.bindM (resolveEnvWithDefault · none)
   let sessionSecrets ← if !baseSecrets.isEmpty then pure baseSecrets else if devMode then pure [← Prim.randomHex 32] else pure []
+  let preparedSecrets ← prepareAuthSecrets sessionSecrets
   return some {
-    cfg := { name := spec.name, issuer, audience, clientId, clientSecret?, sessionSecrets, sessionTtlSec := if spec.sessionTtlSec == 0 then 86400 else spec.sessionTtlSec,
+    cfg := { name := spec.name, issuer, audience, clientId, clientSecret?, sessionSecrets, preparedSecrets, sessionTtlSec := if spec.sessionTtlSec == 0 then 86400 else spec.sessionTtlSec,
              loginPath := spec.loginPath, callbackPath := spec.callbackPath, logoutPath := spec.logoutPath, mePath := spec.mePath, claimNames := spec.claims.map (·.name), devMode },
     cache := ← Prim.mkStateBox ({} : OidcCacheState) }
 
@@ -80,7 +92,7 @@ def execJsonHttp (httpExec : HttpExecFn) (method url : String) (headers : Array 
     (body : ByteArray := ByteArray.empty) (ssrfGuard : Bool := true) (label : String := s!"oidc endpoint `{url}`") : IO (Except String Json) :=
   (·.map Prod.snd) <$> execJsonHttpStatusWith httpExec method url {
     headers, body, ssrfGuard, fmtTransportErr := fun _ e => s!"HTTP error calling {label}: {e}",
-    fmtStatusErr := fun _ st raw => s!"{label} returned HTTP {st}{if raw.isEmpty then "" else s!": {String.ofList (raw.toList.take 400)}"}",
+    fmtStatusErr := fun _ st raw => s!"{label} returned HTTP {st}{if raw.isEmpty then "" else s!": {if raw.utf8ByteSize <= 400 then raw else String.ofList (raw.toList.take 400)}"}",
     fmtJsonErr := fun _ _ e => s!"invalid JSON from {label}: {e}", fmtNonUtf8Err := fun _ => s!"{label} returned non-UTF-8 body" }
 
 private def cachedTtl {α : Type} (rt : OidcRuntime) (force : Bool) (readHit : OidcCacheState → Option (α × Nat))
@@ -118,32 +130,90 @@ def verifyOidcJwt (httpExec : HttpExecFn) (rt : OidcRuntime) (token : String) (e
     | none => if now >= (← Prim.atomicRead rt.cache (·.lastMissRefresh)) + 10 then (·.toOption.getD keys0) <$> fetchJwks httpExec rt true else pure keys0
   (·.map (·.claims)) <$> verifyParsedJwtWithKeys { issuer := rt.cfg.issuer, audience := rt.cfg.audience, clockSkewSec := 60, expectedNonce? } keys parsed now
 
-def anySecretVerify (secrets : List String) (payload sigBytes : ByteArray) : IO Bool := secrets.anyM fun sec => Prim.hmacSha256Verify sec.toUTF8 payload sigBytes
-def decodeHexSig (sigHex : String) : Option ByteArray := if sigHex.length == 64 then (Proto.decodeHex sigHex).toOption else none
-def checkNotExpired (expStr : String) (nowSec : Nat) : Bool := (parseStrictU64 expStr 18446744073709551615).any (nowSec < ·)
+private def anySecretVerifyBytesLoop (keys : Array ByteArray) (payload sigBytes : ByteArray) (i : Nat) : IO Bool := do
+  if h : i < keys.size then
+    if ← Prim.hmacSha256Verify keys[i] payload sigBytes then return true
+    else anySecretVerifyBytesLoop keys payload sigBytes (i + 1)
+  else return false
+termination_by keys.size - i
+
+def anySecretVerifyBytes (keys : Array ByteArray) (payload sigBytes : ByteArray) : IO Bool :=
+  anySecretVerifyBytesLoop keys payload sigBytes 0
+
+def anySecretVerify (secrets : List String) (payload sigBytes : ByteArray) : IO Bool :=
+  secrets.anyM fun sec => Prim.hmacSha256Verify sec.toUTF8 payload sigBytes
+
+def decodeHexSigRange (s : String) (lo hi : Nat) : Option ByteArray :=
+  if h : hi - lo = 64 ∧ hi ≤ s.utf8ByteSize ∧ lo ≤ hi then
+    let rec go (k : Nat) (out : ByteArray) : Option ByteArray :=
+      if hk : k < 32 then
+        match hexByteVal (s.getUTF8Byte ⟨lo + k * 2⟩ (show lo + k * 2 < s.utf8ByteSize by omega)),
+              hexByteVal (s.getUTF8Byte ⟨lo + k * 2 + 1⟩ (show lo + k * 2 + 1 < s.utf8ByteSize by omega)) with
+        | some hiN, some loN => go (k + 1) (out.push (UInt8.ofNat ((hiN <<< 4) ||| loN)))
+        | _, _ => none
+      else some out
+    termination_by 32 - k
+    go 0 (ByteArray.emptyWithCapacity 32)
+  else none
+
+def decodeHexSig (sigHex : String) : Option ByteArray :=
+  decodeHexSigRange sigHex 0 sigHex.utf8ByteSize
+
+@[inline] def checkNotExpiredRange (s : String) (lo hi nowSec : Nat) : Bool :=
+  (parseStrictU64Range s lo hi 18446744073709551615).any (nowSec < ·)
+
+def checkNotExpired (expStr : String) (nowSec : Nat) : Bool :=
+  checkNotExpiredRange expStr 0 expStr.utf8ByteSize nowSec
 
 private def envelopeTagInfo : String → Option (String × String)
   | "tx1" => some ("qed-tx-subkey-v1", "qed-tx\x00") | "ot1" => some ("qed-ot-subkey-v1", "qed-ot\x00") | _ => none
 private def envelopeSigningKey (secret tag : String) : IO ByteArray :=
   match envelopeTagInfo tag with | some (subkey, _) => Prim.hmacSha256 secret.toUTF8 subkey.toUTF8 | none => pure secret.toUTF8
-private def envelopeMacInput (tag body : String) : ByteArray :=
-  match envelopeTagInfo tag with | some (_, pfx) => (pfx ++ body).toUTF8 | none => body.toUTF8
+private def envelopeMacInputRange (tag raw : String) (bodyEnd : Nat) : ByteArray :=
+  let src := raw.toByteArray
+  match envelopeTagInfo tag with
+  | some (_, pfx) => src.copySlice 0 (pushStr (ByteArray.emptyWithCapacity (pfx.utf8ByteSize + bodyEnd)) pfx) pfx.utf8ByteSize bodyEnd false
+  | none => src.extract 0 bodyEnd
+private def signHmacEnvelopeWithKey (key : ByteArray) (tag : String) (expSec : Nat) (b64 : String) : IO String := do
+  let body := s!"{tag}.{expSec}.{b64}"
+  return s!"{body}.{Proto.encodeHex (← Prim.hmacSha256 key (envelopeMacInputRange tag body body.utf8ByteSize))}"
 private def signHmacEnvelope (secret tag : String) (expSec : Nat) (b64 : String) : IO String := do
-  let body := s!"{tag}.{expSec}.{b64}"; return s!"{body}.{Proto.encodeHex (← Prim.hmacSha256 (← envelopeSigningKey secret tag) (envelopeMacInput tag body))}"
+  signHmacEnvelopeWithKey (← envelopeSigningKey secret tag) tag expSec b64
+
+private def parseEnvelopeBounds (tag raw : String) (nowSec : Nat) : Option (Nat × Nat × ByteArray) :=
+  let tLen := tag.utf8ByteSize
+  let n := raw.utf8ByteSize
+  if n < tLen + 67 || !raw.startsWith tag then none
+  else if h1 : tLen < n then
+    if raw.getUTF8Byte ⟨tLen⟩ h1 != 46 then none
+    else (findByte raw (tLen + 1) 46).bind fun d2 => (findByte raw (d2 + 1) 46).bind fun d3 =>
+      if d3 + 65 != n || !checkNotExpiredRange raw (tLen + 1) d2 nowSec then none
+      else (decodeHexSigRange raw (d3 + 1) n).map fun sigBytes => (d2 + 1, d3, sigBytes)
+  else none
+
+private def PreparedAuthSecrets.keysForTag (p : PreparedAuthSecrets) (tag : String) : Array ByteArray :=
+  if tag == "tx1" then p.tx1Keys else if tag == "ot1" then p.ot1Keys else p.rawKeys
+
+private def verifyEnvelopeCore (tag raw : String) (nowSec : Nat) (verify : ByteArray → ByteArray → IO Bool) : IO (Option String) := do
+  let some (b64Lo, d3, sigBytes) := parseEnvelopeBounds tag raw nowSec | return none
+  if !(← verify (envelopeMacInputRange tag raw d3) sigBytes) then return none
+  return some (String.Pos.Raw.extract raw ⟨b64Lo⟩ ⟨d3⟩)
+
+def verifyHmacEnvelopePrepared (secrets : PreparedAuthSecrets) (tag raw : String) (nowSec : Nat) : IO (Option String) := do
+  let keys := secrets.keysForTag tag
+  if keys.isEmpty then return none
+  verifyEnvelopeCore tag raw nowSec (anySecretVerifyBytes keys)
 
 def verifyHmacEnvelope (secrets : List String) (tag raw : String) (nowSec : Nat) : IO (Option String) := do
   if secrets.isEmpty then return none
-  match raw.splitOn "." with
-  | [t, expStr, b64, sigHex] =>
-      if t != tag || !checkNotExpired expStr nowSec then return none
-      let some sigBytes := decodeHexSig sigHex | return none
-      let macIn := envelopeMacInput tag s!"{tag}.{expStr}.{b64}"
-      if !(← secrets.anyM fun sec => do Prim.hmacSha256Verify (← envelopeSigningKey sec tag) macIn sigBytes) then return none
-      return some b64
-  | _ => return none
+  verifyEnvelopeCore tag raw nowSec fun macIn sigBytes => secrets.anyM fun sec => do Prim.hmacSha256Verify (← envelopeSigningKey sec tag) macIn sigBytes
 
-def signSessionCookieV2 (secret : String) (payload : SessionPayloadV2) (ttlSec : Nat := 86400) : IO String := do signHmacEnvelope secret "v2" ((← nowSec) + ttlSec) (encodeSessionPayloadV2 payload)
-def verifySessionCookieV2 (secrets : List String) (token : String) (nowSec : Nat) : IO (Option SessionPayloadV2) := do return (← verifyHmacEnvelope secrets "v2" token nowSec).bind fun b64 => (decodeSessionPayloadV2 b64).toOption
+def signSessionCookieV2 (secret : String) (payload : SessionPayloadV2) (ttlSec : Nat := 86400) : IO String := do
+  signHmacEnvelope secret "v2" ((← nowSec) + ttlSec) (encodeSessionPayloadV2 payload)
+def verifySessionCookieV2Prepared (secrets : PreparedAuthSecrets) (token : String) (nowSec : Nat) : IO (Option SessionPayloadV2) := do
+  return (← verifyHmacEnvelopePrepared secrets "v2" token nowSec).bind fun b64 => (decodeSessionPayloadV2 b64).toOption
+def verifySessionCookieV2 (secrets : List String) (token : String) (nowSec : Nat) : IO (Option SessionPayloadV2) := do
+  return (← verifyHmacEnvelope secrets "v2" token nowSec).bind fun b64 => (decodeSessionPayloadV2 b64).toOption
 
 private def mkHardenedCookie (name value : String) (maxAge : Nat) (devMode : Bool) : SetCookie := { name, value, path := "/", maxAge? := some maxAge, httpOnly := true, secure := !devMode, sameSite := .lax }
 private def filterSessionClaims (claimNames : List String) (c : JwtClaims) : List (String × String) :=
@@ -170,11 +240,16 @@ private def filterSessionClaims (claimNames : List String) (c : JwtClaims) : Lis
     let sessTok ← signSessionCookieV2 signKey sessPayload cfg.sessionTtlSec
     return setCookieHeaders [SetCookie.clear clearCookie "/", mkHardenedCookie "qed_session" sessTok cfg.sessionTtlSec cfg.devMode] ++ extraHookCookies
   let signEnvCookie (signKey tag cookieName : String) (payload : ByteArray) : ExceptT (Nat × String) IO (List (String × String)) := do
-    let v ← signHmacEnvelope signKey tag ((← nowSec) + 600) (base64UrlEncode payload)
+    let key? := (cfg.preparedSecrets.keysForTag tag)[0]?
+    let v ← match key? with
+      | some k => signHmacEnvelopeWithKey k tag ((← nowSec) + 600) (base64UrlEncode payload)
+      | none => signHmacEnvelope signKey tag ((← nowSec) + 600) (base64UrlEncode payload)
     return setCookieHeaders [mkHardenedCookie cookieName v 600 cfg.devMode]
   let readEnvCookie (tag cookieName missingMsg invalidMsg : String) : ExceptT (Nat × String) IO String := do
     let raw ← reqOpt 400 missingMsg (cookies.lookup cookieName)
-    reqOpt 400 invalidMsg (← verifyHmacEnvelope cfg.sessionSecrets tag raw (← nowSec))
+    let res? ← if !cfg.preparedSecrets.isEmpty then verifyHmacEnvelopePrepared cfg.preparedSecrets tag raw (← nowSec)
+      else verifyHmacEnvelope cfg.sessionSecrets tag raw (← nowSec)
+    reqOpt 400 invalidMsg res?
   if req.method == "GET" && pathOnly == cfg.loginPath then
     runRoute do
       let (signKey, disc) := (← requireSignKey, ← liftErr 502 (fetchDiscovery httpExec rt false))

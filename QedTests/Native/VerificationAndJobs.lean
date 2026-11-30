@@ -99,16 +99,20 @@ open CssChecks SyntaxChecks
 
 @[noinline] private def runMovedCssChecks (c : TestChecker) : IO Unit := do
   let showcaseCss := renderStyleSheet StyledShowcase.app.styles
+  let rootShellCss := renderStyleSheet RootShellDemo.app.styles
   c.checkAll [
-    ("[css] AppTheme.style.raw renders :root, dark media/attr, & reset + theme/keyframes/style metadata",
-      hasAll AppTheme.style.raw [":root {", "@media (prefers-color-scheme: dark)", "[data-theme=\"dark\"]", ":where(*) { box-sizing: border-box; margin: 0; }"] &&
-      ["brand", "space-md"].all AppTheme.theme.definedTokens.contains && AppTheme.theme.darkComplete && AppTheme.style.isGlobal &&
-      fadeIn.rule == "@keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }" &&
+    ("[css] AppTheme.raw renders :root, dark media/attr, & reset + token/keyframes/style metadata",
+      hasAll AppTheme.raw [":root {", "@media (prefers-color-scheme: dark)", "[data-theme=\"dark\"]", ":where(*) { box-sizing: border-box; margin: 0; }"] &&
+      ["brand", "space-md"].all AppTheme.definedTokens.contains && AppTheme.darkComplete && AppTheme.isGlobal &&
+      AppTheme.extraRules.contains "@keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }" &&
       Qed.Str.startsWith baseBtn.className "qed-baseBtn-" && Qed.Str.startsWith primaryBtn.className "qed-primaryBtn-" &&
       ["brand", "space-md"].all primaryBtn.usedTokens.contains && !primaryBtn.extraRules.isEmpty &&
-      (let r := renderThemeRule (.nest "@media (prefers-color-scheme: dark)" [color (hex "fff")])
+      (let r := renderResetRule (.nest "@media (prefers-color-scheme: dark)" [color (hex "fff")])
        !r.contains ":where(" && r.contains "@media (prefers-color-scheme: dark)" && ["<", "\"", "/*"].all (!(inlineStyleStr [background "red\" onclick=\"x\"/*evil*/</style>"]).contains ·)) &&
       StyledShowcase.app.stylesheets == ["/app.css"] && StyledShowcase.app.styles.length >= 4),
+    ("[css] hybrid RootShell renders :root, dark, reset, @keyframes, and scoped class in one style",
+      !RootShell.isGlobal && Qed.Str.startsWith RootShell.className "qed-RootShell-" &&
+      hasAll rootShellCss [":root {", "@media (prefers-color-scheme: dark)", "[data-theme=\"dark\"]", ":where(body) { margin: 0; background-color: var(--bg); color: var(--ink); }", "@keyframes pulse { from { opacity: 0.8; } to { opacity: 1; } }", s!".{RootShell.className} \{", "background-color: var(--bg);", "color: var(--ink);", "cursor: text;"]),
     ("[css] primaryBtn.raw extends baseBtn, overrides border, & attaches fadeIn keyframes",
       hasAll primaryBtn.raw ["background-color: var(--brand);", "border: 1px solid var(--brand);", "&:hover { opacity: 1; transform: translateY(-1px); }", "@media (max-width: 600px) { width: 100%; }"] && !primaryBtn.raw.contains "#d1d5db" && primaryBtn.extraRules.any (·.contains "@keyframes fadeIn")),
     ("[css] modernStyle.raw renders dvh/clamp/oklch/dark media", hasAll modernStyle.raw ["box-sizing: border-box;", "min-height: 100dvh;", "clamp(20rem, 50vw, 45rem)", "oklch(0.6 0.15 250)", "@media (prefers-color-scheme: dark)"]),
@@ -169,7 +173,7 @@ open CssChecks SyntaxChecks
       [("/docs/bench/5", some (DocRoute.sec .benchmarks 5)), ("/docs/unknown/5", none), ("/docs/arch/2?tab=api#top", some (DocRoute.sec .architecture 2)), ("/?utm=1#hero", some DocRoute.home)].all (fun (u, w) => Router.fromURL u == w) &&
       (RoutedDehydrated.app.rehydrate (RoutedDehydrated.app.dehydrate { r := .sec .benchmarks 3 })).map (·.r) == some (.sec .benchmarks 3) &&
       (Html.render (TypedLink.view { target := .sec .architecture 2 } { cur := .home })).contains "href=\"/docs/arch/2\"" && (renderStyleSheet AutoStyled.app.styles).contains navOn.raw &&
-      ResetTheme.style.raw.contains ":where(*, *::before) { margin: 0px; }" && typedBorderStyle.raw == "border: 1px solid var(--border-subtle); border-bottom: 2px dashed #333; border-top: none;" &&
+      ResetTheme.raw.contains ":where(*, *::before) { margin: 0px; }" && typedBorderStyle.raw == "border: 1px solid var(--border-subtle); border-bottom: 2px dashed #333; border-top: none;" &&
       (Html.render (ParentPage.view { route := .sec .architecture 3 })).contains "/docs/arch/1" && Router.toURL (RepoRoute.edit "acme" "qed") == "/orgs/acme/repos/qed/edit" &&
       [("/orgs/acme/repos/qed/edit", some (RepoRoute.edit "acme" "qed")), ("/orgs/acme/repos/qed", some (RepoRoute.blob "acme" "qed")), ("/orgs/acme/issues/3", some (RepoRoute.issues "acme" 3))].all (fun (u, w) => Router.fromURL u == w) &&
       ((Json.parse (Json.render (toJson draft))).bind fromJson).toOption == some draft && hasAll jx ["<p>ok</p>", "<li>3</li><li>4</li>"] &&

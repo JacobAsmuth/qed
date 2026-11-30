@@ -249,7 +249,7 @@ private def mkViewEqThmPure (thmId appId viewId stateId : Ident) : PureQuotM Cmd
     `(command| set_option linter.unusedVariables false in def $(spec.id `headInfo) (s : $(spec.stateId)) : Qed.HeadMeta × Nat := $(← bindMentionedFieldsPure spec (mentionsIdent fullBody.raw) fullBody)))
 
 @[noinline] private def wrapAppPipelinePure (spec : ComponentSpec) (templateTerm0 : Term) (hasStart : Bool)
-    (thTerms : Array Term) (compInv? : Option Term) (hasDecInv : Bool) (stateInvEntries : Array (Term × Option Ident)) : PureQuotM (Array CmdStx × CmdStx) := do
+    (compInv? : Option Term) (hasDecInv : Bool) (stateInvEntries : Array (Term × Option Ident)) : PureQuotM (Array CmdStx × CmdStx) := do
   let startArg ← if hasStart then `($(spec.id `startCmd)) else `(Qed.Cmd.none)
   let (cmds, onPortArg) ← if spec.portIns.isEmpty then do pure (#[], ← `(Option.none)) else do
     let onPortId := spec.id `onPort
@@ -265,7 +265,6 @@ private def mkViewEqThmPure (thmId appId viewId stateId : Ident) : PureQuotM Cmd
           (onSession := $onSessionArg) (start := $startArg) (locals := $(spec.id `regs)) (styles := qedInternalStyles% $(spec.viewId)) (onPort := $onPortArg))
     else `(Qed.Internal.mkApp $(spec.initId) $appUpdate $templateTerm (onSession := $onSessionArg)
           (start := $startArg) (locals := $(spec.id `regs)) (styles := qedInternalStyles% $(spec.viewId)) (onPort := $onPortArg))
-  if !thTerms.isEmpty then appT ← `(Qed.Internal.App.withExtraStyles [$[$thTerms],*] $appT)
   if !spec.stylesheets.isEmpty then appT ← `(Qed.Internal.App.withStylesheets [$(spec.stylesheets.map Syntax.mkStrLit):str,*] $appT)
   appT ← if spec.ephemeralFields.isEmpty then `(qedInternalAutoDehydrate% $(spec.initId) $appT)
          else `(Qed.Internal.App.withDehydrate (Dehydrate.except $(spec.initId) [$[$spec.ephemeralFields:ident],*]) $appT)
@@ -281,18 +280,12 @@ private def mkViewEqThmPure (thmId appId viewId stateId : Ident) : PureQuotM Cmd
 @[noinline] private def mkCompAppCmds (spec : ComponentSpec) (body' : Term) (hasStart : Bool) (stateInvEntries : Array (Term × Option Ident)) : CommandElabM (Array CmdStx × CmdStx) := do
   let expandedBody ← liftMacroM <| Qed.Jsx.expandJsxIn body'.raw
   let templateTerm0 : Term := ⟨← liftMacroM <| Qed.Internal.liftViewWithFields (mkIdent `_qed_s) (spec.states.map (·.id)) expandedBody⟩
-  let thTerms ← if spec.themes.isEmpty then pure #[] else do
-    let (env, currNs, openDecls) := (← getEnv, ← getCurrNamespace, (← getScope).openDecls)
-    let thReg := Qed.StyleDsl.themeMetaRegistry.getState env
-    Lang.mapCmd spec.themes fun thId => do
-      let some thInfo := Qed.StyleDsl.resolveInRegistry thReg env currNs openDecls thId.getId.toString | throwErrorAt thId s!"unknown `theme` `{thId.getId}`"
-      return (mkIdentFrom thId thInfo.styleConst : Term)
   let stateInvPreds := stateInvEntries.map (·.1)
   let compInv? : Option Term ← if stateInvPreds.isEmpty then pure none else Lang.runPQ do
     if stateInvPreds.size == 1 then some <$> `(($(stateInvPreds[0]!) : $(spec.stateId) → Prop))
     else let sVar := mkIdent `_qed_s; some <$> `(fun ($sVar:ident : $(spec.stateId)) => $(← mkConjBody (← Lang.mapPQ stateInvPreds fun p => `(($p) $sVar))))
   let hasDecInv ← match compInv? with | some inv => canSynthDecidablePred spec.stateId inv | none => pure false
-  Lang.runPQ (wrapAppPipelinePure spec templateTerm0 hasStart thTerms compInv? hasDecInv stateInvEntries)
+  Lang.runPQ (wrapAppPipelinePure spec templateTerm0 hasStart compInv? hasDecInv stateInvEntries)
 
 @[noinline] private def mkCodecAndMountCmds (spec : ComponentSpec) (starts' : Array Term) (idLit : StrLit) : CommandElabM (Array CmdStx × Bool × Bool) := do
   let (tId, outCtorSpecs) := (spec.t.getId, spec.events.map (fun ev => (ev.id.getId, ev.params)) ++ spec.binds.map (fun bd => (bindSetName bd.id.getId, #[(mkIdent `v, bd.ty)])))
@@ -394,8 +387,7 @@ private def withOpenNs {α : Type} (ns : Name) (k : CommandElabM α) : CommandEl
       withOpenNs compNs do
         let sNameId : Ident := ⟨stCl.getArg 1⟩
         Qed.StyleDsl.elabStyleDef none (mkIdentFrom sNameId (rawSpec.t.getId ++ sNameId.getId))
-          (Qed.StyleDsl.extractStyleExtends (stCl.getArg 2)) ((stCl.getArg 3).getNumArgs == 1)
-          (stCl.getArg 6).getArgs (Qed.StyleDsl.extractOptChild (stCl.getArg 4))
+          (Qed.StyleDsl.extractStyleExtends (stCl.getArg 2)) (stCl.getArg 4).getArgs
     withOpenNs compNs (elabStatefulComponentBody compNs rawSpec); okRef.set true
   finally
     pendingRpcChecks.set #[]; pendingPredictChecks.set #[]; currentCompSessionRef.set none

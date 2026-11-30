@@ -32,24 +32,16 @@ macro "bad_a11y " rule:ident " : " v:qedExpr : command => do
       view: $v
       invariant $(Lean.mkIdent `ok):ident: $(← `(qedExpr| $rule:ident))))
 
-syntax withPosition("bad_style " str ident (" extends " ident)? (" [" ident "]")? " : " (colGt cssBlockItem)+) : command
+syntax withPosition("bad_style " str ident (" extends " ident)? " : " (colGt cssBlockItem)+) : command
 macro_rules
-  | `(bad_style $msg:str $nm:ident $[extends $p:ident]? $[[$k:ident]]? : $[$its:cssBlockItem]*
+  | `(bad_style $msg:str $nm:ident $[extends $p:ident]? : $[$its:cssBlockItem]*
     ) => do
-    wrapExpectErr msg (← match p, k.map (·.getId) with
-      | some base, _ => `(command|
+    wrapExpectErr msg (← match p with
+      | some base => `(command|
         style $nm:ident extends $base:ident:
           $[$its:cssBlockItem]*
         )
-      | none, some `strict => `(command|
-        style $nm:ident strict_tokens:
-          $[$its:cssBlockItem]*
-        )
-      | none, some `contrast => `(command|
-        style $nm:ident contrast >= 4.5:
-          $[$its:cssBlockItem]*
-        )
-      | _, _ => `(command|
+      | none => `(command|
         style $nm:ident:
           $[$its:cssBlockItem]*
         ))

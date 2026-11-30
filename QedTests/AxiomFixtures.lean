@@ -27,9 +27,10 @@ schema FixtureRoom:
   phase : FixturePhase = .lobby
   spies : Nat          = 1 where 1 <= spies <= 4
   role  : FixtureRole? = none
-style fixtureContrastBtn contrast >= 4.5:
+style fixtureContrastBtn:
   color: #ffffff
   background-color: #15694b
+  invariant contrast >= 4.5
 theorem fixture_codecs_sound (p : FixturePhase) (r : FixtureRole) (rm : FixtureRoom) (s : Signup) :
     Proto.decode (Proto.encode p) = .ok p ∧
     fromJson (toJson p) = .ok p ∧

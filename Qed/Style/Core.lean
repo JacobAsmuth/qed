@@ -169,40 +169,43 @@ deriving Inhabited, BEq
 structure Style where mk ::
   (className raw : String) (items : List Item := []) (usedTokens extraRules : List String := []) (isGlobal : Bool := false)
   (colorChecks : List StyleColorCheck := []) (themePalette : List ThemeColorEntry := [])
+  (definedTokens darkTokens : List String := [])
 deriving Inhabited
 instance : Coe Style (Attr msg) := ⟨fun s => .cls s.className⟩
 
-structure Keyframes where mk :: (name : String) (steps : List (String × List Item)) deriving Inhabited
-def keyframes (name : String) (steps : List (String × List Item)) : Keyframes := { name := sanitizeCssIdent name, steps }
-def Keyframes.renderSteps (steps : List (String × List Item)) : String := Item.renderList (steps.map fun (s, b) => .nest s b)
-def Keyframes.rule (kf : Keyframes) : String := "@keyframes " ++ sanitizeCssIdent kf.name ++ " { " ++ Keyframes.renderSteps kf.steps ++ " }"
-def Keyframes.asStyle (kf : Keyframes) : Style := { className := s!"__qed_kf_{sanitizeCssIdent kf.name}", raw := kf.rule, isGlobal := true }
-
 def cssJoinLines : List String → String | [] => "" | [s] => s | s :: ss => s ++ "\n" ++ cssJoinLines ss
-def renderThemeRule : Item → String
+def renderResetRule : Item → String
   | .nest s b => let clean := sanitizeCssSelector s; if clean.trimmed.startsWith "@" then clean ++ " { " ++ Item.renderList b ++ " }" else ":where(" ++ clean ++ ") { " ++ Item.renderList b ++ " }"
   | i => i.render
 
-structure Theme where mk ::
-  (name : String) (lightDecls darkDecls resets : List Item := []) (definedTokens darkTokens : List String := []) (colorPalette : List ThemeColorEntry := [])
-deriving Inhabited
+def Style.keyframesRule (name : String) (steps : List (String × List Item)) : String :=
+  "@keyframes " ++ sanitizeCssIdent name ++ " { " ++ Item.renderList (steps.map fun (s, b) => .nest s b) ++ " }"
 
-def Theme.render (th : Theme) : String :=
-  let lightPart := if th.lightDecls.isEmpty then [] else [":root { " ++ Item.renderList th.lightDecls ++ " }"]
-  let darkPart := if th.darkDecls.isEmpty then [] else ["@media (prefers-color-scheme: dark) { :root { " ++ Item.renderList th.darkDecls ++ " } }", "[data-theme=\"dark\"] { " ++ Item.renderList th.darkDecls ++ " }"]
-  cssJoinLines (lightPart ++ darkPart ++ th.resets.map renderThemeRule)
-def Theme.asStyle (th : Theme) : Style := { className := s!"__qed_theme_{sanitizeCssIdent th.name}", raw := th.render, isGlobal := true, themePalette := th.colorPalette }
-def Theme.coversStyle (th : Theme) (s : Style) : Bool := s.usedTokens.all th.definedTokens.contains
-def Theme.missingTokensForStyle (th : Theme) (s : Style) : List String := s.usedTokens.filter (!th.definedTokens.contains ·)
-def Theme.coversAll (th : Theme) (styles : List Style) : Bool := styles.all th.coversStyle
-def Theme.missingTokens (th : Theme) (styles : List Style) : List String := dedupStrings (styles.flatMap th.missingTokensForStyle)
-def Theme.darkComplete (th : Theme) : Bool := th.darkTokens.all th.definedTokens.contains
+def Style.renderGlobalParts (lightDecls darkDecls resets : List Item) : List String :=
+  let lightPart := if lightDecls.isEmpty then [] else [":root { " ++ Item.renderList lightDecls ++ " }"]
+  let darkPart := if darkDecls.isEmpty then [] else [
+    "@media (prefers-color-scheme: dark) { :root { " ++ Item.renderList darkDecls ++ " } }",
+    "[data-theme=\"dark\"] { " ++ Item.renderList darkDecls ++ " }"
+  ]
+  lightPart ++ darkPart ++ resets.map renderResetRule
+
+def Style.renderGlobal (lightDecls darkDecls resets : List Item) : String :=
+  cssJoinLines (Style.renderGlobalParts lightDecls darkDecls resets)
+
+def Style.coversStyle (th s : Style) : Bool := s.usedTokens.all th.definedTokens.contains
+def Style.missingTokensForStyle (th s : Style) : List String := s.usedTokens.filter (!th.definedTokens.contains ·)
+def Style.coversAll (th : Style) (styles : List Style) : Bool := styles.all th.coversStyle
+def Style.missingTokens (th : Style) (styles : List Style) : List String := dedupStrings (styles.flatMap th.missingTokensForStyle)
+def Style.darkComplete (th : Style) : Bool := th.darkTokens.all th.definedTokens.contains
 
 def Style.rule (s : Style) : String := if s.isGlobal then sanitizeNoLt s.raw else "." ++ sanitizeNoLt s.className ++ " { " ++ sanitizeNoLt s.raw ++ " }"
 def renderStyleSheet (styles : List Style) : String :=
   let seen := (styles.foldl (fun acc s => if acc.any (·.className == s.className) then acc else s :: acc) []).reverse
   let (globals, localStyles) := seen.partition (·.isGlobal)
-  cssJoinLines (globals.map Style.rule ++ (dedupStrings (localStyles.flatMap (·.extraRules))).map sanitizeNoLt ++ localStyles.map Style.rule)
+  let globalRules := (globals.filter (!·.raw.isEmpty)).map Style.rule
+  let extraRules  := (dedupStrings (seen.flatMap (·.extraRules))).map sanitizeNoLt
+  let localRules  := (localStyles.filter (!·.raw.isEmpty)).map Style.rule
+  cssJoinLines (globalRules ++ extraRules ++ localRules)
 
 def inlineStyleItem : Item → String | .decl p v => sanitizeInlineCssAtom p ++ ": " ++ sanitizeInlineCssAtom v ++ ";" | .nest _ _ => ""
 def inlineStyleStr : List Item → String

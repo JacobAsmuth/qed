@@ -103,10 +103,8 @@ def compClause : Parser :=
       kwNode `Qed.compSubOnMsg `on_message ("(" >> qedBinder >> ")" >> ":" >> qedSuite) <|>
       kwNode `Qed.compSubOnStatus `on_status ("(" >> qedBinder >> ")" >> ":" >> qedSuite)))) <|>
   pNode `Qed.compStyleClause (
-    atomic (identEq `style >> ident) >> optional Qed.StyleDsl.styleExtendsClause >> optional Qed.StyleDsl.styleStrictClause >>
-    optional Qed.StyleDsl.styleContrastClause >> ":" >> many1 (checkColGt >> categoryParser `cssBlockItem 0)) <|>
+    atomic (identEq `style >> ident) >> optional Qed.StyleDsl.styleExtendsClause >> ":" >> many1 (checkColGt >> categoryParser `cssBlockItem 0)) <|>
   kwNode `Qed.compStylesheetClause `stylesheet strLit <|>
-  kwNode `Qed.compThemeClause `theme ident <|>
   pNode `Qed.compHeadClause (
     atomic (identEq `head >> ":") >> checkColGt "expected indented `head` directives" >>
     many1Indent (pNode `Qed.compHeadCase (atomic (kw "case") >> qedCasePats >> ":" >> checkColGt "expected indented `head` directives" >> many1Indent compHeadDirective) <|> compHeadDirective)) <|>

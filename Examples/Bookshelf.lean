@@ -16,7 +16,7 @@ schema Book:
   genre   : select([("fiction", "Fiction"), ("nonfiction", "Non-fiction"), ("poetry", "Poetry")])
   inPrint : Bool
 
-theme BookshelfTheme:
+style BookshelfTheme:
   color brand = #06c
 
 style shell:

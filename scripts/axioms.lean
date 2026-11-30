@@ -103,12 +103,10 @@ Qed.Cached: put_stale_preserves_state put_matching_updates_state put_non_ok_pres
 Qed.Query: wrap_preserves_inv wrap_noop_when_keys_unchanged boot_preserves_inv
 Qed.Html: validIn_everyElementSafe valid_everyElementSafe canonicalList_eq_map
 Qed.Item: render_no_lt renderList_no_lt render_no_closeSeq renderList_no_closeSeq
-Qed.Style: rule_no_lt
+Qed.Style: rule_no_lt renderGlobal_no_lt renderGlobal_no_closeSeq keyframesRule_no_lt keyframesRule_no_closeSeq
 Qed.LocalDef: valid_viewForProps dedupe_mem dedupe_ids_nodup decode_toJson_eq of_view_roundtrip
   ofProps_view_roundtrip
 Bookshelf: app_view_eq
-Qed.Theme: render_no_lt render_no_closeSeq
-Qed.Keyframes: rule_no_lt rule_no_closeSeq
 Qed.Attr: valid_inlineStyle
 Qed.Color: contrastX100_symm contrastX100_self
 Qed.ElemStateEquiv: dispatchInput

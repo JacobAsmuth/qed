@@ -58,9 +58,7 @@ def App.setInitUpdateHydrate (app : App Model Msg) (init : Model × Cmd Msg) (u 
   dehydrate_view := fun st st' h => by rcases Option.map_eq_some_iff.1 h with ⟨m', hm', rfl⟩; simp only [View.render_mapScope, hproj]; exact app.dehydrate_view (proj st) m' hm'
 
 def App.withStylesheets (sheets : List String) (app : App Model Msg) : App Model Msg := { app with stylesheets := app.stylesheets ++ sheets }
-def App.withExtraStyles (extra : List Style) (app : App Model Msg) : App Model Msg := { app with styles := extra ++ app.styles }
 defAppProjSimps App.withStylesheets (sheets : List String) (app : App Model Msg) => App.withStylesheets sheets app preserves app
-defAppProjSimps App.withExtraStyles (extra : List Style) (app : App Model Msg) => App.withExtraStyles extra app preserves app
 end Internal
 
 structure Dehydrate (Model : Type) where

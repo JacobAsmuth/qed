@@ -9,7 +9,7 @@ open Lean Elab Term Meta
 
 private def isFrameworkRoot (env : Environment) (n : Name) : Bool := Qed.Diag.isToolchainRoot (Qed.Diag.modRootOf env n n) (includeQed := true)
 private def isStyleConstructorFn (env : Environment) (fn : Name) : Bool :=
-  fn == ``Qed.Style.mk || fn == ``Qed.Theme.asStyle || fn == ``Qed.Keyframes.asStyle ||
+  fn == ``Qed.Style.mk ||
   match env.find? fn with | some (.defnInfo d) => d.type.getForallBody.isConstOf ``Qed.Style && !d.type.isConstOf ``Qed.Style | _ => false
 
 @[noinline] private partial def collectInlineStylesFromExpr (env : Environment) (e : Expr) (acc : Array Expr) : MetaM (Array Expr) := do
@@ -45,35 +45,40 @@ private def isStyleConstructorFn (env : Environment) (fn : Name) : Bool :=
 @[noinline] private def discoverRegistrations (value : Expr) : TermElabM Expr := do
   let regsRef ← IO.mkRef (#[] : Array Expr)
   walkAppDefs value (fun reg => regsRef.modify (·.push (Lean.mkConst reg))) fun _ d =>
-    pure (!d.type.isConstOf ``Qed.Style && !d.type.isConstOf ``Qed.Theme && !d.type.isConstOf ``Qed.Keyframes)
+    pure (!d.type.isConstOf ``Qed.Style)
   let nilE := Lean.mkApp (Lean.mkConst ``List.nil [Level.zero]) (Lean.mkConst ``LocalDef)
   mkAppM ``LocalDef.dedupe #[← (← regsRef.get).foldlM (init := nilE) fun acc reg => mkAppM ``List.append #[acc, reg]]
 
 @[noinline] private def discoverStyles (value : Expr) : TermElabM Expr := do
   let env ← getEnv
-  let (styleMetaMap, tokMetaMap, themeMetaMap) := (Qed.StyleDsl.styleMetaRegistry.getState env, Qed.StyleDsl.tokenMetaRegistry.getState env, Qed.StyleDsl.themeMetaRegistry.getState env)
+  let (styleMetaMap, tokMetaMap) := (Qed.StyleDsl.styleMetaRegistry.getState env, Qed.StyleDsl.tokenMetaRegistry.getState env)
   let stRef ← IO.mkRef ((#[] : Array Expr), (#[] : Array Expr), ({} : NameSet), ← collectInlineStylesFromExpr env value #[])
-  let addThemeStyle (thNm : Name) : MetaM Unit := do
-    let (s, ts, seen, i) ← stRef.get; if seen.contains thNm then return
-    let ts := match themeMetaMap.find? thNm with | some thInfo => if env.contains thInfo.styleConst then ts.push (Lean.mkConst thInfo.styleConst) else ts | none => ts
-    stRef.set (s, ts, seen.insert thNm, i)
+  let addDepStyles (init : List Name) : MetaM Unit := do
+    let rec go (fuel : Nat) : List Name → MetaM Unit
+      | [] => pure ()
+      | depNm :: rest => match fuel with
+        | 0 => pure ()
+        | fuel' + 1 => do
+            let (s, ds, seen, i) ← stRef.get
+            if seen.contains depNm then go fuel' rest
+            else
+              let ds' := if env.contains depNm then ds.push (Lean.mkConst depNm) else ds
+              stRef.set (s, ds', seen.insert depNm, i)
+              let next := match styleMetaMap.find? depNm with | some sm => sm.depStyles ++ rest | none => rest
+              go fuel' next
+    go 256 init
   walkAppDefs value (fun _ => pure ()) fun n d => do
     if d.type.isConstOf ``Qed.Style then
-      stRef.modify fun (s, t, sn, i) => (s.push (Lean.mkConst n), t, sn, i)
-      if let some sm := styleMetaMap.find? n then sm.themes.forM addThemeStyle
+      stRef.modify fun (s, ds, sn, i) => (s.push (Lean.mkConst n), ds, sn, i)
+      if let some sm := styleMetaMap.find? n then addDepStyles sm.depStyles
       return false
-    if d.type.isConstOf ``Qed.Theme then
-      if env.contains (n.getPrefix ++ `style) then addThemeStyle n.getPrefix
-      else stRef.modify fun (s, t, sn, i) => (s, t.push (Lean.mkApp (Lean.mkConst ``Qed.Theme.asStyle) (Lean.mkConst n)), sn, i)
-      return false
-    if d.type.isConstOf ``Qed.Keyframes then stRef.modify fun (s, t, sn, i) => (s, t.push (Lean.mkApp (Lean.mkConst ``Qed.Keyframes.asStyle) (Lean.mkConst n)), sn, i); return false
     if let some tm := tokMetaMap.find? n then
-      if let some thNm := tm.themeName? then addThemeStyle thNm
+      if let some ownerNm := tm.ownerStyle? then addDepStyles [ownerNm]
       return false
-    if !isFrameworkRoot env n then let (s, t, sn, i) ← stRef.get; stRef.set (s, t, sn, ← collectInlineStylesFromExpr env d.value i); return true
+    if !isFrameworkRoot env n then let (s, ds, sn, i) ← stRef.get; stRef.set (s, ds, sn, ← collectInlineStylesFromExpr env d.value i); return true
     return false
-  let (styles, themeStyles, _, inlines) ← stRef.get
-  mkListLit (Lean.mkConst ``Qed.Style) ((styles ++ inlines).foldl (init := themeStyles) fun acc s => if acc.contains s then acc else acc.push s).toList
+  let (styles, depStyles, _, inlines) ← stRef.get
+  mkListLit (Lean.mkConst ``Qed.Style) ((styles ++ inlines).foldl (init := depStyles) fun acc s => if acc.contains s then acc else acc.push s).toList
 
 syntax (name := registrationsTerm) "qedInternalLocalRegistrations% " term:max : term
 syntax (name := stylesTerm) "qedInternalStyles% " term:max : term

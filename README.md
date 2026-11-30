@@ -182,7 +182,7 @@ See [Signup](Examples/Signup.lean) and [Bookshelf](Examples/Bookshelf.lean) for 
 
 Every `component` verifies its JSX view at compile time, rejecting invalid HTML5 tag nesting, unsafe tags, inline `on*` handlers, and untyped URLs.
 
-Scoped `style` blocks validate CSS properties and values at compile time, `theme` blocks can verify light and dark WCAG contrast ratios, and view invariants can enforce styling rules across every UI state:
+Scoped `style` blocks validate CSS properties and values at compile time, support typed design tokens with light and dark WCAG contrast proofs, and let view invariants enforce styling rules across every UI state:
 
 ```lean
 style enabledStyle:
@@ -254,7 +254,7 @@ qed clean      # remove build outputs
 
 - **[Example tour](Examples/README.md):** Seven progressive examples: [Counter](Examples/Counter.lean), [Todo](Examples/Todo.lean), [Signup](Examples/Signup.lean), [Chat](Examples/Chat.lean), [Bookshelf](Examples/Bookshelf.lean), [CloudBooks](Examples/CloudBooks.lean), and [LiveRoom](Examples/LiveRoom.lean).
 - **[Components & apps](docs/components.md):** Props, `slot`s, `children`, `bind:`, `route`, `query`, `subscribe`, optimistic `predict`, `<Await>`, and stateful composition.
-- **[Styling & verified CSS](docs/styling.md):** First-class `style` blocks, deterministic `extends`, typed `theme`s with WCAG contrast proofs, `keyframes`, `strict_tokens`, theme completeness invariants, and build-time CSS extraction.
+- **[Styling & verified CSS](docs/styling.md):** Unified `style` blocks with deterministic `extends`, typed design tokens, dark mode, `@keyframes`, WCAG contrast proofs, `strict_tokens`, token coverage invariants, and build-time CSS extraction.
 - **[Invariants](docs/invariants.md):** Automatic proofs, `prove:` tactic proofs, `for_each` collection lifts, and view/styling predicates.
 - **[How Qed works](docs/architecture.md):** Compilation pipeline, trusted computing base, verification gates, and source map.
 - **[Rendering & DOM proofs](docs/rendering.md):** Direct signal updates, keyed reconciliation, and verified memoization.

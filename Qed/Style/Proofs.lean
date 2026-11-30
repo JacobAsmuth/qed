@@ -92,24 +92,26 @@ private theorem cssJoinLines_no_lt : ∀ (xs : List String), (∀ s ∈ xs, ∀ 
   | [], _ => lit_no_lt "" | [s], hs => hs s (List.mem_cons_self ..)
   | s₁ :: s₂ :: rest, hs => app3 (hs s₁ (List.mem_cons_self ..)) (lit_no_lt "\n") (cssJoinLines_no_lt (s₂ :: rest) fun x hx => hs x (List.mem_cons_of_mem _ hx))
 
-private theorem renderThemeRule_no_lt : ∀ (item : Item), ∀ c ∈ (renderThemeRule item).toList, c ≠ '<'
+private theorem renderResetRule_no_lt : ∀ (item : Item), ∀ c ∈ (renderResetRule item).toList, c ≠ '<'
   | .decl p v => Item.render_no_lt (.decl p v)
-  | .nest s b => by simp only [renderThemeRule]; split; exact app4 (sanitizeCssAtom_no_lt s) (lit_no_lt " { ") (Item.renderList_no_lt b) (lit_no_lt " }"); exact app5 (lit_no_lt ":where(") (sanitizeCssAtom_no_lt s) (lit_no_lt ") { ") (Item.renderList_no_lt b) (lit_no_lt " }")
+  | .nest s b => by simp only [renderResetRule]; split; exact app4 (sanitizeCssAtom_no_lt s) (lit_no_lt " { ") (Item.renderList_no_lt b) (lit_no_lt " }"); exact app5 (lit_no_lt ":where(") (sanitizeCssAtom_no_lt s) (lit_no_lt ") { ") (Item.renderList_no_lt b) (lit_no_lt " }")
 
-theorem Theme.render_no_lt (th : Theme) : ∀ c ∈ (Theme.render th).toList, c ≠ '<' := by
-  apply cssJoinLines_no_lt; intro s hs; simp only [List.mem_append, List.mem_map] at hs
+theorem Style.renderGlobal_no_lt (lightDecls darkDecls resets : List Item) : ∀ c ∈ (Style.renderGlobal lightDecls darkDecls resets).toList, c ≠ '<' := by
+  apply cssJoinLines_no_lt; intro s hs; simp only [Style.renderGlobalParts, List.mem_append, List.mem_map] at hs
   rcases hs with (hlight | hdark) | ⟨item, _, rfl⟩
   · split at hlight; · nomatch hlight
-    · cases List.mem_singleton.1 hlight; exact app3 (lit_no_lt ":root { ") (Item.renderList_no_lt th.lightDecls) (lit_no_lt " }")
+    · cases List.mem_singleton.1 hlight; exact app3 (lit_no_lt ":root { ") (Item.renderList_no_lt lightDecls) (lit_no_lt " }")
   · split at hdark; · nomatch hdark
     · simp only [List.mem_cons, List.not_mem_nil, or_false] at hdark
-      rcases hdark with rfl | rfl <;> exact app3 (lit_no_lt _) (Item.renderList_no_lt th.darkDecls) (lit_no_lt _)
-  · exact renderThemeRule_no_lt item
+      rcases hdark with rfl | rfl <;> exact app3 (lit_no_lt _) (Item.renderList_no_lt darkDecls) (lit_no_lt _)
+  · exact renderResetRule_no_lt item
 
-theorem Theme.render_no_closeSeq (th : Theme) : containsCloseSeq (Theme.render th).toList = false := containsCloseSeq_of_no_lt (Theme.render_no_lt th)
-theorem Keyframes.renderSteps_no_lt (steps : List (String × List Item)) : ∀ c ∈ (Keyframes.renderSteps steps).toList, c ≠ '<' := Item.renderList_no_lt _
-theorem Keyframes.rule_no_lt (kf : Keyframes) : ∀ c ∈ kf.rule.toList, c ≠ '<' := app5 (lit_no_lt "@keyframes ") (sanitizeCssIdent_no_lt kf.name) (lit_no_lt " { ") (Keyframes.renderSteps_no_lt kf.steps) (lit_no_lt " }")
-theorem Keyframes.rule_no_closeSeq (kf : Keyframes) : containsCloseSeq kf.rule.toList = false := containsCloseSeq_of_no_lt (Keyframes.rule_no_lt kf)
+theorem Style.renderGlobal_no_closeSeq (lightDecls darkDecls resets : List Item) : containsCloseSeq (Style.renderGlobal lightDecls darkDecls resets).toList = false :=
+  containsCloseSeq_of_no_lt (Style.renderGlobal_no_lt lightDecls darkDecls resets)
+theorem Style.keyframesRule_no_lt (name : String) (steps : List (String × List Item)) : ∀ c ∈ (Style.keyframesRule name steps).toList, c ≠ '<' :=
+  app5 (lit_no_lt "@keyframes ") (sanitizeCssIdent_no_lt name) (lit_no_lt " { ") (Item.renderList_no_lt _) (lit_no_lt " }")
+theorem Style.keyframesRule_no_closeSeq (name : String) (steps : List (String × List Item)) : containsCloseSeq (Style.keyframesRule name steps).toList = false :=
+  containsCloseSeq_of_no_lt (Style.keyframesRule_no_lt name steps)
 theorem Style.rule_no_lt (s : Style) : ∀ c ∈ (Style.rule s).toList, c ≠ '<' := by
   unfold Style.rule; split; exact sanitizeNoLt_no_lt s.raw; exact app5 (lit_no_lt ".") (sanitizeNoLt_no_lt s.className) (lit_no_lt " { ") (sanitizeNoLt_no_lt s.raw) (lit_no_lt " }")
 theorem renderStyleSheet_no_lt (styles : List Style) : ∀ c ∈ (renderStyleSheet styles).toList, c ≠ '<' := by
@@ -131,6 +133,6 @@ theorem inlineStyleStr_no_closeSeq (items : List Item) : containsCloseSeq (inlin
 @[simp] theorem Attr.valid_styleVars {msg : Type} (vars : List Item) : (styleVars vars : Attr msg).valid = true := rfl
 @[simp] theorem Attr.isLocalCell_inlineStyle {msg : Type} (items : List Item) : (inlineStyle items : Attr msg).isLocalCell = false := rfl
 @[simp] theorem Attr.isLocalCell_styleVars {msg : Type} (vars : List Item) : (styleVars vars : Attr msg).isLocalCell = false := rfl
-@[simp] theorem Theme.coversAll_nil (th : Theme) : th.coversAll [] = true := rfl
-@[simp] theorem Theme.coversAll_cons (th : Theme) (s : Style) (ss : List Style) : th.coversAll (s :: ss) = (th.coversStyle s && th.coversAll ss) := rfl
+@[simp] theorem Style.coversAll_nil (th : Style) : th.coversAll [] = true := rfl
+@[simp] theorem Style.coversAll_cons (th : Style) (s : Style) (ss : List Style) : th.coversAll (s :: ss) = (th.coversStyle s && th.coversAll ss) := rfl
 end Qed

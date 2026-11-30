@@ -84,7 +84,7 @@ component AutoStyled:
   state route : DocRoute = .home
   action noop: pass
   view: compositeNav({ route = route }).map(_ => .noop)
-theme ResetTheme:
+style ResetTheme:
   color borderSubtle = #ccc
   reset *, *::before:
     margin: 0px

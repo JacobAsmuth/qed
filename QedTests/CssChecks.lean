@@ -3,7 +3,7 @@ import QedTests.CheckHelper
 open Qed
 
 namespace CssChecks
-theme AppTheme:
+style AppTheme:
   color brand   = #0055aa
   color surface = #ffffff
   color text    = #111827
@@ -22,29 +22,29 @@ theme AppTheme:
   reset *:
     box-sizing: border-box
     margin: 0
+  @keyframes fadeIn:
+    from:
+      opacity: 0
+      transform: translateY(4px)
+    to:
+      opacity: 1
+      transform: translateY(0)
   invariant textReadable:  contrast(text, surface) >= 4.5
   invariant brandReadable: contrast(brand, surface) >= 4.5
   invariant mutedReadable: contrast(muted, surface) >= 4.5
 expect_err "WCAG contrast invariant `badContrast` failed in light mode: contrast(fg=#777777, bg=#ffffff) is 4.47:1, required >= 4.50:1" in
-theme BadLightTheme:
+style BadLightTheme:
   color fg = #777777
   color bg = #ffffff
   invariant badContrast: contrast(fg, bg) >= 4.5
 expect_err "WCAG contrast invariant `badDark` failed in dark mode: contrast(fg=#222222, bg=#111111) is 1.18:1, required >= 4.50:1" in
-theme BadDarkTheme:
+style BadDarkTheme:
   color fg = #111111
   color bg = #ffffff
   dark:
     color fg = #222222
     color bg = #111111
   invariant badDark: contrast(fg, bg) >= 4.5
-keyframes fadeIn:
-  from:
-    opacity: 0
-    transform: translateY(4px)
-  to:
-    opacity: 1
-    transform: translateY(0)
 style baseBtn:
   display: inline-flex
   align-items: center
@@ -67,7 +67,8 @@ style primaryBtn extends baseBtn:
     transform: translateY(-1px)
   @media (max-width: 600px):
     width: 100%
-style strictCard strict_tokens:
+style strictCard:
+  invariant strict_tokens
   padding: AppTheme.spaceMd
   background-color: AppTheme.surface
   color: AppTheme.text
@@ -78,8 +79,12 @@ bad_style "unknown CSS property `border-raduis` (did you mean `border-radius`?)"
 bad_style "type mismatch in CSS `padding`: token `CssChecks.AppTheme.brand` has kind `color`, expected `len`" badTokenType : padding: AppTheme.brand
 bad_style "in `color`: invalid hex color `#xyz`" badHexLit : color: #xyz
 bad_style "in `color`: `rgb(300, 0, 0)`: channel value `300` is out of range (must be 0..255)" badRgbLit : color: rgb(300, 0, 0)
-bad_style "`strict_tokens` violation on `color`: raw color `#ffffff` is disallowed" badStrictColor [strict] : color: #ffffff
-bad_style "`strict_tokens` violation on `padding`: raw length `12px` is disallowed" badStrictLen [strict] : padding: 12px
+bad_style "`strict_tokens` violation on `color`: raw color `#ffffff` is disallowed" badStrictColor :
+  invariant strict_tokens
+  color: #ffffff
+bad_style "`strict_tokens` violation on `padding`: raw length `12px` is disallowed" badStrictLen :
+  invariant strict_tokens
+  padding: 12px
 style modernStyle:
   box-sizing: border-box
   flex-wrap: wrap
@@ -123,55 +128,115 @@ component StyledShowcase:
   invariant activeValid: roleHasOneOf("toggle", [pillActive, pill])
   invariant exclusive:   noConflictingStyles([pillActive, pill])
   view: <div {shell}><StyledCard title="Verified CSS"/><button role="toggle" {pillActive if active else pill} onClick={.toggle}>Toggle</button><div {progressBox} {inlineStyle([width(pct(progress))])} {styleVars([cssVar(AppTheme.brand, hex("0055aa"))])}>Progress: {progress}%</div></div>
-invariant showcaseThemeCovered: AppTheme.theme.coversAll(StyledShowcase.app.styles)
-theme OtherTheme:
+invariant showcaseThemeCovered: AppTheme.coversAll(StyledShowcase.app.styles)
+style OtherTheme:
   color doesNotExist = #123456
 style orphanStyle:
   color: OtherTheme.doesNotExist
-invariant orphanMissingTokens: AppTheme.theme.missingTokens([orphanStyle]) == ["does-not-exist"]
-expect_err "Invariant `badOrphanTheme` failed" in invariant badOrphanTheme: AppTheme.theme.coversAll([orphanStyle])
+invariant orphanMissingTokens: AppTheme.missingTokens([orphanStyle]) == ["does-not-exist"]
+expect_err "Invariant `badOrphanTheme` failed" in invariant badOrphanTheme: AppTheme.coversAll([orphanStyle])
+
+/-! ## Unified Root Style (Tokens + Dark + Reset + Keyframes + Scoped Rules + Invariants) -/
+style RootShell:
+  color bg     = #ffffff
+  color ink    = #0f172a
+  color accent = #15694b
+  len   pad    = 24px
+  font  bodyF  = system-ui, sans-serif
+  dark:
+    color bg  = #0f172a
+    color ink = #f8fafc
+  reset body:
+    margin: 0
+    background-color: RootShell.bg
+    color: ink
+  @keyframes pulse:
+    from:
+      opacity: 0.8
+    to:
+      opacity: 1
+  background-color: bg
+  color: ink
+  padding: pad
+  font-family: bodyF
+  cursor: text
+  animation: pulse 1s ease
+  invariant strict_tokens
+  invariant pairReadable: contrast(ink, bg) >= 4.5
+  invariant whiteOnAccent: contrast(#ffffff, accent) >= 4.5
+  invariant contrast >= 4.5
+component RootShellDemo:
+  state count : Nat = 0
+  view: <main {RootShell}><span>{count}</span></main>
+check_decls [RootShell.pairReadable, RootShell.whiteOnAccent, RootShell_contrast]
+invariant rootShellCovered: RootShell.coversAll(RootShellDemo.app.styles)
+invariant rootShellContrast: RootShell.checkContrast(RootShellDemo.app.styles)
 
 /-! ## Style & Stylesheet WCAG Contrast Verification -/
-style goodContrastBtn extends baseBtn contrast >= 4.5:
+style goodContrastBtn extends baseBtn:
   color: #ffffff
   background-color: #15694b
   &:hover:
     background-color: #0d4a34
-style goodThemedCard contrast >= 4.5:
+  invariant contrast >= 4.5
+style goodThemedCard:
   color: AppTheme.text
   background-color: AppTheme.surface
-style goodFgOnlyLabel contrast >= 4.5 on AppTheme.surface:
+  invariant contrast >= 4.5
+style goodFgOnlyLabel:
   color: AppTheme.muted
-style goodRgbPill contrast >= 4.5:
+  invariant contrast >= 4.5 on AppTheme.surface
+style goodNamedOnHex:
+  color: #15694b
+  invariant readable: contrast >= 4.5 on #ffffff
+style goodRgbPill:
   color: rgb(255, 255, 255)
   background-color: rgb(20, 21, 24)
+  invariant contrast >= 4.5
 component ContrastCard:
-  style body contrast >= 4.5:
+  style body:
     color: AppTheme.text
     background-color: AppTheme.surface
+    invariant contrast >= 4.5
   view: <div {body}>Readable</div>
-check_decls [goodContrastBtn_contrast, goodThemedCard_contrast, goodFgOnlyLabel_contrast, goodRgbPill_contrast, ContrastCard.body_contrast]
-invariant showcaseContrast: AppTheme.theme.checkContrast(StyledShowcase.app.styles)
-invariant styleListContrast: AppTheme.theme.checkContrast([goodContrastBtn, goodThemedCard, goodRgbPill, primaryBtn, strictCard])
-invariant fgOnlyContrast: AppTheme.theme.checkContrast([goodFgOnlyLabel], 450, some(AppTheme.surface))
-bad_style "WCAG contrast check failed (required >= 4.50:1):\n  • style `qed-lowContrastBtn-" lowContrastBtn [contrast] :
+check_decls [goodContrastBtn_contrast, goodThemedCard_contrast, goodFgOnlyLabel_contrast, goodNamedOnHex.readable, goodRgbPill_contrast, ContrastCard.body_contrast]
+invariant showcaseContrast: AppTheme.checkContrast(StyledShowcase.app.styles)
+invariant styleListContrast: AppTheme.checkContrast([goodContrastBtn, goodThemedCard, goodRgbPill, primaryBtn, strictCard])
+invariant fgOnlyContrast: AppTheme.checkContrast([goodFgOnlyLabel], 450, some(AppTheme.surface))
+bad_style "WCAG contrast check failed (required >= 4.50:1):\n  • style `qed-lowContrastBtn-" lowContrastBtn :
   color: #888888
   background-color: #ffffff
-bad_style "WCAG contrast check failed (required >= 4.50:1):\n  • style `qed-badHoverContrast-" badHoverContrast [contrast] :
+  invariant contrast >= 4.5
+bad_style "WCAG contrast check failed (required >= 4.50:1):\n  • style `qed-badHoverContrast-" badHoverContrast :
   color: #ffffff
   background-color: #141518
   &:hover:
     background-color: #cccccc
-theme SplitContrastTheme:
+  invariant contrast >= 4.5
+style SplitContrastTheme:
   color ink = #111827
   color bg  = #ffffff
   dark:
     color ink = #222222
     color bg  = #111111
-bad_style "(dark): color `var(--ink)` on background-color `var(--bg)` is 1.18:1" badDarkModeBtn [contrast] :
+bad_style "(dark): color `var(--ink)` on background-color `var(--bg)` is 1.18:1" badDarkModeBtn :
   color: SplitContrastTheme.ink
   background-color: SplitContrastTheme.bg
-bad_style "`contrast >= 4.50:1` on style `fgOnlyMissingBg` requires both `color` and `background-color` (or `on <bg>`)." fgOnlyMissingBg [contrast] : color: #141518
+  invariant contrast >= 4.5
+bad_style "`contrast >= 4.50:1` on style `fgOnlyMissingBg` requires both `color` and `background-color` (or `on <bg>`)." fgOnlyMissingBg :
+  color: #141518
+  invariant contrast >= 4.5
+bad_style "dark override for unknown token `ghost`" badDarkUnknown :
+  color bg = #ffffff
+  dark:
+    color ghost = #000000
+bad_style "dark override kind mismatch for `bg`: declared as `color`, overridden as `len`" badDarkKind :
+  color bg = #ffffff
+  dark:
+    len bg = 4px
+bad_style "unknown style invariant `bogus`" badInvSyntax :
+  color: #ffffff
+  invariant bogus
 style badVerifyBtn:
   color: #999999
   background-color: #ffffff

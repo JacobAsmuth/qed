@@ -29,7 +29,7 @@ def optCodecSimpNames : Array Name := #[`Qed.Codec.valid, `Qed.Codec.refine, `Qe
   `Qed.Codec.textarea, `Qed.Codec.nat, `Qed.Codec.int, `Qed.Codec.checkbox, `Qed.Codec.date]
 def valUnwrapBaseNames : Array Name := #[`Qed.QedVal.val_field, `Qed.QedVal.val_ensured, ``Qed.Lang.QedVal.val_id]
 def appPassThroughWrappers : Array Name := #[`Qed.Internal.App.withQueries, `Qed.Internal.App.withSubscriptions,
-  `Qed.Internal.App.withStylesheets, `Qed.Internal.App.withExtraStyles, `Qed.App.withHead, `Qed.App.withSsrStatus]
+  `Qed.Internal.App.withStylesheets, `Qed.App.withHead, `Qed.App.withSsrStatus]
 def appWrapperBases : Array Name := #[`Qed.Internal.mkApp, `Qed.Internal.mkRoutedApp, `Qed.Internal.App.withDehydrate] ++ appPassThroughWrappers
 def appProjSimpNames (env : Environment) (suffixes : Array String) : Array Name :=
   appWrapperBases.foldl (init := #[]) fun out base =>

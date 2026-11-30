@@ -52,7 +52,7 @@ private def isUnfoldableUserDef (env : Environment) (viewOnly : Bool) (n : Name)
   if (← getProjectionFnInfo? n).isSome then return false
   let some (.defnInfo d) := env.find? n | return false
   match d.type.getAppFn.constName?, d.type.getAppNumArgs with
-  | some ``Qed.Theme, 0 | some ``Qed.Keyframes, 0 | some ``Qed.Url, 0 | some `Qed.LocalDef, 0
+  | some ``Qed.Url, 0 | some `Qed.LocalDef, 0
   | some ``Qed.TypedToken, 1 | some `Qed.Codec, 1 | some `Qed.App, 2 | some `Qed.Dehydrate, 1 => return false
   | _, _ =>
       return !viewOnly || d.type.getForallBody.getUsedConstants.any fun c =>

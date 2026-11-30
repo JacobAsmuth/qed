@@ -85,7 +85,7 @@ structure ComponentSpec where mk ::
   (queries : Array QueryDecl := #[]) (subscriptions : Array SubDecl := #[])
   (body : Syntax := .missing) (hoisted : Array HoistedSub := #[]) (resetForms : Array ResetFormSub := #[])
   (hasEffects : Bool := false) (usedRpcs usedChannels : Array (String × String) := #[])
-  (stylesheets : Array String := #[]) (themes : Array Ident := #[]) (headClause? : Option Syntax := none)
+  (stylesheets : Array String := #[]) (headClause? : Option Syntax := none)
   (specDispatches : Array SpecDispatchArm := #[]) (specNodes : Array SpecDispatchNode := #[]) (specResolves : Array SpecResolveSite := #[])
 
 def ComponentSpec.hasProps            (s : ComponentSpec) : Bool := !s.props.isEmpty || !s.binds.isEmpty
@@ -800,7 +800,6 @@ private def parseCallArgsAndCond (argsStx condStx : Syntax) : CommandElabM (Arra
       let normPath := if rawPath.startsWith "/" || rawPath.startsWith "http://" || rawPath.startsWith "https://" then rawPath else "/" ++ rawPath
       unless isSafeUrl normPath do throwErrorAt (cl.getArg 1) s!"unsafe stylesheet URL `{rawPath}`: must be a root-relative path (e.g. `\"/app.css\"` or `\"app.css\"`) or `https://`/`http://` URL"
       return { acc with stylesheets := acc.stylesheets.push normPath }
-  | `Qed.compThemeClause => return { acc with themes := acc.themes.push ⟨cl.getArg 1⟩ }
   | `Qed.compHeadClause  => rejectDup cl acc.headClause?.isSome "duplicate `head:` clause in component"; return { acc with headClause? := some cl }
   | `Qed.compFnClause =>
       let (fnId, params) := ((⟨cl.getArg 1⟩ : Ident), ← parseParamList (cl.getArg 2))

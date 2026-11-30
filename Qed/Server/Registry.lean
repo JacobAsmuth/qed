@@ -13,7 +13,7 @@ namespace Qed
 
 structure ServerMethodInfo where
   (name : String) (paramNames : Array Lean.Name := #[]) (paramCount : Nat)
-  (isReadOnly isAsync isFallible isOption : Bool) (hasClientReq requiresAuth : Bool := false)
+  (isReadOnly isAsync isFallible isOption : Bool) (hasClientReq requiresAuth hasCookieOp : Bool := false)
   (clientReqConst : Option Lean.Name := none) (clientReqLabel : String := "")
   (hasEnsures : Bool := false) (ensPredConst : Option Lean.Name := none)
   (domainErrTags : Array String := #[]) (rawRpcConst outcomeConst : Lean.Name := .anonymous)
@@ -27,7 +27,8 @@ structure ServerInfo where
   (methods : Array ServerMethodInfo) (channels jobs : Array String := #[]) (databases : Array Lean.Name := #[])
   (authName? authConfig? : Option Lean.Name := none)
   (hasOnCreateAccount hasOnSignIn hasHttpRoutes hasWsProject : Bool := false)
-  (blockingHttpRoutes : Array String := #[]) (wsHasBlocking : Bool := false)
+  (blockingHttpRoutes cookieHttpRoutes sseHttpRoutes : Array (String × String) := #[])
+  (cookieRpcMethods : Array String := #[]) (wsHasBlocking : Bool := false)
 deriving Inhabited
 
 initialize serverRegistry : Lean.SimplePersistentEnvExtension ServerInfo (Lean.NameMap ServerInfo) ← Qed.Diag.mkNameMapExt (·.serverName)
@@ -36,13 +37,10 @@ initialize failedServerRegistry : Lean.SimplePersistentEnvExtension Lean.Name (L
 def lookupServerMethod? (env : Lean.Environment) (currNs : Lean.Name) (openDecls : List Lean.OpenDecl) (callName : Lean.Name) : Option (ServerInfo × ServerMethodInfo) :=
   let reg := serverRegistry.getState env
   ((Lean.ResolveName.resolveGlobalName env {} currNs openDecls callName).findSome? fun (fc, _) =>
-    reg.toList.findSome? fun (_, srv) => srv.methods.findSome? fun m =>
-      if fc == srv.serverName ++ Lean.Name.mkSimple m.name || fc == m.rawRpcConst then some (srv, m) else none).orElse fun _ =>
+    reg.toList.findSome? fun (_, srv) => srv.methods.findSome? fun m => if fc == srv.serverName ++ Lean.Name.mkSimple m.name || fc == m.rawRpcConst then some (srv, m) else none).orElse fun _ =>
     match callName with
-    | .str srvPart mStr =>
-        let s := srvPart.eraseMacroScopes
-        ((reg.find? (currNs ++ s)).orElse (fun _ => reg.find? s) |>.orElse (fun _ => reg.toList.findSome? fun (_, i) => if i.shortName == s.toString then some i else none)).bind fun srv =>
-          (srv.methods.find? (·.name == mStr)).map (srv, ·)
+    | .str srvPart mStr => let s := srvPart.eraseMacroScopes
+        ((reg.find? (currNs ++ s)).orElse (fun _ => reg.find? s) |>.orElse (fun _ => reg.toList.findSome? fun (_, i) => if i.shortName == s.toString then some i else none)).bind fun srv => (srv.methods.find? (·.name == mStr)).map (srv, ·)
     | _ => none
 
 inductive ExtWsCodec where | json | proto | text | bytes deriving Inhabited, BEq
@@ -62,8 +60,7 @@ structure ChannelInfo where
   (keyHelperConst subHelperConst sendHelperConst unsubHelperConst : Lean.Name := .anonymous)
 deriving Inhabited
 
-def ChannelInfo.mkDefault (ownerName : Lean.Name) (ownerShort : String) (chName : Lean.Name) (kind : ChannelKind)
-    (paramNames paramTypeConsts : Array Lean.Name) (defaultReconnect : Reconnect) : ChannelInfo :=
+def ChannelInfo.mkDefault (ownerName : Lean.Name) (ownerShort : String) (chName : Lean.Name) (kind : ChannelKind) (paramNames paramTypeConsts : Array Lean.Name) (defaultReconnect : Reconnect) : ChannelInfo :=
   let sub (s : String) := ownerName ++ chName.appendAfter s
   { fullName := ownerName ++ chName, ownerName, ownerShort, channelName := chName.toString, kind, paramNames, paramCount := paramNames.size,
     paramTypeConsts, defaultReconnect, eventTypeConst := sub "_Event", keyHelperConst := sub "_key", subHelperConst := sub "_sub", unsubHelperConst := sub "_unsub" }
@@ -73,31 +70,22 @@ initialize channelRegistry : Lean.SimplePersistentEnvExtension ChannelInfo (Lean
 def lookupChannel? (env : Lean.Environment) (currNs : Lean.Name) (openDecls : List Lean.OpenDecl) (callName : Lean.Name) : Option ChannelInfo :=
   let reg := channelRegistry.getState env
   (reg.find? (currNs ++ callName)).orElse (fun _ => reg.find? callName)
-  |>.orElse (fun _ => (Lean.ResolveName.resolveGlobalName env {} currNs openDecls (callName.appendAfter "_sub")).findSome? fun (fc, _) =>
-      reg.toList.findSome? fun (_, i) => if i.subHelperConst == fc then some i else none)
+  |>.orElse (fun _ => (Lean.ResolveName.resolveGlobalName env {} currNs openDecls (callName.appendAfter "_sub")).findSome? fun (fc, _) => reg.toList.findSome? fun (_, i) => if i.subHelperConst == fc then some i else none)
   |>.orElse fun _ => match callName with
-    | .str ownerPart chStr =>
-        let o := ownerPart.eraseMacroScopes
-        reg.toList.findSome? fun (_, i) => if i.channelName == chStr && (i.ownerShort == o.toString || i.ownerName == currNs ++ o || i.ownerName == o) then some i else none
+    | .str ownerPart chStr => let o := ownerPart.eraseMacroScopes; reg.toList.findSome? fun (_, i) => if i.channelName == chStr && (i.ownerShort == o.toString || i.ownerName == currNs ++ o || i.ownerName == o) then some i else none
     | _ => none
 
 section ReconnectParser
 open Lean Qed.Lang
 
-@[noinline] private def parseNatLitArg (stx : Syntax) : MacroM Nat :=
-  let u := unwrapParens1 stx
-  if u.getKind == ``qedLitNum then pure (⟨u.getArg 0⟩ : TSyntax `num).getNat
-  else Macro.throwErrorAt stx "expected a non-negative integer millisecond/retry literal in `reconnect` policy"
-
-@[noinline] private def parseOptNatLitArg (stx : Syntax) : MacroM (Option Nat) :=
-  let u := unwrapParens1 stx
-  if u.getKind == ``qedIdent && (u.getArg 0).getId == `none then pure none
-  else if u.getKind == ``qedCall && (u.getArg 0).getKind == ``qedIdent && ((u.getArg 0).getArg 0).getId == `some then
-    let args := (u.getArg 2).getSepArgs
-    if args.size == 1 && args[0]!.getKind == ``qedCallArgPos then some <$> parseNatLitArg args[0]![0] else Macro.throwErrorAt stx "expected `some(<nat>)` or `<nat>`"
-  else some <$> parseNatLitArg u
-
 @[noinline] def parseReconnectExpr (exprStx : Syntax) : MacroM Reconnect := do
+  let parseNat (stx : Syntax) : MacroM Nat := let u := unwrapParens1 stx; if u.getKind == ``qedLitNum then pure (⟨u.getArg 0⟩ : TSyntax `num).getNat else Macro.throwErrorAt stx "expected a non-negative integer millisecond/retry literal in `reconnect` policy"
+  let parseOptNat (stx : Syntax) : MacroM (Option Nat) :=
+    let u := unwrapParens1 stx
+    if u.getKind == ``qedIdent && (u.getArg 0).getId == `none then pure none
+    else if u.getKind == ``qedCall && (u.getArg 0).getKind == ``qedIdent && ((u.getArg 0).getArg 0).getId == `some then
+      let args := (u.getArg 2).getSepArgs; if args.size == 1 && args[0]!.getKind == ``qedCallArgPos then some <$> parseNat args[0]![0] else Macro.throwErrorAt stx "expected `some(<nat>)` or `<nat>`"
+    else some <$> parseNat u
   let u := unwrapParens1 exprStx
   if u.getKind == ``qedIdent then match (u.getArg 0).getId.eraseMacroScopes with
     | `off | `none => return .off | `default | `backoff => return .defaultPolicy
@@ -105,16 +93,16 @@ open Lean Qed.Lang
   else if u.getKind == ``qedCall && (u.getArg 0).getKind == ``qedIdent then
     let fn := ((u.getArg 0).getArg 0).getId.eraseMacroScopes
     let (pos, named) ← match splitCallArgsPure "reconnect" (u.getArg 2).getSepArgs (some ["maxRetries", "max"]) with | .ok r => pure r | .error (r, mg) => Macro.throwErrorAt r mg
-    let maxRet? ← named.foldlM (init := none) fun _ (_, v) => some <$> parseOptNatLitArg v
-    let getMax (i : Nat) := if pos.size == i + 1 then parseOptNatLitArg pos[i]! else pure (maxRet?.getD none)
+    let maxRet? ← named.foldlM (init := none) fun _ (_, v) => some <$> parseOptNat v
+    let getMax (i : Nat) := if pos.size == i + 1 then parseOptNat pos[i]! else pure (maxRet?.getD none)
     match fn with
     | `fixed =>
-        if pos.size == 1 || (pos.size == 2 && maxRet?.isNone) then return .fixed (← parseNatLitArg pos[0]!) (← getMax 1)
+        if pos.size == 1 || (pos.size == 2 && maxRet?.isNone) then return .fixed (← parseNat pos[0]!) (← getMax 1)
         else Macro.throwErrorAt u "`reconnect fixed(...)` expects 1 or 2 arguments: `fixed(delayMs)` or `fixed(delayMs, maxRetries)`"
     | `backoff =>
         if pos.size == 0 then return .backoff 250 30000 (maxRet?.getD none)
         else if pos.size == 2 || (pos.size == 3 && maxRet?.isNone) then
-          let (initMs, maxMs) := (← parseNatLitArg pos[0]!, ← parseNatLitArg pos[1]!)
+          let (initMs, maxMs) := (← parseNat pos[0]!, ← parseNat pos[1]!)
           if maxMs < initMs then Macro.throwErrorAt u s!"`reconnect backoff({initMs}, {maxMs})` requires `initialMs <= maxMs`" else return .backoff initMs maxMs (← getMax 2)
         else Macro.throwErrorAt u "`reconnect backoff(...)` expects `backoff(initialMs, maxMs)` or `backoff(initialMs, maxMs, maxRetries)`"
     | _ => Macro.throwErrorAt u s!"unknown `reconnect` policy `{fn}`; use `off`, `fixed(...)`, or `backoff(...)`"

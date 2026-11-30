@@ -64,10 +64,30 @@ private def eqRangeGo (ci : Bool) (a : String) (aLo : Nat) (b : String) (bLo : N
 
 @[inline] def appendByteSlice (dst src : ByteArray) : ByteArray := if src.size == 0 then dst else src.copySlice 0 dst dst.size src.size false
 @[inline] def pushStr (dst : ByteArray) (s : String) : ByteArray := appendByteSlice dst s.toByteArray
+@[inline] def pushU16BE (ba : ByteArray) (n : Nat) : ByteArray := (ba.push (UInt8.ofNat ((n >>> 8) &&& 0xFF))).push (UInt8.ofNat (n &&& 0xFF))
+@[inline] def pushU32BE (ba : ByteArray) (n : Nat) : ByteArray := pushU16BE (pushU16BE ba (n >>> 16)) n
 @[inline] def readU16BE (ba : ByteArray) (off : Nat) : Option Nat :=
   if h : off + 1 < ba.size then some (((ba[off]'(by omega)).toNat <<< 8) ||| (ba[off + 1]'h).toNat) else none
 @[inline] def readU32BE (ba : ByteArray) (off : Nat) : Option Nat :=
   if h : off + 3 < ba.size then some (((ba[off]'(by omega)).toNat <<< 24) ||| ((ba[off + 1]'(by omega)).toNat <<< 16) ||| ((ba[off + 2]'(by omega)).toNat <<< 8) ||| (ba[off + 3]'h).toNat) else none
+def merklePad64 (msg : ByteArray) : ByteArray :=
+  let (bitLen, rem) : UInt64 × Nat := ((UInt64.ofNat msg.size) * 8, (msg.size + 1) % 64)
+  pushU32BE (pushU32BE (ByteArray.mk (msg.data.push 0x80 ++ Array.replicate (if rem ≤ 56 then 56 - rem else 120 - rem) 0)) (bitLen >>> 32).toNat) bitLen.toNat
+def parseStrictU64Range (s : String) (lo0 hi0 : Nat) (maxVal : UInt64) : Option Nat :=
+  let (lo, hi0') := trimRangeBytes isOwsByte s lo0 hi0; let hi := min hi0' s.utf8ByteSize
+  if lo >= hi then none
+  else
+    let rec go (i : Nat) (acc : UInt64) : Option Nat :=
+      if h : i < hi then
+        let b := s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))
+        if b >= 48 && b <= 57 then let d : UInt64 := (b - 48).toUInt64; if d > maxVal || acc > (maxVal - d) / 10 then none else go (i + 1) (acc * 10 + d) else none
+      else some acc.toNat
+    termination_by min hi0' s.utf8ByteSize - i; go lo 0
+def extractBearer (authHdr : String) : Option String :=
+  let (lo, hi) := trimWsRange authHdr 0 authHdr.utf8ByteSize
+  if hi - lo >= 7 && eqCIRange authHdr lo (lo + 7) "bearer " 0 7 then
+    let (tLo, tHi) := trimWsRange authHdr (lo + 7) hi; if tLo >= tHi then none else some (String.Pos.Raw.extract authHdr ⟨tLo⟩ ⟨tHi⟩)
+  else none
 
 end Qed.Server.Net
 
@@ -115,10 +135,9 @@ def anonymous : AuthToken := {}
 private def dedupClaimsFirst : List (String × String) → List String → List (String × String)
   | [], _ => []
   | (k, v) :: rest, seen => if seen.contains k then dedupClaimsFirst rest seen else (k, v) :: dedupClaimsFirst rest (k :: seen)
-def rlsSessionPair (tok : AuthToken) : String × String := (match tok.principal with | .user id => id | _ => "", tok.principal.toSqlTag)
 def rlsClaimsJson (tok : AuthToken) : String :=
   if tok.claims.isEmpty then "{}" else Json.render (.obj ((dedupClaimsFirst tok.claims []).map fun (k, v) => (k, .str v)))
-def rlsSessionTriple (tok : AuthToken) : String × String × String := let (uid, ptag) := tok.rlsSessionPair; (uid, ptag, tok.rlsClaimsJson)
+def rlsSessionTriple (tok : AuthToken) : String × String × String := (match tok.principal with | .user id => id | _ => "", tok.principal.toSqlTag, tok.rlsClaimsJson)
 theorem rlsClaimsJson_anonymous : AuthToken.anonymous.rlsClaimsJson = "{}" := rfl
 end AuthToken
 
@@ -141,8 +160,6 @@ def forUser (id : String) (claims : List (String × String) := []) (method : Aut
 @[simp] theorem userId_forUser (id : String) (cs : List (String × String)) (m : AuthMethod) : (forUser id cs m).userId = some id := rfl
 @[simp] theorem userId_forPrincipal_system (name : String) : (forPrincipal (.system name)).userId = none := rfl
 @[simp] theorem userId_forPrincipal_anonymous : (forPrincipal .anonymous).userId = none := rfl
-@[simp] theorem claims_forUser (id : String) (cs : List (String × String)) (m : AuthMethod) : (forUser id cs m).claims = cs := rfl
-@[simp] theorem authMethod_forUser (id : String) (cs : List (String × String)) (m : AuthMethod) : (forUser id cs m).authMethod = m := rfl
 def header (ctx : RequestCtx) (name : String) : Option String := (ctx.headers.find? fun (k, _) => eqCI k name).map Prod.snd
 def cookie (ctx : RequestCtx) (name : String) : Option String := ctx.cookies.lookup name
 def claim (ctx : RequestCtx) (name : String) : Option String := Qed.lookupClaim ctx.claims name
@@ -173,96 +190,70 @@ theorem WebhookUrl.isSafeUrl (u : WebhookUrl) : Qed.isSafeUrl u.raw = true := by
 instance : Qed.ToHref WebhookUrl := ⟨fun u => ⟨u.raw, u.isSafeUrl⟩⟩
 
 @[inline] private def isSafeHeaderByte (b : UInt8) : Bool := b >= 32 && b != 127
-@[inline] private def isSafeCookieAtomByte (b : UInt8) : Bool :=
-  b >= 33 && b != 127 && b != 59 && b != 61 && b != 44 && b != 34
+@[inline] private def isSafeCookieAtomByte (b : UInt8) : Bool := b >= 33 && b != 127 && b != 59 && b != 61 && b != 44 && b != 34
 @[inline] private def isSafeCookieValByte (b : UInt8) : Bool := b >= 32 && b != 127 && b != 59
-
 @[specialize 1] private def findUnsafeAsciiByte (p : UInt8 → Bool) (s : String) (i : Nat) : Option Nat :=
-  if h : i < s.utf8ByteSize then
-    if p (s.getUTF8Byte ⟨i⟩ h) then findUnsafeAsciiByte p s (i + 1) else some i
-  else none
+  if h : i < s.utf8ByteSize then if p (s.getUTF8Byte ⟨i⟩ h) then findUnsafeAsciiByte p s (i + 1) else some i else none
 termination_by s.utf8ByteSize - i
-
 @[specialize 1] private def filterAsciiCopy (p : UInt8 → Bool) (src : ByteArray) (i : Nat) (out : ByteArray) : ByteArray :=
-  if h : i < src.size then
-    let b := src[i]
-    filterAsciiCopy p src (i + 1) (if p b then out.push b else out)
-  else out
+  if h : i < src.size then let b := src[i]; filterAsciiCopy p src (i + 1) (if p b then out.push b else out) else out
 termination_by src.size - i
-
 @[inline] private def filterAsciiBytes (p : UInt8 → Bool) (s : String) : String :=
   match findUnsafeAsciiByte p s 0 with
   | none => s
-  | some _ =>
-      let src := s.toByteArray
-      (String.fromUTF8? (filterAsciiCopy p src 0 (ByteArray.emptyWithCapacity src.size))).getD ""
+  | some _ => let src := s.toByteArray; (String.fromUTF8? (filterAsciiCopy p src 0 (ByteArray.emptyWithCapacity src.size))).getD ""
+@[inline] private def pushFilteredAscii (p : UInt8 → Bool) (dst : ByteArray) (s : String) : ByteArray :=
+  match findUnsafeAsciiByte p s 0 with
+  | none => appendByteSlice dst s.toByteArray
+  | some _ => filterAsciiCopy p s.toByteArray 0 dst
 
 def sanitizeHeader (s : String) : String := filterAsciiBytes isSafeHeaderByte s
-def defaultCsp : String :=
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+def defaultCsp : String := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
-private def reservedEnvNames : List String := [
-  "QED_DEPLOY_ENV", "PORT", "HOST", "PATH", "GOOGLE_APPLICATION_CREDENTIALS", "QED_INSECURE_SKIP_TLS_VERIFY",
-  "QED_CA_CERT_FILE", "QED_GCP_TOKEN_URL", "QED_CSP", "QED_RPC_ALLOWED_ORIGINS", "QED_WS_ALLOWED_ORIGINS",
-  "QED_AUTH_SECRET", "QED_AUTH_SECRET_PREV", "QED_AUTH_REQUIRE_EXP", "QED_HOST", "QED_WORKERS",
-  "QED_BLOCKING_THREADS", "QED_RATE_LIMIT_RPS", "QED_RATE_LIMIT_BURST"]
-
-private def isReservedEnvVarName (s : String) : Bool :=
-  let u := s.toUpper
-  reservedEnvNames.contains u || ["K_", "LD_", "SSL_CERT_", "CLOUD_RUN_", "QED_EXT_"].any (u.startsWith ·)
-
+private def reservedEnvNames : List String :=
+  ["QED_DEPLOY_ENV", "PORT", "HOST", "PATH", "GOOGLE_APPLICATION_CREDENTIALS", "QED_INSECURE_SKIP_TLS_VERIFY", "QED_CA_CERT_FILE", "QED_GCP_TOKEN_URL", "QED_CSP",
+   "QED_RPC_ALLOWED_ORIGINS", "QED_WS_ALLOWED_ORIGINS", "QED_AUTH_SECRET", "QED_AUTH_SECRET_PREV", "QED_AUTH_REQUIRE_EXP", "QED_HOST", "QED_WORKERS", "QED_BLOCKING_THREADS", "QED_RATE_LIMIT_RPS", "QED_RATE_LIMIT_BURST"]
 def isValidEnvVarName (s : String) : Bool :=
   let isA (c : Char) := ('A' ≤ c && c ≤ 'Z') || ('a' ≤ c && c ≤ 'z') || c == '_'
+  let u := s.toUpper
   match s.toList with
   | [] => false
-  | first :: rest => s.length <= 128 && isA first && rest.all (fun c => isA c || ('0' ≤ c && c ≤ '9')) && !isReservedEnvVarName s
+  | first :: rest => s.length <= 128 && isA first && rest.all (fun c => isA c || ('0' ≤ c && c ≤ '9')) &&
+      !(reservedEnvNames.contains u || ["K_", "LD_", "SSL_CERT_", "CLOUD_RUN_", "QED_EXT_"].any (u.startsWith ·))
 
 private def NoCrlf (s : String) : Prop := ∀ c ∈ s.toList, c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00'
-private theorem noCrlf_of_bytePred (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false)
-    (s : String) (hall : ∀ b ∈ s.toByteArray.data.toList, p b = true) : NoCrlf s :=
-  let ofB (b : UInt8) (hb : b.toNat < 128) (hpb : p b = false) :=
-    Db.noAsciiChar_of_bytes b hb s (List.all_eq_true.2 fun x hx =>
-      bne_iff_ne.2 fun heq => by subst heq; have := hall x hx; rw [hpb] at this; cases this)
+private theorem noCrlf_of_bytePred (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false) (s : String) (hall : ∀ b ∈ s.toByteArray.data.toList, p b = true) : NoCrlf s :=
+  let ofB (b : UInt8) (hb : b.toNat < 128) (hpb : p b = false) := Db.noAsciiChar_of_bytes b hb s (List.all_eq_true.2 fun x hx => bne_iff_ne.2 fun heq => by subst heq; have := hall x hx; rw [hpb] at this; cases this)
   fun c hc => ⟨ofB 13 (by decide) hp.1 c hc, ofB 10 (by decide) hp.2.1 c hc, ofB 0 (by decide) hp.2.2 c hc⟩
-private theorem findUnsafeAsciiByte_none (p : UInt8 → Bool) (s : String) (i : Nat) (h : findUnsafeAsciiByte p s i = none) :
-    ∀ k, i ≤ k → (hk : k < s.toByteArray.size) → p s.toByteArray[k] = true := by
+private theorem findUnsafeAsciiByte_none (p : UInt8 → Bool) (s : String) (i : Nat) (h : findUnsafeAsciiByte p s i = none) : ∀ k, i ≤ k → (hk : k < s.toByteArray.size) → p s.toByteArray[k] = true := by
   fun_induction findUnsafeAsciiByte p s i with
   | case1 i hi hpi ih => intro k hle hk; exact if heq : k = i then heq ▸ hpi else ih h k (by omega) hk
   | case2 => cases h
   | case3 i hge => intro k hle hk; exact absurd (Nat.lt_of_le_of_lt hle hk) hge
-private theorem filterAsciiCopy_all (p : UInt8 → Bool) (src : ByteArray) (i : Nat) (out : ByteArray)
-    (hout : ∀ b ∈ out.data.toList, p b = true) : ∀ b ∈ (filterAsciiCopy p src i out).data.toList, p b = true := by
+private theorem filterAsciiCopy_all (p : UInt8 → Bool) (src : ByteArray) (i : Nat) (out : ByteArray) (hout : ∀ b ∈ out.data.toList, p b = true) : ∀ b ∈ (filterAsciiCopy p src i out).data.toList, p b = true := by
   fun_induction filterAsciiCopy p src i out with
   | case1 i out hi _ ih =>
       apply ih; intro b hb; split at hb
-      · rename_i hpb; rw [ByteArray.data_push, Array.toList_push, List.mem_append] at hb
-        exact hb.elim (hout b) fun h2 => (List.mem_singleton.1 h2) ▸ hpb
+      · rename_i hpb; rw [ByteArray.data_push, Array.toList_push, List.mem_append] at hb; exact hb.elim (hout b) fun h2 => (List.mem_singleton.1 h2) ▸ hpb
       · exact hout b hb
   | case2 => exact hout
-private theorem filterAsciiBytes_no_crlf (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false) (s : String) :
-    NoCrlf (filterAsciiBytes p s) := by
-  unfold filterAsciiBytes
-  cases h : findUnsafeAsciiByte p s 0 with
-  | none =>
-      refine noCrlf_of_bytePred p hp s fun b hb => ?_
-      rcases (Array.mem_iff_getElem.1 (Array.mem_def.2 hb)) with ⟨k, hk, rfl⟩
-      exact findUnsafeAsciiByte_none p s 0 h k (Nat.zero_le _) hk
+private theorem filterAsciiBytes_no_crlf (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false) (s : String) : NoCrlf (filterAsciiBytes p s) := by
+  unfold filterAsciiBytes; cases h : findUnsafeAsciiByte p s 0 with
+  | none => exact noCrlf_of_bytePred p hp s fun b hb => let ⟨k, hk, heq⟩ := Array.mem_iff_getElem.1 (Array.mem_def.2 hb); heq ▸ findUnsafeAsciiByte_none p s 0 h k (Nat.zero_le _) hk
   | some _ =>
-      dsimp only
-      cases hf : String.fromUTF8? (filterAsciiCopy p s.toByteArray 0 (ByteArray.emptyWithCapacity s.toByteArray.size)) with
+      dsimp only; cases hf : String.fromUTF8? (filterAsciiCopy p s.toByteArray 0 (ByteArray.emptyWithCapacity s.toByteArray.size)) with
       | none => exact fun _ h => nomatch h
       | some r =>
-          have hba : r.toByteArray = filterAsciiCopy p s.toByteArray 0 (ByteArray.emptyWithCapacity s.toByteArray.size) := by
-            unfold String.fromUTF8? at hf; split at hf <;> cases hf; rfl
-          exact noCrlf_of_bytePred p hp r fun b hb =>
-            filterAsciiCopy_all p s.toByteArray 0 _ (fun _ hm => by simp [ByteArray.emptyWithCapacity] at hm; exact absurd hm (Array.not_mem_empty _)) b (hba ▸ hb)
-theorem header_no_crlf (s : String) : ∀ c ∈ (sanitizeHeader s).toList, c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00' :=
-  filterAsciiBytes_no_crlf isSafeHeaderByte (by decide) s
+          have hba : r.toByteArray = filterAsciiCopy p s.toByteArray 0 (ByteArray.emptyWithCapacity s.toByteArray.size) := by unfold String.fromUTF8? at hf; split at hf <;> cases hf; rfl
+          exact noCrlf_of_bytePred p hp r fun b hb => filterAsciiCopy_all p s.toByteArray 0 _ (fun _ hm => by simp [ByteArray.emptyWithCapacity] at hm; exact absurd hm (Array.not_mem_empty _)) b (hba ▸ hb)
+theorem header_no_crlf (s : String) : ∀ c ∈ (sanitizeHeader s).toList, c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00' := filterAsciiBytes_no_crlf isSafeHeaderByte (by decide) s
 
 inductive SameSite where | lax | strict | none deriving Inhabited, DecidableEq
 def SameSite.render : SameSite → String | .lax => "Lax" | .strict => "Strict" | .none => "None"
 def sanitizeCookieName (s : String) : String := filterAsciiBytes isSafeCookieAtomByte s
 def sanitizeCookieVal  (s : String) : String := filterAsciiBytes isSafeCookieValByte s
+@[inline] def pushSanitizedCookieName (dst : ByteArray) (s : String) : ByteArray := pushFilteredAscii isSafeCookieAtomByte dst s
+@[inline] def pushSanitizedCookieVal  (dst : ByteArray) (s : String) : ByteArray := pushFilteredAscii isSafeCookieValByte dst s
 
 structure SetCookie where
   (name value : String) (path : String := "/") (httpOnly : Bool := true)
@@ -288,57 +279,38 @@ def render (c : SetCookie) : String :=
   (sName ++ "=") ++ sVal ++ tail
 
 private theorem noCrlfEmpty : NoCrlf "" := fun _ h => nomatch h
-private theorem cat {a b : String} (ha : NoCrlf a) (hb : NoCrlf b) : NoCrlf (a ++ b) := fun c hc =>
-  (List.mem_append.1 (String.toList_append ▸ hc)).elim (ha c) (hb c)
+private theorem cat {a b : String} (ha : NoCrlf a) (hb : NoCrlf b) : NoCrlf (a ++ b) := fun c hc => (List.mem_append.1 (String.toList_append ▸ hc)).elim (ha c) (hb c)
 private theorem noCrlfIte (b : Bool) {t e : String} (ht : NoCrlf t) (he : NoCrlf e) : NoCrlf (if b then t else e) := by cases b <;> assumption
 private theorem noCrlfLit {s : String} (h : s.toByteArray.data.toList.all (fun b => b != 13 && b != 10 && b != 0) = true := by decide +kernel) : NoCrlf s :=
   noCrlf_of_bytePred (fun b => b != 13 && b != 10 && b != 0) (by decide) s (List.all_eq_true.1 h)
-private theorem catL {a s : String} (ha : NoCrlf a) (h : s.toByteArray.data.toList.all (fun b => b != 13 && b != 10 && b != 0) = true := by decide +kernel) : NoCrlf (a ++ s) := cat ha (noCrlfLit h)
-private theorem lCat {s b : String} (hb : NoCrlf b) (h : s.toByteArray.data.toList.all (fun b => b != 13 && b != 10 && b != 0) = true := by decide +kernel) : NoCrlf (s ++ b) := cat (noCrlfLit h) hb
-private theorem nat_toString_no_crlf (n : Nat) : NoCrlf (toString n) := fun c hc =>
-  let hb := Qed.Server.Db.nat_toString_digits n c hc
-  ⟨fun h => absurd (h ▸ hb) (by decide), fun h => absurd (h ▸ hb) (by decide), fun h => absurd (h ▸ hb) (by decide)⟩
 
 theorem render_no_crlf (c : SetCookie) : ∀ ch ∈ c.render.toList, ch ≠ '\r' ∧ ch ≠ '\n' ∧ ch ≠ '\x00' := by
   rcases c with ⟨name, val, path, ho, ss, sec, age, dom⟩; unfold SetCookie.render; dsimp only
   have hVal (s : String) : NoCrlf (sanitizeCookieVal s) := filterAsciiBytes_no_crlf isSafeCookieValByte (by decide) s
   have hDom : NoCrlf (dom.elim "" fun d => let sd := sanitizeCookieVal d; if sd.isEmpty then "" else "; Domain=" ++ sd) := by
-    cases dom with | none => exact noCrlfEmpty | some d => exact noCrlfIte _ noCrlfEmpty (lCat (hVal d))
+    cases dom with | none => exact noCrlfEmpty | some d => exact noCrlfIte _ noCrlfEmpty (cat noCrlfLit (hVal d))
   have hAge : NoCrlf (age.elim "" ("; Max-Age=" ++ toString ·)) := by
-    cases age with | none => exact noCrlfEmpty | some n => exact lCat (nat_toString_no_crlf n)
-  exact cat (cat (catL (filterAsciiBytes_no_crlf isSafeCookieAtomByte (by decide) name)) (hVal val))
-    (noCrlfIte _ noCrlfLit
-      (lCat (noCrlfIte _ noCrlfLit (hVal path)) |> (cat · hDom) |> (cat · hAge) |> (cat · (noCrlfIte sec noCrlfLit noCrlfEmpty))
-        |> (cat · (noCrlfIte ho noCrlfLit noCrlfEmpty)) |> catL |> (cat · (show NoCrlf ss.render by cases ss <;> exact noCrlfLit))))
+    cases age with | none => exact noCrlfEmpty | some n =>
+      exact cat noCrlfLit fun c hc => let hb := Qed.Server.Db.nat_toString_digits n c hc; ⟨fun h => absurd (h ▸ hb) (by decide), fun h => absurd (h ▸ hb) (by decide), fun h => absurd (h ▸ hb) (by decide)⟩
+  exact cat (cat (cat (filterAsciiBytes_no_crlf isSafeCookieAtomByte (by decide) name) noCrlfLit) (hVal val))
+    (noCrlfIte _ noCrlfLit (cat (cat (cat (cat (cat (cat (cat noCrlfLit (noCrlfIte _ noCrlfLit (hVal path))) hDom) hAge) (noCrlfIte sec noCrlfLit noCrlfEmpty)) (noCrlfIte ho noCrlfLit noCrlfEmpty)) noCrlfLit) (show NoCrlf ss.render by cases ss <;> exact noCrlfLit)))
 end SetCookie
 
 /-! ## SSE Events & Custom HTTP Responses -/
 
-structure SseEvent where
-  data  : String
-  event : Option String := none
-  id    : Option String := none
-  retry : Option Nat := none
-deriving Inhabited
+structure SseEvent where (data : String) (event id : Option String := none) (retry : Option Nat := none) deriving Inhabited
 
 namespace SseEvent
-def msg (data : String) (event : Option String := none) (id : Option String := none) (retry : Option Nat := none) : SseEvent :=
-  { data, event, id, retry }
+def msg (data : String) (event : Option String := none) (id : Option String := none) (retry : Option Nat := none) : SseEvent := { data, event, id, retry }
 @[inline] private def isNotCrOrLf (b : UInt8) : Bool := b != 10 && b != 13
 private def pushSseEvent (dst : ByteArray) (ev : SseEvent) : ByteArray :=
-  let pushOpt (d : ByteArray) (pfx : String) (v? : Option String) :=
-    match v? with | some v => (pushStr (pushStr d pfx) v).push 10 | none => d
+  let pushOpt (d : ByteArray) (pfx : String) (v? : Option String) := v?.elim d fun v => (pushStr (pushStr d pfx) v).push 10
   let dst := pushOpt (pushOpt (pushOpt dst "event: " (ev.event.map sanitizeHeader)) "id: " (ev.id.map sanitizeHeader)) "retry: " (ev.retry.map toString)
   if (findUnsafeAsciiByte isNotCrOrLf ev.data 0).isNone then pushStr (pushStr (pushStr dst "data: ") ev.data) "\n\n"
-  else
-    let cleanData := Qed.Str.replace (Qed.Str.replace ev.data "\r\n" "\n") "\r" "\n"
-    ((Qed.Str.splitChar cleanData '\n').foldl (init := dst) fun acc ln => (pushStr (pushStr acc "data: ") ln).push 10).push 10
-def render (ev : SseEvent) : String :=
-  (String.fromUTF8? (pushSseEvent (ByteArray.emptyWithCapacity (ev.data.utf8ByteSize + 32)) ev)).getD ""
-def formatStream (events : List SseEvent) : ByteArray :=
-  events.foldl pushSseEvent (ByteArray.emptyWithCapacity (events.foldl (init := 0) fun acc ev => acc + ev.data.utf8ByteSize + 32))
-def formatStreamArray (events : Array SseEvent) : ByteArray :=
-  events.foldl pushSseEvent (ByteArray.emptyWithCapacity (events.foldl (init := 0) fun acc ev => acc + ev.data.utf8ByteSize + 32))
+  else ((Qed.Str.splitChar (Qed.Str.replace (Qed.Str.replace ev.data "\r\n" "\n") "\r" "\n") '\n').foldl (init := dst) fun acc ln => (pushStr (pushStr acc "data: ") ln).push 10).push 10
+def render (ev : SseEvent) : String := (String.fromUTF8? (pushSseEvent (ByteArray.emptyWithCapacity (ev.data.utf8ByteSize + 32)) ev)).getD ""
+def formatStream (events : List SseEvent) : ByteArray := events.foldl pushSseEvent (ByteArray.emptyWithCapacity (events.foldl (init := 0) fun acc ev => acc + ev.data.utf8ByteSize + 32))
+def formatStreamArray (events : Array SseEvent) : ByteArray := events.foldl pushSseEvent (ByteArray.emptyWithCapacity (events.foldl (init := 0) fun acc ev => acc + ev.data.utf8ByteSize + 32))
 end SseEvent
 
 structure HttpResponse where
@@ -371,29 +343,21 @@ theorem isSafeExtSuffixChar_no_smuggle {c : Char} (h : isSafeExtSuffixChar c = t
   unfold isSafeExtSuffixChar isSafeSegChar Qed.isPctEncodedChar at h
   simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> (intro heq; subst heq; simp at h)
-private theorem safeSeg_implies_extSuffix {s : String} (h : s.toList.all isSafeSegChar = true) :
-    s.toList.all isSafeExtSuffixChar = true :=
+private theorem safeSeg_implies_extSuffix {s : String} (h : s.toList.all isSafeSegChar = true) : s.toList.all isSafeExtSuffixChar = true :=
   List.all_eq_true.2 fun c hc => by simp [isSafeExtSuffixChar, List.all_eq_true.1 h c hc]
-private theorem safeLitSeg_implies_extSuffix {s : String} (h : s.toList.all isSafeLitSegChar = true) :
-    s.toList.all isSafeExtSuffixChar = true :=
+private theorem safeLitSeg_implies_extSuffix {s : String} (h : s.toList.all isSafeLitSegChar = true) : s.toList.all isSafeExtSuffixChar = true :=
   List.all_eq_true.2 fun c hc => by
-    have h' := List.all_eq_true.1 h c hc
-    simp only [isSafeLitSegChar, isSafeExtSuffixChar, Bool.or_eq_true] at h' ⊢
-    rcases h' with h1 | h2
-    · exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl h1))))))
-    · exact Or.inl (Or.inl (Or.inr h2))
+    have h' := List.all_eq_true.1 h c hc; simp only [isSafeLitSegChar, isSafeExtSuffixChar, Bool.or_eq_true] at h' ⊢; rcases h' with h1 | h2 <;> simp [*]
 
 private def rawSingleSeg (s : String) : String := if s == "." then "%2E" else if s == ".." then "%2E%2E" else pctEncode s
 def encodeSingleSeg (s : String) : Except ApiError String :=
   let enc := rawSingleSeg s
   if enc.isEmpty || enc == "." || enc == ".." then .error (ApiError.badRequest "URL path segment cannot be empty or dot-traversal") else .ok enc
-theorem encodeSingleSeg_safe {s out : String} (h : encodeSingleSeg s = .ok out) :
-    out ≠ "" ∧ out ≠ "." ∧ out ≠ ".." ∧ out.toList.all isSafeSegChar = true := by
+theorem encodeSingleSeg_safe {s out : String} (h : encodeSingleSeg s = .ok out) : out ≠ "" ∧ out ≠ "." ∧ out ≠ ".." ∧ out.toList.all isSafeSegChar = true := by
   unfold encodeSingleSeg at h; dsimp only at h; split at h
   · contradiction
-  · rename_i hbad; injection h with h; subst h; simp only [Bool.or_eq_true, String.isEmpty_iff, beq_iff_eq, not_or] at hbad
-    refine ⟨hbad.1.1, hbad.1.2, hbad.2, ?_⟩
-    unfold rawSingleSeg; split <;> first | decide | (split <;> first | decide | exact pctEncode_safe s)
+  · rename_i hbad; cases h; simp only [Bool.or_eq_true, String.isEmpty_iff, beq_iff_eq, not_or] at hbad
+    exact ⟨hbad.1.1, hbad.1.2, hbad.2, by unfold rawSingleSeg; split <;> first | decide | (split <;> first | decide | exact pctEncode_safe s)⟩
 
 private theorem except_bind_ok {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
     (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by cases x with | error _ => cases h | ok a => exact ⟨a, rfl, h⟩
@@ -427,47 +391,33 @@ inductive SegPiece where | lit (s : String) | param (val : String) deriving Inha
 inductive PathPart where | lit (seg : String) | seg (val : String) | multiSeg (val : String) | compound (pieces : List SegPiece) deriving Inhabited
 inductive QueryVal where | lit (val : String) | param (val : String) | omit deriving Inhabited
 
-class ToQueryVal (α : Type) where
-  toQueryVal : α → QueryVal
+class ToQueryVal (α : Type) where toQueryVal : α → QueryVal
 instance (priority := low) {α : Type} [RouteParam α] : ToQueryVal α := ⟨fun a => .param (RouteParam.toSeg a)⟩
 instance : ToQueryVal Bool := ⟨fun b => .param (if b then "true" else "false")⟩
 instance {α : Type} [ToQueryVal α] : ToQueryVal (Option α) := ⟨fun | some a => ToQueryVal.toQueryVal a | none => .omit⟩
 
-class ToHeaderVal (α : Type) where
-  toHeaderVal? : α → Option String
+class ToHeaderVal (α : Type) where toHeaderVal? : α → Option String
 instance (priority := low) {α : Type} [RouteParam α] : ToHeaderVal α := ⟨fun a => some (RouteParam.toSeg a)⟩
 instance : ToHeaderVal Bool := ⟨fun b => some (if b then "true" else "false")⟩
 instance {α : Type} [ToHeaderVal α] : ToHeaderVal (Option α) := ⟨fun | some a => ToHeaderVal.toHeaderVal? a | none => none⟩
 
 mutual
   def jsonToFormFields (pfx : String) : Json → List (String × String)
-    | .null => []
-    | .bool b => if pfx.isEmpty then [] else [(pfx, if b then "true" else "false")]
+    | .null => [] | .bool b => if pfx.isEmpty then [] else [(pfx, if b then "true" else "false")]
     | .num n => if pfx.isEmpty then [] else [(pfx, String.ofList (Json.renderNumL n))]
-    | .str s => if pfx.isEmpty then [] else [(pfx, s)]
-    | .arr es => jsonArrToFormFields pfx 0 es
-    | .obj ms => jsonObjToFormFields pfx ms
+    | .str s => if pfx.isEmpty then [] else [(pfx, s)] | .arr es => jsonArrToFormFields pfx 0 es | .obj ms => jsonObjToFormFields pfx ms
   def jsonArrToFormFields (pfx : String) (idx : Nat) : List Json → List (String × String)
-    | [] => []
-    | e :: es =>
-        let key := if pfx.isEmpty then toString idx else pfx ++ "[" ++ toString idx ++ "]"
-        jsonToFormFields key e ++ jsonArrToFormFields pfx (idx + 1) es
+    | [] => [] | e :: es => jsonToFormFields (if pfx.isEmpty then toString idx else pfx ++ "[" ++ toString idx ++ "]") e ++ jsonArrToFormFields pfx (idx + 1) es
   def jsonObjToFormFields (pfx : String) : List (String × Json) → List (String × String)
-    | [] => []
-    | (k, v) :: ms =>
-        let key := if pfx.isEmpty then k else pfx ++ "[" ++ k ++ "]"
-        jsonToFormFields key v ++ jsonObjToFormFields pfx ms
+    | [] => [] | (k, v) :: ms => jsonToFormFields (if pfx.isEmpty then k else pfx ++ "[" ++ k ++ "]") v ++ jsonObjToFormFields pfx ms
 end
 
-class ToFormFields (α : Type) where
-  toFormFields : α → List (String × String)
+class ToFormFields (α : Type) where toFormFields : α → List (String × String)
 instance : ToFormFields (List (String × String)) := ⟨id⟩
 instance : ToFormFields (Array (String × String)) := ⟨Array.toList⟩
 instance : ToFormFields (Qed.Dict String String) := ⟨fun d => d.entriesList⟩
 instance (priority := low) {α : Type} [ToJson α] : ToFormFields α := ⟨fun a => jsonToFormFields "" (toJson a)⟩
-
-def encodeFormBodyOf {α : Type} [ToFormFields α] (val : α) : ByteArray :=
-  (Qed.encodeFormBody (ToFormFields.toFormFields val)).toUTF8
+def encodeFormBodyOf {α : Type} [ToFormFields α] (val : α) : ByteArray := (Qed.encodeFormBody (ToFormFields.toFormFields val)).toUTF8
 
 private def hasValidOriginBody (base : String) : Bool :=
   base.toList.getLast? != some '/' && base.toList.all fun c => isSafeUrlChar c && c != '?' && c != '#' && c != '\\' && c != '@' && decide (32 < c.toNat ∧ c.toNat ≠ 127)
@@ -513,38 +463,29 @@ def buildExternalSuffix (parts : List PathPart) (query : List (String × QueryVa
 theorem buildExternalSuffix_safe {parts : List PathPart} {query : List (String × QueryVal)} {sfx : String}
     (h : buildExternalSuffix parts query = .ok sfx) : sfx.toList.all isSafeExtSuffixChar = true := by
   unfold buildExternalSuffix at h; rcases except_bind_ok h with ⟨segs, hr, hret⟩
-  have hsegs : ∀ seg ∈ segs, seg.toList.all isSafeExtSuffixChar = true := list_mapM_except_all (fun p seg hp => by
+  have hpath := joinDelim_safe (sep := '/') rfl segs <| list_mapM_except_all (fun p _ hp => by
     cases p with
-    | lit s => dsimp only [renderPathPart] at hp; split at hp <;> first | (rename_i hok; injection hp with hp; subst hp; simp only [Bool.and_eq_true] at hok; exact safeLitSeg_implies_extSuffix hok.2) | contradiction
+    | lit s => dsimp only [renderPathPart] at hp; split at hp <;> first | (rename_i hok; cases hp; simp only [Bool.and_eq_true] at hok; exact safeLitSeg_implies_extSuffix hok.2) | cases hp
     | seg _ => exact safeSeg_implies_extSuffix (encodeSingleSeg_safe hp).2.2.2
     | multiSeg _ => exact encodeMultiSeg_safe hp
     | compound ps =>
-        dsimp only [renderPathPart] at hp; rcases except_bind_ok hp with ⟨pcs, hpcs, hjoin⟩; split at hjoin
-        · cases hjoin
-        · injection hjoin with hjoin; subst hjoin
-          exact concatStrings_safe (list_mapM_except_all (fun pc _ hpc => by
-            cases pc with
-            | lit s => dsimp only [renderSegPiece] at hpc; split at hpc <;> first | (rename_i hok; injection hpc with hpc; subst hpc; exact safeLitSeg_implies_extSuffix hok) | contradiction
-            | param _ => exact safeSeg_implies_extSuffix (encodeSingleSeg_safe hpc).2.2.2) hpcs)) hr
-  have hpath := joinDelim_safe (sep := '/') rfl segs hsegs
+        dsimp only [renderPathPart] at hp; rcases except_bind_ok hp with ⟨pcs, hpcs, hj⟩; split at hj <;> first | contradiction | (cases hj; exact concatStrings_safe (list_mapM_except_all (fun pc _ hpc => by
+          cases pc with
+          | lit s => dsimp only [renderSegPiece] at hpc; split at hpc <;> first | (rename_i hok; cases hpc; exact safeLitSeg_implies_extSuffix hok) | contradiction
+          | param _ => exact safeSeg_implies_extSuffix (encodeSingleSeg_safe hpc).2.2.2) hpcs))) hr
   by_cases hq : (renderQueryPairs query).isEmpty <;> (simp [hq, pure, Except.pure] at hret; subst hret)
   · exact hpath
-  · exact by have hqchar : isSafeExtSuffixChar '?' = true := rfl; simp [String.toList_append, hpath, hqchar, joinDelim_safe (sep := '&') rfl _ (renderQueryPairs_safe query)]
+  · exact by have hqc : isSafeExtSuffixChar '?' = true := rfl; simp [String.toList_append, hpath, hqc, joinDelim_safe (sep := '&') rfl _ (renderQueryPairs_safe query)]
 
 def buildExternalUrl (base : String) (parts : List PathPart) (query : List (String × QueryVal)) : Except ApiError String := do
   return (base ++ "/") ++ (← buildExternalSuffix parts query)
-theorem external_url_preserves_origin (base : String) (parts : List PathPart) (query : List (String × QueryVal)) (url : String)
-    (h : buildExternalUrl base parts query = .ok url) :
-    url.startsWith (base ++ "/") = true ∧
-    ∃ sfx : String, url = (base ++ "/") ++ sfx ∧ (∀ c ∈ sfx.toList, c ≠ '#' ∧ c ≠ '\\' ∧ c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00' ∧ c ≠ '@') := by
-  rcases except_bind_ok h with ⟨sfx, hs, hret⟩; injection hret with hret; subst hret
+theorem external_url_preserves_origin (base : String) (parts : List PathPart) (query : List (String × QueryVal)) (url : String) (h : buildExternalUrl base parts query = .ok url) :
+    url.startsWith (base ++ "/") = true ∧ ∃ sfx : String, url = (base ++ "/") ++ sfx ∧ (∀ c ∈ sfx.toList, c ≠ '#' ∧ c ≠ '\\' ∧ c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00' ∧ c ≠ '@') := by
+  rcases except_bind_ok h with ⟨sfx, hs, hret⟩; cases hret
   exact ⟨by simp, sfx, rfl, fun c hc => isSafeExtSuffixChar_no_smuggle (List.all_eq_true.1 (buildExternalSuffix_safe hs) c hc)⟩
-def buildExternalWsUrl (base : String) (parts : List PathPart) (query : List (String × QueryVal)) : Except ApiError String :=
-  buildExternalUrl (toWsOrigin base) parts query
-theorem external_ws_url_preserves_origin (base : String) (parts : List PathPart) (query : List (String × QueryVal)) (url : String)
-    (h : buildExternalWsUrl base parts query = .ok url) :
-    url.startsWith (toWsOrigin base ++ "/") = true ∧
-    ∃ sfx : String, url = (toWsOrigin base ++ "/") ++ sfx ∧ (∀ c ∈ sfx.toList, c ≠ '#' ∧ c ≠ '\\' ∧ c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00' ∧ c ≠ '@') :=
+def buildExternalWsUrl (base : String) (parts : List PathPart) (query : List (String × QueryVal)) : Except ApiError String := buildExternalUrl (toWsOrigin base) parts query
+theorem external_ws_url_preserves_origin (base : String) (parts : List PathPart) (query : List (String × QueryVal)) (url : String) (h : buildExternalWsUrl base parts query = .ok url) :
+    url.startsWith (toWsOrigin base ++ "/") = true ∧ ∃ sfx : String, url = (toWsOrigin base ++ "/") ++ sfx ∧ (∀ c ∈ sfx.toList, c ≠ '#' ∧ c ≠ '\\' ∧ c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00' ∧ c ≠ '@') :=
   external_url_preserves_origin (toWsOrigin base) parts query url h
 
 /-! ## External Auth Specs, Outbound HTTP & `MonadServer` / `MonadAtomic` -/
@@ -587,90 +528,42 @@ structure RouteMeta where (method path : String) (requiresAuth : Bool) deriving 
 end Qed.Server
 
 namespace Qed.Crypto
-
+open Qed.Server.Net (readU32BE pushU32BE pushU16BE merklePad64)
 private def rotr32 (x n : UInt32) : UInt32 := (x >>> n) ||| (x <<< (32 - n))
-
-private def readU32BE (bs : ByteArray) (off : Nat) : UInt32 :=
-  let b (i : Nat) : UInt32 := UInt32.ofNat (bs.data.getD (off + i) 0).toNat
-  (b 0 <<< 24) ||| (b 1 <<< 16) ||| (b 2 <<< 8) ||| b 3
-
-private def pushU32BE (bs : ByteArray) (w : UInt32) : ByteArray :=
-  (((bs.push (UInt8.ofNat (w >>> 24).toNat)).push (UInt8.ofNat ((w >>> 16) &&& 0xFF).toNat)).push
-    (UInt8.ofNat ((w >>> 8) &&& 0xFF).toNat)).push (UInt8.ofNat (w &&& 0xFF).toNat)
-
 private def sha256K : Array UInt32 := #[
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
-
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
 private def sha256Expand (w : Array UInt32) (i : Nat) : Nat → Array UInt32
-  | 0 => w
-  | k + 1 =>
-      let g idx := w.getD idx 0
-      let w15 := g (i - 15); let w2 := g (i - 2)
-      let s0 := rotr32 w15 7 ^^^ rotr32 w15 18 ^^^ (w15 >>> 3)
-      let s1 := rotr32 w2 17 ^^^ rotr32 w2 19 ^^^ (w2 >>> 10)
-      sha256Expand (w.push (g (i - 16) + s0 + g (i - 7) + s1)) (i + 1) k
-
-private def sha256Rounds (w : Array UInt32) (i : Nat) (a b c d e f g h : UInt32) :
-    Nat → UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32
+  | 0 => w | k + 1 => let g idx := w.getD idx 0; let (w15, w2) := (g (i - 15), g (i - 2))
+      sha256Expand (w.push (g (i - 16) + (rotr32 w15 7 ^^^ rotr32 w15 18 ^^^ (w15 >>> 3)) + g (i - 7) + (rotr32 w2 17 ^^^ rotr32 w2 19 ^^^ (w2 >>> 10)))) (i + 1) k
+private def sha256Rounds (w : Array UInt32) (i : Nat) (a b c d e f g h : UInt32) : Nat → UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32
   | 0 => (a, b, c, d, e, f, g, h)
   | k + 1 =>
-      let s1 := rotr32 e 6 ^^^ rotr32 e 11 ^^^ rotr32 e 25
-      let ch := (e &&& f) ^^^ ((~~~e) &&& g)
-      let t1 := h + s1 + ch + sha256K.getD i 0 + w.getD i 0
-      let s0 := rotr32 a 2 ^^^ rotr32 a 13 ^^^ rotr32 a 22
-      let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
-      let t2 := s0 + maj
+      let t1 := h + (rotr32 e 6 ^^^ rotr32 e 11 ^^^ rotr32 e 25) + ((e &&& f) ^^^ ((~~~e) &&& g)) + sha256K.getD i 0 + w.getD i 0
+      let t2 := (rotr32 a 2 ^^^ rotr32 a 13 ^^^ rotr32 a 22) + ((a &&& b) ^^^ (a &&& c) ^^^ (b &&& c))
       sha256Rounds w (i + 1) (t1 + t2) a b c (d + t1) e f g k
-
-private def sha256Blocks (padded : ByteArray) (off : Nat) (h0 h1 h2 h3 h4 h5 h6 h7 : UInt32) :
-    Nat → UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32
+private def sha256Blocks (padded : ByteArray) (off : Nat) (h0 h1 h2 h3 h4 h5 h6 h7 : UInt32) : Nat → UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32
   | 0 => (h0, h1, h2, h3, h4, h5, h6, h7)
-  | k + 1 =>
-      let w0 := (Array.range 16).map fun i => readU32BE padded (off + i * 4)
-      let (a, b, c, d, e, f, g, h) := sha256Rounds (sha256Expand w0 16 48) 0 h0 h1 h2 h3 h4 h5 h6 h7 64
+  | k + 1 => let (a, b, c, d, e, f, g, h) := sha256Rounds (sha256Expand ((Array.range 16).map fun i => UInt32.ofNat ((readU32BE padded (off + i * 4)).getD 0)) 16 48) 0 h0 h1 h2 h3 h4 h5 h6 h7 64
       sha256Blocks padded (off + 64) (h0 + a) (h1 + b) (h2 + c) (h3 + d) (h4 + e) (h5 + f) (h6 + g) (h7 + h) k
-
 private def sha256Pure (msg : ByteArray) : ByteArray :=
-  let bitLen : UInt64 := (UInt64.ofNat msg.size) * 8
-  let rem := (msg.size + 1) % 64
-  let padZeros := if rem ≤ 56 then 56 - rem else 120 - rem
-  let padded := pushU32BE (pushU32BE (ByteArray.mk (msg.data.push 0x80 ++ Array.replicate padZeros 0))
-    (UInt32.ofNat (bitLen >>> 32).toNat)) (UInt32.ofNat bitLen.toNat)
-  let (h0, h1, h2, h3, h4, h5, h6, h7) :=
-    sha256Blocks padded 0 0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19 (padded.size / 64)
-  pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE ByteArray.empty h0) h1) h2) h3) h4) h5) h6) h7
-
+  let padded := merklePad64 msg
+  let (h0, h1, h2, h3, h4, h5, h6, h7) := sha256Blocks padded 0 0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19 (padded.size / 64)
+  pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE ByteArray.empty h0.toNat) h1.toNat) h2.toNat) h3.toNat) h4.toNat) h5.toNat) h6.toNat) h7.toNat
 private def hmacSha256Pure (key msg : ByteArray) : ByteArray :=
-  let k0 := if key.size > 64 then sha256Pure key else key
-  let kPad : Array UInt8 := k0.data ++ Array.replicate (64 - k0.size) 0
-  let ipad := ByteArray.mk (kPad.map (· ^^^ 0x36))
-  let opad := ByteArray.mk (kPad.map (· ^^^ 0x5c))
-  sha256Pure (opad ++ sha256Pure (ipad ++ msg))
+  let k0 := if key.size > 64 then sha256Pure key else key; let kPad : Array UInt8 := k0.data ++ Array.replicate (64 - k0.size) 0
+  sha256Pure (ByteArray.mk (kPad.map (· ^^^ 0x5c)) ++ sha256Pure (ByteArray.mk (kPad.map (· ^^^ 0x36)) ++ msg))
 
 /-- Pure RFC 6234 SHA-256 backed by native Rust `ring` at runtime and kernel-reducible in proofs/`example`s. -/
-@[extern "qed_server_sha256_pure"]
-def sha256Bytes (data : @& ByteArray) : ByteArray := sha256Pure data
-
+@[extern "qed_server_sha256_pure"] def sha256Bytes (data : @& ByteArray) : ByteArray := sha256Pure data
 /-- Pure RFC 4231 HMAC-SHA256 backed by native Rust `ring` at runtime and kernel-reducible in proofs/`example`s. -/
-@[extern "qed_server_hmac_sha256_pure"]
-def hmacSha256Bytes (key msg : @& ByteArray) : ByteArray := hmacSha256Pure key msg
-
+@[extern "qed_server_hmac_sha256_pure"] def hmacSha256Bytes (key msg : @& ByteArray) : ByteArray := hmacSha256Pure key msg
 /-- Pure constant-time byte-slice equality backed by native Rust `ct_eq` at runtime and `a == b` in proofs/`example`s. -/
-@[extern "qed_server_const_eq_pure"]
-def constEqBytes (a b : @& ByteArray) : Bool := a == b
-
-theorem sha256Bytes_size (data : ByteArray) : (sha256Bytes data).size = 32 := by
-  unfold sha256Bytes sha256Pure; simp only [pushU32BE, ByteArray.size_push]; rfl
-
+@[extern "qed_server_const_eq_pure"] def constEqBytes (a b : @& ByteArray) : Bool := a == b
+theorem sha256Bytes_size (data : ByteArray) : (sha256Bytes data).size = 32 := by unfold sha256Bytes sha256Pure; simp only [pushU32BE, pushU16BE, ByteArray.size_push]; rfl
 theorem constEqBytes_eq_beq (a b : ByteArray) : constEqBytes a b = (a == b) := rfl
-
 end Qed.Crypto
 
 namespace Qed.Server
@@ -790,97 +683,36 @@ variable {σ α β γ : Type} {Inv Inv₁ Inv₂ : σ → Prop} {A A₁ A₂ : P
 @[reducible] def ServerEffect.isProc : ServerEffect → Bool | .procExec _ _ _ _ => true | _ => false
 @[reducible] def ServerEffect.isFs : ServerEffect → Bool | .fsRead _ | .fsWrite _ _ | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => true | _ => false
 
-inductive ProgEffSpec {σ α : Type} (Inv : σ → Prop) (AllowAtomic : Prop) (Step : σ → σ → Prop)
-    (EffOk : ServerEffect → Prop) (Post : α → Prop) : ThreadProg σ α → Prop where
+inductive ProgEffSpec {σ α : Type} (Inv : σ → Prop) (AllowAtomic : Prop) (Step : σ → σ → Prop) (EffOk : ServerEffect → Prop) (Post : α → Prop) : ThreadProg σ α → Prop where
   | pure (a : α) : Post a → ProgEffSpec Inv AllowAtomic Step EffOk Post (.pure a)
-  | io (eff : ServerEffect) (k : eff.Resp → ThreadProg σ α) :
-      EffOk eff → (∀ r, ProgEffSpec Inv AllowAtomic Step EffOk Post (k r)) →
-      ProgEffSpec Inv AllowAtomic Step EffOk Post (.io eff k)
-  | atomic (st : σ → σ) (next : σ → ThreadProg σ α) :
-      AllowAtomic → (∀ s, Inv s → Step s (st s)) →
-      (∀ s, Inv s → ProgEffSpec Inv AllowAtomic Step EffOk Post (next s)) →
-      ProgEffSpec Inv AllowAtomic Step EffOk Post (.atomic st next)
+  | io (eff : ServerEffect) (k : eff.Resp → ThreadProg σ α) : EffOk eff → (∀ r, ProgEffSpec Inv AllowAtomic Step EffOk Post (k r)) → ProgEffSpec Inv AllowAtomic Step EffOk Post (.io eff k)
+  | atomic (st : σ → σ) (next : σ → ThreadProg σ α) : AllowAtomic → (∀ s, Inv s → Step s (st s)) → (∀ s, Inv s → ProgEffSpec Inv AllowAtomic Step EffOk Post (next s)) → ProgEffSpec Inv AllowAtomic Step EffOk Post (.atomic st next)
 
 theorem ProgEffSpec.bind {EffOk : ServerEffect → Prop} {p : ThreadProg σ α} {k : α → ThreadProg σ β}
-    (hp : ProgEffSpec Inv A Step EffOk Q p) (hk : ∀ a, Q a → ProgEffSpec Inv A Step EffOk Post (k a)) :
-    ProgEffSpec Inv A Step EffOk Post (p >>= k) := by
+    (hp : ProgEffSpec Inv A Step EffOk Q p) (hk : ∀ a, Q a → ProgEffSpec Inv A Step EffOk Post (k a)) : ProgEffSpec Inv A Step EffOk Post (p >>= k) := by
   change ProgEffSpec Inv A Step EffOk Post (ThreadProg.bind p k)
-  induction hp with
-  | pure a ha => exact hk a ha
-  | io eff _ heff _ ih => exact .io eff _ heff ih
-  | atomic st _ ha hst _ ih => exact .atomic st _ ha hst ih
+  induction hp with | pure a ha => exact hk a ha | io eff _ heff _ ih => exact .io eff _ heff ih | atomic st _ ha hst _ ih => exact .atomic st _ ha hst ih
+theorem ProgEffSpec.mono {Eff₁ Eff₂ : ServerEffect → Prop} {P₁ P₂ : α → Prop} {p : ThreadProg σ α} (hp : ProgEffSpec Inv₁ A₁ S₁ Eff₁ P₁ p)
+    (hA : A₁ → A₂) (hInv : ∀ s, Inv₂ s → Inv₁ s) (hS : A₁ → ∀ s s', Inv₂ s → S₁ s s' → S₂ s s') (hEff : ∀ e, Eff₁ e → Eff₂ e) (hP : ∀ a, P₁ a → P₂ a) : ProgEffSpec Inv₂ A₂ S₂ Eff₂ P₂ p := by
+  induction hp with | pure a ha => exact .pure a (hP a ha) | io eff _ heff _ ih => exact .io eff _ (hEff eff heff) ih | atomic st _ ha hst _ ih => exact .atomic st _ (hA ha) (fun s hs => hS ha s _ hs (hst s (hInv s hs))) (fun s hs => ih s (hInv s hs))
+theorem ProgEffSpec.pure_class {EffOk : ServerEffect → Prop} (a : α) (ha : Q a) : ProgEffSpec Inv A Step EffOk Q (Pure.pure a) := .pure a ha
+theorem ProgEffSpec.exec {EffOk : ServerEffect → Prop} (eff : ServerEffect) {R : eff.Resp → Prop} (heff : EffOk eff) (hpost : ∀ r, R r) : ProgEffSpec Inv A Step EffOk R (MonadServer.exec (m := ThreadProg σ) eff) := .io eff _ heff fun r => .pure r (hpost r)
+theorem ProgEffSpec.exec_bind {EffOk : ServerEffect → Prop} (eff : ServerEffect) {k : eff.Resp → ThreadProg σ β} (heff : EffOk eff) (hk : ∀ r, ProgEffSpec Inv A Step EffOk Post (k r)) : ProgEffSpec Inv A Step EffOk Post (MonadServer.exec (m := ThreadProg σ) eff >>= k) := .io eff k heff hk
+theorem ProgEffSpec.runAtomic {EffOk : ServerEffect → Prop} (step : σ → σ × α) (hstep : ∀ s, Inv s → Step s (step s).1) (hpost : ∀ s, Inv s → Q (step s).2) : ProgEffSpec Inv True Step EffOk Q (MonadAtomic.runAtomic (m := ThreadProg σ) step) := .atomic _ _ trivial hstep (fun s hs => .pure _ (hpost s hs))
+theorem ProgEffSpec.runAtomicRead {EffOk : ServerEffect → Prop} (f : σ → α) (hrefl : ∀ s, Inv s → Step s s) (hpost : ∀ s, Inv s → Q (f s)) : ProgEffSpec Inv True Step EffOk Q (MonadAtomic.runAtomicRead (m := ThreadProg σ) f) := .atomic id _ trivial hrefl (fun s hs => .pure _ (hpost s hs))
+theorem ProgEffSpec.runAtomic_bind {EffOk : ServerEffect → Prop} (step : σ → σ × α) {k : α → ThreadProg σ β} (hk : ∀ s, Inv s → ProgEffSpec Inv True Step EffOk Post (k (step s).2)) (hstep : ∀ s, Inv s → Step s (step s).1) : ProgEffSpec Inv True Step EffOk Post (MonadAtomic.runAtomic (m := ThreadProg σ) step >>= k) := .atomic (fun s => (step s).1) (fun s => k (step s).2) trivial hstep hk
+theorem ProgEffSpec.runAtomicRead_bind {EffOk : ServerEffect → Prop} (f : σ → α) {k : α → ThreadProg σ β} (hk : ∀ s, Inv s → ProgEffSpec Inv True Step EffOk Post (k (f s))) (hrefl : ∀ s, Inv s → Step s s) : ProgEffSpec Inv True Step EffOk Post (MonadAtomic.runAtomicRead (m := ThreadProg σ) f >>= k) := .atomic id (fun s => k (f s)) trivial hrefl hk
+theorem ProgEffSpec.runAtomic_bind_val {EffOk : ServerEffect → Prop} (step : σ → σ × α) {k : α → ThreadProg σ β} (hk : ∀ a, ProgEffSpec Inv True Step EffOk Post (k a)) (hstep : ∀ s, Inv s → Step s (step s).1) : ProgEffSpec Inv True Step EffOk Post (MonadAtomic.runAtomic (m := ThreadProg σ) step >>= k) := ProgEffSpec.runAtomic_bind step (fun s _ => hk (step s).2) hstep
+theorem ProgEffSpec.runAtomicRead_bind_val {EffOk : ServerEffect → Prop} (f : σ → α) {k : α → ThreadProg σ β} (hk : ∀ a, ProgEffSpec Inv True Step EffOk Post (k a)) (hrefl : ∀ s, Inv s → Step s s) : ProgEffSpec Inv True Step EffOk Post (MonadAtomic.runAtomicRead (m := ThreadProg σ) f >>= k) := ProgEffSpec.runAtomicRead_bind f (fun s _ => hk (f s)) hrefl
 
-theorem ProgEffSpec.mono {Eff₁ Eff₂ : ServerEffect → Prop} {P₁ P₂ : α → Prop} {p : ThreadProg σ α}
-    (hp : ProgEffSpec Inv₁ A₁ S₁ Eff₁ P₁ p)
-    (hA : A₁ → A₂) (hInv : ∀ s, Inv₂ s → Inv₁ s) (hS : A₁ → ∀ s s', Inv₂ s → S₁ s s' → S₂ s s')
-    (hEff : ∀ e, Eff₁ e → Eff₂ e) (hP : ∀ a, P₁ a → P₂ a) :
-    ProgEffSpec Inv₂ A₂ S₂ Eff₂ P₂ p := by
-  induction hp with
-  | pure a ha => exact .pure a (hP a ha)
-  | io eff _ heff _ ih => exact .io eff _ (hEff eff heff) ih
-  | atomic st _ ha hst _ ih => exact .atomic st _ (hA ha) (fun s hs => hS ha s _ hs (hst s (hInv s hs))) (fun s hs => ih s (hInv s hs))
-
-theorem ProgEffSpec.pure_class {EffOk : ServerEffect → Prop} (a : α) (ha : Q a) :
-    ProgEffSpec Inv A Step EffOk Q (Pure.pure a) := .pure a ha
-theorem ProgEffSpec.exec {EffOk : ServerEffect → Prop} (eff : ServerEffect) {R : eff.Resp → Prop} (heff : EffOk eff)
-    (hpost : ∀ r, R r) : ProgEffSpec Inv A Step EffOk R (MonadServer.exec (m := ThreadProg σ) eff) :=
-  .io eff _ heff fun r => .pure r (hpost r)
-theorem ProgEffSpec.exec_bind {EffOk : ServerEffect → Prop} (eff : ServerEffect) {k : eff.Resp → ThreadProg σ β}
-    (heff : EffOk eff) (hk : ∀ r, ProgEffSpec Inv A Step EffOk Post (k r)) :
-    ProgEffSpec Inv A Step EffOk Post (MonadServer.exec (m := ThreadProg σ) eff >>= k) :=
-  .io eff k heff hk
-theorem ProgEffSpec.runAtomic {EffOk : ServerEffect → Prop} (step : σ → σ × α)
-    (hstep : ∀ s, Inv s → Step s (step s).1) (hpost : ∀ s, Inv s → Q (step s).2) :
-    ProgEffSpec Inv True Step EffOk Q (MonadAtomic.runAtomic (m := ThreadProg σ) step) :=
-  .atomic _ _ trivial hstep (fun s hs => .pure _ (hpost s hs))
-theorem ProgEffSpec.runAtomicRead {EffOk : ServerEffect → Prop} (f : σ → α)
-    (hrefl : ∀ s, Inv s → Step s s) (hpost : ∀ s, Inv s → Q (f s)) :
-    ProgEffSpec Inv True Step EffOk Q (MonadAtomic.runAtomicRead (m := ThreadProg σ) f) :=
-  .atomic id _ trivial hrefl (fun s hs => .pure _ (hpost s hs))
-theorem ProgEffSpec.runAtomic_bind {EffOk : ServerEffect → Prop} (step : σ → σ × α) {k : α → ThreadProg σ β}
-    (hk : ∀ s, Inv s → ProgEffSpec Inv True Step EffOk Post (k (step s).2)) (hstep : ∀ s, Inv s → Step s (step s).1) :
-    ProgEffSpec Inv True Step EffOk Post (MonadAtomic.runAtomic (m := ThreadProg σ) step >>= k) :=
-  .atomic (fun s => (step s).1) (fun s => k (step s).2) trivial hstep hk
-theorem ProgEffSpec.runAtomicRead_bind {EffOk : ServerEffect → Prop} (f : σ → α) {k : α → ThreadProg σ β}
-    (hk : ∀ s, Inv s → ProgEffSpec Inv True Step EffOk Post (k (f s))) (hrefl : ∀ s, Inv s → Step s s) :
-    ProgEffSpec Inv True Step EffOk Post (MonadAtomic.runAtomicRead (m := ThreadProg σ) f >>= k) :=
-  .atomic id (fun s => k (f s)) trivial hrefl hk
-theorem ProgEffSpec.runAtomic_bind_val {EffOk : ServerEffect → Prop} (step : σ → σ × α) {k : α → ThreadProg σ β}
-    (hk : ∀ a, ProgEffSpec Inv True Step EffOk Post (k a)) (hstep : ∀ s, Inv s → Step s (step s).1) :
-    ProgEffSpec Inv True Step EffOk Post (MonadAtomic.runAtomic (m := ThreadProg σ) step >>= k) :=
-  ProgEffSpec.runAtomic_bind step (fun s _ => hk (step s).2) hstep
-theorem ProgEffSpec.runAtomicRead_bind_val {EffOk : ServerEffect → Prop} (f : σ → α) {k : α → ThreadProg σ β}
-    (hk : ∀ a, ProgEffSpec Inv True Step EffOk Post (k a)) (hrefl : ∀ s, Inv s → Step s s) :
-    ProgEffSpec Inv True Step EffOk Post (MonadAtomic.runAtomicRead (m := ThreadProg σ) f >>= k) :=
-  ProgEffSpec.runAtomicRead_bind f (fun s _ => hk (f s)) hrefl
-
-abbrev ProgSpec {σ α : Type} (Inv : σ → Prop) (AllowAtomic : Prop) (Step : σ → σ → Prop) (Post : α → Prop) : ThreadProg σ α → Prop :=
-  ProgEffSpec Inv AllowAtomic Step (fun _ => True) Post
-abbrev ProgSpec.pure := @ProgEffSpec.pure
-theorem ProgSpec.io (eff : ServerEffect) (k : eff.Resp → ThreadProg σ α) (hk : ∀ r, ProgSpec Inv A Step Q (k r)) :
-    ProgSpec Inv A Step Q (.io eff k) := ProgEffSpec.io eff k trivial hk
-theorem ProgSpec.bind {p : ThreadProg σ α} {k : α → ThreadProg σ β}
-    (hp : ProgSpec Inv A Step Q p) (hk : ∀ a, Q a → ProgSpec Inv A Step Post (k a)) : ProgSpec Inv A Step Post (p >>= k) :=
-  ProgEffSpec.bind hp hk
-theorem ProgSpec.mono {P₁ P₂ : α → Prop} {p : ThreadProg σ α} (hp : ProgSpec Inv₁ A₁ S₁ P₁ p)
-    (hA : A₁ → A₂) (hInv : ∀ s, Inv₂ s → Inv₁ s) (hS : A₁ → ∀ s s', Inv₂ s → S₁ s s' → S₂ s s') (hP : ∀ a, P₁ a → P₂ a) :
-    ProgSpec Inv₂ A₂ S₂ P₂ p := ProgEffSpec.mono hp hA hInv hS (fun _ _ => trivial) hP
-abbrev ProgSpec.pure_class := @ProgEffSpec.pure_class
-abbrev ProgSpec.runAtomic := @ProgEffSpec.runAtomic
-abbrev ProgSpec.runAtomicRead := @ProgEffSpec.runAtomicRead
-abbrev ProgSpec.runAtomic_bind := @ProgEffSpec.runAtomic_bind
-abbrev ProgSpec.runAtomicRead_bind := @ProgEffSpec.runAtomicRead_bind
-abbrev ProgSpec.runAtomic_bind_val := @ProgEffSpec.runAtomic_bind_val
-abbrev ProgSpec.runAtomicRead_bind_val := @ProgEffSpec.runAtomicRead_bind_val
-
+abbrev ProgSpec {σ α : Type} (Inv : σ → Prop) (AllowAtomic : Prop) (Step : σ → σ → Prop) (Post : α → Prop) : ThreadProg σ α → Prop := ProgEffSpec Inv AllowAtomic Step (fun _ => True) Post
 abbrev ProgPreservesStepRel (Inv : σ → Prop) (Rel : σ → σ → Prop) (p : ThreadProg σ α) : Prop := ProgSpec Inv True Rel (fun _ => True) p
 abbrev ProgPreservesInv (Inv : σ → Prop) (p : ThreadProg σ α) : Prop := ProgPreservesStepRel Inv (fun _ s' => Inv s') p
 abbrev ProgEnsures (Inv : σ → Prop) (Post : α → Prop) (p : ThreadProg σ α) : Prop := ProgSpec Inv True (fun _ _ => True) Post p
 abbrev NoAtomic (p : ThreadProg σ α) : Prop := ProgSpec (fun _ : σ => True) False (fun _ _ => True) (fun _ => True) p
 theorem NoAtomic.pure (a : α) : NoAtomic (σ := σ) (.pure a) := ProgEffSpec.pure a trivial
 theorem NoAtomic.io (eff : ServerEffect) (k : eff.Resp → ThreadProg σ α) (hk : ∀ r, NoAtomic (k r)) : NoAtomic (.io eff k) := ProgEffSpec.io eff k trivial hk
-theorem ProgSpec.of_noAtomic {p : ThreadProg σ α} (h : NoAtomic p) : ProgSpec Inv A Step (fun _ => True) p :=
-  ProgEffSpec.mono h False.elim (fun _ _ => trivial) (fun h => h.elim) (fun _ _ => trivial) (fun _ _ => trivial)
+theorem ProgSpec.of_noAtomic {p : ThreadProg σ α} (h : NoAtomic p) : ProgSpec Inv A Step (fun _ => True) p := ProgEffSpec.mono h False.elim (fun _ _ => trivial) (fun h => h.elim) (fun _ _ => trivial) (fun _ _ => trivial)
 theorem progPreservesStepRel_of_const (p : ThreadProg σ α) (h : ∀ s s', Rel s s') : ProgPreservesStepRel Inv Rel p := by
   induction p with | pure a => exact .pure a trivial | io _ _ ih => exact ProgEffSpec.io _ _ trivial ih | atomic _ _ ih => exact .atomic _ _ trivial (fun s _ => h s _) (fun s _ => ih s)
 
@@ -889,133 +721,81 @@ instance (a : α) : SafeIO (Pure.pure (f := ThreadProg σ) a) := ⟨.pure a⟩
 instance (a : α) : SafeIO (ThreadProg.pure (σ := σ) a) := ⟨.pure a⟩
 instance (eff : ServerEffect) : @SafeIO σ (no_index eff.Resp) (MonadServer.exec (m := ThreadProg σ) eff) := ⟨NoAtomic.io eff _ .pure⟩
 theorem noAtomic_bind {p : ThreadProg σ α} {k : α → ThreadProg σ β} (hp : NoAtomic p) (hk : ∀ a, NoAtomic (k a)) : NoAtomic (p >>= k) := hp.bind fun a _ => hk a
-theorem noAtomic_exec_map (eff : ServerEffect) (f : eff.Resp → α) :
-    NoAtomic (σ := σ) (MonadServer.exec (m := ThreadProg σ) eff >>= fun r => Pure.pure (f r)) :=
-  NoAtomic.io eff _ fun r => .pure (f r)
+theorem noAtomic_exec_map (eff : ServerEffect) (f : eff.Resp → α) : NoAtomic (σ := σ) (MonadServer.exec (m := ThreadProg σ) eff >>= fun r => Pure.pure (f r)) := NoAtomic.io eff _ fun r => .pure (f r)
 instance (p : ThreadProg σ α) (k : α → ThreadProg σ β) [hp : SafeIO p] [hk : ∀ a, SafeIO (k a)] : SafeIO (p >>= k) := ⟨noAtomic_bind hp.noAtomic fun a => (hk a).noAtomic⟩
-theorem noAtomic_flushWsEmits : ∀ es : List WsEmit, NoAtomic (flushWsEmits (m := ThreadProg σ) es)
-  | [] => .pure () | e :: es => noAtomic_bind (NoAtomic.io (.wsBroadcast e.topic e.payload) _ .pure) fun _ => noAtomic_flushWsEmits es
+theorem noAtomic_flushWsEmits : ∀ es : List WsEmit, NoAtomic (flushWsEmits (m := ThreadProg σ) es) | [] => .pure () | e :: es => noAtomic_bind (NoAtomic.io (.wsBroadcast e.topic e.payload) _ .pure) fun _ => noAtomic_flushWsEmits es
 instance (es : List WsEmit) : SafeIO (flushWsEmits (m := ThreadProg σ) es) := ⟨noAtomic_flushWsEmits es⟩
 
 /-! ### Verified Server Helpers (`newId`, `mintBearerToken`, `hashBearerToken`) -/
 
 abbrev BoundedId := Qed.Field (fun s : String => 1 ≤ s.length ∧ s.length ≤ 128)
-
-def newId {m : Type → Type} [Monad m] [MonadServer m] (pfx : String := "") (bytes : UInt32 := 12) :
-    m (Except ApiError BoundedId) :=
+def newId {m : Type → Type} [Monad m] [MonadServer m] (pfx : String := "") (bytes : UInt32 := 12) : m (Except ApiError BoundedId) :=
   MonadServer.randomHex bytes >>= fun rnd =>
     let raw := if pfx.isEmpty then rnd else pfx ++ "_" ++ rnd
     Pure.pure (if h : 1 ≤ raw.length ∧ raw.length ≤ 128 then .ok ⟨raw, h⟩ else .error (ApiError.internal "generated identifier length out of bounds (1..128)"))
-
 instance (pfx : String) (bytes : UInt32) : SafeIO (newId (m := ThreadProg σ) pfx bytes) := ⟨noAtomic_exec_map _ _⟩
 
-def mintBearerToken {m : Type → Type} [Monad m] [MonadServer m] (userId : String) (ttlSec : Nat := 86400 * 30)
-    (secretEnv : String := "QED_AUTH_SECRET") : m (Except ApiError String) :=
+def mintBearerToken {m : Type → Type} [Monad m] [MonadServer m] (userId : String) (ttlSec : Nat := 86400 * 30) (secretEnv : String := "QED_AUTH_SECRET") : m (Except ApiError String) :=
   if userId.isEmpty || userId.contains '\x00' then Pure.pure (.error (ApiError.badRequest "invalid user id for bearer token"))
-  else MonadServer.readEnv secretEnv >>= fun sec? =>
-    match sec? with
+  else MonadServer.readEnv secretEnv >>= fun
     | none => Pure.pure (.error (ApiError.internal s!"missing required secret `{secretEnv}`"))
-    | some sec =>
-        if sec.isEmpty then Pure.pure (.error (ApiError.internal s!"secret `{secretEnv}` is empty"))
-        else MonadServer.nowMs >>= fun now =>
-          MonadServer.randomHex 16 >>= fun jti =>
-            let payload := "v3." ++ toString (now.toNat / 1000 + ttlSec) ++ "." ++ jti ++ "." ++ userId
-            Pure.pure (.ok (payload ++ "." ++ Proto.encodeHex (Qed.Crypto.hmacSha256Bytes sec.toUTF8 payload.toUTF8)))
-
+    | some sec => if sec.isEmpty then Pure.pure (.error (ApiError.internal s!"secret `{secretEnv}` is empty"))
+        else MonadServer.nowMs >>= fun now => MonadServer.randomHex 16 >>= fun jti =>
+          let payload := "v3." ++ toString (now.toNat / 1000 + ttlSec) ++ "." ++ jti ++ "." ++ userId
+          Pure.pure (.ok (payload ++ "." ++ Proto.encodeHex (Qed.Crypto.hmacSha256Bytes sec.toUTF8 payload.toUTF8)))
 instance (userId : String) (ttlSec : Nat) (secretEnv : String) : SafeIO (mintBearerToken (m := ThreadProg σ) userId ttlSec secretEnv) := ⟨by
   unfold mintBearerToken; split
   · exact .pure _
   · refine noAtomic_bind (NoAtomic.io (.readEnv secretEnv) _ .pure) fun | none => .pure _ | some sec => ?_
-    by_cases h : sec.isEmpty
-    · simp only [h, ↓reduceIte]; exact .pure _
-    · simp only [h, Bool.false_eq_true, ↓reduceIte]
-      exact noAtomic_bind (NoAtomic.io .nowMs _ .pure) fun _ => noAtomic_exec_map _ _⟩
+    dsimp only; split <;> first | exact .pure _ | exact noAtomic_bind (NoAtomic.io .nowMs _ .pure) fun _ => noAtomic_exec_map _ _⟩
 
-def hashBearerToken (token : String) : String :=
-  Proto.encodeHex (Qed.Crypto.hmacSha256Bytes "qed-token-fingerprint-v1".toUTF8 token.toUTF8)
+def hashBearerToken (token : String) : String := Proto.encodeHex (Qed.Crypto.hmacSha256Bytes "qed-token-fingerprint-v1".toUTF8 token.toUTF8)
+theorem ProgSpec.safeIO_bind (p : ThreadProg σ α) [hp : SafeIO p] {k : α → ThreadProg σ β} (hk : ∀ a, ProgSpec Inv A Step Post (k a)) : ProgSpec Inv A Step Post (p >>= k) := (ProgSpec.of_noAtomic hp.noAtomic).bind fun a _ => hk a
+theorem ProgSpec.of_safeIO (p : ThreadProg σ α) [hp : SafeIO p] : ProgSpec Inv A Step (fun _ => True) p := ProgSpec.of_noAtomic hp.noAtomic
+theorem safeIO_bind_preservesStepRel (p : ThreadProg σ α) [SafeIO p] {k : α → ThreadProg σ β} (hk : ∀ a, ProgPreservesStepRel Inv Rel (k a)) : ProgPreservesStepRel Inv Rel (p >>= k) := ProgSpec.safeIO_bind p hk
 
-theorem ProgSpec.safeIO_bind (p : ThreadProg σ α) [hp : SafeIO p] {k : α → ThreadProg σ β} (hk : ∀ a, ProgSpec Inv A Step Post (k a)) :
-    ProgSpec Inv A Step Post (p >>= k) := (ProgSpec.of_noAtomic hp.noAtomic).bind fun a _ => hk a
-theorem ProgSpec.of_safeIO (p : ThreadProg σ α) [hp : SafeIO p] : ProgSpec Inv A Step (fun _ => True) p :=
-  ProgSpec.of_noAtomic hp.noAtomic
-theorem safeIO_bind_preservesStepRel (p : ThreadProg σ α) [SafeIO p] {k : α → ThreadProg σ β} (hk : ∀ a, ProgPreservesStepRel Inv Rel (k a)) :
-    ProgPreservesStepRel Inv Rel (p >>= k) := ProgSpec.safeIO_bind p hk
-
-class SafeIOEnsures {σ α : Type} (p : ThreadProg σ α) (Q : outParam (α → Prop)) : Prop where
-  noAtomic : NoAtomic p
-  ensures  : ∀ {Inv : σ → Prop}, ProgEnsures Inv Q p
+class SafeIOEnsures {σ α : Type} (p : ThreadProg σ α) (Q : outParam (α → Prop)) : Prop where (noAtomic : NoAtomic p) (ensures : ∀ {Inv : σ → Prop}, ProgEnsures Inv Q p)
 instance (priority := low) {p : ThreadProg σ α} [h : SafeIOEnsures p Q] : SafeIO p := ⟨h.noAtomic⟩
-theorem safeIOEnsures_bind (p : ThreadProg σ α) [h : SafeIOEnsures p Q] {k : α → ThreadProg σ β} (hk : ∀ a, Q a → ProgEnsures Inv Post (k a)) :
-    ProgEnsures Inv Post (p >>= k) := h.ensures.bind hk
-theorem safeIOEnsures_final {Post : α → Prop} (p : ThreadProg σ α) [h : SafeIOEnsures p Q] (himp : ∀ a, Q a → Post a) :
-    ProgEnsures Inv Post p := h.ensures.mono id (fun _ h => h) (fun _ _ _ _ h => h) himp
+theorem safeIOEnsures_bind (p : ThreadProg σ α) [h : SafeIOEnsures p Q] {k : α → ThreadProg σ β} (hk : ∀ a, Q a → ProgEnsures Inv Post (k a)) : ProgEnsures Inv Post (p >>= k) := h.ensures.bind hk
+theorem safeIOEnsures_final {Post : α → Prop} (p : ThreadProg σ α) [h : SafeIOEnsures p Q] (himp : ∀ a, Q a → Post a) : ProgEnsures Inv Post p := ProgEffSpec.mono h.ensures id (fun _ h => h) (fun _ _ _ _ h => h) (fun _ h => h) himp
 end ThreadProgSpecs
 
 /-! ## Multi-Core Schedule & Linearizability Proofs -/
 
 section MultiCore
 variable {σ Tgt Out : Type} {Inv : σ → Prop}
-
-structure MultiCoreState (σ Out : Type) where
-  shared  : σ
-  threads : List (ThreadProg σ Out)
-
+structure MultiCoreState (σ Out : Type) where (shared : σ) (threads : List (ThreadProg σ Out))
 inductive MultiCoreStep {σ Out : Type} (Inv : σ → Prop) : MultiCoreState σ Out → MultiCoreState σ Out → Prop where
   | spawn (s : σ) (ts : List (ThreadProg σ Out)) (p : ThreadProg σ Out) : ProgPreservesInv Inv p → MultiCoreStep Inv ⟨s, ts⟩ ⟨s, p :: ts⟩
   | reap (s : σ) (pre post : List (ThreadProg σ Out)) (out : Out) : MultiCoreStep Inv ⟨s, pre ++ .pure out :: post⟩ ⟨s, pre ++ post⟩
-  | stepIo (s : σ) (pre post : List (ThreadProg σ Out)) (eff : ServerEffect) (k : eff.Resp → ThreadProg σ Out) (resp : eff.Resp) :
-      MultiCoreStep Inv ⟨s, pre ++ .io eff k :: post⟩ ⟨s, pre ++ k resp :: post⟩
-  | stepAtomic (s : σ) (pre post : List (ThreadProg σ Out)) (st : σ → σ) (next : σ → ThreadProg σ Out) :
-      MultiCoreStep Inv ⟨s, pre ++ .atomic st next :: post⟩ ⟨st s, pre ++ next s :: post⟩
-
+  | stepIo (s : σ) (pre post : List (ThreadProg σ Out)) (eff : ServerEffect) (k : eff.Resp → ThreadProg σ Out) (resp : eff.Resp) : MultiCoreStep Inv ⟨s, pre ++ .io eff k :: post⟩ ⟨s, pre ++ k resp :: post⟩
+  | stepAtomic (s : σ) (pre post : List (ThreadProg σ Out)) (st : σ → σ) (next : σ → ThreadProg σ Out) : MultiCoreStep Inv ⟨s, pre ++ .atomic st next :: post⟩ ⟨st s, pre ++ next s :: post⟩
 inductive Schedule {S : Type} (Step : S → S → Prop) : S → S → Prop where
-  | refl (st : S) : Schedule Step st st
-  | step {st₁ st₂ st₃ : S} : Schedule Step st₁ st₂ → Step st₂ st₃ → Schedule Step st₁ st₃
-theorem Schedule.preserves {S : Type} {Step : S → S → Prop} {P : S → Prop} {st₁ st₂ : S}
-    (h : Schedule Step st₁ st₂) (hinit : P st₁) (hstep : ∀ {a b}, Step a b → P a → P b) : P st₂ := by
+  | refl (st : S) : Schedule Step st st | step {st₁ st₂ st₃ : S} : Schedule Step st₁ st₂ → Step st₂ st₃ → Schedule Step st₁ st₃
+theorem Schedule.preserves {S : Type} {Step : S → S → Prop} {P : S → Prop} {st₁ st₂ : S} (h : Schedule Step st₁ st₂) (hinit : P st₁) (hstep : ∀ {a b}, Step a b → P a → P b) : P st₂ := by
   induction h with | refl => exact hinit | step _ hs ih => exact hstep hs ih
 abbrev MultiCoreSchedule {σ Out : Type} (Inv : σ → Prop) := Schedule (@MultiCoreStep σ Out Inv)
-
-private theorem pool_replace_mid {α : Type} {P : α → Prop} {pre post : List α} {x y : α}
-    (hpool : ∀ q ∈ pre ++ x :: post, P q) (hy : P y) : ∀ q ∈ pre ++ y :: post, P q := fun q hq =>
-  (List.mem_append.1 hq).elim (fun h => hpool q (List.mem_append_left _ h)) fun h =>
-    (List.mem_cons.1 h).elim (· ▸ hy) fun h2 => hpool q (List.mem_append_right _ (List.mem_cons_of_mem _ h2))
-
-private theorem step_preserves_inv_and_pool {st₁ st₂ : MultiCoreState σ Out}
-    (hstep : MultiCoreStep Inv st₁ st₂) (hinv : Inv st₁.shared) (hpool : ∀ p ∈ st₁.threads, ProgPreservesInv Inv p) :
-    Inv st₂.shared ∧ (∀ p ∈ st₂.threads, ProgPreservesInv Inv p) := by
-  have mid {x : ThreadProg σ Out} {pre post} (hp : ∀ p ∈ pre ++ x :: post, ProgPreservesInv Inv p) : ProgPreservesInv Inv x :=
-    hp x (List.mem_append_right _ (List.mem_cons_self ..))
+private theorem pool_replace_mid {α : Type} {P : α → Prop} {pre post : List α} {x y : α} (hpool : ∀ q ∈ pre ++ x :: post, P q) (hy : P y) : ∀ q ∈ pre ++ y :: post, P q := fun q hq =>
+  (List.mem_append.1 hq).elim (fun h => hpool q (List.mem_append_left _ h)) fun h => (List.mem_cons.1 h).elim (· ▸ hy) fun h2 => hpool q (List.mem_append_right _ (List.mem_cons_of_mem _ h2))
+private theorem step_preserves_inv_and_pool {st₁ st₂ : MultiCoreState σ Out} (hstep : MultiCoreStep Inv st₁ st₂) (hinv : Inv st₁.shared) (hpool : ∀ p ∈ st₁.threads, ProgPreservesInv Inv p) : Inv st₂.shared ∧ (∀ p ∈ st₂.threads, ProgPreservesInv Inv p) := by
+  have mid {x : ThreadProg σ Out} {pre post} (hp : ∀ p ∈ pre ++ x :: post, ProgPreservesInv Inv p) : ProgPreservesInv Inv x := hp x (List.mem_append_right _ (List.mem_cons_self ..))
   cases hstep with
   | spawn _ _ _ hp => exact ⟨hinv, fun q hq => (List.mem_cons.1 hq).elim (· ▸ hp) (hpool q)⟩
-  | reap _ _ _ _ => exact ⟨hinv, fun q hq => (List.mem_append.1 hq).elim
-      (fun h => hpool q (List.mem_append_left _ h)) (fun h => hpool q (List.mem_append_right _ (List.mem_cons_of_mem _ h)))⟩
+  | reap _ _ _ _ => exact ⟨hinv, fun q hq => (List.mem_append.1 hq).elim (fun h => hpool q (List.mem_append_left _ h)) (fun h => hpool q (List.mem_append_right _ (List.mem_cons_of_mem _ h)))⟩
   | stepIo _ _ _ _ _ resp => cases mid hpool with | io _ _ _ hk => exact ⟨hinv, pool_replace_mid hpool (hk resp)⟩
   | stepAtomic s _ _ _ _ => cases mid hpool with | atomic _ _ _ hst hnext => exact ⟨hst s hinv, pool_replace_mid hpool (hnext s hinv)⟩
+theorem concurrent_schedule_preserves_inv (Inv : σ → Prop) (s₀ : σ) (st : MultiCoreState σ Out) (hinit : Inv s₀) (hsched : MultiCoreSchedule Inv ⟨s₀, []⟩ st) : Inv st.shared :=
+  (hsched.preserves (P := fun s => Inv s.shared ∧ ∀ p ∈ s.threads, ProgPreservesInv Inv p) ⟨hinit, fun _ hm => nomatch hm⟩ (fun hstep ih => step_preserves_inv_and_pool hstep ih.1 ih.2)).1
 
-theorem concurrent_schedule_preserves_inv (Inv : σ → Prop) (s₀ : σ) (st : MultiCoreState σ Out)
-    (hinit : Inv s₀) (hsched : MultiCoreSchedule Inv ⟨s₀, []⟩ st) : Inv st.shared :=
-  (hsched.preserves (P := fun s => Inv s.shared ∧ ∀ p ∈ s.threads, ProgPreservesInv Inv p)
-    ⟨hinit, fun _ hm => nomatch hm⟩ (fun hstep ih => step_preserves_inv_and_pool hstep ih.1 ih.2)).1
-
-structure TrackedMultiCoreState (σ Tgt Out : Type) where
-  shared : σ
-  target : ThreadProg σ Tgt
-  others : List (ThreadProg σ Out)
-
-inductive TrackedMultiCoreStep {σ Tgt Out : Type} (Inv : σ → Prop) :
-    TrackedMultiCoreState σ Tgt Out → TrackedMultiCoreState σ Tgt Out → Prop where
+structure TrackedMultiCoreState (σ Tgt Out : Type) where (shared : σ) (target : ThreadProg σ Tgt) (others : List (ThreadProg σ Out))
+inductive TrackedMultiCoreStep {σ Tgt Out : Type} (Inv : σ → Prop) : TrackedMultiCoreState σ Tgt Out → TrackedMultiCoreState σ Tgt Out → Prop where
   | stepOther {s₁ s₂ : σ} {os₁ os₂ : List (ThreadProg σ Out)} (t : ThreadProg σ Tgt) : MultiCoreStep Inv ⟨s₁, os₁⟩ ⟨s₂, os₂⟩ → TrackedMultiCoreStep Inv ⟨s₁, t, os₁⟩ ⟨s₂, t, os₂⟩
   | stepTargetIo (s : σ) (os : List (ThreadProg σ Out)) (eff : ServerEffect) (k : eff.Resp → ThreadProg σ Tgt) (resp : eff.Resp) : TrackedMultiCoreStep Inv ⟨s, .io eff k, os⟩ ⟨s, k resp, os⟩
   | stepTargetAtomic (s : σ) (os : List (ThreadProg σ Out)) (st : σ → σ) (next : σ → ThreadProg σ Tgt) : TrackedMultiCoreStep Inv ⟨s, .atomic st next, os⟩ ⟨st s, next s, os⟩
 abbrev TrackedMultiCoreSchedule {σ Tgt Out : Type} (Inv : σ → Prop) := Schedule (@TrackedMultiCoreStep σ Tgt Out Inv)
-
-theorem concurrent_schedule_ensures (Inv : σ → Prop) (Post : Tgt → Prop)
-    (s₀ : σ) (tgt₀ : ThreadProg σ Tgt) (st : TrackedMultiCoreState σ Tgt Out)
-    (hinit : Inv s₀) (htinv : ProgPreservesInv Inv tgt₀) (htens : ProgEnsures Inv Post tgt₀)
-    (hsched : TrackedMultiCoreSchedule Inv ⟨s₀, tgt₀, []⟩ st) : Inv st.shared ∧ ∀ out, st.target = .pure out → Post out := by
-  have h := hsched.preserves
-    (P := fun s => Inv s.shared ∧ ProgPreservesInv Inv s.target ∧ ProgEnsures Inv Post s.target ∧ ∀ p ∈ s.others, ProgPreservesInv Inv p)
+theorem concurrent_schedule_ensures (Inv : σ → Prop) (Post : Tgt → Prop) (s₀ : σ) (tgt₀ : ThreadProg σ Tgt) (st : TrackedMultiCoreState σ Tgt Out)
+    (hinit : Inv s₀) (htinv : ProgPreservesInv Inv tgt₀) (htens : ProgEnsures Inv Post tgt₀) (hsched : TrackedMultiCoreSchedule Inv ⟨s₀, tgt₀, []⟩ st) : Inv st.shared ∧ ∀ out, st.target = .pure out → Post out := by
+  have h := hsched.preserves (P := fun s => Inv s.shared ∧ ProgPreservesInv Inv s.target ∧ ProgEnsures Inv Post s.target ∧ ∀ p ∈ s.others, ProgPreservesInv Inv p)
     ⟨hinit, htinv, htens, fun _ hm => nomatch hm⟩ fun hstep ⟨hinv, ht1, ht2, hop⟩ => by
       cases hstep with
       | stepOther _ hs => let ⟨hi', ho'⟩ := step_preserves_inv_and_pool hs hinv hop; exact ⟨hi', ht1, ht2, ho'⟩
@@ -1053,11 +833,8 @@ structure IoJob extends JobMeta where
     preserves := preserves (RequestCtx.forPrincipal (.system (srvName ++ "." ++ jobName))) rfl }
 
 def ServerJob.toIoJob {σ : Type} (srvInst : MonadServer IO) (atomicInst : MonadAtomic σ IO) (j : ServerJob σ) : IoJob :=
-  { j.toJobMeta with
-    runOnce := @j.runM IO _ srvInst atomicInst
-    runWorkOnce := match j.runWorkM? with
-      | some rw => @rw IO _ srvInst atomicInst
-      | none => (@j.runM IO _ srvInst atomicInst).map fun | .ok () => .ok false | .error e => .error e }
+  let run := @j.runM IO _ srvInst atomicInst
+  { j.toJobMeta with runOnce := run, runWorkOnce := j.runWorkM?.elim (run.map fun | .ok () => .ok false | .error e => .error e) (@· IO _ srvInst atomicInst) }
 theorem verifiedJob_spawn_step {σ : Type} {Inv : σ → Prop} (j : VerifiedJob σ Inv) (s : σ) (ts : List (ThreadProg σ (Except ApiError Unit))) :
     MultiCoreStep Inv ⟨s, ts⟩ ⟨s, j.runM (m := ThreadProg σ) :: ts⟩ := .spawn s ts (j.runM (m := ThreadProg σ)) j.preserves
 
@@ -1069,9 +846,7 @@ def runWorkJobLoop (name : String) (intervalMs : UInt32) (runWorkOnce : IO (Exce
       if ← stopped then return ()
       if sleepFirst then IO.sleep intervalMs; if ← stopped then return ()
       let nextSleep ← match ← runWorkOnce with
-        | .ok true => pure false
-        | .ok false => pure true
-        | .error e => IO.eprintln s!"[qed job `{name}`] error: {e.message}"; pure true
+        | .ok more => pure (!more) | .error e => IO.eprintln s!"[qed job `{name}`] error: {e.message}"; pure true
       runWorkJobLoop name intervalMs runWorkOnce stopFlag? nextSleep fuel
 def spawnServerJobs (jobs : Array IoJob) (stopFlag? : Option (IO.Ref Bool) := none) (maxTicks : Nat := 1000000000000) :
     IO (Array (Task (Except IO.Error Unit))) :=
@@ -1128,166 +903,61 @@ class SrvRetAwait (E W : Type) (Val : outParam Type) where liftRet : W → Excep
 @[inline] def srvLetEq {α β : Type} (val : α) (k : (x : α) → x = val → β) : β := k val rfl
 theorem srvLetEq_elim {α β : Type} (P : β → Prop) (val : α) (k : (x : α) → x = val → β) (hk : ∀ (x : α) (hx : x = val), P (k x hx)) : P (srvLetEq val k) := hk val rfl
 
-@[inline] def srvEmitSeq {σ ρ : Type} (first : σ × List WsEmit × Option ρ) (next : σ → List WsEmit → σ × List WsEmit × Option ρ) :
-    σ × List WsEmit × Option ρ := match first with | (s', es, none) => next s' es | r => r
-@[inline] def srvSeq {σ ρ : Type} (first : σ × Option ρ) (next : σ → σ × Option ρ) : σ × Option ρ :=
-  match first with | (s', none) => next s' | r => r
+@[inline] def srvEmitSeq {σ ρ : Type} (first : σ × List WsEmit × Option ρ) (next : σ → List WsEmit → σ × List WsEmit × Option ρ) : σ × List WsEmit × Option ρ := match first with | (s', es, none) => next s' es | r => r
+@[inline] def srvSeq {σ ρ : Type} (first : σ × Option ρ) (next : σ → σ × Option ρ) : σ × Option ρ := match first with | (s', none) => next s' | r => r
 @[inline] def srvFinishEmit {E σ α : Type} [SrvErr E] (s₀ : σ) (res : σ × List WsEmit × Option (Except E α)) : σ × (Except E α × List WsEmit) :=
-  match res with
-  | (s', es, some (.ok v)) => (s', .ok v, es) | (_, _, some (.error e)) => (s₀, .error e, [])
-  | (_, _, none) => (s₀, .error (SrvErr.ofApi (ApiError.internal "unreachable missing return")), [])
-@[inline] def srvFinish {E σ α : Type} [SrvErr E] (s₀ : σ) (res : σ × Option (Except E α)) : σ × Except E α :=
-  let p := srvFinishEmit s₀ (res.1, [], res.2); (p.1, p.2.1)
+  match res with | (s', es, some (.ok v)) => (s', .ok v, es) | (_, _, some (.error e)) => (s₀, .error e, []) | (_, _, none) => (s₀, .error (SrvErr.ofApi (ApiError.internal "unreachable missing return")), [])
+@[inline] def srvFinish {E σ α : Type} [SrvErr E] (s₀ : σ) (res : σ × Option (Except E α)) : σ × Except E α := let p := srvFinishEmit s₀ (res.1, [], res.2); (p.1, p.2.1)
 @[inline] def srvAtomicCommitEmit {E σ α : Type} (s₀ : σ) (res : σ × List WsEmit × Option (Except E α)) : σ × (Option (Except E α) × List WsEmit) :=
   match res with | (s', es, none) => (s', none, es) | (s', es, some (.ok v)) => (s', some (.ok v), es) | (_, _, some (.error e)) => (s₀, some (.error e), [])
-@[inline] def srvAtomicCommit {E σ α : Type} (s₀ : σ) (res : σ × Option (Except E α)) : σ × Option (Except E α) :=
-  let p := srvAtomicCommitEmit s₀ (res.1, [], res.2); (p.1, p.2.1)
-
-@[inline, specialize] def srvSeqM {m : Type → Type} [Monad m] {ρ : Type} (first : m (Option ρ)) (next : Unit → m (Option ρ)) : m (Option ρ) := do
-  match ← first with | some r => return some r | none => next ()
-@[inline, specialize] def srvFinishM {E : Type} [SrvErr E] {m : Type → Type} [Monad m] {α : Type} (res : m (Option (Except E α))) : m (Except E α) := do
-  match ← res with | some r => return r | none => return .error (SrvErr.ofApi (ApiError.internal "unreachable missing return"))
-@[noinline] def srvMapOk {m : Type → Type} [Monad m] {E α β : Type} (act : m (Except E α)) (f : α → β) : m (Except E β) :=
-  act >>= fun r => pure (r.map f)
-@[noinline] def srvMapWire {m : Type → Type} [Monad m] {D α β : Type} (act : m (Except (SrvFailure D) α)) (f : Except (RpcDomainError D) α → β) : m (Except ApiError β) :=
-  act >>= fun r => pure ((SrvFailure.toWire r).map f)
+@[inline] def srvAtomicCommit {E σ α : Type} (s₀ : σ) (res : σ × Option (Except E α)) : σ × Option (Except E α) := let p := srvAtomicCommitEmit s₀ (res.1, [], res.2); (p.1, p.2.1)
+@[inline, specialize] def srvSeqM {m : Type → Type} [Monad m] {ρ : Type} (first : m (Option ρ)) (next : Unit → m (Option ρ)) : m (Option ρ) := do match ← first with | some r => return some r | none => next ()
+@[inline, specialize] def srvFinishM {E : Type} [SrvErr E] {m : Type → Type} [Monad m] {α : Type} (res : m (Option (Except E α))) : m (Except E α) := do match ← res with | some r => return r | none => return .error (SrvErr.ofApi (ApiError.internal "unreachable missing return"))
+@[inline, specialize] def srvMapOk {m : Type → Type} [Monad m] {E α β : Type} (act : m (Except E α)) (f : α → β) : m (Except E β) := act >>= fun r => pure (r.map f)
+@[inline, specialize] def srvMapWire {m : Type → Type} [Monad m] {D α β : Type} (act : m (Except (SrvFailure D) α)) (f : Except (RpcDomainError D) α → β) : m (Except ApiError β) := act >>= fun r => pure ((SrvFailure.toWire r).map f)
 
 section StructuralProgLemmas
 variable {σ σS E α β γ ρ : Type} {Inv : σ → Prop} {A : Prop} {Step : σ → σ → Prop} {EffOk : ServerEffect → Prop}
-
-theorem progEffSpec_srvFinishM [SrvErr E] {Post : Except E α → Prop} {res : ThreadProg σ (Option (Except E α))}
-    (hRes : ProgEffSpec Inv A Step EffOk (fun o => match o with | some r => Post r | none => Post (.error (SrvErr.ofApi (ApiError.internal "unreachable missing return")))) res) :
-    ProgEffSpec Inv A Step EffOk Post (srvFinishM (E := E) (m := ThreadProg σ) res) :=
-  hRes.bind fun | some r, hr => .pure r hr | none, hn => .pure _ hn
-
-theorem progEffSpec_srvFinishM_bind [SrvErr E] {Post : β → Prop} {res : ThreadProg σ (Option (Except E α))} {k : Except E α → ThreadProg σ β}
-    (hRes : ProgEffSpec Inv A Step EffOk (fun o => match o with
-      | some r => ProgEffSpec Inv A Step EffOk Post (k r) | none => ProgEffSpec Inv A Step EffOk Post (k (.error (SrvErr.ofApi (ApiError.internal "unreachable missing return"))))) res) :
-    ProgEffSpec Inv A Step EffOk Post (srvFinishM (E := E) (m := ThreadProg σ) res >>= k) :=
-  (progEffSpec_srvFinishM (Post := fun r => ProgEffSpec Inv A Step EffOk Post (k r)) hRes).bind fun _ h => h
-
-theorem progEffSpec_srvFinishM_triv [SrvErr E] {res : ThreadProg σ (Option (Except E α))}
-    (hRes : ProgEffSpec Inv A Step EffOk (fun _ => True) res) : ProgEffSpec Inv A Step EffOk (fun _ => True) (srvFinishM (E := E) (m := ThreadProg σ) res) :=
-  hRes.bind fun | some r, _ => .pure r trivial | none, _ => .pure _ trivial
-
-theorem noAtomic_srvFinishM [SrvErr E] {res : ThreadProg σ (Option (Except E α))} (h : NoAtomic res) :
-    NoAtomic (srvFinishM (E := E) (m := ThreadProg σ) res) := progEffSpec_srvFinishM_triv h
-
-theorem progEffSpec_srvSeqM {Post : Option ρ → Prop} {first : ThreadProg σ (Option ρ)} {next : Unit → ThreadProg σ (Option ρ)}
-    (hNext : ProgEffSpec Inv A Step EffOk Post (next ())) (hFirst : ProgEffSpec Inv A Step EffOk (fun o => match o with | some r => Post (some r) | none => True) first) :
-    ProgEffSpec Inv A Step EffOk Post (srvSeqM (m := ThreadProg σ) first next) :=
-  hFirst.bind fun | some r, hr => .pure (some r) hr | none, _ => hNext
-
-theorem progEffSpec_srvSeqM_bind {Post : β → Prop} {first : ThreadProg σ (Option ρ)} {next : Unit → ThreadProg σ (Option ρ)} {k : Option ρ → ThreadProg σ β}
-    (hNext : ProgEffSpec Inv A Step EffOk Post (next () >>= k)) (hFirst : ProgEffSpec Inv A Step EffOk (fun o => match o with | some r => ProgEffSpec Inv A Step EffOk Post (k (some r)) | none => True) first) :
-    ProgEffSpec Inv A Step EffOk Post (srvSeqM (m := ThreadProg σ) first next >>= k) := by
-  change ProgEffSpec Inv A Step EffOk Post ((first >>= fun | some r => pure (some r) | none => next ()) >>= k)
-  rw [threadProg_bind_assoc]; exact hFirst.bind fun | some r, hr => hr | none, _ => hNext
-
-theorem progEffSpec_srvSeqM_triv {first : ThreadProg σ (Option ρ)} {next : Unit → ThreadProg σ (Option ρ)}
-    (hNext : ProgEffSpec Inv A Step EffOk (fun _ => True) (next ())) (hFirst : ProgEffSpec Inv A Step EffOk (fun _ => True) first) :
-    ProgEffSpec Inv A Step EffOk (fun _ => True) (srvSeqM (m := ThreadProg σ) first next) :=
-  hFirst.bind fun | some r, _ => .pure (some r) trivial | none, _ => hNext
-
-theorem noAtomic_srvSeqM {first : ThreadProg σ (Option ρ)} {next : Unit → ThreadProg σ (Option ρ)}
-    (hFirst : NoAtomic first) (hNext : NoAtomic (next ())) : NoAtomic (srvSeqM (m := ThreadProg σ) first next) :=
-  progEffSpec_srvSeqM_triv hNext hFirst
+theorem progEffSpec_srvFinishM [SrvErr E] {Post : Except E α → Prop} {res : ThreadProg σ (Option (Except E α))} (hRes : ProgEffSpec Inv A Step EffOk (fun | some r => Post r | none => Post (.error (SrvErr.ofApi (ApiError.internal "unreachable missing return")))) res) : ProgEffSpec Inv A Step EffOk Post (srvFinishM (E := E) (m := ThreadProg σ) res) := hRes.bind fun | some r, hr => .pure r hr | none, hn => .pure _ hn
+theorem progEffSpec_srvFinishM_bind [SrvErr E] {Post : β → Prop} {res : ThreadProg σ (Option (Except E α))} {k : Except E α → ThreadProg σ β} (hRes : ProgEffSpec Inv A Step EffOk (fun | some r => ProgEffSpec Inv A Step EffOk Post (k r) | none => ProgEffSpec Inv A Step EffOk Post (k (.error (SrvErr.ofApi (ApiError.internal "unreachable missing return"))))) res) : ProgEffSpec Inv A Step EffOk Post (srvFinishM (E := E) (m := ThreadProg σ) res >>= k) := (progEffSpec_srvFinishM (Post := fun r => ProgEffSpec Inv A Step EffOk Post (k r)) hRes).bind fun _ h => h
+theorem progEffSpec_srvFinishM_triv [SrvErr E] {res : ThreadProg σ (Option (Except E α))} (hRes : ProgEffSpec Inv A Step EffOk (fun _ => True) res) : ProgEffSpec Inv A Step EffOk (fun _ => True) (srvFinishM (E := E) (m := ThreadProg σ) res) := hRes.bind fun | some r, _ => .pure r trivial | none, _ => .pure _ trivial
+theorem noAtomic_srvFinishM [SrvErr E] {res : ThreadProg σ (Option (Except E α))} (h : NoAtomic res) : NoAtomic (srvFinishM (E := E) (m := ThreadProg σ) res) := progEffSpec_srvFinishM_triv h
+theorem progEffSpec_srvSeqM {Post : Option ρ → Prop} {first : ThreadProg σ (Option ρ)} {next : Unit → ThreadProg σ (Option ρ)} (hNext : ProgEffSpec Inv A Step EffOk Post (next ())) (hFirst : ProgEffSpec Inv A Step EffOk (fun | some r => Post (some r) | none => True) first) : ProgEffSpec Inv A Step EffOk Post (srvSeqM (m := ThreadProg σ) first next) := hFirst.bind fun | some r, hr => .pure (some r) hr | none, _ => hNext
+theorem progEffSpec_srvSeqM_bind {Post : β → Prop} {first : ThreadProg σ (Option ρ)} {next : Unit → ThreadProg σ (Option ρ)} {k : Option ρ → ThreadProg σ β} (hNext : ProgEffSpec Inv A Step EffOk Post (next () >>= k)) (hFirst : ProgEffSpec Inv A Step EffOk (fun | some r => ProgEffSpec Inv A Step EffOk Post (k (some r)) | none => True) first) : ProgEffSpec Inv A Step EffOk Post (srvSeqM (m := ThreadProg σ) first next >>= k) := by
+  change ProgEffSpec Inv A Step EffOk Post ((first >>= fun | some r => pure (some r) | none => next ()) >>= k); rw [threadProg_bind_assoc]; exact hFirst.bind fun | some r, hr => hr | none, _ => hNext
+theorem progEffSpec_srvSeqM_triv {first : ThreadProg σ (Option ρ)} {next : Unit → ThreadProg σ (Option ρ)} (hNext : ProgEffSpec Inv A Step EffOk (fun _ => True) (next ())) (hFirst : ProgEffSpec Inv A Step EffOk (fun _ => True) first) : ProgEffSpec Inv A Step EffOk (fun _ => True) (srvSeqM (m := ThreadProg σ) first next) := hFirst.bind fun | some r, _ => .pure (some r) trivial | none, _ => hNext
+theorem noAtomic_srvSeqM {first : ThreadProg σ (Option ρ)} {next : Unit → ThreadProg σ (Option ρ)} (hFirst : NoAtomic first) (hNext : NoAtomic (next ())) : NoAtomic (srvSeqM (m := ThreadProg σ) first next) := progEffSpec_srvSeqM_triv hNext hFirst
 
 def srvForFoldM {m : Type → Type} [Monad m] (xs : List α) (st : σS) (body : σS → α → m (Qed.QedLoopStep σS ρ)) : m (σS × Option ρ) :=
-  match xs with
-  | [] => pure (st, none)
-  | x :: rest => body st x >>= fun | .next st' => srvForFoldM rest st' body | .breakLoop st' => pure (st', none) | .ret st' r => pure (st', some r)
-
+  match xs with | [] => pure (st, none) | x :: rest => body st x >>= fun | .next st' => srvForFoldM rest st' body | .breakLoop st' => pure (st', none) | .ret st' r => pure (st', some r)
 def srvForRangeAuxM {m : Type → Type} [Monad m] (cur step : Nat) : Nat → σS → (σS → Nat → m (Qed.QedLoopStep σS ρ)) → m (σS × Option ρ)
-  | 0, st, _ => pure (st, none)
-  | k + 1, st, body => body st cur >>= fun | .next st' => srvForRangeAuxM (cur + step) step k st' body | .breakLoop st' => pure (st', none) | .ret st' r => pure (st', some r)
-
-def srvForRangeM {m : Type → Type} [Monad m] (r : Qed.QedRange) (st : σS) (body : σS → Nat → m (Qed.QedLoopStep σS ρ)) : m (σS × Option ρ) :=
-  srvForRangeAuxM r.start r.step r.count st body
-
-theorem srvForRangeAuxM_eq_srvForFoldM {m : Type → Type} [Monad m] (step : Nat) (body : σS → Nat → m (Qed.QedLoopStep σS ρ)) :
-    ∀ (k cur : Nat) (st : σS), srvForRangeAuxM cur step k st body = srvForFoldM (Qed.QedRange.toListAux cur step k) st body
-  | 0, _, _ => rfl
-  | k + 1, cur, st => by
-      simp only [srvForRangeAuxM, Qed.QedRange.toListAux, srvForFoldM]; congr 1; funext res
-      cases res with | next st' => exact srvForRangeAuxM_eq_srvForFoldM step body k (cur + step) st' | breakLoop _ | ret _ _ => rfl
-
-theorem srvForRangeM_eq_srvForFoldM {m : Type → Type} [Monad m] (r : Qed.QedRange) (st : σS) (body : σS → Nat → m (Qed.QedLoopStep σS ρ)) :
-    srvForRangeM r st body = srvForFoldM r.toList st body := srvForRangeAuxM_eq_srvForFoldM r.step body r.count r.start st
-
-theorem progEffSpec_srvForFoldM {Post : σS × Option ρ → Prop} (body : σS → α → ThreadProg σ (Qed.QedLoopStep σS ρ))
-    (hDone : ∀ st, Post (st, none)) (xs : List α) (st : σS)
-    (hb : ∀ st' x, x ∈ xs → ProgEffSpec Inv A Step EffOk (fun r => match r with | .next _ | .breakLoop _ => True | .ret s' v => Post (s', some v)) (body st' x)) :
-    ProgEffSpec Inv A Step EffOk Post (srvForFoldM xs st body) := by
-  induction xs generalizing st with
-  | nil => exact .pure (st, none) (hDone st)
-  | cons x rest ih => exact (hb st x (List.mem_cons_self ..)).bind fun
-      | .next st', _ => ih st' (fun s' y hy => hb s' y (List.mem_cons_of_mem x hy))
-      | .breakLoop st', _ => .pure (st', none) (hDone st') | .ret st' v, hv => .pure (st', some v) hv
-
-theorem progEffSpec_srvForFoldM_bind {Post : γ → Prop} (xs : List α) (st : σS) (body : σS → α → ThreadProg σ (Qed.QedLoopStep σS ρ))
-    {k : σS × Option ρ → ThreadProg σ γ} (hDone : ∀ st', ProgEffSpec Inv A Step EffOk Post (k (st', none)))
-    (hb : ∀ st' x, x ∈ xs → ProgEffSpec Inv A Step EffOk (fun r => match r with | .next _ | .breakLoop _ => True | .ret s' v => ProgEffSpec Inv A Step EffOk Post (k (s', some v))) (body st' x)) :
-    ProgEffSpec Inv A Step EffOk Post (srvForFoldM xs st body >>= k) :=
-  (progEffSpec_srvForFoldM body (Post := fun p => ProgEffSpec Inv A Step EffOk Post (k p)) hDone xs st hb).bind fun _ h => h
-
-theorem progEffSpec_srvForRangeM {Post : σS × Option ρ → Prop} (body : σS → Nat → ThreadProg σ (Qed.QedLoopStep σS ρ))
-    (hDone : ∀ st, Post (st, none)) (r : Qed.QedRange) (st : σS)
-    (hb : ∀ st' i, r.start ≤ i → i < r.stop → ProgEffSpec Inv A Step EffOk (fun res => match res with | .next _ | .breakLoop _ => True | .ret s' v => Post (s', some v)) (body st' i)) :
-    ProgEffSpec Inv A Step EffOk Post (srvForRangeM r st body) := by
-  rw [srvForRangeM_eq_srvForFoldM]; exact progEffSpec_srvForFoldM body hDone r.toList st fun st' i hi => let b := r.mem_toList_bounds hi; hb st' i b.1 b.2
-
-theorem progEffSpec_srvForRangeM_bind {Post : γ → Prop} (r : Qed.QedRange) (st : σS) (body : σS → Nat → ThreadProg σ (Qed.QedLoopStep σS ρ))
-    {k : σS × Option ρ → ThreadProg σ γ} (hDone : ∀ st', ProgEffSpec Inv A Step EffOk Post (k (st', none)))
-    (hb : ∀ st' i, r.start ≤ i → i < r.stop → ProgEffSpec Inv A Step EffOk (fun res => match res with | .next _ | .breakLoop _ => True | .ret s' v => ProgEffSpec Inv A Step EffOk Post (k (s', some v))) (body st' i)) :
-    ProgEffSpec Inv A Step EffOk Post (srvForRangeM r st body >>= k) := by
-  rw [srvForRangeM_eq_srvForFoldM]; exact progEffSpec_srvForFoldM_bind r.toList st body hDone fun st' i hi => let b := r.mem_toList_bounds hi; hb st' i b.1 b.2
-
-theorem noAtomic_srvForFoldM (body : σS → α → ThreadProg σ (Qed.QedLoopStep σS ρ)) (hb : ∀ s x, NoAtomic (body s x)) (xs : List α) (st : σS) :
-    NoAtomic (srvForFoldM xs st body) :=
-  progEffSpec_srvForFoldM body (fun _ => trivial) xs st fun s x _ => (hb s x).mono id (fun _ h => h) (fun _ _ _ _ h => h) fun | .next _, _ | .breakLoop _, _ | .ret _ _, _ => trivial
-instance (xs : List α) (st : σS) (body : σS → α → ThreadProg σ (Qed.QedLoopStep σS ρ)) [hb : ∀ s x, SafeIO (body s x)] : SafeIO (srvForFoldM xs st body) :=
-  ⟨noAtomic_srvForFoldM body (fun s x => (hb s x).noAtomic) xs st⟩
-
-theorem noAtomic_srvForRangeM (r : Qed.QedRange) (st : σS) (body : σS → Nat → ThreadProg σ (Qed.QedLoopStep σS ρ)) (hb : ∀ s i, NoAtomic (body s i)) :
-    NoAtomic (srvForRangeM r st body) := by rw [srvForRangeM_eq_srvForFoldM]; exact noAtomic_srvForFoldM body hb r.toList st
-instance (r : Qed.QedRange) (st : σS) (body : σS → Nat → ThreadProg σ (Qed.QedLoopStep σS ρ)) [hb : ∀ s i, SafeIO (body s i)] : SafeIO (srvForRangeM r st body) :=
-  ⟨noAtomic_srvForRangeM r st body (fun s i => (hb s i).noAtomic)⟩
+  | 0, st, _ => pure (st, none) | k + 1, st, body => body st cur >>= fun | .next st' => srvForRangeAuxM (cur + step) step k st' body | .breakLoop st' => pure (st', none) | .ret st' r => pure (st', some r)
+def srvForRangeM {m : Type → Type} [Monad m] (r : Qed.QedRange) (st : σS) (body : σS → Nat → m (Qed.QedLoopStep σS ρ)) : m (σS × Option ρ) := srvForRangeAuxM r.start r.step r.count st body
+theorem srvForRangeAuxM_eq_srvForFoldM {m : Type → Type} [Monad m] (step : Nat) (body : σS → Nat → m (Qed.QedLoopStep σS ρ)) : ∀ (k cur : Nat) (st : σS), srvForRangeAuxM cur step k st body = srvForFoldM (Qed.QedRange.toListAux cur step k) st body
+  | 0, _, _ => rfl | k + 1, cur, st => by simp only [srvForRangeAuxM, Qed.QedRange.toListAux, srvForFoldM]; congr 1; funext res; cases res with | next st' => exact srvForRangeAuxM_eq_srvForFoldM step body k (cur + step) st' | breakLoop _ | ret _ _ => rfl
+theorem srvForRangeM_eq_srvForFoldM {m : Type → Type} [Monad m] (r : Qed.QedRange) (st : σS) (body : σS → Nat → m (Qed.QedLoopStep σS ρ)) : srvForRangeM r st body = srvForFoldM r.toList st body := srvForRangeAuxM_eq_srvForFoldM r.step body r.count r.start st
+theorem progEffSpec_srvForFoldM {Post : σS × Option ρ → Prop} (body : σS → α → ThreadProg σ (Qed.QedLoopStep σS ρ)) (hDone : ∀ st, Post (st, none)) (xs : List α) (st : σS) (hb : ∀ st' x, x ∈ xs → ProgEffSpec Inv A Step EffOk (fun | .next _ | .breakLoop _ => True | .ret s' v => Post (s', some v)) (body st' x)) : ProgEffSpec Inv A Step EffOk Post (srvForFoldM xs st body) := by
+  induction xs generalizing st with | nil => exact .pure (st, none) (hDone st) | cons x rest ih => exact (hb st x (List.mem_cons_self ..)).bind fun | .next st', _ => ih st' (fun s' y hy => hb s' y (List.mem_cons_of_mem x hy)) | .breakLoop st', _ => .pure (st', none) (hDone st') | .ret st' v, hv => .pure (st', some v) hv
+theorem progEffSpec_srvForFoldM_bind {Post : γ → Prop} (xs : List α) (st : σS) (body : σS → α → ThreadProg σ (Qed.QedLoopStep σS ρ)) {k : σS × Option ρ → ThreadProg σ γ} (hDone : ∀ st', ProgEffSpec Inv A Step EffOk Post (k (st', none))) (hb : ∀ st' x, x ∈ xs → ProgEffSpec Inv A Step EffOk (fun | .next _ | .breakLoop _ => True | .ret s' v => ProgEffSpec Inv A Step EffOk Post (k (s', some v))) (body st' x)) : ProgEffSpec Inv A Step EffOk Post (srvForFoldM xs st body >>= k) := (progEffSpec_srvForFoldM body (Post := fun p => ProgEffSpec Inv A Step EffOk Post (k p)) hDone xs st hb).bind fun _ h => h
+theorem progEffSpec_srvForRangeM {Post : σS × Option ρ → Prop} (body : σS → Nat → ThreadProg σ (Qed.QedLoopStep σS ρ)) (hDone : ∀ st, Post (st, none)) (r : Qed.QedRange) (st : σS) (hb : ∀ st' i, r.start ≤ i → i < r.stop → ProgEffSpec Inv A Step EffOk (fun | .next _ | .breakLoop _ => True | .ret s' v => Post (s', some v)) (body st' i)) : ProgEffSpec Inv A Step EffOk Post (srvForRangeM r st body) := by rw [srvForRangeM_eq_srvForFoldM]; exact progEffSpec_srvForFoldM body hDone r.toList st fun st' i hi => let b := r.mem_toList_bounds hi; hb st' i b.1 b.2
+theorem progEffSpec_srvForRangeM_bind {Post : γ → Prop} (r : Qed.QedRange) (st : σS) (body : σS → Nat → ThreadProg σ (Qed.QedLoopStep σS ρ)) {k : σS × Option ρ → ThreadProg σ γ} (hDone : ∀ st', ProgEffSpec Inv A Step EffOk Post (k (st', none))) (hb : ∀ st' i, r.start ≤ i → i < r.stop → ProgEffSpec Inv A Step EffOk (fun | .next _ | .breakLoop _ => True | .ret s' v => ProgEffSpec Inv A Step EffOk Post (k (s', some v))) (body st' i)) : ProgEffSpec Inv A Step EffOk Post (srvForRangeM r st body >>= k) := by rw [srvForRangeM_eq_srvForFoldM]; exact progEffSpec_srvForFoldM_bind r.toList st body hDone fun st' i hi => let b := r.mem_toList_bounds hi; hb st' i b.1 b.2
+theorem noAtomic_srvForFoldM (body : σS → α → ThreadProg σ (Qed.QedLoopStep σS ρ)) (hb : ∀ s x, NoAtomic (body s x)) (xs : List α) (st : σS) : NoAtomic (srvForFoldM xs st body) :=
+  progEffSpec_srvForFoldM body (fun _ => trivial) xs st fun s x _ => ProgEffSpec.mono (hb s x) id (fun _ h => h) (fun _ _ _ _ h => h) (fun _ h => h) fun | .next _, _ | .breakLoop _, _ | .ret _ _, _ => trivial
+instance (xs : List α) (st : σS) (body : σS → α → ThreadProg σ (Qed.QedLoopStep σS ρ)) [hb : ∀ s x, SafeIO (body s x)] : SafeIO (srvForFoldM xs st body) := ⟨noAtomic_srvForFoldM body (fun s x => (hb s x).noAtomic) xs st⟩
+theorem noAtomic_srvForRangeM (r : Qed.QedRange) (st : σS) (body : σS → Nat → ThreadProg σ (Qed.QedLoopStep σS ρ)) (hb : ∀ s i, NoAtomic (body s i)) : NoAtomic (srvForRangeM r st body) := by rw [srvForRangeM_eq_srvForFoldM]; exact noAtomic_srvForFoldM body hb r.toList st
+instance (r : Qed.QedRange) (st : σS) (body : σS → Nat → ThreadProg σ (Qed.QedLoopStep σS ρ)) [hb : ∀ s i, SafeIO (body s i)] : SafeIO (srvForRangeM r st body) := ⟨noAtomic_srvForRangeM r st body (fun s i => (hb s i).noAtomic)⟩
 
 @[noinline, nospecialize] def dbRunTx [SrvErr E] {m : Type → Type} [Monad m] [MonadServer m] (cfg : Db.DbConfig) (body : UInt64 → m (Option (Except E α))) (auth : AuthToken := AuthToken.anonymous) : m (Option (Except E α)) := do
   match ← MonadServer.dbTxBegin cfg auth with
   | .error e => return some (.error (SrvErr.ofApi e))
-  | .ok txId =>
-      match ← body txId with
+  | .ok txId => match ← body txId with
       | some (.error e) => MonadServer.dbTxRollback cfg txId; return some (.error e)
-      | res => match ← MonadServer.dbTxCommit cfg txId with
-          | .ok () => return res | .error e => MonadServer.dbTxRollback cfg txId; return some (.error (SrvErr.ofApi e))
-
-theorem progEffSpec_dbRunTx [SrvErr E] {Post : Option (Except E α) → Prop} (cfg : Db.DbConfig) (body : UInt64 → ThreadProg σ (Option (Except E α)))
-    (auth : AuthToken)
-    (hBegin : EffOk (.dbTxBegin cfg auth)) (hCommit : ∀ tid, EffOk (.dbTxCommit cfg tid)) (hRollback : ∀ tid, EffOk (.dbTxRollback cfg tid))
-    (hErr : ∀ e : ApiError, Post (some (.error (SrvErr.ofApi e)))) (hBody : ∀ txId, ProgEffSpec Inv A Step EffOk Post (body txId)) :
-    ProgEffSpec Inv A Step EffOk Post (dbRunTx (E := E) (m := ThreadProg σ) cfg body auth) :=
-  .io (.dbTxBegin cfg auth) _ hBegin fun
-    | .error e => .pure _ (hErr e)
-    | .ok tid => (hBody tid).bind fun
-        | some (.error _), he => .io (.dbTxRollback cfg tid) _ (hRollback tid) fun _ => .pure _ he
-        | some (.ok _), hr | none, hr => .io (.dbTxCommit cfg tid) _ (hCommit tid) fun
-            | .ok () => .pure _ hr | .error e => .io (.dbTxRollback cfg tid) _ (hRollback tid) fun _ => .pure _ (hErr e)
-
-theorem noAtomic_dbRunTx [SrvErr E] (cfg : Db.DbConfig) (body : UInt64 → ThreadProg σ (Option (Except E α))) (auth : AuthToken) (hBody : ∀ txId, NoAtomic (body txId)) :
-    NoAtomic (dbRunTx (E := E) (m := ThreadProg σ) cfg body auth) :=
-  progEffSpec_dbRunTx cfg body auth trivial (fun _ => trivial) (fun _ => trivial) (fun _ => trivial) hBody
-
-theorem progEffSpec_dbRunTx_bind [SrvErr E] {Post : β → Prop} (cfg : Db.DbConfig) (body : UInt64 → ThreadProg σ (Option (Except E α)))
-    (auth : AuthToken)
-    {k : Option (Except E α) → ThreadProg σ β} (hBegin : EffOk (.dbTxBegin cfg auth)) (hCommit : ∀ tid, EffOk (.dbTxCommit cfg tid))
-    (hRollback : ∀ tid, EffOk (.dbTxRollback cfg tid)) (hErr : ∀ e : ApiError, ProgEffSpec Inv A Step EffOk Post (k (some (.error (SrvErr.ofApi e)))))
-    (hNone : ProgEffSpec Inv A Step EffOk Post (k none)) (hBody : ∀ txId, ProgEffSpec Inv A Step EffOk (fun o => match o with | some r => ProgEffSpec Inv A Step EffOk Post (k (some r)) | none => True) (body txId)) :
-    ProgEffSpec Inv A Step EffOk Post (dbRunTx (E := E) (m := ThreadProg σ) cfg body auth >>= k) :=
-  (progEffSpec_dbRunTx cfg body auth hBegin hCommit hRollback hErr fun tid =>
-    (hBody tid).mono id (fun _ h => h) (fun _ _ _ _ h => h) (fun _ h => h) fun | some _, hr => hr | none, _ => hNone).bind fun _ h => h
-
+      | res => match ← MonadServer.dbTxCommit cfg txId with | .ok () => return res | .error e => MonadServer.dbTxRollback cfg txId; return some (.error (SrvErr.ofApi e))
+theorem progEffSpec_dbRunTx [SrvErr E] {Post : Option (Except E α) → Prop} (cfg : Db.DbConfig) (body : UInt64 → ThreadProg σ (Option (Except E α))) (auth : AuthToken) (hBegin : EffOk (.dbTxBegin cfg auth)) (hCommit : ∀ tid, EffOk (.dbTxCommit cfg tid)) (hRollback : ∀ tid, EffOk (.dbTxRollback cfg tid)) (hErr : ∀ e : ApiError, Post (some (.error (SrvErr.ofApi e)))) (hBody : ∀ txId, ProgEffSpec Inv A Step EffOk Post (body txId)) : ProgEffSpec Inv A Step EffOk Post (dbRunTx (E := E) (m := ThreadProg σ) cfg body auth) :=
+  .io (.dbTxBegin cfg auth) _ hBegin fun | .error e => .pure _ (hErr e) | .ok tid => (hBody tid).bind fun | some (.error _), he => .io (.dbTxRollback cfg tid) _ (hRollback tid) fun _ => .pure _ he | some (.ok _), hr | none, hr => .io (.dbTxCommit cfg tid) _ (hCommit tid) fun | .ok () => .pure _ hr | .error e => .io (.dbTxRollback cfg tid) _ (hRollback tid) fun _ => .pure _ (hErr e)
+theorem noAtomic_dbRunTx [SrvErr E] (cfg : Db.DbConfig) (body : UInt64 → ThreadProg σ (Option (Except E α))) (auth : AuthToken) (hBody : ∀ txId, NoAtomic (body txId)) : NoAtomic (dbRunTx (E := E) (m := ThreadProg σ) cfg body auth) := progEffSpec_dbRunTx cfg body auth trivial (fun _ => trivial) (fun _ => trivial) (fun _ => trivial) hBody
+theorem progEffSpec_dbRunTx_bind [SrvErr E] {Post : β → Prop} (cfg : Db.DbConfig) (body : UInt64 → ThreadProg σ (Option (Except E α))) (auth : AuthToken) {k : Option (Except E α) → ThreadProg σ β} (hBegin : EffOk (.dbTxBegin cfg auth)) (hCommit : ∀ tid, EffOk (.dbTxCommit cfg tid)) (hRollback : ∀ tid, EffOk (.dbTxRollback cfg tid)) (hErr : ∀ e : ApiError, ProgEffSpec Inv A Step EffOk Post (k (some (.error (SrvErr.ofApi e))))) (hNone : ProgEffSpec Inv A Step EffOk Post (k none)) (hBody : ∀ txId, ProgEffSpec Inv A Step EffOk (fun | some r => ProgEffSpec Inv A Step EffOk Post (k (some r)) | none => True) (body txId)) : ProgEffSpec Inv A Step EffOk Post (dbRunTx (E := E) (m := ThreadProg σ) cfg body auth >>= k) :=
+  (progEffSpec_dbRunTx cfg body auth hBegin hCommit hRollback hErr fun tid => (hBody tid).mono id (fun _ h => h) (fun _ _ _ _ h => h) (fun _ h => h) fun | some _, hr => hr | none, _ => hNone).bind fun _ h => h
 end StructuralProgLemmas
 
 @[reducible, inline] def srvGetAt {α : Type} (xs : Array α) (i : Nat) (h : i < xs.size) : α := xs[i]'h
@@ -1357,11 +1027,7 @@ namespace Qed
 
 /-- Redacted secret string wrapper. Intentionally omits `ToJson`, `ToProto`, `ToSql`, and `ToQueryVal`
     instances so secrets cannot accidentally leak into wire responses, SQL queries, or logs. -/
-structure Secret where
-  private mk ::
-  private raw : String
-deriving DecidableEq
-
+structure Secret where private mk :: private raw : String deriving DecidableEq
 namespace Secret
 @[inline] def ofString (s : String) : Secret := ⟨s⟩
 @[inline] def expose (s : Secret) : String := s.raw
@@ -1371,8 +1037,7 @@ instance : ToString Secret := ⟨fun _ => "<redacted>"⟩
 instance : Repr Secret := ⟨fun _ _ => "<redacted>"⟩
 end Secret
 
-class ToBytes (α : Type) where
-  toBytes : α → ByteArray
+class ToBytes (α : Type) where toBytes : α → ByteArray
 @[inline] instance : ToBytes ByteArray := ⟨id⟩
 @[inline] instance : ToBytes String := ⟨String.toUTF8⟩
 @[inline] instance : ToBytes Secret := ⟨Secret.toUTF8⟩
@@ -1388,74 +1053,49 @@ end Crypto
 section SafeIntrinsics
 open Qed.Server
 variable {σ : Type} {m : Type → Type}
-
 namespace Time
 def nowMs [Monad m] [MonadServer m] : m Nat := MonadServer.nowMs >>= fun ms => Pure.pure ms.toNat
 def nowSec [Monad m] [MonadServer m] : m Nat := MonadServer.nowMs >>= fun ms => Pure.pure (ms.toNat / 1000)
-def sleepMs [MonadServer m] (ms : Nat) : m Unit := MonadServer.sleep ms
-def sleepSec [MonadServer m] (sec : Nat) : m Unit := MonadServer.sleep (sec * 1000)
+@[reducible] def sleepMs [MonadServer m] (ms : Nat) : m Unit := MonadServer.sleep ms
+@[reducible] def sleepSec [MonadServer m] (sec : Nat) : m Unit := MonadServer.sleep (sec * 1000)
 instance : SafeIO (nowMs (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
 instance : SafeIO (nowSec (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
-instance (ms : Nat) : SafeIO (sleepMs (m := ThreadProg σ) ms) := ⟨.io (.sleep _) _ .pure⟩
-instance (sec : Nat) : SafeIO (sleepSec (m := ThreadProg σ) sec) := ⟨.io (.sleep _) _ .pure⟩
 end Time
-
 namespace Proc
-def exec [MonadServer m] (cmd : String) (args : Array String := #[]) (cwd? : Option String := none) (env : List (String × Option String) := []) : m (Except ApiError ProcOutput) := MonadServer.procExec cmd args cwd? env
+@[reducible] def exec [MonadServer m] (cmd : String) (args : Array String := #[]) (cwd? : Option String := none) (env : List (String × Option String) := []) : m (Except ApiError ProcOutput) := MonadServer.procExec cmd args cwd? env
 def execOk [Monad m] [MonadServer m] (cmd : String) (args : Array String := #[]) (cwd? : Option String := none) (env : List (String × Option String) := []) : m (Except ApiError String) :=
-  MonadServer.procExec cmd args cwd? env >>= fun r => Pure.pure <| r.bind fun out =>
-    if out.exitCode == 0 then .ok out.stdout else .error (ApiError.internal s!"`{cmd}` exited with status {out.exitCode}: {out.stderr}")
-instance (cmd : String) (args : Array String) (cwd? : Option String) (env : List (String × Option String)) : SafeIO (exec (m := ThreadProg σ) cmd args cwd? env) := ⟨.io (.procExec _ _ _ _) _ .pure⟩
+  MonadServer.procExec cmd args cwd? env >>= fun r => Pure.pure <| r.bind fun out => if out.exitCode == 0 then .ok out.stdout else .error (ApiError.internal s!"`{cmd}` exited with status {out.exitCode}: {out.stderr}")
 instance (cmd : String) (args : Array String) (cwd? : Option String) (env : List (String × Option String)) : SafeIO (execOk (m := ThreadProg σ) cmd args cwd? env) := ⟨noAtomic_exec_map _ _⟩
 end Proc
-
 namespace Fs
-def readBytes [MonadServer m] (path : String) : m (Except ApiError ByteArray) := MonadServer.fsRead path
+@[reducible] def readBytes [MonadServer m] (path : String) : m (Except ApiError ByteArray) := MonadServer.fsRead path
 def readText [Monad m] [MonadServer m] (path : String) : m (Except ApiError String) :=
   MonadServer.fsRead path >>= fun r => Pure.pure <| r.bind fun bs => (String.fromUTF8? bs).elim (.error (ApiError.internal s!"file `{path}` is not valid UTF-8")) .ok
-def writeBytes [MonadServer m] (path : String) (data : ByteArray) : m (Except ApiError Unit) := MonadServer.fsWrite path data
-def writeText [MonadServer m] (path : String) (text : String) : m (Except ApiError Unit) := MonadServer.fsWrite path text.toUTF8
-def mkdirAll [MonadServer m] (path : String) : m (Except ApiError Unit) := MonadServer.fsMkdirAll path
-def removeAll [MonadServer m] (path : String) : m (Except ApiError Unit) := MonadServer.fsRemoveAll path
-def pathExists [MonadServer m] (path : String) : m Bool := MonadServer.fsExists path
-def mktempDir [MonadServer m] (prefixStr : String := "qed-") : m (Except ApiError String) := MonadServer.fsMktempDir prefixStr
-instance (p : String) : SafeIO (readBytes (m := ThreadProg σ) p) := ⟨.io (.fsRead _) _ .pure⟩
+@[reducible] def writeBytes [MonadServer m] (path : String) (data : ByteArray) : m (Except ApiError Unit) := MonadServer.fsWrite path data
+@[reducible] def writeText [MonadServer m] (path : String) (text : String) : m (Except ApiError Unit) := MonadServer.fsWrite path text.toUTF8
+@[reducible] def mkdirAll [MonadServer m] (path : String) : m (Except ApiError Unit) := MonadServer.fsMkdirAll path
+@[reducible] def removeAll [MonadServer m] (path : String) : m (Except ApiError Unit) := MonadServer.fsRemoveAll path
+@[reducible] def pathExists [MonadServer m] (path : String) : m Bool := MonadServer.fsExists path
+@[reducible] def mktempDir [MonadServer m] (prefixStr : String := "qed-") : m (Except ApiError String) := MonadServer.fsMktempDir prefixStr
 instance (p : String) : SafeIO (readText (m := ThreadProg σ) p) := ⟨noAtomic_exec_map _ _⟩
-instance (p : String) (d : ByteArray) : SafeIO (writeBytes (m := ThreadProg σ) p d) := ⟨.io (.fsWrite _ _) _ .pure⟩
-instance (p s : String) : SafeIO (writeText (m := ThreadProg σ) p s) := ⟨.io (.fsWrite _ _) _ .pure⟩
-instance (p : String) : SafeIO (mkdirAll (m := ThreadProg σ) p) := ⟨.io (.fsMkdirAll _) _ .pure⟩
-instance (p : String) : SafeIO (removeAll (m := ThreadProg σ) p) := ⟨.io (.fsRemoveAll _) _ .pure⟩
-instance (p : String) : SafeIO (pathExists (m := ThreadProg σ) p) := ⟨.io (.fsExists _) _ .pure⟩
-instance (p : String) : SafeIO (mktempDir (m := ThreadProg σ) p) := ⟨.io (.fsMktempDir _) _ .pure⟩
 end Fs
-
 namespace Random
-def hex [MonadServer m] (numBytes : Nat) : m String := MonadServer.randomHex numBytes.toUInt32
-def bytes [MonadServer m] (numBytes : Nat) : m ByteArray := MonadServer.randomBytes numBytes.toUInt32
-def formatUuidV4 (bs : ByteArray) : String :=
-  let raw := ByteArray.mk <| (Array.range 16).map fun i =>
-    let b := if h : i < bs.size then bs[i] else 0
-    if i == 6 then (b &&& 0x0f) ||| 0x40 else if i == 8 then (b &&& 0x3f) ||| 0x80 else b
-  let h := Proto.encodeHex raw; let sl (a b : Nat) := String.Pos.Raw.extract h ⟨a⟩ ⟨b⟩
-  sl 0 8 ++ "-" ++ sl 8 12 ++ "-" ++ sl 12 16 ++ "-" ++ sl 16 20 ++ "-" ++ sl 20 32
+@[reducible] def hex [MonadServer m] (numBytes : Nat) : m String := MonadServer.randomHex numBytes.toUInt32
+@[reducible] def bytes [MonadServer m] (numBytes : Nat) : m ByteArray := MonadServer.randomBytes numBytes.toUInt32
+def formatUuidV4 (bs : ByteArray) : String := (Uuid.fromBytesV4 bs).raw
 def uuid [Monad m] [MonadServer m] : m String := MonadServer.randomBytes 16 >>= fun bs => Pure.pure (formatUuidV4 bs)
-instance (n : Nat) : SafeIO (hex (m := ThreadProg σ) n) := ⟨.io (.randomHex _) _ .pure⟩
-instance (n : Nat) : SafeIO (bytes (m := ThreadProg σ) n) := ⟨.io (.randomBytes _) _ .pure⟩
 instance : SafeIO (uuid (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
 end Random
-
 namespace Timestamp
 def now [Monad m] [MonadServer m] : m Timestamp := MonadServer.nowMs >>= fun ms => Pure.pure (Timestamp.fromEpochMillis (Int.ofNat ms.toNat))
 instance : SafeIO (now (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
 end Timestamp
-
 namespace Uuid
 def v4 [Monad m] [MonadServer m] : m Uuid := MonadServer.randomBytes 16 >>= fun bs => Pure.pure (Uuid.fromBytesV4 bs)
 def v7 [Monad m] [MonadServer m] : m Uuid := MonadServer.nowMs >>= fun ms => MonadServer.randomBytes 10 >>= fun bs => Pure.pure (Uuid.fromTimeAndBytesV7 ms bs)
 instance : SafeIO (v4 (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
 instance : SafeIO (v7 (m := ThreadProg σ)) := ⟨noAtomic_bind (NoAtomic.io .nowMs _ .pure) fun _ => noAtomic_exec_map _ _⟩
 end Uuid
-
 end SafeIntrinsics
 
 end Qed
@@ -1474,15 +1114,6 @@ deriving Inhabited
 
 @[inline] private def isHexSigByte (b : UInt8) : Bool := (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
 @[inline] private def isHexSigRange (s : String) (lo hi : Nat) : Bool := lo < min hi s.utf8ByteSize && allBytesInRange isHexSigByte s lo hi
-
-private def parseNatRange (s : String) (lo hi : Nat) : Option Nat :=
-  let hiCap := min hi s.utf8ByteSize
-  if lo >= hiCap then none
-  else
-    let rec go (i acc : Nat) : Option Nat :=
-      if h : i < hiCap then let b := s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _)); if b >= 48 && b <= 57 then go (i + 1) (acc * 10 + (b - 48).toNat) else none else some acc
-    termination_by min hi s.utf8ByteSize - i
-    go lo 0
 
 private def extractLowerAsciiRange (s : String) (lo hi : Nat) : String :=
   let hiCap := min hi s.utf8ByteSize
@@ -1503,60 +1134,45 @@ private def parseStripePartsLoop (hdr : String) (pos : Nat) (ts? : Option Nat) (
         let (segEnd, nextPos) := match findByteInRange hdr pos n 44 with | some c => (c, c + 1) | none => (n, n + 1)
         let (pLo, pHi) := trimWsRange hdr pos segEnd
         if pLo >= pHi then parseStripePartsLoop hdr nextPos ts? v1s fuel
-        else match findByteInRange hdr pLo pHi 61 with
-          | none => none
-          | some eqPos =>
-              let (kLo, kHi) := trimWsRange hdr pLo eqPos; let (vLo, vHi) := trimWsRange hdr (eqPos + 1) pHi
-              if kHi - kLo == 1 && eqBytesAt hdr kLo "t" then
-                match ts?, parseNatRange hdr vLo vHi with | none, some ts => parseStripePartsLoop hdr nextPos (some ts) v1s fuel | _, _ => none
-              else if kHi - kLo == 2 && eqBytesAt hdr kLo "v1" then
-                if isHexSigRange hdr vLo vHi then parseStripePartsLoop hdr nextPos ts? (extractLowerAsciiRange hdr vLo vHi :: v1s) fuel else none
-              else parseStripePartsLoop hdr nextPos ts? v1s fuel
+        else (findByteInRange hdr pLo pHi 61).bind fun eqPos =>
+          let ((kLo, kHi), (vLo, vHi)) := (trimWsRange hdr pLo eqPos, trimWsRange hdr (eqPos + 1) pHi)
+          if kHi - kLo == 1 && eqBytesAt hdr kLo "t" then
+            match ts?, parseStrictU64Range hdr vLo vHi 18446744073709551615 with | none, some ts => parseStripePartsLoop hdr nextPos (some ts) v1s fuel | _, _ => none
+          else if kHi - kLo == 2 && eqBytesAt hdr kLo "v1" then
+            if isHexSigRange hdr vLo vHi then parseStripePartsLoop hdr nextPos ts? (extractLowerAsciiRange hdr vLo vHi :: v1s) fuel else none
+          else parseStripePartsLoop hdr nextPos ts? v1s fuel
 
 /-- Parses a Stripe `Stripe-Signature` header (`t=<unix_sec>,v1=<hex>,...`) into `(tsSec, v1HexList)`. -/
 def parseStripeSigHdr (hdr : String) : Option (Nat × List String) := parseStripePartsLoop hdr 0 none [] (hdr.utf8ByteSize + 2)
 private def anyConstEqHex (sigs : List String) (expBytes : ByteArray) (acc : Bool := false) : Bool :=
   match sigs with | [] => acc | s :: rest => anyConstEqHex rest expBytes (acc || Qed.Crypto.constEqBytes s.toUTF8 expBytes)
-private def absDiffNat (a b : Nat) : Nat := if a >= b then a - b else b - a
-private def RouteAuthSpec.rawSecret : RouteAuthSpec → String | .hmacSha256 _ _ s | .stripe _ _ s | .headerSecret _ s | .bearerSecret s => s
-
-@[noinline] private def verifyRouteAuthPure (p : Principal) (spec : RouteAuthSpec) (key : String) (ctx : RequestCtx) : Except ApiError { c : RequestCtx // c.principal = p } :=
-  let checkEq (msg got exp : String) : Except ApiError { c : RequestCtx // c.principal = p } :=
-    if Qed.Crypto.constEqBytes got.toUTF8 exp.toUTF8 then .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), rfl⟩ else .error (ApiError.unauthorized msg)
-  match spec with
-  | .headerSecret hdrName _ => (ctx.header hdrName).elim (.error (ApiError.unauthorized "unauthorized")) fun got => checkEq "unauthorized" (trimWs got) key
-  | .bearerSecret _ =>
-      let got? := ctx.bearerToken.orElse fun _ => (ctx.header "authorization").bind fun h =>
-        let (lo, hi) := trimWsRange h 0 h.utf8ByteSize
-        if hi - lo >= 7 && eqCIRange h lo (lo + 7) "bearer " 0 7 then let (tLo, tHi) := trimWsRange h (lo + 7) hi; some (String.Pos.Raw.extract h ⟨tLo⟩ ⟨tHi⟩) else none
-      got?.elim (.error (ApiError.unauthorized "unauthorized")) (checkEq "unauthorized" · key)
-  | .hmacSha256 hdrName sigPfx _ =>
-      (ctx.header hdrName).elim (.error (ApiError.unauthorized "invalid webhook signature")) fun hdr =>
-        let trimmed := trimWs hdr; let pfxLen := sigPfx.utf8ByteSize
-        if !trimmed.startsWith sigPfx || trimmed.utf8ByteSize - pfxLen != 64 || !isHexSigRange trimmed pfxLen trimmed.utf8ByteSize then .error (ApiError.unauthorized "invalid webhook signature")
-        else checkEq "invalid webhook signature" (extractLowerAsciiRange trimmed pfxLen trimmed.utf8ByteSize) (Qed.Crypto.hmacSha256Hex key ctx.body)
-  | .stripe .. => .error (ApiError.unauthorized "invalid Stripe signature")
-
-/-- Constant-time fail-closed cryptographic verifier for HTTP webhook and cron routes. -/
 @[noinline, nospecialize] def verifyRouteAuth {m : Type → Type} [Monad m] [MonadServer m] (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
     m (Except ApiError { c : RequestCtx // c.principal = p }) :=
-  let key := trimWs spec.rawSecret
+  let key := trimWs (match spec with | .hmacSha256 _ _ s | .stripe _ _ s | .headerSecret _ s | .bearerSecret s => s)
+  let checkEq (msg got exp : String) : Except ApiError { c : RequestCtx // c.principal = p } :=
+    if Qed.Crypto.constEqBytes got.toUTF8 exp.toUTF8 then .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), rfl⟩ else .error (ApiError.unauthorized msg)
   if key.isEmpty then Pure.pure (.error (ApiError.internal "missing required authentication secret"))
   else match spec with
+    | .headerSecret hdrName _ => Pure.pure <| (ctx.header hdrName).elim (.error (ApiError.unauthorized "unauthorized")) fun got => checkEq "unauthorized" (trimWs got) key
+    | .bearerSecret _ => Pure.pure <| (ctx.bearerToken.orElse fun _ => (ctx.header "authorization").bind extractBearer).elim (.error (ApiError.unauthorized "unauthorized")) (checkEq "unauthorized" · key)
+    | .hmacSha256 hdrName sigPfx _ => Pure.pure <| (ctx.header hdrName).elim (.error (ApiError.unauthorized "invalid webhook signature")) fun hdr =>
+        let (trimmed, pfxLen) := (trimWs hdr, sigPfx.utf8ByteSize)
+        if !trimmed.startsWith sigPfx || trimmed.utf8ByteSize - pfxLen != 64 || !isHexSigRange trimmed pfxLen trimmed.utf8ByteSize then .error (ApiError.unauthorized "invalid webhook signature")
+        else checkEq "invalid webhook signature" (extractLowerAsciiRange trimmed pfxLen trimmed.utf8ByteSize) (Qed.Crypto.hmacSha256Hex key ctx.body)
     | .stripe hdrName toleranceSec _ =>
         match (ctx.header hdrName).bind parseStripeSigHdr with
         | none => Pure.pure (.error (ApiError.unauthorized "invalid Stripe signature"))
         | some (ts, v1s) => MonadServer.nowMs >>= fun nowMs => Pure.pure <|
-            if absDiffNat (nowMs.toNat / 1000) ts > toleranceSec then .error (ApiError.unauthorized "expired Stripe signature")
+            let nowSec := nowMs.toNat / 1000
+            if (if nowSec >= ts then nowSec - ts else ts - nowSec) > toleranceSec then .error (ApiError.unauthorized "expired Stripe signature")
             else if anyConstEqHex v1s (Qed.Proto.encodeHex (Qed.Crypto.hmacSha256Bytes key.toUTF8 ((toString ts ++ ".").toUTF8 ++ ctx.body.toUTF8))).toUTF8 then
               .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), rfl⟩
             else .error (ApiError.unauthorized "invalid Stripe signature")
-    | _ => Pure.pure (verifyRouteAuthPure p spec key ctx)
 
 instance {σ : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) : SafeIO (verifyRouteAuth (m := ThreadProg σ) p spec ctx) := ⟨by
-  unfold verifyRouteAuth; dsimp only; split
-  · exact .pure _
-  · cases spec with | headerSecret _ _ | bearerSecret _ | hmacSha256 _ _ _ => exact .pure _ | stripe _ _ _ => dsimp only; split <;> first | exact .pure _ | exact noAtomic_exec_map _ _⟩
+  unfold verifyRouteAuth; cases spec with
+  | headerSecret _ _ | bearerSecret _ | hmacSha256 _ _ _ => dsimp only; split <;> exact .pure _
+  | stripe _ _ _ => dsimp only; split <;> first | exact .pure _ | (split <;> first | exact .pure _ | exact noAtomic_exec_map _ _)⟩
 
 theorem verifyRouteAuth_nonUser_userId_system (ctx : RequestCtx) (name : String) :
     (ctx.withAuth (AuthToken.ofPrincipal (.system name))).userId = none := rfl

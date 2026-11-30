@@ -61,9 +61,8 @@ inductive PureRunKind where
 structure ElabHandlerRes where
   (runExpr : Lean.Term) (targetId : Lean.Ident) (isAsync : Bool)
   (allBinderIds : Array Lean.Ident) (allBinderTys : Array Lean.Term)
-  (mutatesState dbWrite hasEmit : Bool) (hasCookieOp : Bool := false)
-  (hasAsyncIo : Bool := false) (txUnsafeReason : String := "")
-  (pureRunKind : PureRunKind := .monadic) (usedEnvs : Array ParsedEnvDecl := #[])
+  (mutatesState dbWrite hasEmit : Bool) (hasCookieOp hasSseOp hasAsyncIo : Bool := false)
+  (txUnsafeReason : String := "") (pureRunKind : PureRunKind := .monadic) (usedEnvs : Array ParsedEnvDecl := #[])
 
 private def singleInvLabelStr (invs : Array ParsedInv) : String :=
   let ss := ((invs.filter (!·.2.1)).toList.map (·.2.2)).eraseDups
@@ -78,30 +77,22 @@ def SrvElabCtx.stateId (c : SrvElabCtx) : Ident := c.subId `State
 def SrvElabCtx.stateInvId (c : SrvElabCtx) : Ident := c.subId `StateInv
 def SrvElabCtx.ctxId (_ : SrvElabCtx) : Ident := mkIdent `ctx
 def SrvElabCtx.envIdents (c : SrvElabCtx) : Array Ident := c.envDecls.map (·.ident)
-def SrvElabCtx.usedEnvsFor (c : SrvElabCtx) (stxs : Array Syntax) (includeInvEnvs : Bool := false) : Array ParsedEnvDecl :=
-  if c.envDecls.isEmpty then #[]
-  else
+@[noinline] def SrvElabCtx.usedEnvsFor (c : SrvElabCtx) (stxs : Array Syntax) (includeInvEnvs : Bool := false) : Array ParsedEnvDecl :=
+  if c.envDecls.isEmpty then #[] else
     let allStxs := if includeInvEnvs then stxs ++ (c.invs.filter (·.2.1)).map (·.1) ++ c.mutInvs.map (·.2.1) else stxs
-    let helperEnvNames : Array String := c.helpers.foldl (init := #[]) fun acc h =>
-      if !h.usedEnvs.isEmpty && allStxs.any (stxMentionsVar h.name) then
-        h.usedEnvs.foldl (fun a id => pushUnique a id.getId.eraseMacroScopes.toString) acc
-      else acc
-    c.envDecls.filter fun e =>
-      let nm := e.ident.getId.eraseMacroScopes.toString
-      helperEnvNames.contains nm || allStxs.any (stxMentionsVar nm)
-@[noinline] def SrvElabCtx.envBinderTysOfPure (envs : Array ParsedEnvDecl) : PureQuotM (Array Term) :=
-  pure <| envs.map fun e => mkCIdent (if e.isSecret then ``Qed.Secret else ``String)
+    let helperEnvNames := c.helpers.foldl (init := (#[] : Array String)) fun acc h =>
+      if !h.usedEnvs.isEmpty && allStxs.any (stxMentionsVar h.name) then h.usedEnvs.foldl (fun a id => pushUnique a id.getId.eraseMacroScopes.toString) acc else acc
+    c.envDecls.filter fun e => let nm := e.ident.getId.eraseMacroScopes.toString; helperEnvNames.contains nm || allStxs.any (stxMentionsVar nm)
+@[noinline] def SrvElabCtx.envBinderTysOfPure (envs : Array ParsedEnvDecl) : PureQuotM (Array Term) := pure <| envs.map fun e => mkCIdent (if e.isSecret then ``Qed.Secret else ``String)
 @[noinline] def SrvElabCtx.atomicBindersPure (c : SrvElabCtx) : PureQuotM (Array (TSyntax `Lean.Parser.Term.bracketedBinder)) := do
   if c.hasState then pure #[← `(bracketedBinder| [Qed.Server.MonadAtomic $(c.stateId) m])] else pure #[]
 @[noinline] def mkStrListDefPure (id : Ident) (xs : Array String) : PureQuotM (TSyntax `command) := do
   mkDefValPure id #[] (← mkAppC ``List #[mkCIdent ``String]) (← mkListLitPure (xs.map (Syntax.mkStrLit ·)))
 @[noinline] def mapHandlerRunPure (c : SrvElabCtx) (hRes : ElabHandlerRes) (mapFn : Term) (isDomainErr : Bool := false) : PureQuotM Term := do
-  let applyMap (r : Term) : PureQuotM Term :=
-    if isDomainErr then `((Qed.Server.SrvFailure.toWire $r).map $mapFn) else `(($r).map $mapFn)
+  let applyMap (r : Term) := if isDomainErr then `((Qed.Server.SrvFailure.toWire $r).map $mapFn) else `(($r).map $mapFn)
   match hRes.pureRunKind with
   | .statelessPure callExpr => mkAppC ``Pure.pure #[← applyMap callExpr]
-  | .statefulReadOnly callExpr =>
-      `(Qed.Server.MonadAtomic.runAtomicRead (fun ($(mkIdent `_sSnap):ident : $(c.stateId)) => $(← applyMap (← `(($callExpr).2)))))
+  | .statefulReadOnly callExpr => `(Qed.Server.MonadAtomic.runAtomicRead (fun ($(mkIdent `_sSnap):ident : $(c.stateId)) => $(← applyMap (← `(($callExpr).2)))))
   | .monadic => mkAppC (if isDomainErr then ``Qed.Server.srvMapWire else ``Qed.Server.srvMapOk) #[hRes.runExpr, mapFn]
 
 @[noinline, nospecialize] def srvErrAt {α : Type} (ref : Syntax) (msg : String) : SrvElabM α := liftM <| errAt ref msg
@@ -123,6 +114,7 @@ def hasNewErrors (log : MessageLog) (priorRep priorUnrep : Nat) : Bool :=
   (log.reported.toList.drop priorRep).any (·.severity == .error) || (log.unreported.toList.drop priorUnrep).any (·.severity == .error)
 @[noinline] def hasSrvErrors : SrvElabM Bool := do let c ← read; return hasNewErrors (← get).messages c.priorRep c.priorUnrep
 @[noinline] def recordSrvExtRoots (roots : Array Name) : SrvElabM Unit := do (← read).extRootsRef.modify fun acc => roots.foldl pushUnique acc
+@[noinline] def recordSrvLowerState (lSt : LowerState) : SrvElabM Unit := recordSrvExtRoots lSt.extRoots
 @[noinline] def deferSrvProof (act : CommandElabM Bool) : SrvElabM Unit := do (← read).deferredProofs.modify (·.push act)
 @[noinline] def deferSrvCmd (cmd : TSyntax `command) : SrvElabM Unit := do
   let c ← read; deferSrvProof do elabCommand cmd; return !hasNewErrors (← get).messages c.priorRep c.priorUnrep
@@ -218,8 +210,10 @@ def hasNewErrors (log : MessageLog) (priorRep priorUnrep : Nat) : Bool :=
              ← `(command| theorem $invInitId : $(c.stateInvId) $initId := by qedSrvProveStep [$(c.stateInvId), $initId] "initState" $(Syntax.mkStrLit ("init: " ++ singleInvLabelStr c.invs)))]
   return !(← hasSrvErrors)
 
-partial def unwrapDocClause (c : Syntax) : Option (TSyntax ``Lean.Parser.Command.docComment) × Syntax :=
-  if c.getKind == ``srvDocClause then let (inner?, body) := unwrapDocClause (c.getArg 1); (inner?.orElse fun _ => some ⟨c.getArg 0⟩, body) else (none, c)
+def unwrapDocClause (c : Syntax) (fuel : Nat := 16) : Option (TSyntax ``Lean.Parser.Command.docComment) × Syntax :=
+  match fuel with
+  | 0 => (none, c)
+  | fuel + 1 => if c.getKind == ``srvDocClause then let (inner?, body) := unwrapDocClause (c.getArg 1) fuel; (inner?.orElse fun _ => some ⟨c.getArg 0⟩, body) else (none, c)
 
 @[noinline] private def checkUniqueDecl (b : ParsedServerBlock) (blockKind : String) (srvName : Name) (id : Ident) : CommandElabM Unit := do
   let nm := id.getId
@@ -254,46 +248,37 @@ partial def unwrapDocClause (c : Syntax) : Option (TSyntax ``Lean.Parser.Command
       return ({ b with stateDecls := b.stateDecls.push (id, ty.term, initStx?, defT?) }, seenInv)
   | ``srvInvMutatingClause => let id : Ident := ⟨c.getArg 1⟩; return ({ b with mutInvs := b.mutInvs.push (⟨c.getArg 4⟩, c.getArg 6, s!"mutating:{id.getId}") }, ← checkUniqueInv seenInv "server" srvName id)
   | ``srvBeforeClause => return ({ b with beforeClause? := ← setOptOnce b.beforeClause? c s!"`before` middleware in `server {srvName}`" (pure c) }, seenInv)
+  | ``srvOnCreateAccountClause => return ({ b with onCreateAccountClause? := ← setOptOnce b.onCreateAccountClause? c s!"`onCreateAccount` hook in `server {srvName}`" (pure c) }, seenInv)
+  | ``srvOnSignInClause => return ({ b with onSignInClause? := ← setOptOnce b.onSignInClause? c s!"`onSignIn` hook in `server {srvName}`" (pure c) }, seenInv)
   | ``srvFnClause => return ({ b with fnClauses := b.fnClauses.push rawC }, seenInv)
   | ``srvChannelClause => return ({ b with chanClauses := b.chanClauses.push c }, seenInv)
   | ``srvHttpRouteClause | ``srvStreamClause => return ({ b with httpClauses := b.httpClauses.push c }, seenInv)
   | ``srvJobClause => return ({ b with jobClauses := b.jobClauses.push c }, seenInv)
-  | ``srvOnCreateAccountClause => return ({ b with onCreateAccountClause? := ← setOptOnce b.onCreateAccountClause? c s!"`onCreateAccount` hook in `server {srvName}`" (pure c) }, seenInv)
-  | ``srvOnSignInClause => return ({ b with onSignInClause? := ← setOptOnce b.onSignInClause? c s!"`onSignIn` hook in `server {srvName}`" (pure c) }, seenInv)
   | _ => errAt c "unexpected clause in `server` block"
 
-@[noinline] private def parseOneServerClause (srvName : Name) (isService : Bool) (acc : ParsedServerBlock × Array Name) (rawC : Syntax) : CommandElabM (ParsedServerBlock × Array Name) := do
-  let (b, seenInv) := acc; let blockKind := if isService then "service" else "server"
-  let (_, c) := unwrapDocClause rawC
-  match c.getKind with
-  | ``srvDbClause => return (← parseUseClause srvName isService b c, seenInv)
-  | ``srvEnvClause | ``srvSecretClause =>
-      let isSecret := c.getKind == ``srvSecretClause; let id : Ident := ⟨c.getArg 1⟩; let osKey := (⟨c.getArg 3⟩ : TSyntax `str).getString
-      if isSecret then unless isValidEnvVarName osKey do errAt (c.getArg 3) s!"invalid secret environment variable name `{osKey}`: must be non-empty and contain only ASCII letters, digits, or `_`"
-      checkUniqueDecl b blockKind srvName id
-      let def? := if !isSecret && (c.getArg 4).getNumArgs == 2 then some (⟨(c.getArg 4).getArg 1⟩ : TSyntax `str).getString else none
-      return ({ b with envDecls := b.envDecls.push { ident := id, osKey, default? := def?, isSecret } }, seenInv)
-  | ``srvHelperFnClause => return ({ b with helperClauses := b.helperClauses.push rawC }, seenInv)
-  | ``srvInvClause =>
-      let id : Ident := ⟨c.getArg 1⟩
-      return ({ b with rawInvs := b.rawInvs.push (id, (c.getArg 3).getSepArgs) }, ← checkUniqueInv seenInv blockKind srvName id)
-  | ``srvExampleClause => return ({ b with exampleClauses := b.exampleClauses.push rawC }, seenInv)
-  | _ =>
-      if isService then errAt c s!"only `use`, `env`, `secret`, `fn`, `example`, and `invariant` declarations are allowed in stateless `service {srvName}`"
-      parseServerOnlyClause srvName b seenInv rawC c
-
 @[noinline] def parseServerClauses (srvIdent : Ident) (srvName : Name) (clauses : Array Syntax) (isService : Bool := false) : CommandElabM ParsedServerBlock := do
-  let (b0, _) ← foldlCmd clauses ({}, #[]) (parseOneServerClause srvName isService)
+  let blockKind := if isService then "service" else "server"
+  let (b0, _) ← foldlCmd clauses (({} : ParsedServerBlock), (#[] : Array Name)) fun (b, seenInv) rawC => do
+    let (_, c) := unwrapDocClause rawC
+    match c.getKind with
+    | ``srvDbClause => return (← parseUseClause srvName isService b c, seenInv)
+    | ``srvEnvClause | ``srvSecretClause =>
+        let (isSecret, id, osKey) := (c.getKind == ``srvSecretClause, (⟨c.getArg 1⟩ : Ident), (⟨c.getArg 3⟩ : TSyntax `str).getString)
+        if isSecret then unless isValidEnvVarName osKey do errAt (c.getArg 3) s!"invalid secret environment variable name `{osKey}`: must be non-empty and contain only ASCII letters, digits, or `_`"
+        checkUniqueDecl b blockKind srvName id
+        let def? := if !isSecret && (c.getArg 4).getNumArgs == 2 then some (⟨(c.getArg 4).getArg 1⟩ : TSyntax `str).getString else none
+        return ({ b with envDecls := b.envDecls.push { ident := id, osKey, default? := def?, isSecret } }, seenInv)
+    | ``srvHelperFnClause => return ({ b with helperClauses := b.helperClauses.push rawC }, seenInv)
+    | ``srvInvClause => let id : Ident := ⟨c.getArg 1⟩; return ({ b with rawInvs := b.rawInvs.push (id, (c.getArg 3).getSepArgs) }, ← checkUniqueInv seenInv blockKind srvName id)
+    | ``srvExampleClause => return ({ b with exampleClauses := b.exampleClauses.push rawC }, seenInv)
+    | _ => if isService then errAt c s!"only `use`, `env`, `secret`, `fn`, `example`, and `invariant` declarations are allowed in stateless `service {srvName}`" else parseServerOnlyClause srvName b seenInv rawC c
   if isService then
     if b0.helperClauses.isEmpty then errAt srvIdent s!"`service {srvName}` must declare at least one `fn`"
     return { b0 with metaInvs := b0.rawInvs }
-  let stateNames := b0.stateDecls.map (·.1.getId.toString)
-  let metaNames : Array String := #["secrets", "rpcs", "routes"]
+  let (stateNames, metaNames) := (b0.stateDecls.map (·.1.getId.toString), (#["secrets", "rpcs", "routes"] : Array String))
   let b := b0.rawInvs.foldl (init := b0) fun acc (invId, exprs) =>
-    if exprs.all fun e => !exprCallsOld e && !exprMentionsAnyIdent stateNames e && exprMentionsAnyIdent metaNames e then
-      { acc with metaInvs := acc.metaInvs.push (invId, exprs) }
-    else
-      { acc with invs := acc.invs ++ exprs.map fun e => (e, exprCallsOld e, invId.getId.toString) }
+    if exprs.all fun e => !exprCallsOld e && !exprMentionsAnyIdent stateNames e && exprMentionsAnyIdent metaNames e then { acc with metaInvs := acc.metaInvs.push (invId, exprs) }
+    else { acc with invs := acc.invs ++ exprs.map fun e => (e, exprCallsOld e, invId.getId.toString) }
   if b.authDecl?.isNone then
     if let some c := b.onCreateAccountClause? then errAt c s!"`onCreateAccount` in `server {srvName}` requires `use auth : <Auth>`"
     if let some c := b.onSignInClause? then errAt c s!"`onSignIn` in `server {srvName}` requires `use auth : <Auth>`"
@@ -304,19 +289,22 @@ partial def unwrapDocClause (c : Syntax) : Option (TSyntax ``Lean.Parser.Command
     errAt fldId s!"`invariant mutating {fldId.getId}` does not match any `state` field of `{srvName}` (`state` fields: {String.intercalate ", " (b.stateDecls.toList.map fun s => s!"`{s.1.getId}`")})"
   return b
 
-partial def scanCtxEnv (envVars locals : Array String) (stx : Syntax) : Bool × Bool :=
-  match stx.getKind with
-  | ``qedIdent => match (stx.getArg 0).getId.components with
-      | root :: _ => let r := root.toString; if locals.contains r then (false, false) else (r == "ctx", envVars.contains r) | [] => (false, false)
-  | ``qedProj => scanCtxEnv envVars locals (stx.getArg 0)
-  | ``qedLam1 => scanCtxEnv envVars (locals ++ if (stx.getArg 0).isIdent then #[(stx.getArg 0).getId.toString] else #[]) (stx.getArg 2)
-  | ``qedLamN => scanCtxEnv envVars (locals ++ (stx.getArg 1).getSepArgs.flatMap fun p => (collectLetBinderIds (p.getArg 0)).map (·.toString)) (stx.getArg 4)
-  | ``qedAllIn | ``qedAnyIn =>
-      let (c1, e1) := scanCtxEnv envVars locals (stx.getArg 3)
-      let (c2, e2) := scanCtxEnv envVars (locals ++ (collectLetBinderIds (stx.getArg 1)).map (·.toString)) (stx.getArg 5)
-      (c1 || c2, e1 || e2)
-  | ``qedAllVars | ``qedAnyVars => scanCtxEnv envVars (locals ++ (stx.getArg 1).getSepArgs.map fun b => (qedAllVarIdent b).getId.toString) (stx.getArg 3)
-  | _ => stx.getArgs.foldl (fun (ac, ae) ch => let (c, e) := scanCtxEnv envVars locals ch; (ac || c, ae || e)) (false, false)
+def scanCtxEnv (envVars locals : Array String) (stx : Syntax) (fuel : Nat := 1024) : Bool × Bool :=
+  match fuel with
+  | 0 => (false, false)
+  | fuel + 1 =>
+      match stx.getKind with
+      | ``qedIdent => match (stx.getArg 0).getId.components with
+          | root :: _ => let r := root.toString; if locals.contains r then (false, false) else (r == "ctx", envVars.contains r) | [] => (false, false)
+      | ``qedProj => scanCtxEnv envVars locals (stx.getArg 0) fuel
+      | ``qedLam1 => scanCtxEnv envVars (locals ++ if (stx.getArg 0).isIdent then #[(stx.getArg 0).getId.toString] else #[]) (stx.getArg 2) fuel
+      | ``qedLamN => scanCtxEnv envVars (locals ++ (stx.getArg 1).getSepArgs.flatMap fun p => (collectLetBinderIds (p.getArg 0)).map (·.toString)) (stx.getArg 4) fuel
+      | ``qedAllIn | ``qedAnyIn =>
+          let (c1, e1) := scanCtxEnv envVars locals (stx.getArg 3) fuel
+          let (c2, e2) := scanCtxEnv envVars (locals ++ (collectLetBinderIds (stx.getArg 1)).map (·.toString)) (stx.getArg 5) fuel
+          (c1 || c2, e1 || e2)
+      | ``qedAllVars | ``qedAnyVars => scanCtxEnv envVars (locals ++ (stx.getArg 1).getSepArgs.map fun b => (qedAllVarIdent b).getId.toString) (stx.getArg 3) fuel
+      | _ => stx.getArgs.foldl (fun (ac, ae) ch => let (c, e) := scanCtxEnv envVars locals ch fuel; (ac || c, ae || e)) (false, false)
 
 def isAuthReqLabel (s : String) : Bool := s.contains "ctx.userId" || s.contains "ctx.isAuthenticated" || s.contains "ctx.bearerToken"
 
@@ -338,35 +326,29 @@ def LoweredRequires.extraLocals (r : LoweredRequires) : Array String := r.authBi
 @[noinline] def wrapAuthUserPure (ctxId uId hEq hNe : Ident) (authInfo? : Option AuthInfo)
     (unauthMsg : String) (pureWrap : Bool) (body : Term) (hLen? : Option Ident := none) : PureQuotM Term := do
   let unauthErr ← mkPureErr ``Qed.Server.ApiError.unauthorized (Syntax.mkStrLit unauthMsg) pureWrap
-  let uidExpr : Term ← if authInfo?.isSome then `(($uId).id) else pure ⟨uId.raw⟩
+  let uidExpr ← if authInfo?.isSome then `(($uId).id) else pure ⟨uId.raw⟩
   let inner ← match hLen? with
     | none => pure body
     | some hLen => do
-        let badLen ← mkPureErr ``Qed.Server.ApiError.unauthorized (Syntax.mkStrLit "invalid user id length") pureWrap
-        `(if $hLen:ident : 1 ≤ ($uidExpr).length ∧ ($uidExpr).length ≤ 128 then $body else $badLen)
+      let lenErr ← mkPureErr ``Qed.Server.ApiError.unauthorized (Syntax.mkStrLit "invalid user id length") pureWrap
+      `(if $hLen:ident : 1 ≤ ($uidExpr).length ∧ ($uidExpr).length ≤ 128 then $body else $lenErr)
   match authInfo? with
   | some ai =>
-      let hFrom := mkIdent `_hFromCtx
-      `(match $hFrom:ident : $(mkIdentFrom uId (ai.authName ++ `fromCtx)) $ctxId with
-        | Option.none => $unauthErr
-        | Option.some $uId:ident =>
-            have $hEq:ident : Option.some (($uId).id) = ($ctxId).userId := $(mkIdentFrom uId (ai.authName ++ `fromCtx_userId)) $ctxId $uId $hFrom
-            have $hNe:ident : ($ctxId).userId ≠ Option.none := (by intro _hN; rw [_hN] at $hEq:ident; cases $hEq:ident)
-            $inner)
+    let hFrom := mkIdent `_hFromCtx
+    `(match $hFrom:ident : $(mkIdentFrom uId (ai.authName ++ `fromCtx)) $ctxId with
+      | Option.none => $unauthErr
+      | Option.some $uId:ident => have $hEq:ident : Option.some (($uId).id) = ($ctxId).userId := $(mkIdentFrom uId (ai.authName ++ `fromCtx_userId)) $ctxId $uId $hFrom; have $hNe:ident : ($ctxId).userId ≠ Option.none := (by intro _hN; rw [_hN] at $hEq:ident; cases $hEq:ident); $inner)
   | none =>
-      let hUid := mkIdent `_hUidCtx
-      `(match $hUid:ident : ($ctxId).userId with
-        | Option.none => $unauthErr
-        | Option.some $uId:ident => have $hEq:ident : Option.some $uId = ($ctxId).userId := ($hUid).symm; have $hNe:ident : ($ctxId).userId ≠ Option.none := (by rw [$hUid:ident]; simp); $inner)
+    let hUid := mkIdent `_hUidCtx
+    `(match $hUid:ident : ($ctxId).userId with
+      | Option.none => $unauthErr
+      | Option.some $uId:ident => have $hEq:ident : Option.some $uId = ($ctxId).userId := ($hUid).symm; have $hNe:ident : ($ctxId).userId ≠ Option.none := (by rw [$hUid:ident]; simp); $inner)
 
 @[noinline] def wrapAuthAndReqsPure (reqs : LoweredRequires) (inner : Term) (pureWrap : Bool := true) : PureQuotM Term := do
   let body ← wrapReqsPure reqs.reqPropTerms reqs.reqHypIds reqs.reqLabels inner pureWrap
   if let some pg := reqs.principalGuard? then
     let (ctxId, resId, errId) := (mkIdent `ctx, mkIdent `_authPrinRes, mkIdent `_authPrinErr)
-    return ← `(Qed.Server.verifyRouteAuth $(pg.principalTerm) $(pg.specTerm) $ctxId >>= fun $resId:ident =>
-      match $resId:ident with
-      | Except.error $errId:ident => Pure.pure (Except.error $errId:ident)
-      | Except.ok ⟨$ctxId:ident, $(pg.hypId):ident⟩ => $body)
+    return ← `(Qed.Server.verifyRouteAuth $(pg.principalTerm) $(pg.specTerm) $ctxId >>= fun $resId:ident => match $resId:ident with | Except.error $errId:ident => Pure.pure (Except.error $errId:ident) | Except.ok ⟨$ctxId:ident, $(pg.hypId):ident⟩ => $body)
   let some ab := reqs.authBind? | return body
   wrapAuthUserPure (mkIdent `ctx) ab.binderId ab.extraIds[1]! ab.extraIds[2]! ab.authInfo? "authentication required" pureWrap body (some ab.extraIds[3]!)
 
@@ -388,50 +370,37 @@ def LoweredRequires.extraLocals (r : LoweredRequires) : Array String := r.authBi
   let c ← read
   unless allowPrincipalGuard do srvErrAt rExpr s!"`requires system(...)` is only supported on HTTP routes; in `{fnLabel}`, use `requires ctx.principal == .system(\"...\")`"
   let rawArgs := (u.getArg 2).getSepArgs
-  if rawArgs.isEmpty || rawArgs[0]!.getKind != ``qedCallArgPos then
-    srvErrAt rExpr "`requires system(...)` expects a non-empty principal name string as its first argument (e.g. `requires system(\"stripe\", stripe = stripeSecret)`)"
+  if rawArgs.isEmpty || rawArgs[0]!.getKind != ``qedCallArgPos then srvErrAt rExpr "`requires system(...)` expects a non-empty principal name string as its first argument (e.g. `requires system(\"stripe\", stripe = stripeSecret)`)"
   let nameStx := unwrapParens1 (rawArgs[0]!.getArg 0)
   if nameStx.getKind != ``qedLitStr then srvErrAt nameStx "`requires system(...)` expects a string literal principal name as its first argument"
   let pName := (⟨nameStx.getArg 0⟩ : TSyntax `str).getString; let sysDesc := s!"`requires system(\"{pName}\", ...)`"
   if pName.isEmpty || pName.any (· == '\x00') then srvErrAt nameStx "`requires system(...)` principal name must be a non-empty string without null bytes"
   let (mode?, hdr?, pfx?, tol?) ← foldlSrv (rawArgs.extract 1 rawArgs.size) ((none : Option (String × Ident)), (none : Option String), (none : Option String), (none : Option Nat)) fun (m?, h?, p?, t?) arg => do
-    unless arg.getKind == ``qedCallArgNamed do
-      srvErrAt arg s!"{sysDesc} expects named options (`stripe = ...`, `hmac_sha256 = ...`, `secret = ...`, `bearer = ...`, `header = \"...\"`, `prefix = \"...\"`, `tolerance = ...`)"
+    unless arg.getKind == ``qedCallArgNamed do srvErrAt arg s!"{sysDesc} expects named options (`stripe = ...`, `hmac_sha256 = ...`, `secret = ...`, `bearer = ...`, `header = \"...\"`, `prefix = \"...\"`, `tolerance = ...`)"
     let (k, v) := ((arg.getArg 0).getId.eraseMacroScopes.toString, unwrapParens1 (arg.getArg 2))
-    let dupChk {α : Type} (cur : Option α) (lbl : String) : SrvElabM Unit := if cur.isSome then srvErrAt arg s!"duplicate {lbl} in {sysDesc}" else pure ()
-    if ["stripe", "hmac_sha256", "secret", "bearer"].contains k then
-      dupChk m? s!"verification mode `{k}`"
-      if v.getKind == ``qedLitStr then srvErrAt v s!"`requires system(\"{pName}\", {k} = ...)` forbids hardcoded string literals; declare a `secret` or `env` variable on `server {c.srvName}`"
-      unless v.getKind == ``qedIdent && (v.getArg 0).getId.eraseMacroScopes.isAtomic do srvErrAt v s!"`requires system(\"{pName}\", {k} = ...)` expects a `secret` or `env` variable declared on `server {c.srvName}`"
-      let secId : Ident := ⟨v.getArg 0⟩; let secNm := secId.getId.eraseMacroScopes.toString
-      unless c.envVarNames.contains secNm do srvErrAt secId s!"unknown `secret` or `env` variable `{secNm}` in `requires system(\"{pName}\", {k} = {secNm})`; declare it on `server {c.srvName}`"
-      return (some (k, mkIdentFrom secId (Name.mkSimple secNm)), h?, p?, t?)
-    if k == "header" || k == "prefix" then
-      let isHdr := k == "header"; dupChk (if isHdr then h? else p?) s!"`{k}` option"
-      unless v.getKind == ``qedLitStr do srvErrAt v s!"`{k}` in {sysDesc} must be a string literal"
-      let s := (⟨v.getArg 0⟩ : TSyntax `str).getString
-      if isHdr && s.isEmpty then srvErrAt v s!"`header` in {sysDesc} must be non-empty"
-      return if isHdr then (m?, some s, p?, t?) else (m?, h?, some s, t?)
-    if k == "tolerance" then
-      dupChk t? "`tolerance` option"
-      unless v.getKind == ``qedLitNum do srvErrAt v s!"`tolerance` in {sysDesc} must be a natural number (seconds)"
-      return (m?, h?, p?, some (⟨v.getArg 0⟩ : TSyntax `num).getNat)
-    srvErrAt arg s!"unknown option `{k}` in {sysDesc}; expected `stripe`, `hmac_sha256`, `secret`, `bearer`, `header`, `prefix`, or `tolerance`"
+    let setOpt {α : Type} (cur : Option α) (lbl : String) (val : α) : SrvElabM (Option α) := if cur.isSome then srvErrAt arg s!"duplicate {lbl} in {sysDesc}" else pure (some val)
+    match k with
+    | "stripe" | "hmac_sha256" | "secret" | "bearer" =>
+        if v.getKind == ``qedLitStr then srvErrAt v s!"`requires system(\"{pName}\", {k} = ...)` forbids hardcoded string literals; declare a `secret` or `env` variable on `server {c.srvName}`"
+        unless v.getKind == ``qedIdent && (v.getArg 0).getId.eraseMacroScopes.isAtomic do srvErrAt v s!"`requires system(\"{pName}\", {k} = ...)` expects a `secret` or `env` variable declared on `server {c.srvName}`"
+        let secId : Ident := ⟨v.getArg 0⟩; let secNm := secId.getId.eraseMacroScopes.toString
+        unless c.envVarNames.contains secNm do srvErrAt secId s!"unknown `secret` or `env` variable `{secNm}` in `requires system(\"{pName}\", {k} = {secNm})`; declare it on `server {c.srvName}`"
+        return (← setOpt m? s!"verification mode `{k}`" (k, mkIdentFrom secId (Name.mkSimple secNm)), h?, p?, t?)
+    | "header" | "prefix" =>
+        unless v.getKind == ``qedLitStr do srvErrAt v s!"`{k}` in {sysDesc} must be a string literal"
+        let s := (⟨v.getArg 0⟩ : TSyntax `str).getString; if k == "header" && s.isEmpty then srvErrAt v s!"`header` in {sysDesc} must be non-empty"
+        if k == "header" then return (m?, ← setOpt h? "`header` option" s, p?, t?) else return (m?, h?, ← setOpt p? "`prefix` option" s, t?)
+    | "tolerance" =>
+        unless v.getKind == ``qedLitNum do srvErrAt v s!"`tolerance` in {sysDesc} must be a natural number (seconds)"
+        return (m?, h?, p?, ← setOpt t? "`tolerance` option" (⟨v.getArg 0⟩ : TSyntax `num).getNat)
+    | _ => srvErrAt arg s!"unknown option `{k}` in {sysDesc}; expected `stripe`, `hmac_sha256`, `secret`, `bearer`, `header`, `prefix`, or `tolerance`"
   let some (mode, secId) := mode? | srvErrAt rExpr s!"{sysDesc} must specify one of `stripe = ...`, `hmac_sha256 = ...`, `secret = ...`, or `bearer = ...`"
-  let reqHdr : SrvElabM String := match hdr? with | some hs => pure hs | none => srvErrAt rExpr s!"`{mode} = ...` in {sysDesc} requires `header = \"...\"`"
+  let reqHdr := match hdr? with | some hs => pure hs | none => srvErrAt rExpr s!"`{mode} = ...` in {sysDesc} requires `header = \"...\"`"
   let (ctor, args) : Name × Array Term ← match mode with
-    | "stripe" =>
-        if pfx?.isSome then srvErrAt rExpr s!"`prefix` is not valid with `stripe = ...` in {sysDesc}"
-        pure (``Qed.Server.RouteAuthSpec.stripe, #[Syntax.mkStrLit (hdr?.getD "stripe-signature"), quote (tol?.getD 300)])
-    | "hmac_sha256" =>
-        let hs ← reqHdr; if tol?.isSome then srvErrAt rExpr s!"`tolerance` is only valid with `stripe = ...` in {sysDesc}"
-        pure (``Qed.Server.RouteAuthSpec.hmacSha256, #[Syntax.mkStrLit hs, Syntax.mkStrLit (pfx?.getD "")])
-    | "secret" =>
-        let hs ← reqHdr; if pfx?.isSome || tol?.isSome then srvErrAt rExpr s!"`prefix`/`tolerance` are not valid with `secret = ...` in {sysDesc}"
-        pure (``Qed.Server.RouteAuthSpec.headerSecret, #[Syntax.mkStrLit hs])
-    | _ =>
-        if hdr?.isSome || pfx?.isSome || tol?.isSome then srvErrAt rExpr s!"`header`/`prefix`/`tolerance` are not valid with `bearer = ...` in {sysDesc}"
-        pure (``Qed.Server.RouteAuthSpec.bearerSecret, #[])
+    | "stripe" => if pfx?.isSome then srvErrAt rExpr s!"`prefix` is not valid with `stripe = ...` in {sysDesc}" else pure (``Qed.Server.RouteAuthSpec.stripe, #[Syntax.mkStrLit (hdr?.getD "stripe-signature"), quote (tol?.getD 300)])
+    | "hmac_sha256" => let hs ← reqHdr; if tol?.isSome then srvErrAt rExpr s!"`tolerance` is only valid with `stripe = ...` in {sysDesc}" else pure (``Qed.Server.RouteAuthSpec.hmacSha256, #[Syntax.mkStrLit hs, Syntax.mkStrLit (pfx?.getD "")])
+    | "secret" => let hs ← reqHdr; if pfx?.isSome || tol?.isSome then srvErrAt rExpr s!"`prefix`/`tolerance` are not valid with `secret = ...` in {sysDesc}" else pure (``Qed.Server.RouteAuthSpec.headerSecret, #[Syntax.mkStrLit hs])
+    | _ => if hdr?.isSome || pfx?.isSome || tol?.isSome then srvErrAt rExpr s!"`header`/`prefix`/`tolerance` are not valid with `bearer = ...` in {sysDesc}" else pure (``Qed.Server.RouteAuthSpec.bearerSecret, #[])
   let (specTerm, principalTerm, hypTy) ← runSrvPQ do
     let pt ← mkAppC ``Qed.Server.Principal.system #[Syntax.mkStrLit pName]
     return (← mkAppC ctor (args.push (← mkAppC ``Qed.Server.ToSecretStr.toSecretStr #[secId])), pt, ← `(($(c.ctxId)).principal = $pt))
@@ -503,15 +472,18 @@ private abbrev ReqFoldAcc := Array Term × Array Ident × Array String × Array 
   if (← hasSrvErrors) then return none
   return some (some (ensId, c.fullSrvName ++ leaf, String.intercalate " && " (ensExprs.toList.map fun e => (e.reprint.getD "ensures").trimAscii.toString)))
 
-private partial def scanFailCallsAux (stx : Syntax) (tags : Array Ident) (hasPlain : Bool) : Array Ident × Bool :=
-  if stx.getKind == ``qedCall && (stx.getArg 0).getKind == ``qedIdent && ((stx.getArg 0).getArg 0).getId == `fail then
-    let rawArgs := (stx.getArg 2).getSepArgs
-    if (rawArgs.size == 1 || rawArgs.size == 2) && (unwrapParens1 rawArgs[0]![0]).getKind == ``qedDotIdent then
-      let tagId : Ident := ⟨(unwrapParens1 rawArgs[0]![0])[1]⟩
-      let tags' := if tags.any (·.getId == tagId.getId) then tags else tags.push tagId
-      if rawArgs.size == 2 then scanFailCallsAux rawArgs[1]! tags' hasPlain else (tags', hasPlain)
-    else rawArgs.foldl (init := (tags, true)) fun (t, p) a => scanFailCallsAux a t p
-  else stx.getArgs.foldl (init := (tags, hasPlain)) fun (t, p) ch => scanFailCallsAux ch t p
+private def scanFailCallsAux (stx : Syntax) (tags : Array Ident) (hasPlain : Bool) (fuel : Nat := 1024) : Array Ident × Bool :=
+  match fuel with
+  | 0 => (tags, hasPlain)
+  | fuel + 1 =>
+      if stx.getKind == ``qedCall && (stx.getArg 0).getKind == ``qedIdent && ((stx.getArg 0).getArg 0).getId == `fail then
+        let rawArgs := (stx.getArg 2).getSepArgs
+        if (rawArgs.size == 1 || rawArgs.size == 2) && (unwrapParens1 rawArgs[0]![0]).getKind == ``qedDotIdent then
+          let tagId : Ident := ⟨(unwrapParens1 rawArgs[0]![0])[1]⟩
+          let tags' := if tags.any (·.getId == tagId.getId) then tags else tags.push tagId
+          if rawArgs.size == 2 then scanFailCallsAux rawArgs[1]! tags' hasPlain fuel else (tags', hasPlain)
+        else rawArgs.foldl (init := (tags, true)) fun (t, p) a => scanFailCallsAux a t p fuel
+      else stx.getArgs.foldl (init := (tags, hasPlain)) fun (t, p) ch => scanFailCallsAux ch t p fuel
 
 def scanBodyFailTags (stmts : Array Syntax) : Array Ident × Bool := stmts.foldl (init := (#[], false)) fun (t, p) st => scanFailCallsAux st t p
 
@@ -549,17 +521,17 @@ private def mergeSvcIntoAcc (acc : SecExtAcc) (si : ServiceInfo) : SecExtAcc :=
   let (accRun, accPf?) := acc; let (eid, keyLit, useBeta) := (e.ident, Syntax.mkStrLit e.osKey, accPf?.isSome)
   let bindVal (ty rhs body : Term) : PureQuotM Term := if useBeta then `((fun ($eid:ident : $ty) => $body) $rhs) else mkLetBindTerm eid.raw (some ty) rhs body
   let mkBr (isPf : Bool) (body : Term) : PureQuotM Term := do
-    let errOrTriv (msg : String) := if isPf then `(Qed.Server.ProgSpec.pure_class _ trivial) else mkPureErr ``Qed.Server.ApiError.internal (Syntax.mkStrLit msg)
+    let errOrTriv (msg : String) := if isPf then `(Qed.Server.ProgEffSpec.pure_class _ trivial) else mkPureErr ``Qed.Server.ApiError.internal (Syntax.mkStrLit msg)
     if e.isSecret then
       let secRawId := mkIdent `_secRaw; let fb ← errOrTriv s!"missing required secret `{e.osKey}`"
       let ok ← bindVal (mkCIdent ``Qed.Secret) (← mkAppC ``Qed.Secret.ofString #[secRawId]) body
       `(match _envOpt with | some $secRawId:ident => if ($secRawId).isEmpty then $fb else $ok | none => $fb)
     else match e.default? with
       | some defVal => bindVal (mkCIdent ``String) (← `(_envOpt.getD $(Syntax.mkStrLit defVal))) body
-      | none => `(match _envOpt with | some $eid:ident => $body | none => $(← errOrTriv s!"missing required environment variable `{e.osKey}`"))
+      | none => let errT ← errOrTriv s!"missing required environment variable `{e.osKey}`"; `(match _envOpt with | some $eid:ident => $body | none => $errT)
   let readCall ← mkAppC ``Qed.Server.MonadServer.readEnv #[keyLit]
-  let pf? ← match accPf? with | some pf => some <$> `(Qed.Server.ProgSpec.safeIO_bind $readCall fun _envOpt => $(← mkBr true pf)) | none => pure none
-  return (← `($readCall >>= fun _envOpt => $(← mkBr false accRun)), pf?)
+  let pf? ← accPf?.mapM fun pf => do let br ← mkBr true pf; `(Qed.Server.ProgSpec.safeIO_bind $readCall fun _envOpt => $br)
+  let runBr ← mkBr false accRun; return (← `($readCall >>= fun _envOpt => $runBr), pf?)
 
 @[noinline] def wrapWithEnvDeclsPure (envDecls : Array ParsedEnvDecl) (innerRun : Term) (innerProof? : Option Term := none) : PureQuotM (Term × Option Term) :=
   foldrPQ envDecls (innerRun, innerProof?) wrapOneEnvDeclPure
@@ -567,58 +539,47 @@ private def mergeSvcIntoAcc (acc : SecExtAcc) (si : ServiceInfo) : SecExtAcc :=
 @[noinline] private def mkDispatchDefPure (c : SrvElabCtx) (defLeaf : Name) (atomicBinders : Array (TSyntax `Lean.Parser.Term.bracketedBinder))
     (paramIds : Array Ident) (paramTys : Array Term) (retTy bodyTerm : Term) : PureQuotM (TSyntax `command) := do
   let pBs ← mkTypedBindersPure (#[c.ctxId] ++ paramIds) (#[mkCIdent ``Qed.Server.RequestCtx] ++ paramTys)
-  noUnusedVarsPure (← `(command| @[noinline, nospecialize] def $(c.subId defLeaf) {m : Type → Type} [Monad m] [Qed.Server.MonadServer m] $[$atomicBinders:bracketedBinder]* $[$pBs:bracketedBinder]* :
+  noUnusedVarsPure (← `(command| @[noinline, specialize] def $(c.subId defLeaf) {m : Type → Type} [Monad m] [Qed.Server.MonadServer m] $[$atomicBinders:bracketedBinder]* $[$pBs:bracketedBinder]* :
     m (Except Qed.Server.ApiError $retTy) := $bodyTerm))
-
-@[noinline] private def mkMatchFb1Pure (scrut : Ident) (arms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr)) (fb : Term) : PureQuotM Term := do
-  `(match $scrut:ident with $[$(arms.push (← `(Lean.Parser.Term.matchAltExpr| | _ => $fb))):matchAlt]*)
-@[noinline] private def mkMatchFb2Pure (s1 s2 : Ident) (arms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr)) (fb : Term) : PureQuotM Term := do
-  `(match $s1:ident, $s2:ident with $[$(arms.push (← `(Lean.Parser.Term.matchAltExpr| | _, _ => $fb))):matchAlt]*)
 
 @[noinline] private def mkServerDispatchCmdsPure (c : SrvElabCtx) (methodInfos : Array ServerMethodInfo) (reqSecrets : Array String)
     (dispatchArms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr)) (chanNames : Array String)
     (wsDispatchArms wsProjectArms httpDispatchArms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr))
-    (httpRoutes : Array (String × String × Bool)) (blockingHttpRoutes : Array String) (wsHasBlocking : Bool)
+    (httpRoutes : Array (String × String × Bool)) (blockingHttpRoutes : Array (String × String)) (wsHasBlocking : Bool)
     (onCreateRun? onSignInRun? : Option Term) : PureQuotM (Array (TSyntax `command)) := do
-  let mut cmds : Array (TSyntax `command) := #[]
-  if c.hasState then cmds := cmds.push (← `(command|
-    theorem $(c.subId `concurrent_linearizable) {Out : Type} (st : Qed.Server.MultiCoreState $(c.stateId) Out) (hsched : Qed.Server.MultiCoreSchedule $(c.stateInvId) ⟨$(c.subId `initState), []⟩ st) :
-        $(c.stateInvId) st.shared := Qed.Server.concurrent_schedule_preserves_inv $(c.stateInvId) $(c.subId `initState) st $(c.subId `inv_init) hsched))
   let (atomicBs, strTy, bytesTy, u8Ty) := (← c.atomicBindersPure, mkCIdent ``String, mkCIdent ``ByteArray, mkCIdent ``UInt8)
   let (mVar, wsKVar, wsCVar, wsPVar, wsPayVar, hMVar, hPVar) := (mkIdent `method, mkIdent `wsKind, mkIdent `wsChannel, mkIdent `wsParams, mkIdent `wsPayload, mkIdent `httpMethod, mkIdent `httpPath)
   let rpcMetaTs ← mapPQ methodInfos fun m => mkAppC ``Qed.Server.RpcMeta.mk #[Syntax.mkStrLit m.name, quote m.requiresAuth, quote m.isReadOnly]
   let routeMetaTs ← mapPQ httpRoutes fun (m, p, reqA) => mkAppC ``Qed.Server.RouteMeta.mk #[Syntax.mkStrLit m, Syntax.mkStrLit p, quote reqA]
-  cmds := cmds ++ #[
-    ← mkStrArrDefPure (c.subId `secrets) reqSecrets, ← mkMarkerThmPure (c.subId `_qed_server_marker),
+  let mkFb1 (s : Ident) (as : Array (TSyntax ``Lean.Parser.Term.matchAltExpr)) (fb : Term) := do `(match $s:ident with $[$(as.push (← `(Lean.Parser.Term.matchAltExpr| | _ => $fb))):matchAlt]*)
+  let mkFb2 (s1 s2 : Ident) (as : Array (TSyntax ``Lean.Parser.Term.matchAltExpr)) (fb : Term) := do `(match $s1:ident, $s2:ident with $[$(as.push (← `(Lean.Parser.Term.matchAltExpr| | _, _ => $fb))):matchAlt]*)
+  let mut cmds : Array (TSyntax `command) ← if !c.hasState then pure #[] else pure #[← `(command|
+    theorem $(c.subId `concurrent_linearizable) {Out : Type} (st : Qed.Server.MultiCoreState $(c.stateId) Out) (hsched : Qed.Server.MultiCoreSchedule $(c.stateInvId) ⟨$(c.subId `initState), []⟩ st) :
+        $(c.stateInvId) st.shared := Qed.Server.concurrent_schedule_preserves_inv $(c.stateInvId) $(c.subId `initState) st $(c.subId `inv_init) hsched)]
+  cmds := cmds ++ #[← mkStrArrDefPure (c.subId `secrets) reqSecrets, ← mkMarkerThmPure (c.subId `_qed_server_marker),
     ← mkStrArrDefPure (c.subId `readOnlyMethods) ((methodInfos.filter (·.isReadOnly)).map (·.name)),
-    ← mkStrArrDefPure (c.subId `blockingHttpRoutes) blockingHttpRoutes,
+    ← mkStrArrDefPure (c.subId `blockingHttpRoutes) (blockingHttpRoutes.map fun (m, p) => s!"{m} {p}"),
     ← mkDefValPure (c.subId `wsHasBlocking) #[] (mkCIdent ``Bool) (quote wsHasBlocking),
     ← `(command| def $(c.subId `rpcs) : Array Qed.Server.RpcMeta := #[$[$rpcMetaTs:term],*]),
     ← `(command| def $(c.subId `routes) : Array Qed.Server.RouteMeta := #[$[$routeMetaTs:term],*]),
     ← mkStrListDefPure (c.subId `methods) (methodInfos.map (·.name)), ← mkStrListDefPure (c.subId `channels) chanNames,
-    ← mkDispatchDefPure c `dispatchM atomicBs #[mVar, mkIdent `reqBytes] #[strTy, bytesTy] bytesTy
-      (← mkMatchFb1Pure mVar dispatchArms (← mkPureErr ``Qed.Server.ApiError.notFound (← `("unknown RPC method: " ++ $mVar))))]
-  if !chanNames.isEmpty then
-    cmds := cmds.push (← mkDispatchDefPure c `wsDispatchM atomicBs #[wsKVar, wsCVar, wsPVar, wsPayVar] #[u8Ty, strTy, bytesTy, bytesTy] bytesTy
-      (← mkMatchFb2Pure wsKVar wsCVar wsDispatchArms (← mkPureErr ``Qed.Server.ApiError.notFound (← `("unknown WebSocket channel: " ++ $wsCVar)))))
+    ← mkDispatchDefPure c `dispatchM atomicBs #[mVar, mkIdent `reqBytes] #[strTy, bytesTy] bytesTy (← mkFb1 mVar dispatchArms (← mkPureErr ``Qed.Server.ApiError.notFound (← `("unknown RPC method: " ++ $mVar))))]
+  if !chanNames.isEmpty then cmds := cmds.push (← mkDispatchDefPure c `wsDispatchM atomicBs #[wsKVar, wsCVar, wsPVar, wsPayVar] #[u8Ty, strTy, bytesTy, bytesTy] bytesTy (← mkFb2 wsKVar wsCVar wsDispatchArms (← mkPureErr ``Qed.Server.ApiError.notFound (← `("unknown WebSocket channel: " ++ $wsCVar)))))
   if !wsProjectArms.isEmpty then cmds := cmds.push (← noUnusedVarsPure (← `(command|
     @[noinline] def $(c.subId `wsProject) ($(c.ctxId):ident : Qed.Server.RequestCtx) ($wsCVar:ident : String) ($wsPVar:ident : ByteArray) ($wsPayVar:ident : ByteArray) : Qed.Server.WsProjectOut :=
-      $(← mkMatchFb1Pure wsCVar wsProjectArms (mkCIdent ``Qed.Server.WsProjectOut.passthrough)))))
-  if !httpDispatchArms.isEmpty then
-    cmds := cmds.push (← mkDispatchDefPure c `httpDispatchM atomicBs #[hMVar, hPVar] #[strTy, strTy] (← mkAppC ``Option #[mkCIdent ``Qed.Server.HttpResponse])
-      (← mkMatchFb2Pure hMVar hPVar httpDispatchArms (← mkPureOk (mkCIdent ``Option.none))))
+      $(← mkFb1 wsCVar wsProjectArms (mkCIdent ``Qed.Server.WsProjectOut.passthrough)))))
+  if !httpDispatchArms.isEmpty then cmds := cmds.push (← mkDispatchDefPure c `httpDispatchM atomicBs #[hMVar, hPVar] #[strTy, strTy] (← mkAppC ``Option #[mkCIdent ``Qed.Server.HttpResponse]) (← mkFb2 hMVar hPVar httpDispatchArms (← mkPureOk (mkCIdent ``Option.none))))
   if let some (_, ai) := c.authDecl? then if onCreateRun?.isSome || onSignInRun?.isSome then
     let (hkVar, okU) := (mkIdent `hookKind, ← mkPureOk (mkCIdent ``Unit.unit))
-    let body ← wrapAuthUserPure c.ctxId (mkIdentFrom c.srvIdent `_authUser) (mkIdent `_hAuthEq) (mkIdent `_hAuth) (some ai) "missing authenticated user" true
-      (← `(match $hkVar:ident with | (0 : UInt8) => $(onCreateRun?.getD okU) | (1 : UInt8) => $(onSignInRun?.getD okU) | _ => $okU))
-    cmds := cmds.push (← mkDispatchDefPure c `authHookM atomicBs #[hkVar] #[u8Ty] (mkCIdent ``Unit) body)
+    cmds := cmds.push (← mkDispatchDefPure c `authHookM atomicBs #[hkVar] #[u8Ty] (mkCIdent ``Unit) (← wrapAuthUserPure c.ctxId (mkIdentFrom c.srvIdent `_authUser) (mkIdent `_hAuthEq) (mkIdent `_hAuth) (some ai) "missing authenticated user" true
+      (← `(match $hkVar:ident with | (0 : UInt8) => $(onCreateRun?.getD okU) | (1 : UInt8) => $(onSignInRun?.getD okU) | _ => $okU))))
   return cmds
 
 @[noinline] def elabServerDispatchCmds (methodInfos : Array ServerMethodInfo) (dispatchArms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr))
     (chanNames : Array String) (wsDispatchArms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr))
     (wsProjectArms httpDispatchArms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr) := #[])
-    (httpRoutes : Array (String × String × Bool) := #[]) (blockingHttpRoutes : Array String := #[]) (wsHasBlocking : Bool := false)
-    (jobNames : Array String := #[]) (onCreateRun? onSignInRun? : Option Term := none) : SrvElabM Unit := do
+    (httpRoutes : Array (String × String × Bool) := #[]) (blockingHttpRoutes cookieHttpRoutes sseHttpRoutes : Array (String × String) := #[])
+    (wsHasBlocking : Bool := false) (jobNames : Array String := #[]) (onCreateRun? onSignInRun? : Option Term := none) : SrvElabM Unit := do
   let c ← read; let (reqSecrets, ownSecrets, usedExts, allDbs, allEnvs) ← collectServerSecretsAndExts
   elabSrvPureCmds (mkServerDispatchCmdsPure c methodInfos reqSecrets dispatchArms chanNames wsDispatchArms wsProjectArms httpDispatchArms httpRoutes blockingHttpRoutes wsHasBlocking onCreateRun? onSignInRun?)
   modifyEnv fun env => serverRegistry.addEntry env {
@@ -626,7 +587,8 @@ private def mergeSvcIntoAcc (acc : SecExtAcc) (si : ServiceInfo) : SecExtAcc :=
     envVars := allEnvs, externalServices := usedExts, methods := methodInfos, channels := chanNames, jobs := jobNames, databases := allDbs,
     authName? := c.authDecl?.map (·.2.authName), authConfig? := c.authDecl?.map (·.2.configConst),
     hasOnCreateAccount := onCreateRun?.isSome, hasOnSignIn := onSignInRun?.isSome, hasHttpRoutes := !httpDispatchArms.isEmpty, hasWsProject := !wsProjectArms.isEmpty,
-    blockingHttpRoutes, wsHasBlocking }
+    blockingHttpRoutes, cookieHttpRoutes, sseHttpRoutes, cookieRpcMethods := methodInfos.filterMap fun m => if m.hasCookieOp then some m.name else none,
+    wsHasBlocking }
 
 @[noinline] private def mkStepRelInvCmdPure (c : SrvElabCtx) (isAsync : Bool) (fnIdent targetId sOldId sNewId : Ident)
     (fnLit : StrLit) (allBinderIds : Array Ident) (allBinderTys : Array Term) (targetCall : Term)
@@ -667,13 +629,6 @@ private def mergeSvcIntoAcc (acc : SecExtAcc) (si : ServiceInfo) : SecExtAcc :=
   | some tid, some ts => `(Lean.Parser.Tactic.tacticSeq| qedSrvPrepAsyncEnsures $tid [$[$unfoldIds],*]; first | done | ($ts))
   | some tid, none    => `(Lean.Parser.Tactic.tacticSeq| qedSrvProveAsyncEnsures $tid [$[$unfoldIds],*] $fnLit $(Syntax.mkStrLit s!"ensures: {labelStr}"))
 
-@[noinline] private def deferInvProofs (isA : Bool) (fnStr : String) (fnIdent targetId : Ident) (allBinderIds : Array Ident) (allBinderTys : Array Term) (targetCall : Term) (invCmd : Command) : SrvElabM Unit := do
-  let c ← read
-  deferSrvProof do
-    elabCommand invCmd
-    if hasNewErrors (← get).messages c.priorRep c.priorUnrep then return false
-    (elabServerFnInvariants isA fnStr fnIdent targetId allBinderIds allBinderTys targetCall).run c
-
 def ElabHandlerRes.isReadOnly (r : ElabHandlerRes) : Bool := !r.mutatesState && !r.dbWrite
 
 @[noinline] private def mkHandlerCmdsPure (c : SrvElabCtx) (isStatefulPure isStatelessPure : Bool) (fnStr : String) (fnIdent targetId s0Id es0Id : Ident)
@@ -683,35 +638,26 @@ def ElabHandlerRes.isReadOnly (r : ElabHandlerRes) : Bool := !r.mutatesState && 
   let excTy ← mkAppC ``Except #[errTyTerm, payloadTerm]
   let (defCmd, targetCall, invCmd?, callExpr, ensBs, ensAsync?, ensUnfolds, mkEnsGoal) ← if isStatefulPure then
       let (stepRetTy, stepBody) ← if hasEmit then
-          pure (← mkAppC ``Prod #[c.stateId, ← mkAppC ``Prod #[excTy, ← mkAppC ``List #[mkCIdent ``Qed.Server.WsEmit]]],
-                ← `(Qed.Server.srvFinishEmit $s0Id (let $es0Id:ident : List Qed.Server.WsEmit := []; $rawBody)))
+          pure (← mkAppC ``Prod #[c.stateId, ← mkAppC ``Prod #[excTy, ← mkAppC ``List #[mkCIdent ``Qed.Server.WsEmit]]], ← `(Qed.Server.srvFinishEmit $s0Id (let $es0Id:ident : List Qed.Server.WsEmit := []; $rawBody)))
         else pure (← mkAppC ``Prod #[c.stateId, excTy], ← mkAppC ``Qed.Server.srvFinish #[s0Id, rawBody])
       let s0B ← `(bracketedBinder| ($s0Id:ident : $(c.stateId)))
-      let (preBs, invBs) := (#[s0B] ++ allBs, #[s0B] ++ allBs ++ #[← `(bracketedBinder| (_hInv : $(c.stateInvId) $s0Id))])
-      let stepCall ← mkAppTermsPure (← `($targetId $s0Id)) bArgs
+      let (preBs, invBs, stepCall) := (#[s0B] ++ allBs, #[s0B] ++ allBs ++ #[← `(bracketedBinder| (_hInv : $(c.stateInvId) $s0Id))], ← mkAppTermsPure (← `($targetId $s0Id)) bArgs)
       let invCmd ← if isReadOnly then mkSrvThmPure (c.fnSubId fnIdent "_readOnly") preBs (← `(($stepCall).1 = $s0Id)) (← `(Lean.Parser.Tactic.tacticSeq| qedSrvProveStep [$targetId] $fnLit $(Syntax.mkStrLit s!"{fnStr} read-only state preservation")))
         else mkSrvThmPure invThmId invBs (← mkAppTermsPure c.stateInvId #[← `(($stepCall).1)]) (← `(Lean.Parser.Tactic.tacticSeq| qedSrvProveStep [$(c.stateInvId), $targetId] $fnLit $singleInvLbl))
-      pure (← mkDefValPure targetId preBs stepRetTy stepBody true, stepCall, some invCmd, ← mkAppTermsPure (← `($targetId $(mkIdent `_sSnap))) callArgs,
-            invBs, none, #[c.stateInvId, targetId], fun (ens : FnEnsSpec) => do ens.postFn (← if hasEmit then `(($stepCall).2.1) else `(($stepCall).2)))
+      pure (← mkDefValPure targetId preBs stepRetTy stepBody true, stepCall, some invCmd, ← mkAppTermsPure (← `($targetId $(mkIdent `_sSnap))) callArgs, invBs, none, #[c.stateInvId, targetId], fun (ens : FnEnsSpec) => do ens.postFn (← if hasEmit then `(($stepCall).2.1) else `(($stepCall).2)))
     else if isStatelessPure then
-      let stepBody ← `(let $s0Id:ident : Unit := (); (Qed.Server.srvFinish $s0Id $rawBody).2)
       let stepCall ← mkAppTermsPure targetId bArgs
-      pure (← mkDefValPure targetId allBs excTy stepBody true, stepCall, none, ← mkAppTermsPure targetId callArgs,
-            allBs, none, #[targetId], fun (ens : FnEnsSpec) => ens.postFn stepCall)
+      pure (← mkDefValPure targetId allBs excTy (← `(let $s0Id:ident : Unit := (); (Qed.Server.srvFinish $s0Id $rawBody).2)) true, stepCall, none, ← mkAppTermsPure targetId callArgs, allBs, none, #[targetId], (·.postFn stepCall))
     else
-      let defCmd ← noUnusedVarsPure (← `(command| @[noinline, nospecialize] def $targetId {m : Type → Type} [Monad m] [Qed.Server.MonadServer m] $[$(← c.atomicBindersPure):bracketedBinder]* $[$allBs:bracketedBinder]* : m $excTy := $(← mkAppC ``Qed.Server.srvFinishM #[rawBody])))
+      let defCmd ← noUnusedVarsPure (← `(command| @[noinline, specialize] def $targetId {m : Type → Type} [Monad m] [Qed.Server.MonadServer m] $[$(← c.atomicBindersPure):bracketedBinder]* $[$allBs:bracketedBinder]* : m $excTy := $(← mkAppC ``Qed.Server.srvFinishM #[rawBody])))
       let hCall ← mkAppTermsPure targetId bArgs
       let invCmd? ← if !c.hasState then pure none else do
         let invUnfolds := #[c.stateInvId] ++ c.statefulHelperIds
-        some <$> mkSrvThmPure invThmId allBs (← mkAppC ``Qed.Server.ProgPreservesInv #[c.stateInvId, ← mkAscribePure hCall (← mkAppC ``Qed.Server.ThreadProg #[c.stateId, ← `(_)])])
-          (← `(Lean.Parser.Tactic.tacticSeq| qedSrvProveAsync $targetId [$[$invUnfolds],*] $fnLit $singleInvLbl))
+        some <$> mkSrvThmPure invThmId allBs (← mkAppC ``Qed.Server.ProgPreservesInv #[c.stateInvId, ← mkAscribePure hCall (← mkAppC ``Qed.Server.ThreadProg #[c.stateId, ← `(_)])]) (← `(Lean.Parser.Tactic.tacticSeq| qedSrvProveAsync $targetId [$[$invUnfolds],*] $fnLit $singleInvLbl))
       let (invT, tyT, extra) ← if c.hasState then pure ((c.stateInvId : Term), (c.stateId : Term), #[c.stateInvId]) else pure (← `(fun _ : Unit => True), mkCIdent ``Unit, #[])
       pure (defCmd, hCall, invCmd?, ← mkAppTermsPure targetId callArgs, allBs, some targetId, extra ++ c.statefulHelperIds, fun (ens : FnEnsSpec) => do
-        let outVar := mkIdent `_srvOut
-        mkAppC ``Qed.Server.ProgEnsures #[invT, ← `(fun ($outVar:ident : $excTy) => $(← ens.postFn outVar)), ← mkAscribePure hCall (← mkAppC ``Qed.Server.ThreadProg #[tyT, ← `(_)])])
-  let ensCmd? ← match ensSpec? with
-    | none => pure none
-    | some ens => some <$> mkSrvThmPure (c.fnSubId fnIdent "_ensures") ensBs (← mkEnsGoal ens) (← mkEnsProofTacPure ensAsync? (ensUnfolds.push ens.ensId) fnLit ens.labelStr ens.tac?)
+        let outVar := mkIdent `_srvOut; mkAppC ``Qed.Server.ProgEnsures #[invT, ← `(fun ($outVar:ident : $excTy) => $(← ens.postFn outVar)), ← mkAscribePure hCall (← mkAppC ``Qed.Server.ThreadProg #[tyT, ← `(_)])])
+  let ensCmd? ← ensSpec?.mapM fun ens => do mkSrvThmPure (c.fnSubId fnIdent "_ensures") ensBs (← mkEnsGoal ens) (← mkEnsProofTacPure ensAsync? (ensUnfolds.push ens.ensId) fnLit ens.labelStr ens.tac?)
   return (defCmd, targetCall, invCmd?, ensCmd?, callExpr)
 
 @[noinline] def elabServerHandler (isAsync : Bool) (fnStr : String) (fnIdent : Ident)
@@ -722,27 +668,25 @@ def ElabHandlerRes.isReadOnly (r : ElabHandlerRes) : Bool := !r.mutatesState && 
   let (allBinderIds, allBinderTys, callArgs) ← runSrvPQ do
     return (usedEnvIds ++ #[c.ctxId] ++ extraBinderIds, (← SrvElabCtx.envBinderTysOfPure usedEnvs) ++ #[mkCIdent ``Qed.Server.RequestCtx] ++ extraBinderTys,
             usedEnvIds.map (⟨·.raw⟩) ++ #[ctxArg?.getD ⟨c.ctxId.raw⟩] ++ extraCallArgs)
-  let hasEmit := blockHasEmit bodyStmts
-  let isStatefulPure := c.hasState && !isAsync
+  let (hasEmit, isStatefulPure) := (blockHasEmit bodyStmts, c.hasState && !isAsync)
   let isStatelessPure := !c.hasState && !isAsync && !hasEmit && !blockHasAtomic bodyStmts
-  let isPureStep := isStatefulPure || isStatelessPure
-  let (s0Id, es0Id, targetId) := (mkIdent `_s0, mkIdent `_es0, c.fnSubId fnIdent (if isPureStep then "_step" else "_handler"))
+  let (isPureStep, s0Id, es0Id) := (isStatefulPure || isStatelessPure, mkIdent `_s0, mkIdent `_es0)
+  let targetId := c.fnSubId fnIdent (if isPureStep then "_step" else "_handler")
   let (rawBody, lSt) ← liftM <| (if isStatefulPure then lowerPureBlock (if hasEmit then { baseCtx with emitAcc? := some es0Id } else baseCtx) false s0Id s0Id bodyStmts
     else if isStatelessPure then lowerPureBlock { baseCtx with stateRule := .statelessServer } false s0Id s0Id bodyStmts
     else lowerAsyncBlock baseCtx (if c.hasState then some ⟨c.stateId.raw⟩ else none) bodyStmts).run {}
-  recordSrvExtRoots lSt.extRoots; let isReadOnly := lSt.mutated.isEmpty
+  recordSrvLowerState lSt; let isReadOnly := lSt.mutated.isEmpty
   let (defCmd, targetCall, invCmd?, ensCmd?, callExpr) ← runSrvPQ (mkHandlerCmdsPure c isStatefulPure isStatelessPure fnStr fnIdent targetId s0Id es0Id allBinderIds allBinderTys callArgs payloadTerm errTyTerm rawBody isReadOnly hasEmit ensSpec?)
   elabSrvCmd defCmd; if (← hasSrvErrors) then return none
   if let some ic := invCmd? then
-    if isStatefulPure && isReadOnly then deferSrvCmd ic else deferInvProofs (!isStatefulPure) fnStr fnIdent targetId allBinderIds allBinderTys targetCall ic
+    if isStatefulPure && isReadOnly then deferSrvCmd ic else deferSrvProof do
+      elabCommand ic; if hasNewErrors (← get).messages c.priorRep c.priorUnrep then return false
+      (elabServerFnInvariants (!isStatefulPure) fnStr fnIdent targetId allBinderIds allBinderTys targetCall).run c
   if let some ec := ensCmd? then deferSrvCmd ec
-  let (runExpr, pureRunKind) ← if isStatefulPure then
-      pure (← liftM <| mkAtomicRunTerm (mkIdent `_sSnap) ⟨c.stateId.raw⟩ callExpr isReadOnly hasEmit,
-            if isReadOnly && !hasEmit then .statefulReadOnly callExpr else .monadic)
-    else if isStatelessPure then pure (← runSrvPQ (mkAppC ``Pure.pure #[callExpr]), .statelessPure callExpr)
-    else pure (callExpr, .monadic)
+  let (runExpr, pureRunKind) ← if isStatefulPure then pure (← liftM <| mkAtomicRunTerm (mkIdent `_sSnap) ⟨c.stateId.raw⟩ callExpr isReadOnly hasEmit, if isReadOnly && !hasEmit then .statefulReadOnly callExpr else .monadic)
+    else if isStatelessPure then pure (← runSrvPQ (mkAppC ``Pure.pure #[callExpr]), .statelessPure callExpr) else pure (callExpr, .monadic)
   return some { runExpr, targetId, isAsync := !isPureStep, allBinderIds, allBinderTys, mutatesState := !isReadOnly, dbWrite := lSt.dbWrite, hasEmit,
-                hasCookieOp := lSt.hasCookieOp, hasAsyncIo := lSt.hasAsyncIo, txUnsafeReason := lSt.txUnsafeReason, pureRunKind, usedEnvs }
+                hasCookieOp := lSt.hasCookieOp, hasSseOp := lSt.hasSseOp, hasAsyncIo := lSt.hasAsyncIo, txUnsafeReason := lSt.txUnsafeReason, pureRunKind, usedEnvs }
 
 end SrvHelpers
 end Qed.Server

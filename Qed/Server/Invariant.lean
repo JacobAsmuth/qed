@@ -5,20 +5,13 @@ import Qed.Server.Syntax
 import Qed.Server.Registry
 
 namespace Qed.Crypto
-theorem sha256Bytes_rfc6234_abc :
-    Qed.Proto.encodeHex (sha256Bytes "abc".toUTF8) =
-      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" := by decide +kernel
-theorem hmacSha256Bytes_rfc4231_tc2 :
-    Qed.Proto.encodeHex (hmacSha256Bytes "Jefe".toUTF8 "what do ya want for nothing?".toUTF8) =
-      "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" := by decide +kernel
+theorem sha256Bytes_rfc6234_abc : Qed.Proto.encodeHex (sha256Bytes "abc".toUTF8) = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" := by decide +kernel
+theorem hmacSha256Bytes_rfc4231_tc2 : Qed.Proto.encodeHex (hmacSha256Bytes "Jefe".toUTF8 "what do ya want for nothing?".toUTF8) = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" := by decide +kernel
 end Qed.Crypto
 
 namespace Qed.Server
-
-theorem srvDiteFalse_eq_true {P : Prop} [Decidable P] (t : P → Bool) :
-    ((if h : P then t h else false) = true) ↔ ∃ h : P, t h = true := by by_cases hP : P <;> simp [hP]
-theorem srvDiteFalse_eq_false {P : Prop} [Decidable P] (t : P → Bool) :
-    ((if h : P then t h else false) = false) ↔ ∀ h : P, t h = false := by by_cases hP : P <;> simp [hP]
+theorem srvDiteFalse_eq_true {P : Prop} [Decidable P] (t : P → Bool) : ((if h : P then t h else false) = true) ↔ ∃ h : P, t h = true := by by_cases hP : P <;> simp [hP]
+theorem srvDiteFalse_eq_false {P : Prop} [Decidable P] (t : P → Bool) : ((if h : P then t h else false) = false) ↔ ∀ h : P, t h = false := by by_cases hP : P <;> simp [hP]
 
 /-! ## Cached `Simp.Context` Rule Sets & Pipeline Combinators -/
 
@@ -29,24 +22,14 @@ private inductive ProgStepMode where | preserves | ensures | effSpec | noAtomic 
 private def mkNameSet (ns : Array Name) : NameSet := ns.foldl (·.insert ·) {}
 @[noinline] private def mkNm (pfx : Name) (s : String) : Name := (s.splitOn ".").foldl Name.str pfx
 @[noinline] private def srvNm (s : String) : Name := mkNm `Qed.Server s
-@[noinline] private def splitNms (pfx : Name) (s : String) : Array Name :=
-  (s.splitOn " ").toArray.foldl (init := #[]) fun a w => if w.isEmpty then a else a.push (mkNm pfx w)
+@[noinline] private def splitNms (pfx : Name) (s : String) : Array Name := (s.splitOn " ").toArray.foldl (init := #[]) fun a w => if w.isEmpty then a else a.push (mkNm pfx w)
 @[noinline] private def hasAnyConst (e : Expr) (p : Name → Bool) : Bool := (e.find? fun | .const c _ => p c | _ => false).isSome
 @[noinline] private def hasConst (e : Expr) (c : Name) : Bool := hasAnyConst e (· == c)
-
-@[noinline, nospecialize] private def findMeta {α β : Type} (xs : Array α) (f : α → MetaM (Option β)) : MetaM (Option β) :=
-  xs.foldlM (init := none) fun acc x => match acc with | some _ => pure acc | none => f x
-@[noinline, nospecialize] private def foldlGoalMeta {α : Type} (xs : Array α) (g0 : MVarId) (f : MVarId → α → MetaM (Option MVarId)) : MetaM (Option MVarId) :=
-  xs.foldlM (init := some g0) fun acc x => match acc with | none => pure none | some g => f g x
-@[noinline, nospecialize] private def runGoalPipe (g0 : MVarId) (fs : List (MVarId → MetaM (Option MVarId))) : MetaM (Option MVarId) :=
-  fs.foldlM (init := some g0) fun acc f => match acc with | none => pure none | some g => f g
-@[noinline, nospecialize] private def filterMapGoalsMeta (f : MVarId → MetaM (Option MVarId)) (gs : List MVarId) : MetaM (List MVarId) :=
-  gs.filterMapM f
-@[noinline, nospecialize] private def flatMapGoalsTactic (f : MVarId → TacticM (List MVarId)) (gs : List MVarId) : TacticM (List MVarId) :=
-  gs.foldlM (init := []) fun acc g => return acc ++ (← f g)
-
-@[noinline] private def resolveIdentMeta (id : Ident) : MetaM Name := resolveGlobalConstNoOverload id
-@[noinline] private def resolveIdentsMeta (ids : Array Ident) : MetaM (Array Name) := mapMeta ids resolveIdentMeta
+@[noinline, nospecialize] private def findMeta {α β : Type} (xs : Array α) (f : α → MetaM (Option β)) : MetaM (Option β) := xs.foldlM (init := none) fun acc x => acc.elim (f x) (pure ∘ some)
+@[noinline, nospecialize] private def foldlGoalMeta {α : Type} (xs : Array α) (g0 : MVarId) (f : MVarId → α → MetaM (Option MVarId)) : MetaM (Option MVarId) := xs.foldlM (init := some g0) fun acc x => acc.bindM (f · x)
+@[noinline, nospecialize] private def runGoalPipe (g0 : MVarId) (fs : List (MVarId → MetaM (Option MVarId))) : MetaM (Option MVarId) := fs.foldlM (init := some g0) fun acc f => acc.bindM f
+@[noinline, nospecialize] private def flatMapGoalsTactic (f : MVarId → TacticM (List MVarId)) (gs : List MVarId) : TacticM (List MVarId) := gs.foldlM (init := []) fun acc g => (acc ++ ·) <$> f g
+@[noinline] private def resolveIdentsMeta (ids : Array Ident) : MetaM (Array Name) := mapMeta ids (resolveGlobalConstNoOverload ·)
 
 private def strLenSP : Array Name := #[``qedReduceStrLen]
 private def valUnwrapSimpNames : Array Name := splitNms `Qed.Server "srvGetAt_eq SrvIdx.toNat_nat SrvIdx.toNat_fin" ++ valUnwrapBaseNames
@@ -82,13 +65,8 @@ private abbrev trySaveOpt {α : Type} (act : MetaM (Option α)) : MetaM (Option 
   let (ctx, sps) ← mkCachedSimpCtx key ns cfg sp dsimpOnly
   if allHyps then simpGoalAllHyps g ctx sps dsimpOnly else simpGoalOnly g ctx sps fvs simpTgt dsimpOnly
 
-@[noinline] private def dsimpCodecGoal (g : MVarId) : MetaM (Option MVarId) :=
-  simpCached g "dsimpCodec" (#[``Qed.Lang.QedVal.val, ``Qed.Server.SrvIdx.toNat, ``Qed.Server.SrvLiftOpt.liftOpt, ``Qed.Server.srvGetAt] ++ optCodecSimpNames)
-    { zetaDelta := false } #[] #[] true true
-
-@[noinline] private def dsimpCodecAndStrLen (g0 : MVarId) : MetaM (Option MVarId) :=
-  runGoalPipe g0 [dsimpCodecGoal, fun g => simpCached g "strLenOnly" #[] { zetaDelta := false } strLenSP]
-
+@[noinline] private def dsimpCodecGoal (g : MVarId) : MetaM (Option MVarId) := simpCached g "dsimpCodec" (#[``Qed.Lang.QedVal.val, ``Qed.Server.SrvIdx.toNat, ``Qed.Server.SrvLiftOpt.liftOpt, ``Qed.Server.srvGetAt] ++ optCodecSimpNames) { zetaDelta := false } #[] #[] true true
+@[noinline] private def dsimpCodecAndStrLen (g0 : MVarId) : MetaM (Option MVarId) := runGoalPipe g0 [dsimpCodecGoal, fun g => simpCached g "strLenOnly" #[] { zetaDelta := false } strLenSP]
 private def srvHelperSet : NameSet := mkNameSet #[``srvGetAt, ``Qed.Lang.QedVal.val, ``SrvIdx.toNat, ``SrvLiftOpt.liftOpt]
 private def hasSrvHelperConst (e : Expr) : Bool := hasAnyConst e fun c => srvHelperSet.contains c || c == ``id
 
@@ -113,14 +91,12 @@ private def hasSrvHelperConst (e : Expr) : Bool := hasAnyConst e fun c => srvHel
 
 @[noinline] private def unfoldSrvHelpersGoal (g0 : MVarId) : MetaM MVarId := do
   let (g, hIdx, propFVars) ← foldlMeta (← userDecls g0) (g0, (← g0.withContext getLCtx).size, (#[] : Array FVarId)) fun (g, hIdx, pfs) (decl, ty) => do
-    if isSrvEqDecl decl then return (g, hIdx, pfs)
-    if !(← g.withContext (isPropSafe ty)) then return (g, hIdx, pfs)
+    if isSrvEqDecl decl || !(← g.withContext (isPropSafe ty)) then return (g, hIdx, pfs)
     let (g', nxt) ← maybeRenameMacro g decl "_srvSplitH" hIdx
     return (g', nxt, if hasSrvHelperConst ty then pfs.push decl.fvarId else pfs)
   let (g, _) ← foldlMeta propFVars.reverse (g, hIdx) fun (g, hIdx) fv => do
     let some decl := (← g.withContext getLCtx).find? fv | return (g, hIdx)
-    let ty ← g.withContext (instantiateMVars decl.type)
-    if !hasSrvHelperConst ty then return (g, hIdx)
+    let ty ← g.withContext (instantiateMVars decl.type); if !hasSrvHelperConst ty then return (g, hIdx)
     let ty' ← g.withContext (unfoldSrvHelpersExpr ty); if ty' == ty then return (g, hIdx)
     let (g, hIdx) ← if (← goalType g).containsFVar fv then let (cand, nxt) ← nextFreshSrvName g "_srvFreeH" hIdx; pure ((← (← g.assert cand ty' (mkFVar fv)).intro1P).2, nxt) else pure (g, hIdx)
     return (← tryGoalM g (·.changeLocalDecl fv ty'), hIdx)
@@ -130,16 +106,15 @@ private def hasSrvHelperConst (e : Expr) : Bool := hasAnyConst e fun c => srvHel
 
 @[noinline] private def simpHypsEachGoal (g0 : MVarId) : MetaM (Option MVarId) := do
   let hFVars ← g0.withContext <| collectLCtxDecls (includeLet := false) fun d => do
-    if d.userName.hasMacroScopes || isSrvEqDecl d then return none
-    if ← isPropSafe (← instantiateMVars d.type) then return some d.fvarId else return none
+    if !d.userName.hasMacroScopes && !isSrvEqDecl d then if ← isPropSafe (← instantiateMVars d.type) then return some d.fvarId
+    return none
   let some g ← (if hFVars.isEmpty then pure (some g0) else do
     let (hypCtx, _) ← mkCachedSimpCtx "hypSimpEach"
       (#[``id_eq, ``ne_eq, ``Prod.mk.injEq, ``Option.some.injEq, ``Except.ok.injEq, ``Except.error.injEq, ``reduceCtorEq,
          ``Qed.Lang.not_qedAndProp, ``Qed.Lang.not_qedOrProp] ++ ensPostSimpNames ++ diteFalseSimpNames ++ unwrapOkSimpNames ++
        valUnwrapSimpNames ++ liftOptSimpNames ++ optCodecSimpNames ++ arrayCoreSimpNames ++ boolSimpNames)
-    match ← trySaveOpt (some <$> (match (← simpGoal g0 hypCtx #[] none false hFVars).1 with | none => pure none | some (_, g') => pure (some g'))) with
-    | some r => pure r
-    | none => foldlGoalMeta hFVars g0 fun g fv => simpGoalOnly g hypCtx #[] #[fv] false false) | return none
+    match ← trySaveOpt (do return some ((← simpGoal g0 hypCtx #[] none false hFVars).1.map Prod.snd)) with
+    | some r => pure r | none => foldlGoalMeta hFVars g0 fun g fv => simpGoalOnly g hypCtx #[] #[fv] false false) | return none
   simpCached g "tgtSimpEach" (#[``id_eq, ``ne_eq, ``Array.forall_push, ``Array.sumBy_empty, ``Array.sumBy_push] ++
     stepCombSimpNames ++ valUnwrapSimpNames ++ liftOptSimpNames ++ arrayCoreSimpNames ++ boolSimpNames)
 
@@ -203,14 +178,13 @@ private def isTinyProofExpr (e : Expr) : Bool :=
         restoreState saved
         let (innerTy, predFn) := (expWhnf.getAppArgs[0]!, expWhnf.getAppArgs[1]!)
         let valExpr ← elabTermEnsuringType valStx (some innerTy); synthesizeSyntheticMVarsNoPostponing; let valExpr ← instantiateMVars valExpr
-        let goalProp := mkApp predFn valExpr; let isLit := valExpr.isLit || (valExpr.getAppFn.isConstOf ``OfNat.ofNat && !valExpr.hasFVar)
+        let (goalProp, isLit) := (mkApp predFn valExpr, valExpr.isLit || (valExpr.getAppFn.isConstOf ``OfNat.ofNat && !valExpr.hasFVar))
         let localFacts ← if isLit then pure #[] else liftMetaM <| collectFacts { scanLCtx := false, includeFin := true } #[valExpr]
         let prf? ← match ← proveGoalWithMeta localFacts goalProp (solveAutoFieldFast isLit) with
           | some p => pure (some p) | none => proveGoalWithMeta (← collectProofFacts #[valExpr]) goalProp (fun g _ => solveRefinementSlow g)
         let some prfExpr := prf? | throwFieldRuleFailed stx predFn valExpr
         return ← mkAppOptM ``Qed.Field.mk #[some innerTy, some predFn, some valExpr, some (← wrapAuxProof goalProp prfExpr)]
-      else return ← try elabTermEnsuringType valStx (some expTy)
-        catch _ => do let raw ← elabTerm valStx none; ensureHasType expTy (← mkAppM ``Qed.Lang.QedVal.val #[raw])
+      else return ← try elabTermEnsuringType valStx (some expTy) catch _ => do ensureHasType expTy (← mkAppM ``Qed.Lang.QedVal.val #[← elabTerm valStx none])
   let e ← elabTerm valStx none; synthesizeSyntheticMVars (postpone := .yes)
   let ty ← whnf (← instantiateMVars (← inferType e))
   maybeEnsureType expectedType? (← if ty.isAppOfArity ``Qed.Field 2 then mkAppM ``Qed.Field.val #[e] else pure e)
@@ -271,8 +245,7 @@ private def boundsSkipSet : NameSet := mkNameSet #[``srvGetAt, ``RequestCtx, ``A
   let sizeFVars ← g1.withContext <| collectLCtxDecls (includeLet := false) fun d => do
     if d.userName.hasMacroScopes then return none
     let ty ← instantiateMVars d.type
-    if ← isPropSafe ty then
-      if hasAnyConst ty boundsKeepSet.contains && !hasAnyConst ty boundsSkipSet.contains then return some d.fvarId
+    if ← isPropSafe ty then if hasAnyConst ty boundsKeepSet.contains && !hasAnyConst ty boundsSkipSet.contains then return some d.fvarId
     return none
   return (← runGoalPipe g1 [
     fun g => if sizeFVars.isEmpty then pure (some g) else tryGoalOptM g (simpCached · "boundsHyp" (#[``id_eq, ``ne_eq, ``Qed.Lang.not_qedAndProp, ``Qed.Lang.not_qedOrProp] ++ valUnwrapSimpNames ++ boolSimpNames) {} #[] sizeFVars false),
@@ -280,21 +253,16 @@ private def boundsSkipSet : NameSet := mkNameSet #[``srvGetAt, ``RequestCtx, ``A
 
 @[noinline] private def solveBoundsSlow (g0 : MVarId) : MetaM Bool := do
   let some g' ← runGoalPipe g0 [
-    liftStep (tryGoalM · unfoldSrvHelpersGoal),
-    fun g => do tryGoalOptM g (simpGoalAllHyps · (← mkEmptyDsimpCtx { zetaDelta := true }) #[] true),
+    liftStep (tryGoalM · unfoldSrvHelpersGoal), fun g => do tryGoalOptM g (simpGoalAllHyps · (← mkEmptyDsimpCtx { zetaDelta := true }) #[] true),
     (simpCached · "arrayAndBool" arrayAndBoolSimpNames { zetaDelta := true } (allHyps := true)),
-    liftStep fun g => try Prod.fst <$> splitAndHypsGoal g catch _ => pure g,
-    closeIf tryCloseSrvTrivial, closeIf tryDirectOmega,
-    fun g => do trySimpAll g (← mkSimpCtxWithBase #[] { zetaDelta := true }),
-    closeIf tryDirectOmega] | return true
+    liftStep fun g => try Prod.fst <$> splitAndHypsGoal g catch _ => pure g, closeIf tryCloseSrvTrivial, closeIf tryDirectOmega,
+    fun g => do trySimpAll g (← mkSimpCtxWithBase #[] { zetaDelta := true }), closeIf tryDirectOmega] | return true
   let (spCtx, _) ← mkCachedSimpCtx "boundsSplitSize" #[``Array.size_set, ``Array.size_push] { zetaDelta := true }
   let rec splitLoop : Nat → List MVarId → MetaM Bool
     | _, [] => return true | 0, _ => return false
     | f + 1, cur :: rest => do
         if let some sgs ← trySplitTarget cur then splitLoop f (sgs ++ rest)
-        else match ← simpGoalAllHyps cur spCtx with
-          | none => splitLoop f rest
-          | some c' => if ← tryDirectOmega c' then splitLoop f rest else return false
+        else match ← simpGoalAllHyps cur spCtx with | none => splitLoop f rest | some c' => if ← tryDirectOmega c' then splitLoop f rest else return false
   splitLoop 16 [g']
 
 @[noinline] private def elabSrvArrOrDictOp (stx : Syntax) (arrStx idxStx : Term) (valStx? : Option Term) (expectedType? : Option Expr) : TermElabM Expr := do
@@ -302,18 +270,15 @@ private def boundsSkipSet : NameSet := mkNameSet #[``srvGetAt, ``RequestCtx, ``A
   let arrExpr ← instantiateMVars arrExpr; let arrTy ← whnf (← inferType arrExpr)
   if arrTy.isAppOfArity `Qed.Dict 2 then
     let keyExpr ← elabTermEnsuringType idxStx (some arrTy.getAppArgs[0]!)
-    let res ← match valStx? with
+    return ← maybeEnsureType expectedType? (← match valStx? with
       | none => mkAppM `Qed.Dict.get #[arrExpr, keyExpr]
-      | some v => do mkAppM `Qed.Dict.set #[arrExpr, keyExpr, ← elabAutoFieldTerm v v (some arrTy.getAppArgs[1]!)]
-    return ← maybeEnsureType expectedType? res
-  unless arrTy.isAppOfArity ``Array 1 do
-    throwErrorAt arrStx m!"expected an array (`T[]`) for {if valStx?.isSome then "indexed assignment" else "indexing"}, got `{← ppExpr arrTy}`"
+      | some v => do mkAppM `Qed.Dict.set #[arrExpr, keyExpr, ← elabAutoFieldTerm v v (some arrTy.getAppArgs[1]!)] )
+  unless arrTy.isAppOfArity ``Array 1 do throwErrorAt arrStx m!"expected an array (`T[]`) for {if valStx?.isSome then "indexed assignment" else "indexing"}, got `{← ppExpr arrTy}`"
   let elemTy := arrTy.getAppArgs[0]!
   let idxNatExpr ← elabTermEnsuringType (← `(Qed.Server.SrvIdx.toNat $idxStx)) (some (mkConst ``Nat))
-  let valExpr? ← match valStx? with | none => pure none | some v => some <$> elabAutoFieldTerm v v (some elemTy)
+  let valExpr? ← valStx?.mapM fun (v : Term) => elabAutoFieldTerm v v (some elemTy)
   synthesizeSyntheticMVarsNoPostponing
-  let (arrExpr, idxNatExpr) := (← instantiateMVars arrExpr, ← instantiateMVars idxNatExpr)
-  let valExpr? ← match valExpr? with | none => pure none | some v => some <$> instantiateMVars v
+  let (arrExpr, idxNatExpr, valExpr?) := (← instantiateMVars arrExpr, ← instantiateMVars idxNatExpr, ← valExpr?.mapM instantiateMVars)
   let goalProp ← mkAppM ``LT.lt #[idxNatExpr, ← mkAppM ``Array.size #[arrExpr]]
   let (baseArr, sizeEqOpt?) ← proveSizeEqChain arrExpr
   let ltPrf ← if let some basePrf ← proveGoalWithMeta #[] (← mkAppM ``LT.lt #[idxNatExpr, ← mkAppM ``Array.size #[baseArr]]) (fun g _ => solveBoundsFast g) then
@@ -467,10 +432,8 @@ private theorem srv_forall_push {α : Type} {P : α → Prop} {xs : Array α} {v
   go 16 g0 false
 
 @[noinline] private def closeLeafGoal (g0 : MVarId) (allowDeepFallback : Bool := true) : TacticM (List MVarId) := do
-  let simpWNS (g : MVarId) : MetaM (Option MVarId) := do
-    if (← goalType g).consumeMData.isAppOf ``Qed.Server.srvWithNewState then simpCached g "withNewState" #[``Qed.Server.srvWithNewState_apply] else pure (some g)
-  let some g ← runGoalPipe g0 [
-    simpWNS, closeIf tryCloseSrvTrivial, dsimpTargetOnly, closeIf tryCloseSrvTrivial,
+  let simpWNS (g : MVarId) := do if (← goalType g).consumeMData.isAppOf ``Qed.Server.srvWithNewState then simpCached g "withNewState" #[``Qed.Server.srvWithNewState_apply] else pure (some g)
+  let some g ← runGoalPipe g0 [simpWNS, closeIf tryCloseSrvTrivial, dsimpTargetOnly, closeIf tryCloseSrvTrivial,
     liftStep fun g => do Prod.fst <$> splitAndHypsGoal (← tryGoalM g unfoldSrvHelpersGoal), (tryGoalOptM · simpHypsEachGoal)] | return []
   let (g, didSubst) ← substMatchEqHypsGoal g
   let some g ← runGoalPipe g [simpWNS, dsimpTargetOnly, dsimpCodecGoal, closeIf tryCloseSrvTrivial] | return []
@@ -482,22 +445,15 @@ private theorem srv_forall_push {α : Type} {P : α → Prop} {xs : Array α} {v
     if ← tryCloseSrvTrivial cg then return []
     flatMapGoalsTactic (fun pg => do
       if ← tryCloseSrvTrivial pg then return []
-      match ← rewriteTargetEqsLinearGoal pg with
-      | none => return []
-      | some rg => return (← finishAtomGoal rg allowDeepFallback).toList) (← peelArrayForallGoal cg allowDeepFallback)) (← splitGoalAnds g)
+      match ← rewriteTargetEqsLinearGoal pg with | none => return [] | some rg => return (← finishAtomGoal rg allowDeepFallback).toList) (← peelArrayForallGoal cg allowDeepFallback)) (← splitGoalAnds g)
 
 private def exprHasSplittable (e : Expr) : Bool := hasAnyConst e fun c => c == ``ite || c == ``dite || c.toString.contains ".match_"
 
 @[noinline] private def splitEqHypGoal (g0 : MVarId) : MetaM (Option (List MVarId)) := do
   let (gCur, _, eqFVars) ← foldlMeta (← userDecls g0) (g0, (← g0.withContext getLCtx).size, (#[] : Array FVarId)) fun (gCur, idx, eqFVars) (d, ty) => do
-    if ty.isEq && exprHasSplittable ty then
-      let (g', nxt) ← maybeRenameMacro gCur d "_srvMatchEq" idx
-      return (g', nxt, eqFVars.push d.fvarId)
+    if ty.isEq && exprHasSplittable ty then let (g', nxt) ← maybeRenameMacro gCur d "_srvMatchEq" idx; return (g', nxt, eqFVars.push d.fvarId)
     else return (gCur, idx, eqFVars)
   findMeta eqFVars (trySplitLocalDecl gCur)
-
-@[noinline] private def goalHasSplittableHyp (g : MVarId) : MetaM Bool := do
-  return (← userDecls g).any fun (_, ty) => hasConst ty ``Qed.Server.srvLetEq || (ty.isEq && exprHasSplittable ty)
 
 @[noinline] private def proveStepSingleGoal (g0 : MVarId) (allStepCtx : Simp.Context) : TacticM (List MVarId) := do
   let some g2 ← simpGoalAllHyps (← g0.intros).2 allStepCtx | return []
@@ -507,16 +463,14 @@ private def exprHasSplittable (e : Expr) : Bool := hasAnyConst e fun c => c == `
         if ← tryCloseSrvTrivial g then return ← stepTargetLoop fuel rest
         let (gLet, didLet) ← elimAllSrvLetEqTarget g
         if didLet then return ← stepTargetLoop fuel ((← simpGoalOnly gLet allStepCtx).toList ++ rest)
-        match ← trySplitTarget g with
-        | some sgs => return ← stepTargetLoop fuel ((← filterMapGoalsMeta (simpGoalOnly · allStepCtx) sgs) ++ rest)
-        | none =>
-            if ← goalHasSplittableHyp g then
-              let s ← saveState
-              if (← closeLeafGoal g false).isEmpty then return ← stepTargetLoop fuel rest
-              restoreState s
-              if let some gHypLet ← elimSrvLetEqGoal g true then return ← stepTargetLoop fuel ((← simpGoalOnly gHypLet allStepCtx).toList ++ rest)
-              if let some eqSgs ← splitEqHypGoal g then return ← stepTargetLoop fuel ((← filterMapGoalsMeta (simpGoalAllHyps · allStepCtx) eqSgs) ++ rest)
-            return (← closeLeafGoal g true) ++ (← stepTargetLoop fuel rest)
+        if let some sgs ← trySplitTarget g then return ← stepTargetLoop fuel ((← sgs.filterMapM (simpGoalOnly · allStepCtx)) ++ rest)
+        if (← userDecls g).any fun (_, ty) => hasConst ty ``Qed.Server.srvLetEq || (ty.isEq && exprHasSplittable ty) then
+          let s ← saveState
+          if (← closeLeafGoal g false).isEmpty then return ← stepTargetLoop fuel rest
+          restoreState s
+          if let some gHypLet ← elimSrvLetEqGoal g true then return ← stepTargetLoop fuel ((← simpGoalOnly gHypLet allStepCtx).toList ++ rest)
+          if let some eqSgs ← splitEqHypGoal g then return ← stepTargetLoop fuel ((← eqSgs.filterMapM (simpGoalAllHyps · allStepCtx)) ++ rest)
+        return (← closeLeafGoal g true) ++ (← stepTargetLoop fuel rest)
   stepTargetLoop 256 [g2]
 
 @[noinline] private def runProveStepOnGoals (gs : List MVarId) (userNames : Array Name) (fnStr lbl : String) (throwOnRem : Bool := true) : TacticM Unit := do
@@ -579,19 +533,12 @@ private def effSideSimpNames : Array Name :=
 
 @[noinline] private def tryCloseHypContradiction (contraCtx : Simp.Context) (g : MVarId) : MetaM Bool := do
   if ← tryRestoreMeta false id (g.contradictionCore {}) then return true
-  tryRestoreMeta false id do
-    match ← trySimpAll g contraCtx with
-    | none => return true
-    | some g' => if ← tryRestoreMeta false id (g'.contradictionCore {}) then return true else tryDirectOmega g'
-
+  tryRestoreMeta false id do match ← trySimpAll g contraCtx with | none => return true | some g' => if ← tryRestoreMeta false id (g'.contradictionCore {}) then return true else tryDirectOmega g'
 @[noinline] private def closeEffLeaf (effCtx : Simp.Context) (g : MVarId) : MetaM Bool := do
-  let (_, g1) ← g.intros
-  if ← tryCloseBasic g1 then return true
+  let (_, g1) ← g.intros; if ← tryCloseBasic g1 then return true
   match ← trySimpAll g1 effCtx with | none => return true | some g2 => tryCloseBasic g2
-
 @[noinline, nospecialize] private def tryApply1 (g : MVarId) (c : Name) (k : MVarId → MetaM Bool) : MetaM Bool :=
   tryRestoreMeta false id do match ← tryApplyConst g c with | some [g'] => k g' | _ => pure false
-
 @[noinline] private def tryCloseEffSideGoal (effCtx : Simp.Context) (g0 : MVarId) : MetaM Bool :=
   tryRestoreMeta false id do
     let (_, g) ← g0.intros
@@ -608,26 +555,17 @@ private def effSideSimpNames : Array Name :=
 
 private def commonProgHeadSet : NameSet := mkNameSet (splitNms `Qed.Server "ThreadProg.pure ThreadProg.bind srvFinishM srvSeqM dbRunTx srvForFoldM srvForRangeM" ++ #[``Pure.pure, ``Bind.bind, ``ite, ``dite])
 private def effSkipExtraSet : NameSet := mkNameSet (splitNms `Qed.Server "MonadServer.exec Db.dbRunChecked Db.dbInsertMany MonadAtomic.runAtomic MonadAtomic.runAtomicRead")
-
 private def isEffSkipUnfold (env : Environment) (c : Name) : Bool :=
-  commonProgHeadSet.contains c || effSkipExtraSet.contains c ||
-  (c == `Qed.Server.execExternalRaw && env.contains `Qed.Server.progEffSpec_execExternalRaw_bind) ||
-  (c == `Qed.Server.Webhook.postRaw && env.contains `Qed.Server.Webhook.progEffSpec_postRaw_bind)
-
-private def isNoAtomicStructuralHead (p : Expr) : Bool :=
-  match p.getAppFn.constName? with
-  | some c => commonProgHeadSet.contains c || c == ``Qed.Server.srvLetEq || c.toString.contains ".match_"
-  | none => false
-
-private structure StepCtx where
-  (env : Environment) (mode : ProgStepMode) (dCtx sCtx : Simp.Context) (contraCtx? effCtx? : Option Simp.Context)
+  commonProgHeadSet.contains c || effSkipExtraSet.contains c || (c == `Qed.Server.execExternalRaw && env.contains `Qed.Server.progEffSpec_execExternalRaw_bind) || (c == `Qed.Server.Webhook.postRaw && env.contains `Qed.Server.Webhook.progEffSpec_postRaw_bind)
+private def isNoAtomicStructuralHead (p : Expr) : Bool := match p.getAppFn.constName? with | some c => commonProgHeadSet.contains c || c == ``Qed.Server.srvLetEq || c.toString.contains ".match_" | none => false
+private structure StepCtx where (env : Environment) (mode : ProgStepMode) (dCtx sCtx : Simp.Context) (contraCtx? effCtx? : Option Simp.Context)
 
 @[noinline] private def StepCtx.normCont (c : StepCtx) (g : MVarId) (n : Nat) : MetaM (List MVarId) := do
   let g1 ← if n == 0 then pure g else Prod.snd <$> g.introN n
   if (← goalType g1).isConstOf ``True then g1.assign (mkConst ``True.intro); return []
   return (← normAsyncContGoal g1 c.dCtx c.sCtx).toList
 @[noinline] private def StepCtx.normSplits (c : StepCtx) (sgs : List MVarId) : MetaM (List MVarId) :=
-  filterMapGoalsMeta (fun sg => do normAsyncContGoal (← sg.intros).2 c.dCtx c.sCtx) sgs
+  sgs.filterMapM fun sg => do normAsyncContGoal (← sg.intros).2 c.dCtx c.sCtx
 @[noinline] private def StepCtx.filterEffSides (c : StepCtx) (sgs : List MVarId) : MetaM (List MVarId) :=
   match c.effCtx? with | none => dropTrivialGoals sgs | some eCtx => filterUnsolvedM (tryCloseEffSideGoal eCtx) sgs
 @[noinline] private def StepCtx.tryUnfoldHead (c : StepCtx) (g : MVarId) (tgtC expr : Expr) : MetaM (Option MVarId) := do
@@ -698,27 +636,22 @@ private def leafRuleMap : NameMap Name := mkNameMap #[
 
 @[noinline] private def stepProgOne (c : StepCtx) (g : MVarId) (tgtC prog : Expr) : MetaM (List MVarId × List (MVarId × Bool)) := do
   let head? := prog.getAppFn.constName?
-  if head? == some ``Qed.Server.srvLetEq then
-    if let some gLet ← elimSrvLetEqGoal g false then return ([], tagGoals false (← c.normCont gLet 0))
+  if head? == some ``Qed.Server.srvLetEq then if let some gLet ← elimSrvLetEqGoal g false then return ([], tagGoals false (← c.normCont gLet 0))
   let (isNoAtomic, isEff, isPreserves) := (c.mode == .noAtomic, c.mode == .effSpec, c.mode == .preserves)
   if let some head := head? then
     if isNoAtomic then
       if let some (lem, acts) := noAtomicRulesMap.get? head then if let some res ← applySubActs c g lem acts then return res
     else
-      if let some lem := leafRuleMap.get? head then
-        if let some sgs ← tryApplyConst g lem then return ([], tagGoals false (← c.normSplits (← dropTrivialGoals sgs)))
+      if let some lem := leafRuleMap.get? head then if let some sgs ← tryApplyConst g lem then return ([], tagGoals false (← c.normSplits (← dropTrivialGoals sgs)))
       if let some res ← applyFirstActs c g (structuralRule? isEff isPreserves false head) then return res
     if head == ``Bind.bind || head == ``Qed.Server.ThreadProg.bind then
       let pArg := (if head == ``Bind.bind then prog.getAppArgs[4]! else prog.getAppArgs[3]!).consumeMData
       if isNoAtomic then
         if let some [gLeft, gRight] ← tryApplyConst g ``Qed.Server.noAtomic_bind then
-          let leftRem ← if !isNoAtomicStructuralHead pArg then
-              if ← tryCloseConst gLeft ``Qed.Server.SafeIO.noAtomic then pure [] else pure [gLeft]
-            else pure [gLeft]
+          let leftRem ← if !isNoAtomicStructuralHead pArg then (if ← tryCloseConst gLeft ``Qed.Server.SafeIO.noAtomic then pure [] else pure [gLeft]) else pure [gLeft]
           return ([], tagGoals false (leftRem ++ (← c.normCont gRight 1)))
       else
-        if let some pHead := pArg.getAppFn.constName? then
-          if let some res ← applyFirstActs c g (structuralRule? isEff isPreserves true pHead) then return res
+        if let some pHead := pArg.getAppFn.constName? then if let some res ← applyFirstActs c g (structuralRule? isEff isPreserves true pHead) then return res
         if isEff then
           if exprHasSplittable pArg then if let some sgs ← trySplitTarget g then return ([], tagGoals true (← c.normSplits sgs))
           if let some g'' ← c.tryUnfoldHead g tgtC pArg then return ([], [(g'', false)])
@@ -727,33 +660,26 @@ private def leafRuleMap : NameMap Name := mkNameMap #[
             if let some res ← applySubActs c g ``Qed.Server.safeIOEnsures_bind [.norm 2] then return res
             if exprHasSplittable pArg then if let some sgs ← trySplitTarget g then return ([], tagGoals true (← c.normSplits sgs))
           if let some res ← applySubActs c g ``Qed.Server.ProgSpec.safeIO_bind [.norm 1] then return res
-  if isNoAtomic then
-    if !isNoAtomicStructuralHead prog then if ← tryCloseConst g ``Qed.Server.SafeIO.noAtomic then return ([], [])
-  else if c.mode == .ensures then
-    if let some [gImp] ← tryApplyConst g ``Qed.Server.safeIOEnsures_final then return ([gImp], [])
-  else if isPreserves && !hasAnyConst prog fun cn => cn == ``Qed.Server.MonadAtomic.runAtomic || cn == ``Qed.Server.MonadAtomic.runAtomicRead then
-    if ← tryCloseConst g ``Qed.Server.ProgSpec.of_safeIO then return ([], [])
-  else if isEff then
-    if let some g'' ← c.tryUnfoldHead g tgtC prog then return ([], [(g'', false)])
+  if isNoAtomic && !isNoAtomicStructuralHead prog then if ← tryCloseConst g ``Qed.Server.SafeIO.noAtomic then return ([], [])
+  if c.mode == .ensures then if let some [gImp] ← tryApplyConst g ``Qed.Server.safeIOEnsures_final then return ([gImp], [])
+  if isPreserves && !hasAnyConst prog fun cn => cn == ``Qed.Server.MonadAtomic.runAtomic || cn == ``Qed.Server.MonadAtomic.runAtomicRead then if ← tryCloseConst g ``Qed.Server.ProgSpec.of_safeIO then return ([], [])
+  if isEff then if let some g'' ← c.tryUnfoldHead g tgtC prog then return ([], [(g'', false)])
   match ← trySplitTarget g with
   | some sgs => return ([], tagGoals (!isNoAtomic) (← c.normSplits sgs))
   | none =>
-      let fbLem? := if isNoAtomic then some ``Qed.Server.SafeIO.noAtomic else if isPreserves then some ``Qed.Server.ProgSpec.of_safeIO else none
-      if let some fbLem := fbLem? then if ← tryCloseConst g fbLem then return ([], [])
+      if let some fbLem := if isNoAtomic then some ``Qed.Server.SafeIO.noAtomic else if isPreserves then some ``Qed.Server.ProgSpec.of_safeIO else none then
+        if ← tryCloseConst g fbLem then return ([], [])
       return ([g], [])
 
 @[noinline] private def stepProgLoop (mode : ProgStepMode) (dCtx sCtx : Simp.Context) (gInit : MVarId) : MetaM (List MVarId) := do
-  let env ← getEnv
   let (contraCtx?, effCtx?) ← if mode == .effSpec then
       pure (some (← mkCachedSimpCtx "effHypContra" effHypContraSimpNames {}).1, some (← mkCachedSimpCtx "effSide" effSideSimpNames {}).1)
     else pure (none, none)
-  let c : StepCtx := { env, mode, dCtx, sCtx, contraCtx?, effCtx? }
+  let c : StepCtx := { env := ← getEnv, mode, dCtx, sCtx, contraCtx?, effCtx? }
   let extractProg? (e : Expr) : Option Expr := match e.getAppFn.constName?, e.getAppNumArgs with
-    | some ``Qed.Server.ProgEffSpec, 8 => some e.getAppArgs[7]!
-    | some ``Qed.Server.ProgSpec, 7 => some e.getAppArgs[6]!
+    | some ``Qed.Server.ProgEffSpec, 8 => some e.getAppArgs[7]! | some ``Qed.Server.ProgSpec, 7 => some e.getAppArgs[6]!
     | some ``Qed.Server.ProgPreservesStepRel, 5 | some ``Qed.Server.ProgEnsures, 5 => some e.getAppArgs[4]!
-    | some ``Qed.Server.ProgPreservesInv, 4 => some e.getAppArgs[3]!
-    | some ``Qed.Server.NoAtomic, 3 => some e.getAppArgs[2]! | _, _ => none
+    | some ``Qed.Server.ProgPreservesInv, 4 => some e.getAppArgs[3]! | some ``Qed.Server.NoAtomic, 3 => some e.getAppArgs[2]! | _, _ => none
   let rec loop : Nat → List (MVarId × Bool) → MetaM (List MVarId)
     | 0, gs => return gs.map Prod.fst | _, [] => return []
     | fuel + 1, (g, checkContra) :: rest => do
@@ -764,27 +690,19 @@ private def leafRuleMap : NameMap Name := mkNameMap #[
         return done ++ (← loop fuel (next ++ rest))
   loop 256 [(gInit, true)]
 
-@[noinline] private def initAsyncSimpAndNorm (g : MVarId) (unfoldConsts : Array Name) : TacticM (Simp.Context × Simp.Context × Option MVarId) := do
-  let (dCtx, _) ← mkCachedSimpCtx "asyncDsimp" #[``Qed.Server.SrvUnwrap.unwrap, ``Qed.Server.SrvErr.ofApi, ``Qed.Server.SrvUnwrapOpt.unwrapOpt] { zetaDelta := false } #[] true
-  let (sCtx, _) ← mkCachedSimpCtx "asyncNorm" (stepCombSimpNames ++ stepLetEqSimpNames ++ ensPostSimpNames ++ #[``Qed.Server.threadProg_pure_bind, ``Qed.Server.threadProg_pure_bind', ``Qed.Server.threadProg_bind_pure_left, ``Qed.Server.threadProg_bind_pure_left', ``Qed.Server.threadProg_bind_assoc, ``Qed.Server.threadProg_bind_assoc_inner, ``Qed.Server.threadProg_bind_assoc'])
-  let gInit? ← runGoalPipe (← g.intros).2 [fun g => do tryGoalOptM g (simpGoalOnly · (← mkDynamicSimpCtx unfoldConsts)), (normAsyncContGoal · dCtx sCtx)]
-  return (dCtx, sCtx, gInit?)
-
 @[noinline] private def elabProgProve (mode : ProgStepMode) (handlerId : Ident) (invUnfoldIds : Array Ident)
     (fnLabel invLabel : String) (throwOnRem : Bool := true) : TacticM Unit := do
   let g0 ← getMainGoal
-  let g1 ← if mode == .preserves then
-      let some g' ← tryCloseConstMutInv g0 | replaceMainGoal []; return
-      pure g'
-    else pure g0
-  let handlerConst ← resolveIdentMeta handlerId; let userNames ← resolveIdentsMeta invUnfoldIds
+  let g1 ← if mode == .preserves then match ← tryCloseConstMutInv g0 with | some g' => pure g' | none => replaceMainGoal []; return else pure g0
+  let (handlerConst, userNames) := (← resolveGlobalConstNoOverload handlerId, ← resolveIdentsMeta invUnfoldIds)
   let (helperConsts, invConsts) := userNames.partition fun n => n.getString!.startsWith "_fn_"
   let extraUnfolds ← if mode == .effSpec then do let env ← getEnv; pure (effWrapperUnfoldNames.filter env.contains) else pure #[]
-  let (dCtx, sCtx, some gInit) ← initAsyncSimpAndNorm g1 (#[handlerConst] ++ helperConsts ++ extraUnfolds) | replaceMainGoal []; return
+  let (dCtx, _) ← mkCachedSimpCtx "asyncDsimp" #[``Qed.Server.SrvUnwrap.unwrap, ``Qed.Server.SrvErr.ofApi, ``Qed.Server.SrvUnwrapOpt.unwrapOpt] { zetaDelta := false } #[] true
+  let (sCtx, _) ← mkCachedSimpCtx "asyncNorm" (stepCombSimpNames ++ stepLetEqSimpNames ++ ensPostSimpNames ++ #[``Qed.Server.threadProg_pure_bind, ``Qed.Server.threadProg_pure_bind', ``Qed.Server.threadProg_bind_pure_left, ``Qed.Server.threadProg_bind_pure_left', ``Qed.Server.threadProg_bind_assoc, ``Qed.Server.threadProg_bind_assoc_inner, ``Qed.Server.threadProg_bind_assoc'])
+  let some gInit ← runGoalPipe (← g1.intros).2 [fun g => do tryGoalOptM g (simpGoalOnly · (← mkDynamicSimpCtx (#[handlerConst] ++ helperConsts ++ extraUnfolds))), (normAsyncContGoal · dCtx sCtx)] | replaceMainGoal []; return
   let rem ← stepProgLoop mode dCtx sCtx gInit
   if mode == .noAtomic then
-    setGoals rem
-    unless rem.isEmpty do Qed.Diag.throwUnsolvedGoals m!"Server helper `{handlerConst}` could not be proved `SafeIO` (no atomic state mutation):" m!"" (maxShown? := some 1) (goals? := some rem)
+    setGoals rem; unless rem.isEmpty do Qed.Diag.throwUnsolvedGoals m!"Server helper `{handlerConst}` could not be proved `SafeIO` (no atomic state mutation):" m!"" (maxShown? := some 1) (goals? := some rem)
   else runProveStepOnGoals rem invConsts fnLabel invLabel throwOnRem
 
 elab_rules : tactic

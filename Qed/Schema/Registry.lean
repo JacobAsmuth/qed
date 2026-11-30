@@ -25,17 +25,15 @@ open Lean in
 
 @[noinline] def resolveSchemaCtxArgs (ref : Lean.Syntax) (tag : String) (ctxBinders : Array Lean.Name)
     (props : Array (Lean.Syntax × String × Lean.Term)) (checkUnknown := true) : Lean.MacroM (Array Lean.Term) := do
-  let (ctxVals, ctxArg?) ← props.foldlM (init := (({} : Std.HashMap Lean.Name Lean.Term), (none : Option Lean.Term))) fun (m, ca) (attrRef, nm, v) => do
+  let (ctxVals, ctxArg?) ← props.foldlM (init := (({} : Std.HashMap Lean.Name Lean.Term), (none : Option Lean.Term))) fun (m, ca) (attrRef, nm, v) =>
     if nm == "ctx" && ctxBinders.size == 1 then pure (m, some v)
     else if ctxBinders.contains (.mkSimple nm) then pure (m.insert (.mkSimple nm) v, ca)
     else if checkUnknown then
       let valid := ["bind", "onSubmit", "key", "reset"] ++ ctxBinders.toList.map toString ++ (if ctxBinders.size == 1 then ["ctx"] else [])
       Lean.Macro.throwErrorAt attrRef s!"<{tag}>: unknown attribute `{nm}`{Qed.Diag.didYouMean nm valid} (valid: {String.intercalate ", " valid})"
     else pure (m, ca)
-  ctxBinders.mapM fun b =>
-    match ctxVals[b]? <|> ctxArg? with
-    | some v => pure v
-    | none => Lean.Macro.throwErrorAt ref s!"<{tag}> requires context attribute `{b}=\{…}`{if ctxBinders.size == 1 then " (or `ctx={…}`)" else ""}"
+  ctxBinders.mapM fun b => (ctxVals[b]? <|> ctxArg?).elim
+    (Lean.Macro.throwErrorAt ref s!"<{tag}> requires context attribute `{b}=\{…}`{if ctxBinders.size == 1 then " (or `ctx={…}`)" else ""}") pure
 
 /-! ## Shared JSON & Protobuf Struct Derivation -/
 
@@ -73,16 +71,11 @@ structure StructProtoOpts where mk ::
 
 private def numLit (n : Nat) : TSyntax `num := Syntax.mkNumLit (toString n)
 private def mkIdxId (pfx : String) (i : Nat) : Ident := mkIdent (Name.mkSimple s!"{pfx}{i}")
-@[noinline] private def mkInstCmd (tId leaf cls : Name) (t : Ident) (rhs : Term) : PureQuotM (TSyntax `command) :=
-  `(command| instance $(mkIdent (tId ++ leaf)):ident : $(mkCIdent cls) $t := $rhs)
-@[noinline] private def mkMatchAlt1 (pat rhs : Term) : PureQuotM (TSyntax ``Lean.Parser.Term.matchAltExpr) :=
-  `(Lean.Parser.Term.matchAltExpr| | $pat => $rhs)
-@[noinline] private def mkHaveTac (id : Ident) (ty? : Option Term) (pf : Term) : PureQuotM (TSyntax `tactic) :=
-  match ty? with | some ty => `(tactic| have $id:ident : $ty := $pf) | none => `(tactic| have $id:ident := $pf)
-@[noinline] private def mkLetTac (id : Ident) (ty? : Option Term) (rhs : Term) : PureQuotM (TSyntax `tactic) :=
-  match ty? with | some ty => `(tactic| let $id:ident : $ty := $rhs) | none => `(tactic| let $id:ident := $rhs)
-@[noinline] private def mkMatchDef (id : Ident) (inTy outTy : Term) (alts : Array (TSyntax ``Lean.Parser.Term.matchAltExpr)) : PureQuotM (TSyntax `command) :=
-  `(command| def $id : $inTy → $outTy $[$alts:matchAlt]*)
+@[noinline] private def mkInstCmd (tId leaf cls : Name) (t : Ident) (rhs : Term) : PureQuotM (TSyntax `command) := `(command| instance $(mkIdent (tId ++ leaf)):ident : $(mkCIdent cls) $t := $rhs)
+@[noinline] private def mkMatchAlt1 (pat rhs : Term) : PureQuotM (TSyntax ``Lean.Parser.Term.matchAltExpr) := `(Lean.Parser.Term.matchAltExpr| | $pat => $rhs)
+@[noinline] private def mkHaveTac (id : Ident) (ty? : Option Term) (pf : Term) : PureQuotM (TSyntax `tactic) := match ty? with | some ty => `(tactic| have $id:ident : $ty := $pf) | none => `(tactic| have $id:ident := $pf)
+@[noinline] private def mkLetTac (id : Ident) (ty? : Option Term) (rhs : Term) : PureQuotM (TSyntax `tactic) := match ty? with | some ty => `(tactic| let $id:ident : $ty := $rhs) | none => `(tactic| let $id:ident := $rhs)
+@[noinline] private def mkMatchDef (id : Ident) (inTy outTy : Term) (alts : Array (TSyntax ``Lean.Parser.Term.matchAltExpr)) : PureQuotM (TSyntax `command) := `(command| def $id : $inTy → $outTy $[$alts:matchAlt]*)
 
 @[noinline] private def mkStructCodecCtx (t : Ident) (fields : Array StructFieldSpec) (ctxBinders : Array (Ident × Term)) :
     PureQuotM (Array Ident × Array Term × Ident × Term × (Term → PureQuotM Term) × Array Ident × Array Term) := do
@@ -104,6 +97,14 @@ private def mkIdxId (pfx : String) (i : Nat) : Ident := mkIdent (Name.mkSimple s
 @[noinline] private def mkStructLeafPf (xId : Ident) (invCheck? : Option (Term × String)) : PureQuotM Term :=
   match invCheck? with | none => `(term| rfl) | some _ => `(term| dite_eq_left ($xId:ident)._inv)
 
+@[noinline] def mkProtoWrapCmdsPure (t toId fromId : Ident) (cbns : Array Ident) (cbts : Array Term) (tApp toApp fromApp : Term) (emitBytesCodec : Bool) : PureQuotM (Array (TSyntax `command)) := do
+  let (tId, xId) := (t.getId, mkIdent `x)
+  let mut cmds : Array (TSyntax `command) ← if !emitBytesCodec then pure #[] else do pure #[
+    ← `(command| def $(mkIdent (tId ++ `encodeBytes)) $[($cbns:ident : $cbts:term)]* ($xId:ident : $tApp) : Qed.Bytes := Qed.Proto.encodeFieldsSpec ($toApp $xId)),
+    ← `(command| def $(mkIdent (tId ++ `decodeBytes)) $[($cbns:ident : $cbts:term)]* (b : Qed.Bytes) : Except String $tApp := (Qed.Proto.decodeFieldsSpec b).bind ($fromApp))]
+  if cbns.isEmpty then cmds := cmds ++ #[← mkInstCmd tId `instToProto ``Qed.ToProto t (← `(.ofFields $toId)), ← mkInstCmd tId `instFromProto ``Qed.FromProto t (← `(.ofFields $fromId))]
+  return cmds
+
 @[noinline] private def emitJsonCodecWrappers (t toId fromId : Ident) (cbns : Array Ident) (cbts : Array Term)
     (tApp toApp fromApp : Term) (emitStringCodec emitNonNull : Bool) (nonNullPf : Term) : PureQuotM (Array (TSyntax `command)) := do
   let (tId, xId) := (t.getId, mkIdent `x)
@@ -119,91 +120,63 @@ private def mkIdxId (pfx : String) (i : Nat) : Ident := mkIdent (Name.mkSimple s
   let (tId, jId) := (t.getId, mkIdent `j)
   let (cbns, cbts, xId, tApp, appTo, fs, reads) ← mkStructCodecCtx t fields opts.ctxBinders
   let jsonPairs ← Lang.mapPQ (fields.zip reads) fun (f, rd) => `(($(Syntax.mkStrLit f.wireKey), Qed.ToJson.toJson $rd))
-  let jsonDecodes ← Lang.mapPQ fields fun f => let kLit := Syntax.mkStrLit f.wireKey; match f.codecTerm? with
-    | some inp => `(($inp).fromJsonField $jId $kLit) | none => `(Qed.FromJsonField.fromField (α := $(f.valTy)) $jId $kLit)
+  let jsonDecodes ← Lang.mapPQ fields fun f => let kLit := Syntax.mkStrLit f.wireKey; match f.codecTerm? with | some inp => `(($inp).fromJsonField $jId $kLit) | none => `(Qed.FromJsonField.fromField (α := $(f.valTy)) $jId $kLit)
   let (toBody, fromBody) := (← `(Qed.Json.obj [$[$jsonPairs:term],*]), ← mkStructFromBody fs jsonDecodes opts.invCheck?)
-  if !opts.emitNamedDefs then return #[
-    ← mkInstCmd tId `instToJson ``Qed.ToJson t (← `(⟨fun $xId:ident => $toBody⟩)),
-    ← mkInstCmd tId `instFromJson ``Qed.FromJson t (← `(⟨fun $jId:ident => $fromBody⟩))]
+  if !opts.emitNamedDefs then return #[← mkInstCmd tId `instToJson ``Qed.ToJson t (← `(⟨fun $xId:ident => $toBody⟩)), ← mkInstCmd tId `instFromJson ``Qed.FromJson t (← `(⟨fun $jId:ident => $fromBody⟩))]
   let (toId, fromId) := (mkIdent (tId ++ `toJson), mkIdent (tId ++ `fromJson))
-  let mut cmds : Array (TSyntax `command) := #[
-    ← `(command| def $toId $[($cbns:ident : $cbts:term)]* ($xId:ident : $tApp) : Qed.Json := $toBody),
+  let cmds : Array (TSyntax `command) := #[← `(command| def $toId $[($cbns:ident : $cbts:term)]* ($xId:ident : $tApp) : Qed.Json := $toBody),
     ← `(command| def $fromId $[($cbns:ident : $cbts:term)]* ($jId:ident : Qed.Json) : Except String $tApp := $fromBody)] ++
     (← emitJsonCodecWrappers t toId fromId cbns cbts tApp (← appTo ⟨toId.raw⟩) (← appTo ⟨fromId.raw⟩) opts.emitStringCodec opts.emitNonNull (← `(fun _ => nofun)))
   if !cbns.isEmpty || !opts.emitLawful then return cmds
-  let depthBoundExpr : Term ← match opts.fixedDepthBound with
-    | some d => `(term| $(numLit d))
-    | none   => `(term| 1 + $(← Lang.foldrPQ fields (← `(term| (0 : Nat))) fun f acc => `(term| Nat.max (Qed.LawfulJson.depthBound $(f.valTy)) $acc)))
+  let depthBoundExpr ← match opts.fixedDepthBound with | some d => `(term| $(numLit d)) | none => `(term| 1 + $(← Lang.foldrPQ fields (← `(term| (0 : Nat))) fun f acc => `(term| Nat.max (Qed.LawfulJson.depthBound $(f.valTy)) $acc)))
   let depthProofExpr ← Lang.foldrPQ reads (← `(term| Nat.le_refl 0)) fun rd acc => `(term| Qed.structMaxLeMax (Qed.LawfulJson.depth_toJson $rd) $acc)
   let fieldEqs ← Lang.mapPQ fields fun f => let (kLit, fId) := (Syntax.mkStrLit f.wireKey, f.ident); match f.codecTerm? with
     | some inp => `(term| $(mkIdent `Qed.Codec.fromJsonField_of_field) $inp ($toId $xId) $kLit ($xId.$fId:ident) rfl)
-    | none     => `(term| Qed.LawfulJson.fromField_of_field ($toId $xId) $kLit ($xId.$fId:ident) rfl)
-  let roundtripPf ← Lang.foldrPQ fieldEqs (← mkStructLeafPf xId opts.invCheck?) fun eqPf acc => `(term| Qed.exceptBind_eq $eqPf $acc)
-  let thmId := mkIdent (tId ++ `_fromJson_toJson)
-  return cmds ++ #[
-    ← `(command| private theorem $thmId ($xId:ident : $t) : $fromId ($toId $xId) = .ok $xId := by unfold $fromId; exact $roundtripPf),
-    ← `(command| instance $(mkIdent (tId ++ `instLawfulJson)):ident : Qed.LawfulJson $t where
-          depthBound := $depthBoundExpr; depth_toJson := fun $xId:ident => Nat.add_le_add_left $depthProofExpr 1; fromJson_toJson := $thmId)]
+    | none => `(term| Qed.LawfulJson.fromField_of_field ($toId $xId) $kLit ($xId.$fId:ident) rfl)
+  let (roundtripPf, thmId) := (← Lang.foldrPQ fieldEqs (← mkStructLeafPf xId opts.invCheck?) fun eqPf acc => `(term| Qed.exceptBind_eq $eqPf $acc), mkIdent (tId ++ `_fromJson_toJson))
+  return cmds ++ #[← `(command| private theorem $thmId ($xId:ident : $t) : $fromId ($toId $xId) = .ok $xId := by unfold $fromId; exact $roundtripPf),
+    ← `(command| instance $(mkIdent (tId ++ `instLawfulJson)):ident : Qed.LawfulJson $t where depthBound := $depthBoundExpr; depth_toJson := fun $xId:ident => Nat.add_le_add_left $depthProofExpr 1; fromJson_toJson := $thmId)]
 
 @[noinline] def mkProtoFieldTailsAndTagsPure (reads : Array Term) (needTagsPf : Bool) : PureQuotM (Term × Term) := do
-  Lang.foldrPQ reads.zipIdx (← `(term| ([] : List (Nat × Qed.Proto.WireVal))), ← `(term| (fun (_ : Nat × Qed.Proto.WireVal) h => False.elim (List.not_mem_nil h))))
-    fun (rd, i) (body, tags) => do
-      let body' ← `(term| Qed.ToProtoField.encodeProtoField $(numLit (i + 1)) $rd ++ $body)
-      return (body', ← if needTagsPf then `(term| Qed.Proto.msg_tags_pos_encodeAppend (Nat.zero_lt_succ $(numLit i)) $rd $tags) else pure tags)
+  Lang.foldrPQ reads.zipIdx (← `(term| ([] : List (Nat × Qed.Proto.WireVal))), ← `(term| (fun (_ : Nat × Qed.Proto.WireVal) h => False.elim (List.not_mem_nil h)))) fun (rd, i) (body, tags) => do
+    return (← `(term| Qed.ToProtoField.encodeProtoField $(numLit (i + 1)) $rd ++ $body),
+            ← if needTagsPf then `(term| Qed.Proto.msg_tags_pos_encodeAppend (Nat.zero_lt_succ $(numLit i)) $rd $tags) else pure tags)
 
-@[noinline] private def mkProtoRoundtripStep (n i : Nat) (f : StructFieldSpec) (rd : Term)
-    (tailIds gtIds : Array Ident) (xId? : Option Ident) : PureQuotM (Ident × Array (TSyntax `tactic)) := do
-  let kLit := numLit (i + 1)
-  let rawEq ← if i == 0 then `(term| Qed.Proto.decodeProtoField_hit 1 $rd $(tailIds[1]!) $(gtIds[1]!))
-    else `(term| Qed.Proto.decodeProtoField_mid $rd $(mkIdxId "_heq" i) $(mkIdxId "_hle" i) $(gtIds[i + 1]!))
-  let wrappedEq ← match f.codecTerm?, xId? with
-    | some inp, some xId => let fId := f.ident; `(term| $(mkIdent `Qed.Codec.fromProtoField_of_field) $inp $kLit $(tailIds[0]!) ($xId.$fId:ident) $rawEq)
-    | _, _ => pure rawEq
-  let hId := mkIdxId "_hp" i; let hTac ← mkHaveTac hId none wrappedEq
-  if i + 1 >= n then return (hId, #[hTac])
-  let (ppNext, heqNext, hleNext) := (mkIdxId "_pp" (i + 1), mkIdxId "_heq" (i + 1), mkIdxId "_hle" (i + 1))
-  let (ppRhs, eqPf, lePf) ← if i == 0 then
-      pure (← `(term| Qed.ToProtoField.encodeProtoField 1 $rd), ← `(term| rfl), ← `(term| Qed.Proto.allTagsLe_single 1 $rd))
-    else
-      pure (← `(term| $(mkIdxId "_pp" i) ++ Qed.ToProtoField.encodeProtoField $kLit $rd),
-            ← `(term| Qed.Proto.split_step $kLit $rd $(mkIdxId "_heq" i)), ← `(term| Qed.Proto.allTagsLe_append_step $(mkIdxId "_hle" i) $rd))
-  return (hId, #[hTac, ← mkLetTac ppNext none ppRhs,
-    ← mkHaveTac heqNext (some (← `(term| $(tailIds[0]!) = $ppNext ++ $(tailIds[i + 1]!)))) eqPf, ← mkHaveTac hleNext none lePf])
-
-@[noinline] def mkProtoFieldRoundtripTacsPure (fields : Array StructFieldSpec) (reads : Array Term) (xId? : Option Ident := none) :
-    PureQuotM (Array Ident × Array (TSyntax `tactic)) := do
+@[noinline] def mkProtoFieldRoundtripTacsPure (fields : Array StructFieldSpec) (reads : Array Term) (xId? : Option Ident := none) : PureQuotM (Array Ident × Array (TSyntax `tactic)) := do
   let n := fields.size; if n == 0 then return (#[], #[])
   let (tailIds, gtIds) := ((Array.range (n + 1)).map (mkIdxId "_pt"), (Array.range (n + 1)).map (mkIdxId "_hgt"))
-  let t0 := #[← mkLetTac tailIds[n]! (some (← `(term| List (Nat × Qed.Proto.WireVal)))) (← `(term| []))]
-  let t1 ← Lang.foldrPQ reads.zipIdx t0 fun (rd, i) acc => do return acc.push (← mkLetTac tailIds[i]! none (← `(term| Qed.ToProtoField.encodeProtoField $(numLit (i + 1)) $rd ++ $(tailIds[i + 1]!))))
-  let t2 := t1.push (← mkHaveTac gtIds[n]! (some (← `(term| Qed.Proto.AllTagsGt $(numLit n) $(tailIds[n]!)))) (← `(term| Qed.Proto.allTagsGt_nil $(numLit n))))
-  let t3 ← Lang.foldrPQ ((Array.range n).extract 1 n) t2 fun j acc => do
+  let t1 ← Lang.foldrPQ reads.zipIdx #[← mkLetTac tailIds[n]! (some (← `(term| List (Nat × Qed.Proto.WireVal)))) (← `(term| []))] fun (rd, i) acc => do
+    return acc.push (← mkLetTac tailIds[i]! none (← `(term| Qed.ToProtoField.encodeProtoField $(numLit (i + 1)) $rd ++ $(tailIds[i + 1]!))))
+  let t3 ← Lang.foldrPQ ((Array.range n).extract 1 n) (t1.push (← mkHaveTac gtIds[n]! (some (← `(term| Qed.Proto.AllTagsGt $(numLit n) $(tailIds[n]!)))) (← `(term| Qed.Proto.allTagsGt_nil $(numLit n))))) fun j acc => do
     return acc.push (← mkHaveTac gtIds[j]! (some (← `(term| Qed.Proto.AllTagsGt $(numLit j) $(tailIds[j]!)))) (← `(term| Qed.Proto.allTagsGt_step $(reads[j]!) $(gtIds[j + 1]!))))
   Lang.foldlPQ (Array.range n) (#[], t3) fun (pIdents, tacs) i => do
-    let (hId, stepTacs) ← mkProtoRoundtripStep n i fields[i]! reads[i]! tailIds gtIds xId?
-    return (pIdents.push hId, tacs ++ stepTacs)
+    let (f, rd, kLit, hId) := (fields[i]!, reads[i]!, numLit (i + 1), mkIdxId "_hp" i)
+    let rawEq ← if i == 0 then `(term| Qed.Proto.decodeProtoField_hit 1 $rd $(tailIds[1]!) $(gtIds[1]!))
+      else `(term| Qed.Proto.decodeProtoField_mid $rd $(mkIdxId "_heq" i) $(mkIdxId "_hle" i) $(gtIds[i + 1]!))
+    let wrappedEq ← match f.codecTerm?, xId? with
+      | some inp, some xId => `(term| $(mkIdent `Qed.Codec.fromProtoField_of_field) $inp $kLit $(tailIds[0]!) ($xId.$(f.ident):ident) $rawEq)
+      | _, _ => pure rawEq
+    let tacs := tacs.push (← mkHaveTac hId none wrappedEq)
+    if i + 1 >= n then return (pIdents.push hId, tacs)
+    let (ppRhs, eqPf, lePf) ← if i == 0 then pure (← `(term| Qed.ToProtoField.encodeProtoField 1 $rd), ← `(term| rfl), ← `(term| Qed.Proto.allTagsLe_single 1 $rd))
+      else pure (← `(term| $(mkIdxId "_pp" i) ++ Qed.ToProtoField.encodeProtoField $kLit $rd), ← `(term| Qed.Proto.split_step $kLit $rd $(mkIdxId "_heq" i)), ← `(term| Qed.Proto.allTagsLe_append_step $(mkIdxId "_hle" i) $rd))
+    let ppNext := mkIdxId "_pp" (i + 1)
+    return (pIdents.push hId, tacs ++ #[← mkLetTac ppNext none ppRhs, ← mkHaveTac (mkIdxId "_heq" (i + 1)) (some (← `(term| $(tailIds[0]!) = $ppNext ++ $(tailIds[i + 1]!)))) eqPf, ← mkHaveTac (mkIdxId "_hle" (i + 1)) none lePf])
 
 @[noinline] def mkStructProtoCmdsPure (t : Ident) (fields : Array StructFieldSpec) (opts : StructProtoOpts := {}) : PureQuotM (Array (TSyntax `command)) := do
   let (tId, fsId) := (t.getId, mkIdent `fs)
   let (cbns, cbts, xId, tApp, appTo, fs, reads) ← mkStructCodecCtx t fields opts.ctxBinders
   let (toId, fromId) := (mkIdent (tId ++ `toProtoFields), mkIdent (tId ++ `fromProtoFields))
   let (protoBody, tagsPosPf) ← mkProtoFieldTailsAndTagsPure reads (cbns.isEmpty && opts.emitLawful)
-  let protoDecodes ← Lang.mapIdxPQ fields fun f i => let kLit := numLit (i + 1); match f.codecTerm? with
-    | some inp => `(($inp).fromProtoField $kLit $fsId) | none => `(Qed.FromProtoField.decodeProtoField (α := $(f.valTy)) $kLit $fsId)
-  let mut cmds : Array (TSyntax `command) := #[
+  let protoDecodes ← Lang.mapIdxPQ fields fun f i => let kLit := numLit (i + 1); match f.codecTerm? with | some inp => `(($inp).fromProtoField $kLit $fsId) | none => `(Qed.FromProtoField.decodeProtoField (α := $(f.valTy)) $kLit $fsId)
+  let cmds : Array (TSyntax `command) := #[
     ← `(command| def $toId $[($cbns:ident : $cbts:term)]* ($xId:ident : $tApp) : List (Nat × Qed.Proto.WireVal) := $protoBody),
-    ← `(command| def $fromId $[($cbns:ident : $cbts:term)]* ($fsId:ident : List (Nat × Qed.Proto.WireVal)) : Except String $tApp := $(← mkStructFromBody fs protoDecodes opts.invCheck?))]
-  if opts.emitBytesCodec then cmds := cmds ++ #[
-    ← `(command| def $(mkIdent (tId ++ `encodeBytes)) $[($cbns:ident : $cbts:term)]* ($xId:ident : $tApp) : Qed.Bytes := Qed.Proto.encodeFieldsSpec ($(← appTo ⟨toId.raw⟩) $xId)),
-    ← `(command| def $(mkIdent (tId ++ `decodeBytes)) $[($cbns:ident : $cbts:term)]* (b : Qed.Bytes) : Except String $tApp := (Qed.Proto.decodeFieldsSpec b).bind ($(← appTo ⟨fromId.raw⟩)))]
-  if !cbns.isEmpty then return cmds
-  cmds := cmds ++ #[← mkInstCmd tId `instToProto ``Qed.ToProto t (← `(.ofFields $toId)), ← mkInstCmd tId `instFromProto ``Qed.FromProto t (← `(.ofFields $fromId))]
-  if !opts.emitLawful then return cmds
+    ← `(command| def $fromId $[($cbns:ident : $cbts:term)]* ($fsId:ident : List (Nat × Qed.Proto.WireVal)) : Except String $tApp := $(← mkStructFromBody fs protoDecodes opts.invCheck?))] ++
+    (← mkProtoWrapCmdsPure t toId fromId cbns cbts tApp (← appTo ⟨toId.raw⟩) (← appTo ⟨fromId.raw⟩) opts.emitBytesCodec)
+  if !cbns.isEmpty || !opts.emitLawful then return cmds
   let (pIdents, pHaveTacs) ← mkProtoFieldRoundtripTacsPure fields reads (some xId)
-  let roundtripPf ← Lang.foldrPQ pIdents (← mkStructLeafPf xId opts.invCheck?) fun hp acc => `(term| Qed.exceptBind_eq $hp $acc)
-  let thmId := mkIdent (tId ++ `_fromProto_toProto)
-  return cmds ++ #[
-    ← `(command| private theorem $thmId ($xId:ident : $t) : $fromId ($toId $xId) = Except.ok $xId := by $[$pHaveTacs:tactic]*; unfold $fromId $toId; exact $roundtripPf),
+  let (roundtripPf, thmId) := (← Lang.foldrPQ pIdents (← mkStructLeafPf xId opts.invCheck?) fun hp acc => `(term| Qed.exceptBind_eq $hp $acc), mkIdent (tId ++ `_fromProto_toProto))
+  return cmds ++ #[← `(command| private theorem $thmId ($xId:ident : $t) : $fromId ($toId $xId) = Except.ok $xId := by $[$pHaveTacs:tactic]*; unfold $fromId $toId; exact $roundtripPf),
     ← mkInstCmd tId `instLawfulProto ``Qed.LawfulProto t (← `(.ofFields $toId $fromId (fun $xId => $tagsPosPf) $thmId))]
 
 structure TaggedVariantSpec where mk :: (ctorName : Name) (wireTag : String) (fields : Array (Ident × String × Term)) deriving Inhabited
@@ -217,39 +190,26 @@ structure TaggedJsonOpts where mk ::
     let rec go : Nat → PureQuotM Term | 0 => `(term| Nat.le_max_left _ _) | k + 1 => do `(term| Nat.le_trans $(← go k) (Nat.le_max_right _ _))
     go idx
 
-@[noinline] private def mkTaggedVariantDepthAlt (tId : Name) (totalParams flatIdx : Nat) (v : TaggedVariantSpec) :
-    PureQuotM (TSyntax ``Lean.Parser.Term.matchAltExpr × Nat) := do
-  let (ctorId, pTerms) := (mkIdent (tId ++ v.ctorName), v.fields.map fun (p, _, _) => (⟨p.raw⟩ : Term))
-  let (idx, paramPfs) ← Lang.foldlPQ v.fields (flatIdx, Array.mkEmpty v.fields.size) fun (idx, acc) (pId, _, _) => do
-    return (idx + 1, acc.push (← `(term| Nat.le_trans (Qed.LawfulJson.depth_toJson $pId:ident) $(← mkLeMaxProof idx totalParams))))
-  let bodyPf ← Lang.foldrPQ paramPfs (← `(term| Nat.zero_le _)) fun hp acc => `(term| Nat.max_le.2 ⟨$hp, $acc⟩)
-  return (← `(Lean.Parser.Term.matchAltExpr| | $ctorId $pTerms* => Nat.add_le_add_left (Nat.max_le.2 ⟨Nat.zero_le _, $bodyPf⟩) 1), idx)
-
-@[noinline] private def mkTaggedVariantRtCase (tId : Name) (toId fromId : Ident) (tagKeyLit : StrLit)
-    (variants : Array TaggedVariantSpec) (vi : Nat) : PureQuotM (TSyntax ``Lean.Parser.Tactic.inductionAlt) := do
-  let v := variants[vi]!; let (vName, vLit, pIds) := (v.ctorName, Syntax.mkStrLit v.wireTag, v.fields.map (·.1))
-  let ctorVal ← Qed.Lang.mkAppTermsPure (mkIdent (tId ++ vName)) (pIds.map (⟨·.raw⟩))
-  let hTagId := mkIdent `_htag
-  let (hIdents1, hTacs1) ← Lang.foldlPQ v.fields.zipIdx (#[hTagId], #[← mkHaveTac hTagId none (← `(term| Qed.LawfulJson.fromField_of_field ($toId $ctorVal) $tagKeyLit $vLit rfl))]) fun (ids, tacs) ((pId, wKey, _), pi) => do
-    let hfId := mkIdxId "_hf" pi
-    return (ids.push hfId, tacs.push (← mkHaveTac hfId none (← `(term| Qed.LawfulJson.fromField_of_field ($toId $ctorVal) $(Syntax.mkStrLit wKey) $pId:ident rfl))))
-  let (hIdents, hTacs) ← Lang.foldlPQ (Array.range vi) (hIdents1, hTacs1) fun (ids, tacs) prevIdx => do
-    let hneId := mkIdxId "_hne" prevIdx
-    return (ids.push hneId, tacs.push (← mkHaveTac hneId (some (← `(term| ($vLit == $(Syntax.mkStrLit variants[prevIdx]!.wireTag)) = false))) (← `(term| rfl))))
-  `(Lean.Parser.Tactic.inductionAlt| | $(mkIdent vName):ident $[$pIds:ident]* =>
-    $[$hTacs:tactic]*; unfold $fromId; simp only [$[$hIdents:term],*, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure])
-
 @[noinline] private def mkTaggedUnionLawfulJsonCmdsPure (t toId fromId : Ident) (tagKeyLit : StrLit) (variants : Array TaggedVariantSpec) : PureQuotM (Array (TSyntax `command)) := do
   let (tId, allParamTys) := (t.getId, variants.flatMap fun v => v.fields.map (·.2.2))
   let maxDepthExpr ← Lang.foldrPQ allParamTys (← `(term| (0 : Nat))) fun ty acc => `(term| Nat.max (Qed.LawfulJson.depthBound $ty) $acc)
   let (_, depthAlts) ← Lang.foldlPQ variants (0, Array.mkEmpty variants.size) fun (flatIdx, alts) v => do
-    let (alt, nextIdx) ← mkTaggedVariantDepthAlt tId allParamTys.size flatIdx v; return (nextIdx, alts.push alt)
-  let rtCases ← Lang.mapPQ (Array.range variants.size) (mkTaggedVariantRtCase tId toId fromId tagKeyLit variants)
+    let (ctorId, pTerms) := (mkIdent (tId ++ v.ctorName), v.fields.map fun (p, _, _) => (⟨p.raw⟩ : Term))
+    let (idx, paramPfs) ← Lang.foldlPQ v.fields (flatIdx, Array.mkEmpty v.fields.size) fun (idx, acc) (pId, _, _) => do
+      return (idx + 1, acc.push (← `(term| Nat.le_trans (Qed.LawfulJson.depth_toJson $pId:ident) $(← mkLeMaxProof idx allParamTys.size))))
+    let bodyPf ← Lang.foldrPQ paramPfs (← `(term| Nat.zero_le _)) fun hp acc => `(term| Nat.max_le.2 ⟨$hp, $acc⟩)
+    return (idx, alts.push (← `(Lean.Parser.Term.matchAltExpr| | $ctorId $pTerms* => Nat.add_le_add_left (Nat.max_le.2 ⟨Nat.zero_le _, $bodyPf⟩) 1)))
+  let rtCases ← Lang.mapIdxPQ variants fun v vi => do
+    let (vName, vLit, pIds) := (v.ctorName, Syntax.mkStrLit v.wireTag, v.fields.map (·.1))
+    let (ctorVal, hTagId) := (← Qed.Lang.mkAppTermsPure (mkIdent (tId ++ vName)) (pIds.map (⟨·.raw⟩)), mkIdent `_htag)
+    let (ids1, tacs1) ← Lang.foldlPQ v.fields.zipIdx (#[hTagId], #[← mkHaveTac hTagId none (← `(term| Qed.LawfulJson.fromField_of_field ($toId $ctorVal) $tagKeyLit $vLit rfl))]) fun (ids, tacs) ((pId, wKey, _), pi) => do
+      let hfId := mkIdxId "_hf" pi; return (ids.push hfId, tacs.push (← mkHaveTac hfId none (← `(term| Qed.LawfulJson.fromField_of_field ($toId $ctorVal) $(Syntax.mkStrLit wKey) $pId:ident rfl))))
+    let (hIdents, hTacs) ← Lang.foldlPQ (Array.range vi) (ids1, tacs1) fun (ids, tacs) prevIdx => do
+      let hneId := mkIdxId "_hne" prevIdx; return (ids.push hneId, tacs.push (← mkHaveTac hneId (some (← `(term| ($vLit == $(Syntax.mkStrLit variants[prevIdx]!.wireTag)) = false))) (← `(term| rfl))))
+    `(Lean.Parser.Tactic.inductionAlt| | $(mkIdent vName):ident $[$pIds:ident]* => $[$hTacs:tactic]*; unfold $fromId; simp only [$[$hIdents:term],*, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure])
   let thmId := mkIdent (tId ++ `_fromJson_toJson)
-  return #[
-    ← `(command| private theorem $thmId (x : $t) : $fromId ($toId x) = Except.ok x := by cases x with $[$rtCases:inductionAlt]*),
-    ← `(command| instance $(mkIdent (tId ++ `instLawfulJson)):ident : Qed.LawfulJson $t where
-          depthBound := 1 + $maxDepthExpr; depth_toJson $[$depthAlts:matchAlt]*; fromJson_toJson := $thmId)]
+  return #[← `(command| private theorem $thmId (x : $t) : $fromId ($toId x) = Except.ok x := by cases x with $[$rtCases:inductionAlt]*),
+    ← `(command| instance $(mkIdent (tId ++ `instLawfulJson)):ident : Qed.LawfulJson $t where depthBound := 1 + $maxDepthExpr; depth_toJson $[$depthAlts:matchAlt]*; fromJson_toJson := $thmId)]
 
 @[noinline] def mkTaggedUnionJsonCmdsPure (t : Ident) (variants : Array TaggedVariantSpec) (opts : TaggedJsonOpts := {}) : PureQuotM (Array (TSyntax `command)) := do
   let (tId, jId, tagId, tagKeyLit) := (t.getId, mkIdent `j, mkIdent `_tag, Syntax.mkStrLit opts.tagKey)

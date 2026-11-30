@@ -31,12 +31,9 @@ private def hasQZeroParam (s : String) (pos hi : Nat) : Nat → Bool
       let pEnd := (findByteInRange s pos hi 59).getD hi
       let isQZero := match findByteInRange s pos pEnd 61 with
         | none => false
-        | some eqPos => if (findByteInRange s (eqPos + 1) pEnd 61).isSome then false else
-            let (kLo, kHi) := trimWsRange s pos eqPos
-            if eqCIRange s kLo kHi "q" 0 1 then
-              let (qLo, qHi) := trimWsRange s (eqPos + 1) pEnd
-              eqBytesRange s qLo qHi "0" 0 1 || eqBytesRange s qLo qHi "0.0" 0 3 || eqBytesRange s qLo qHi "0.00" 0 4 || eqBytesRange s qLo qHi "0.000" 0 5
-            else false
+        | some eqPos => (findByteInRange s (eqPos + 1) pEnd 61).isNone &&
+            let ((kLo, kHi), (qLo, qHi)) := (trimWsRange s pos eqPos, trimWsRange s (eqPos + 1) pEnd)
+            eqCIRange s kLo kHi "q" 0 1 && (eqBytesRange s qLo qHi "0" 0 1 || eqBytesRange s qLo qHi "0.0" 0 3 || eqBytesRange s qLo qHi "0.00" 0 4 || eqBytesRange s qLo qHi "0.000" 0 5)
       if isQZero then true else hasQZeroParam s (pEnd + 1) hi fuel
 
 private def acceptEncodingHasGzipLoop (s : String) (pos hi : Nat) : Nat → Bool
@@ -141,91 +138,54 @@ def parseRequestHead (headBytes : ByteArray) : Except (Nat × String) ParsedReqH
                   | .ok st => if isHttp11 && st.hostCount != 1 then .error (400, "missing Host header")
                       else .ok { st.toReqHdrMeta with method, target, pathOnly, query, isHttp11, contentLen := st.contentLen?.getD 0 }
 
-private theorem parseHdrScan_rejects_nul (s : String) (pos : Nat) (st : HdrFoldState)
-    (k : Nat) (hle : pos ≤ k) (hk : k < s.utf8ByteSize) (hz : s.getUTF8Byte ⟨k⟩ hk = 0) : ∃ e, parseHdrScan s pos st = .error e := by
+private theorem parseHdrScan_rejects_nul (s : String) (pos : Nat) (st : HdrFoldState) (k : Nat) (hle : pos ≤ k) (hk : k < s.utf8ByteSize) (hz : s.getUTF8Byte ⟨k⟩ hk = 0) : ∃ e, parseHdrScan s pos st = .error e := by
   unfold parseHdrScan; have hpos : pos < s.utf8ByteSize := Nat.lt_of_le_of_lt hle hk; simp only [hpos, ↓reduceDIte]
   have hnul := scanCrlfLineEnd_nul s pos k hle hk hz
   cases hsc : scanCrlfLineEnd s pos with
   | error e => exact ⟨(400, e), rfl⟩
-  | ok p =>
-      rcases p with ⟨lineHi, nextPos⟩; simp only [hsc] at hnul ⊢
-      cases parseOneHeaderRange s pos lineHi st with
-      | error e => exact ⟨e, rfl⟩
-      | ok st' => have _ : pos < nextPos := ((scanCrlfLineEnd_bounds s pos lineHi nextPos hsc).2.2 hpos).2; exact parseHdrScan_rejects_nul s nextPos st' k hnul hk hz
+  | ok p => rcases p with ⟨lineHi, nextPos⟩; simp only [hsc] at hnul ⊢; cases parseOneHeaderRange s pos lineHi st with
+      | error e => exact ⟨e, rfl⟩ | ok st' => have _ : pos < nextPos := ((scanCrlfLineEnd_bounds s pos lineHi nextPos hsc).2.2 hpos).2; exact parseHdrScan_rejects_nul s nextPos st' k hnul hk hz
 termination_by s.utf8ByteSize - pos
 
 theorem parseRequestHead_rejects_nul (headBytes : ByteArray) (hnul : byteArrayContains headBytes 0 = true) : ∃ e, parseRequestHead headBytes = .error e := by
   unfold parseRequestHead; by_cases hsz : headBytes.size > maxReqHdrBytes
   · exact ⟨(431, "request headers too large"), by simp [hsz]⟩
-  · simp only [hsz, ↓reduceIte]
-    cases hf : String.fromUTF8? headBytes with
+  · simp only [hsz, ↓reduceIte]; cases hf : String.fromUTF8? headBytes with
     | none => exact ⟨_, rfl⟩
     | some s =>
         have hba : s.toByteArray = headBytes := by unfold String.fromUTF8? at hf; split at hf <;> cases hf; rfl
         rcases byteArrayContains_go_eq headBytes 0 0 hnul with ⟨k, _, hk, hz⟩
         have hk' : k < s.utf8ByteSize := by rw [← String.size_toByteArray, hba]; exact hk
         have hz' : s.getUTF8Byte ⟨k⟩ hk' = 0 := by change s.toByteArray[k] = 0; subst hba; exact hz
-        have hne : (s.utf8ByteSize == 0) = false := beq_false_of_ne (by omega)
-        simp only [hne, Bool.false_eq_true, ↓reduceIte]
+        simp only [beq_false_of_ne (show s.utf8ByteSize ≠ 0 by omega), Bool.false_eq_true, ↓reduceIte]
         have hnul0 := scanCrlfLineEnd_nul s 0 k (Nat.zero_le _) hk' hz'
         cases hsc : scanCrlfLineEnd s 0 with
         | error e => exact ⟨(400, e), rfl⟩
-        | ok p =>
-            rcases p with ⟨lineHi, nextPos⟩; simp only [hsc] at hnul0 ⊢
-            cases parseReqLineRange s lineHi with
+        | ok p => rcases p with ⟨lineHi, nextPos⟩; simp only [hsc] at hnul0 ⊢; cases parseReqLineRange s lineHi with
             | error e => exact ⟨e, rfl⟩
-            | ok r =>
-                rcases r with ⟨method, target, pathOnly, query, isHttp11⟩
-                rcases parseHdrScan_rejects_nul s nextPos { keepAlive := isHttp11, contentLen? := none, hostCount := 0, headers := Array.mkEmpty 12 } k hnul0 hk' hz' with ⟨e, herr⟩
-                exact ⟨e, by dsimp only; rw [herr]⟩
+            | ok r => rcases r with ⟨_, _, _, _, isHttp11⟩; rcases parseHdrScan_rejects_nul s nextPos { keepAlive := isHttp11, contentLen? := none, hostCount := 0, headers := Array.mkEmpty 12 } k hnul0 hk' hz' with ⟨e, herr⟩; exact ⟨e, by dsimp only; rw [herr]⟩
 
-theorem parseOneHeaderLine_rejects_bad_name (line k v : String) (st : HdrFoldState) (hkv : splitHeaderKv line = some (k, v)) (hbad : isValidHttpToken k = false) :
-    parseOneHeaderLine line st = .error (400, "invalid header name") := by simp [parseOneHeaderLine, parseHeaderKv, hkv, hbad]
-
-private theorem parseHeaderKv_ok_spec (k v : String) (st st' : HdrFoldState) (hok : parseHeaderKv k v st = .ok st') :
-    ((∀ cl, st.contentLen? = some cl → cl ≤ maxReqBodyBytes) → ∀ cl, st'.contentLen? = some cl → cl ≤ maxReqBodyBytes) ∧
-    (st'.hostCount = st.hostCount ∨ (st'.hostCount = st.hostCount + 1 ∧ ∃ k' v', (k', v') ∈ st'.headers.toList ∧ k'.toLower == "host")) ∧
-    (∀ p ∈ st.headers.toList, p ∈ st'.headers.toList) := by
+theorem parseOneHeaderLine_rejects_bad_name (line k v : String) (st : HdrFoldState) (hkv : splitHeaderKv line = some (k, v)) (hbad : isValidHttpToken k = false) : parseOneHeaderLine line st = .error (400, "invalid header name") := by simp [parseOneHeaderLine, parseHeaderKv, hkv, hbad]
+private theorem parseHeaderKv_ok_spec (k v : String) (st st' : HdrFoldState) (hok : parseHeaderKv k v st = .ok st') : ((∀ cl, st.contentLen? = some cl → cl ≤ maxReqBodyBytes) → ∀ cl, st'.contentLen? = some cl → cl ≤ maxReqBodyBytes) ∧ (st'.hostCount = st.hostCount ∨ (st'.hostCount = st.hostCount + 1 ∧ ∃ k' v', (k', v') ∈ st'.headers.toList ∧ k'.toLower == "host")) ∧ (∀ p ∈ st.headers.toList, p ∈ st'.headers.toList) := by
   revert hok; fun_cases parseHeaderKv k v st <;> (intro hok; cases hok)
   · rename_i hhost _ _; exact ⟨id, Or.inr ⟨rfl, k, v, by simp [Array.toList_push], isHostHeader_imp_toLower k hhost⟩, fun p hp => by simp [Array.toList_push, hp]⟩
   · exact ⟨fun _ _ hc => by cases hc; omega, Or.inl rfl, fun p hp => by simp [Array.toList_push, hp]⟩
   · have hinv := parseOtherHeader_invariants k v st; exact ⟨fun h => hinv.1 ▸ h, Or.inl hinv.2.1, fun p hp => by rw [hinv.2.2]; simp [Array.toList_push, hp]⟩
-
-private theorem parseOneHeaderRange_ok_spec (s : String) (lo hi : Nat) (st st' : HdrFoldState) (hok : parseOneHeaderRange s lo hi st = .ok st') :
-    ((∀ cl, st.contentLen? = some cl → cl ≤ maxReqBodyBytes) → ∀ cl, st'.contentLen? = some cl → cl ≤ maxReqBodyBytes) ∧
-    (st'.hostCount = st.hostCount ∨ (st'.hostCount = st.hostCount + 1 ∧ ∃ k' v', (k', v') ∈ st'.headers.toList ∧ k'.toLower == "host")) ∧
-    (∀ p ∈ st.headers.toList, p ∈ st'.headers.toList) := by
-  unfold parseOneHeaderRange at hok; cases hfb : findByteInRange s lo hi 58 with
-  | none => simp [hfb] at hok | some cIdx => simp only [hfb] at hok; exact parseHeaderKv_ok_spec _ _ st st' hok
-
-private theorem parseHdrScan_inv (P : HdrFoldState → Prop) (hstep : ∀ s lo hi st st', P st → parseOneHeaderRange s lo hi st = .ok st' → P st')
-    (s : String) (pos : Nat) (st st' : HdrFoldState) (hinit : P st) (hok : parseHdrScan s pos st = .ok st') : P st' := by
-  fun_induction parseHdrScan s pos st with
-  | case1 | case2 => cases hok
-  | case3 pos st hpos lineHi nextPos hsc _ stMid h1 ih => exact ih (hstep s pos lineHi st stMid hinit h1) hok
-  | case4 => cases hok; exact hinit
-
-private theorem parseRequestHead_ok_elim (headBytes : ByteArray) (req : ParsedReqHead) (hok : parseRequestHead headBytes = .ok req) :
-    ∃ (s : String) (pos : Nat) (st : HdrFoldState),
-      parseHdrScan s pos { keepAlive := req.isHttp11, contentLen? := none, hostCount := 0, headers := Array.mkEmpty 12 } = .ok st ∧
-      (req.isHttp11 = true → st.hostCount = 1) ∧ req.contentLen = st.contentLen?.getD 0 ∧ req.headers = st.headers := by
-  revert hok; fun_cases parseRequestHead headBytes <;> (intro hok; cases hok)
-  rename_i hmiss; refine ⟨_, _, _, ‹_›, ?_, rfl, rfl⟩; intro h11; simp at hmiss; exact hmiss h11
-
-theorem parseRequestHead_http11_has_host (headBytes : ByteArray) (req : ParsedReqHead) (hok : parseRequestHead headBytes = .ok req) (h11 : req.isHttp11 = true) :
-    ∃ k v, (k, v) ∈ req.headers.toList ∧ k.toLower == "host" := by
+private theorem parseOneHeaderRange_ok_spec (s : String) (lo hi : Nat) (st st' : HdrFoldState) (hok : parseOneHeaderRange s lo hi st = .ok st') : ((∀ cl, st.contentLen? = some cl → cl ≤ maxReqBodyBytes) → ∀ cl, st'.contentLen? = some cl → cl ≤ maxReqBodyBytes) ∧ (st'.hostCount = st.hostCount ∨ (st'.hostCount = st.hostCount + 1 ∧ ∃ k' v', (k', v') ∈ st'.headers.toList ∧ k'.toLower == "host")) ∧ (∀ p ∈ st.headers.toList, p ∈ st'.headers.toList) := by
+  unfold parseOneHeaderRange at hok; cases hfb : findByteInRange s lo hi 58 with | none => simp [hfb] at hok | some cIdx => simp only [hfb] at hok; exact parseHeaderKv_ok_spec _ _ st st' hok
+private theorem parseHdrScan_inv (P : HdrFoldState → Prop) (hstep : ∀ s lo hi st st', P st → parseOneHeaderRange s lo hi st = .ok st' → P st') (s : String) (pos : Nat) (st st' : HdrFoldState) (hinit : P st) (hok : parseHdrScan s pos st = .ok st') : P st' := by
+  fun_induction parseHdrScan s pos st with | case1 | case2 => cases hok | case3 pos st hpos lineHi nextPos hsc _ stMid h1 ih => exact ih (hstep s pos lineHi st stMid hinit h1) hok | case4 => cases hok; exact hinit
+private theorem parseRequestHead_ok_elim (headBytes : ByteArray) (req : ParsedReqHead) (hok : parseRequestHead headBytes = .ok req) : ∃ (s : String) (pos : Nat) (st : HdrFoldState), parseHdrScan s pos { keepAlive := req.isHttp11, contentLen? := none, hostCount := 0, headers := Array.mkEmpty 12 } = .ok st ∧ (req.isHttp11 = true → st.hostCount = 1) ∧ req.contentLen = st.contentLen?.getD 0 ∧ req.headers = st.headers := by
+  revert hok; fun_cases parseRequestHead headBytes <;> (intro hok; cases hok); rename_i hmiss; refine ⟨_, _, _, ‹_›, ?_, rfl, rfl⟩; intro h11; simp at hmiss; exact hmiss h11
+theorem parseRequestHead_http11_has_host (headBytes : ByteArray) (req : ParsedReqHead) (hok : parseRequestHead headBytes = .ok req) (h11 : req.isHttp11 = true) : ∃ k v, (k, v) ∈ req.headers.toList ∧ k.toLower == "host" := by
   rcases parseRequestHead_ok_elim headBytes req hok with ⟨s, pos, st, hfold, hhost, _, hhdrs⟩; rw [hhdrs]
-  refine parseHdrScan_inv (fun x => x.hostCount > 0 → ∃ k v, (k, v) ∈ x.headers.toList ∧ k.toLower == "host")
-    (fun s lo hi x x' hinv hstep hpos => ?_) s pos _ st (by intro h; simp at h) hfold (by have := hhost h11; omega)
-  have ⟨_, hhc, hmono⟩ := parseOneHeaderRange_ok_spec s lo hi x x' hstep
-  rcases hhc with heq | ⟨_, k, v, hmem, hk⟩
+  refine parseHdrScan_inv (fun x => x.hostCount > 0 → ∃ k v, (k, v) ∈ x.headers.toList ∧ k.toLower == "host") (fun s lo hi x x' hinv hstep hpos => ?_) s pos _ st (by intro h; simp at h) hfold (by have := hhost h11; omega)
+  rcases (parseOneHeaderRange_ok_spec s lo hi x x' hstep).2 with ⟨heq | ⟨_, k, v, hmem, hk⟩, hmono⟩
   · rw [heq] at hpos; rcases hinv hpos with ⟨k, v, hmem, hk⟩; exact ⟨k, v, hmono _ hmem, hk⟩
   · exact ⟨k, v, hmem, hk⟩
-
 theorem parseRequestHead_contentLen_le (headBytes : ByteArray) (req : ParsedReqHead) (hok : parseRequestHead headBytes = .ok req) : req.contentLen ≤ maxReqBodyBytes := by
   rcases parseRequestHead_ok_elim headBytes req hok with ⟨s, pos, st, hfold, _, hcl, _⟩; rw [hcl]
-  have hb := parseHdrScan_inv (fun x => ∀ cl, x.contentLen? = some cl → cl ≤ maxReqBodyBytes)
-    (fun s lo hi x x' hinv hstep => (parseOneHeaderRange_ok_spec s lo hi x x' hstep).1 hinv) s pos _ st (by intro _ h; cases h) hfold
+  have hb := parseHdrScan_inv (fun x => ∀ cl, x.contentLen? = some cl → cl ≤ maxReqBodyBytes) (fun s lo hi x x' hinv hstep => (parseOneHeaderRange_ok_spec s lo hi x x' hstep).1 hinv) s pos _ st (by intro _ h; cases h) hfold
   cases hc : st.contentLen? with | none => simp [maxReqBodyBytes] | some cl => simpa [hc] using hb cl hc
 
 def statusReason : Nat → String
@@ -234,21 +194,28 @@ def statusReason : Nat → String
   | 413 => "Payload Too Large" | 415 => "Unsupported Media Type" | 429 => "Too Many Requests" | 431 => "Request Header Fields Too Large"
   | 500 => "Internal Server Error" | 501 => "Not Implemented" | 503 => "Service Unavailable" | _ => "OK"
 def safeContentType (ct : String) : String := if hasCtlOrCrlf ct false then "application/octet-stream" else ct
-theorem safeContentType_no_crlf (ct : String) : hasCtlOrCrlf (safeContentType ct) false = false := by
-  unfold safeContentType; split
-  · decide
-  · rename_i h; simpa using h
-def isCompressibleMime (mime : String) : Bool :=
-  startsWithCI mime "text/" || startsWithCI mime "application/javascript" || startsWithCI mime "application/json" ||
-  startsWithCI mime "application/manifest+json" || startsWithCI mime "application/xml" || startsWithCI mime "image/svg+xml"
+theorem safeContentType_no_crlf (ct : String) : hasCtlOrCrlf (safeContentType ct) false = false := by unfold safeContentType; split <;> first | decide | (rename_i h; simpa using h)
+def isCompressibleMime (mime : String) : Bool := startsWithCI mime "text/" || startsWithCI mime "application/javascript" || startsWithCI mime "application/json" || startsWithCI mime "application/manifest+json" || startsWithCI mime "application/xml" || startsWithCI mime "image/svg+xml"
+
+private def h200OkBA        : ByteArray := "HTTP/1.1 200 OK\r\n".toUTF8
+private def hCtBA           : ByteArray := "Content-Type: ".toUTF8
+private def hClBA           : ByteArray := "\r\nContent-Length: ".toUTF8
+private def hCrlfNosniffBA  : ByteArray := "\r\nX-Content-Type-Options: nosniff\r\n".toUTF8
+private def hNosniffBA      : ByteArray := "X-Content-Type-Options: nosniff\r\n".toUTF8
+private def hSetCookieBA    : ByteArray := "Set-Cookie: ".toUTF8
+private def hCookieDefBA    : ByteArray := "; Path=/; HttpOnly; SameSite=Lax\r\n".toUTF8
+private def hConnKaBA       : ByteArray := "Connection: keep-alive\r\n\r\n".toUTF8
+private def hConnCloseBA    : ByteArray := "Connection: close\r\n\r\n".toUTF8
+private def hCrlfBA         : ByteArray := "\r\n".toUTF8
 
 private def cookieCap (c : SetCookie) : Nat := c.name.utf8ByteSize + c.value.utf8ByteSize + c.path.utf8ByteSize + 80
 private def pushSetCookieLine (dst : ByteArray) (c : SetCookie) : ByteArray :=
-  let out := pushStr (pushStr (pushStr dst "Set-Cookie: ") (sanitizeCookieName c.name) |>.push 61) (sanitizeCookieVal c.value)
+  let out := pushSanitizedCookieVal ((pushSanitizedCookieName (appendByteSlice dst hSetCookieBA) c.name).push 61) c.value
   let isDefPath := c.path.isEmpty || c.path == "/"
-  if isDefPath && c.domain?.isNone && c.maxAge?.isNone && !c.secure && c.httpOnly && c.sameSite == .lax then pushStr out "; Path=/; HttpOnly; SameSite=Lax\r\n"
+  if isDefPath && c.domain?.isNone && c.maxAge?.isNone && !c.secure && c.httpOnly && c.sameSite == .lax then appendByteSlice out hCookieDefBA
   else
-    let out := pushStr out "; Path=" |> fun d => if isDefPath then d.push 47 else pushStr d (sanitizeCookieVal c.path)
+    let out := pushStr out "; Path="
+    let out := if isDefPath then out.push 47 else let p0 := out.size; let out' := pushSanitizedCookieVal out c.path; if out'.size == p0 then out'.push 47 else out'
     let out := match c.domain? with | some d => let sd := sanitizeCookieVal d; if sd.isEmpty then out else pushStr (pushStr out "; Domain=") sd | none => out
     let out := match c.maxAge? with | some n => pushNatAscii (pushStr out "; Max-Age=") n | none => out
     let out := if c.secure then pushStr out "; Secure" else out
@@ -257,33 +224,30 @@ private def pushSetCookieLine (dst : ByteArray) (c : SetCookie) : ByteArray :=
 
 @[inline] private def pushStatusLine (dst : ByteArray) (status : Nat) : ByteArray :=
   match status with
-  | 200 => pushStr dst "HTTP/1.1 200 OK\r\n" | 201 => pushStr dst "HTTP/1.1 201 Created\r\n" | 204 => pushStr dst "HTTP/1.1 204 No Content\r\n"
-  | 301 => pushStr dst "HTTP/1.1 301 Moved Permanently\r\n" | 302 => pushStr dst "HTTP/1.1 302 Found\r\n" | 304 => pushStr dst "HTTP/1.1 304 Not Modified\r\n"
-  | 400 => pushStr dst "HTTP/1.1 400 Bad Request\r\n" | 401 => pushStr dst "HTTP/1.1 401 Unauthorized\r\n" | 403 => pushStr dst "HTTP/1.1 403 Forbidden\r\n"
-  | 404 => pushStr dst "HTTP/1.1 404 Not Found\r\n" | 405 => pushStr dst "HTTP/1.1 405 Method Not Allowed\r\n" | 413 => pushStr dst "HTTP/1.1 413 Payload Too Large\r\n"
-  | 415 => pushStr dst "HTTP/1.1 415 Unsupported Media Type\r\n" | 429 => pushStr dst "HTTP/1.1 429 Too Many Requests\r\n" | 431 => pushStr dst "HTTP/1.1 431 Request Header Fields Too Large\r\n"
-  | 500 => pushStr dst "HTTP/1.1 500 Internal Server Error\r\n" | 501 => pushStr dst "HTTP/1.1 501 Not Implemented\r\n" | 503 => pushStr dst "HTTP/1.1 503 Service Unavailable\r\n"
+  | 200 => appendByteSlice dst h200OkBA | 204 => pushStr dst "HTTP/1.1 204 No Content\r\n"
+  | 304 => pushStr dst "HTTP/1.1 304 Not Modified\r\n" | 400 => pushStr dst "HTTP/1.1 400 Bad Request\r\n"
+  | 404 => pushStr dst "HTTP/1.1 404 Not Found\r\n" | 500 => pushStr dst "HTTP/1.1 500 Internal Server Error\r\n"
   | _   => let code := if status >= 100 && status <= 599 then status else 500
            pushStr (pushStr (pushNatAscii (pushStr dst "HTTP/1.1 ") code |>.push 32) (statusReason code)) "\r\n"
 
 private def pushExtraHeaders (dst : ByteArray) : List (String × String) → ByteArray
   | [] => dst
-  | (k, v) :: rest => pushExtraHeaders (if isValidHttpToken k && !hasCtlOrCrlf v false then pushStr (pushStr (pushStr (pushStr dst k) ": ") v) "\r\n" else dst) rest
+  | (k, v) :: rest => pushExtraHeaders (if isValidHttpToken k && !hasCtlOrCrlf v false then appendByteSlice (pushStr (pushStr (pushStr dst k) ": ") v) hCrlfBA else dst) rest
 
 private def formatRespHead (status : Nat) (ct? : Option String) (contentLen : Nat) (keepAlive : Bool)
     (etag? cacheControl? : Option String := none) (extraHeaders : List (String × String) := [])
     (cookiesArr : Array SetCookie := #[]) (cookiesList : List SetCookie := []) (extraBodyCap : Nat := 0) : ByteArray :=
-  let optCap (o : Option String) (pad : Nat) := o.elim 0 (·.utf8ByteSize + pad)
+  let optCap (o : Option String) (pad : Nat) := match o with | some s => s.utf8ByteSize + pad | none => 0
   let extraCap := extraHeaders.foldl (init := 0) fun acc (k, v) => acc + k.utf8ByteSize + v.utf8ByteSize + 4
   let ckCap := cookiesArr.foldl (init := 0) (fun acc c => acc + cookieCap c) + cookiesList.foldl (init := 0) (fun acc c => acc + cookieCap c)
   let cap := 104 + optCap ct? 48 + optCap etag? 10 + optCap cacheControl? 18 + extraCap + ckCap + extraBodyCap
-  let pushOptH (d : ByteArray) (pfx : String) (o : Option String) := match o with | some v => if hasCtlOrCrlf v false then d else pushStr (pushStr (pushStr d pfx) v) "\r\n" | none => d
+  let pushOptH (d : ByteArray) (pfx : String) (o : Option String) := match o with | some v => if hasCtlOrCrlf v false then d else appendByteSlice (pushStr (pushStr d pfx) v) hCrlfBA | none => d
   let out := pushStatusLine (ByteArray.emptyWithCapacity cap) status
-  let out := match ct? with | none => out | some ct => pushStr (pushNatAscii (pushStr (pushStr (pushStr out "Content-Type: ") (safeContentType ct)) "\r\nContent-Length: ") contentLen) "\r\n"
-  let out := pushExtraHeaders (pushOptH (pushOptH (pushStr out "X-Content-Type-Options: nosniff\r\n") "ETag: " etag?) "Cache-Control: " cacheControl?) extraHeaders
+  let out := match ct? with | none => out | some ct => appendByteSlice (pushNatAscii (appendByteSlice (pushStr (appendByteSlice out hCtBA) (safeContentType ct)) hClBA) contentLen) hCrlfBA
+  let out := pushExtraHeaders (pushOptH (pushOptH (appendByteSlice out hNosniffBA) "ETag: " etag?) "Cache-Control: " cacheControl?) extraHeaders
   let out := if cookiesArr.isEmpty then out else cookiesArr.foldl pushSetCookieLine out
   let out := if cookiesList.isEmpty then out else cookiesList.foldl pushSetCookieLine out
-  pushStr out (if keepAlive then "Connection: keep-alive\r\n\r\n" else "Connection: close\r\n\r\n")
+  appendByteSlice out (if keepAlive then hConnKaBA else hConnCloseBA)
 
 @[inline] def joinRespParts (parts : ByteArray × ByteArray) : ByteArray := if parts.2.isEmpty then parts.1 else appendByteSlice parts.1 parts.2
 def formatHttpResponseHead (status : Nat) (contentType : String) (contentLen : Nat) (keepAlive noStore : Bool) (etag? cacheControl? : Option String := none) (extraHeaders : List (String × String) := []) : ByteArray :=
@@ -308,30 +272,49 @@ def etagMatchesIfNoneMatch (headers : Array (String × String)) (etag : String) 
   let (tLo, tHi) := stripWeakRange etag 0 etag.utf8ByteSize
   headers.any fun (k, v) => eqCI k "if-none-match" && etagListMatches v 0 etag tLo tHi (v.utf8ByteSize + 2)
 
+private def okProtoHeadPfx   : ByteArray := "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: ".toUTF8
+private def okHtmlHeadPfx    : ByteArray := "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ".toUTF8
+private def okJsonHeadPfx    : ByteArray := "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ".toUTF8
+private def okProtoTailKA    : ByteArray := "\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n".toUTF8
+private def okProtoTailClose : ByteArray := "\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n".toUTF8
+def formatHtmlTail (gzip keepAlive : Bool) (extraHeaders : List (String × String)) : ByteArray :=
+  let out := pushStr (ByteArray.emptyWithCapacity 320) (if gzip then "\r\nContent-Encoding: gzip\r\nX-Content-Type-Options: nosniff\r\n" else "\r\nX-Content-Type-Options: nosniff\r\n")
+  pushStr (pushExtraHeaders out extraHeaders) (if keepAlive then "Vary: Accept-Encoding\r\nConnection: keep-alive\r\n\r\n" else "Vary: Accept-Encoding\r\nConnection: close\r\n\r\n")
+@[inline] def formatPrebuiltParts (pfx tail body : ByteArray) (headOnly : Bool) : ByteArray × ByteArray :=
+  let inlineBody := !headOnly && !body.isEmpty && body.size <= 4096
+  let head := appendByteSlice (pushNatAscii (appendByteSlice (ByteArray.emptyWithCapacity (pfx.size + 10 + tail.size + if inlineBody then body.size else 0)) pfx) body.size) tail
+  if headOnly || body.isEmpty then (head, ByteArray.empty) else if inlineBody then (appendByteSlice head body, ByteArray.empty) else (head, body)
+def formatOkProtoParts (body : ByteArray) (headOnly keepAlive : Bool) : ByteArray × ByteArray :=
+  formatPrebuiltParts okProtoHeadPfx (if keepAlive then okProtoTailKA else okProtoTailClose) body headOnly
+def formatPrebuiltHtmlParts (tail body : ByteArray) (headOnly : Bool) : ByteArray × ByteArray :=
+  formatPrebuiltParts okHtmlHeadPfx tail body headOnly
+
+private def pushCookiesArr (dst : ByteArray) (cs : Array SetCookie) (i : Nat) : ByteArray :=
+  if h : i < cs.size then pushCookiesArr (pushSetCookieLine dst cs[i]) cs (i + 1) else dst
+termination_by cs.size - i
+
 def formatHttpPartsWithLen (status : Nat) (contentType : String) (body : ByteArray) (contentLen : Nat) (headOnly keepAlive noStore : Bool)
     (etag? cacheControl? : Option String := none) (extraHeaders : List (String × String) := [])
     (cookiesArr : Array SetCookie := #[]) (cookiesList : List SetCookie := []) : ByteArray × ByteArray :=
   let cc := cacheControl?.orElse fun _ => if noStore then some "no-store" else none
-  if headOnly || body.isEmpty then (formatRespHead status (some contentType) contentLen keepAlive etag? cc extraHeaders cookiesArr cookiesList, ByteArray.empty)
-  else if body.size < 4096 then (appendByteSlice (formatRespHead status (some contentType) contentLen keepAlive etag? cc extraHeaders cookiesArr cookiesList body.size) body, ByteArray.empty)
+  if status == 200 && !noStore && etag?.isNone && cc.isNone && extraHeaders.isEmpty && cookiesList.isEmpty &&
+     contentLen == body.size && contentType == "application/json; charset=utf-8" then
+    if cookiesArr.isEmpty then formatPrebuiltParts okJsonHeadPfx (if keepAlive then okProtoTailKA else okProtoTailClose) body headOnly
+    else
+      let inlineBody := !headOnly && !body.isEmpty && body.size <= 4096
+      let ckCap := cookiesArr.foldl (init := 0) fun acc c => acc + cookieCap c
+      let out := ByteArray.emptyWithCapacity (okJsonHeadPfx.size + 10 + hCrlfNosniffBA.size + ckCap + 32 + if inlineBody then body.size else 0)
+      let out := appendByteSlice (pushCookiesArr (appendByteSlice (pushNatAscii (appendByteSlice out okJsonHeadPfx) body.size) hCrlfNosniffBA) cookiesArr 0) (if keepAlive then hConnKaBA else hConnCloseBA)
+      if headOnly || body.isEmpty then (out, ByteArray.empty) else if inlineBody then (appendByteSlice out body, ByteArray.empty) else (out, body)
+  else if headOnly || body.isEmpty then (formatRespHead status (some contentType) contentLen keepAlive etag? cc extraHeaders cookiesArr cookiesList, ByteArray.empty)
+  else if body.size <= 4096 then (appendByteSlice (formatRespHead status (some contentType) contentLen keepAlive etag? cc extraHeaders cookiesArr cookiesList body.size) body, ByteArray.empty)
   else (formatRespHead status (some contentType) contentLen keepAlive etag? cc extraHeaders cookiesArr cookiesList, body)
 def formatHttpParts (status : Nat) (contentType : String) (body : ByteArray) (headOnly keepAlive noStore : Bool)
     (etag? cacheControl? : Option String := none) (extraHeaders : List (String × String) := []) (cookiesArr : Array SetCookie := #[]) (cookiesList : List SetCookie := []) : ByteArray × ByteArray :=
   formatHttpPartsWithLen status contentType body body.size headOnly keepAlive noStore etag? cacheControl? extraHeaders cookiesArr cookiesList
-def formatHttpResponseWithLen (status : Nat) (contentType : String) (body : ByteArray) (contentLen : Nat) (headOnly keepAlive noStore : Bool)
-    (etag? cacheControl? : Option String := none) (extraHeaders : List (String × String) := []) (cookiesArr : Array SetCookie := #[]) (cookiesList : List SetCookie := []) : ByteArray :=
-  joinRespParts (formatHttpPartsWithLen status contentType body contentLen headOnly keepAlive noStore etag? cacheControl? extraHeaders cookiesArr cookiesList)
 def formatHttpResponse (status : Nat) (contentType : String) (body : ByteArray) (headOnly keepAlive noStore : Bool)
     (etag? cacheControl? : Option String := none) (extraHeaders : List (String × String) := []) (cookiesArr : Array SetCookie := #[]) (cookiesList : List SetCookie := []) : ByteArray :=
-  formatHttpResponseWithLen status contentType body body.size headOnly keepAlive noStore etag? cacheControl? extraHeaders cookiesArr cookiesList
-
-def formatOkProtoParts (body : ByteArray) (headOnly keepAlive : Bool) : ByteArray × ByteArray :=
-  let tail := if keepAlive then "\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n" else "\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
-  let pfx := "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: "
-  let inlineBody := !headOnly && !body.isEmpty && body.size < 4096
-  let head := pushStr (pushNatAscii (pushStr (ByteArray.emptyWithCapacity (pfx.utf8ByteSize + 12 + tail.utf8ByteSize + if inlineBody then body.size else 0)) pfx) body.size) tail
-  if headOnly || body.isEmpty then (head, ByteArray.empty) else if inlineBody then (appendByteSlice head body, ByteArray.empty) else (head, body)
-def formatOkProtoResponse (body : ByteArray) (headOnly keepAlive : Bool) : ByteArray := joinRespParts (formatOkProtoParts body headOnly keepAlive)
+  joinRespParts (formatHttpPartsWithLen status contentType body body.size headOnly keepAlive noStore etag? cacheControl? extraHeaders cookiesArr cookiesList)
 def formatTextParts (status : Nat) (msg : String) (isHead keepAlive : Bool) (extraHeaders : List (String × String) := []) : ByteArray × ByteArray :=
   formatHttpParts status "text/plain; charset=utf-8" msg.toUTF8 isHead keepAlive false (extraHeaders := extraHeaders)
 def formatTextResponse (status : Nat) (msg : String) (isHead keepAlive : Bool) (extraHeaders : List (String × String) := []) : ByteArray :=
@@ -342,45 +325,115 @@ def formatWsUpgradeResponse (acceptB64 : String) : ByteArray :=
   pushStr (pushStr (pushStr (ByteArray.emptyWithCapacity (pfx.utf8ByteSize + acceptB64.utf8ByteSize + 4)) pfx) acceptB64) "\r\n\r\n"
 def setCookieHeaders (cookies : List SetCookie) : List (String × String) := cookies.map fun c => ("Set-Cookie", c.render)
 
+/-! ## Formally Verified CSRF & CSWSH Origin / Fetch-Metadata Policy -/
+
+def isOriginMatchingHost (origin host : String) : Bool :=
+  let (h, o) := (trimWs host, trimWs origin)
+  let s : Nat := if h.isEmpty then 0 else if startsWithCI o "http://" then 7 else if startsWithCI o "https://" then 8 else 0
+  if s == 0 then false else
+    let e := rtrimPos (· == 47) o s o.utf8ByteSize (Nat.le_refl _)
+    s < e && !hasByteInRange o s e 47 && eqCIRange o s e h 0 h.utf8ByteSize
+
+private def originAllowMatchesLoop (allowed : String) (pos : Nat) (origin : String) (oLo oHi : Nat) : Nat → Bool
+  | 0 => false
+  | fuel + 1 =>
+      let n := allowed.utf8ByteSize
+      if pos > n then false else
+        let (segEnd, nextPos) := match findByteInRange allowed pos n 44 with | some c => (c, c + 1) | none => (n, n + 1)
+        let (eLo, eHi) := trimWsRange allowed pos segEnd
+        if eqCIRange allowed eLo eHi origin oLo oHi then true else originAllowMatchesLoop allowed nextPos origin oLo oHi fuel
+
+def isOriginExplicitlyAllowed (allowed origin : String) : Bool :=
+  let (aLo, aHi) := trimWsRange allowed 0 allowed.utf8ByteSize
+  if aLo >= aHi then false else if aHi - aLo == 1 && eqBytesAt allowed aLo "*" then true
+  else let (oLo, oHi) := trimWsRange origin 0 origin.utf8ByteSize; oLo < oHi && originAllowMatchesLoop allowed aLo origin oLo oHi (aHi - aLo + 2)
+
+def checkOriginAndFetchSite (req : ParsedReqHead) (allowedOrigins? : Option String) (allowEmptyOrigin : Bool) (label : String) : Except (Nat × String) Unit :=
+  if req.dupOrigin || req.dupSfs then .error (400, "duplicate origin or fetch-metadata header")
+  else if req.origin?.isSome || req.secFetchSite?.isSome then
+    let allowed? := allowedOrigins?.bind fun s => let t := trimWs s; if t.isEmpty then none else some t
+    let originExplicitOk := match req.origin?, allowed? with | some orig, some allow => isOriginExplicitlyAllowed allow orig | _, _ => false
+    let originFail := match req.origin? with
+      | some orig =>
+          let ot := trimWs orig
+          !(allowEmptyOrigin && ot.isEmpty) && !(match allowed? with | some allow => isOriginExplicitlyAllowed allow ot | none => req.host?.any (isOriginMatchingHost ot ·))
+      | none => false
+    if originFail then .error (403, s!"cross-origin {label} rejected")
+    else match req.secFetchSite? with
+      | some sfs => let s := trimWs sfs; if !eqCI s "same-origin" && !eqCI s "none" && !originExplicitOk then .error (403, s!"cross-site {label} rejected") else .ok ()
+      | none => .ok ()
+  else .ok ()
+
+theorem isOriginMatchingHost_rejects_empty_host (origin host : String) (h : (trimWs host).isEmpty = true) :
+    isOriginMatchingHost origin host = false := by simp [isOriginMatchingHost, h]
+
+theorem isOriginMatchingHost_rejects_bad_scheme (origin host : String)
+    (h1 : startsWithCI (trimWs origin) "http://" = false) (h2 : startsWithCI (trimWs origin) "https://" = false) :
+    isOriginMatchingHost origin host = false := by
+  unfold isOriginMatchingHost; dsimp only; split <;> simp [h1, h2]
+
+theorem checkOriginAndFetchSite_rejects_dup (req : ParsedReqHead) (allowed? : Option String) (allowEmpty : Bool) (label : String)
+    (h : req.dupOrigin = true ∨ req.dupSfs = true) :
+    checkOriginAndFetchSite req allowed? allowEmpty label = .error (400, "duplicate origin or fetch-metadata header") := by
+  have hb : (req.dupOrigin || req.dupSfs) = true := by rcases h with h | h <;> simp [h]
+  simp [checkOriginAndFetchSite, hb]
+
+theorem checkOriginAndFetchSite_rejects_cross_origin (req : ParsedReqHead) (orig label : String)
+    (hdupO : req.dupOrigin = false) (hdupS : req.dupSfs = false) (horig : req.origin? = some orig)
+    (hmatch : req.host?.any (isOriginMatchingHost (trimWs orig) ·) = false) :
+    checkOriginAndFetchSite req none false label = .error (403, s!"cross-origin {label} rejected") := by
+  simp [checkOriginAndFetchSite, hdupO, hdupS, horig, hmatch]
+
+theorem checkOriginAndFetchSite_rejects_cross_site (req : ParsedReqHead) (sfs label : String)
+    (hdupO : req.dupOrigin = false) (hdupS : req.dupSfs = false) (horig : req.origin? = none)
+    (hsfs : req.secFetchSite? = some sfs) (h1 : eqCI (trimWs sfs) "same-origin" = false) (h2 : eqCI (trimWs sfs) "none" = false) :
+    checkOriginAndFetchSite req none false label = .error (403, s!"cross-site {label} rejected") := by
+  simp [checkOriginAndFetchSite, hdupO, hdupS, horig, hsfs, h1, h2]
+
 structure StaticTarget where (relPath mime : String) (isHead noStore isBuildId : Bool) (isHashed : Bool := false) deriving BEq
 
 private def rfindByteGo (s : String) (target : UInt8) (lo : Nat) : Nat → Option Nat
   | 0 => none | j + 1 => if j < lo then none else if h : j < s.utf8ByteSize then if s.getUTF8Byte ⟨j⟩ h == target then some j else rfindByteGo s target lo j else rfindByteGo s target lo j
 private def rfindByteInRange (s : String) (lo hi : Nat) (target : UInt8) : Option Nat := rfindByteGo s target lo (min hi s.utf8ByteSize)
 
+private def mimeTable3 : Array (String × String) := #[
+  ("mjs", "text/javascript; charset=utf-8"), ("css", "text/css; charset=utf-8"), ("map", "application/json; charset=utf-8"),
+  ("svg", "image/svg+xml"), ("png", "image/png"), ("jpg", "image/jpeg"), ("ico", "image/x-icon"),
+  ("txt", "text/plain; charset=utf-8"), ("xml", "application/xml; charset=utf-8"), ("pdf", "application/pdf"),
+  ("gif", "image/gif"), ("ttf", "font/ttf"), ("otf", "font/otf"), ("mp4", "video/mp4"), ("mp3", "audio/mpeg"), ("ogg", "audio/ogg")]
+private def mimeTable4 : Array (String × String) := #[
+  ("html", "text/html; charset=utf-8"), ("json", "application/json; charset=utf-8"), ("wasm", "application/wasm"),
+  ("webp", "image/webp"), ("avif", "image/avif"), ("jpeg", "image/jpeg"), ("woff", "font/woff"), ("webm", "video/webm")]
+
+private def findMimeIn (tbl : Array (String × String)) (path : String) (eLo hiCap i : Nat) : Option String :=
+  if h : i < tbl.size then
+    let (k, v) := tbl[i]
+    if eqCIRange path eLo hiCap k 0 k.utf8ByteSize then some v else findMimeIn tbl path eLo hiCap (i + 1)
+  else none
+termination_by tbl.size - i
+
 private def guessMimeTypeRange (path : String) (lo hi : Nat) : Option String :=
-  let hiCap := min hi path.utf8ByteSize; let segLo := match rfindByteInRange path lo hiCap 47 with | some sl => sl + 1 | none => lo
+  let hiCap := min hi path.utf8ByteSize
+  let segLo := match rfindByteInRange path lo hiCap 47 with | some sl => sl + 1 | none => lo
   match rfindByteInRange path segLo hiCap 46 with
   | none => none
   | some dotPos =>
-      let eLo := dotPos + 1; let isExt (lit : String) := eqCIRange path eLo hiCap lit 0 lit.utf8ByteSize
+      let eLo := dotPos + 1
       match hiCap - eLo with
-      | 2 => if isExt "js" then some "text/javascript; charset=utf-8" else none
-      | 3 => if isExt "mjs" then some "text/javascript; charset=utf-8" else if isExt "css" then some "text/css; charset=utf-8"
-          else if isExt "map" then some "application/json; charset=utf-8" else if isExt "svg" then some "image/svg+xml"
-          else if isExt "png" then some "image/png" else if isExt "jpg" then some "image/jpeg"
-          else if isExt "ico" then some "image/x-icon" else if isExt "txt" then some "text/plain; charset=utf-8"
-          else if isExt "xml" then some "application/xml; charset=utf-8" else if isExt "pdf" then some "application/pdf"
-          else if isExt "gif" then some "image/gif" else if isExt "ttf" then some "font/ttf"
-          else if isExt "otf" then some "font/otf" else if isExt "mp4" then some "video/mp4"
-          else if isExt "mp3" then some "audio/mpeg" else if isExt "ogg" then some "audio/ogg" else none
-      | 4 => if isExt "html" then some "text/html; charset=utf-8" else if isExt "json" then some "application/json; charset=utf-8"
-          else if isExt "wasm" then some "application/wasm" else if isExt "webp" then some "image/webp"
-          else if isExt "avif" then some "image/avif" else if isExt "jpeg" then some "image/jpeg"
-          else if isExt "woff" then some "font/woff" else if isExt "webm" then some "video/webm" else none
-      | 5 => if isExt "woff2" then some "font/woff2" else none
-      | 11 => if isExt "webmanifest" then some "application/manifest+json; charset=utf-8" else none
+      | 2 => if eqCIRange path eLo hiCap "js" 0 2 then some "text/javascript; charset=utf-8" else none
+      | 3 => findMimeIn mimeTable3 path eLo hiCap 0 | 4 => findMimeIn mimeTable4 path eLo hiCap 0
+      | 5 => if eqCIRange path eLo hiCap "woff2" 0 5 then some "font/woff2" else none
+      | 11 => if eqCIRange path eLo hiCap "webmanifest" 0 11 then some "application/manifest+json; charset=utf-8" else none
       | _ => none
-def guessMimeType (path : String) : Option String := guessMimeTypeRange path 0 path.utf8ByteSize
 
 private def isBlockedStaticNameRange (pathOnly : String) (lo hi : Nat) : Bool :=
   let hiCap := min hi pathOnly.utf8ByteSize; let segLo := match rfindByteInRange pathOnly lo hiCap 47 with | some sl => sl + 1 | none => lo
   let bLen := hiCap - segLo
   (bLen == 15 && eqCIRange pathOnly segLo hiCap "qed_deploy.json" 0 15) || (bLen == 17 && eqCIRange pathOnly segLo hiCap "qed_manifest.json" 0 17)
-def isBlockedStaticName (pathOnly : String) : Bool := isBlockedStaticNameRange pathOnly 0 pathOnly.utf8ByteSize
 
 def isContentHashedAssetRange (s : String) (lo hi : Nat) : Bool :=
-  let hiCap := min hi s.utf8ByteSize; let segLo := match rfindByteInRange s lo hiCap 47 with | some sl => sl + 1 | none => lo
+  let hiCap := min hi s.utf8ByteSize
+  let segLo := match rfindByteInRange s lo hiCap 47 with | some sl => sl + 1 | none => lo
   match rfindByteInRange s segLo hiCap 46 with
   | none => false
   | some dot2 => match rfindByteInRange s segLo dot2 46 with
@@ -412,7 +465,9 @@ def classifyStaticPathWith (method pathOnly : String) (devMode : Bool) : Option 
     let relPath := String.Pos.Raw.extract pathOnly ⟨1⟩ ⟨n⟩
     if devMode && pathOnly == "/__build_id" then some { relPath, mime := "text/plain; charset=utf-8", isHead, noStore := true, isBuildId := true, isHashed := false }
     else if devMode && pathOnly == "/__dev_status" then some { relPath, mime := "application/json; charset=utf-8", isHead, noStore := true, isBuildId := true, isHashed := false }
-    else (guessMimeTypeRange pathOnly 0 n).map fun mime => { relPath, mime, isHead, noStore := devMode, isBuildId := false, isHashed := isContentHashedAssetRange pathOnly 1 n }
+    else match guessMimeTypeRange pathOnly 0 n with
+      | some mime => some { relPath, mime, isHead, noStore := devMode, isBuildId := false, isHashed := isContentHashedAssetRange pathOnly 1 n }
+      | none => none
 
 def classifyStaticPath (method target : String) (devMode : Bool) : Option StaticTarget :=
   let pathOnly := (target.splitOn "?").headD target
@@ -438,8 +493,7 @@ private def sha1Blocks (padded : ByteArray) (off : Nat) (h0 h1 h2 h3 h4 : UInt32
       let (a, b, c, d, e) := sha1Rounds (sha1Expand ((Array.range 16).map fun i => UInt32.ofNat ((readU32BE padded (off + i * 4)).getD 0)) 16 64) 0 h0 h1 h2 h3 h4 80
       sha1Blocks padded (off + 64) (h0 + a) (h1 + b) (h2 + c) (h3 + d) (h4 + e) k
 def sha1 (msg : ByteArray) : ByteArray :=
-  let (bitLen, rem) : UInt64 × Nat := ((UInt64.ofNat msg.size) * 8, (msg.size + 1) % 64)
-  let padded := pushU32BE (pushU32BE (ByteArray.mk (msg.data.push 0x80 ++ Array.replicate (if rem <= 56 then 56 - rem else 120 - rem) 0)) (bitLen >>> 32).toNat) bitLen.toNat
+  let padded := merklePad64 msg
   let (h0, h1, h2, h3, h4) := sha1Blocks padded 0 0x67452301 0xEFCDAB89 0x98BADCFE 0x10325476 0xC3D2E1F0 (padded.size / 64)
   pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE ByteArray.empty h0.toNat) h1.toNat) h2.toNat) h3.toNat) h4.toNat
 def wsComputeAccept (secKey : String) : Option String :=

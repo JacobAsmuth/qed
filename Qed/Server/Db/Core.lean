@@ -76,7 +76,7 @@ instance : FromSql Bool := ⟨fun
       else if s == "false" || s == "f" || s == "0" then .ok false else .error s!"invalid BOOL: {s}"
   | v => fromSqlErr "BOOL" v⟩
 def decodeSqlHex (s : String) : Except String ByteArray :=
-  Proto.decodeHex (if s.startsWith "\\x" then String.ofList (s.toList.drop 2) else s)
+  Proto.decodeHex (if s.startsWith "\\x" then String.Pos.Raw.extract s ⟨2⟩ ⟨s.utf8ByteSize⟩ else s)
 
 instance : ToSql ByteArray := ⟨.bytes⟩
 instance : FromSql ByteArray := ⟨fun
@@ -102,8 +102,31 @@ instance : FromSql Qed.Json := ⟨fun v => (FromSql.fromSql (α := String) v).bi
 instance {n : Nat} : ToSql (Qed.Vector n) := ⟨fun v => .text v.toString⟩
 instance {n : Nat} : FromSql (Qed.Vector n) := ⟨fun v => (FromSql.fromSql (α := String) v).bind fun s => (Qed.Vector.parse? (n := n) s).elim (.error s!"invalid Vector({n}) '{s}'") .ok⟩
 
+@[inline, specialize] private def findFirstByte (s : String) (p : UInt8 → Bool) (i : Nat) : Nat → Option Nat
+  | 0 => none
+  | rem + 1 =>
+      if h : i < s.utf8ByteSize then
+        if p (s.getUTF8Byte ⟨i⟩ h) then some i else findFirstByte s p (i + 1) rem
+      else none
+
+@[inline, specialize] private def escapeAsciiWith (s : String) (escChar : Char) (p : UInt8 → Bool) : String :=
+  match findFirstByte s p 0 s.utf8ByteSize with
+  | none => s
+  | some first =>
+      let rec go (segStart i : Nat) (acc : String) : Nat → String
+        | 0 => if segStart < s.utf8ByteSize then acc ++ String.Pos.Raw.extract s ⟨segStart⟩ ⟨s.utf8ByteSize⟩ else acc
+        | rem + 1 =>
+            if h : i < s.utf8ByteSize then
+              let b := s.getUTF8Byte ⟨i⟩ h
+              if p b then
+                let acc := if segStart < i then acc ++ String.Pos.Raw.extract s ⟨segStart⟩ ⟨i⟩ else acc
+                go (i + 1) (i + 1) ((acc.push escChar).push (Char.ofNat b.toNat)) rem
+              else go segStart (i + 1) acc rem
+            else if segStart < s.utf8ByteSize then acc ++ String.Pos.Raw.extract s ⟨segStart⟩ ⟨s.utf8ByteSize⟩ else acc
+      go first first (if first > 0 then String.Pos.Raw.extract s ⟨0⟩ ⟨first⟩ else "") (s.utf8ByteSize - first)
+
 private def escapePgArrayElem (s : String) : String :=
-  String.ofList (s.toList.flatMap fun c => if c == '\\' || c == '"' then ['\\', c] else [c])
+  escapeAsciiWith s '\\' fun b => b == 92 || b == 34
 
 def encodePgArray (vals : List SqlVal) : String :=
   let encOne : SqlVal → String
@@ -169,7 +192,7 @@ instance [ToSql α] : ToSqlList (List α) := ⟨List.map ToSql.toSql⟩
 instance [ToSql α] : ToSqlList (Array α) := ⟨fun xs => xs.toList.map ToSql.toSql⟩
 
 def escapeLikePattern (s : String) : String :=
-  String.ofList (s.toList.flatMap fun c => if c == '!' || c == '%' || c == '_' then ['!', c] else [c])
+  escapeAsciiWith s '!' fun b => b == 33 || b == 37 || b == 95
 def endsWithLikeVal (s : String) : SqlVal := .text ("%" ++ escapeLikePattern s)
 
 /-! ## Validated SQL Identifiers (`SqlIdent` & Injection Closure) -/
@@ -450,7 +473,7 @@ inductive SqlExpr where
   | aggExpr (kind : SqlAggKind) (col? : Option SqlIdent)
   | aggFiltered (kind : SqlAggKind) (col? : Option SqlIdent) (filter : SqlExpr)
   | aggString (col : SqlIdent) (sep : SqlVal)
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 /-- Exact SQL lowering for `some(col) == opt` / `some(col) != opt` against a runtime `Option` parameter. -/
 @[inline] def sqlEqSome {α : Type} [ToSql α] (lhs : SqlExpr) (opt : Option α) (neg : Bool := false) : SqlExpr :=
@@ -488,7 +511,7 @@ structure SqlOrderSpec where
   expr  : SqlExpr
   dir   : SqlOrderDir := .asc
   nulls : SqlNullsOrder := .default
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 def SqlOrderSpec.eraseVals (o : SqlOrderSpec) : SqlOrderSpec :=
   { o with expr := o.expr.eraseVals }
@@ -702,7 +725,7 @@ theorem SqlExpr.compile_no_semicolon (e : SqlExpr) :
 inductive SqlGroupOrderBy where
   | col (name : SqlIdent) (dir : SqlOrderDir)
   | agg (dir : SqlOrderDir)
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 private def renderSepStrings {α : Type} (f : α → String) : List α → String
   | [] => "" | [x] => f x | x :: y :: rest => f x ++ ", " ++ renderSepStrings f (y :: rest)
@@ -725,7 +748,7 @@ structure SqlAggSpec where
   col?    : Option SqlIdent := none
   sep     : SqlVal := .text ","
   filter? : Option SqlExpr := none
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 def SqlAggSpec.eraseVals (a : SqlAggSpec) : SqlAggSpec :=
   { a with sep := .null, filter? := a.filter?.map SqlExpr.eraseVals }
@@ -750,7 +773,7 @@ structure SqlWinSpec where
   offset?     : Option Nat := none
   partitionBy : List SqlIdent := []
   orderBy     : List SqlOrderSpec := []
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 def SqlWinSpec.eraseVals (w : SqlWinSpec) : SqlWinSpec :=
   { w with orderBy := w.orderBy.map SqlOrderSpec.eraseVals }
@@ -781,7 +804,7 @@ structure SqlSelectArm where
   cols      : List SqlIdent
   whereExpr : SqlExpr
   distinct  : Bool := false
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 def SqlSelectArm.eraseVals (a : SqlSelectArm) : SqlSelectArm := { a with whereExpr := a.whereExpr.eraseVals }
 def SqlSelectArm.usesTrgm (a : SqlSelectArm) : Bool := a.whereExpr.usesTrgm
@@ -797,7 +820,7 @@ structure SqlCteDef where
   limit?    : Option Nat := none
   offset?   : Option Nat := none
   distinct  : Bool := false
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 def SqlCteDef.eraseVals (d : SqlCteDef) : SqlCteDef :=
   { d with aggs := d.aggs.map SqlAggSpec.eraseVals, whereExpr := d.whereExpr.eraseVals,
@@ -814,7 +837,7 @@ structure SqlJoinStep where
   rightJoinCol : SqlIdent
   rightWhere   : SqlExpr
   onExpr?      : Option SqlExpr := none
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 def SqlJoinStep.eraseVals (s : SqlJoinStep) : SqlJoinStep :=
   { s with rightWhere := s.rightWhere.eraseVals, onExpr? := s.onExpr?.map SqlExpr.eraseVals }
@@ -861,7 +884,7 @@ inductive SqlQuery where
            (updateCols : List SqlIdent) (conflictWhere? : Option SqlExpr) (returning : List SqlIdent)
   | update (table : SqlIdent) (sets : List (SqlIdent × SqlExpr)) (whereExpr : SqlExpr) (returning : List SqlIdent)
   | delete (table : SqlIdent) (whereExpr : SqlExpr) (returning : List SqlIdent)
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 @[reducible] def SqlQuery.isWrite : SqlQuery → Bool
   | .insert .. | .insertOrIgnore .. | .insertMany .. | .upsert .. | .update .. | .delete .. => true
@@ -2082,7 +2105,7 @@ structure TableMetaInfo where
   hasUpdatePolicy : Bool
   hasDeletePolicy : Bool
   hasWritePolicy  : Bool
-deriving Inhabited, DecidableEq, Repr
+deriving Inhabited, Repr
 
 /-- Construct a `DbConfig` targeting a dynamic runtime PostgreSQL URL (SSRF-guarded by default). -/
 @[inline] def DbConfig.forPostgresUrl (url : String) (ssrfGuard : Bool := true) (name : String := "dynamic_pg") : DbConfig :=

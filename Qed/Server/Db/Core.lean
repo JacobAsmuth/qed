@@ -58,19 +58,23 @@ private def fromSqlErr {α : Type} (ty : String) : SqlVal → Except String α
   | .bytes _ => .error s!"expected {ty}, got BLOB"
   | _ => .error s!"expected {ty}"
 
-instance : ToSql String := ⟨.text⟩
-instance : FromSql String := ⟨fun
+@[inline] instance : ToSql String := ⟨.text⟩
+@[inline] instance : FromSql String := ⟨fun
   | .text s => .ok s | .int i => .ok (toString i) | .bool b => .ok (if b then "true" else "false") | v => fromSqlErr "TEXT" v⟩
-instance : ToSql Int := ⟨.int⟩
-instance : FromSql Int := ⟨fun
+@[inline] instance : ToSql Int := ⟨.int⟩
+@[inline] instance : FromSql Int := ⟨fun
   | .int i => .ok i | .bool b => .ok (if b then 1 else 0)
   | .text s => (Qed.Str.parseInt? s).elim (.error s!"invalid INT: {s}") .ok | v => fromSqlErr "INT" v⟩
-instance : ToSql Nat := ⟨fun n => .int (Int.ofNat n)⟩
-instance : FromSql Nat := ⟨fun v => do
-  let i ← FromSql.fromSql (α := Int) v
-  if 0 ≤ i then .ok i.toNat else .error s!"expected non-negative Nat, got {i}"⟩
-instance : ToSql Bool := ⟨.bool⟩
-instance : FromSql Bool := ⟨fun
+@[inline] instance : ToSql Nat := ⟨fun n => .int (Int.ofNat n)⟩
+@[inline] instance : FromSql Nat := ⟨fun
+  | .int i => if 0 ≤ i then .ok i.toNat else .error s!"expected non-negative Nat, got {i}"
+  | .bool b => .ok (if b then 1 else 0)
+  | .text s => match Qed.Str.parseInt? s with
+      | some i => if 0 ≤ i then .ok i.toNat else .error s!"expected non-negative Nat, got {i}"
+      | none => .error s!"invalid INT: {s}"
+  | v => fromSqlErr "INT" v⟩
+@[inline] instance : ToSql Bool := ⟨.bool⟩
+@[inline] instance : FromSql Bool := ⟨fun
   | .bool b => .ok b | .int i => .ok (i != 0)
   | .text s => if s == "true" || s == "t" || s == "1" then .ok true
       else if s == "false" || s == "f" || s == "0" then .ok false else .error s!"invalid BOOL: {s}"
@@ -78,29 +82,31 @@ instance : FromSql Bool := ⟨fun
 def decodeSqlHex (s : String) : Except String ByteArray :=
   Proto.decodeHex (if s.startsWith "\\x" then String.Pos.Raw.extract s ⟨2⟩ ⟨s.utf8ByteSize⟩ else s)
 
-instance : ToSql ByteArray := ⟨.bytes⟩
-instance : FromSql ByteArray := ⟨fun
+@[inline] instance : ToSql ByteArray := ⟨.bytes⟩
+@[inline] instance : FromSql ByteArray := ⟨fun
   | .bytes bs => .ok bs | .text s => decodeSqlHex s | v => fromSqlErr "BLOB" v⟩
-instance [ToSql α] : ToSql (Option α) := ⟨fun | none => .null | some a => ToSql.toSql a⟩
-instance [FromSql α] : FromSql (Option α) := ⟨fun | .null => .ok none | v => (FromSql.fromSql (α := α) v).map some⟩
+@[inline] instance [ToSql α] : ToSql (Option α) := ⟨fun | none => .null | some a => ToSql.toSql a⟩
+@[inline] instance [FromSql α] : FromSql (Option α) := ⟨fun | .null => .ok none | v => (FromSql.fromSql (α := α) v).map some⟩
+@[inline] private def fromSqlText {α : Type} (err : String → String) (p : String → Option α) (v : SqlVal) : Except String α :=
+  (FromSql.fromSql (α := String) v).bind fun s => (p s).elim (.error (err s)) .ok
 instance {α : Type} [Qed.StringEnum α] : ToSql α := ⟨fun x => .text (Qed.StringEnum.toWire x)⟩
 instance {α : Type} [Qed.StringEnum α] : FromSql α := ⟨fun v => (FromSql.fromSql (α := String) v).bind Qed.StringEnum.ofWire⟩
 instance : ToSql Qed.Date := ⟨fun d => .text (toString d)⟩
-instance : FromSql Qed.Date := ⟨fun v => (FromSql.fromSql (α := String) v).bind fun s => (Qed.Date.parse? s).elim (.error s!"invalid Date '{s}' (expected YYYY-MM-DD)") .ok⟩
-instance : ToSql Float := ⟨SqlVal.ofFloat⟩
-instance : FromSql Float := ⟨fun
+instance : FromSql Qed.Date := ⟨fromSqlText (s!"invalid Date '{·}' (expected YYYY-MM-DD)") Qed.Date.parse?⟩
+@[inline] instance : ToSql Float := ⟨SqlVal.ofFloat⟩
+@[inline] instance : FromSql Float := ⟨fun
   | .float b => .ok (Float.ofBits b)
   | .int i => .ok (if i < 0 then -(Float.ofNat i.natAbs) else Float.ofNat i.toNat)
   | .text s => (Qed.Str.parseFloat? s).elim (.error s!"invalid FLOAT: {s}") .ok
   | v => fromSqlErr "FLOAT" v⟩
 instance : ToSql Qed.Timestamp := ⟨fun t => .text t.toIsoString⟩
-instance : FromSql Qed.Timestamp := ⟨fun v => (FromSql.fromSql (α := String) v).bind fun s => (Qed.Timestamp.parse? s).elim (.error s!"invalid Timestamp '{s}'") .ok⟩
+instance : FromSql Qed.Timestamp := ⟨fromSqlText (s!"invalid Timestamp '{·}'") Qed.Timestamp.parse?⟩
 instance : ToSql Qed.Uuid := ⟨fun u => .text u.raw⟩
-instance : FromSql Qed.Uuid := ⟨fun v => (FromSql.fromSql (α := String) v).bind fun s => (Qed.Uuid.parse? s).elim (.error s!"invalid Uuid '{s}'") .ok⟩
+instance : FromSql Qed.Uuid := ⟨fromSqlText (s!"invalid Uuid '{·}'") Qed.Uuid.parse?⟩
 instance : ToSql Qed.Json := ⟨fun j => .text (Qed.Json.render j)⟩
-instance : FromSql Qed.Json := ⟨fun v => (FromSql.fromSql (α := String) v).bind fun s => Qed.Json.parse s⟩
+instance : FromSql Qed.Json := ⟨fun v => (FromSql.fromSql (α := String) v).bind Qed.Json.parse⟩
 instance {n : Nat} : ToSql (Qed.Vector n) := ⟨fun v => .text v.toString⟩
-instance {n : Nat} : FromSql (Qed.Vector n) := ⟨fun v => (FromSql.fromSql (α := String) v).bind fun s => (Qed.Vector.parse? (n := n) s).elim (.error s!"invalid Vector({n}) '{s}'") .ok⟩
+instance {n : Nat} : FromSql (Qed.Vector n) := ⟨fromSqlText (s!"invalid Vector({n}) '{·}'") (Qed.Vector.parse? (n := n))⟩
 
 @[inline, specialize] private def findFirstByte (s : String) (p : UInt8 → Bool) (i : Nat) : Nat → Option Nat
   | 0 => none
@@ -333,12 +339,17 @@ private abbrev NoSemi (s : String) : Prop := ∀ c ∈ s.toList, c ≠ ';'
 private theorem NoSemi.empty : NoSemi "" := fun _ h => nomatch h
 private theorem NoSemi.app {a b : String} (ha : NoSemi a) (hb : NoSemi b) : NoSemi (a ++ b) := fun c hc =>
   (List.mem_append.1 (String.toList_append ▸ hc)).elim (ha c) (hb c)
-private theorem NoSemi.lit {s : String} (h : s.toByteArray.data.toList.all (· != 59) = true := by decide +kernel) : NoSemi s :=
-  noAsciiChar_of_bytes 59 (by decide) s h
-private theorem NoSemi.appL {a s : String} (ha : NoSemi a) (h : s.toByteArray.data.toList.all (· != 59) = true := by decide +kernel) : NoSemi (a ++ s) :=
+private theorem NoSemi.lit {s : String} (h : s.toList.all (· != ';') = true := by rfl) : NoSemi s :=
+  fun c hc heq => by have := List.all_eq_true.1 h c hc; subst heq; cases this
+private theorem NoSemi.appL {a s : String} (ha : NoSemi a) (h : s.toList.all (· != ';') = true := by rfl) : NoSemi (a ++ s) :=
   ha.app (NoSemi.lit h)
-private theorem NoSemi.lApp {s b : String} (hb : NoSemi b) (h : s.toByteArray.data.toList.all (· != 59) = true := by decide +kernel) : NoSemi (s ++ b) :=
+private theorem NoSemi.lApp {s b : String} (hb : NoSemi b) (h : s.toList.all (· != ';') = true := by rfl) : NoSemi (s ++ b) :=
   (NoSemi.lit h).app hb
+private theorem NoSemi.ite {c : Bool} {a b : String} (ha : NoSemi a) (hb : NoSemi b) : NoSemi (if c then a else b) := by
+  cases c <;> assumption
+private theorem NoSemi.joinOpt {c1 c2 : Bool} {a b : String} (ha : NoSemi a) (hb : NoSemi b) :
+    NoSemi (if c1 then b else if c2 then a else a ++ ", " ++ b) :=
+  NoSemi.ite hb (NoSemi.ite ha (ha.appL.app hb))
 
 def SqlIdent.quoteIdent (id : SqlIdent) : String := "\"" ++ id.raw ++ "\""
 theorem SqlIdent.quoteIdent_no_semicolon (id : SqlIdent) : ∀ c ∈ id.quoteIdent.toList, c ≠ ';' :=
@@ -346,15 +357,15 @@ theorem SqlIdent.quoteIdent_no_semicolon (id : SqlIdent) : ∀ c ∈ id.quoteIde
 
 /-! ## Typed Parameterized PostgreSQL AST (`SqlExpr`, `SqlQuery`) -/
 
-inductive SqlBinOp      where | eq | ne | lt | le | gt | ge | and | or | add | sub | mul deriving Inhabited, DecidableEq
-inductive SqlOrderDir   where | asc | desc deriving Inhabited, DecidableEq
-inductive SqlAggOp      where | sum | min | max deriving Inhabited, DecidableEq
-inductive SqlGroupAggOp where | count | sum | min | max deriving Inhabited, DecidableEq
-inductive SqlLockMode   where | update | skipLocked | nowait deriving Inhabited, DecidableEq
-inductive SqlJoinKind   where | inner | left | full deriving Inhabited, DecidableEq
-inductive SqlSetOp      where | union | unionAll | intersect | except deriving Inhabited, DecidableEq
-inductive SqlAggKind    where | count | sum | min | max | avg | arrayAgg | stringAgg deriving Inhabited, DecidableEq
-inductive SqlWinKind    where | rowNumber | rank | denseRank | lag | lead | sum | count | avg | min | max deriving Inhabited, DecidableEq
+inductive SqlBinOp      where | eq | ne | lt | le | gt | ge | and | or | add | sub | mul deriving Inhabited
+inductive SqlOrderDir   where | asc | desc deriving Inhabited, BEq
+inductive SqlAggOp      where | sum | min | max deriving Inhabited
+inductive SqlGroupAggOp where | count | sum | min | max deriving Inhabited
+inductive SqlLockMode   where | update | skipLocked | nowait deriving Inhabited
+inductive SqlJoinKind   where | inner | left | full deriving Inhabited, BEq
+inductive SqlSetOp      where | union | unionAll | intersect | except deriving Inhabited
+inductive SqlAggKind    where | count | sum | min | max | avg | arrayAgg | stringAgg deriving Inhabited
+inductive SqlWinKind    where | rowNumber | rank | denseRank | lag | lead | sum | count | avg | min | max deriving Inhabited
 
 def SqlBinOp.render : SqlBinOp → String
   | .eq  => " = "  | .ne  => " <> " | .lt  => " < "  | .le  => " <= "
@@ -363,46 +374,35 @@ def SqlBinOp.render : SqlBinOp → String
 def SqlOrderDir.render : SqlOrderDir → String | .asc => " ASC" | .desc => " DESC"
 def SqlAggOp.render : SqlAggOp → String | .sum => "SUM" | .min => "MIN" | .max => "MAX"
 def SqlGroupAggOp.render : SqlGroupAggOp → Option SqlIdent → String
-  | .count, _ => "COUNT(*)"
-  | .sum, some c => "SUM(" ++ c.quoteIdent ++ ")"
-  | .min, some c => "MIN(" ++ c.quoteIdent ++ ")"
-  | .max, some c => "MAX(" ++ c.quoteIdent ++ ")"
-  | _, none => "COUNT(*)"
+  | .sum, some c => "SUM(" ++ c.quoteIdent ++ ")" | .min, some c => "MIN(" ++ c.quoteIdent ++ ")"
+  | .max, some c => "MAX(" ++ c.quoteIdent ++ ")" | _, _ => "COUNT(*)"
 def SqlLockMode.render : SqlLockMode → String | .update => " FOR UPDATE" | .skipLocked => " FOR UPDATE SKIP LOCKED" | .nowait => " FOR UPDATE NOWAIT"
 def SqlJoinKind.render : SqlJoinKind → String | .inner => " INNER JOIN " | .left => " LEFT JOIN " | .full => " FULL OUTER JOIN "
-def SqlSetOp.render : SqlSetOp → String
-  | .union => " UNION " | .unionAll => " UNION ALL " | .intersect => " INTERSECT " | .except => " EXCEPT "
+def SqlSetOp.render : SqlSetOp → String | .union => " UNION " | .unionAll => " UNION ALL " | .intersect => " INTERSECT " | .except => " EXCEPT "
 def SqlAggKind.renderBase : SqlAggKind → Option SqlIdent → String
-  | .count, none => "COUNT(*)"
-  | .count, some c => "COUNT(" ++ c.quoteIdent ++ ")"
-  | .sum, some c => "SUM(" ++ c.quoteIdent ++ ")"
-  | .min, some c => "MIN(" ++ c.quoteIdent ++ ")"
-  | .max, some c => "MAX(" ++ c.quoteIdent ++ ")"
-  | .avg, some c => "AVG(" ++ c.quoteIdent ++ ")"
-  | .arrayAgg, some c => "ARRAY_AGG(" ++ c.quoteIdent ++ ")"
-  | .stringAgg, some c => "STRING_AGG(" ++ c.quoteIdent ++ ", ',')"
-  | _, none => "COUNT(*)"
+  | .count, some c => "COUNT(" ++ c.quoteIdent ++ ")" | .sum, some c => "SUM(" ++ c.quoteIdent ++ ")"
+  | .min, some c => "MIN(" ++ c.quoteIdent ++ ")" | .max, some c => "MAX(" ++ c.quoteIdent ++ ")"
+  | .avg, some c => "AVG(" ++ c.quoteIdent ++ ")" | .arrayAgg, some c => "ARRAY_AGG(" ++ c.quoteIdent ++ ")"
+  | .stringAgg, some c => "STRING_AGG(" ++ c.quoteIdent ++ ", ',')" | _, _ => "COUNT(*)"
 theorem SqlBinOp.render_no_semicolon (op : SqlBinOp) : ∀ c ∈ op.render.toList, c ≠ ';' := by cases op <;> exact NoSemi.lit
 private theorem SqlOrderDir.render_no_semicolon (d : SqlOrderDir) : NoSemi d.render := by cases d <;> exact NoSemi.lit
 theorem SqlAggOp.render_no_semicolon (op : SqlAggOp) : ∀ c ∈ op.render.toList, c ≠ ';' := by cases op <;> exact NoSemi.lit
 private theorem SqlGroupAggOp.render_no_semicolon (op : SqlGroupAggOp) (col? : Option SqlIdent) : NoSemi (op.render col?) := by
-  cases op <;> cases col? with
-  | none => exact NoSemi.lit
-  | some c => dsimp only [SqlGroupAggOp.render]; first | exact NoSemi.lit | exact (NoSemi.lApp c.quoteIdent_no_semicolon).appL
+  cases op <;> cases col? <;> dsimp [SqlGroupAggOp.render]
+  all_goals first | exact NoSemi.lit | exact (NoSemi.lApp (SqlIdent.quoteIdent_no_semicolon _)).appL
 private theorem SqlLockMode.render_no_semicolon (m : SqlLockMode) : NoSemi m.render := by cases m <;> exact NoSemi.lit
 private theorem SqlJoinKind.render_no_semicolon (k : SqlJoinKind) : NoSemi k.render := by cases k <;> exact NoSemi.lit
 private theorem SqlSetOp.render_no_semicolon (op : SqlSetOp) : NoSemi op.render := by cases op <;> exact NoSemi.lit
 private theorem SqlAggKind.renderBase_no_semicolon (k : SqlAggKind) (c? : Option SqlIdent) : NoSemi (k.renderBase c?) := by
-  cases k <;> cases c? with
-  | none => exact NoSemi.lit
-  | some c => dsimp only [SqlAggKind.renderBase]; first | exact NoSemi.lit | exact (NoSemi.lApp c.quoteIdent_no_semicolon).appL
+  cases k <;> cases c? <;> dsimp [SqlAggKind.renderBase]
+  all_goals first | exact NoSemi.lit | exact (NoSemi.lApp (SqlIdent.quoteIdent_no_semicolon _)).appL
 
 abbrev nat_toString_digits := Qed.Str.nat_toString_digits
 
 private theorem nat_toString_no_semicolon (n : Nat) : NoSemi (toString n) :=
   fun c hc heq => absurd (heq ▸ nat_toString_digits n c hc) (by decide)
 
-inductive SqlFn1 where | neg | arrLen deriving Inhabited, DecidableEq
+inductive SqlFn1 where | neg | arrLen deriving Inhabited
 def SqlFn1.parts : SqlFn1 → String × String
   | .neg => ("(-(", "))")
   | .arrLen => ("COALESCE(CARDINALITY(", "), 0)")
@@ -412,33 +412,23 @@ private theorem SqlFn1.parts_no_semicolon (op : SqlFn1) : NoSemi op.parts.1 ∧ 
 inductive SqlFn2 where
   | coalesce | regex | iregex | jsonbGetText | jsonbHasKey | jsonbContains
   | arrElemIn | arrContains | arrOverlaps | trgmSim | vecCosine | vecL2 | vecIp
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 def SqlFn2.parts : SqlFn2 → String × String × String
-  | .coalesce => ("COALESCE(", ", ", ")")
-  | .regex => ("(", " ~ ", ")")
-  | .iregex => ("(", " ~* ", ")")
-  | .jsonbGetText => ("(", " ->> ", ")")
-  | .jsonbHasKey => ("jsonb_exists(", ", ", ")")
-  | .jsonbContains => ("(", " @> CAST(", " AS JSONB))")
-  | .arrElemIn => ("(", " = ANY(", "))")
-  | .arrContains => ("(", " @> ", ")")
-  | .arrOverlaps => ("(", " && ", ")")
-  | .trgmSim => ("similarity(", ", ", ")")
-  | .vecCosine => ("(", " <=> CAST(", " AS vector))")
-  | .vecL2 => ("(", " <-> CAST(", " AS vector))")
-  | .vecIp => ("(", " <#> CAST(", " AS vector))")
+  | .coalesce => ("COALESCE(", ", ", ")") | .regex => ("(", " ~ ", ")") | .iregex => ("(", " ~* ", ")")
+  | .jsonbGetText => ("(", " ->> ", ")") | .jsonbHasKey => ("jsonb_exists(", ", ", ")")
+  | .jsonbContains => ("(", " @> CAST(", " AS JSONB))") | .arrElemIn => ("(", " = ANY(", "))")
+  | .arrContains => ("(", " @> ", ")") | .arrOverlaps => ("(", " && ", ")")
+  | .trgmSim => ("similarity(", ", ", ")") | .vecCosine => ("(", " <=> CAST(", " AS vector))")
+  | .vecL2 => ("(", " <-> CAST(", " AS vector))") | .vecIp => ("(", " <#> CAST(", " AS vector))")
 
 private theorem SqlFn2.parts_no_semicolon (op : SqlFn2) : NoSemi op.parts.1 ∧ NoSemi op.parts.2.1 ∧ NoSemi op.parts.2.2 := by
   cases op <;> exact ⟨NoSemi.lit, NoSemi.lit, NoSemi.lit⟩
 
-inductive SqlNullsOrder where | default | first | last deriving Inhabited, DecidableEq
+inductive SqlNullsOrder where | default | first | last deriving Inhabited
 def SqlNullsOrder.render : SqlNullsOrder → String | .default => "" | .first => " NULLS FIRST" | .last => " NULLS LAST"
 private theorem SqlNullsOrder.render_no_semicolon (n : SqlNullsOrder) : NoSemi n.render := by
-  cases n
-  · exact NoSemi.empty
-  · exact NoSemi.lit
-  · exact NoSemi.lit
+  cases n <;> exact NoSemi.lit
 
 inductive SqlColType where
   | text | int | bool | bytes | float | timestamptz | uuid | jsonb
@@ -905,15 +895,13 @@ def SqlQuery.usesTrgm : SqlQuery → Bool
   | .upsert _ _ _ _ cw _ => cw.any SqlExpr.usesTrgm
   | .update _ sets w _ => w.usesTrgm || sets.any (·.2.usesTrgm)
 
-def SqlIdent.joinQuotedPrefixed (pfx : String) : List SqlIdent → String
-  | [] => "" | [c] => pfx ++ c.quoteIdent | c :: cs => pfx ++ c.quoteIdent ++ ", " ++ joinQuotedPrefixed pfx cs
+def SqlIdent.joinQuotedPrefixed (pfx : String) (cs : List SqlIdent) : String :=
+  renderSepStrings (fun c => pfx ++ c.quoteIdent) cs
 abbrev SqlIdent.joinQuoted : List SqlIdent → String := SqlIdent.joinQuotedPrefixed ""
 
-theorem SqlIdent.joinQuotedPrefixed_no_semicolon (pfx : String) (hpfx : ∀ c ∈ pfx.toList, c ≠ ';') :
-    ∀ (cs : List SqlIdent), ∀ c ∈ (SqlIdent.joinQuotedPrefixed pfx cs).toList, c ≠ ';'
-  | [] => NoSemi.empty
-  | [x] => NoSemi.app hpfx x.quoteIdent_no_semicolon
-  | x :: y :: rest => NoSemi.app hpfx x.quoteIdent_no_semicolon |>.appL |>.app (SqlIdent.joinQuotedPrefixed_no_semicolon pfx hpfx (y :: rest))
+theorem SqlIdent.joinQuotedPrefixed_no_semicolon (pfx : String) (hpfx : ∀ c ∈ pfx.toList, c ≠ ';') (cs : List SqlIdent) :
+    ∀ c ∈ (SqlIdent.joinQuotedPrefixed pfx cs).toList, c ≠ ';' :=
+  renderSepStrings_no_semicolon _ (fun x => NoSemi.app hpfx x.quoteIdent_no_semicolon) cs
 
 private def compileSets : List (SqlIdent × SqlExpr) → Array SqlVal → String × Array SqlVal :=
   compileSepList (α := SqlIdent × SqlExpr) fun (col, e) p => let (se, p1) := e.compile p; (col.quoteIdent ++ " = " ++ se, p1)
@@ -927,13 +915,8 @@ private theorem compileSets_no_semicolon :
   compileSepList_no_semicolon (α := SqlIdent × SqlExpr) _ fun (col, e) p =>
     (NoSemi.appL col.quoteIdent_no_semicolon).app (e.compile_no_semicolon p)
 
-private def renderUpsertSets : List SqlIdent → String
-  | [] => "" | [c] => c.quoteIdent ++ " = EXCLUDED." ++ c.quoteIdent
-  | c :: cs => c.quoteIdent ++ " = EXCLUDED." ++ c.quoteIdent ++ ", " ++ renderUpsertSets cs
-private theorem renderUpsertSets_no_semicolon : ∀ cs : List SqlIdent, NoSemi (renderUpsertSets cs)
-  | [] => NoSemi.empty
-  | [c] => (NoSemi.appL c.quoteIdent_no_semicolon).app c.quoteIdent_no_semicolon
-  | c :: d :: rest => (NoSemi.appL c.quoteIdent_no_semicolon).app c.quoteIdent_no_semicolon |>.appL |>.app (renderUpsertSets_no_semicolon (d :: rest))
+private def renderUpsertSets (cs : List SqlIdent) : String :=
+  renderSepStrings (fun c => c.quoteIdent ++ " = EXCLUDED." ++ c.quoteIdent) cs
 
 def SqlQuery.eraseVals : SqlQuery → SqlQuery
   | .select t c w o l off d fu oEs s? => .select t c w.eraseVals o l off d fu (oEs.map SqlOrderSpec.eraseVals) (s?.map SqlExpr.eraseVals)
@@ -960,100 +943,92 @@ def SqlQuery.eraseVals : SqlQuery → SqlQuery
   | .delete t w ret => .delete t w.eraseVals ret
 abbrev SqlQuery.sameShape (q₁ q₂ : SqlQuery) : Prop := q₁.eraseVals = q₂.eraseVals
 
+private def compileOptExpr (pre pfx : String) (e? : Option SqlExpr) (p : Array SqlVal) : String × Array SqlVal :=
+  match e? with | none => ("", p) | some e => wrap1 pre "" (e.compileQual pfx p)
+private theorem compileOptExpr_eraseVals (pre pfx : String) (e? : Option SqlExpr) (p₁ p₂ : Array SqlVal) (hsz : p₁.size = p₂.size) :
+    SameCompile (compileOptExpr pre pfx e? p₁) (compileOptExpr pre pfx (e?.map SqlExpr.eraseVals) p₂) := by
+  cases e? with | none => exact ⟨rfl, hsz⟩ | some e => exact wrap1_eq (e.compileQual_eraseVals pfx p₁ p₂ hsz)
+private theorem compileOptExpr_no_semicolon (pre pfx : String) (hpre : NoSemi pre) (hpfx : NoSemi pfx) (e? : Option SqlExpr) (p : Array SqlVal) :
+    NoSemi (compileOptExpr pre pfx e? p).1 := by
+  cases e? with | none => exact NoSemi.empty | some e => exact wrap1_no_semi hpre (e.compileQual_no_semicolon pfx hpfx p) NoSemi.empty
+
+private def compileIndexedSep {α : Type} (f : α → Array SqlVal → String × Array SqlVal) (mkSuf : Nat → String) (idx : Nat) :
+    List α → Array SqlVal → String × Array SqlVal
+  | [], p => ("", p)
+  | [x], p => wrap1 "" (mkSuf idx) (f x p)
+  | x :: y :: rest, p => wrap2 "" (mkSuf idx ++ ", ") "" (f x) (compileIndexedSep f mkSuf (idx + 1) (y :: rest)) p
+private theorem compileIndexedSep_eraseVals {α : Type} (f : α → Array SqlVal → String × Array SqlVal) (g : α → α) (mkSuf : Nat → String)
+    (hf : ∀ a p₁ p₂, p₁.size = p₂.size → SameCompile (f a p₁) (f (g a) p₂)) (idx : Nat) :
+    ∀ (xs : List α) (p₁ p₂ : Array SqlVal), p₁.size = p₂.size →
+      SameCompile (compileIndexedSep f mkSuf idx xs p₁) (compileIndexedSep f mkSuf idx (xs.map g) p₂)
+  | [], _, _, h => ⟨rfl, h⟩
+  | [x], p₁, p₂, h => wrap1_eq (hf x p₁ p₂ h)
+  | x :: y :: rest, p₁, p₂, h => wrap2_eq rfl (hf x p₁ p₂ h) (compileIndexedSep_eraseVals f g mkSuf hf (idx + 1) (y :: rest))
+private theorem compileIndexedSep_no_semicolon {α : Type} (f : α → Array SqlVal → String × Array SqlVal) (mkSuf : Nat → String)
+    (hf : ∀ a p, NoSemi (f a p).1) (hsuf : ∀ i, NoSemi (mkSuf i)) (idx : Nat) :
+    ∀ (xs : List α) (p : Array SqlVal), NoSemi (compileIndexedSep f mkSuf idx xs p).1
+  | [], _ => NoSemi.empty
+  | [x], p => wrap1_no_semi NoSemi.empty (hf x p) (hsuf idx)
+  | x :: y :: rest, p => wrap2_no_semi NoSemi.empty (hf x p) (hsuf idx).appL (compileIndexedSep_no_semicolon f mkSuf hf hsuf (idx + 1) (y :: rest) _) NoSemi.empty
+
 def renderReturning (ret : List SqlIdent) : String :=
   if ret.isEmpty then "" else " RETURNING " ++ SqlIdent.joinQuoted ret
-private theorem renderReturning_no_semicolon (ret : List SqlIdent) : NoSemi (renderReturning ret) := by
-  unfold renderReturning; split
-  · exact NoSemi.empty
-  · exact NoSemi.lApp (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty ret)
+private theorem renderReturning_no_semicolon (ret : List SqlIdent) : NoSemi (renderReturning ret) :=
+  NoSemi.ite NoSemi.empty (NoSemi.lApp (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty ret))
 
 private def renderLimitOffset (limit? offset? : Option Nat) : String :=
-  match limit?, offset? with
-  | none, none => "" | some n, none => " LIMIT " ++ toString n
-  | some n, some off => " LIMIT " ++ toString n ++ " OFFSET " ++ toString off
-  | none, some off => " OFFSET " ++ toString off
-private theorem renderLimitOffset_no_semicolon (limit? offset? : Option Nat) :
-    NoSemi (renderLimitOffset limit? offset?) := by
-  cases limit? <;> cases offset?
-  · exact NoSemi.empty
-  · exact NoSemi.lApp (nat_toString_no_semicolon _)
-  · exact NoSemi.lApp (nat_toString_no_semicolon _)
-  · exact NoSemi.lApp (nat_toString_no_semicolon _) |>.appL |>.app (nat_toString_no_semicolon _)
+  (match limit? with | none => "" | some n => " LIMIT " ++ toString n) ++
+  (match offset? with | none => "" | some off => " OFFSET " ++ toString off)
+private theorem renderLimitOffset_no_semicolon (limit? offset? : Option Nat) : NoSemi (renderLimitOffset limit? offset?) :=
+  NoSemi.app (by cases limit? with | none => exact NoSemi.empty | some n => exact NoSemi.lApp (nat_toString_no_semicolon n))
+    (by cases offset? with | none => exact NoSemi.empty | some off => exact NoSemi.lApp (nat_toString_no_semicolon off))
 
 private def renderOrderBy (pfx : String) (obs : List (SqlIdent × SqlOrderDir)) : String :=
   if obs.isEmpty then "" else " ORDER BY " ++ renderSepStrings (fun (col, dir) => pfx ++ col.quoteIdent ++ dir.render) obs
-private theorem renderOrderBy_no_semicolon (pfx : String) (hpfx : NoSemi pfx) (obs : List (SqlIdent × SqlOrderDir)) :
-    NoSemi (renderOrderBy pfx obs) := by
-  unfold renderOrderBy; split
-  · exact NoSemi.empty
-  · exact NoSemi.lApp (renderSepStrings_no_semicolon _ (fun (col, dir) => (hpfx.app col.quoteIdent_no_semicolon).app dir.render_no_semicolon) obs)
+private theorem renderOrderBy_no_semicolon (pfx : String) (hpfx : NoSemi pfx) (obs : List (SqlIdent × SqlOrderDir)) : NoSemi (renderOrderBy pfx obs) :=
+  NoSemi.ite NoSemi.empty (NoSemi.lApp (renderSepStrings_no_semicolon _ (fun (col, dir) => (hpfx.app col.quoteIdent_no_semicolon).app dir.render_no_semicolon) obs))
 
 private def compileOrderSpecList (pfx : String) : List SqlOrderSpec → Array SqlVal → String × Array SqlVal :=
-  compileSepList (α := SqlOrderSpec) fun os p =>
-    wrap1 "" (os.dir.render ++ os.nulls.render) (os.expr.compileQual pfx p)
+  compileSepList (α := SqlOrderSpec) fun os p => wrap1 "" (os.dir.render ++ os.nulls.render) (os.expr.compileQual pfx p)
 private theorem compileOrderSpecList_eraseVals (pfx : String) :
     ∀ (obs : List SqlOrderSpec) (p₁ p₂ : Array SqlVal), p₁.size = p₂.size →
       SameCompile (compileOrderSpecList pfx obs p₁) (compileOrderSpecList pfx (obs.map SqlOrderSpec.eraseVals) p₂) :=
-  compileSepList_eraseVals (α := SqlOrderSpec) _ SqlOrderSpec.eraseVals fun os p₁ p₂ hsz =>
-    wrap1_eq (os.expr.compileQual_eraseVals pfx p₁ p₂ hsz)
+  compileSepList_eraseVals (α := SqlOrderSpec) _ SqlOrderSpec.eraseVals fun os p₁ p₂ hsz => wrap1_eq (os.expr.compileQual_eraseVals pfx p₁ p₂ hsz)
 private theorem compileOrderSpecList_no_semicolon (pfx : String) (hpfx : NoSemi pfx) :
     ∀ (obs : List SqlOrderSpec) (p : Array SqlVal), NoSemi (compileOrderSpecList pfx obs p).1 :=
   compileSepList_no_semicolon (α := SqlOrderSpec) _ fun os p =>
     wrap1_no_semi NoSemi.empty (os.expr.compileQual_no_semicolon pfx hpfx p) (os.dir.render_no_semicolon.app os.nulls.render_no_semicolon)
 
-private def compileOrderClause (pfx : String) (obs : List (SqlIdent × SqlOrderDir)) (oEs : List SqlOrderSpec) (p : Array SqlVal) :
-    String × Array SqlVal :=
-  if oEs.isEmpty then (renderOrderBy pfx obs, p)
-  else wrap1 " ORDER BY " "" (compileOrderSpecList pfx oEs p)
+private def compileOrderClause (pfx : String) (obs : List (SqlIdent × SqlOrderDir)) (oEs : List SqlOrderSpec) (p : Array SqlVal) : String × Array SqlVal :=
+  if oEs.isEmpty then (renderOrderBy pfx obs, p) else wrap1 " ORDER BY " "" (compileOrderSpecList pfx oEs p)
 private theorem compileOrderClause_eraseVals (pfx : String) (obs : List (SqlIdent × SqlOrderDir)) (oEs : List SqlOrderSpec)
     (p₁ p₂ : Array SqlVal) (hsz : p₁.size = p₂.size) :
     SameCompile (compileOrderClause pfx obs oEs p₁) (compileOrderClause pfx obs (oEs.map SqlOrderSpec.eraseVals) p₂) := by
-  unfold compileOrderClause; cases oEs with
-  | nil => exact ⟨rfl, hsz⟩
-  | cons x xs => exact wrap1_eq (compileOrderSpecList_eraseVals pfx (x :: xs) p₁ p₂ hsz)
+  unfold compileOrderClause; cases oEs with | nil => exact ⟨rfl, hsz⟩ | cons x xs => exact wrap1_eq (compileOrderSpecList_eraseVals pfx (x :: xs) p₁ p₂ hsz)
 private theorem compileOrderClause_no_semicolon (pfx : String) (hpfx : NoSemi pfx) (obs : List (SqlIdent × SqlOrderDir))
     (oEs : List SqlOrderSpec) (p : Array SqlVal) : NoSemi (compileOrderClause pfx obs oEs p).1 := by
   unfold compileOrderClause; split
   · exact renderOrderBy_no_semicolon pfx hpfx obs
   · exact wrap1_no_semi NoSemi.lit (compileOrderSpecList_no_semicolon pfx hpfx oEs p) NoSemi.empty
 
-private def compileOptScore (score? : Option SqlExpr) (p : Array SqlVal) : String × Array SqlVal :=
-  match score? with
-  | none => ("", p)
-  | some se => wrap1 ", " "" (se.compile p)
-private theorem compileOptScore_eraseVals (score? : Option SqlExpr) (p₁ p₂ : Array SqlVal) (hsz : p₁.size = p₂.size) :
-    SameCompile (compileOptScore score? p₁) (compileOptScore (score?.map SqlExpr.eraseVals) p₂) := by
-  cases score? with
-  | none => exact ⟨rfl, hsz⟩
-  | some se => exact wrap1_eq (se.compileQual_eraseVals "" p₁ p₂ hsz)
-private theorem compileOptScore_no_semicolon (score? : Option SqlExpr) (p : Array SqlVal) : NoSemi (compileOptScore score? p).1 := by
-  cases score? with
-  | none => exact NoSemi.empty
-  | some se => exact wrap1_no_semi NoSemi.lit (se.compile_no_semicolon p) NoSemi.empty
-
 private def renderLockMode : Option SqlLockMode → String | none => "" | some m => m.render
 private theorem renderLockMode_no_semicolon : ∀ m : Option SqlLockMode, NoSemi (renderLockMode m)
   | none => NoSemi.empty | some m => m.render_no_semicolon
 
 private def renderCountExpr : List SqlIdent → String
-  | [] => "COUNT(*)"
-  | [c] => "COUNT(DISTINCT " ++ c.quoteIdent ++ ")"
+  | [] => "COUNT(*)" | [c] => "COUNT(DISTINCT " ++ c.quoteIdent ++ ")"
   | c :: c2 :: rest => "COUNT(DISTINCT (" ++ SqlIdent.joinQuoted (c :: c2 :: rest) ++ "))"
 private theorem renderCountExpr_no_semicolon : ∀ cs : List SqlIdent, NoSemi (renderCountExpr cs)
-  | [] => NoSemi.lit
-  | [c] => (NoSemi.lApp c.quoteIdent_no_semicolon).appL
+  | [] => NoSemi.lit | [c] => (NoSemi.lApp c.quoteIdent_no_semicolon).appL
   | c :: c2 :: rest => (NoSemi.lApp (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty (c :: c2 :: rest))).appL
 
 private def renderConflictTarget (conflictCols : List SqlIdent) : String :=
   if conflictCols.isEmpty then " ON CONFLICT " else " ON CONFLICT (" ++ SqlIdent.joinQuoted conflictCols ++ ") "
-private theorem renderConflictTarget_no_semicolon (cc : List SqlIdent) : NoSemi (renderConflictTarget cc) := by
-  unfold renderConflictTarget; split
-  · exact NoSemi.lit
-  · exact NoSemi.lApp (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty cc) |>.appL
+private theorem renderConflictTarget_no_semicolon (cc : List SqlIdent) : NoSemi (renderConflictTarget cc) :=
+  NoSemi.ite NoSemi.lit (NoSemi.lApp (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty cc) |>.appL)
 
 private def joinAlias (idx : Nat) : String := "\"_j" ++ toString idx ++ "\""
-private theorem joinAlias_no_semicolon (idx : Nat) : NoSemi (joinAlias idx) :=
-  (NoSemi.lApp (nat_toString_no_semicolon idx)).appL
+private theorem joinAlias_no_semicolon (idx : Nat) : NoSemi (joinAlias idx) := (NoSemi.lApp (nat_toString_no_semicolon idx)).appL
 
 private def renderJoinSelectCols (idx : Nat) : List SqlJoinStep → String
   | [] => ""
@@ -1064,47 +1039,23 @@ private theorem renderJoinSelectCols_no_semicolon (idx : Nat) : ∀ js : List Sq
       (NoSemi.lApp (SqlIdent.joinQuotedPrefixed_no_semicolon (joinAlias idx ++ ".") (NoSemi.appL (joinAlias_no_semicolon idx)) s.rightCols)).app
         (renderJoinSelectCols_no_semicolon (idx + 1) rest)
 
-private def compileAggListAliased (aliased : Bool) (idx : Nat) : List SqlAggSpec → Array SqlVal → String × Array SqlVal
-  | [], p => ("", p)
-  | [a], p =>
-      let suf := if aliased then " AS \"_a" ++ toString idx ++ "\"" else ""
-      wrap1 "" suf (a.toSqlExpr.compile p)
-  | a :: b :: rest, p =>
-      let suf := if aliased then " AS \"_a" ++ toString idx ++ "\"" else ""
-      wrap2 "" (suf ++ ", ") "" a.toSqlExpr.compile (compileAggListAliased aliased (idx + 1) (b :: rest)) p
-
-private theorem compileAggListAliased_eraseVals (aliased : Bool) (idx : Nat) :
+private def compileAggListAliased (aliased : Bool) : List SqlAggSpec → Array SqlVal → String × Array SqlVal :=
+  compileIndexedSep (fun a p => a.toSqlExpr.compile p) (fun i => if aliased then " AS \"_a" ++ toString i ++ "\"" else "") 0
+private theorem compileAggListAliased_eraseVals (aliased : Bool) :
     ∀ (as : List SqlAggSpec) (p₁ p₂ : Array SqlVal), p₁.size = p₂.size →
-      SameCompile (compileAggListAliased aliased idx as p₁) (compileAggListAliased aliased idx (as.map SqlAggSpec.eraseVals) p₂)
-  | [], _, _, h => ⟨rfl, h⟩
-  | [a], p₁, p₂, h => by
-      dsimp only [List.map, compileAggListAliased]; rw [a.toSqlExpr_eraseVals]
-      exact wrap1_eq (a.toSqlExpr.compileQual_eraseVals "" p₁ p₂ h)
-  | a :: b :: rest, p₁, p₂, h => by
-      dsimp only [List.map, compileAggListAliased]; rw [a.toSqlExpr_eraseVals]
-      exact wrap2_eq rfl (a.toSqlExpr.compileQual_eraseVals "" p₁ p₂ h) (compileAggListAliased_eraseVals aliased (idx + 1) (b :: rest))
-
-private theorem compileAggListAliased_no_semicolon (aliased : Bool) (idx : Nat) :
-    ∀ (as : List SqlAggSpec) (p : Array SqlVal), NoSemi (compileAggListAliased aliased idx as p).1
-  | [], _ => NoSemi.empty
-  | [a], p =>
-      have hSuf : NoSemi (if aliased then " AS \"_a" ++ toString idx ++ "\"" else "") := by
-        cases aliased <;> first | exact NoSemi.empty | exact (NoSemi.lApp (nat_toString_no_semicolon idx)).appL
-      wrap1_no_semi NoSemi.empty (a.toSqlExpr.compile_no_semicolon p) hSuf
-  | a :: b :: rest, p =>
-      have hSuf : NoSemi (if aliased then " AS \"_a" ++ toString idx ++ "\"" else "") := by
-        cases aliased <;> first | exact NoSemi.empty | exact (NoSemi.lApp (nat_toString_no_semicolon idx)).appL
-      wrap2_no_semi NoSemi.empty (a.toSqlExpr.compile_no_semicolon p) (hSuf.appL) (compileAggListAliased_no_semicolon aliased (idx + 1) (b :: rest) _) NoSemi.empty
+      SameCompile (compileAggListAliased aliased as p₁) (compileAggListAliased aliased (as.map SqlAggSpec.eraseVals) p₂) :=
+  compileIndexedSep_eraseVals _ SqlAggSpec.eraseVals _ (fun a p₁ p₂ h => by rw [a.toSqlExpr_eraseVals]; exact a.toSqlExpr.compileQual_eraseVals "" p₁ p₂ h) 0
+private theorem compileAggListAliased_no_semicolon (aliased : Bool) :
+    ∀ (as : List SqlAggSpec) (p : Array SqlVal), NoSemi (compileAggListAliased aliased as p).1 :=
+  compileIndexedSep_no_semicolon _ _ (fun a p => a.toSqlExpr.compile_no_semicolon p) (fun i => NoSemi.ite (NoSemi.lApp (nat_toString_no_semicolon i) |>.appL) NoSemi.empty) 0
 
 private def compileMultiAggCore (tbl : SqlIdent) (gCols : List SqlIdent) (aggs : List SqlAggSpec) (w : SqlExpr)
     (hav? : Option SqlExpr) (oEs : List SqlOrderSpec) (lim off : Option Nat) (aliased : Bool) (p : Array SqlVal) : String × Array SqlVal :=
-  let (aggSql, p1) := compileAggListAliased aliased 0 aggs p
+  let (aggSql, p1) := compileAggListAliased aliased aggs p
   let selCols := if gCols.isEmpty then aggSql else if aggs.isEmpty then SqlIdent.joinQuoted gCols else SqlIdent.joinQuoted gCols ++ ", " ++ aggSql
   let (wSql, p2) := w.compile p1
   let grpSql := if gCols.isEmpty then "" else " GROUP BY " ++ SqlIdent.joinQuoted gCols
-  let (havSql, p3) := match hav? with
-    | none => ("", p2)
-    | some h => wrap1 " HAVING " "" (h.compile p2)
+  let (havSql, p3) := compileOptExpr " HAVING " "" hav? p2
   let (oSql, p4) := compileOrderClause "" [] oEs p3
   ("SELECT " ++ selCols ++ " FROM " ++ tbl.quoteIdent ++ " WHERE " ++ wSql ++ grpSql ++ havSql ++ oSql ++ renderLimitOffset lim off, p4)
 
@@ -1113,123 +1064,67 @@ private theorem compileMultiAggCore_eraseVals (tbl : SqlIdent) (gCols : List Sql
     (p₁ p₂ : Array SqlVal) (hsz : p₁.size = p₂.size) :
     SameCompile (compileMultiAggCore tbl gCols aggs w hav? oEs lim off aliased p₁)
       (compileMultiAggCore tbl gCols (aggs.map SqlAggSpec.eraseVals) w.eraseVals (hav?.map SqlExpr.eraseVals) (oEs.map SqlOrderSpec.eraseVals) lim off aliased p₂) := by
-  have ⟨hA, hszA⟩ := compileAggListAliased_eraseVals aliased 0 aggs p₁ p₂ hsz
+  have ⟨hA, hszA⟩ := compileAggListAliased_eraseVals aliased aggs p₁ p₂ hsz
   have ⟨hW, hszW⟩ := w.compileQual_eraseVals "" _ _ hszA
+  have ⟨hH, hszH⟩ := compileOptExpr_eraseVals " HAVING " "" hav? _ _ hszW
+  have ⟨hO, hszO⟩ := compileOrderClause_eraseVals "" [] oEs _ _ hszH
   have hEmpty : (aggs.map SqlAggSpec.eraseVals).isEmpty = aggs.isEmpty := by cases aggs <;> rfl
-  cases hav? with
-  | none =>
-      have ⟨hO, hszO⟩ := compileOrderClause_eraseVals "" [] oEs _ _ hszW
-      refine ⟨?_, hszO⟩
-      dsimp only [compileMultiAggCore, SqlExpr.compile, Option.map]; rw [hA, hEmpty, hW, hO]
-  | some h =>
-      have ⟨hH, hszH⟩ := h.compileQual_eraseVals "" _ _ hszW
-      have ⟨hO, hszO⟩ := compileOrderClause_eraseVals "" [] oEs _ _ hszH
-      refine ⟨?_, hszO⟩
-      dsimp only [compileMultiAggCore, SqlExpr.compile, Option.map, wrap1]; rw [hA, hEmpty, hW, hH, hO]
+  refine ⟨?_, hszO⟩
+  dsimp only [compileMultiAggCore, SqlExpr.compile]; rw [hA, hEmpty, hW, hH, hO]
 
 private theorem compileMultiAggCore_no_semicolon (tbl : SqlIdent) (gCols : List SqlIdent) (aggs : List SqlAggSpec) (w : SqlExpr)
     (hav? : Option SqlExpr) (oEs : List SqlOrderSpec) (lim off : Option Nat) (aliased : Bool) (p : Array SqlVal) :
-    NoSemi (compileMultiAggCore tbl gCols aggs w hav? oEs lim off aliased p).1 := by
-  have hJq := SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty gCols
-  have hA := compileAggListAliased_no_semicolon aliased 0 aggs p
-  have hSel : NoSemi (if gCols.isEmpty then (compileAggListAliased aliased 0 aggs p).1
-      else if aggs.isEmpty then SqlIdent.joinQuoted gCols else SqlIdent.joinQuoted gCols ++ ", " ++ (compileAggListAliased aliased 0 aggs p).1) := by
-    split
-    · exact hA
-    · split
-      · exact hJq
-      · exact (NoSemi.appL hJq).app hA
-  have hGrp : NoSemi (if gCols.isEmpty then "" else " GROUP BY " ++ SqlIdent.joinQuoted gCols) := by
-    split
-    · exact NoSemi.empty
-    · exact NoSemi.lApp hJq
-  have hHav : NoSemi (match hav? with
-      | none => ("", (w.compile (compileAggListAliased aliased 0 aggs p).2).2)
-      | some h => wrap1 " HAVING " "" (h.compile (w.compile (compileAggListAliased aliased 0 aggs p).2).2)).1 := by
-    cases hav? with
-    | none => exact NoSemi.empty
-    | some h => exact wrap1_no_semi NoSemi.lit (h.compile_no_semicolon _) NoSemi.empty
-  exact NoSemi.lApp hSel |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon _)
-    |>.app hGrp |>.app hHav |>.app (compileOrderClause_no_semicolon "" NoSemi.empty [] oEs _)
-    |>.app (renderLimitOffset_no_semicolon lim off)
+    NoSemi (compileMultiAggCore tbl gCols aggs w hav? oEs lim off aliased p).1 :=
+  let hJq := SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty gCols
+  NoSemi.lApp (NoSemi.joinOpt hJq (compileAggListAliased_no_semicolon aliased aggs p))
+    |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon _)
+    |>.app (NoSemi.ite NoSemi.empty (NoSemi.lApp hJq)) |>.app (compileOptExpr_no_semicolon " HAVING " "" NoSemi.lit NoSemi.empty hav? _)
+    |>.app (compileOrderClause_no_semicolon "" NoSemi.empty [] oEs _) |>.app (renderLimitOffset_no_semicolon lim off)
 
 private def compileWinSpec (w : SqlWinSpec) (p : Array SqlVal) : String × Array SqlVal :=
   let partSql := if w.partitionBy.isEmpty then "" else "PARTITION BY " ++ SqlIdent.joinQuoted w.partitionBy
   let ordPfx := if w.orderBy.isEmpty then "" else if w.partitionBy.isEmpty then "ORDER BY " else " ORDER BY "
   wrap1 (w.renderHead ++ " OVER (" ++ partSql ++ ordPfx) ")" (compileOrderSpecList "" w.orderBy p)
-
 private theorem compileWinSpec_eraseVals (w : SqlWinSpec) (p₁ p₂ : Array SqlVal) (hsz : p₁.size = p₂.size) :
     SameCompile (compileWinSpec w p₁) (compileWinSpec w.eraseVals p₂) := by
   have hOrd : (w.orderBy.map SqlOrderSpec.eraseVals).isEmpty = w.orderBy.isEmpty := by cases w.orderBy <;> rfl
   have ⟨h1, h2⟩ := compileOrderSpecList_eraseVals "" w.orderBy p₁ p₂ hsz
-  refine ⟨?_, h2⟩
-  dsimp only [compileWinSpec, SqlWinSpec.eraseVals, SqlWinSpec.renderHead, wrap1]; rw [hOrd, h1]
+  refine ⟨?_, h2⟩; dsimp only [compileWinSpec, SqlWinSpec.eraseVals, SqlWinSpec.renderHead, wrap1]; rw [hOrd, h1]
+private theorem compileWinSpec_no_semicolon (w : SqlWinSpec) (p : Array SqlVal) : NoSemi (compileWinSpec w p).1 :=
+  wrap1_no_semi (w.renderHead_no_semicolon.appL.app (NoSemi.ite NoSemi.empty (NoSemi.lApp (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty w.partitionBy)))
+    |>.app (NoSemi.ite NoSemi.empty (NoSemi.ite NoSemi.lit NoSemi.lit)))
+    (compileOrderSpecList_no_semicolon "" NoSemi.empty w.orderBy p) NoSemi.lit
 
-private theorem compileWinSpec_no_semicolon (w : SqlWinSpec) (p : Array SqlVal) : NoSemi (compileWinSpec w p).1 := by
-  have hPart : NoSemi (if w.partitionBy.isEmpty then "" else "PARTITION BY " ++ SqlIdent.joinQuoted w.partitionBy) := by
-    split
-    · exact NoSemi.empty
-    · exact NoSemi.lApp (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty w.partitionBy)
-  have hOrdPfx : NoSemi (if w.orderBy.isEmpty then "" else if w.partitionBy.isEmpty then "ORDER BY " else " ORDER BY ") := by
-    split
-    · exact NoSemi.empty
-    · split <;> exact NoSemi.lit
-  exact wrap1_no_semi (w.renderHead_no_semicolon.appL.app hPart |>.app hOrdPfx) (compileOrderSpecList_no_semicolon "" NoSemi.empty w.orderBy p) NoSemi.lit
-
-private def compileWinSpecs (idx : Nat) : List SqlWinSpec → Array SqlVal → String × Array SqlVal
-  | [], p => ("", p)
-  | [w], p => wrap1 "" (" AS \"_w" ++ toString idx ++ "\"") (compileWinSpec w p)
-  | w :: w2 :: rest, p =>
-      wrap2 "" (" AS \"_w" ++ toString idx ++ "\", ") "" (compileWinSpec w) (compileWinSpecs (idx + 1) (w2 :: rest)) p
-
-private theorem compileWinSpecs_eraseVals (idx : Nat) :
+private def compileWinSpecs : List SqlWinSpec → Array SqlVal → String × Array SqlVal :=
+  compileIndexedSep compileWinSpec (fun i => " AS \"_w" ++ toString i ++ "\"") 0
+private theorem compileWinSpecs_eraseVals :
     ∀ (ws : List SqlWinSpec) (p₁ p₂ : Array SqlVal), p₁.size = p₂.size →
-      SameCompile (compileWinSpecs idx ws p₁) (compileWinSpecs idx (ws.map SqlWinSpec.eraseVals) p₂)
-  | [], _, _, h => ⟨rfl, h⟩
-  | [w], p₁, p₂, h => wrap1_eq (compileWinSpec_eraseVals w p₁ p₂ h)
-  | w :: w2 :: rest, p₁, p₂, h => wrap2_eq rfl (compileWinSpec_eraseVals w p₁ p₂ h) (compileWinSpecs_eraseVals (idx + 1) (w2 :: rest))
+      SameCompile (compileWinSpecs ws p₁) (compileWinSpecs (ws.map SqlWinSpec.eraseVals) p₂) :=
+  compileIndexedSep_eraseVals compileWinSpec SqlWinSpec.eraseVals _ compileWinSpec_eraseVals 0
+private theorem compileWinSpecs_no_semicolon :
+    ∀ (ws : List SqlWinSpec) (p : Array SqlVal), NoSemi (compileWinSpecs ws p).1 :=
+  compileIndexedSep_no_semicolon compileWinSpec _ compileWinSpec_no_semicolon (fun i => (NoSemi.lApp (nat_toString_no_semicolon i)).appL) 0
 
-private theorem compileWinSpecs_no_semicolon (idx : Nat) :
-    ∀ (ws : List SqlWinSpec) (p : Array SqlVal), NoSemi (compileWinSpecs idx ws p).1
-  | [], _ => NoSemi.empty
-  | [w], p => wrap1_no_semi NoSemi.empty (compileWinSpec_no_semicolon w p) ((NoSemi.lApp (nat_toString_no_semicolon idx)).appL)
-  | w :: w2 :: rest, p =>
-      wrap2_no_semi NoSemi.empty (compileWinSpec_no_semicolon w p) ((NoSemi.lApp (nat_toString_no_semicolon idx)).appL)
-        (compileWinSpecs_no_semicolon (idx + 1) (w2 :: rest) _) NoSemi.empty
-
-private def renderWinAliases (idx : Nat) : Nat → String
-  | 0 => ""
-  | 1 => "\"_w" ++ toString idx ++ "\""
-  | n + 2 => "\"_w" ++ toString idx ++ "\", " ++ renderWinAliases (idx + 1) (n + 1)
-
-private theorem renderWinAliases_no_semicolon (idx : Nat) : ∀ n : Nat, NoSemi (renderWinAliases idx n)
-  | 0 => NoSemi.empty
-  | 1 => (NoSemi.lApp (nat_toString_no_semicolon idx)).appL
-  | n + 2 => ((NoSemi.lApp (nat_toString_no_semicolon idx)).appL).app (renderWinAliases_no_semicolon (idx + 1) (n + 1))
+private def renderWinAliases (n : Nat) : String :=
+  renderSepStrings (fun i => "\"_w" ++ toString i ++ "\"") (List.range n)
+private theorem renderWinAliases_no_semicolon (n : Nat) : NoSemi (renderWinAliases n) :=
+  renderSepStrings_no_semicolon _ (fun i => (NoSemi.lApp (nat_toString_no_semicolon i)).appL) _
 
 private def compileSelectArm (a : SqlSelectArm) (p : Array SqlVal) : String × Array SqlVal :=
-  let dist := if a.distinct then "DISTINCT " else ""
-  wrap1 ("(SELECT " ++ dist ++ SqlIdent.joinQuoted a.cols ++ " FROM " ++ a.table.quoteIdent ++ " WHERE ") ")" (a.whereExpr.compile p)
-
+  wrap1 ("(SELECT " ++ (if a.distinct then "DISTINCT " else "") ++ SqlIdent.joinQuoted a.cols ++ " FROM " ++ a.table.quoteIdent ++ " WHERE ") ")" (a.whereExpr.compile p)
 private theorem compileSelectArm_eraseVals (a : SqlSelectArm) (p₁ p₂ : Array SqlVal) (hsz : p₁.size = p₂.size) :
     SameCompile (compileSelectArm a p₁) (compileSelectArm a.eraseVals p₂) :=
   wrap1_eq (a.whereExpr.compileQual_eraseVals "" p₁ p₂ hsz)
-
-private theorem compileSelectArm_no_semicolon (a : SqlSelectArm) (p : Array SqlVal) : NoSemi (compileSelectArm a p).1 := by
-  have hDist : NoSemi (if a.distinct then "DISTINCT " else "") := by cases a.distinct <;> first | exact NoSemi.empty | exact NoSemi.lit
-  exact wrap1_no_semi (NoSemi.lApp hDist |>.app (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty a.cols) |>.appL |>.app a.table.quoteIdent_no_semicolon |>.appL)
-    (a.whereExpr.compile_no_semicolon p) NoSemi.lit
+private theorem compileSelectArm_no_semicolon (a : SqlSelectArm) (p : Array SqlVal) : NoSemi (compileSelectArm a p).1 :=
+  wrap1_no_semi (NoSemi.lApp (NoSemi.ite NoSemi.lit NoSemi.empty) |>.app (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty a.cols)
+    |>.appL |>.app a.table.quoteIdent_no_semicolon |>.appL) (a.whereExpr.compile_no_semicolon p) NoSemi.lit
 
 private def compileSetOpRest : List (SqlSetOp × SqlSelectArm) → Array SqlVal → String × Array SqlVal
-  | [], p => ("", p)
-  | (op, a) :: rest, p => wrap2 op.render "" "" (compileSelectArm a) (compileSetOpRest rest) p
-
+  | [], p => ("", p) | (op, a) :: rest, p => wrap2 op.render "" "" (compileSelectArm a) (compileSetOpRest rest) p
 private theorem compileSetOpRest_eraseVals :
     ∀ (rs : List (SqlSetOp × SqlSelectArm)) (p₁ p₂ : Array SqlVal), p₁.size = p₂.size →
       SameCompile (compileSetOpRest rs p₁) (compileSetOpRest (rs.map fun (op, a) => (op, a.eraseVals)) p₂)
-  | [], _, _, h => ⟨rfl, h⟩
-  | (_, a) :: rest, p₁, p₂, h => wrap2_eq rfl (compileSelectArm_eraseVals a p₁ p₂ h) (compileSetOpRest_eraseVals rest)
-
+  | [], _, _, h => ⟨rfl, h⟩ | (_, a) :: rest, p₁, p₂, h => wrap2_eq rfl (compileSelectArm_eraseVals a p₁ p₂ h) (compileSetOpRest_eraseVals rest)
 private theorem compileSetOpRest_no_semicolon :
     ∀ (rs : List (SqlSetOp × SqlSelectArm)) (p : Array SqlVal), NoSemi (compileSetOpRest rs p).1
   | [], _ => NoSemi.empty
@@ -1237,14 +1132,12 @@ private theorem compileSetOpRest_no_semicolon :
 
 private def compileCteDef (d : SqlCteDef) (p : Array SqlVal) : String × Array SqlVal :=
   if d.aggs.isEmpty then
-    let dist := if d.distinct then "DISTINCT " else ""
     let (wSql, p1) := d.whereExpr.compile p
     let (oSql, p2) := compileOrderClause "" [] d.orderBy p1
-    (d.alias.quoteIdent ++ " AS (SELECT " ++ dist ++ SqlIdent.joinQuoted d.cols ++ " FROM " ++ d.table.quoteIdent ++
+    (d.alias.quoteIdent ++ " AS (SELECT " ++ (if d.distinct then "DISTINCT " else "") ++ SqlIdent.joinQuoted d.cols ++ " FROM " ++ d.table.quoteIdent ++
      " WHERE " ++ wSql ++ oSql ++ renderLimitOffset d.limit? d.offset? ++ ")", p2)
   else
     wrap1 (d.alias.quoteIdent ++ " AS (") ")" (compileMultiAggCore d.table d.cols d.aggs d.whereExpr d.having? d.orderBy d.limit? d.offset? true p)
-
 private theorem compileCteDef_eraseVals (d : SqlCteDef) (p₁ p₂ : Array SqlVal) (hsz : p₁.size = p₂.size) :
     SameCompile (compileCteDef d p₁) (compileCteDef d.eraseVals p₂) := by
   cases d with | mk al tbl cols aggs w hav oEs lim off dist =>
@@ -1252,55 +1145,36 @@ private theorem compileCteDef_eraseVals (d : SqlCteDef) (p₁ p₂ : Array SqlVa
     | nil =>
         have ⟨hW, hszW⟩ := w.compileQual_eraseVals "" p₁ p₂ hsz
         have ⟨hO, hszO⟩ := compileOrderClause_eraseVals "" [] oEs _ _ hszW
-        refine ⟨?_, ?_⟩
-        · simp only [compileCteDef, SqlCteDef.eraseVals, List.map, List.isEmpty, ↓reduceIte, SqlExpr.compile]; rw [hW, hO]
-          rfl
-        · simpa only [compileCteDef, SqlCteDef.eraseVals, List.map, List.isEmpty, ↓reduceIte, SqlExpr.compile] using hszO
+        exact ⟨by simp only [compileCteDef, SqlCteDef.eraseVals, List.map, List.isEmpty, ↓reduceIte, SqlExpr.compile]; rw [hW, hO]; rfl,
+               by simpa only [compileCteDef, SqlCteDef.eraseVals, List.map, List.isEmpty, ↓reduceIte, SqlExpr.compile] using hszO⟩
     | cons a as =>
         simp only [compileCteDef, SqlCteDef.eraseVals, List.map, List.isEmpty, Bool.false_eq_true, ↓reduceIte]
         exact wrap1_eq (compileMultiAggCore_eraseVals tbl cols (a :: as) w hav oEs lim off true p₁ p₂ hsz)
-
 private theorem compileCteDef_no_semicolon (d : SqlCteDef) (p : Array SqlVal) : NoSemi (compileCteDef d p).1 := by
   unfold compileCteDef; split
-  · have hDist : NoSemi (if d.distinct then "DISTINCT " else "") := by cases d.distinct <;> first | exact NoSemi.empty | exact NoSemi.lit
-    exact (NoSemi.appL d.alias.quoteIdent_no_semicolon) |>.app hDist |>.app (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty d.cols)
+  · exact (NoSemi.appL d.alias.quoteIdent_no_semicolon) |>.app (NoSemi.ite NoSemi.lit NoSemi.empty) |>.app (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty d.cols)
       |>.appL |>.app d.table.quoteIdent_no_semicolon |>.appL |>.app (d.whereExpr.compile_no_semicolon p)
       |>.app (compileOrderClause_no_semicolon "" NoSemi.empty [] d.orderBy _) |>.app (renderLimitOffset_no_semicolon d.limit? d.offset?) |>.appL
   · exact wrap1_no_semi (NoSemi.appL d.alias.quoteIdent_no_semicolon) (compileMultiAggCore_no_semicolon d.table d.cols d.aggs d.whereExpr d.having? d.orderBy d.limit? d.offset? true p) NoSemi.lit
 
 private def compileCtePrefix (ctes : List SqlCteDef) (p : Array SqlVal) : String × Array SqlVal :=
   if ctes.isEmpty then ("", p) else wrap1 "WITH " " " (compileSepList compileCteDef ctes p)
-
 private theorem compileCtePrefix_eraseVals (ctes : List SqlCteDef) (p₁ p₂ : Array SqlVal) (hsz : p₁.size = p₂.size) :
     SameCompile (compileCtePrefix ctes p₁) (compileCtePrefix (ctes.map SqlCteDef.eraseVals) p₂) := by
-  unfold compileCtePrefix; cases ctes with
-  | nil => exact ⟨rfl, hsz⟩
-  | cons x xs => exact wrap1_eq (compileSepList_eraseVals compileCteDef SqlCteDef.eraseVals compileCteDef_eraseVals (x :: xs) p₁ p₂ hsz)
-
+  unfold compileCtePrefix; cases ctes with | nil => exact ⟨rfl, hsz⟩ | cons x xs => exact wrap1_eq (compileSepList_eraseVals compileCteDef SqlCteDef.eraseVals compileCteDef_eraseVals (x :: xs) p₁ p₂ hsz)
 private theorem compileCtePrefix_no_semicolon (ctes : List SqlCteDef) (p : Array SqlVal) : NoSemi (compileCtePrefix ctes p).1 := by
   unfold compileCtePrefix; split
   · exact NoSemi.empty
   · exact wrap1_no_semi NoSemi.lit (compileSepList_no_semicolon compileCteDef compileCteDef_no_semicolon ctes p) NoSemi.lit
 
 private def compileJoinStep (idx : Nat) (s : SqlJoinStep) (p : Array SqlVal) : String × Array SqlVal :=
-  let rAl := joinAlias idx
-  let lAl := joinAlias s.leftAliasIdx
+  let rAl := joinAlias idx; let lAl := joinAlias s.leftAliasIdx
   let defaultOn := lAl ++ "." ++ s.leftJoinCol.quoteIdent ++ " = " ++ rAl ++ "." ++ s.rightJoinCol.quoteIdent
   match s.kind, s.onExpr? with
-  | .full, none =>
-      let pre := " FULL OUTER JOIN (SELECT " ++ SqlIdent.joinQuoted s.rightCols ++ " FROM " ++ s.rightTable.quoteIdent ++ " WHERE "
-      let suf := ") AS " ++ rAl ++ " ON (" ++ defaultOn ++ ")"
-      wrap1 pre suf (s.rightWhere.compile p)
-  | .full, some onE =>
-      let pre := " FULL OUTER JOIN (SELECT " ++ SqlIdent.joinQuoted s.rightCols ++ " FROM " ++ s.rightTable.quoteIdent ++ " WHERE "
-      let mid := ") AS " ++ rAl ++ " ON ("
-      wrap2 pre mid ")" s.rightWhere.compile onE.compile p
-  | _, none =>
-      let pre := s.kind.render ++ s.rightTable.quoteIdent ++ " AS " ++ rAl ++ " ON (" ++ defaultOn ++ " AND "
-      wrap1 pre ")" (s.rightWhere.compileQual (rAl ++ ".") p)
-  | _, some onE =>
-      let pre := s.kind.render ++ s.rightTable.quoteIdent ++ " AS " ++ rAl ++ " ON (("
-      wrap2 pre ") AND " ")" onE.compile (s.rightWhere.compileQual (rAl ++ ".")) p
+  | .full, none => wrap1 (" FULL OUTER JOIN (SELECT " ++ SqlIdent.joinQuoted s.rightCols ++ " FROM " ++ s.rightTable.quoteIdent ++ " WHERE ") (") AS " ++ rAl ++ " ON (" ++ defaultOn ++ ")") (s.rightWhere.compile p)
+  | .full, some onE => wrap2 (" FULL OUTER JOIN (SELECT " ++ SqlIdent.joinQuoted s.rightCols ++ " FROM " ++ s.rightTable.quoteIdent ++ " WHERE ") (") AS " ++ rAl ++ " ON (") ")" s.rightWhere.compile onE.compile p
+  | _, none => wrap1 (s.kind.render ++ s.rightTable.quoteIdent ++ " AS " ++ rAl ++ " ON (" ++ defaultOn ++ " AND ") ")" (s.rightWhere.compileQual (rAl ++ ".") p)
+  | _, some onE => wrap2 (s.kind.render ++ s.rightTable.quoteIdent ++ " AS " ++ rAl ++ " ON ((") ") AND " ")" onE.compile (s.rightWhere.compileQual (rAl ++ ".")) p
 
 private theorem compileJoinStep_eraseVals (idx : Nat) (s : SqlJoinStep) (p₁ p₂ : Array SqlVal) (hsz : p₁.size = p₂.size) :
     SameCompile (compileJoinStep idx s p₁) (compileJoinStep idx s.eraseVals p₂) := by
@@ -1309,60 +1183,44 @@ private theorem compileJoinStep_eraseVals (idx : Nat) (s : SqlJoinStep) (p₁ p�
     | none => exact wrap1_eq (rw.compileQual_eraseVals _ p₁ p₂ hsz)
     | some onE =>
         dsimp only [compileJoinStep, SqlJoinStep.eraseVals, SqlExpr.compile, Option.map]
-        first
-        | exact wrap2_eq rfl (onE.compileQual_eraseVals "" p₁ p₂ hsz) (rw.compileQual_eraseVals _)
-        | exact wrap2_eq rfl (rw.compileQual_eraseVals "" p₁ p₂ hsz) (onE.compileQual_eraseVals "")
+        first | exact wrap2_eq rfl (onE.compileQual_eraseVals "" p₁ p₂ hsz) (rw.compileQual_eraseVals _)
+              | exact wrap2_eq rfl (rw.compileQual_eraseVals "" p₁ p₂ hsz) (onE.compileQual_eraseVals "")
 
 private theorem compileJoinStep_no_semicolon (idx : Nat) (s : SqlJoinStep) (p : Array SqlVal) : NoSemi (compileJoinStep idx s p).1 := by
   cases s with | mk k lIdx rt rcs lj rj rw on? =>
-    have hRAl := joinAlias_no_semicolon idx
-    have hLAl := joinAlias_no_semicolon lIdx
+    have hRAl := joinAlias_no_semicolon idx; have hLAl := joinAlias_no_semicolon lIdx
     have hDefOn : NoSemi (joinAlias lIdx ++ "." ++ lj.quoteIdent ++ " = " ++ joinAlias idx ++ "." ++ rj.quoteIdent) :=
       hLAl.appL |>.app lj.quoteIdent_no_semicolon |>.appL |>.app hRAl |>.appL |>.app rj.quoteIdent_no_semicolon
     have hFullPre : NoSemi (" FULL OUTER JOIN (SELECT " ++ SqlIdent.joinQuoted rcs ++ " FROM " ++ rt.quoteIdent ++ " WHERE ") :=
       NoSemi.lApp (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty rcs) |>.appL |>.app rt.quoteIdent_no_semicolon |>.appL
-    cases k <;> cases on? with
-    | none =>
-        dsimp only [compileJoinStep]
-        first
-        | exact wrap1_no_semi hFullPre (rw.compile_no_semicolon p) ((NoSemi.lApp hRAl).appL |>.app hDefOn |>.appL)
-        | exact wrap1_no_semi (NoSemi.lApp rt.quoteIdent_no_semicolon |>.appL |>.app hRAl |>.appL |>.app hDefOn |>.appL)
-            (rw.compileQual_no_semicolon (joinAlias idx ++ ".") (NoSemi.appL hRAl) p) NoSemi.lit
-    | some onE =>
-        dsimp only [compileJoinStep]
-        first
-        | exact wrap2_no_semi hFullPre (rw.compile_no_semicolon p) ((NoSemi.lApp hRAl).appL) (onE.compile_no_semicolon _) NoSemi.lit
-        | exact wrap2_no_semi (NoSemi.lApp rt.quoteIdent_no_semicolon |>.appL |>.app hRAl |>.appL)
-            (onE.compile_no_semicolon p) NoSemi.lit (rw.compileQual_no_semicolon (joinAlias idx ++ ".") (NoSemi.appL hRAl) _) NoSemi.lit
+    have hK := k.render_no_semicolon
+    cases k with
+    | full =>
+        cases on? with
+        | none => exact wrap1_no_semi hFullPre (rw.compile_no_semicolon p) ((NoSemi.lApp hRAl).appL |>.app hDefOn |>.appL)
+        | some onE => exact wrap2_no_semi hFullPre (rw.compile_no_semicolon p) ((NoSemi.lApp hRAl).appL) (onE.compile_no_semicolon _) NoSemi.lit
+    | inner | left =>
+        cases on? with
+        | none => exact wrap1_no_semi (hK.app rt.quoteIdent_no_semicolon |>.appL |>.app hRAl |>.appL |>.app hDefOn |>.appL) (rw.compileQual_no_semicolon (joinAlias idx ++ ".") (NoSemi.appL hRAl) p) NoSemi.lit
+        | some onE => exact wrap2_no_semi (hK.app rt.quoteIdent_no_semicolon |>.appL |>.app hRAl |>.appL) (onE.compile_no_semicolon p) NoSemi.lit (rw.compileQual_no_semicolon (joinAlias idx ++ ".") (NoSemi.appL hRAl) _) NoSemi.lit
 
 private def compileJoinSteps (idx : Nat) : List SqlJoinStep → Array SqlVal → String × Array SqlVal
-  | [], p => ("", p)
-  | s :: rest, p => wrap2 "" "" "" (compileJoinStep idx s) (compileJoinSteps (idx + 1) rest) p
-
+  | [], p => ("", p) | s :: rest, p => wrap2 "" "" "" (compileJoinStep idx s) (compileJoinSteps (idx + 1) rest) p
 private theorem compileJoinSteps_eraseVals (idx : Nat) :
     ∀ (js : List SqlJoinStep) (p₁ p₂ : Array SqlVal), p₁.size = p₂.size →
       SameCompile (compileJoinSteps idx js p₁) (compileJoinSteps idx (js.map SqlJoinStep.eraseVals) p₂)
-  | [], _, _, h => ⟨rfl, h⟩
-  | s :: rest, p₁, p₂, h =>
-      wrap2_eq rfl (compileJoinStep_eraseVals idx s p₁ p₂ h) (compileJoinSteps_eraseVals (idx + 1) rest)
-
-private theorem compileJoinSteps_no_semicolon (idx : Nat) :
-    ∀ (js : List SqlJoinStep) (p : Array SqlVal), NoSemi (compileJoinSteps idx js p).1
-  | [], _ => NoSemi.empty
-  | s :: rest, p =>
-      wrap2_no_semi NoSemi.empty (compileJoinStep_no_semicolon idx s p) NoSemi.empty (compileJoinSteps_no_semicolon (idx + 1) rest _) NoSemi.empty
+  | [], _, _, h => ⟨rfl, h⟩ | s :: rest, p₁, p₂, h => wrap2_eq rfl (compileJoinStep_eraseVals idx s p₁ p₂ h) (compileJoinSteps_eraseVals (idx + 1) rest)
+private theorem compileJoinSteps_no_semicolon (idx : Nat) : ∀ (js : List SqlJoinStep) (p : Array SqlVal), NoSemi (compileJoinSteps idx js p).1
+  | [], _ => NoSemi.empty | s :: rest, p => wrap2_no_semi NoSemi.empty (compileJoinStep_no_semicolon idx s p) NoSemi.empty (compileJoinSteps_no_semicolon (idx + 1) rest _) NoSemi.empty
 
 private def compileValuesRows : List (List SqlVal) → Array SqlVal → String × Array SqlVal :=
   compileSepList (α := List SqlVal) fun vs p => wrap1 "(" ")" (compileInParams vs p)
 private theorem compileValuesRows_eraseVals :
     ∀ (rows : List (List SqlVal)) (p₁ p₂ : Array SqlVal), p₁.size = p₂.size →
       SameCompile (compileValuesRows rows p₁) (compileValuesRows (rows.map fun r => r.map fun _ => .null) p₂) :=
-  compileSepList_eraseVals (α := List SqlVal) _ (fun r => r.map fun _ => .null) fun vs p₁ p₂ h =>
-    wrap1_eq (compileInParams_eraseVals vs p₁ p₂ h)
-private theorem compileValuesRows_no_semicolon :
-    ∀ (rows : List (List SqlVal)) (p : Array SqlVal), NoSemi (compileValuesRows rows p).1 :=
-  compileSepList_no_semicolon (α := List SqlVal) _ fun vs p =>
-    wrap1_no_semi NoSemi.lit (compileInParams_no_semicolon vs p) NoSemi.lit
+  compileSepList_eraseVals (α := List SqlVal) _ (fun r => r.map fun _ => .null) fun vs p₁ p₂ h => wrap1_eq (compileInParams_eraseVals vs p₁ p₂ h)
+private theorem compileValuesRows_no_semicolon : ∀ (rows : List (List SqlVal)) (p : Array SqlVal), NoSemi (compileValuesRows rows p).1 :=
+  compileSepList_no_semicolon (α := List SqlVal) _ fun vs p => wrap1_no_semi NoSemi.lit (compileInParams_no_semicolon vs p) NoSemi.lit
 
 private def compileTypedValuesRows (colTypes : List SqlColType) : List (List SqlVal) → Array SqlVal → String × Array SqlVal :=
   compileSepList (α := List SqlVal) fun vs p => wrap1 "(" ")" (compileSelectParams (zipValsWithTypes vs colTypes) p)
@@ -1373,8 +1231,7 @@ private theorem compileTypedValuesRows_eraseVals (colTypes : List SqlColType) :
     rw [zipValsWithTypes_map_null]; exact wrap1_eq (compileSelectParams_eraseVals (zipValsWithTypes vs colTypes) p₁ p₂ h)
 private theorem compileTypedValuesRows_no_semicolon (colTypes : List SqlColType) :
     ∀ (rows : List (List SqlVal)) (p : Array SqlVal), NoSemi (compileTypedValuesRows colTypes rows p).1 :=
-  compileSepList_no_semicolon (α := List SqlVal) _ fun vs p =>
-    wrap1_no_semi NoSemi.lit (compileSelectParams_no_semicolon (zipValsWithTypes vs colTypes) p) NoSemi.lit
+  compileSepList_no_semicolon (α := List SqlVal) _ fun vs p => wrap1_no_semi NoSemi.lit (compileSelectParams_no_semicolon (zipValsWithTypes vs colTypes) p) NoSemi.lit
 
 private def compileInsertHead (tbl : SqlIdent) (cols : List (SqlIdent × SqlVal))
     (guard? : Option SqlExpr := none) (colTypes : List SqlColType := []) : String × Array SqlVal :=
@@ -1403,19 +1260,17 @@ def SqlQuery.compile : SqlQuery → String × Array SqlVal
         let (wSql, params) := whereExpr.compile #[]
         ("SELECT 1 FROM " ++ tbl.quoteIdent ++ " WHERE (0 = 1 AND (" ++ wSql ++ "))", params)
       else
-        let (scSql, p1) := compileOptScore scoreExpr? #[]
+        let (scSql, p1) := compileOptExpr ", " "" scoreExpr? #[]
         let (wSql, p2) := whereExpr.compile p1
         let (oSql, p3) := compileOrderClause "" orderBy orderExprs p2
         ("SELECT " ++ (if distinct then "DISTINCT " else "") ++ SqlIdent.joinQuoted cols ++ scSql ++ " FROM " ++ tbl.quoteIdent ++
          " WHERE " ++ wSql ++ oSql ++ renderLimitOffset limit? offset? ++ renderLockMode forUpdate?, p3)
   | .selectAll tbl whereExpr orderBy limit? offset? =>
       let (wSql, params) := whereExpr.compile #[]
-      ("SELECT * FROM " ++ tbl.quoteIdent ++
-       " WHERE " ++ wSql ++ renderOrderBy "" orderBy ++ renderLimitOffset limit? offset?, params)
+      ("SELECT * FROM " ++ tbl.quoteIdent ++ " WHERE " ++ wSql ++ renderOrderBy "" orderBy ++ renderLimitOffset limit? offset?, params)
   | .selectSchema sc tbl cols whereExpr orderBy limit? offset? =>
       let (wSql, params) := whereExpr.compile #[]
-      let sel := if cols.isEmpty then "*" else SqlIdent.joinQuoted cols
-      ("SELECT " ++ sel ++ " FROM " ++ sc.quoteIdent ++ "." ++ tbl.quoteIdent ++
+      ("SELECT " ++ (if cols.isEmpty then "*" else SqlIdent.joinQuoted cols) ++ " FROM " ++ sc.quoteIdent ++ "." ++ tbl.quoteIdent ++
        " WHERE " ++ wSql ++ renderOrderBy "" orderBy ++ renderLimitOffset limit? offset?, params)
   | .count tbl whereExpr distinctCols =>
       let (wSql, params) := whereExpr.compile #[]
@@ -1431,15 +1286,13 @@ def SqlQuery.compile : SqlQuery → String × Array SqlVal
       let selCols := if gCols.isEmpty then aggSql else SqlIdent.joinQuoted gCols ++ ", " ++ aggSql
       let (wSql, p1) := whereExpr.compile #[]
       let grpSql := if gCols.isEmpty then "" else " GROUP BY " ++ SqlIdent.joinQuoted gCols
-      let (havSql, p2) := match having? with
-        | none => ("", p1)
-        | some h => let (hs, p2) := h.compile p1; (" HAVING " ++ hs, p2)
+      let (havSql, p2) := compileOptExpr " HAVING " "" having? p1
       ("SELECT " ++ selCols ++ " FROM " ++ tbl.quoteIdent ++ " WHERE " ++ wSql ++ grpSql ++ havSql ++
        renderGroupOrderBy aggSql orderBy ++ renderLimitOffset limit? offset?, p2)
   | .multiAgg tbl gCols aggs whereExpr having? orderBy limit? offset? =>
       compileMultiAggCore tbl gCols aggs whereExpr having? orderBy limit? offset? false #[]
   | .windowSelect tbl cols wins whereExpr qualify? orderExprs limit? offset? =>
-      let (winSql, p1) := compileWinSpecs 0 wins #[]
+      let (winSql, p1) := compileWinSpecs wins #[]
       let innerSel := if cols.isEmpty then winSql else if wins.isEmpty then SqlIdent.joinQuoted cols else SqlIdent.joinQuoted cols ++ ", " ++ winSql
       let (wSql, p2) := whereExpr.compile p1
       match qualify? with
@@ -1447,7 +1300,7 @@ def SqlQuery.compile : SqlQuery → String × Array SqlVal
           let (oSql, p3) := compileOrderClause "" [] orderExprs p2
           ("SELECT " ++ innerSel ++ " FROM " ++ tbl.quoteIdent ++ " WHERE " ++ wSql ++ oSql ++ renderLimitOffset limit? offset?, p3)
       | some qE =>
-          let wAls := renderWinAliases 0 wins.length
+          let wAls := renderWinAliases wins.length
           let outerSel := if cols.isEmpty then wAls else if wins.isEmpty then SqlIdent.joinQuoted cols else SqlIdent.joinQuoted cols ++ ", " ++ wAls
           let (qSql, p3) := qE.compile p2
           let (oSql, p4) := compileOrderClause "" [] orderExprs p3
@@ -1490,15 +1343,12 @@ def SqlQuery.compile : SqlQuery → String × Array SqlVal
       (hd ++ renderConflictTarget conflictCols ++ "DO NOTHING" ++ renderReturning ret, params)
   | .insertMany tbl colNames rows conflictCols ignoreConflicts ret g? tys =>
       let (hd, params) := compileInsertManyHead tbl colNames rows g? tys
-      let conf := if ignoreConflicts then renderConflictTarget conflictCols ++ "DO NOTHING" else ""
-      (hd ++ conf ++ renderReturning ret, params)
+      (hd ++ (if ignoreConflicts then renderConflictTarget conflictCols ++ "DO NOTHING" else "") ++ renderReturning ret, params)
   | .upsert tbl cols conflictCols updateCols conflictWhere? ret =>
       let (hd, p1) := compileInsertHead tbl cols
       let conflictClause := renderConflictTarget conflictCols ++
         if updateCols.isEmpty then "DO NOTHING" else "DO UPDATE SET " ++ renderUpsertSets updateCols
-      let (whereSql, p2) := match conflictWhere? with
-        | none => ("", p1)
-        | some cw => let (ws, p2) := cw.compileQual (tbl.quoteIdent ++ ".") p1; (" WHERE " ++ ws, p2)
+      let (whereSql, p2) := compileOptExpr " WHERE " (tbl.quoteIdent ++ ".") conflictWhere? p1
       (hd ++ conflictClause ++ whereSql ++ renderReturning ret, p2)
   | .update tbl sets whereExpr ret =>
       let (setSql, p1) := compileSets sets #[]
@@ -1511,9 +1361,7 @@ def SqlQuery.compile : SqlQuery → String × Array SqlVal
 /-- Compile an `UPDATE` query into `(table, setClauseSql, whereClauseSql, params)` for keyset-batched backfills. -/
 def SqlQuery.compileUpdateParts? : SqlQuery → Option (SqlIdent × String × String × Array SqlVal)
   | .update tbl sets whereExpr _ =>
-      let (setSql, p1) := compileSets sets #[]
-      let (wSql, p2) := whereExpr.compile p1
-      some (tbl, setSql, wSql, p2)
+      let (setSql, p1) := compileSets sets #[]; let (wSql, p2) := whereExpr.compile p1; some (tbl, setSql, wSql, p2)
   | _ => none
 
 private theorem compileInsertHead_eraseVals (tbl : SqlIdent) (cols : List (SqlIdent × SqlVal))
@@ -1530,15 +1378,11 @@ private theorem compileInsertHead_eraseVals (tbl : SqlIdent) (cols : List (SqlId
       have hzip : zipValsWithTypes ((cols.map fun (c, _) => (c, SqlVal.null)).map Prod.snd) colTypes =
           (zipValsWithTypes (cols.map Prod.snd) colTypes).map fun (_, ty?) => (.null, ty?) := by
         rw [← zipValsWithTypes_map_null]; simp [List.map_map, Function.comp_def]
-      have hfst : (cols.map fun (c, _) => (c, SqlVal.null)).map Prod.fst = cols.map Prod.fst := by
-        simp [List.map_map, Function.comp_def]
-      refine ⟨?_, ?_⟩
-      · dsimp only [compileInsertHead, Option.map, SqlExpr.compile]; rw [hfst, hzip, h1, h3]
-      · dsimp only [compileInsertHead, Option.map, SqlExpr.compile]; rw [hzip, h4]
+      have hfst : (cols.map fun (c, _) => (c, SqlVal.null)).map Prod.fst = cols.map Prod.fst := by simp [List.map_map, Function.comp_def]
+      exact ⟨by dsimp only [compileInsertHead, Option.map, SqlExpr.compile]; rw [hfst, hzip, h1, h3], by dsimp only [compileInsertHead, Option.map, SqlExpr.compile]; rw [hzip, h4]⟩
 
 private theorem compileInsertHead_no_semicolon (tbl : SqlIdent) (cols : List (SqlIdent × SqlVal))
-    (guard? : Option SqlExpr := none) (colTypes : List SqlColType := []) :
-    NoSemi (compileInsertHead tbl cols guard? colTypes).1 := by
+    (guard? : Option SqlExpr := none) (colTypes : List SqlColType := []) : NoSemi (compileInsertHead tbl cols guard? colTypes).1 := by
   have hHead : NoSemi ("INSERT INTO " ++ tbl.quoteIdent ++ " (" ++ SqlIdent.joinQuoted (cols.map Prod.fst) ++ ") ") :=
     NoSemi.lApp tbl.quoteIdent_no_semicolon |>.appL |>.app (SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty (cols.map Prod.fst)) |>.appL
   cases guard? with
@@ -1550,17 +1394,14 @@ private theorem compileInsertManyHead_eraseVals (tbl : SqlIdent) (colNames : Lis
     SameCompile (compileInsertManyHead tbl colNames rows guard? colTypes)
       (compileInsertManyHead tbl colNames (rows.map fun r => r.map fun _ => .null) (guard?.map SqlExpr.eraseVals) colTypes) := by
   cases guard? with
-  | none =>
-      have ⟨h1, h2⟩ := compileValuesRows_eraseVals rows #[] #[] rfl
-      refine ⟨?_, ?_⟩ <;> simp only [compileInsertManyHead, Option.map, h1, h2]
+  | none => have ⟨h1, h2⟩ := compileValuesRows_eraseVals rows #[] #[] rfl; refine ⟨?_, ?_⟩ <;> simp only [compileInsertManyHead, Option.map, h1, h2]
   | some g =>
       have ⟨h1, h2⟩ := compileTypedValuesRows_eraseVals colTypes rows #[] #[] rfl
       have ⟨h3, h4⟩ := g.compileQual_eraseVals "\"_v\"." _ _ h2
       refine ⟨?_, ?_⟩ <;> simp only [compileInsertManyHead, Option.map, h1, h3, h4]
 
 private theorem compileInsertManyHead_no_semicolon (tbl : SqlIdent) (colNames : List SqlIdent) (rows : List (List SqlVal))
-    (guard? : Option SqlExpr := none) (colTypes : List SqlColType := []) :
-    NoSemi (compileInsertManyHead tbl colNames rows guard? colTypes).1 := by
+    (guard? : Option SqlExpr := none) (colTypes : List SqlColType := []) : NoSemi (compileInsertManyHead tbl colNames rows guard? colTypes).1 := by
   have hCols := SqlIdent.joinQuotedPrefixed_no_semicolon "" NoSemi.empty colNames
   have hHead : NoSemi ("INSERT INTO " ++ tbl.quoteIdent ++ " (" ++ SqlIdent.joinQuoted colNames ++ ") ") :=
     NoSemi.lApp tbl.quoteIdent_no_semicolon |>.appL |>.app hCols |>.appL
@@ -1568,42 +1409,32 @@ private theorem compileInsertManyHead_no_semicolon (tbl : SqlIdent) (colNames : 
   | none => exact hHead.appL.app (compileValuesRows_no_semicolon rows #[])
   | some g =>
       have hV : NoSemi "\"_v\"." := NoSemi.lit
-      have hSel := SqlIdent.joinQuotedPrefixed_no_semicolon "\"_v\"." hV colNames
-      exact hHead.appL |>.app hSel |>.appL |>.app (compileTypedValuesRows_no_semicolon colTypes rows #[]) |>.appL
+      exact hHead.appL |>.app (SqlIdent.joinQuotedPrefixed_no_semicolon "\"_v\"." hV colNames) |>.appL |>.app (compileTypedValuesRows_no_semicolon colTypes rows #[]) |>.appL
         |>.app hCols |>.appL |>.app (g.compileQual_no_semicolon "\"_v\"." hV _)
 
 private theorem renderJoinSelectCols_map_eraseVals (idx : Nat) :
     ∀ js : List SqlJoinStep, renderJoinSelectCols idx (js.map SqlJoinStep.eraseVals) = renderJoinSelectCols idx js
-  | [] => rfl
-  | s :: rest => congrArg (fun t => ", " ++ SqlIdent.joinQuotedPrefixed (joinAlias idx ++ ".") s.rightCols ++ t) (renderJoinSelectCols_map_eraseVals (idx + 1) rest)
+  | [] => rfl | s :: rest => congrArg (fun t => ", " ++ SqlIdent.joinQuotedPrefixed (joinAlias idx ++ ".") s.rightCols ++ t) (renderJoinSelectCols_map_eraseVals (idx + 1) rest)
 
 private theorem SqlQuery.compile_eraseVals (q : SqlQuery) : q.compile.1 = q.eraseVals.compile.1 := by
   cases q with
   | select _ cols w ob _ _ _ _ oEs s? =>
-      dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile]
-      split
+      dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile]; split
       · dsimp only; rw [(w.compileQual_eraseVals "" #[] #[] rfl).1]
-      · have ⟨hS, hszS⟩ := compileOptScore_eraseVals s? #[] #[] rfl
+      · have ⟨hS, hszS⟩ := compileOptExpr_eraseVals ", " "" s? #[] #[] rfl
         have ⟨hW, hszW⟩ := w.compileQual_eraseVals "" _ _ hszS
-        have ⟨hO, _⟩ := compileOrderClause_eraseVals "" ob oEs _ _ hszW
-        dsimp only; rw [hS, hW, hO]
+        have ⟨hO, _⟩ := compileOrderClause_eraseVals "" ob oEs _ _ hszW; dsimp only; rw [hS, hW, hO]
   | selectAll _ w _ _ _ | selectSchema _ _ _ w _ _ _ | count _ w _ | countSchema _ _ w | aggregate _ _ _ w | delete _ w _ =>
-      dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile]
-      rw [(w.compileQual_eraseVals "" #[] #[] rfl).1]
+      dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile]; rw [(w.compileQual_eraseVals "" #[] #[] rfl).1]
   | groupAggregate _ _ _ _ w _ _ _ hav =>
       have ⟨hW, hszW⟩ := w.compileQual_eraseVals "" #[] #[] rfl
-      cases hav with
-      | none => dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile, Option.map]; rw [hW]
-      | some h =>
-          have ⟨hH, _⟩ := h.compileQual_eraseVals "" _ _ hszW
-          dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile, Option.map]; rw [hW, hH]
-  | multiAgg tbl gCols aggs w hav oEs lim off =>
-      exact (compileMultiAggCore_eraseVals tbl gCols aggs w hav oEs lim off false #[] #[] rfl).1
+      have ⟨hH, _⟩ := compileOptExpr_eraseVals " HAVING " "" hav _ _ hszW
+      dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile]; rw [hW, hH]
+  | multiAgg tbl gCols aggs w hav oEs lim off => exact (compileMultiAggCore_eraseVals tbl gCols aggs w hav oEs lim off false #[] #[] rfl).1
   | windowSelect tbl cols ws w q? oEs lim off =>
-      have ⟨hWin, hszWin⟩ := compileWinSpecs_eraseVals 0 ws #[] #[] rfl
+      have ⟨hWin, hszWin⟩ := compileWinSpecs_eraseVals ws #[] #[] rfl
       have ⟨hW, hszW⟩ := w.compileQual_eraseVals "" _ _ hszWin
       have hEmpty : (ws.map SqlWinSpec.eraseVals).isEmpty = ws.isEmpty := by cases ws <;> rfl
-      have hLen : (ws.map SqlWinSpec.eraseVals).length = ws.length := List.length_map ..
       cases q? with
       | none =>
           have ⟨hO, _⟩ := compileOrderClause_eraseVals "" [] oEs _ _ hszW
@@ -1611,48 +1442,34 @@ private theorem SqlQuery.compile_eraseVals (q : SqlQuery) : q.compile.1 = q.eras
       | some qE =>
           have ⟨hQ, hszQ⟩ := qE.compileQual_eraseVals "" _ _ hszW
           have ⟨hO, _⟩ := compileOrderClause_eraseVals "" [] oEs _ _ hszQ
-          dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile, Option.map]; rw [hWin, hEmpty, hLen, hW, hQ, hO]
+          dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile, Option.map]; rw [hWin, hEmpty, List.length_map, hW, hQ, hO]
   | setOp first rest oEs lim off =>
       have ⟨hF, hszF⟩ := compileSelectArm_eraseVals first #[] #[] rfl
       have ⟨hR, hszR⟩ := compileSetOpRest_eraseVals rest _ _ hszF
-      have ⟨hO, _⟩ := compileOrderClause_eraseVals "" [] oEs _ _ hszR
-      dsimp only [SqlQuery.eraseVals, SqlQuery.compile]; rw [hF, hR, hO]
+      have ⟨hO, _⟩ := compileOrderClause_eraseVals "" [] oEs _ _ hszR; dsimp only [SqlQuery.eraseVals, SqlQuery.compile]; rw [hF, hR, hO]
   | recurseSelect tbl ccs ocs sw jo rw md oEs lim off =>
       have ⟨hS, hszS⟩ := sw.compileQual_eraseVals "" #[] #[] rfl
       have ⟨hJ, hszJ⟩ := jo.compileQual_eraseVals "" _ _ hszS
       have ⟨hR, hszR⟩ := rw.compileQual_eraseVals "\"_next\"." _ _ hszJ
-      have ⟨hO, _⟩ := compileOrderClause_eraseVals "" [] oEs _ _ hszR
-      dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile]; rw [hS, hJ, hR, hO]
+      have ⟨hO, _⟩ := compileOrderClause_eraseVals "" [] oEs _ _ hszR; dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile]; rw [hS, hJ, hR, hO]
   | joinSelect bt bCols bw js ob lim off oEs ctes =>
       have ⟨hC, hszC⟩ := compileCtePrefix_eraseVals ctes #[] #[] rfl
       have hAny : (js.map SqlJoinStep.eraseVals).any (·.kind == .full) = js.any (·.kind == .full) := by
         induction js with | nil => rfl | cons s rest ih => simp [SqlJoinStep.eraseVals, ih]
-      dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile]
-      rw [hAny, renderJoinSelectCols_map_eraseVals]
-      split
-      · have ⟨hB, hszB⟩ := bw.compileQual_eraseVals "" _ _ hszC
-        have ⟨hJ, hszJ⟩ := compileJoinSteps_eraseVals 1 js _ _ hszB
-        have ⟨hO, _⟩ := compileOrderClause_eraseVals "\"_j0\"." ob oEs _ _ hszJ
-        dsimp only; rw [hC, hB, hJ, hO]
-      · have ⟨hJ, hszJ⟩ := compileJoinSteps_eraseVals 1 js _ _ hszC
-        have ⟨hB, hszB⟩ := bw.compileQual_eraseVals "\"_j0\"." _ _ hszJ
-        have ⟨hO, _⟩ := compileOrderClause_eraseVals "\"_j0\"." ob oEs _ _ hszB
-        dsimp only; rw [hC, hJ, hB, hO]
-  | insert tbl cols _ g? tys | insertOrIgnore tbl cols _ _ g? tys =>
-      dsimp only [SqlQuery.eraseVals, SqlQuery.compile]; rw [(compileInsertHead_eraseVals tbl cols g? tys).1]
-  | insertMany tbl cn rows _ _ _ g? tys =>
-      dsimp only [SqlQuery.eraseVals, SqlQuery.compile]; rw [(compileInsertManyHead_eraseVals tbl cn rows g? tys).1]
+      dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile]; rw [hAny, renderJoinSelectCols_map_eraseVals]; split
+      · have ⟨hB, hszB⟩ := bw.compileQual_eraseVals "" _ _ hszC; have ⟨hJ, hszJ⟩ := compileJoinSteps_eraseVals 1 js _ _ hszB
+        have ⟨hO, _⟩ := compileOrderClause_eraseVals "\"_j0\"." ob oEs _ _ hszJ; dsimp only; rw [hC, hB, hJ, hO]
+      · have ⟨hJ, hszJ⟩ := compileJoinSteps_eraseVals 1 js _ _ hszC; have ⟨hB, hszB⟩ := bw.compileQual_eraseVals "\"_j0\"." _ _ hszJ
+        have ⟨hO, _⟩ := compileOrderClause_eraseVals "\"_j0\"." ob oEs _ _ hszB; dsimp only; rw [hC, hJ, hB, hO]
+  | insert tbl cols _ g? tys | insertOrIgnore tbl cols _ _ g? tys => dsimp only [SqlQuery.eraseVals, SqlQuery.compile]; rw [(compileInsertHead_eraseVals tbl cols g? tys).1]
+  | insertMany tbl cn rows _ _ _ g? tys => dsimp only [SqlQuery.eraseVals, SqlQuery.compile]; rw [(compileInsertManyHead_eraseVals tbl cn rows g? tys).1]
   | upsert tbl cols _ _ cw _ =>
       have ⟨h, hsz⟩ := compileInsertHead_eraseVals tbl cols none []
       dsimp only [Option.map] at h hsz
-      cases cw with
-      | none => dsimp only [SqlQuery.eraseVals, SqlQuery.compile, Option.map]; rw [h]
-      | some e =>
-          have ⟨he, _⟩ := e.compileQual_eraseVals (tbl.quoteIdent ++ ".") _ _ hsz
-          dsimp only [SqlQuery.eraseVals, SqlQuery.compile, Option.map]; rw [h, he]
+      have ⟨he, _⟩ := compileOptExpr_eraseVals " WHERE " (tbl.quoteIdent ++ ".") cw _ _ hsz
+      dsimp only [SqlQuery.eraseVals, SqlQuery.compile]; rw [h, he]
   | update _ sets w _ =>
-      have ⟨hS, hszS⟩ := compileSets_eraseVals sets #[] #[] rfl
-      have ⟨hW, _⟩ := w.compileQual_eraseVals "" _ _ hszS
+      have ⟨hS, hszS⟩ := compileSets_eraseVals sets #[] #[] rfl; have ⟨hW, _⟩ := w.compileQual_eraseVals "" _ _ hszS
       dsimp only [SqlQuery.eraseVals, SqlQuery.compile, SqlExpr.compile]; rw [hS, hW]
 
 /-- **SQL Injection Closure (Non-Interference Theorem):**
@@ -1668,71 +1485,32 @@ theorem SqlQuery.compile_no_semicolon (q : SqlQuery) : ∀ c ∈ q.compile.1.toL
   | select tbl cols w ob lim off dist fu oEs s? =>
       dsimp only [SqlQuery.compile]; split
       · exact NoSemi.lApp tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon #[]) |>.appL
-      · have hDist : NoSemi (if dist then "DISTINCT " else "") := by cases dist <;> first | exact NoSemi.empty | exact NoSemi.lit
-        exact NoSemi.lApp hDist |>.app (jq cols) |>.app (compileOptScore_no_semicolon s? #[]) |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL
-          |>.app (w.compile_no_semicolon _) |>.app (compileOrderClause_no_semicolon "" NoSemi.empty ob oEs _)
-          |>.app (renderLimitOffset_no_semicolon lim off) |>.app (renderLockMode_no_semicolon fu)
+      · exact NoSemi.lApp (NoSemi.ite NoSemi.lit NoSemi.empty) |>.app (jq cols) |>.app (compileOptExpr_no_semicolon ", " "" NoSemi.lit NoSemi.empty s? #[])
+          |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon _)
+          |>.app (compileOrderClause_no_semicolon "" NoSemi.empty ob oEs _) |>.app (renderLimitOffset_no_semicolon lim off) |>.app (renderLockMode_no_semicolon fu)
   | selectAll tbl w ob lim off =>
-      exact NoSemi.lApp tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon #[])
-        |>.app (renderOrderBy_no_semicolon "" NoSemi.empty ob) |>.app (renderLimitOffset_no_semicolon lim off)
+      exact NoSemi.lApp tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon #[]) |>.app (renderOrderBy_no_semicolon "" NoSemi.empty ob) |>.app (renderLimitOffset_no_semicolon lim off)
   | selectSchema sc tbl cols w ob lim off =>
-      have hSel : NoSemi (if cols.isEmpty then "*" else SqlIdent.joinQuoted cols) := by
-        split
-        · exact NoSemi.lit
-        · exact jq cols
-      exact NoSemi.lApp hSel |>.appL |>.app sc.quoteIdent_no_semicolon |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL
+      exact NoSemi.lApp (NoSemi.ite NoSemi.lit (jq cols)) |>.appL |>.app sc.quoteIdent_no_semicolon |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL
         |>.app (w.compile_no_semicolon #[]) |>.app (renderOrderBy_no_semicolon "" NoSemi.empty ob) |>.app (renderLimitOffset_no_semicolon lim off)
   | count tbl w dc => exact NoSemi.lApp (renderCountExpr_no_semicolon dc) |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon #[])
-  | countSchema sc tbl w =>
-      exact NoSemi.lApp sc.quoteIdent_no_semicolon |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon #[])
-  | aggregate op tbl col w =>
-      exact NoSemi.lApp op.render_no_semicolon |>.appL |>.app col.quoteIdent_no_semicolon |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon #[])
+  | countSchema sc tbl w => exact NoSemi.lApp sc.quoteIdent_no_semicolon |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon #[])
+  | aggregate op tbl col w => exact NoSemi.lApp op.render_no_semicolon |>.appL |>.app col.quoteIdent_no_semicolon |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon #[])
   | groupAggregate op tbl gCols aggCol? w ob lim off hav =>
       have hAgg := op.render_no_semicolon aggCol?
-      have hSel : NoSemi (if gCols.isEmpty then op.render aggCol? else SqlIdent.joinQuoted gCols ++ ", " ++ op.render aggCol?) := by
-        split
-        · exact hAgg
-        · exact (NoSemi.appL (s := ", ") (jq gCols)).app hAgg
-      have hGrp : NoSemi (if gCols.isEmpty then "" else " GROUP BY " ++ SqlIdent.joinQuoted gCols) := by
-        split
-        · exact NoSemi.empty
-        · exact NoSemi.lApp (jq gCols)
-      have hHav : NoSemi (match hav with | none => ("", (w.compile #[]).2) | some h => let (hs, p2) := h.compile (w.compile #[]).2; (" HAVING " ++ hs, p2)).1 := by
-        cases hav with
-        | none => exact NoSemi.empty
-        | some h => exact NoSemi.lApp (h.compile_no_semicolon _)
-      exact NoSemi.lApp hSel |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon #[])
-        |>.app hGrp |>.app hHav |>.app (renderGroupOrderBy_no_semicolon _ hAgg ob) |>.app (renderLimitOffset_no_semicolon lim off)
-  | multiAgg tbl gCols aggs w hav oEs lim off =>
-      exact compileMultiAggCore_no_semicolon tbl gCols aggs w hav oEs lim off false #[]
+      exact NoSemi.lApp (NoSemi.ite hAgg ((NoSemi.appL (jq gCols)).app hAgg)) |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon #[])
+        |>.app (NoSemi.ite NoSemi.empty (NoSemi.lApp (jq gCols))) |>.app (compileOptExpr_no_semicolon " HAVING " "" NoSemi.lit NoSemi.empty hav _)
+        |>.app (renderGroupOrderBy_no_semicolon _ hAgg ob) |>.app (renderLimitOffset_no_semicolon lim off)
+  | multiAgg tbl gCols aggs w hav oEs lim off => exact compileMultiAggCore_no_semicolon tbl gCols aggs w hav oEs lim off false #[]
   | windowSelect tbl cols ws w q? oEs lim off =>
-      have hWin := compileWinSpecs_no_semicolon 0 ws #[]
-      have hInner : NoSemi (if cols.isEmpty then (compileWinSpecs 0 ws #[]).1
-          else if ws.isEmpty then SqlIdent.joinQuoted cols else SqlIdent.joinQuoted cols ++ ", " ++ (compileWinSpecs 0 ws #[]).1) := by
-        split
-        · exact hWin
-        · split
-          · exact jq cols
-          · exact (NoSemi.appL (jq cols)).app hWin
       cases q? with
-      | none =>
-          exact NoSemi.lApp hInner |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon _)
-            |>.app (compileOrderClause_no_semicolon "" NoSemi.empty [] oEs _) |>.app (renderLimitOffset_no_semicolon lim off)
+      | none => exact NoSemi.lApp (NoSemi.joinOpt (jq cols) (compileWinSpecs_no_semicolon ws #[])) |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon _) |>.app (compileOrderClause_no_semicolon "" NoSemi.empty [] oEs _) |>.app (renderLimitOffset_no_semicolon lim off)
       | some qE =>
-          have hWAls := renderWinAliases_no_semicolon 0 ws.length
-          have hOuter : NoSemi (if cols.isEmpty then renderWinAliases 0 ws.length
-              else if ws.isEmpty then SqlIdent.joinQuoted cols else SqlIdent.joinQuoted cols ++ ", " ++ renderWinAliases 0 ws.length) := by
-            split
-            · exact hWAls
-            · split
-              · exact jq cols
-              · exact (NoSemi.appL (jq cols)).app hWAls
-          exact NoSemi.lApp hInner |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon _)
-            |>.appL |>.app hOuter |>.appL |>.app (qE.compile_no_semicolon _)
+          exact NoSemi.lApp (NoSemi.joinOpt (jq cols) (compileWinSpecs_no_semicolon ws #[])) |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon _)
+            |>.appL |>.app (NoSemi.joinOpt (jq cols) (renderWinAliases_no_semicolon ws.length)) |>.appL |>.app (qE.compile_no_semicolon _)
             |>.app (compileOrderClause_no_semicolon "" NoSemi.empty [] oEs _) |>.app (renderLimitOffset_no_semicolon lim off)
   | setOp first rest oEs lim off =>
-      exact (compileSelectArm_no_semicolon first #[]).app (compileSetOpRest_no_semicolon rest _)
-        |>.app (compileOrderClause_no_semicolon "" NoSemi.empty [] oEs _) |>.app (renderLimitOffset_no_semicolon lim off)
+      exact (compileSelectArm_no_semicolon first #[]).app (compileSetOpRest_no_semicolon rest _) |>.app (compileOrderClause_no_semicolon "" NoSemi.empty [] oEs _) |>.app (renderLimitOffset_no_semicolon lim off)
   | recurseSelect tbl ccs ocs sw jo rw md oEs lim off =>
       have hNext : NoSemi "\"_next\"." := NoSemi.lit
       exact NoSemi.lApp (jq ccs) |>.appL |>.app tbl.quoteIdent_no_semicolon |>.appL |>.app (sw.compile_no_semicolon #[])
@@ -1745,36 +1523,16 @@ theorem SqlQuery.compile_no_semicolon (q : SqlQuery) : ∀ c ∈ q.compile.1.toL
       have hC := compileCtePrefix_no_semicolon ctes #[]
       have hSel := NoSemi.app (jqp "\"_j0\"." h0 bCols) (renderJoinSelectCols_no_semicolon 1 joins)
       dsimp only [SqlQuery.compile]; split
-      · exact hC.appL |>.app hSel |>.appL |>.app (jq bCols) |>.appL |>.app bt.quoteIdent_no_semicolon |>.appL
-          |>.app (bw.compile_no_semicolon _) |>.appL |>.app (compileJoinSteps_no_semicolon 1 joins _)
-          |>.app (compileOrderClause_no_semicolon "\"_j0\"." h0 ob oEs _) |>.app (renderLimitOffset_no_semicolon lim off)
-      · exact hC.appL |>.app hSel |>.appL |>.app bt.quoteIdent_no_semicolon |>.appL
-          |>.app (compileJoinSteps_no_semicolon 1 joins _) |>.appL |>.app (bw.compileQual_no_semicolon "\"_j0\"." h0 _)
-          |>.app (compileOrderClause_no_semicolon "\"_j0\"." h0 ob oEs _) |>.app (renderLimitOffset_no_semicolon lim off)
+      · exact hC.appL |>.app hSel |>.appL |>.app (jq bCols) |>.appL |>.app bt.quoteIdent_no_semicolon |>.appL |>.app (bw.compile_no_semicolon _) |>.appL |>.app (compileJoinSteps_no_semicolon 1 joins _) |>.app (compileOrderClause_no_semicolon "\"_j0\"." h0 ob oEs _) |>.app (renderLimitOffset_no_semicolon lim off)
+      · exact hC.appL |>.app hSel |>.appL |>.app bt.quoteIdent_no_semicolon |>.appL |>.app (compileJoinSteps_no_semicolon 1 joins _) |>.appL |>.app (bw.compileQual_no_semicolon "\"_j0\"." h0 _) |>.app (compileOrderClause_no_semicolon "\"_j0\"." h0 ob oEs _) |>.app (renderLimitOffset_no_semicolon lim off)
   | insert tbl cols ret g? tys => exact (compileInsertHead_no_semicolon tbl cols g? tys).app (renderReturning_no_semicolon ret)
-  | insertOrIgnore tbl cols cc ret g? tys =>
-      exact (compileInsertHead_no_semicolon tbl cols g? tys).app (renderConflictTarget_no_semicolon cc) |>.appL |>.app (renderReturning_no_semicolon ret)
-  | insertMany tbl cn rows cc ign ret g? tys =>
-      have hConf : NoSemi (if ign then renderConflictTarget cc ++ "DO NOTHING" else "") := by
-        cases ign
-        · exact NoSemi.empty
-        · exact (renderConflictTarget_no_semicolon cc).appL
-      exact (compileInsertManyHead_no_semicolon tbl cn rows g? tys).app hConf |>.app (renderReturning_no_semicolon ret)
+  | insertOrIgnore tbl cols cc ret g? tys => exact (compileInsertHead_no_semicolon tbl cols g? tys).app (renderConflictTarget_no_semicolon cc) |>.appL |>.app (renderReturning_no_semicolon ret)
+  | insertMany tbl cn rows cc ign ret g? tys => exact (compileInsertManyHead_no_semicolon tbl cn rows g? tys).app (NoSemi.ite ((renderConflictTarget_no_semicolon cc).appL) NoSemi.empty) |>.app (renderReturning_no_semicolon ret)
   | upsert tbl cols cc uc cw ret =>
-      have hConf : NoSemi (renderConflictTarget cc ++ if uc.isEmpty then "DO NOTHING" else "DO UPDATE SET " ++ renderUpsertSets uc) := by
-        refine (renderConflictTarget_no_semicolon cc).app ?_
-        split
-        · exact NoSemi.lit
-        · exact NoSemi.lApp (renderUpsertSets_no_semicolon uc)
-      have hCw : NoSemi (match cw with | none => ("", (compileInsertHead tbl cols).2) | some e => let (ws, p2) := e.compileQual (tbl.quoteIdent ++ ".") (compileInsertHead tbl cols).2; (" WHERE " ++ ws, p2)).1 := by
-        cases cw with
-        | none => exact NoSemi.empty
-        | some e => exact NoSemi.lApp (e.compileQual_no_semicolon _ (NoSemi.appL tbl.quoteIdent_no_semicolon) _)
-      exact (compileInsertHead_no_semicolon tbl cols).app hConf |>.app hCw |>.app (renderReturning_no_semicolon ret)
-  | update tbl sets w ret =>
-      exact NoSemi.lApp tbl.quoteIdent_no_semicolon |>.appL |>.app (compileSets_no_semicolon sets #[]) |>.appL |>.app (w.compile_no_semicolon _) |>.app (renderReturning_no_semicolon ret)
-  | delete tbl w ret =>
-      exact NoSemi.lApp tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon #[]) |>.app (renderReturning_no_semicolon ret)
+      exact (compileInsertHead_no_semicolon tbl cols).app ((renderConflictTarget_no_semicolon cc).app (NoSemi.ite NoSemi.lit (NoSemi.lApp (renderSepStrings_no_semicolon _ (fun c => (NoSemi.appL c.quoteIdent_no_semicolon).app c.quoteIdent_no_semicolon) uc))))
+        |>.app (compileOptExpr_no_semicolon " WHERE " (tbl.quoteIdent ++ ".") NoSemi.lit (NoSemi.appL tbl.quoteIdent_no_semicolon) cw _) |>.app (renderReturning_no_semicolon ret)
+  | update tbl sets w ret => exact NoSemi.lApp tbl.quoteIdent_no_semicolon |>.appL |>.app (compileSets_no_semicolon sets #[]) |>.appL |>.app (w.compile_no_semicolon _) |>.app (renderReturning_no_semicolon ret)
+  | delete tbl w ret => exact NoSemi.lApp tbl.quoteIdent_no_semicolon |>.appL |>.app (w.compile_no_semicolon #[]) |>.app (renderReturning_no_semicolon ret)
 
 /-! ## Abstract Relational Policy & Invariant Soundness Model -/
 
@@ -2105,7 +1863,7 @@ structure TableMetaInfo where
   hasUpdatePolicy : Bool
   hasDeletePolicy : Bool
   hasWritePolicy  : Bool
-deriving Inhabited, Repr
+deriving Inhabited
 
 /-- Construct a `DbConfig` targeting a dynamic runtime PostgreSQL URL (SSRF-guarded by default). -/
 @[inline] def DbConfig.forPostgresUrl (url : String) (ssrfGuard : Bool := true) (name : String := "dynamic_pg") : DbConfig :=

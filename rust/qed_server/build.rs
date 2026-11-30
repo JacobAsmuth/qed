@@ -21,6 +21,7 @@ fn main() {
         .file("src/lean_bridge.c")
         .include(inc_dir)
         .opt_level(3)
+        .debug(false)
         .pic(true)
         .flag_if_supported("-Wall")
         .flag_if_supported("-Wextra")

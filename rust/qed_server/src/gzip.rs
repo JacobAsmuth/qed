@@ -4,6 +4,8 @@ use crate::lean_ffi::*;
 const WINDOW: usize = 32768; // == HASH_SIZE
 const MAX_MATCH: usize = 258;
 const MAX_CHAIN: usize = 16;
+const MAX_INSERT_LEN: usize = 32;
+const NICE_MATCH: usize = 64;
 
 const CRC32_TABLES: [[u32; 256]; 8] = {
     let (mut t, mut i, mut s) = ([[0u32; 256]; 8], 0, 1);
@@ -110,7 +112,7 @@ impl GzipScratch {
             .map_or_else(|| { self.head.fill(0); self.prev.fill(0); (1u32, if n >= MAX_EPOCH_INPUT { u32::MAX } else { 2 + n as u32 }) }, |nb| (self.base, nb));
         self.base = after_base;
         self.out.clear();
-        let want_cap = n / 2 + 32;
+        let want_cap = n + (n >> 3) + 32;
         if self.out.capacity() < want_cap { self.out.reserve(want_cap); }
         self.out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
 
@@ -122,14 +124,15 @@ impl GzipScratch {
             let (mut best_len, mut best_dist) = (2usize, 0usize);
             if i < hash_limit {
                 let (cur3, max_l, min_cand) = (load3(input, i), (n - i).min(MAX_MATCH), base + i.saturating_sub(WINDOW) as u32);
-                let h = hash3(cur3);
-                let (mut cur_end, mut cand, mut steps) = (input[i + 2], head[h], 0usize);
+                let (h, nice_l, cur_slice) = (hash3(cur3), NICE_MATCH.min(max_l), &input[i..i + max_l]);
+                let (mut cur_end, mut cand, mut steps) = (cur_slice[2], head[h], 0usize);
                 while cand >= min_cand && steps < MAX_CHAIN {
                     let c = (cand - base) as usize;
                     if c >= i { break; }
-                    if input[c + best_len] == cur_end && (u32::from_le_bytes(input[c..c + 4].try_into().unwrap()) & 0x00FF_FFFF) == cur3 {
-                        let l = match_len(&input[c..c + max_l], &input[i..i + max_l]);
-                        if l > best_len { (best_len, best_dist) = (l, i - c); if l == max_l { break; } cur_end = input[i + l]; }
+                    let cand_slice = &input[c..c + max_l];
+                    if cand_slice[best_len] == cur_end && (u32::from_le_bytes(input[c..c + 4].try_into().unwrap()) & 0x00FF_FFFF) == cur3 {
+                        let l = match_len(cand_slice, cur_slice);
+                        if l > best_len { (best_len, best_dist) = (l, i - c); if l >= nice_l { break; } cur_end = cur_slice[l]; }
                     }
                     let next = prev[c & (WINDOW - 1)];
                     if next >= cand { break; }
@@ -142,7 +145,9 @@ impl GzipScratch {
                 let (dbase, rev5, dbits) = DIST_INFO[DIST_CODE_LUT[if d < 256 { d } else { 256 + (d >> 7) }] as usize];
                 let dcode = (rev5 as u32) | (((best_dist as u32) - (dbase as u32)) << 5);
                 bw.write_bits((lcode as u32) | (dcode << lbits), lbits + 5 + dbits);
-                for j in (i + 1)..(i + best_len).min(hash_limit) {
+                let ins_end = (i + best_len).min(hash_limit);
+                let ins_start = if best_len <= MAX_INSERT_LEN { i + 1 } else { ins_end.saturating_sub(2).max(i + 1) };
+                for j in ins_start..ins_end {
                     let hj = hash3(load3(input, j)); prev[j & (WINDOW - 1)] = head[hj]; head[hj] = base + j as u32;
                 }
                 i += best_len;
@@ -200,10 +205,17 @@ mod tests {
     fn gzip_roundtrip_table() {
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         let rnd16k: Vec<u8> = (0..16384).map(|_| { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng >> 24) as u8 }).collect();
-        for (name, input) in [
-            ("empty", Vec::new()), ("1B", vec![b'z']), ("3B", b"abc".to_vec()), ("258B_max_match", vec![b'A'; 258]),
-            ("40KiB_window_wrap", mk_repetitive_40k(700, 53)), ("16KiB_random", rnd16k), ("8KiB_repetitive", b"hello-qed-gzip-runtime!".repeat(360)),
-        ] { assert_eq!(gunzip(&gzip_compress(&input, |b| b.to_vec())), input, "case `{name}`"); }
+        let html = mk_repetitive_40k(700, 53);
+        let json: Vec<u8> = format!("{{\"items\":[{}]}}", (0..400).map(|i| format!("{{\"id\":{i},\"title\":\"Book #{}\",\"stock\":{},\"active\":true}}", i % 29, i % 100)).collect::<Vec<_>>().join(",")).into_bytes();
+        let text = b"hello-qed-gzip-runtime!".repeat(360);
+        for (name, input, max_ratio_pct) in [
+            ("empty", Vec::new(), 1000), ("1B", vec![b'z'], 5000), ("3B", b"abc".to_vec(), 2000), ("258B_max_match", vec![b'A'; 258], 20),
+            ("40KiB_html", html, 25), ("24KiB_json", json, 30), ("16KiB_random", rnd16k, 120), ("8KiB_repetitive", text, 10),
+        ] {
+            let gz = gzip_compress(&input, |b| b.to_vec());
+            assert_eq!(gunzip(&gz), input, "case `{name}` roundtrip");
+            if !input.is_empty() { assert!(gz.len() * 100 <= input.len() * max_ratio_pct, "case `{name}` ratio {}B / {}B", gz.len(), input.len()); }
+        }
     }
 
     #[test]

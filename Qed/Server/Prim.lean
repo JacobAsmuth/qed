@@ -1,4 +1,4 @@
-import Qed.Server.Db.Core
+import Qed.Server.Core
 
 namespace Qed.Server.Prim
 
@@ -22,20 +22,20 @@ instance : Nonempty StaticDir := StaticDirPointed.property
 @[extern "qed_server_read_static_file"] opaque readStaticFile (dir : @& StaticDir) (relPath : @& String) (headOnly : UInt8) : IO (Option (Nat × Nat × ByteArray))
 
 -- Environment, clock, CSPRNG, crypto (`ring`) & DEFLATE gzip
-@[extern "qed_server_get_env"]            opaque getEnv           (name : @& String) : IO (Option String)
+@[inline] def getEnv (name : String) : IO (Option String) := IO.getEnv name
 @[extern "qed_server_now_ms"]             opaque nowMs            : IO UInt64
 def nowSec : IO Nat := return (← nowMs).toNat / 1000
-@[extern "qed_server_random_hex"]         opaque randomHex        (numBytes : UInt32) : IO String
 @[extern "qed_server_random_bytes"]       opaque randomBytes      (numBytes : UInt32) : IO ByteArray
-@[extern "qed_server_hmac_sha256"]        opaque hmacSha256       (key msg : @& ByteArray) : IO ByteArray
-@[extern "qed_server_hmac_sha256_verify"] opaque hmacSha256Verify (key msg sig : @& ByteArray) : IO Bool
+def randomHex (numBytes : UInt32) : IO String := Qed.Proto.encodeHex <$> randomBytes numBytes
+@[inline] def hmacSha256 (key msg : ByteArray) : IO ByteArray := pure (Qed.Crypto.hmacSha256Bytes key msg)
+@[inline] def hmacSha256Verify (key msg sig : ByteArray) : IO Bool := pure (Qed.Crypto.constEqBytes (Qed.Crypto.hmacSha256Bytes key msg) sig)
 @[extern "qed_server_rsa_sha256_sign"]    opaque rsaSha256Sign    (pemPrivateKey : @& String) (msg : @& ByteArray) : IO (Except String ByteArray)
 @[extern "qed_server_rsa_sha256_verify"]  opaque rsaSha256Verify  (pemPrivateKey : @& String) (msg sig : @& ByteArray) : IO Bool
 @[extern "qed_server_rsa_jwk_verify"]     opaque rsaJwkVerify     (nBytes eBytes msg sig : @& ByteArray) : IO Bool
 @[extern "qed_server_ec_p256_jwk_verify"] opaque ecP256JwkVerify  (xBytes yBytes msg sig : @& ByteArray) : IO Bool
 @[extern "qed_server_ec_p256_keygen"]     opaque ecP256Keygen     : IO (Except String (ByteArray × ByteArray × ByteArray))
 @[extern "qed_server_ec_p256_sign"]       opaque ecP256Sign       (pkcs8Der msg : @& ByteArray) : IO (Except String ByteArray)
-@[extern "qed_server_sha256"]             opaque sha256           (data : @& ByteArray) : IO ByteArray
+@[inline] def sha256 (data : ByteArray) : IO ByteArray := pure (Qed.Crypto.sha256Bytes data)
 @[extern "qed_server_pbkdf2_sha256"]      opaque pbkdf2HmacSha256 (password salt : @& ByteArray) (iterations : UInt32) : IO ByteArray
 @[extern "qed_server_aead_encrypt"]       opaque aeadEncrypt      (key aad pt : @& ByteArray) : IO (Except String ByteArray)
 @[extern "qed_server_aead_decrypt"]       opaque aeadDecrypt      (key aad ct : @& ByteArray) : IO (Except String ByteArray)

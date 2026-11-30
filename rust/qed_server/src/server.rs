@@ -8,6 +8,7 @@ const MAX_REQ_HDR_BYTES: usize = 65536;
 const MAX_RX_BUF_BYTES: usize = 34 * 1024 * 1024;
 const MAX_TX_BUF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TX_SEND_ITERS: usize = 16;
+const POLL_BATCH: usize = 512;
 const COMPACT_THRESHOLD: usize = 65536;
 const TOKEN_LISTEN: u64 = 1;
 const TOKEN_WAKE: u64 = 2;
@@ -132,17 +133,17 @@ impl<T> ConnSlab<T> {
 
 // ---- Cross-Worker WebSocket Broadcast & Blocking Handler Pool ----
 
-struct BcastMsg { topic: String, payload: Vec<u8> }
-enum SubOp { Add(u32, String, String, Vec<u8>), Remove(u32) }
+struct BcastMsg { topic: String, payload: LeanRef }
+enum SubOp { Add(u32, String, LeanRef, LeanRef), Remove(u32) }
 enum DoneEvent {
     Http { token: u64, resp: Option<LeanRef>, keep_alive: bool },
     WsUpgrade { token: u64, resp: LeanRef, ws_ctx: LeanRef },
     WsStep { token: u64, ws_ctx: LeanRef, consumed: usize, out_wire: Option<LeanRef>, close: bool, new_frag: Option<LeanRef>, ops: Vec<SubOp> },
 }
 
-struct WorkerInbox { done: Mutex<VecDeque<DoneEvent>>, bcast: Mutex<VecDeque<Arc<BcastMsg>>>, wake_fd: WakeFd, wake_pending: AtomicBool, ws_subs: AtomicUsize }
+struct WorkerInbox { done: Mutex<VecDeque<DoneEvent>>, bcast: Mutex<VecDeque<Arc<BcastMsg>>>, wake_fd: WakeFd, wake_pending: AtomicBool }
 impl WorkerInbox {
-    fn new() -> Self { Self { done: Mutex::new(VecDeque::new()), bcast: Mutex::new(VecDeque::new()), wake_fd: WakeFd::new(), wake_pending: AtomicBool::new(false), ws_subs: AtomicUsize::new(0) } }
+    fn new() -> Self { Self { done: Mutex::new(VecDeque::new()), bcast: Mutex::new(VecDeque::new()), wake_fd: WakeFd::new(), wake_pending: AtomicBool::new(false) } }
     fn push_done(&self, ev: DoneEvent) { lock_unpoison(&self.done).push_back(ev); self.wake(); }
     fn push_bcast(&self, msg: Arc<BcastMsg>) {
         let mut q = lock_unpoison(&self.bcast); if q.len() >= 16384 { q.pop_front(); } q.push_back(msg); drop(q); self.wake();
@@ -156,7 +157,7 @@ enum PoolJob {
     Head { token: u64, head_ba: LeanRef, ip: LeanRef, inbox: Arc<WorkerInbox> },
     Body { token: u64, req: LeanRef, body: LeanRef, ip: LeanRef, keep_alive: bool, inbox: Arc<WorkerInbox> },
     WsStep { token: u64, ws_ctx: LeanRef, rx_ba: LeanRef, rx_len: usize, frag: LeanRef, subs_arr: LeanRef, inbox: Arc<WorkerInbox> },
-    WsLeave { ws_ctx: LeanRef, channel: String, params: Vec<u8> },
+    WsLeave { ws_ctx: LeanRef, channel: LeanRef, params: LeanRef },
 }
 
 struct BlockingPool { queue: Mutex<(VecDeque<PoolJob>, usize, bool)>, cv: Condvar, idle_hint: AtomicUsize, handles: Mutex<Vec<thread::JoinHandle<()>>> }
@@ -212,7 +213,7 @@ unsafe fn mk_ip_lean(ip: IpAddr) -> LeanRef {
 }
 unsafe fn build_subs_arr(subs: &[WsSub]) -> LeanRef {
     let mut arr = qed_lean_array_with_cap(subs.len());
-    for s in subs { arr = lean_array_push(arr, qed_lean_mk_prod(qed_lean_usize_to_nat(s.sub_id as usize), qed_lean_mk_prod(mk_str(&s.channel), mk_ba(&s.params)))); }
+    for s in subs { arr = lean_array_push(arr, qed_lean_mk_prod(qed_lean_usize_to_nat(s.sub_id as usize), qed_lean_mk_prod(s.channel.clone_ptr(), s.params.clone_ptr()))); }
     lean_mark_mt(arr); LeanRef(arr)
 }
 #[inline] unsafe fn call_on_head<R>(cbs: &Callbacks, head: *mut LeanObj, ip: *mut LeanObj, defer: bool, f: impl FnOnce(*mut LeanObj) -> R) -> Option<R> {
@@ -245,7 +246,7 @@ fn exec_pool_job(cbs: &Callbacks, job: PoolJob) {
                         let op = qed_lean_array_get_core(ops_arr, i);
                         let sid = qed_lean_usize_of_nat(qed_lean_ctor_get(op, 0)) as u32;
                         match qed_lean_obj_tag(op) {
-                            0 => Some(SubOp::Add(sid, str_slice(qed_lean_ctor_get(op, 1)).to_owned(), str_slice(qed_lean_ctor_get(op, 2)).to_owned(), ba_slice(qed_lean_ctor_get(op, 3)).to_vec())),
+                            0 => Some(SubOp::Add(sid, str_slice(qed_lean_ctor_get(op, 1)).to_owned(), LeanRef::clone_mt(qed_lean_ctor_get(op, 2)), LeanRef::clone_mt(qed_lean_ctor_get(op, 3)))),
                             1 => Some(SubOp::Remove(sid)), _ => None,
                         }
                     }).collect();
@@ -254,7 +255,7 @@ fn exec_pool_job(cbs: &Callbacks, job: PoolJob) {
             };
             inbox.push_done(DoneEvent::WsStep { token, ws_ctx, consumed, out_wire, close, new_frag, ops });
         }
-        PoolJob::WsLeave { ws_ctx, channel, params } => unsafe { qed_lean_dec(lean_apply_4(cbs.on_ws_leave.clone_ptr(), ws_ctx.into_raw(), mk_str(&channel), mk_ba(&params), qed_lean_box(0))); },
+        PoolJob::WsLeave { ws_ctx, channel, params } => unsafe { qed_lean_dec(lean_apply_4(cbs.on_ws_leave.clone_ptr(), ws_ctx.into_raw(), channel.into_raw(), params.into_raw(), qed_lean_box(0))); },
     }
 }
 
@@ -276,8 +277,8 @@ impl Poller {
     fn wait(&self, out: &mut Vec<PollEvent>, ms: i32) {
         out.clear();
         unsafe {
-            let mut evs: [libc::epoll_event; 128] = std::mem::zeroed();
-            let n = libc::epoll_wait(self.0, evs.as_mut_ptr(), 128, ms);
+            let mut evs: [libc::epoll_event; POLL_BATCH] = std::mem::zeroed();
+            let n = libc::epoll_wait(self.0, evs.as_mut_ptr(), POLL_BATCH as libc::c_int, ms);
             for ev in &evs[..n.max(0) as usize] {
                 let f = ev.events as i32;
                 out.push(PollEvent { token: ev.u64, readable: (f & libc::EPOLLIN) != 0, writable: (f & libc::EPOLLOUT) != 0, hangup: (f & (libc::EPOLLERR | libc::EPOLLHUP | libc::EPOLLRDHUP)) != 0 });
@@ -298,8 +299,8 @@ impl Poller {
     fn wait(&self, out: &mut Vec<PollEvent>, ms: i32) {
         out.clear();
         unsafe {
-            let (mut evs, ts): ([libc::kevent; 128], _) = (std::mem::zeroed(), libc::timespec { tv_sec: (ms / 1000) as libc::time_t, tv_nsec: ((ms % 1000) * 1_000_000) as libc::c_long });
-            let n = libc::kevent(self.0, std::ptr::null(), 0, evs.as_mut_ptr(), 128, &ts);
+            let (mut evs, ts): ([libc::kevent; POLL_BATCH], _) = (std::mem::zeroed(), libc::timespec { tv_sec: (ms / 1000) as libc::time_t, tv_nsec: ((ms % 1000) * 1_000_000) as libc::c_long });
+            let n = libc::kevent(self.0, std::ptr::null(), 0, evs.as_mut_ptr(), POLL_BATCH as libc::c_int, &ts);
             for ev in &evs[..n.max(0) as usize] {
                 out.push(PollEvent { token: ev.udata as u64, readable: ev.filter == libc::EVFILT_READ, writable: ev.filter == libc::EVFILT_WRITE, hangup: (ev.flags & (libc::EV_EOF | libc::EV_ERROR)) != 0 });
             }
@@ -346,15 +347,20 @@ fn peer_ip_addr(st: &libc::sockaddr_storage) -> IpAddr {
 
 enum SendRes { Done(usize), WouldBlock, Err }
 #[inline] fn iov(s: &[u8]) -> libc::iovec { libc::iovec { iov_base: s.as_ptr() as *mut _, iov_len: s.len() } }
-fn send_iovs(fd: libc::c_int, iovs: &[libc::iovec]) -> SendRes {
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    (msg.msg_iov, msg.msg_iovlen) = (iovs.as_ptr() as *mut _, iovs.len() as _);
+#[inline] fn send_loop(mut op: impl FnMut() -> isize) -> SendRes {
     loop {
-        match unsafe { libc::sendmsg(fd, &msg, SEND_FLAGS) } {
+        match op() {
             n if n > 0 => return SendRes::Done(n as usize), 0 => return SendRes::Err,
             _ => match last_errno() { libc::EINTR => continue, e if is_wouldblock(e) => return SendRes::WouldBlock, _ => return SendRes::Err },
         }
     }
+}
+#[inline] fn send_raw(fd: libc::c_int, ptr: *const libc::c_void, len: usize) -> SendRes { send_loop(|| unsafe { libc::send(fd, ptr, len, SEND_FLAGS) }) }
+fn send_iovs(fd: libc::c_int, iovs: &[libc::iovec]) -> SendRes {
+    if let [v] = iovs { return send_raw(fd, v.iov_base as *const _, v.iov_len); }
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    (msg.msg_iov, msg.msg_iovlen) = (iovs.as_ptr() as *mut _, iovs.len() as _);
+    send_loop(|| unsafe { libc::sendmsg(fd, &msg, SEND_FLAGS) })
 }
 
 // ---- Vectored Zero-Copy TX Chunks & Per-Connection State ----
@@ -365,7 +371,7 @@ impl TxChunk {
     #[inline] fn as_slice(&self) -> &[u8] { let s = match &self.buf { TxBuf::Wire(w) => w.as_bytes(), TxBuf::Owned(v) => v }; &s[self.off..] }
     #[inline] fn len(&self) -> usize { self.as_slice().len() }
 }
-struct WsSub { sub_id: u32, topic: String, channel: String, params: Vec<u8> }
+struct WsSub { sub_id: u32, topic: String, channel: LeanRef, params: LeanRef }
 struct PendingBody { content_len: usize, keep_alive: bool, req: LeanRef, inline: bool }
 #[derive(Copy, Clone, Eq, PartialEq)] enum ConnStep { Continue, Done, Close }
 
@@ -385,7 +391,8 @@ impl Conn {
             let mut off = 0;
             for _ in 0..MAX_TX_SEND_ITERS {
                 let (s1, s2) = if off < a.len() { (&a[off..], b) } else { (&b[off - a.len()..], &[][..]) };
-                match send_iovs(self.fd, &[iov(s1), iov(s2)][..1 + usize::from(!s2.is_empty())]) {
+                let res = if s2.is_empty() { send_raw(self.fd, s1.as_ptr() as *const _, s1.len()) } else { send_iovs(self.fd, &[iov(s1), iov(s2)]) };
+                match res {
                     SendRes::Done(n) => { off += n; if off >= total { return true; } }
                     SendRes::WouldBlock => break, SendRes::Err => return false,
                 }
@@ -490,30 +497,28 @@ fn swap_queue<T>(local: &mut VecDeque<T>, shared: &Mutex<VecDeque<T>>) -> VecDeq
 }
 fn restore_queue<T>(local: &mut VecDeque<T>, mut b: VecDeque<T>) { if b.capacity() > 1024 { b.shrink_to(1024); } *local = b; }
 
-fn topic_remove_from(topics: &mut HashMap<String, HashSet<(u64, u32)>>, inbox: &WorkerInbox, widx: usize, use_bm: bool, topic: &str, token: u64, sid: u32) {
+fn topic_remove_from(topics: &mut HashMap<String, HashSet<(u64, u32)>>, widx: usize, topic: &str, token: u64, sid: u32) {
     let Some(subs) = topics.get_mut(topic) else { return };
-    if subs.remove(&(token, sid)) { inbox.ws_subs.fetch_sub(1, Ordering::Release); }
+    subs.remove(&(token, sid));
     if subs.is_empty() {
         topics.remove(topic);
-        if use_bm {
-            let mut tw = write_unpoison(topic_workers());
-            if let Some(m) = tw.get_mut(topic) { *m &= !(1u64 << widx); if *m == 0 { tw.remove(topic); } }
-        }
+        let mut tw = write_unpoison(topic_workers());
+        if let Some(m) = tw.get_mut(topic) { *m &= !(1u64 << widx); if *m == 0 { tw.remove(topic); } }
     }
 }
 
-fn apply_ws_sub_ops(topics: &mut HashMap<String, HashSet<(u64, u32)>>, inbox: &WorkerInbox, widx: usize, use_bm: bool, token: u64, conn: &mut Conn, ops: Vec<SubOp>) {
+fn apply_ws_sub_ops(topics: &mut HashMap<String, HashSet<(u64, u32)>>, widx: usize, token: u64, conn: &mut Conn, ops: Vec<SubOp>) {
     if ops.is_empty() { return; }
     for op in ops {
         let sid = match &op { SubOp::Add(s, ..) | SubOp::Remove(s) => *s };
         if let Some(i) = conn.subs.iter().position(|s| s.sub_id == sid) {
-            let ot = conn.subs.swap_remove(i).topic; topic_remove_from(topics, inbox, widx, use_bm, &ot, token, sid);
+            let ot = conn.subs.swap_remove(i).topic; topic_remove_from(topics, widx, &ot, token, sid);
         }
         if let SubOp::Add(sid, topic, channel, params) = op {
             conn.subs.push(WsSub { sub_id: sid, topic: topic.clone(), channel, params });
             let set = topics.entry(topic.clone()).or_default(); let first = set.is_empty();
-            if set.insert((token, sid)) { inbox.ws_subs.fetch_add(1, Ordering::Release); }
-            if first && use_bm { *write_unpoison(topic_workers()).entry(topic).or_insert(0) |= 1u64 << widx; }
+            set.insert((token, sid));
+            if first { *write_unpoison(topic_workers()).entry(topic).or_insert(0) |= 1u64 << widx; }
         }
     }
     conn.subs_arr = None;
@@ -550,9 +555,8 @@ impl Worker {
         let Some(conn) = self.conns.remove(token) else { return };
         self.poller.remove(conn.fd); close_fd(conn.fd);
         if let Some(ws_ctx) = conn.ws_ctx {
-            let use_bm = self.pools.len() <= 64;
             for sub in conn.subs {
-                topic_remove_from(&mut self.topics, &self.inbox, self.idx, use_bm, &sub.topic, token, sub.sub_id);
+                topic_remove_from(&mut self.topics, self.idx, &sub.topic, token, sub.sub_id);
                 let _ = submit_pool_job(&self.pools, self.idx, PoolJob::WsLeave { ws_ctx: ws_ctx.clone(), channel: sub.channel, params: sub.params }, false);
             }
         }
@@ -564,21 +568,22 @@ impl Worker {
         restore_queue(&mut self.done_buf, done);
         let (mut bcast, mut to_close) = (swap_queue(&mut self.bcast_buf, &self.inbox.bcast), Vec::new());
         for msg in bcast.drain(..) {
+            let payload_bytes = msg.payload.as_bytes();
             for &(token, sid) in self.topics.get(&msg.topic).into_iter().flatten() {
                 let Some(c) = self.conns.get_mut(token).filter(|c| c.is_ws && !c.close_after_tx) else { continue };
                 let sent = match &self.cbs.on_ws_project {
                     Some(proj_fn) => {
                         let (Some(ws_ctx), Some(sub)) = (c.ws_ctx.as_ref(), c.subs.iter().find(|s| s.sub_id == sid)) else { continue };
                         unsafe {
-                            let out = lean_apply_4(proj_fn.clone_ptr(), ws_ctx.clone_ptr(), mk_str(&sub.channel), mk_ba(&sub.params), mk_ba(&msg.payload));
+                            let out = lean_apply_4(proj_fn.clone_ptr(), ws_ctx.clone_ptr(), sub.channel.clone_ptr(), sub.params.clone_ptr(), msg.payload.clone_ptr());
                             let ok = match qed_lean_obj_tag(out) {
-                                0 => c.send_ws_event(&self.poller, sid, &msg.payload),
+                                0 => c.send_ws_event(&self.poller, sid, payload_bytes),
                                 _ => { let inner = qed_lean_ctor_get(out, 0); qed_lean_obj_tag(inner) != 1 || c.send_ws_event(&self.poller, sid, ba_slice(qed_lean_ctor_get(inner, 0))) }
                             };
                             qed_lean_dec(out); ok
                         }
                     }
-                    None => c.send_ws_event(&self.poller, sid, &msg.payload),
+                    None => c.send_ws_event(&self.poller, sid, payload_bytes),
                 };
                 if !sent { c.close_after_tx = true; to_close.push(token); }
             }
@@ -596,9 +601,9 @@ impl Worker {
                 c.in_flight = false; let s = c.send_wire(&self.poller, resp); c.finish_ws_upgrade(s, ws_ctx, &self.cbs.init_frag, self.now)
             })),
             DoneEvent::WsStep { token, ws_ctx, consumed, out_wire, close, new_frag, ops } => {
-                let Worker { conns, topics, inbox, poller, idx, pools, now, .. } = self;
+                let Worker { conns, topics, poller, idx, pools, now, .. } = self;
                 let step = if let Some(c) = conns.get_mut(token) {
-                    apply_ws_sub_ops(topics, inbox, *idx, pools.len() <= 64, token, c, ops);
+                    apply_ws_sub_ops(topics, *idx, token, c, ops);
                     c.in_flight = false;
                     if consumed > 0 { c.consume_rx(consumed); c.last_active = *now; }
                     if let Some(f) = new_frag { c.frag = Some(f); }
@@ -682,7 +687,7 @@ impl Worker {
         if self.conns.get(token).is_some_and(|c| c.ready_to_close(hangup)) { self.close_conn(token); }
     }
     fn run(mut self) {
-        let (mut events, mut last_sweep) = (Vec::with_capacity(128), self.now);
+        let (mut events, mut last_sweep) = (Vec::with_capacity(POLL_BATCH), self.now);
         while !STOP.load(Ordering::Relaxed) {
             self.poller.wait(&mut events, 250); self.now = Instant::now();
             for ev in events.drain(..) {
@@ -704,16 +709,10 @@ impl Worker {
 ffi_export! {
     qed_server_ws_broadcast(topic_obj: *mut LeanObj, payload_obj: *mut LeanObj) => {
         let (inboxes, topic) = (read_unpoison(&INBOXES), str_slice(topic_obj));
-        let mk_msg = || Arc::new(BcastMsg { topic: topic.to_owned(), payload: ba_slice(payload_obj).to_vec() });
-        if inboxes.len() <= 64 {
-            let mut mask = read_unpoison(topic_workers()).get(topic).copied().unwrap_or(0);
-            if mask == 0 { return mk_io_unit(); }
-            let msg = mk_msg();
-            while mask != 0 { let i = mask.trailing_zeros() as usize; mask &= mask - 1; if let Some(inb) = inboxes.get(i) { inb.push_bcast(msg.clone()); } }
-        } else {
-            let mut msg = None;
-            for inb in inboxes.iter().filter(|i| i.ws_subs.load(Ordering::Acquire) > 0) { inb.push_bcast(msg.get_or_insert_with(mk_msg).clone()); }
-        }
+        let mut mask = read_unpoison(topic_workers()).get(topic).copied().unwrap_or(0);
+        if mask == 0 { return mk_io_unit(); }
+        let msg = Arc::new(BcastMsg { topic: topic.to_owned(), payload: LeanRef::clone_mt(payload_obj) });
+        while mask != 0 { let i = mask.trailing_zeros() as usize; mask &= mask - 1; if let Some(inb) = inboxes.get(i) { inb.push_bcast(msg.clone()); } }
         mk_io_unit()
     };
     qed_server_run(
@@ -724,7 +723,7 @@ ffi_export! {
         let mut sa: libc::sigaction = std::mem::zeroed(); sa.sa_sigaction = handle_stop_signal as *const () as usize;
         for sig in [libc::SIGINT, libc::SIGTERM] { libc::sigaction(sig, &sa, std::ptr::null_mut()); }
         STOP.store(false, Ordering::SeqCst);
-        let num_workers = if num_workers_in == 0 { thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 16) as u32 } else { num_workers_in };
+        let num_workers = if num_workers_in == 0 { thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 16) as u32 } else { num_workers_in.clamp(1, 64) };
         let (bind_ip, first_fd) = match parse_bind_ip(str_slice(host_obj)).map_err(|e| e.to_string()).and_then(|ip| {
             create_listener(ip, port_in, cfg!(target_os = "linux") && num_workers > 1).map(|fd| (ip, fd)).map_err(|e| format!("failed to bind {ip}:{port_in}: {e}"))
         }) {
@@ -818,5 +817,17 @@ mod tests {
         let p1 = find_header_end(q.as_slice(), &mut scanned).unwrap(); q.consume(p1 + 4);
         let p2 = find_header_end(q.as_slice(), &mut scanned).unwrap();
         assert_eq!((found1, p1, p2, &q.as_slice()[..p2]), (Some(24), 24, 25, &b"GET /b HTTP/1.1\r\nHost: y\r"[..]));
+    }
+    #[test]
+    fn send_single_and_vectored_loopback() {
+        use std::{io::Read, net::{TcpListener, TcpStream}, os::fd::AsRawFd};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let (cli, mut srv) = (TcpStream::connect(listener.local_addr().unwrap()).unwrap(), listener.accept().unwrap().0);
+        assert!(matches!(send_raw(cli.as_raw_fd(), b"HTTP/1.1 200 OK\r\n".as_ptr() as *const _, 17), SendRes::Done(17)));
+        assert!(matches!(send_iovs(cli.as_raw_fd(), &[iov(b"single")]), SendRes::Done(6)));
+        assert!(matches!(send_iovs(cli.as_raw_fd(), &[iov(b"hdr:"), iov(b"body")]), SendRes::Done(8)));
+        drop(cli);
+        let mut got = Vec::new(); srv.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"HTTP/1.1 200 OK\r\nsinglehdr:body");
     }
 }

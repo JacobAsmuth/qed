@@ -1,6 +1,5 @@
 import Qed.Base64
 import Qed.Server.Core
-
 namespace Qed.Server.Net
 
 /-! ## Shared Byte, ASCII & HTTP/1.1 Framing Primitives -/
@@ -8,30 +7,23 @@ namespace Qed.Server.Net
 def stripTrailingSlashes (s : String) : String :=
   let hi := rtrimPos (· == 47) s 0 s.utf8ByteSize (Nat.le_refl _)
   if hi == s.utf8ByteSize then s else String.Pos.Raw.extract s ⟨0⟩ ⟨hi⟩
-
 @[inline] def startsWithCI (s pfx : String) : Bool := s.utf8ByteSize ≥ pfx.utf8ByteSize && eqCIRange s 0 pfx.utf8ByteSize pfx 0 pfx.utf8ByteSize
 @[inline] def hasByteInRange (s : String) (lo hi : Nat) (target : UInt8) : Bool := (findByteInRange s lo hi target).isSome
-
 def containsCIRange (haystack : String) (lo hi : Nat) (needle : String) : Bool :=
-  let hiCap := min hi haystack.utf8ByteSize; let nLen := needle.utf8ByteSize
+  let (hiCap, nLen) := (min hi haystack.utf8ByteSize, needle.utf8ByteSize)
   if nLen == 0 || hiCap < lo + nLen then false
   else
-    let rec go (i : Nat) : Bool :=
-      if _ : i + nLen ≤ hiCap ∧ i < hiCap then if eqCIRange haystack i (i + nLen) needle 0 nLen then true else go (i + 1) else false
-    termination_by hiCap - i
-    go lo
+    let rec go (i : Nat) : Bool := if _ : i + nLen ≤ hiCap ∧ i < hiCap then if eqCIRange haystack i (i + nLen) needle 0 nLen then true else go (i + 1) else false
+    termination_by hiCap - i; go lo
 def containsCI (haystack needle : String) : Bool := containsCIRange haystack 0 haystack.utf8ByteSize needle
 
 /-! ## Shared Big-Endian & Zero-Copy ByteArray Builder Helpers -/
 
 @[inline] def pushU16BE (ba : ByteArray) (n : Nat) : ByteArray := (ba.push (UInt8.ofNat ((n >>> 8) &&& 0xFF))).push (UInt8.ofNat (n &&& 0xFF))
 @[inline] def pushU32BE (ba : ByteArray) (n : Nat) : ByteArray := pushU16BE (pushU16BE ba (n >>> 16)) n
-
 private def pushNatDigitsRec (dst : ByteArray) (n : Nat) : ByteArray :=
-  if _ : n < 10 then dst.push (UInt8.ofNat (48 + n))
-  else (pushNatDigitsRec dst (n / 10)).push (UInt8.ofNat (48 + n % 10))
+  if _ : n < 10 then dst.push (UInt8.ofNat (48 + n)) else (pushNatDigitsRec dst (n / 10)).push (UInt8.ofNat (48 + n % 10))
 termination_by n
-
 @[inline] def pushNatAscii (dst : ByteArray) (n : Nat) : ByteArray :=
   if n < 10 then dst.push (UInt8.ofNat (48 + n))
   else if n < 100 then (dst.push (UInt8.ofNat (48 + n / 10))).push (UInt8.ofNat (48 + n % 10))
@@ -41,32 +33,24 @@ termination_by n
 
 def byteArrayContains (ba : ByteArray) (target : UInt8) : Bool :=
   let rec go (i : Nat) : Bool := if h : i < ba.size then if ba[i] == target then true else go (i + 1) else false
-  termination_by ba.size - i
-  go 0
+  termination_by ba.size - i; go 0
 def findCrlf (ba : ByteArray) (start : Nat) : Option Nat :=
   let rec go (i : Nat) : Option Nat := if h : i + 1 < ba.size then if ba[i] == 13 && ba[i + 1] == 10 then some i else go (i + 1) else none
-  termination_by ba.size - i
-  go start
+  termination_by ba.size - i; go start
 def findCrlfCrlf (ba : ByteArray) (start : Nat := 0) : Option Nat :=
-  let rec go (i : Nat) : Option Nat :=
-    if h : i + 3 < ba.size then if ba[i] == 13 && ba[i + 1] == 10 && ba[i + 2] == 13 && ba[i + 3] == 10 then some i else go (i + 1) else none
-  termination_by ba.size - i
-  go start
+  let rec go (i : Nat) : Option Nat := if h : i + 3 < ba.size then if ba[i] == 13 && ba[i + 1] == 10 && ba[i + 2] == 13 && ba[i + 3] == 10 then some i else go (i + 1) else none
+  termination_by ba.size - i; go start
 
 @[specialize 2] private def anyUtf8ByteLoop (s : String) (p : UInt8 → Bool) (i : Nat) : Nat → Bool
-  | 0 => false
-  | fuel + 1 => if h : i < s.utf8ByteSize then if p (s.getUTF8Byte ⟨i⟩ h) then true else anyUtf8ByteLoop s p (i + 1) fuel else false
+  | 0 => false | fuel + 1 => if h : i < s.utf8ByteSize then if p (s.getUTF8Byte ⟨i⟩ h) then true else anyUtf8ByteLoop s p (i + 1) fuel else false
 @[inline] private def anyUtf8Byte (s : String) (p : UInt8 → Bool) : Bool := anyUtf8ByteLoop s p 0 s.utf8ByteSize
-
 @[inline] private def isCtlNoTabByte (b : UInt8) : Bool := b == 13 || b == 10 || b == 127 || (b < 32 && b != 9)
 @[inline] private def isCtlOrTabByte (b : UInt8) : Bool := b < 32 || b == 127
-def hasCtlOrCrlf (s : String) (allowTab : Bool) : Bool :=
-  if allowTab then anyUtf8Byte s isCtlNoTabByte else anyUtf8Byte s isCtlOrTabByte
+def hasCtlOrCrlf (s : String) (allowTab : Bool) : Bool := if allowTab then anyUtf8Byte s isCtlNoTabByte else anyUtf8Byte s isCtlOrTabByte
 
 @[inline] private def isTokenByte (b : UInt8) : Bool :=
   if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 45 || (b >= 48 && b <= 57) then true
-  else b > 32 && b < 127 &&
-    !(b == 40 || b == 41 || b == 60 || b == 62 || b == 64 || b == 44 || b == 59 || b == 58 ||
+  else b > 32 && b < 127 && !(b == 40 || b == 41 || b == 60 || b == 62 || b == 64 || b == 44 || b == 59 || b == 58 ||
       b == 92 || b == 34 || b == 47 || b == 91 || b == 93 || b == 63 || b == 61 || b == 123 || b == 125)
 @[inline] private def isNonTokenByte (b : UInt8) : Bool := !isTokenByte b
 def isValidHttpToken (s : String) : Bool := s.utf8ByteSize > 0 && !anyUtf8Byte s isNonTokenByte
@@ -78,82 +62,60 @@ def parseStrictU64Range (s : String) (lo0 hi0 : Nat) (maxVal : UInt64) : Option 
     let rec go (i : Nat) (acc : UInt64) : Option Nat :=
       if h : i < hi then
         let b := s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))
-        if b >= 48 && b <= 57 then
-          let d : UInt64 := (b - 48).toUInt64; if acc > (maxVal - d) / 10 then none else go (i + 1) (acc * 10 + d)
-        else none
+        if b >= 48 && b <= 57 then let d : UInt64 := (b - 48).toUInt64; if acc > (maxVal - d) / 10 then none else go (i + 1) (acc * 10 + d) else none
       else some acc.toNat
-    termination_by min hi0' s.utf8ByteSize - i
-    go lo 0
+    termination_by min hi0' s.utf8ByteSize - i; go lo 0
 def parseStrictU64 (s : String) (maxVal : UInt64) : Option Nat := parseStrictU64Range s 0 s.utf8ByteSize maxVal
 
 @[inline] def hexByteVal (b : UInt8) : Option Nat :=
-  if b >= 48 && b <= 57 then some (b - 48).toNat
-  else if b >= 97 && b <= 102 then some (b - 87).toNat
-  else if b >= 65 && b <= 70 then some (b - 55).toNat
-  else none
+  if b >= 48 && b <= 57 then some (b - 48).toNat else if b >= 97 && b <= 102 then some (b - 87).toNat
+  else if b >= 65 && b <= 70 then some (b - 55).toNat else none
 
 def parseHexSize (s : String) (maxVal : Nat := 268435456) : Option Nat :=
-  let semiEnd := (findByte s 0 59).getD s.utf8ByteSize
-  let (lo, hi0) := trimRangeBytes isOwsByte s 0 semiEnd
-  let hi := min hi0 s.utf8ByteSize
+  let (lo, hi0) := trimRangeBytes isOwsByte s 0 ((findByte s 0 59).getD s.utf8ByteSize); let hi := min hi0 s.utf8ByteSize
   if lo >= hi then none
   else
     let rec go (i acc : Nat) : Option Nat :=
-      if h : i < hi then
-        match hexByteVal (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))) with
-        | none => none
-        | some d => if acc > (maxVal - d) / 16 then none else go (i + 1) (acc * 16 + d)
+      if h : i < hi then match hexByteVal (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))) with
+        | none => none | some d => if acc > (maxVal - d) / 16 then none else go (i + 1) (acc * 16 + d)
       else some acc
-    termination_by min hi0 s.utf8ByteSize - i
-    go lo 0
+    termination_by min hi0 s.utf8ByteSize - i; go lo 0
 
 /-! ## Single-Pass Zero-Alloc CRLF Line Scanner -/
 
 def scanCrlfLineEnd (s : String) (i : Nat) : Except String (Nat × Nat) :=
   if h : i < s.utf8ByteSize then
     let b := s.getUTF8Byte ⟨i⟩ h
-    if b == 0 then .error "invalid NUL byte in headers"
-    else if b == 10 then .error "bare LF in headers"
+    if b == 0 then .error "invalid NUL byte in headers" else if b == 10 then .error "bare LF in headers"
     else if b == 13 then
-      if h2 : i + 1 < s.utf8ByteSize then
-        if s.getUTF8Byte ⟨i + 1⟩ h2 == 10 then .ok (i, i + 2)
-        else .error "bare CR in headers"
+      if h2 : i + 1 < s.utf8ByteSize then if s.getUTF8Byte ⟨i + 1⟩ h2 == 10 then .ok (i, i + 2) else .error "bare CR in headers"
       else .error "bare CR in headers"
     else scanCrlfLineEnd s (i + 1)
   else .ok (s.utf8ByteSize, s.utf8ByteSize)
 termination_by s.utf8ByteSize - i
 
-theorem scanCrlfLineEnd_bounds (s : String) (i lineHi nextPos : Nat)
-    (hok : scanCrlfLineEnd s i = .ok (lineHi, nextPos)) :
+theorem scanCrlfLineEnd_bounds (s : String) (i lineHi nextPos : Nat) (hok : scanCrlfLineEnd s i = .ok (lineHi, nextPos)) :
     lineHi ≤ nextPos ∧ nextPos ≤ s.utf8ByteSize ∧ (i < s.utf8ByteSize → i ≤ lineHi ∧ i < nextPos) := by
   fun_induction scanCrlfLineEnd s i with
   | case1 | case2 | case4 | case5 => cases hok
   | case3 i hi _ _ _ _ h2 _ => cases hok; exact ⟨by omega, by omega, fun _ => ⟨Nat.le_refl _, by omega⟩⟩
   | case6 i hi _ _ _ _ ih =>
-      have ⟨h1, h2, h3⟩ := ih hok
-      refine ⟨h1, h2, fun _ => ?_⟩
+      have ⟨h1, h2, h3⟩ := ih hok; refine ⟨h1, h2, fun _ => ?_⟩
       by_cases hlt : i + 1 < s.utf8ByteSize
       · have ⟨ha, hb⟩ := h3 hlt; exact ⟨by omega, by omega⟩
       · have heq : i + 1 = s.utf8ByteSize := by omega
-        rw [heq] at hok; unfold scanCrlfLineEnd at hok
-        simp only [Nat.lt_irrefl, ↓reduceDIte, Except.ok.injEq, Prod.mk.injEq] at hok
-        exact ⟨by omega, by omega⟩
+        rw [heq] at hok; unfold scanCrlfLineEnd at hok; simp only [Nat.lt_irrefl, ↓reduceDIte, Except.ok.injEq, Prod.mk.injEq] at hok; exact ⟨by omega, by omega⟩
   | case7 i hge => cases hok; exact ⟨Nat.le_refl _, Nat.le_refl _, fun hlt => absurd hlt hge⟩
 
-theorem scanCrlfLineEnd_nul (s : String) (i k : Nat) (hle : i ≤ k) (hk : k < s.utf8ByteSize)
-    (hz : s.getUTF8Byte ⟨k⟩ hk = 0) :
-    match scanCrlfLineEnd s i with
-    | .error _ => True
-    | .ok (_, nextPos) => nextPos ≤ k := by
+theorem scanCrlfLineEnd_nul (s : String) (i k : Nat) (hle : i ≤ k) (hk : k < s.utf8ByteSize) (hz : s.getUTF8Byte ⟨k⟩ hk = 0) :
+    match scanCrlfLineEnd s i with | .error _ => True | .ok (_, nextPos) => nextPos ≤ k := by
   fun_induction scanCrlfLineEnd s i with
   | case1 | case2 | case4 | case5 => trivial
   | case3 i hi b hb0 _ _ h2 hb10' =>
       have hne0 : k ≠ i := fun heq => hb0 (by subst heq; simp [b, hz])
       have hne1 : k ≠ i + 1 := fun heq => by subst heq; exact absurd ((beq_iff_eq.1 hb10').symm.trans hz) (by decide)
       omega
-  | case6 i hi b hb0 _ _ ih =>
-      have hne0 : k ≠ i := fun heq => hb0 (by subst heq; simp [b, hz])
-      exact ih (by omega)
+  | case6 i hi b hb0 _ _ ih => have hne0 : k ≠ i := fun heq => hb0 (by subst heq; simp [b, hz]); exact ih (by omega)
   | case7 i hge => exact absurd (Nat.lt_of_le_of_lt hle hk) hge
 
 theorem byteArrayContains_go_eq (ba : ByteArray) (target : UInt8) (i : Nat) :
@@ -187,8 +149,7 @@ def isBlockedIpBytes (addr : ByteArray) : Bool :=
             b0 == 0xFF || (b0 == 0x01 && b1 == 0x00 && allZeroRange addr 2 6) || (b0 == 0x20 && b1 == 0x02) ||
             (b0 == 0x20 && b1 == 0x01 && ((b2 == 0x0D && b3 == 0xB8) || (b2 == 0x00 && b3 == 0x00))) ||
             (isNat64Pfx && b 4 == 0x00 && b 5 == 0x01) then true
-    else if (allZeroRange addr 0 10 && b 10 == 0xFF && b 11 == 0xFF) || (isNat64Pfx && allZeroRange addr 4 8) then
-      isBlockedIpv4 b12 b13 b14 b15
+    else if (allZeroRange addr 0 10 && b 10 == 0xFF && b 11 == 0xFF) || (isNat64Pfx && allZeroRange addr 4 8) then isBlockedIpv4 b12 b13 b14 b15
     else false
   else true
 private theorem isBlockedIpBytes_v4 (b0 b1 b2 b3 : UInt8) : isBlockedIpBytes (ByteArray.mk #[b0, b1, b2, b3]) = isBlockedIpv4 b0 b1 b2 b3 := by
@@ -247,9 +208,7 @@ def parseHostPort (url auth : String) (defaultPort : UInt16) : Except String (St
 
 def parseHttpUrl (url : String) : Except String ParsedUrl :=
   if hasCtlOrCrlf url false || url.contains ' ' then .error s!"invalid outbound HTTP URL: {url}"
-  else
-    let scheme? := if url.startsWith "https://" then some (true, (443 : UInt16), 8) else if url.startsWith "http://" then some (false, (80 : UInt16), 7) else none
-    match scheme? with
+  else match (if url.startsWith "https://" then some (true, (443 : UInt16), 8) else if url.startsWith "http://" then some (false, (80 : UInt16), 7) else none) with
     | none => .error s!"unsupported URL scheme: {url}"
     | some (isTls, defPort, dropLen) => match splitAuthorityAndPathGo [] (url.toList.drop dropLen) with
         | some (auth, path) => (parseHostPort url auth defPort).map fun (host, isIpv6, port) => { isTls, host, isIpv6, port, pathAndQuery := path }
@@ -262,11 +221,9 @@ theorem parseHttpUrl_no_fragment (url : String) (u : ParsedUrl) (h : parseHttpUr
   rename_i hsp; dsimp only [Except.map] at h; split at h <;> try cases h
   exact splitAuthorityAndPathGo_no_hash [] _ _ _ hsp
 
-def formatOutboundRequest (method : String) (u : ParsedUrl) (headers : Array (String × String)) (body : ByteArray) :
-    Except String ByteArray := do
+def formatOutboundRequest (method : String) (u : ParsedUrl) (headers : Array (String × String)) (body : ByteArray) : Except String ByteArray := do
   if !isValidHttpToken method then throw "invalid outbound HTTP method"
-  if u.host.isEmpty || hasCtlOrCrlf u.host false || u.host.contains ' ' || u.port == 0 ||
-     !u.pathAndQuery.startsWith "/" || hasCtlOrCrlf u.pathAndQuery false || u.pathAndQuery.contains ' ' then
+  if u.host.isEmpty || hasCtlOrCrlf u.host false || u.host.contains ' ' || u.port == 0 || !u.pathAndQuery.startsWith "/" || hasCtlOrCrlf u.pathAndQuery false || u.pathAndQuery.contains ' ' then
     throw "invalid outbound HTTP URL fields"
   if headers.any fun (k, v) => !isValidHttpToken k || hasCtlOrCrlf v true then throw "invalid outbound HTTP header (CRLF/control chars)"
   let defaultPort := (u.isTls && u.port == 443) || (!u.isTls && u.port == 80)
@@ -276,29 +233,21 @@ def formatOutboundRequest (method : String) (u : ParsedUrl) (headers : Array (St
   let out := if defaultPort then out else pushNatAscii (out.push 58) u.port.toNat
   let out := pushStr (pushNatAscii (pushStr out "\r\nConnection: keep-alive\r\nContent-Length: ") body.size) "\r\n"
   let out := headers.foldl (init := out) fun acc (k, v) =>
-    if eqCI k "host" || eqCI k "content-length" || eqCI k "connection" || eqCI k "transfer-encoding" then acc
-    else pushStr (pushStr (pushStr (pushStr acc k) ": ") v) "\r\n"
+    if eqCI k "host" || eqCI k "content-length" || eqCI k "connection" || eqCI k "transfer-encoding" then acc else pushStr (pushStr (pushStr (pushStr acc k) ": ") v) "\r\n"
   return appendByteSlice (pushStr out "\r\n") body
 
-structure ParsedRespHead where
-  (status : Nat) (headers : Array (String × String)) (isChunked connClose : Bool) (contentLen : Option Nat)
+structure ParsedRespHead where (status : Nat) (headers : Array (String × String)) (isChunked connClose : Bool) (contentLen : Option Nat)
 private def parseStatusCodeRange (s : String) (lo hi : Nat) : Option Nat :=
   let hiCap := min hi s.utf8ByteSize
   if h3 : lo + 3 ≤ hiCap then
     let b0 := s.getUTF8Byte ⟨lo⟩ (show lo < s.utf8ByteSize by have := Nat.min_le_right hi s.utf8ByteSize; omega)
     let b1 := s.getUTF8Byte ⟨lo + 1⟩ (show lo + 1 < s.utf8ByteSize by have := Nat.min_le_right hi s.utf8ByteSize; omega)
     let b2 := s.getUTF8Byte ⟨lo + 2⟩ (show lo + 2 < s.utf8ByteSize by have := Nat.min_le_right hi s.utf8ByteSize; omega)
-    let okAfter := if h4 : lo + 3 < hiCap then
-      let b3 := s.getUTF8Byte ⟨lo + 3⟩ (Nat.lt_of_lt_of_le h4 (Nat.min_le_right _ _))
-      b3 == 32 || b3 == 9
-    else true
-    if okAfter && b0 >= 49 && b0 <= 57 && b1 >= 48 && b1 <= 57 && b2 >= 48 && b2 <= 57 then
-      some ((b0 - 48).toNat * 100 + (b1 - 48).toNat * 10 + (b2 - 48).toNat)
-    else none
+    let okAfter := if h4 : lo + 3 < hiCap then let b3 := s.getUTF8Byte ⟨lo + 3⟩ (Nat.lt_of_lt_of_le h4 (Nat.min_le_right _ _)); b3 == 32 || b3 == 9 else true
+    if okAfter && b0 >= 49 && b0 <= 57 && b1 >= 48 && b1 <= 57 && b2 >= 48 && b2 <= 57 then some ((b0 - 48).toNat * 100 + (b1 - 48).toNat * 10 + (b2 - 48).toNat) else none
   else none
 
-private def parseRespHdrScan (s : String) (pos status : Nat) (hdrs : Array (String × String))
-    (isChunked connClose : Bool) (contentLen? : Option Nat) : Except String ParsedRespHead :=
+private def parseRespHdrScan (s : String) (pos status : Nat) (hdrs : Array (String × String)) (isChunked connClose : Bool) (contentLen? : Option Nat) : Except String ParsedRespHead :=
   if hpos : pos < s.utf8ByteSize then
     match hsc : scanCrlfLineEnd s pos with
     | .error e => .error e
@@ -308,14 +257,11 @@ private def parseRespHdrScan (s : String) (pos status : Nat) (hdrs : Array (Stri
         | none => parseRespHdrScan s nextPos status hdrs isChunked connClose contentLen?
         | some cIdx =>
             let (vLo, vHi) := trimRangeBytes isOwsByte s (cIdx + 1) lineHi
-            let k := String.Pos.Raw.extract s ⟨pos⟩ ⟨cIdx⟩
-            let v := String.Pos.Raw.extract s ⟨vLo⟩ ⟨vHi⟩
+            let (k, v) := (String.Pos.Raw.extract s ⟨pos⟩ ⟨cIdx⟩, String.Pos.Raw.extract s ⟨vLo⟩ ⟨vHi⟩)
             if eqCIRange s pos cIdx "content-length" 0 14 then
               match parseStrictU64Range s vLo vHi (256 * 1024 * 1024) with
               | none => .error "invalid Content-Length in HTTP response"
-              | some cl =>
-                  if contentLen?.any (· != cl) then .error "conflicting Content-Length in HTTP response"
-                  else parseRespHdrScan s nextPos status (hdrs.push (k, v)) isChunked connClose (some cl)
+              | some cl => if contentLen?.any (· != cl) then .error "conflicting Content-Length in HTTP response" else parseRespHdrScan s nextPos status (hdrs.push (k, v)) isChunked connClose (some cl)
             else
               let ch := isChunked || (eqCIRange s pos cIdx "transfer-encoding" 0 17 && containsCIRange s vLo vHi "chunked")
               let cc := connClose || (eqCIRange s pos cIdx "connection" 0 10 && containsCIRange s vLo vHi "close")
@@ -326,16 +272,13 @@ termination_by s.utf8ByteSize - pos
 def parseHttpResponseHead (headBytes : ByteArray) : Except String ParsedRespHead :=
   match String.fromUTF8? headBytes with
   | none => .error "invalid UTF-8 in headers"
-  | some s =>
-      if s.utf8ByteSize == 0 then .error "empty HTTP response status line"
+  | some s => if s.utf8ByteSize == 0 then .error "empty HTTP response status line"
       else match scanCrlfLineEnd s 0 with
         | .error e => .error e
-        | .ok (lineHi, nextPos) =>
-            if lineHi < 5 || !s.startsWith "HTTP/" then .error "invalid HTTP status line"
+        | .ok (lineHi, nextPos) => if lineHi < 5 || !s.startsWith "HTTP/" then .error "invalid HTTP status line"
             else match findByteInRange s 0 lineHi 32 with
               | none => .error "invalid HTTP status line"
-              | some sp1 =>
-                  match parseStatusCodeRange s (sp1 + 1) lineHi with
+              | some sp1 => match parseStatusCodeRange s (sp1 + 1) lineHi with
                   | none => .error "invalid HTTP status code"
                   | some status => parseRespHdrScan s nextPos status (Array.mkEmpty 12) false false none
 @[inline] def liftE  {ε α : Type} (x : IO (Except ε α)) : ExceptT ε IO α := ExceptT.mk x

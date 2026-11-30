@@ -9,26 +9,19 @@ const NICE_MATCH: usize = 64;
 
 const CRC32_TABLES: [[u32; 256]; 8] = {
     let (mut t, mut i, mut s) = ([[0u32; 256]; 8], 0, 1);
-    while i < 256 {
-        let (mut c, mut k) = (i as u32, 0);
-        while k < 8 { c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg()); k += 1; }
-        t[0][i] = c; i += 1;
-    }
+    while i < 256 { let (mut c, mut k) = (i as u32, 0); while k < 8 { c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg()); k += 1; } t[0][i] = c; i += 1; }
     while s < 8 { let mut j = 0; while j < 256 { let p = t[s - 1][j]; t[s][j] = (p >> 8) ^ t[0][(p & 0xFF) as usize]; j += 1; } s += 1; }
     t
 };
-
 const LITLEN_LUT: [(u16, u8); 286] = {
     let (mut lut, mut sym) = ([(0u16, 0u8); 286], 0usize);
     while sym < 286 {
         let s = sym as u32;
-        let (code, bits) = if sym <= 143 { (0x30 + s, 8) } else if sym <= 255 { (0x190 + (s - 144), 9) }
-            else if sym <= 279 { (s - 256, 7) } else { (0xC0 + (s - 280), 8) };
+        let (code, bits) = if sym <= 143 { (0x30 + s, 8) } else if sym <= 255 { (0x190 + s - 144, 9) } else if sym <= 279 { (s - 256, 7) } else { (0xC0 + s - 280, 8) };
         lut[sym] = ((code.reverse_bits() >> (32 - bits)) as u16, bits); sym += 1;
     }
     lut
 };
-
 const LEN_LUT: [(u16, u8); 259] = {
     let (mut lut, mut idx, mut base) = ([(0u16, 0u8); 259], 0usize, 3usize);
     while idx < 28 {
@@ -39,17 +32,11 @@ const LEN_LUT: [(u16, u8); 259] = {
     }
     lut[258] = LITLEN_LUT[285]; lut
 };
-
 const DIST_INFO: [(u16, u8, u8); 30] = {
     let (mut info, mut i, mut base) = ([(0u16, 0u8, 0u8); 30], 0usize, 1u16);
-    while i < 30 {
-        let extra = if i < 4 { 0u8 } else { ((i - 2) / 2) as u8 };
-        info[i] = (base, ((i as u8).reverse_bits() >> 3) & 0x1F, extra);
-        base = base.wrapping_add(1u16 << extra); i += 1;
-    }
+    while i < 30 { let extra = if i < 4 { 0u8 } else { ((i - 2) / 2) as u8 }; info[i] = (base, ((i as u8).reverse_bits() >> 3) & 0x1F, extra); base = base.wrapping_add(1u16 << extra); i += 1; }
     info
 };
-
 const DIST_CODE_LUT: [u8; 512] = {
     let (mut lut, mut i, mut d, mut hi) = ([0u8; 512], 0usize, 0usize, 2usize);
     while d < 256 { while i + 1 < 16 && DIST_INFO[i + 1].0 <= (d + 1) as u16 { i += 1; } lut[d] = i as u8; d += 1; }
@@ -62,10 +49,8 @@ fn crc32(data: &[u8]) -> u32 {
     let (mut crc, mut chunks) = (!0u32, data.chunks_exact(8));
     for c in &mut chunks {
         let lo = (u32::from_le_bytes(c[..4].try_into().unwrap()) ^ crc).to_le_bytes();
-        crc = CRC32_TABLES[7][lo[0] as usize] ^ CRC32_TABLES[6][lo[1] as usize]
-            ^ CRC32_TABLES[5][lo[2] as usize] ^ CRC32_TABLES[4][lo[3] as usize]
-            ^ CRC32_TABLES[3][c[4] as usize] ^ CRC32_TABLES[2][c[5] as usize]
-            ^ CRC32_TABLES[1][c[6] as usize] ^ CRC32_TABLES[0][c[7] as usize];
+        crc = CRC32_TABLES[7][lo[0] as usize] ^ CRC32_TABLES[6][lo[1] as usize] ^ CRC32_TABLES[5][lo[2] as usize] ^ CRC32_TABLES[4][lo[3] as usize]
+            ^ CRC32_TABLES[3][c[4] as usize] ^ CRC32_TABLES[2][c[5] as usize] ^ CRC32_TABLES[1][c[6] as usize] ^ CRC32_TABLES[0][c[7] as usize];
     }
     for &b in chunks.remainder() { crc = (crc >> 8) ^ CRC32_TABLES[0][(crc as u8 ^ b) as usize]; }
     !crc
@@ -92,33 +77,24 @@ impl<'a> BitWriter<'a> {
         if diff != 0 { return l + (diff.trailing_zeros() >> 3) as usize; }
         l += 8;
     }
-    while l < max_l && a[l] == b[l] { l += 1; }
-    l
+    while l < max_l && a[l] == b[l] { l += 1; } l
 }
 
 struct GzipScratch { head: Box<[u32; WINDOW]>, prev: Box<[u32; WINDOW]>, out: Vec<u8>, base: u32 }
-
 impl GzipScratch {
-    fn new() -> Box<Self> {
-        let z = || vec![0u32; WINDOW].into_boxed_slice().try_into().unwrap();
-        Box::new(Self { head: z(), prev: z(), out: Vec::new(), base: 1 })
-    }
-
+    fn new() -> Box<Self> { let z = || vec![0u32; WINDOW].into_boxed_slice().try_into().unwrap(); Box::new(Self { head: z(), prev: z(), out: Vec::new(), base: 1 }) }
     /// Zero-dependency RFC 1952 gzip encoder using RFC 1951 LZ77 + fixed Huffman DEFLATE.
     fn compress_into(&mut self, input: &[u8]) {
         const MAX_EPOCH_INPUT: usize = (u32::MAX / 2) as usize;
         let n = input.len();
         let (base, after_base) = (n < MAX_EPOCH_INPUT).then(|| self.base.checked_add((n as u32).saturating_add(1))).flatten()
             .map_or_else(|| { self.head.fill(0); self.prev.fill(0); (1u32, if n >= MAX_EPOCH_INPUT { u32::MAX } else { 2 + n as u32 }) }, |nb| (self.base, nb));
-        self.base = after_base;
-        self.out.clear();
+        self.base = after_base; self.out.clear();
         let want_cap = n + (n >> 3) + 32;
         if self.out.capacity() < want_cap { self.out.reserve(want_cap); }
         self.out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
-
         let ((head, prev), mut bw) = ((&mut *self.head, &mut *self.prev), BitWriter { out: &mut self.out, buf: 0, cnt: 0 });
-        bw.write_bits(0b011, 3); // BFINAL=1, BTYPE=01 (fixed Huffman)
-
+        bw.write_bits(0b011, 3);
         let (hash_limit, mut i) = (n.min((u32::MAX - 1) as usize).saturating_sub(2), 0usize);
         while i < n {
             let (mut best_len, mut best_dist) = (2usize, 0usize);
@@ -143,13 +119,10 @@ impl GzipScratch {
             if best_len >= 3 {
                 let ((lcode, lbits), d) = (LEN_LUT[best_len], best_dist - 1);
                 let (dbase, rev5, dbits) = DIST_INFO[DIST_CODE_LUT[if d < 256 { d } else { 256 + (d >> 7) }] as usize];
-                let dcode = (rev5 as u32) | (((best_dist as u32) - (dbase as u32)) << 5);
-                bw.write_bits((lcode as u32) | (dcode << lbits), lbits + 5 + dbits);
+                bw.write_bits((lcode as u32) | (((rev5 as u32) | (((best_dist as u32) - (dbase as u32)) << 5)) << lbits), lbits + 5 + dbits);
                 let ins_end = (i + best_len).min(hash_limit);
                 let ins_start = if best_len <= MAX_INSERT_LEN { i + 1 } else { ins_end.saturating_sub(2).max(i + 1) };
-                for j in ins_start..ins_end {
-                    let hj = hash3(load3(input, j)); prev[j & (WINDOW - 1)] = head[hj]; head[hj] = base + j as u32;
-                }
+                for j in ins_start..ins_end { let hj = hash3(load3(input, j)); prev[j & (WINDOW - 1)] = head[hj]; head[hj] = base + j as u32; }
                 i += best_len;
             } else { let (code, bits) = LITLEN_LUT[input[i] as usize]; bw.write_bits(code as u32, bits); i += 1; }
         }
@@ -161,7 +134,6 @@ impl GzipScratch {
 }
 
 thread_local! { static SCRATCH: RefCell<Option<Box<GzipScratch>>> = const { RefCell::new(None) }; }
-
 fn gzip_compress<R>(input: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     SCRATCH.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -173,9 +145,7 @@ fn gzip_compress<R>(input: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     })
 }
 
-ffi_export! {
-    qed_server_gzip_compress(data_obj: *mut LeanObj) => qed_lean_io_mk_ok(gzip_compress(ba_slice(data_obj), |gz| mk_ba(gz)));
-}
+ffi_export! { qed_server_gzip_compress(data_obj: *mut LeanObj) => qed_lean_io_mk_ok(gzip_compress(ba_slice(data_obj), mk_ba)); }
 
 #[cfg(test)]
 mod tests {
@@ -189,9 +159,7 @@ mod tests {
         let out = child.wait_with_output().expect("wait gzip -dc"); w.join().unwrap();
         assert!(out.status.success(), "gzip -dc failed: {}", String::from_utf8_lossy(&out.stderr)); out.stdout
     }
-    fn mk_repetitive_40k(rows: u32, m: u32) -> Vec<u8> {
-        (0..rows).flat_map(|i| format!("<div class=\"row\" data-id=\"{i}\">item-{}-payload</div>\n", i % m).into_bytes()).collect()
-    }
+    fn mk_repetitive_40k(rows: u32, m: u32) -> Vec<u8> { (0..rows).flat_map(|i| format!("<div class=\"row\" data-id=\"{i}\">item-{}-payload</div>\n", i % m).into_bytes()).collect() }
 
     #[test]
     fn crc32_vectors_and_alignments() {
@@ -200,34 +168,28 @@ mod tests {
         let buf: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37).wrapping_add(13)).collect();
         for s in 0..8 { for l in 0..=33 { assert_eq!(crc32(&buf[s..s + l]), crc_ref(&buf[s..s + l]), "s={s}, l={l}"); } }
     }
-
     #[test]
     fn gzip_roundtrip_table() {
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         let rnd16k: Vec<u8> = (0..16384).map(|_| { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng >> 24) as u8 }).collect();
-        let html = mk_repetitive_40k(700, 53);
         let json: Vec<u8> = format!("{{\"items\":[{}]}}", (0..400).map(|i| format!("{{\"id\":{i},\"title\":\"Book #{}\",\"stock\":{},\"active\":true}}", i % 29, i % 100)).collect::<Vec<_>>().join(",")).into_bytes();
-        let text = b"hello-qed-gzip-runtime!".repeat(360);
         for (name, input, max_ratio_pct) in [
             ("empty", Vec::new(), 1000), ("1B", vec![b'z'], 5000), ("3B", b"abc".to_vec(), 2000), ("258B_max_match", vec![b'A'; 258], 20),
-            ("40KiB_html", html, 25), ("24KiB_json", json, 30), ("16KiB_random", rnd16k, 120), ("8KiB_repetitive", text, 10),
+            ("40KiB_html", mk_repetitive_40k(700, 53), 25), ("24KiB_json", json, 30), ("16KiB_random", rnd16k, 120), ("8KiB_repetitive", b"hello-qed-gzip-runtime!".repeat(360), 10),
         ] {
             let gz = gzip_compress(&input, |b| b.to_vec());
             assert_eq!(gunzip(&gz), input, "case `{name}` roundtrip");
             if !input.is_empty() { assert!(gz.len() * 100 <= input.len() * max_ratio_pct, "case `{name}` ratio {}B / {}B", gz.len(), input.len()); }
         }
     }
-
     #[test]
     fn gzip_base_epoch_wrap_equivalence() {
         let (payload, mut fresh, mut dirty) = (mk_repetitive_40k(750, 41), GzipScratch::new(), GzipScratch::new());
-        fresh.compress_into(&payload);
-        dirty.compress_into(&b"seed-different-data-for-hash-tables-1234567890".repeat(900));
+        fresh.compress_into(&payload); dirty.compress_into(&b"seed-different-data-for-hash-tables-1234567890".repeat(900));
         dirty.base = u32::MAX - 10; dirty.compress_into(&payload);
         assert_eq!(dirty.out, fresh.out, "epoch wrap must match fresh scratch byte-for-byte");
         let small = b"{\"status\":\"ok\",\"items\":[1,2,3,4,5,1,2,3,4,5]}";
-        fresh.compress_into(small);
-        dirty.base = u32::MAX - (small.len() as u32 + 1); dirty.compress_into(small);
+        fresh.compress_into(small); dirty.base = u32::MAX - (small.len() as u32 + 1); dirty.compress_into(small);
         assert_eq!((&dirty.out, dirty.base), (&fresh.out, u32::MAX));
         dirty.compress_into(small); assert_eq!(dirty.out, fresh.out);
     }

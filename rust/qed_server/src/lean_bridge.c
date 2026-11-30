@@ -23,7 +23,6 @@ lean_object *qed_lean_io_mk_err(const char *msg) { return lean_io_result_mk_erro
 lean_object *qed_lean_io_ok_val(lean_object *r) { return lean_io_result_is_ok(r) ? lean_io_result_get_value(r) : NULL; }
 lean_object *qed_lean_mk_ctor_1(unsigned tag, lean_object *a) { lean_object *o = lean_alloc_ctor(tag, 1, 0); lean_ctor_set(o, 0, a); return o; }
 lean_object *qed_lean_mk_prod(lean_object *a, lean_object *b) { lean_object *o = lean_alloc_ctor(0, 2, 0); lean_ctor_set(o, 0, a); lean_ctor_set(o, 1, b); return o; }
-
 lean_object *qed_lean_mk_ba(const uint8_t *data, size_t len) {
     if (len == 0) return qed_get_empty(0);
     lean_object *ba = lean_alloc_sarray(1, len, len);
@@ -33,7 +32,6 @@ lean_object *qed_lean_mk_ba(const uint8_t *data, size_t len) {
 lean_object *qed_lean_alloc_ba_uninit(size_t cap) { return lean_alloc_sarray(1, 0, cap); }
 uint8_t *qed_lean_ba_slice(lean_object *ba, size_t *len) { *len = lean_sarray_size(ba); return lean_sarray_cptr(ba); }
 void qed_lean_ba_set_size(lean_object *ba, size_t sz) { lean_sarray_set_size(ba, sz); }
-
 /* Caller (`mk_str(&str)` in Rust) guarantees valid UTF-8. Fast-path unchecked when NUL-free. */
 lean_object *qed_lean_mk_str_bytes(const uint8_t *data, size_t len) {
     if (len == 0) return qed_get_empty(1);
@@ -41,7 +39,6 @@ lean_object *qed_lean_mk_str_bytes(const uint8_t *data, size_t len) {
                                         : lean_mk_string_from_bytes((const char *)data, len);
 }
 const uint8_t *qed_lean_str_slice(lean_object *s, size_t *len) { size_t n = lean_string_size(s); *len = n ? n - 1 : 0; return (const uint8_t *)lean_string_cstr(s); }
-
 lean_object *qed_lean_array_with_cap(size_t cap) { return lean_alloc_array(0, cap); }
 size_t qed_lean_array_size(lean_object *a) { return lean_array_size(a); }
 lean_object *qed_lean_array_get_core(lean_object *a, size_t i) { return lean_array_get_core(a, i); }

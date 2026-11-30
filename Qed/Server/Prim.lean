@@ -54,10 +54,9 @@ def randomHex (numBytes : UInt32) : IO String := Qed.Proto.encodeHex <$> randomB
 @[extern "qed_server_tcp_close_listener"]   opaque tcpCloseListener   (listenerId : UInt64) : IO Unit
 @[extern "qed_server_ws_broadcast"]         opaque wsBroadcast        (topicKey : @& String) (payload : @& ByteArray) : IO Unit
 
-/-- Decision returned by Lean's verified HTTP/1.1 head handler to the Rust socket loop (all fields object-typed). -/
 inductive HttpHeadAction (Req Ctx : Type) where
-  | doneClose      (respWire : ByteArray)
-  | doneKeepAlive  (respWire : ByteArray)
+  | doneClose      (respHead : ByteArray) (respBody : ByteArray := ByteArray.empty) (bodyConsumed : Nat := 0)
+  | doneKeepAlive  (respHead : ByteArray) (respBody : ByteArray := ByteArray.empty) (bodyConsumed : Nat := 0)
   | needBodyClose  (contentLen : Nat) (req : Req)
   | needBodyKeep   (contentLen : Nat) (req : Req)
   | wsUpgrade      (respWire : ByteArray) (wsCtx : Ctx)
@@ -66,23 +65,25 @@ inductive HttpHeadAction (Req Ctx : Type) where
   | deferHead
 
 inductive WsSubOp where
-  | addSub    (subId : Nat) (topic channel : String) (params : ByteArray)
-  | removeSub (subId : Nat)
+  | addSub (subId : Nat) (topic channel : String) (params : ByteArray) (projected : Nat := 1) | removeSub (subId : Nat)
 
 structure WsStepOut (Frag : Type) where
-  consumed  : Nat
-  outWire   : ByteArray
-  closeFlag : Nat
-  fragState : Frag
-  subOps    : Array WsSubOp
+  (consumed : Nat) (outWire : ByteArray) (closeFlag : Nat) (fragState : Frag) (subOps : Array WsSubOp)
 
-@[extern "qed_server_run"]
-opaque serveNative {Req Ctx Frag : Type}
+@[extern "qed_server_run"] opaque serveNativeCore {Req Ctx Frag : Type}
     (host : @& String) (port : UInt16) (numWorkers : UInt32) (initFrag : Frag)
-    (onHead : ByteArray → String → Nat → IO (HttpHeadAction Req Ctx))
-    (onBody : Req → ByteArray → String → IO ByteArray)
-    (onWsBytes : Ctx → ByteArray → Frag → Array (Nat × String × ByteArray) → IO (WsStepOut Frag))
+    (onHead : ByteArray → ByteArray → String → Nat → IO (HttpHeadAction Req Ctx))
+    (onBody : Req → ByteArray → String → IO (ByteArray × ByteArray))
+    (onWsBytes : Ctx → ByteArray → Frag → Array (Nat × String × ByteArray) → Nat → IO (WsStepOut Frag))
     (onWsLeave : Ctx → String → ByteArray → IO Unit)
     (onWsProject : Option (Ctx → String → ByteArray → ByteArray → Option (Option ByteArray))) : IO UInt32
+
+def serveNative {Req Ctx Frag : Type} (host : String) (port : UInt16) (numWorkers : UInt32) (initFrag : Frag)
+    (onHead : ByteArray → String → Nat → IO (HttpHeadAction Req Ctx)) (onBody : Req → ByteArray → String → IO ByteArray)
+    (onWsBytes : Ctx → ByteArray → Frag → Array (Nat × String × ByteArray) → IO (WsStepOut Frag))
+    (onWsLeave : Ctx → String → ByteArray → IO Unit)
+    (onWsProject : Option (Ctx → String → ByteArray → ByteArray → Option (Option ByteArray))) : IO UInt32 :=
+  serveNativeCore host port numWorkers initFrag (fun h _ ip inl => onHead h ip inl)
+    (fun r b ip => return (← onBody r b ip, ByteArray.empty)) (fun ctx rx frag subs _ => onWsBytes ctx rx frag subs) onWsLeave onWsProject
 
 end Qed.Server.Prim

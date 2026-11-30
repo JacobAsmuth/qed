@@ -381,6 +381,9 @@ inductive SqlExpr where
   | ftsMatch (lang : SqlIdent) (cols : List SqlIdent) (query : SqlExpr)
   | ftsRank (lang : SqlIdent) (cols : List SqlIdent) (query : SqlExpr)
   | existsSubquery (subTable alias : SqlIdent) (pred : SqlExpr)
+  | rlsFnCall0 (fnName : SqlIdent) (fallback : SqlExpr)
+  | rlsFnCall (fnName : SqlIdent) (args : SqlExpr) (fallback : SqlExpr)
+  | rlsArgPair (head tail : SqlExpr)
   | groupAgg (op : SqlGroupAggOp) (col? : Option SqlIdent)
   | aggExpr (kind : SqlAggKind) (col? : Option SqlIdent)
   | aggFiltered (kind : SqlAggKind) (col? : Option SqlIdent) (filter : SqlExpr)
@@ -407,6 +410,9 @@ def SqlExpr.eraseVals : SqlExpr → SqlExpr
   | .fn2 op l r => .fn2 op l.eraseVals r.eraseVals
   | .ftsMatch lang cs q => .ftsMatch lang cs q.eraseVals | .ftsRank lang cs q => .ftsRank lang cs q.eraseVals
   | .existsSubquery st al p => .existsSubquery st al p.eraseVals
+  | .rlsFnCall0 fn fb => .rlsFnCall0 fn fb.eraseVals
+  | .rlsFnCall fn a fb => .rlsFnCall fn a.eraseVals fb.eraseVals
+  | .rlsArgPair l r => .rlsArgPair l.eraseVals r.eraseVals
   | .groupAgg op c? => .groupAgg op c?
   | .aggExpr k c? => .aggExpr k c?
   | .aggFiltered k c? f => .aggFiltered k c? f.eraseVals
@@ -414,9 +420,9 @@ def SqlExpr.eraseVals : SqlExpr → SqlExpr
 
 def SqlExpr.usesTrgm : SqlExpr → Bool
   | .fn2 .trgmSim _ _ => true
-  | .binOp _ l r | .like l r | .ilike l r | .startsWith l r | .contains l r | .fn2 _ l r => l.usesTrgm || r.usesTrgm
+  | .binOp _ l r | .like l r | .ilike l r | .startsWith l r | .contains l r | .fn2 _ l r | .rlsFnCall _ l r | .rlsArgPair l r => l.usesTrgm || r.usesTrgm
   | .not e | .isNull e | .isNotNull e | .strLen e | .lower e | .upper e
-  | .inList e _ | .fn1 _ e | .ftsMatch _ _ e | .ftsRank _ _ e | .existsSubquery _ _ e | .aggFiltered _ _ e => e.usesTrgm
+  | .inList e _ | .fn1 _ e | .ftsMatch _ _ e | .ftsRank _ _ e | .existsSubquery _ _ e | .rlsFnCall0 _ e | .aggFiltered _ _ e => e.usesTrgm
   | _ => false
 
 structure SqlOrderSpec where (expr : SqlExpr) (dir : SqlOrderDir := .asc) (nulls : SqlNullsOrder := .default) deriving Inhabited
@@ -515,6 +521,9 @@ def SqlExpr.compileQual (pfx : String) (e : SqlExpr) (params : Array SqlVal) : S
       wrap1 ("ts_rank(to_tsvector('" ++ lang.raw ++ "', " ++ renderFtsDoc pfx cs ++ "), websearch_to_tsquery('" ++ lang.raw ++ "', ") "))" (q.compileQual pfx params)
   | .existsSubquery st al pred =>
       wrap1 ("EXISTS (SELECT 1 FROM " ++ st.quoteIdent ++ " AS " ++ al.quoteIdent ++ " WHERE ") ")" (pred.compileQual "" params)
+  | .rlsFnCall0 fn _ => (fn.quoteIdent ++ "()", params)
+  | .rlsFnCall fn args _ => wrap1 (fn.quoteIdent ++ "(") ")" (args.compileQual pfx params)
+  | .rlsArgPair l r => wrap2 "" ", " "" (l.compileQual pfx) (r.compileQual pfx) params
   | .groupAgg op c? => (op.render c?, params) | .aggExpr k c? => (k.renderBase c?, params)
   | .aggFiltered k c? f => wrap1 (k.renderBase c? ++ " FILTER (WHERE ") ")" (f.compileQual pfx params)
   | .aggString c sep => ("STRING_AGG(" ++ c.quoteIdent ++ ", " ++ placeholder (params.size + 1) ++ ")", params.push sep)
@@ -535,6 +544,9 @@ private theorem SqlExpr.compileQual_eraseVals (e : SqlExpr) :
       | nil => exact ⟨rfl, hsz⟩
       | cons v vs' => exact wrap2_eq rfl (ihl pfx p₁ p₂ hsz) (compileJoinWith_eraseVals ", " compileInParamItem (fun _ => .null) (fun _ _ _ _ h => ⟨by simp [h], by simp [h]⟩) 0 (v :: vs'))
   | existsSubquery _ _ _ ih => intro _ p₁ p₂ hsz; exact wrap1_eq (ih "" p₁ p₂ hsz)
+  | rlsFnCall0 _ _ _ => intro _ _ _ hsz; exact ⟨rfl, hsz⟩
+  | rlsFnCall _ _ _ iha _ => intro pfx p₁ p₂ hsz; exact wrap1_eq (iha pfx p₁ p₂ hsz)
+  | rlsArgPair _ _ ihl ihr => intro pfx p₁ p₂ hsz; exact wrap2_eq rfl (ihl pfx p₁ p₂ hsz) (ihr pfx)
 
 theorem SqlExpr.compileQual_sameShape (pfx : String) {e₁ e₂ : SqlExpr} (hsh : e₁.sameShape e₂) :
     ∀ (p₁ p₂ : Array SqlVal), p₁.size = p₂.size →
@@ -576,6 +588,9 @@ private theorem SqlExpr.compileQual_no_semicolon_aux (e : SqlExpr) :
       | cons v vs' => exact wrap2_no_semi NoSemi.lit (ihl pfx hpfx p) NoSemi.lit (compileJoinWith_no_semicolon ", " NoSemi.lit compileInParamItem (fun _ _ q => placeholder_no_semicolon (q.size + 1)) 0 (v :: vs') _) NoSemi.lit
   | existsSubquery st al _ ih =>
       intro _ _ p; exact wrap1_no_semi (NoSemi.lApp st.quoteIdent_no_semicolon |>.appL |>.app al.quoteIdent_no_semicolon |>.appL) (ih "" NoSemi.empty p) NoSemi.lit
+  | rlsFnCall0 fn _ _ => intro _ _ _; exact NoSemi.appL fn.quoteIdent_no_semicolon
+  | rlsFnCall fn _ _ iha _ => intro pfx hpfx p; exact wrap1_no_semi (NoSemi.appL fn.quoteIdent_no_semicolon) (iha pfx hpfx p) NoSemi.lit
+  | rlsArgPair _ _ ihl ihr => intro pfx hpfx p; exact wrap2_no_semi NoSemi.empty (ihl pfx hpfx p) NoSemi.lit (ihr pfx hpfx _) NoSemi.empty
 
 theorem SqlExpr.compileQual_no_semicolon (pfx : String) (hpfx : ∀ c ∈ pfx.toList, c ≠ ';') (e : SqlExpr) :
     ∀ (params : Array SqlVal), ∀ c ∈ (e.compileQual pfx params).1.toList, c ≠ ';' := SqlExpr.compileQual_no_semicolon_aux e pfx hpfx
@@ -1290,8 +1305,37 @@ def TableSchema.renderPostgresChecks (t : TableSchema) : List String :=
     let cn := t.chkName i
     let body := s!"BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = '{escapeSqlLit cn}' AND conrelid = '{escapeSqlLit t.name.quoteIdent}'::regclass) THEN ALTER TABLE {t.name.quoteIdent} ADD CONSTRAINT {quotePgIdent cn} CHECK ({chk}) NOT VALID; END IF; END"
     let tag := mkDollarTag "qed_chk" body; s!"DO {tag} {body} {tag}"
+/-- Locked-down PostgreSQL `SECURITY DEFINER` helper compiled from a cross-table `database fn` in two-role mode. -/
+structure RlsFnSchema where
+  (name sqlName : String) (paramTypes : List SqlColType := []) (bodySql : String)
+deriving Inhabited, DecidableEq
+
+def RlsFnSchema.paramSig (f : RlsFnSchema) : String := ", ".intercalate (f.paramTypes.map SqlColType.render)
+
+def RlsFnSchema.renderCreateSql (f : RlsFnSchema) (grantToRole? : Option String := none) : List String :=
+  let fnId := quotePgIdent f.sqlName; let sig := f.paramSig
+  let body := s!"SELECT COALESCE(({f.bodySql}), FALSE)"
+  let tag := mkDollarTag "qed_fn" body
+  let createStmt := s!"CREATE OR REPLACE FUNCTION {fnId}({sig}) RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS {tag} {body} {tag}"
+  let revokeStmt := s!"REVOKE ALL ON FUNCTION {fnId}({sig}) FROM PUBLIC"
+  let grantStmts := match grantToRole? with
+    | some role => if isSafeSqlIdent role then [s!"GRANT EXECUTE ON FUNCTION {fnId}({sig}) TO {quotePgIdent role}"] else []
+    | none => []
+  createStmt :: revokeStmt :: grantStmts
+
+def RlsFnSchema.renderDropSql (f : RlsFnSchema) : String :=
+  s!"DROP FUNCTION IF EXISTS {quotePgIdent f.sqlName}({f.paramSig})"
+
+theorem rlsFnSchema_renderCreateSql_locked_down (f : RlsFnSchema) (grantToRole? : Option String) :
+    let body := s!"SELECT COALESCE(({f.bodySql}), FALSE)"
+    let tag := mkDollarTag "qed_fn" body
+    ∃ rest, f.renderCreateSql grantToRole? =
+      s!"CREATE OR REPLACE FUNCTION {quotePgIdent f.sqlName}({f.paramSig}) RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS {tag} {body} {tag}" ::
+      s!"REVOKE ALL ON FUNCTION {quotePgIdent f.sqlName}({f.paramSig}) FROM PUBLIC" :: rest :=
+  ⟨_, rfl⟩
+
 def TableSchema.hasAnyRls (t : TableSchema) : Bool := t.rlsRead?.isSome || t.rlsInsert?.isSome || t.rlsUpdate?.isSome || t.rlsDelete?.isSome || t.rlsUpdateTrigger?.isSome
-def TableSchema.renderPostgresRlsSync (t : TableSchema) (extraDropPolicies : List String := []) : List String :=
+def TableSchema.renderPostgresRlsSync (t : TableSchema) (extraDropPolicies : List String := []) (forceRls : Bool := true) : List String :=
   let tbl := t.name.quoteIdent; let dropPol (pn : String) : String := s!"DROP POLICY IF EXISTS {quotePgIdent pn} ON {tbl}"
   let pols := extraDropPolicies.map dropPol ++
     [("read", "SELECT", "USING", t.rlsRead?), ("insert", "INSERT", "WITH CHECK", t.rlsInsert?),
@@ -1306,13 +1350,21 @@ def TableSchema.renderPostgresRlsSync (t : TableSchema) (extraDropPolicies : Lis
         let tag := mkDollarTag "qed_rls_upd" fnBody
         [s!"CREATE OR REPLACE FUNCTION {fn}() RETURNS TRIGGER LANGUAGE plpgsql AS {tag} {fnBody} {tag}", s!"DROP TRIGGER IF EXISTS {trg} ON {tbl}", s!"CREATE TRIGGER {trg} BEFORE UPDATE ON {tbl} FOR EACH ROW EXECUTE FUNCTION {fn}()"]
     | none => [s!"DROP TRIGGER IF EXISTS {trg} ON {tbl}", s!"DROP FUNCTION IF EXISTS {fn}()"]
-  if t.hasAnyRls then (s!"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY") :: (s!"ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY") :: (pols ++ trgStmts)
+  if t.hasAnyRls then
+    let forceStmt := if forceRls then s!"ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY" else s!"ALTER TABLE {tbl} NO FORCE ROW LEVEL SECURITY"
+    (s!"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY") :: forceStmt :: (pols ++ trgStmts)
   else pols ++ trgStmts ++ [s!"ALTER TABLE {tbl} NO FORCE ROW LEVEL SECURITY", s!"ALTER TABLE {tbl} DISABLE ROW LEVEL SECURITY"]
-def TableSchema.renderPostgresRls (t : TableSchema) : List String := if t.hasAnyRls then t.renderPostgresRlsSync [] else []
+def TableSchema.renderPostgresRls (t : TableSchema) (forceRls : Bool := true) : List String := if t.hasAnyRls then t.renderPostgresRlsSync [] forceRls else []
 def renderDatabaseExtensionsDdl (exts : List String) : String := joinSqlStmts (exts.filterMap fun e => if isSafeExtName e then some ("CREATE EXTENSION IF NOT EXISTS " ++ quotePgIdent e) else none)
 def renderDatabaseDdl (tables : List TableSchema) : String := joinSqlStmts (tables.flatMap (·.renderDdlStatements))
 def renderDatabaseCheckDdl (tables : List TableSchema) : String := joinSqlStmts (tables.flatMap (·.renderPostgresChecks))
-def renderDatabaseRlsDdl (tables : List TableSchema) : String := joinSqlStmts (tables.flatMap (·.renderPostgresRls))
+def renderDatabaseRlsDdl (tables : List TableSchema) (rlsFns : List RlsFnSchema := []) (forceRls : Bool := true) (grantToRole? : Option String := none) : String :=
+  let fnStmts := rlsFns.flatMap (·.renderCreateSql grantToRole?)
+  let tblStmts := tables.flatMap (·.renderPostgresRls forceRls)
+  let grantTbls := match grantToRole? with
+    | some role => if isSafeSqlIdent role then tables.map fun t => s!"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {t.name.quoteIdent} TO {quotePgIdent role}" else []
+    | none => []
+  joinSqlStmts (fnStmts ++ tblStmts ++ grantTbls)
 
 /-! ## Pure Verified Schema Diffing & Safe Additive Migrations (`MigrationStep`) -/
 
@@ -1374,10 +1426,33 @@ deriving Inhabited, DecidableEq
 structure DbConfig where
   (name : String) (endpoint : DbEndpoint) (devFallback? : Option DbEndpoint := none) (envEndpoints? : Option (Qed.Cloud.EnvMap DbEndpoint) := none)
   (isManaged : Bool := false) (tables : List TableSchema := []) (backfills : List SqlQuery := []) (isDynamicExternal : Bool := false) (extensions : List String := [])
+  (migrationEndpoint? : Option DbEndpoint := none) (migrationEnvEndpoints? : Option (Qed.Cloud.EnvMap DbEndpoint) := none)
+  (rlsFns : List RlsFnSchema := [])
 deriving Inhabited
 
 def DbConfig.endpointForEnv (cfg : DbConfig) (env : Qed.Cloud.DeployEnv) : DbEndpoint :=
   match cfg.envEndpoints? with | some em => em.get env | none => match env with | .dev => cfg.devFallback?.getD cfg.endpoint | _ => cfg.endpoint
+
+def DbConfig.usesTwoRoleRls (cfg : DbConfig) : Bool :=
+  cfg.migrationEndpoint?.isSome || cfg.migrationEnvEndpoints?.isSome
+
+def DbConfig.migrationEndpointForEnv (cfg : DbConfig) (env : Qed.Cloud.DeployEnv) : Option DbEndpoint :=
+  match cfg.migrationEnvEndpoints? with
+  | some em => some (em.get env)
+  | none => cfg.migrationEndpoint?.map fun mep =>
+      if env == .dev then
+        match cfg.endpointForEnv .dev with
+        | .localPostgres nm => .localPostgres nm
+        | _ => mep
+      else mep
+
+theorem tableSchema_renderPostgresRls_singleRole_forces (t : TableSchema) (hRls : t.hasAnyRls = true) :
+    ∃ rest, t.renderPostgresRls true =
+      s!"ALTER TABLE {t.name.quoteIdent} ENABLE ROW LEVEL SECURITY" ::
+      s!"ALTER TABLE {t.name.quoteIdent} FORCE ROW LEVEL SECURITY" :: rest := by
+  unfold TableSchema.renderPostgresRls TableSchema.renderPostgresRlsSync
+  simp only [hRls, ↓reduceIte]
+  exact ⟨_, rfl⟩
 
 structure TableMetaInfo where
   (name : String) (metaColNames policies : List String) (hasReadPolicy hasInsertPolicy hasUpdatePolicy hasDeletePolicy hasWritePolicy : Bool)

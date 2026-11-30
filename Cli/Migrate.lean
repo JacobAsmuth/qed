@@ -17,7 +17,7 @@ structure MigrateCliOpts where
   retries       : Nat := 3
   baselinePath  : String := "qed_schema.json"
   renames       : List RenameSpec := []
-  (url? fromUrl? toUrl? emitSql? applyFile? dbName? mod? deployName? : Option String := none)
+  (url? fromUrl? toUrl? emitSql? applyFile? dbName? mod? deployName? runtimeRole? : Option String := none)
 deriving Inhabited
 
 private def parseNatFlag (name v : String) : Except String Nat :=
@@ -48,6 +48,7 @@ def parseMigrateOpts (args : List String) : Except String MigrateCliOpts :=
       .valOk ["--db"] (fun o v => { o with dbName? := some v }),
       .valOk ["--mod"] (fun o v => { o with mod? := some v }),
       .valOk ["--deploy"] (fun o v => { o with deployName? := some v }),
+      .valOk ["--runtime-role"] (fun o v => { o with runtimeRole? := some v }),
       .valOk ["--baseline"] (fun o v => { o with baselinePath := v }),
       .val ["--rename"] (fun o v => (parseRenameSpec v).map fun r => { o with renames := o.renames ++ [r] }),
       .val ["--lock-timeout"] (fun o v => (parseNatFlag "--lock-timeout" v).map fun n => { o with lockTimeoutMs := n }),
@@ -121,6 +122,7 @@ private def migrateUsage : String :=
   "Options:\n" ++
   "  --env <env>               dev | preview | staging | prod (shorthand: --dev; auto-uses dev locally if no prod URL set)\n" ++
   "  --url <pg-url>            Explicit PostgreSQL connection URL\n" ++
+  "  --runtime-role <role>     Runtime PostgreSQL role for two-role `migration_url` grants\n" ++
   "  --db <name>               Target a specific `database` block\n" ++
   "  --mod <module>            Root Lean module (default: auto-detected)\n" ++
   "  --deploy <name>           Select a `deploy` block when multiple exist\n" ++
@@ -228,6 +230,7 @@ private def mergeWriteBaselineFile (path : FilePath) (rootMod : String) (updated
       return okDropped
 
 private def resolveTargetUrl (opts : MigrateCliOpts) (snap : DbSchemaSnap) : ExceptT String IO (String × String × Bool) := do
+  let cfg := snap.toDbConfig
   match opts.url? with
   | some u =>
       let t := u.cliTrim
@@ -236,7 +239,7 @@ private def resolveTargetUrl (opts : MigrateCliOpts) (snap : DbSchemaSnap) : Exc
       return ("url", t, false)
   | none =>
       if opts.envExplicit then
-        match ← liftIO (Qed.Server.Native.resolveDbConfigCore (some opts.envStr) false snap.toDbConfig) with
+        match ← liftIO (Qed.Server.Native.resolveDbMigrationConfigCore (some opts.envStr) false cfg) with
         | .ok tr => return (opts.envStr, tr.url, tr.ssrfGuard)
         | .error e => throw e.message
       else
@@ -244,20 +247,30 @@ private def resolveTargetUrl (opts : MigrateCliOpts) (snap : DbSchemaSnap) : Exc
           let t := s.cliTrim.toLower; if t.isEmpty then none else some t
         match envVar? with
         | some ev =>
-            match ← liftIO (Qed.Server.Native.resolveDbConfigCore (some ev) false snap.toDbConfig) with
+            match ← liftIO (Qed.Server.Native.resolveDbMigrationConfigCore (some ev) false cfg) with
             | .ok tr => return (ev, tr.url, tr.ssrfGuard)
             | .error e => throw e.message
         | none =>
-            match ← liftIO (Qed.Server.Native.resolveDbConfigCore (some "prod") false snap.toDbConfig) with
+            match ← liftIO (Qed.Server.Native.resolveDbMigrationConfigCore (some "prod") false cfg) with
             | .ok tr => return ("prod", tr.url, tr.ssrfGuard)
             | .error prodErr =>
                 if snap.devFallback?.isSome || snap.envEndpoints?.isSome then
-                  match ← liftIO (Qed.Server.Native.resolveDbConfigCore (some "dev") false snap.toDbConfig) with
+                  match ← liftIO (Qed.Server.Native.resolveDbMigrationConfigCore (some "dev") false cfg) with
                   | .ok tr =>
                       liftIO (IO.println s!"  info: `{snap.name}` defaulting to --env dev (local Postgres); pass --env prod or --url <url> for production")
                       return ("dev", tr.url, tr.ssrfGuard)
                   | .error _ => throw prodErr.message
                 else throw prodErr.message
+
+private def resolveRuntimeRole? (opts : MigrateCliOpts) (effEnv : String) (snap : DbSchemaSnap) : IO (Option String) := do
+  if !snap.usesTwoRoleRls then return none
+  if let some r := opts.runtimeRole? then return some r
+  let ev? := if effEnv == "url" || effEnv == "baseline" then none else some effEnv
+  match ← Qed.Server.Native.resolveDbConfigCore ev? false snap.toDbConfig with
+  | .ok tr => match Qed.Server.Db.PgWire.parsePgUrl tr.url with
+      | .ok p => return if p.user.isEmpty then none else some p.user
+      | .error _ => return none
+  | .error _ => return none
 
 private def checkRenamesMatchAnyDb (dbs : List DbSchemaSnap) (renames : List RenameSpec) : Except String Unit :=
   renames.forM fun r => do
@@ -312,7 +325,7 @@ private def checkRenamesMatchAnyDb (dbs : List DbSchemaSnap) (renames : List Ren
     let execOpts : ExecOpts := {
       mode := opts.mode, lockTimeoutMs := opts.lockTimeoutMs, stmtTimeoutMs := opts.stmtTimeoutMs,
       batchSize := opts.batchSize, retries := opts.retries, allowDestructive := opts.allowDestructive,
-      log := IO.println }
+      runtimeRole? := opts.runtimeRole?, log := IO.println }
     let rep ← liftE (copyDatabase fromRaw toRaw targetDb opts.renames execOpts opts.force)
     if rep.skipped then
       liftIO (IO.println (green s!"✓ `{targetDb.name}` already migrated on target DB (no-op)"))
@@ -393,10 +406,11 @@ private def checkRenamesMatchAnyDb (dbs : List DbSchemaSnap) (renames : List Ren
           else
             liftIO (IO.println (plan.formatReport opts.mode))
             liftIO (step s!"applying {plan.ops.length} step(s) to `{db.name}` ({redactPgUrl url}, {opts.mode.toString} mode)")
+            let runtimeRole? ← liftIO (resolveRuntimeRole? opts effEnv db)
             let execOpts : ExecOpts := {
               mode := opts.mode, lockTimeoutMs := opts.lockTimeoutMs, stmtTimeoutMs := opts.stmtTimeoutMs,
               batchSize := opts.batchSize, retries := opts.retries, allowDestructive := opts.allowDestructive,
-              ssrfGuard := ssrf, log := IO.println }
+              ssrfGuard := ssrf, runtimeRole?, log := IO.println }
             let n ← liftE (executeMigrationPlan url db dbRenames execOpts)
             liftIO (IO.println (green s!"✓ migrated `{db.name}` ({n} step(s), hash {db.schemaHash})"))
             let nextApplied := if effEnv == "prod" && opts.url?.isNone then appliedProdDbs ++ [db] else appliedProdDbs

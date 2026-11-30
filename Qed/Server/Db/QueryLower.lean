@@ -559,15 +559,30 @@ private structure ParsedAggSpec where (specTerm decFnT : Term) (refCols : Array 
           return some <| qctx.runPure do mkAppC `Qed.Server.Db.SqlExpr.aggExpr #[mkCIdent kindNm, ← mkOptTerm (some (← mkSqlIdentTermPure ci.name))]
       | none => return none
 
+private def matchDefinerDbFnCall? (dbInfo : DatabaseInfo) (prefixes : Array String) (u : Syntax) : Option (DbFnInfo × String × Array Syntax) :=
+  if !dbInfo.usesTwoRoleRls || prefixes.isEmpty || u.getKind != ``qedCall then none
+  else
+    let fnName? : Option String := match extractDottedChain? (u.getArg 0) with
+      | some [nm] => some nm
+      | some [pfx, nm] => if prefixes.contains pfx then some nm else none
+      | _ => none
+    fnName?.bind fun fnNm =>
+      (dbInfo.fns.find? (·.name == fnNm)).bind fun fi =>
+        fi.sqlName?.bind fun sqlNm =>
+          (parsePosArgs? (u.getArg 2).getSepArgs).bind fun args =>
+            if args.size == fi.params.size then some (fi, sqlNm, args) else none
+
 @[noinline] private def lowerRowSqlExprGo (qctx : PureQuotCtx) (lowerValWithLocals : Array String → Syntax → CommandElabM Term)
     (dbInfo : DatabaseInfo) (scopes : Array (String × DbTableInfo × String)) (stx : Syntax) (outerVar? : Option String := none)
-    (havingCtx? : Option HavingLowerCtx := none) (extraColVars : Array (String × String) := #[]) : Nat → CommandElabM Term
+    (havingCtx? : Option HavingLowerCtx := none) (extraColVars : Array (String × String) := #[])
+    (definerPrefixes : Array String := #[]) : Nat → CommandElabM Term
   | 0 => mkDbErr stx "SQL expression nesting depth limit exceeded"
   | fuel + 1 => do
       let lowerVal := lowerValWithLocals #[]; let u := unwrapParens1 stx; let k := u.getKind
       let mentionsScope (s : Syntax) : Bool :=
         scopes.any (fun (v, tbl, _) => if v.isEmpty then tbl.columns.any (fun c => stxMentionsVar c.name s) else stxMentionsVar v s) ||
-        havingCtx?.any (fun hc => stxMentionsVar hc.varName s) || extraColVars.any (fun (v, _) => stxMentionsVar v s) || stxAny (·.getKind == ``qedAnyIn) s
+        havingCtx?.any (fun hc => stxMentionsVar hc.varName s) || extraColVars.any (fun (v, _) => stxMentionsVar v s) ||
+        stxAny (fun n => n.getKind == ``qedAnyIn || (matchDefinerDbFnCall? dbInfo definerPrefixes n).isSome) s
       if k == ``qedAnyIn then
         if havingCtx?.isSome then mkDbErr u "cross-table `any ... in ...:` is not supported inside `.having(...)`"
         unless (u.getArg 1).isIdent do mkDbErr (u.getArg 1) "cross-table `any <alias> in <table>:` expects a plain table alias identifier"
@@ -577,8 +592,24 @@ private structure ParsedAggSpec where (specTerm decFnT : Term) (refCols : Array 
         let tgt := unwrapParens1 (u.getArg 3)
         unless tgt.getKind == ``qedIdent do mkDbErr tgt "cross-table `any <alias> in <table>:` expects a sibling table name from the same `database`"
         let subTbl ← findDbTable tgt dbInfo (stxIdStr (tgt.getArg 0))
-        let bodySql ← lowerRowSqlExprGo qctx lowerValWithLocals dbInfo (scopes.push (aliasStr, subTbl, aliasStr)) (u.getArg 5) outerVar? none #[] fuel
+        let bodySql ← lowerRowSqlExprGo qctx lowerValWithLocals dbInfo (scopes.push (aliasStr, subTbl, aliasStr)) (u.getArg 5) outerVar? none #[] definerPrefixes fuel
         return qctx.runPure (mkAppC `Qed.Server.Db.SqlExpr.existsSubquery #[← mkSqlIdentTerm tgt subTbl.tableName, ← mkSqlIdentTerm aliasId aliasStr, bodySql])
+      if let some (fi, sqlNm, argStxs) := matchDefinerDbFnCall? dbInfo definerPrefixes u then
+        if havingCtx?.isSome then mkDbErr u s!"`database` `fn {fi.name}` cannot be called inside `.having(...)`"
+        let (expStx, _) ← expandDbFnsInStx #[fi] definerPrefixes u
+        let fbSql ← lowerRowSqlExprGo qctx lowerValWithLocals dbInfo scopes expStx outerVar? none extraColVars definerPrefixes fuel
+        let fnIdent ← mkSqlIdentTerm u sqlNm
+        if argStxs.isEmpty then
+          return qctx.runPure (mkAppC `Qed.Server.Db.SqlExpr.rlsFnCall0 #[fnIdent, fbSql])
+        else
+          let argTerms ← Lang.mapCmd argStxs fun a => do
+            let ua := unwrapParens1 a
+            if isNoneIdent? ua then pure <| qctx.runPure (mkAppC `Qed.Server.Db.SqlExpr.param #[mkCIdent `Qed.Server.Db.SqlVal.null])
+            else lowerRowSqlExprGo qctx lowerValWithLocals dbInfo scopes ((extractSomeCall? ua).getD ua) outerVar? none extraColVars definerPrefixes fuel
+          let argTree ← match argTerms.toList.reverse with
+            | [] => mkDbErr u "internal error lowering empty definer args"
+            | last :: revInit => pure <| revInit.foldl (init := last) fun acc hd => qctx.runPure (mkAppC `Qed.Server.Db.SqlExpr.rlsArgPair #[hd, acc])
+          return qctx.runPure (mkAppC `Qed.Server.Db.SqlExpr.rlsFnCall #[fnIdent, argTree, fbSql])
       if !mentionsScope u then
         if k == ``qedIdent then match (u.getArg 0).getId.eraseMacroScopes with
           | `true => return mkCIdent `Qed.Server.Db.SqlExpr.litTrue | `false => return mkCIdent `Qed.Server.Db.SqlExpr.litFalse | _ => pure ()
@@ -597,9 +628,9 @@ private structure ParsedAggSpec where (specTerm decFnT : Term) (refCols : Array 
         | some [v, f, m] => if v == hc.varName then if let some ctor := sqlUnaryMethod? m then return qctx.runPure (mkAppC ctor #[← resolveHavingField f])
         | _ => pure ()
         if hc.multiMode && k == ``qedCall then
-          if let some t ← lowerMultiHavingCall qctx hc lowerVal (fun rn b => lowerRowSqlExprGo qctx lowerValWithLocals dbInfo #[(rn, hc.tbl, hc.tbl.tableName)] b none none #[] fuel) u then return t
+          if let some t ← lowerMultiHavingCall qctx hc lowerVal (fun rn b => lowerRowSqlExprGo qctx lowerValWithLocals dbInfo #[(rn, hc.tbl, hc.tbl.tableName)] b none none #[] definerPrefixes fuel) u then return t
       if let some colT ← lowerRowSqlCol? qctx scopes u then return colT
-      let sub (e : Syntax) := lowerRowSqlExprGo qctx lowerValWithLocals dbInfo scopes e outerVar? havingCtx? extraColVars fuel
+      let sub (e : Syntax) := lowerRowSqlExprGo qctx lowerValWithLocals dbInfo scopes e outerVar? havingCtx? extraColVars definerPrefixes fuel
       let lowerSide (side other : Syntax) : CommandElabM Term :=
         let hintCol? := (extractDirectScopedCol? scopes other).orElse fun _ =>
           havingCtx?.bind fun hc => match extractDottedChain? (unwrapParens1 other) with
@@ -645,14 +676,14 @@ private structure ParsedAggSpec where (specTerm decFnT : Term) (refCols : Array 
         if mentionsScope scrutStx then mkDbErr scrutStx "`if let` scrutinee inside SQL `where` cannot depend on a row column; match an outer `Option` variable instead"
         let patT ← liftMacroM (lowerQedPat (u.getArg 2)); let scrutT ← lowerVal scrutStx
         let patLocals := (collectQedPatIds (u.getArg 2)).map (·.toString)
-        let thenSql ← lowerRowSqlExprGo qctx (fun locs e => lowerValWithLocals (patLocals ++ locs) e) dbInfo scopes (u.getArg 6) outerVar? havingCtx? extraColVars fuel
+        let thenSql ← lowerRowSqlExprGo qctx (fun locs e => lowerValWithLocals (patLocals ++ locs) e) dbInfo scopes (u.getArg 6) outerVar? havingCtx? extraColVars definerPrefixes fuel
         return qctx.runPure `(match $scrutT:term with | $patT:term => $thenSql | _ => $(← sub elseStx))
       else if k == ``qedCall then lowerRowSqlMethod qctx scopes mentionsScope lowerVal sub u
       else mkDbErr u s!"unsupported expression `{stxSnippet u}` in SQL `where`/`set`/`having` clause (use row columns, comparisons, `and`/`or`/`not`, `any m in tbl:`, `in`, arithmetic, `.length`, `.toLower()`, `.toUpper()`, `.startsWith`, `.contains`, `.like`, `.ilike`, `xs.contains(r.col)`, or bound variables)"
 
 @[noinline] def lowerRowSqlExpr (lowerValWithLocals : Array String → Syntax → CommandElabM Term) (dbInfo : DatabaseInfo)
     (scopes : Array (String × DbTableInfo × String)) (stx : Syntax) : CommandElabM Term := do
-  lowerRowSqlExprGo (← Lang.getPureQuotCtxCmd) lowerValWithLocals dbInfo scopes stx none none #[] 512
+  lowerRowSqlExprGo (← Lang.getPureQuotCtxCmd) lowerValWithLocals dbInfo scopes stx none none #[] #[] 512
 
 private def rewriteRowFtsCallsAux (rowName : String) : Nat → Syntax → Syntax
   | 0, stx => stx
@@ -676,6 +707,24 @@ private def rewriteRowFtsCallsAux (rowName : String) : Nat → Syntax → Syntax
         | none => recDown stx
       else recDown stx
 
+private def rewriteDefinerDbFnsAux (dbInfo : DatabaseInfo) (defPrefixes : Array String) (snapId : Ident) : Nat → Syntax → Syntax
+  | 0, stx => stx
+  | fuel + 1, stx =>
+      let u := unwrapParens1 stx
+      if let some (fi, _, argStxs) := matchDefinerDbFnCall? dbInfo defPrefixes u then
+        let info := SourceInfo.fromRef u
+        let fnId := mkIdentFrom u (`_root_ ++ dbInfo.dbName ++ Name.mkSimple s!"{fi.name}_rlsBool")
+        let snapStx := Syntax.node info ``qedIdent #[snapId]
+        let ctxStx := Syntax.node info ``qedIdent #[mkIdentFrom u `ctx]
+        let allArgs := #[snapStx, ctxStx] ++ argStxs.map (rewriteDefinerDbFnsAux dbInfo defPrefixes snapId fuel)
+        let sepArr : Array Syntax := allArgs.foldl (init := #[]) fun acc a =>
+          let node := Syntax.node info ``qedCallArgPos #[a]
+          if acc.isEmpty then #[node] else acc.push (Syntax.atom info ",") |>.push node
+        Syntax.node info ``qedCall #[Syntax.node info ``qedIdent #[fnId], Syntax.atom info "(", Syntax.node info `null sepArr, Syntax.atom info ")"]
+      else match stx with
+        | .node i k as => .node i k (as.map (rewriteDefinerDbFnsAux dbInfo defPrefixes snapId fuel))
+        | o => o
+
 @[noinline] private def parseWhereArgs (qctx : PureQuotCtx) (lowerValWithLocals : Array String → Syntax → CommandElabM Term)
     (dbInfo : DatabaseInfo) (dbAlias : String) (tbl : DbTableInfo) (rowTyId : Ident) (whereStxs : Array Syntax)
     (needCross : Bool := false) (insertRowVar? : Option Ident := none) (sqlAlias? : Option String := none) :
@@ -687,25 +736,31 @@ private def rewriteRowFtsCallsAux (rowName : String) : Nat → Syntax → Syntax
     let snapTyId? ← if needCross then some <$> getSnapTy rowTyId.raw else pure none
     return (qctx.runPure do match snapTyId? with | some sTy => `(fun (_ : $sTy) (_ : $rowTyId) => true) | none => `(fun (_ : $rowTyId) => true),
       mkCIdent `Qed.Server.Db.SqlExpr.litTrue, #[], needCross)
+  let defPrefixes := if dbInfo.usesTwoRoleRls then #[dbAlias, dbInfo.shortName] else #[]
+  let nonDefFns := dbInfo.fns.filter (·.sqlName?.isNone)
   let parsed ← Lang.mapCmd whereStxs fun wRaw => do
     let some (rId, rName, rawBody) := parseLam1? wRaw | mkDbErr wRaw "database `.where(...)` expects a row lambda, e.g. `.where(r => r.id == noteId and r.ownerId == uid)`"
     let (body, _) ← expandDbFnsInStx dbInfo.fns #[dbAlias, dbInfo.shortName] rawBody
-    return (rId, rName, body)
-  let isCross := needCross || parsed.any fun (_, _, body) => stxAny (·.getKind == ``qedAnyIn) body
+    let (sqlBody, _) ← if dbInfo.usesTwoRoleRls then expandDbFnsInStx nonDefFns #[dbAlias, dbInfo.shortName] rawBody else pure (body, 1)
+    return (rId, rName, body, sqlBody)
+  let isCross := needCross || parsed.any fun (_, _, body, _) => stxAny (·.getKind == ``qedAnyIn) body
   let snapTyId? ← if isCross then some <$> getSnapTy whereStxs[0]! else pure none
-  let parts ← Lang.mapCmd parsed fun (rId, rName, body) => do
+  let parts ← Lang.mapCmd parsed fun (rId, rName, body, sqlBody) => do
     let sqlW ← match insertRowVar? with
       | some rowVar =>
-          let sqlRaw ← lowerRowSqlExprGo qctx (fun locs e => lowerValWithLocals (#[rName] ++ locs) e) dbInfo #[] body (some rName) none #[] 512
+          let sqlRaw ← lowerRowSqlExprGo qctx (fun locs e => lowerValWithLocals (#[rName] ++ locs) e) dbInfo #[] sqlBody (some rName) none #[] defPrefixes 512
           pure <| qctx.runPure `(let $rId:ident : $rowTyId := $rowVar; $sqlRaw)
-      | none => lowerRowSqlExprGo qctx lowerValWithLocals dbInfo #[(rName, tbl, sqlAlias?.getD tbl.tableName)] body none none #[] 512
-    let leanBody := rewriteRowFtsCallsAux rName 512 body
+      | none => lowerRowSqlExprGo qctx lowerValWithLocals dbInfo #[(rName, tbl, sqlAlias?.getD tbl.tableName)] sqlBody none none #[] defPrefixes 512
     let predT ← match snapTyId? with
       | some sTy =>
           let snapId := mkIdent `_dbSnap
+          let leanSrc := if dbInfo.usesTwoRoleRls then rewriteDefinerDbFnsAux dbInfo defPrefixes snapId 512 sqlBody else body
+          let leanBody := rewriteRowFtsCallsAux rName 512 leanSrc
           let bVal ← lowerValWithLocals #[rName, "_dbSnap"] (rewriteSnapTablesAux snapId (dbInfo.tables.map (·.tableName)) 512 leanBody)
           pure <| qctx.runPure `(fun ($snapId:ident : $sTy) ($rId:ident : $rowTyId) => ($bVal : Bool))
-      | none => pure <| qctx.runPure `(fun ($rId:ident : $rowTyId) => ($(← lowerValWithLocals #[rName] leanBody) : Bool))
+      | none =>
+          let leanBody := rewriteRowFtsCallsAux rName 512 body
+          pure <| qctx.runPure `(fun ($rId:ident : $rowTyId) => ($(← lowerValWithLocals #[rName] leanBody) : Bool))
     return (predT, sqlW, (rName, body))
   let infos := parts.map (·.2.2)
   if let [(p0, w0, _)] := parts.toList then return (p0, w0, infos, isCross)
@@ -824,7 +879,7 @@ private def DbCallCtx.tid (c : DbCallCtx) (t : DbTableInfo) (s : Name) : Ident :
 private def DbCallCtx.lowerVal (c : DbCallCtx) (s : Syntax) : CommandElabM Term := c.lowerValWithLocals #[] s
 private def DbCallCtx.lowerSql (c : DbCallCtx) (scopes : Array (String × DbTableInfo × String)) (s : Syntax)
     (hCtx? : Option HavingLowerCtx := none) (extraVars : Array (String × String) := #[]) : CommandElabM Term :=
-  lowerRowSqlExprGo c.qctx c.lowerValWithLocals c.dbInfo scopes s none hCtx? extraVars 512
+  lowerRowSqlExprGo c.qctx c.lowerValWithLocals c.dbInfo scopes s none hCtx? extraVars #[] 512
 private def DbCallCtx.findNamed (c : DbCallCtx) (k : String) : Option Syntax := findNamedArg? c.namedArgs k
 private def DbCallCtx.qualName (c : DbCallCtx) : String := s!"{c.dbInfo.shortName}.{c.tbl.tableName}"
 private def DbCallCtx.readPolKind (c : DbCallCtx) : String := s!"read policy `{c.qualName}.read`"
@@ -842,11 +897,16 @@ private def DbCallCtx.authTerm (c : DbCallCtx) : PureQuotM Term := `(($(c.ctxId)
 private def DbCallCtx.fieldProj (c : DbCallCtx) (ref : Syntax) (ci : DbColumnInfo) : PureQuotM Term :=
   mkFieldProjLam c.rowTyId (mkIdentFrom ref (Name.mkSimple ci.name))
 
+private def DbCallCtx.definerUnfolds (c : DbCallCtx) : Array Ident :=
+  if !c.dbInfo.usesTwoRoleRls then #[]
+  else c.dbInfo.fns.filterMap fun fi =>
+    fi.sqlName?.map fun _ => mkIdentFrom c.stx (`_root_ ++ c.dbInfo.dbName ++ Name.mkSimple s!"{fi.name}_rlsBool")
+
 @[noinline] private def mkRowProof (c : DbCallCtx) (isCross : Bool) (predT : Term) (unfolds : Array Ident)
     (kind hint : String) (mkRhs : Ident → PureQuotM Term) (rowVar : Ident := mkIdent `r) : CommandElabM Term := do
   if isCross && c.snapTyId?.isNone then mkDbErr c.stx s!"internal error: missing `Snap` type for database `{c.dbInfo.shortName}`"
   return c.q do
-    let pf ← mkDbProveTac unfolds kind c.opQual hint; let rhs ← mkRhs rowVar; let snapVar := mkIdent `_dbSnap
+    let pf ← mkDbProveTac (unfolds ++ c.definerUnfolds) kind c.opQual hint; let rhs ← mkRhs rowVar; let snapVar := mkIdent `_dbSnap
     if isCross then `(($pf : ∀ ($snapVar:ident : $(c.snapTyId?.get!)) ($rowVar:ident : $(c.rowTyId)), $(c.rowInvId) $rowVar → $predT $snapVar $rowVar = true → $rhs))
     else `(($pf : ∀ ($rowVar:ident : $(c.rowTyId)), $(c.rowInvId) $rowVar → $predT $rowVar = true → $rhs))
 
@@ -1519,7 +1579,7 @@ private def sameColSet (a b : Array String) : Bool := a.size == b.size && a.all 
       insPolHintBase ++ (if c.opName == "upsert" then " For cross-table insert policies, use `.where(r => ...).insertOrIgnore(...)` + `.updateOne(...)` inside `transaction`."
         else s!" For cross-table insert policies, chain `.where(r => any ... in ...:)` before `.{c.opName}(...)` to verify the policy atomically at insert time.")
     else insPolHintBase
-  let tac ← mkDbProveTac (if insertGuard?.isSome then #[c.rowInvId, insPolId] else #[insPolId]) s!"insert policy `{c.qualName}.insert`" c.opQual insPolHint
+  let tac ← mkDbProveTac (if insertGuard?.isSome then #[c.rowInvId, insPolId] ++ c.definerUnfolds else #[insPolId]) s!"insert policy `{c.qualName}.insert`" c.opQual insPolHint
   let wrapRows (body : Term) : PureQuotM Term := match rowsVar? with | some rv => `(∀ $rowVar:ident ∈ $rv, $body) | none => pure body
   let goal ← match insertGuard? with
     | some (gPredT, _, isCrossG) =>

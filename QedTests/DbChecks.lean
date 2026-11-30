@@ -2259,6 +2259,9 @@ bad_srv "cannot sleep (`Time.sleepMs`) inside `db.transaction:`" BadTxSleep :
 bad_srv "cannot spawn subprocess `Proc.execOk` inside `db.transaction:`" BadTxProc :
   use db : ShopDb || rpc f() -> String!: db.transaction: return await Proc.execOk("echo", ["hi"])?
 
+bad_srv "cannot spawn subprocess `Proc.spawn` inside `db.transaction:`" BadTxProcSpawn :
+  use db : ShopDb || rpc f() -> ProcHandle!: db.transaction: return await Proc.spawn("echo", ["hi"])?
+
 bad_srv "cannot perform filesystem I/O `Fs.readText` inside `db.transaction:`" BadTxFsRead :
   use db : ShopDb || rpc f(p: String) -> String!: db.transaction: return await Fs.readText(p)?
 
@@ -2309,5 +2312,99 @@ bad_srv "cannot query database `db` directly inside transactional `fn badTxParam
 
 bad_srv "nested database transactions are not supported (already inside transactional `fn badTxParamNested`)" BadTxParamNested :
   use db : ShopDb || fn badTxParamNested(tx: db.Tx) -> Unit!: db.transaction: return () || rpc f() -> Unit!: return ()
+
+/-! ## Issue #23 Item 2: Opt-In Two-Role `migration_url` + `SECURITY DEFINER` Mode -/
+
+database TwoRoleCloudDb:
+  url secret("QED_TWO_ROLE_APP_URL")
+  migration_url secret("QED_TWO_ROLE_MIG_URL")
+  dev local
+
+  fn isOperator() -> Bool:
+    any a in accounts: some(a.id) == ctx.userId and a.isOp
+
+  fn isSecretAdmin() -> Bool:
+    any r in secret_roles: some(r.userId) == ctx.userId
+
+  fn canManageDoc(docOwner: String, minLevel: Nat) -> Bool:
+    some(docOwner) == ctx.userId or
+    (any r in secret_roles: some(r.userId) == ctx.userId and r.level >= minLevel)
+
+  table accounts:
+    id   : String primary_key immutable where 1 <= id.length <= 64
+    isOp : Bool
+    -- Self-referencing RLS via SECURITY DEFINER `isOperator()` (zero 42P17 in two-role mode!)
+    policy read requires some(row.id) == ctx.userId or isOperator()
+    policy insert, update, delete requires some(row.id) == ctx.userId or isOperator()
+
+  table secret_roles:
+    userId : String primary_key immutable where 1 <= userId.length <= 64
+    level  : Nat
+    -- Default-deny `policy read` (`USING (FALSE)`): runtime role cannot read `secret_roles` directly,
+    -- yet `SECURITY DEFINER` helpers evaluate against the full table (matching Lean `Snap` semantics)!
+    policy insert, delete requires ctx.principal == .system("ops")
+
+  table secret_docs:
+    id      : String primary_key immutable where 1 <= id.length <= 64
+    ownerId : String immutable where 1 <= ownerId.length <= 64
+    title   : String where 1 <= title.length <= 120
+    policy read requires canManageDoc(row.ownerId, 2)
+    policy insert, update, delete requires some(row.ownerId) == ctx.userId or isSecretAdmin()
+
+server stateless TwoRoleCloudApi:
+  use db : TwoRoleCloudDb
+
+  rpc seedAccount(id: String, isOp: Bool) -> TwoRoleCloudDb.accounts!:
+    requires auth, 1 <= id.length <= 64
+    return await db.accounts
+      .where(r => some(r.id) == ctx.userId or db.isOperator())
+      .insert(id = id, isOp = isOp)?
+
+  rpc seedSecretRole(userId: String, level: Nat) -> TwoRoleCloudDb.secret_roles!:
+    requires ctx.principal == .system("ops"), 1 <= userId.length <= 64
+    return await db.secret_roles.insert(userId = userId, level = level)?
+
+  rpc createDoc(id: String, title: String) -> TwoRoleCloudDb.secret_docs!:
+    requires auth, 1 <= id.length <= 64, 1 <= uid.length <= 64, 1 <= title.length <= 120
+    return await db.secret_docs.insert(id = id, ownerId = uid, title = title)?
+
+  read_only rpc listAllAccountsAsOp() -> TwoRoleCloudDb.accounts[]!:
+    requires auth
+    return await db.accounts.where(r => db.isOperator()).orderBy("id").select()?
+
+  read_only rpc listDocsForManager() -> TwoRoleCloudDb.secret_docs[]!:
+    requires auth
+    return await db.secret_docs.where(r => db.canManageDoc(r.ownerId, 2)).orderBy("id").select()?
+
+  read_only rpc listDocsAsSecretAdmin() -> TwoRoleCloudDb.secret_docs[]!:
+    requires auth
+    return await db.secret_docs.where(r => db.canManageDoc(r.ownerId, 2) and db.isSecretAdmin()).orderBy("id").select()?
+
+  example twoRoleEvalSelfRefAndSnap:
+    with user "op1"
+    with db db.accounts = [{ id = "alice", isOp = false }, { id = "op1", isOp = true }]
+    with db db.secret_roles = [{ userId = "op1", level = 3 }]
+    with db db.secret_docs = [{ id = "d1", ownerId = "alice", title = "Secret Plan" }]
+    call listAllAccountsAsOp()
+    expect ok([{ id = "alice", isOp = false }, { id = "op1", isOp = true }])
+    call listDocsForManager()
+    expect ok([{ id = "d1", ownerId = "alice", title = "Secret Plan" }])
+
+-- Inline self-cycle (NOT wrapped in `database fn`) is STILL rejected even in two-role mode
+bad_db_def "Wrap the cross-table `any ... in ...:` check inside a `database` `fn` helper" BadTwoRoleInlineCycleDb :
+  migration_url local ||
+  table accounts:
+    id : String primary_key where 1 <= id.length <= 64
+    isOp : Bool
+    policy read requires some(row.id) == ctx.userId or (any a in accounts: some(a.id) == ctx.userId and a.isOp)
+
+-- Unrenderable `database fn` in two-role mode fails closed at compile time
+bad_db_def "cannot compile `database` `fn badOp` to PostgreSQL `SECURITY DEFINER` SQL" BadTwoRoleUnrenderableFnDb :
+  migration_url local ||
+  fn badOp(x: String) -> Bool:
+    (any a in accounts: a.id == x) and customOpaqueCheck(x) ||
+  table accounts:
+    id : String primary_key where 1 <= id.length <= 64
+    policy read requires badOp(row.id)
 
 end DbChecks

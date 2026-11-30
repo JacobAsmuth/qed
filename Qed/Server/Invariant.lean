@@ -520,7 +520,7 @@ private def effWrapperUnfoldNames : Array Name :=
   splitNms `Qed.Uuid "v4 v7" ++
   splitNms `Qed.Random "hex bytes uuid" ++
   splitNms `Qed.Http "requestOidcRaw getOidc getOidcString getOidcJson postOidcJson" ++
-  splitNms `Qed.Proc "exec execOk" ++
+  splitNms `Qed.Proc "exec execOk spawn wait kill" ++
   splitNms `Qed.Fs "readBytes readText writeBytes writeText mkdirAll removeAll pathExists mktempDir" ++
   splitNms `Qed.Server.Db "dbRunRows dbRunOneRow dbSelectProj dbFindOneProj dbCount dbSumNat dbSumInt dbAggOpt dbGroupAgg dbMultiAgg dbMultiAggOne dbWindowSelect dbWindowFindOne dbSetOpSelect dbSetOpFindOne dbRecurseSelect dbRecurseFindOne dbDelete dbInsert dbInsertOrIgnore dbUpsert dbJoinSelect dbJoinFindOne dbRun pgSchemasQuery pgTablesQuery pgColumnsQuery pgIndexesQuery pgKeyColumnsQuery pgTableStatsQuery" ++
   splitNms `Qed.Server.Db.PgHandle "runReadOnly queryReadOnly listSchemas listTables listColumns listIndexes listKeyColumns listTableStats countRows countRowsInSchema selectRows selectCols selectSchema"
@@ -529,7 +529,7 @@ private def effHypContraSimpNames : Array Name :=
   splitNms .anonymous "Bool.not_eq_true' Bool.not_eq_false' not_true_eq_false not_false_eq_true decide_eq_true_eq decide_eq_false_iff_not beq_iff_eq bne_iff_ne Qed.Lang.QedVal.val_id Qed.qedIterable_toList_array Qed.qedIterable_toList_list Qed.qedIterable_toList_range Qed.Lang.QedSeqLit.ofList Array.toList_empty List.mem_nil_iff List.not_mem_nil"
 
 private def effSideSimpNames : Array Name :=
-  splitNms `Qed.Server "ServerEffect.isHttp ServerEffect.isDecrypt ServerEffect.isCrypto ServerEffect.isDbWrite Db.SqlQuery.isWrite Db.dbExecEff" ++ boolSimpNames ++ boolConstSimpNames
+  splitNms `Qed.Server "ServerEffect.isHttp ServerEffect.isDecrypt ServerEffect.isCrypto ServerEffect.isDbWrite ServerEffect.isProc ServerEffect.isFs Db.SqlQuery.isWrite Db.dbExecEff" ++ boolSimpNames ++ boolConstSimpNames
 
 @[noinline] private def tryCloseHypContradiction (contraCtx : Simp.Context) (g : MVarId) : MetaM Bool := do
   if ← tryRestoreMeta false id (g.contradictionCore {}) then return true
@@ -554,7 +554,7 @@ private def effSideSimpNames : Array Name :=
     match ← trySplitTarget g2 with | some sgs => closeAllGoals (closeEffLeaf effCtx) sgs | none => closeEffLeaf effCtx g2
 
 private def commonProgHeadSet : NameSet := mkNameSet (splitNms `Qed.Server "ThreadProg.pure ThreadProg.bind srvFinishM srvSeqM dbRunTx srvForFoldM srvForRangeM" ++ #[``Pure.pure, ``Bind.bind, ``ite, ``dite])
-private def effSkipExtraSet : NameSet := mkNameSet (splitNms `Qed.Server "MonadServer.exec Db.dbRunChecked Db.dbInsertMany MonadAtomic.runAtomic MonadAtomic.runAtomicRead")
+private def effSkipExtraSet : NameSet := mkNameSet (splitNms `Qed.Server "MonadServer.exec Db.dbRunChecked Db.dbInsertMany MonadAtomic.runAtomic MonadAtomic.runAtomicRead" ++ #[`Qed.Proc.execWithHeartbeat])
 private def isEffSkipUnfold (env : Environment) (c : Name) : Bool :=
   commonProgHeadSet.contains c || effSkipExtraSet.contains c || (c == `Qed.Server.execExternalRaw && env.contains `Qed.Server.progEffSpec_execExternalRaw_bind) || (c == `Qed.Server.Webhook.postRaw && env.contains `Qed.Server.Webhook.progEffSpec_postRaw_bind)
 private def isNoAtomicStructuralHead (p : Expr) : Bool := match p.getAppFn.constName? with | some c => commonProgHeadSet.contains c || c == ``Qed.Server.srvLetEq || c.toString.contains ".match_" | none => false
@@ -617,7 +617,10 @@ private def structuralRulesMap : NameMap (List RuleRow) := mkNameMap #[
   (srvNm "execExternalRaw", effRuleRows "progEffSpec_execExternalRaw" "progEffSpec_execExternalRaw_bind"),
   (srvNm "Webhook.postRaw", effRuleRows "Webhook.progEffSpec_postRaw" "Webhook.progEffSpec_postRaw_bind"),
   (srvNm "Db.dbRunChecked", [srvRow false [("Db.progEffSpec_dbRunChecked", [.eff, .eff, .eff, .dropDone])] true, srvRow true [("Db.progEffSpec_dbRunChecked_bind", [.eff, .eff, .eff, .norm 2])] true]),
-  (srvNm "Db.dbInsertMany", [srvRow false [("Db.progEffSpec_dbInsertMany", [.eff, .eff, .eff, .eff, .eff, .eff, .eff, .dropDone])] true, srvRow true [("Db.progEffSpec_dbInsertMany_bind", [.eff, .eff, .eff, .eff, .eff, .eff, .eff, .norm 2])] true])]
+  (srvNm "Db.dbInsertMany", [srvRow false [("Db.progEffSpec_dbInsertMany", [.eff, .eff, .eff, .eff, .eff, .eff, .eff, .dropDone])] true, srvRow true [("Db.progEffSpec_dbInsertMany_bind", [.eff, .eff, .eff, .eff, .eff, .eff, .eff, .norm 2])] true]),
+  (`Qed.Proc.execWithHeartbeat, [
+    { isBind := false, cands := [(`Qed.Proc.progEffSpec_execWithHeartbeat, [.eff, .eff, .eff, .norm 0, .dropDone])] },
+    { isBind := true, cands := [(`Qed.Proc.progEffSpec_execWithHeartbeat_bind, [.eff, .eff, .eff, .norm 0, .norm 1])] }])]
 
 private def structuralRule? (isEff isPreserves isBind : Bool) (head : Name) : List (Name × List SubAct) :=
   match structuralRulesMap.get? head with

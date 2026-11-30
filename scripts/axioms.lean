@@ -85,6 +85,7 @@ Qed.Server: header_no_crlf external_url_preserves_origin readOnly_preserves_stat
   concurrent_schedule_preserves_inv safeIO_bind_preservesStepRel concurrent_schedule_ensures
   external_ws_url_preserves_origin srvFinishEmit_err_no_emits srvAtomicCommitEmit_err_no_emits
   verifyRouteAuth_nonUser_userId_system
+Qed.Proc: progEffSpec_execWithHeartbeat progEffSpec_execWithHeartbeat_bind
 Qed.Crypto: sha256Bytes_size constEqBytes_eq_beq sha256Bytes_rfc6234_abc hmacSha256Bytes_rfc4231_tc2
 Qed.Server.Net: base64UrlEncode_safe isBlockedIpBytes_loopback_v4 isBlockedIpBytes_metadata_v4
   isBlockedIpBytes_rfc1918_10 isBlockedIpBytes_testnet_v4 isBlockedIpBytes_benchmark_v4
@@ -140,6 +141,7 @@ Qed.Server.Db: isSafeSqlIdent_no_inject evalSelect_satisfies_policy evalInsert_p
   evalInsertGuarded_preserves_inv_and_policy evalUpdate_preserves_inv_and_trans
   evalDelete_preserves_inv_and_policy diffTableSchema_self_empty
   verifyMigrationSafe_nullable_addColumn aeadBase64Len_mono
+  rlsFnSchema_renderCreateSql_locked_down tableSchema_renderPostgresRls_singleRole_forces
 Qed.Server.AuthToken: rlsClaimsJson_anonymous
 Qed.Server.Db.SqlExpr: compile_sameShape
 Qed.Server.Db.SqlQuery: compile_sameShape compile_no_semicolon
@@ -147,6 +149,7 @@ Qed.Server.Db.PgWire: encodeMsg_size
 Qed.Server.Db.Migrate: parsePgType_render parseRenameSpec_safe fitPgIdent_len_le
   splitSqlStatements_all_nonempty topoSortTables_mem_iff topoSortTables_length
   topoSortTables_acyclic_order verifyRuntimeCompat_self_empty
+  verifyRuntimeCompat_twoRole_rejects_bypass verifyRuntimeCompat_twoRole_rejects_owner
   planMigration_self_noop_empty_tables validateRenames_sound
 DbChecks.VaultDb.notes: rowInvBool_sound
 DbChecks.VaultDb.books: rowInvBool_sound
@@ -209,6 +212,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 475 do
-    throwError "expected 475 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 481 do
+    throwError "expected 481 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

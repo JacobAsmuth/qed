@@ -142,7 +142,7 @@ structure DbColumnInfo where
 deriving Inhabited
 
 structure DbFnInfo where
-  (name : String) (params : Array String) (bodyStx : Lean.Syntax) (isCross : Bool := false)
+  (name : String) (params : Array String) (bodyStx : Lean.Syntax) (isCross : Bool := false) (sqlName? : Option String := none)
 deriving Inhabited
 
 structure DbColReadPolicyInfo where
@@ -162,7 +162,7 @@ deriving Inhabited
 
 structure DatabaseInfo where
   (dbName : Lean.Name) (shortName : String) (configConst ensureSchemaConst : Lean.Name) (snapTypeConst? : Option Lean.Name := none)
-  (secrets : Array String) (hasDevFallback isManaged : Bool := false)
+  (secrets : Array String) (hasDevFallback isManaged usesTwoRoleRls : Bool := false)
   (envSpecs : Qed.Cloud.EnvMap Qed.Cloud.DbEnvSpec := Qed.Cloud.EnvMap.ofDefault (.localPostgres ""))
   (tables : Array DbTableInfo) (fns : Array DbFnInfo := #[])
 deriving Inhabited

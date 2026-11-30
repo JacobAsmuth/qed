@@ -155,6 +155,8 @@ private def evalSqlExpr (db : MemDb) (env : List (String × List String × DbRow
       | .ftsMatch _ cs q => match recEv q with | .text qs => .bool (Qed.Str.ftsMatch (ftsDoc cs) qs) | _ => .bool false
       | .ftsRank _ cs q => match recEv q with | .text qs => SqlVal.ofFloat (Qed.Str.ftsRank (ftsDoc cs) qs) | _ => SqlVal.ofFloat 0.0
       | .existsSubquery subTbl al pred => (db.findTable subTbl.raw).elim (.bool false) fun st => .bool (st.rows.any fun r => sqlValToBool (evalSqlExpr db ((al.raw, st.columns, r) :: env) none none fuel pred))
+      | .rlsFnCall0 _ fb | .rlsFnCall _ _ fb => recEv fb
+      | .rlsArgPair _ _ => .null
       | .groupAgg _ _ => aggVal?.getD .null
       | .aggExpr k c? => grpCtx?.elim .null fun (_, gCols, grp) => evalAggOnRows k c? (.text ",") gCols grp
       | .aggFiltered k c? flt => grpCtx?.elim .null fun (gTn, gCols, grp) => evalAggOnRows k c? (.text ",") gCols (grp.filter fun r => sqlValToBool (evalSqlExpr db [(gTn, gCols, r)] none none fuel flt))
@@ -384,7 +386,7 @@ def HttpStub.ok (method url : String) (status : UInt32 := 200) (body : String :=
 def HttpStub.err (method url : String) (code : Nat := 502) (msg : String := "upstream error") (once : Bool := false) : HttpStub :=
   { method, url, resp := .error { code, message := msg }, once }
 
-structure ProcStub where (cmd : String) (argsPrefix : List String := []) (resp : Except ApiError ProcOutput) (once : Bool := false) deriving Inhabited
+structure ProcStub where (cmd : String) (argsPrefix : List String := []) (resp : Except ApiError ProcOutput) (once : Bool := false) (pollsBeforeExit : Nat := 0) deriving Inhabited
 
 @[noinline, nospecialize] private def matchStub {α β : Type} (pred : α → Bool) (getResp : α → β) (isOnce : α → Bool) : List α → Option (β × List α)
   | [] => none
@@ -395,13 +397,14 @@ structure EvalEnv where (envVars : List (String × String) := []) (nowMs : UInt6
 structure EvalTrace where
   (httpCalls : List OutboundReq := []) (dbQueries : List SqlQuery := []) (cookies : List SetCookie := [])
   (sseEvents : List SseEvent := []) (wsBroadcasts : List WsEmit := []) (encryptCount decryptCount : Nat := 0)
-  (sleptMs : Nat := 0) (procCalls : List (String × Array String × Option String) := [])
+  (sleptMs : Nat := 0) (procCalls : List (String × Array String × Option String) := []) (procKills : Nat := 0)
 deriving Inhabited
 
 structure EvalState (σ : Type) where
   (shared : σ) (db : MemDb := []) (httpStubs : List HttpStub := []) (txSaved : List (UInt64 × MemDb) := [])
   (nextTxId : UInt64 := 1) (rngCounter : Nat := 0) (nowOffsetMs : UInt64 := 0)
-  (memFs : List (String × ByteArray) := []) (memDirs : List String := []) (procStubs : List ProcStub := []) (tmpCounter : Nat := 0)
+  (memFs : List (String × ByteArray) := []) (memDirs : List String := []) (procStubs : List ProcStub := [])
+  (activeProcs : List (UInt64 × Nat × Except ApiError ProcOutput) := []) (nextProcId : UInt64 := 1) (tmpCounter : Nat := 0)
   (trace : EvalTrace := {})
 deriving Inhabited
 
@@ -432,6 +435,26 @@ private def stepEffect {σ : Type} (env : EvalEnv) (st : EvalState σ) (eff : Se
       let tr := { st.trace with procCalls := st.trace.procCalls ++ [(cmd, args, cwd?)] }
       (matchStub (fun s : ProcStub => s.cmd == cmd && args.toList.take s.argsPrefix.length == s.argsPrefix) (·.resp) (·.once) st.procStubs).elim
         ({ st with trace := tr }, .error (ApiError.internal s!"unmocked Proc.exec `{cmd}`")) fun (r, stubs') => ({ st with procStubs := stubs', trace := tr }, r)
+  | .procSpawn cmd args cwd? _ =>
+      let tr := { st.trace with procCalls := st.trace.procCalls ++ [(cmd, args, cwd?)] }
+      (matchStub (fun s : ProcStub => s.cmd == cmd && args.toList.take s.argsPrefix.length == s.argsPrefix) (fun s => (s.pollsBeforeExit, s.resp)) (·.once) st.procStubs).elim
+        ({ st with trace := tr }, .error (ApiError.internal s!"unmocked Proc.spawn `{cmd}`")) fun ((polls, r), stubs') =>
+          let pid := st.nextProcId
+          ({ st with procStubs := stubs', activeProcs := (pid, polls, r) :: st.activeProcs, nextProcId := pid + 1, trace := tr }, .ok ⟨pid⟩)
+  | .procWait h timeoutMs =>
+      match st.activeProcs.lookup h.id with
+      | none => (st, .error (ApiError.internal "unknown or already finished process handle"))
+      | some (0, resp) => ({ st with activeProcs := st.activeProcs.filter (·.1 != h.id) }, resp.map some)
+      | some (polls + 1, resp) =>
+          let procs' := (h.id, polls, resp) :: st.activeProcs.filter (·.1 != h.id)
+          ({ st with activeProcs := procs', nowOffsetMs := st.nowOffsetMs + timeoutMs.toUInt64, trace := { st.trace with sleptMs := st.trace.sleptMs + timeoutMs } }, .ok none)
+  | .procKill h =>
+      match st.activeProcs.lookup h.id with
+      | none => (st, .error (ApiError.internal "unknown or already finished process handle"))
+      | some (polls, resp) =>
+          let st' := { st with activeProcs := st.activeProcs.filter (·.1 != h.id), trace := { st.trace with procKills := st.trace.procKills + 1 } }
+          let out := match polls, resp with | 0, .ok o => .ok o | _, .ok o => .ok { exitCode := 137, stdout := o.stdout, stderr := o.stderr } | _, .error e => .error e
+          (st', out)
   | .fsRead path => (st, (st.memFs.lookup path).elim (.error (ApiError.notFound s!"file not found: {path}")) .ok)
   | .fsWrite path data => ({ st with memFs := (path, data) :: st.memFs.filter (·.1 != path) }, .ok ())
   | .fsMkdirAll path => ({ st with memDirs := if st.memDirs.contains path then st.memDirs else path :: st.memDirs }, .ok ())

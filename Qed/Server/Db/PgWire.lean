@@ -1112,7 +1112,14 @@ def replaceUrlDatabase (baseUrl newDb : String) : String :=
 private def localSuPass : String := "qed_local_su"
 private def localAppUser : String := "qed_app"
 private def localAppPass : String := "qed_local"
+private def localMigUser : String := "qed_migrator"
+private def localMigPass : String := "qed_local_mig"
 private def mkLocalUrl (user pass : String) (port : UInt16) (db : String := "postgres") : String := s!"postgres://{user}:{pass}@127.0.0.1:{port}/{db}?sslmode=disable"
+private def ensureLocalRolesSql : String :=
+  s!"DO $$ BEGIN " ++
+  s!"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{localAppUser}') THEN CREATE ROLE {localAppUser} LOGIN NOSUPERUSER NOBYPASSRLS CREATEDB NOCREATEROLE PASSWORD '{localAppPass}'; END IF; " ++
+  s!"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{localMigUser}') THEN CREATE ROLE {localMigUser} LOGIN NOSUPERUSER NOBYPASSRLS CREATEDB NOCREATEROLE PASSWORD '{localMigPass}'; END IF; " ++
+  s!"END $$;"
 
 def startCluster (dataDir : String) : IO (Except String ClusterHandle) := ExceptT.run do
   let binDir ← liftE ensurePgBinDir; let sockDir := s!"/tmp/qed-pg-{← Prim.randomHex 6}"; IO.FS.createDirAll ⟨sockDir⟩; let logFile := s!"{dataDir}/qed-pg.log"
@@ -1125,10 +1132,9 @@ def startCluster (dataDir : String) : IO (Except String ClusterHandle) := Except
   if let .error e ← liftIO (runCmd s!"{binDir}/pg_ctl" #["-D", dataDir, "-l", logFile, "-w", "-t", "15", "-o", pgOpts, "start"]) then
     let logTail ← readFileQuiet ⟨logFile⟩; rmQuiet sockDir; throw s!"{e}{if logTail.isEmpty then "" else "\n" ++ logTail}"
   let suUrl := mkLocalUrl "postgres" localSuPass port; let appBaseUrl := mkLocalUrl localAppUser localAppPass port
-  let ensureRoleSql := s!"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{localAppUser}') THEN CREATE ROLE {localAppUser} LOGIN NOSUPERUSER NOBYPASSRLS CREATEDB NOCREATEROLE PASSWORD '{localAppPass}'; END IF; END $$;"
-  if let .error e ← liftIO (execDdl suUrl ensureRoleSql) then
+  if let .error e ← liftIO (execDdl suUrl ensureLocalRolesSql) then
     discard <| liftIO (runCmd s!"{binDir}/pg_ctl" #["-D", dataDir, "-m", "immediate", "stop"]); rmQuiet sockDir
-    throw s!"failed creating local role `{localAppUser}`: {e}"
+    throw s!"failed creating local roles `{localAppUser}`/`{localMigUser}`: {e}"
   return { binDir, dataDir, sockDir, port, suUrl, appBaseUrl }
 
 def stopCluster (h : ClusterHandle) : IO Unit := do
@@ -1136,7 +1142,8 @@ def stopCluster (h : ClusterHandle) : IO Unit := do
 
 initialize sharedBaseUrlRef : IO.Ref (Option String) ← IO.mkRef none
 initialize ensuredDbsRef : IO.Ref (Std.HashMap String String) ← IO.mkRef {}
-def setSharedBaseUrl? (url? : Option String) : IO Unit := do sharedBaseUrlRef.set url?; ensuredDbsRef.set {}
+initialize ensuredTwoRoleDbsRef : IO.Ref (Std.HashMap String (String × String)) ← IO.mkRef {}
+def setSharedBaseUrl? (url? : Option String) : IO Unit := do sharedBaseUrlRef.set url?; ensuredDbsRef.set {}; ensuredTwoRoleDbsRef.set {}
 def getSharedBaseUrl? : IO (Option String) := sharedBaseUrlRef.get
 
 def ensureDatabase (appBaseUrl dbName : String) : IO (Except String String) := ExceptT.run do
@@ -1158,9 +1165,32 @@ private def ensurePersistentBaseUrl : IO (Except String String) := ExceptT.run d
   let h ← liftE (startCluster dataDir)
   IO.FS.writeFile portFile (toString h.port ++ "\n"); sharedBaseUrlRef.set (some h.appBaseUrl); return h.appBaseUrl
 
+private def resolveLocalBaseUrl : IO (Except String String) := ExceptT.run do
+  if let some u ← sharedBaseUrlRef.get then pure u else if let some envU ← getNonEmptyEnv "QED_LOCAL_PG_URL" then pure envU else liftE ensurePersistentBaseUrl
+
 def resolveLocalUrl (dbName : String) : IO (Except String String) := ExceptT.run do
-  let baseUrl ← if let some u ← sharedBaseUrlRef.get then pure u else if let some envU ← getNonEmptyEnv "QED_LOCAL_PG_URL" then pure envU else liftE ensurePersistentBaseUrl
-  liftE (ensureDatabase baseUrl dbName)
+  liftE (ensureDatabase (← liftE resolveLocalBaseUrl) dbName)
+
+/-- Provision a local two-role PostgreSQL database owned by `qed_migrator` (`NOSUPERUSER NOBYPASSRLS`)
+    with `CONNECT` + `USAGE ON SCHEMA public` granted to `qed_app` (`NOSUPERUSER NOBYPASSRLS`, non-owner).
+    Returns `(migratorDbUrl, appDbUrl)`. -/
+def resolveLocalTwoRoleUrls (dbName : String) : IO (Except String (String × String)) := ExceptT.run do
+  let appBaseUrl ← liftE resolveLocalBaseUrl
+  let safe := sanitizeDbName dbName; let cacheKey := s!"{appBaseUrl}|{safe}"
+  if let some cached := (← ensuredTwoRoleDbsRef.get)[cacheKey]? then return cached
+  let parsed ← ExceptT.mk (pure (parsePgUrl appBaseUrl))
+  let migBaseUrl := mkLocalUrl localMigUser localMigPass parsed.port "postgres"
+  if !(← liftIO (execParameterized migBaseUrl "SELECT 1" #[])).isOk then
+    let suUrl := mkLocalUrl "postgres" localSuPass parsed.port "postgres"
+    liftE (execDdl suUrl ensureLocalRolesSql)
+  let migDbUrl ← liftE (ensureDatabase migBaseUrl safe)
+  let appDbUrl := replaceUrlDatabase appBaseUrl safe
+  liftE (execDdl migDbUrl s!"GRANT CONNECT ON DATABASE \"{safe}\" TO \"{localAppUser}\"; GRANT USAGE ON SCHEMA public TO \"{localAppUser}\"")
+  ensuredTwoRoleDbsRef.modify (·.insert cacheKey (migDbUrl, appDbUrl))
+  return (migDbUrl, appDbUrl)
+
+def resolveLocalMigratorUrl (dbName : String) : IO (Except String String) := (·.map Prod.fst) <$> resolveLocalTwoRoleUrls dbName
+def resolveLocalTwoRoleAppUrl (dbName : String) : IO (Except String String) := (·.map Prod.snd) <$> resolveLocalTwoRoleUrls dbName
 
 end LocalPg
 

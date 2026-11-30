@@ -256,12 +256,14 @@ private def requireSecretEnv (envVar : String) : IO (Except ApiError String) := 
 structure ResolvedDbTransport where (url : String) (ssrfGuard : Bool := false) deriving Inhabited
 @[noinline] private def reqEnvE (envVar label : String) (default? : Option String := none) : ExceptT String IO String := do
   match ← liftIO (resolveEnvWithDefault envVar default?) with | some v => return v | none => throw s!"missing {label} `{envVar}`"
-@[noinline] private def resolveDbEndpoint : Db.DbEndpoint → IO (Except String ResolvedDbTransport) := fun ep => ExceptT.run do
+@[noinline] private def resolveDbEndpoint (ep : Db.DbEndpoint) (useLocalMigrator : Bool := false) (twoRoleLocal : Bool := false) : IO (Except String ResolvedDbTransport) := ExceptT.run do
   match ep with
   | .urlEnv v => let t := trimWs (← reqEnvE v "database URL environment variable"); if t.startsWith "postgres://" || t.startsWith "postgresql://" then return { url := t } else throw s!"unrecognized database URL scheme: `{t}` (expected postgres:// or postgresql://)"
   | .postgresEnv v => return { url := ← reqEnvE v "PostgreSQL URL environment variable" }
   | .postgresUrl u g => return { url := trimWs u, ssrfGuard := g }
-  | .localPostgres dbName => return { url := ← liftE (Db.PgWire.LocalPg.resolveLocalUrl dbName) }
+  | .localPostgres dbName =>
+      let url ← liftE (if useLocalMigrator then Db.PgWire.LocalPg.resolveLocalMigratorUrl dbName else if twoRoleLocal then Db.PgWire.LocalPg.resolveLocalTwoRoleAppUrl dbName else Db.PgWire.LocalPg.resolveLocalUrl dbName)
+      return { url }
   | .managedPostgres dbName _ => return { url := ← reqEnvE (Qed.Cloud.managedPostgresSecretVar dbName) "managed PostgreSQL secret" }
 
 initialize appDbRegistry : Std.Mutex (Std.HashSet String) ← Std.Mutex.new {}
@@ -272,29 +274,48 @@ private def checkOrRegisterAppDb (isDynamicExternal : Bool) (tr : ResolvedDbTran
   else appDbRegistry.atomically (modify (·.insert k))
   return .ok tr
 
-def resolveDbConfigCore (rawDeployEnv? : Option String) (onCloudRun : Bool) (cfg : Db.DbConfig) : IO (Except ApiError ResolvedDbTransport) := do
-  let run (ep : Db.DbEndpoint) (fmt : String → String) := do match ← resolveDbEndpoint ep with | .error e => return .error (ApiError.internal (fmt e)) | .ok tr => checkOrRegisterAppDb cfg.isDynamicExternal tr
+private def resolveDbTransportWith (rawDeployEnv? : Option String) (onCloudRun : Bool)
+    (name label : String) (primary : Db.DbEndpoint) (forEnv : Qed.Cloud.DeployEnv → Option Db.DbEndpoint)
+    (devFallback? : Option Db.DbEndpoint) (useLocalMig twoRoleLocal : Bool)
+    (post : ResolvedDbTransport → IO (Except ApiError ResolvedDbTransport)) : IO (Except ApiError ResolvedDbTransport) := do
+  let run (ep : Db.DbEndpoint) (fmt : String → String) := do
+    match ← resolveDbEndpoint ep useLocalMig twoRoleLocal with
+    | .error e => return .error (ApiError.internal (fmt e))
+    | .ok tr => post tr
+  let pfx := s!"database `{name}`{label}"
   match rawDeployEnv? with
   | some rawEnv => match Qed.Cloud.DeployEnv.parse? (trimWs rawEnv).toLower with
       | none => return .error (ApiError.internal s!"invalid QED_DEPLOY_ENV `{rawEnv}` (expected dev, preview, staging, or prod)")
       | some env =>
-          let epEnv := cfg.endpointForEnv env
-          let envSet : IO Bool := match cfg.endpoint with | .urlEnv v | .postgresEnv v => (·.isSome) <$> loadNonEmptyEnv v | .managedPostgres n _ => (·.isSome) <$> loadNonEmptyEnv (Qed.Cloud.managedPostgresSecretVar n) | _ => pure false
-          let ep ← if env == .dev && epEnv != cfg.endpoint then do if ← envSet then pure cfg.endpoint else pure epEnv else pure epEnv
-          run ep (s!"database `{cfg.name}` unavailable for env `{env}`: {·}")
-  | none => match ← resolveDbEndpoint cfg.endpoint with
-      | .ok tr => checkOrRegisterAppDb cfg.isDynamicExternal tr
+          let some epEnv := forEnv env | return .error (ApiError.internal s!"{pfx} is missing an endpoint for env `{env}`")
+          let envSet : IO Bool := match primary with | .urlEnv v | .postgresEnv v => (·.isSome) <$> loadNonEmptyEnv v | .managedPostgres n _ => (·.isSome) <$> loadNonEmptyEnv (Qed.Cloud.managedPostgresSecretVar n) | _ => pure false
+          let ep ← if env == .dev && epEnv != primary then do if ← envSet then pure primary else pure epEnv else pure epEnv
+          run ep (s!"{pfx} unavailable for env `{env}`: {·}")
+  | none => match ← resolveDbEndpoint primary useLocalMig twoRoleLocal with
+      | .ok tr => post tr
       | .error primaryErr =>
-          if onCloudRun then return .error (ApiError.internal s!"database `{cfg.name}` unavailable on Cloud Run (fail-closed, no dev fallback): {primaryErr}")
-          match cfg.devFallback? with
-          | some fb => run fb (s!"database `{cfg.name}` unavailable: {primaryErr} (fallback: {·})")
-          | none => return .error (ApiError.internal s!"database `{cfg.name}` unavailable: {primaryErr}")
+          if onCloudRun then return .error (ApiError.internal s!"{pfx} unavailable on Cloud Run (fail-closed, no dev fallback): {primaryErr}")
+          match devFallback? with
+          | some fb => if fb != primary then run fb (s!"{pfx} unavailable: {primaryErr} (fallback: {·})") else return .error (ApiError.internal s!"{pfx} unavailable: {primaryErr}")
+          | none => return .error (ApiError.internal s!"{pfx} unavailable: {primaryErr}")
+
+def resolveDbConfigCore (rawDeployEnv? : Option String) (onCloudRun : Bool) (cfg : Db.DbConfig) : IO (Except ApiError ResolvedDbTransport) :=
+  resolveDbTransportWith rawDeployEnv? onCloudRun cfg.name "" cfg.endpoint (some ∘ cfg.endpointForEnv)
+    cfg.devFallback? false cfg.usesTwoRoleRls (checkOrRegisterAppDb cfg.isDynamicExternal)
+
+def resolveDbMigrationConfigCore (rawDeployEnv? : Option String) (onCloudRun : Bool) (cfg : Db.DbConfig) : IO (Except ApiError ResolvedDbTransport) := do
+  if !cfg.usesTwoRoleRls then return ← resolveDbConfigCore rawDeployEnv? onCloudRun cfg
+  let some primaryMig := cfg.migrationEndpoint?.orElse (fun _ => cfg.migrationEndpointForEnv .prod)
+    | return .error (ApiError.internal s!"database `{cfg.name}` is missing a migration endpoint")
+  resolveDbTransportWith rawDeployEnv? onCloudRun cfg.name " migration endpoint" primaryMig cfg.migrationEndpointForEnv
+    (cfg.migrationEndpointForEnv .dev) true true (pure ∘ .ok)
+
 private def loadDeployEnvFlags : IO (Option String × Bool) := do
   let r ← loadNonEmptyEnv "QED_DEPLOY_ENV"
   let onCr ← if r.isNone then (·.isSome) <$> loadNonEmptyEnv "K_SERVICE" else pure false
   return (r, onCr)
-private abbrev DbCfgKey := Db.DbEndpoint × Option Db.DbEndpoint × Option (Qed.Cloud.EnvMap Db.DbEndpoint)
-private def dbCfgKey (c : Db.DbConfig) : DbCfgKey := (c.endpoint, c.devFallback?, c.envEndpoints?)
+private abbrev DbCfgKey := Db.DbEndpoint × Option Db.DbEndpoint × Option (Qed.Cloud.EnvMap Db.DbEndpoint) × Bool
+private def dbCfgKey (c : Db.DbConfig) : DbCfgKey := (c.endpoint, c.devFallback?, c.envEndpoints?, c.usesTwoRoleRls)
 structure DbResolveCache where
   (rawDeployEnv? : Option String) (onCloudRun : Bool) (primary? : Option (String × DbCfgKey × ResolvedDbTransport))
   (byName : Prim.StateBox (Std.HashMap String (DbCfgKey × ResolvedDbTransport)))
@@ -306,8 +327,8 @@ private def resolveDbConfig (cfg : Db.DbConfig) (cache? : Option DbResolveCache 
   match (if cfg.isDynamicExternal then none else cache?) with
   | none => let (r, c) ← loadDeployEnvFlags; resolveDbConfigCore r c cfg
   | some cache =>
-      if let some (pName, (pEp, pFb, pEnvs), pTr) := cache.primary? then
-        if cfg.name == pName && cfg.endpoint == pEp && cfg.devFallback? == pFb && cfg.envEndpoints? == pEnvs then return .ok pTr
+      if let some (pName, (pEp, pFb, pEnvs, pTwo), pTr) := cache.primary? then
+        if cfg.name == pName && cfg.endpoint == pEp && cfg.devFallback? == pFb && cfg.envEndpoints? == pEnvs && cfg.usesTwoRoleRls == pTwo then return .ok pTr
       let key := dbCfgKey cfg
       if let some (hKey, hTr) ← Prim.atomicRead cache.byName (·[cfg.name]?) then if hKey == key then return .ok hTr
       match ← resolveDbConfigCore cache.rawDeployEnv? cache.onCloudRun cfg with
@@ -353,7 +374,22 @@ private def runPgBackfills (url : String) (ssrfGuard : Bool) (tables : List Db.T
 initialize trgmEnsuredUrls : Std.Mutex (Std.HashSet String) ← Std.Mutex.new {}
 @[noinline] def migrateDatabase (cfg : Db.DbConfig) : IO (Except ApiError (List Db.MigrationStep)) := do
   if cfg.tables.isEmpty then return .ok []
-  withResolvedDb cfg none fun tr => ExceptT.run do
+  let (rawEnv?, onCr) ← loadDeployEnvFlags
+  let twoRole := cfg.usesTwoRoleRls
+  let (tr, runtimeRole?) ← if !twoRole then
+      match ← resolveDbConfigCore rawEnv? onCr cfg with
+      | .error e => return .error e | .ok tr => pure (tr, none)
+    else
+      let trMig ← match ← resolveDbMigrationConfigCore rawEnv? onCr cfg with | .error e => return .error e | .ok tr => pure tr
+      let trApp ← match ← resolveDbConfigCore rawEnv? onCr cfg with | .error e => return .error e | .ok tr => pure tr
+      match Db.PgWire.parsePgUrl trApp.url with
+      | .error e => return .error (ApiError.internal s!"invalid runtime database URL for `{cfg.name}`: {e}")
+      | .ok p =>
+          if p.user.isEmpty then return .error (ApiError.internal s!"two-role database `{cfg.name}` runtime URL must specify a PostgreSQL user")
+          pure (trMig, some p.user)
+  ExceptT.run do
+    if let some rRole := runtimeRole? then
+      liftE (mapApi (Db.MigrateExec.verifyTwoRoleSeparation tr.url tr.ssrfGuard rRole))
     let execOptDdl (ddl : String) : ExceptT ApiError IO Unit := if ddl.isEmpty then pure () else liftE (mapApi (Db.PgWire.execDdl tr.url ddl tr.ssrfGuard))
     if !cfg.extensions.isEmpty then
       if cfg.extensions.contains "vector" && (tr.url.contains "127.0.0.1" || tr.url.contains "localhost") then liftE (mapApi Db.PgWire.LocalPg.ensurePgvectorInstalled)
@@ -367,7 +403,11 @@ initialize trgmEnsuredUrls : Std.Mutex (Std.HashSet String) ← Std.Mutex.new {}
       return acc ++ Db.diffTableSchema (colRes.rows.toList.filterMap getCol) (idxRes.rows.toList.filterMap getCol) tbl true
     liftP ((Db.verifyMigrationSafe allSteps).mapError ApiError.internal); execOptDdl (Db.renderMigrationDdl allSteps)
     liftE (runPgBackfills tr.url tr.ssrfGuard cfg.tables cfg.backfills)
-    execOptDdl (Db.renderDatabaseCheckDdl cfg.tables); execOptDdl (Db.renderDatabaseRlsDdl cfg.tables); return allSteps
+    execOptDdl (Db.renderDatabaseCheckDdl cfg.tables)
+    execOptDdl (Db.renderDatabaseRlsDdl cfg.tables cfg.rlsFns (!twoRole))
+    if let some rRole := runtimeRole? then
+      liftE (mapApi (Db.MigrateExec.grantTwoRoleRuntimePrivileges tr.url tr.ssrfGuard rRole cfg.tables cfg.rlsFns (skipVerify := true)))
+    return allSteps
 
 private def runAead (op : ByteArray → ByteArray → ByteArray → IO (Except String ByteArray)) (keyEnv : String) (fallback? : Option String) (aad data : ByteArray) : IO (Except ApiError ByteArray) := do
   match ← resolveEnvWithDefault keyEnv (fallback?.bind fun s => if s.isEmpty then none else some s) with
@@ -418,6 +458,60 @@ private inductive NativeSinkMode where
   | none | cookies (ref : IO.Ref (Array SetCookie)) | sse (ref : IO.Ref (Array SseEvent)) | ws (ref : IO.Ref Bool)
   | split (cookieSink? : Option (IO.Ref (Array SetCookie))) (sseSink? : Option (IO.Ref (Array SseEvent)))
 
+private structure LiveProcEntry where
+  child : IO.Process.Child { stdin := .null, stdout := .piped, stderr := .piped }
+  stdoutTask : Task (Except IO.Error String)
+  stderrTask : Task (Except IO.Error String)
+
+initialize liveProcBox : Std.Mutex (UInt64 × Std.HashMap UInt64 LiveProcEntry) ← Std.Mutex.new (1, {})
+private def popLiveProc (id : UInt64) : IO (Option LiveProcEntry) :=
+  liveProcBox.atomically <| modifyGet fun (n, m) => match m[id]? with | some e => (some e, (n, m.erase id)) | none => (none, (n, m))
+private def putLiveProc (id : UInt64) (e : LiveProcEntry) : IO Unit :=
+  liveProcBox.atomically <| modify fun (n, m) => (n, m.insert id e)
+private def finishLiveProc (e : LiveProcEntry) (exitCode : UInt32) : IO ProcOutput := do
+  let stdout ← match e.stdoutTask.get with | .ok s => pure s | .error _ => pure ""
+  let stderr ← match e.stderrTask.get with | .ok s => pure s | .error _ => pure ""
+  return { exitCode, stdout, stderr }
+private def waitLiveProcLoop (e : LiveProcEntry) (deadlineMs stepMs : Nat) : Nat → IO (Option UInt32)
+  | 0 => e.child.tryWait
+  | fuel + 1 => do
+      if let some code ← e.child.tryWait then return some code
+      let now ← IO.monoMsNow
+      if now >= deadlineMs then return none
+      let waitNow := min stepMs (deadlineMs - now)
+      IO.sleep waitNow.toUInt32
+      waitLiveProcLoop e deadlineMs (min 50 (stepMs * 2)) fuel
+@[noinline] private def execProcSpawn (cmd : String) (args : Array String) (cwd? : Option String) (envVars : List (String × Option String)) : IO (Except ApiError ProcHandle) := do
+  let count ← liveProcBox.atomically (return (← get).2.size)
+  if count >= 256 then return .error (ApiError.internal "too many active spawned subprocesses (limit 256)")
+  try
+    let child ← IO.Process.spawn { cmd, args, cwd := cwd?.map System.FilePath.mk, env := envVars.toArray, stdin := .null, stdout := .piped, stderr := .piped }
+    let stdoutTask ← IO.asTask child.stdout.readToEnd .dedicated
+    let stderrTask ← IO.asTask child.stderr.readToEnd .dedicated
+    let pid ← liveProcBox.atomically <| modifyGet fun (n, m) => (n, (n + 1, m.insert n { child, stdoutTask, stderrTask }))
+    return .ok ⟨pid⟩
+  catch e => return .error (ApiError.internal e.toString)
+@[noinline] private def execProcWait (h : ProcHandle) (timeoutMs : Nat) : IO (Except ApiError (Option ProcOutput)) := do
+  let some entry ← popLiveProc h.id | return .error (ApiError.internal "unknown or already finished process handle")
+  try
+    let code? ← if timeoutMs == 0 then entry.child.tryWait else do
+      let deadline := (← IO.monoMsNow) + timeoutMs
+      waitLiveProcLoop entry deadline 2 (timeoutMs / 2 + 4)
+    match code? with
+    | some code => return .ok (some (← finishLiveProc entry code))
+    | none => putLiveProc h.id entry; return .ok none
+  catch e =>
+    putLiveProc h.id entry
+    return .error (ApiError.internal e.toString)
+@[noinline] private def execProcKill (h : ProcHandle) : IO (Except ApiError ProcOutput) := do
+  let some entry ← popLiveProc h.id | return .error (ApiError.internal "unknown or already finished process handle")
+  try
+    let code ← match ← entry.child.tryWait with
+      | some c => pure c
+      | none => do (try entry.child.kill catch _ => pure ()); entry.child.wait
+    return .ok (← finishLiveProc entry code)
+  catch e => return .error (ApiError.internal e.toString)
+
 @[inline] private def markBlocked : NativeSinkMode → IO Unit | .ws ref => ref.set true | _ => pure ()
 @[inline] private def runBlk {α : Type} (sink : NativeSinkMode) (act : IO α) : IO α := do markBlocked sink; act
 @[inline] private def runBlkIo {α : Type} (sink : NativeSinkMode) (act : IO α) : IO (Except ApiError α) := do
@@ -441,6 +535,9 @@ private def noDbErr : ApiError := ApiError.internal "database capability not ena
     | .procExec cmd args cwd? envVars => runBlkIo sink do
         let out ← IO.Process.output { cmd, args, cwd := cwd?.map System.FilePath.mk, env := envVars.toArray }
         return { exitCode := out.exitCode, stdout := out.stdout, stderr := out.stderr }
+    | .procSpawn cmd args cwd? envVars => runBlk sink (execProcSpawn cmd args cwd? envVars)
+    | .procWait h timeoutMs => runBlk sink (execProcWait h timeoutMs)
+    | .procKill h => runBlk sink (execProcKill h)
     | .fsRead path => runBlkIo sink (IO.FS.readBinFile path) | .fsWrite path data => runBlkIo sink (IO.FS.writeBinFile path data)
     | .fsMkdirAll path => runBlkIo sink (IO.FS.createDirAll path) | .fsExists path => runBlk sink (System.FilePath.mk path).pathExists
     | .fsRemoveAll path => runBlkIo sink do let p : System.FilePath := path; if ← p.pathExists then if ← p.isDir then IO.FS.removeDirAll p else IO.FS.removeFile p

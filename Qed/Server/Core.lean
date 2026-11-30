@@ -512,12 +512,32 @@ deriving Inhabited
 /-- Output of a direct subprocess invocation (`Proc.exec`, without shell interpolation). -/
 structure ProcOutput where (exitCode : UInt32) (stdout stderr : String) deriving Inhabited, DecidableEq, Repr
 
+/-- Opaque handle to a running child process returned by `Proc.spawn` (reaped by `Proc.wait` or `Proc.kill`). -/
+structure ProcHandle where (id : UInt64) deriving Inhabited, DecidableEq, Repr
+
+/-- Outcome of `Proc.execWithHeartbeat`: natural exit, cancellation via heartbeat returning `false`, or max-tick timeout. -/
+inductive ProcRunResult where
+  | exited (output : ProcOutput)
+  | cancelled (output : ProcOutput)
+  | timedOut (output : ProcOutput)
+deriving Inhabited, DecidableEq, Repr
+
+def ProcRunResult.output : ProcRunResult → ProcOutput
+  | .exited o | .cancelled o | .timedOut o => o
+
 instance : ToJson ProcOutput := ⟨fun o => .obj [("exitCode", toJson o.exitCode.toNat), ("stdout", .str o.stdout), ("stderr", .str o.stderr)]⟩
 instance : FromJson ProcOutput := ⟨fun j => do
   let code : Nat ← j.field "exitCode" >>= fromJson
   return { exitCode := code.toUInt32, stdout := ← j.field "stdout" >>= fromJson, stderr := ← j.field "stderr" >>= fromJson }⟩
 qed_equiv_codec% proto [] (ProcOutput,
   fun o => (o.exitCode, o.stdout, o.stderr), fun p : UInt32 × String × String => ⟨p.1, p.2.1, p.2.2⟩, fun ⟨_, _, _⟩ => rfl)
+
+instance : ToJson ProcRunResult := ⟨fun r =>
+  let (tag, o) := match r with | .exited o => ("exited", o) | .cancelled o => ("cancelled", o) | .timedOut o => ("timedOut", o)
+  .obj [("status", .str tag), ("output", toJson o)]⟩
+instance : FromJson ProcRunResult := ⟨fun j => do
+  let tag : String ← j.field "status" >>= fromJson; let o : ProcOutput ← j.field "output" >>= fromJson
+  match tag with | "exited" => pure (.exited o) | "cancelled" => pure (.cancelled o) | "timedOut" => pure (.timedOut o) | s => throw s!"unknown ProcRunResult status `{s}`"⟩
 
 /-- Compile-time RPC/service method metadata exposed for `invariant` checks. -/
 structure RpcMeta where (name : String) (requiresAuth isReadOnly : Bool) deriving Inhabited, DecidableEq, Repr
@@ -577,6 +597,9 @@ inductive ServerEffect : Type where
   | aeadEncrypt (keyEnv : String) (fallback? : Option String) (aad pt : ByteArray)
   | aeadDecrypt (keyEnv : String) (fallback? : Option String) (aad ct : ByteArray)
   | procExec (cmd : String) (args : Array String) (cwd? : Option String) (env : List (String × Option String))
+  | procSpawn (cmd : String) (args : Array String) (cwd? : Option String) (env : List (String × Option String))
+  | procWait (handle : ProcHandle) (timeoutMs : Nat)
+  | procKill (handle : ProcHandle)
   | fsRead (path : String) | fsWrite (path : String) (data : ByteArray)
   | fsMkdirAll (path : String) | fsRemoveAll (path : String) | fsExists (path : String) | fsMktempDir (prefixStr : String)
 
@@ -586,7 +609,9 @@ inductive ServerEffect : Type where
   | .dbTxRollback _ _ | .setCookie _ | .sendSse _ | .wsBroadcast _ _ | .sleep _ => Unit
   | .readEnv _ => Option String | .nowMs => UInt64 | .randomHex _ => String | .randomBytes _ => ByteArray
   | .aeadEncrypt _ _ _ _ | .aeadDecrypt _ _ _ _ => Except ApiError ByteArray
-  | .procExec _ _ _ _ => Except ApiError ProcOutput
+  | .procExec _ _ _ _ | .procKill _ => Except ApiError ProcOutput
+  | .procSpawn _ _ _ _ => Except ApiError ProcHandle
+  | .procWait _ _ => Except ApiError (Option ProcOutput)
   | .fsRead _ => Except ApiError ByteArray
   | .fsWrite _ _ | .fsMkdirAll _ | .fsRemoveAll _ => Except ApiError Unit
   | .fsExists _ => Bool | .fsMktempDir _ => Except ApiError String
@@ -614,6 +639,9 @@ variable {m : Type → Type} [MonadServer m]
 @[reducible, inline] def aeadEncrypt (keyEnv : String) (fallback? : Option String) (aad pt : ByteArray) : m (Except ApiError ByteArray) := exec (.aeadEncrypt keyEnv fallback? aad pt)
 @[reducible, inline] def aeadDecrypt (keyEnv : String) (fallback? : Option String) (aad ct : ByteArray) : m (Except ApiError ByteArray) := exec (.aeadDecrypt keyEnv fallback? aad ct)
 @[reducible, inline] def procExec (cmd : String) (args : Array String) (cwd? : Option String := none) (env : List (String × Option String) := []) : m (Except ApiError ProcOutput) := exec (.procExec cmd args cwd? env)
+@[reducible, inline] def procSpawn (cmd : String) (args : Array String) (cwd? : Option String := none) (env : List (String × Option String) := []) : m (Except ApiError ProcHandle) := exec (.procSpawn cmd args cwd? env)
+@[reducible, inline] def procWait (handle : ProcHandle) (timeoutMs : Nat := 0) : m (Except ApiError (Option ProcOutput)) := exec (.procWait handle timeoutMs)
+@[reducible, inline] def procKill (handle : ProcHandle) : m (Except ApiError ProcOutput) := exec (.procKill handle)
 @[reducible, inline] def fsRead (path : String) : m (Except ApiError ByteArray) := exec (.fsRead path)
 @[reducible, inline] def fsWrite (path : String) (data : ByteArray) : m (Except ApiError Unit) := exec (.fsWrite path data)
 @[reducible, inline] def fsMkdirAll (path : String) : m (Except ApiError Unit) := exec (.fsMkdirAll path)
@@ -680,7 +708,7 @@ variable {σ α β γ : Type} {Inv Inv₁ Inv₂ : σ → Prop} {A A₁ A₂ : P
 @[reducible] def ServerEffect.isDecrypt : ServerEffect → Bool | .aeadDecrypt _ _ _ _ => true | _ => false
 @[reducible] def ServerEffect.isCrypto : ServerEffect → Bool | .aeadEncrypt _ _ _ _ | .aeadDecrypt _ _ _ _ => true | _ => false
 @[reducible] def ServerEffect.isDbWrite : ServerEffect → Bool | .dbExec _ q _ | .dbTxExec _ _ q => q.isWrite | .dbExecDdl _ => true | _ => false
-@[reducible] def ServerEffect.isProc : ServerEffect → Bool | .procExec _ _ _ _ => true | _ => false
+@[reducible] def ServerEffect.isProc : ServerEffect → Bool | .procExec _ _ _ _ | .procSpawn _ _ _ _ | .procWait _ _ | .procKill _ => true | _ => false
 @[reducible] def ServerEffect.isFs : ServerEffect → Bool | .fsRead _ | .fsWrite _ _ | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => true | _ => false
 
 inductive ProgEffSpec {σ α : Type} (Inv : σ → Prop) (AllowAtomic : Prop) (Step : σ → σ → Prop) (EffOk : ServerEffect → Prop) (Post : α → Prop) : ThreadProg σ α → Prop where
@@ -1066,6 +1094,81 @@ namespace Proc
 def execOk [Monad m] [MonadServer m] (cmd : String) (args : Array String := #[]) (cwd? : Option String := none) (env : List (String × Option String) := []) : m (Except ApiError String) :=
   MonadServer.procExec cmd args cwd? env >>= fun r => Pure.pure <| r.bind fun out => if out.exitCode == 0 then .ok out.stdout else .error (ApiError.internal s!"`{cmd}` exited with status {out.exitCode}: {out.stderr}")
 instance (cmd : String) (args : Array String) (cwd? : Option String) (env : List (String × Option String)) : SafeIO (execOk (m := ThreadProg σ) cmd args cwd? env) := ⟨noAtomic_exec_map _ _⟩
+@[reducible] def spawn [MonadServer m] (cmd : String) (args : Array String := #[]) (cwd? : Option String := none) (env : List (String × Option String) := []) : m (Except ApiError ProcHandle) := MonadServer.procSpawn cmd args cwd? env
+@[reducible] def wait [MonadServer m] (handle : ProcHandle) (timeoutMs : Nat := 0) : m (Except ApiError (Option ProcOutput)) := MonadServer.procWait handle timeoutMs
+@[reducible] def kill [MonadServer m] (handle : ProcHandle) : m (Except ApiError ProcOutput) := MonadServer.procKill handle
+
+private def execWithHeartbeatLoop [Monad m] [MonadServer m] (h : ProcHandle) (intervalMs : Nat)
+    (onTick : m (Except ApiError Bool)) : Nat → m (Except ApiError ProcRunResult)
+  | 0 => MonadServer.procKill h >>= fun r => Pure.pure (r.map .timedOut)
+  | rem + 1 =>
+      MonadServer.procWait h intervalMs >>= fun
+        | .error e => Pure.pure (.error e)
+        | .ok (some out) => Pure.pure (.ok (.exited out))
+        | .ok none =>
+            onTick >>= fun
+              | .error e => MonadServer.procKill h >>= fun _ => Pure.pure (.error e)
+              | .ok false => MonadServer.procKill h >>= fun r => Pure.pure (r.map .cancelled)
+              | .ok true => execWithHeartbeatLoop h intervalMs onTick rem
+
+/-- Spawn a direct subprocess and poll it every `intervalMs` for up to `maxTicks` ticks, running
+    `onTick` while it is still running. Returning `.ok false` from `onTick` kills and reaps the
+    child (`.cancelled`), returning `.error e` kills the child and propagates `e`, and exhausting
+    `maxTicks` kills and reaps the child (`.timedOut`). -/
+def execWithHeartbeat [Monad m] [MonadServer m] (cmd : String) (args : Array String := #[])
+    (intervalMs : Nat := 5000) (maxTicks : Nat := 120)
+    (onTick : m (Except ApiError Bool) := Pure.pure (.ok true))
+    (cwd? : Option String := none) (env : List (String × Option String) := []) :
+    m (Except ApiError ProcRunResult) :=
+  MonadServer.procSpawn cmd args cwd? env >>= fun
+    | .error e => Pure.pure (.error e)
+    | .ok h => execWithHeartbeatLoop h intervalMs onTick maxTicks
+
+private theorem progEffSpec_execWithHeartbeatLoop {Inv : σ → Prop} {A : Prop} {Step : σ → σ → Prop}
+    {EffOk : ServerEffect → Prop} {h : ProcHandle} {intervalMs : Nat}
+    {onTick : ThreadProg σ (Except ApiError Bool)}
+    (hWait : EffOk (.procWait h intervalMs)) (hKill : EffOk (.procKill h))
+    (hTick : ProgEffSpec Inv A Step EffOk (fun _ => True) onTick) :
+    ∀ n : Nat, ProgEffSpec Inv A Step EffOk (fun _ => True) (execWithHeartbeatLoop (m := ThreadProg σ) h intervalMs onTick n)
+  | 0 => ProgEffSpec.exec_bind (.procKill h) hKill fun _ => .pure _ trivial
+  | rem + 1 =>
+      ProgEffSpec.exec_bind (.procWait h intervalMs) hWait fun
+        | .error _ | .ok (some _) => .pure _ trivial
+        | .ok none => hTick.bind fun
+            | .error _, _ | .ok false, _ => ProgEffSpec.exec_bind (.procKill h) hKill fun _ => .pure _ trivial
+            | .ok true, _ => progEffSpec_execWithHeartbeatLoop hWait hKill hTick rem
+
+theorem progEffSpec_execWithHeartbeat {Inv : σ → Prop} {A : Prop} {Step : σ → σ → Prop}
+    {EffOk : ServerEffect → Prop} {Post : Except ApiError ProcRunResult → Prop}
+    {cmd : String} {args : Array String} {intervalMs maxTicks : Nat}
+    {onTick : ThreadProg σ (Except ApiError Bool)} {cwd? : Option String} {env : List (String × Option String)}
+    (hSpawn : EffOk (.procSpawn cmd args cwd? env))
+    (hWait : ∀ h, EffOk (.procWait h intervalMs)) (hKill : ∀ h, EffOk (.procKill h))
+    (hTick : ProgEffSpec Inv A Step EffOk (fun _ => True) onTick) (hPost : ∀ r, Post r) :
+    ProgEffSpec Inv A Step EffOk Post (execWithHeartbeat (m := ThreadProg σ) cmd args intervalMs maxTicks onTick cwd? env) :=
+  ProgEffSpec.mono
+    (ProgEffSpec.exec_bind (.procSpawn cmd args cwd? env) hSpawn fun
+      | .error _ => .pure _ trivial
+      | .ok h => progEffSpec_execWithHeartbeatLoop (hWait h) (hKill h) hTick maxTicks)
+    id (fun _ h => h) (fun _ _ _ _ h => h) (fun _ h => h) (fun r _ => hPost r)
+
+theorem progEffSpec_execWithHeartbeat_bind {Inv : σ → Prop} {A : Prop} {Step : σ → σ → Prop}
+    {EffOk : ServerEffect → Prop} {β : Type} {Post : β → Prop}
+    {cmd : String} {args : Array String} {intervalMs maxTicks : Nat}
+    {onTick : ThreadProg σ (Except ApiError Bool)} {cwd? : Option String} {env : List (String × Option String)}
+    {k : Except ApiError ProcRunResult → ThreadProg σ β}
+    (hSpawn : EffOk (.procSpawn cmd args cwd? env))
+    (hWait : ∀ h, EffOk (.procWait h intervalMs)) (hKill : ∀ h, EffOk (.procKill h))
+    (hTick : ProgEffSpec Inv A Step EffOk (fun _ => True) onTick)
+    (hk : ∀ r, ProgEffSpec Inv A Step EffOk Post (k r)) :
+    ProgEffSpec Inv A Step EffOk Post (execWithHeartbeat (m := ThreadProg σ) cmd args intervalMs maxTicks onTick cwd? env >>= k) :=
+  (progEffSpec_execWithHeartbeat hSpawn hWait hKill hTick fun _ => trivial).bind fun r _ => hk r
+
+instance (cmd : String) (args : Array String) (intervalMs maxTicks : Nat)
+    (onTick : ThreadProg σ (Except ApiError Bool)) [ht : SafeIO onTick]
+    (cwd? : Option String) (env : List (String × Option String)) :
+    SafeIO (execWithHeartbeat (m := ThreadProg σ) cmd args intervalMs maxTicks onTick cwd? env) :=
+  ⟨progEffSpec_execWithHeartbeat trivial (fun _ => trivial) (fun _ => trivial) ht.noAtomic (fun _ => trivial)⟩
 end Proc
 namespace Fs
 @[reducible] def readBytes [MonadServer m] (path : String) : m (Except ApiError ByteArray) := MonadServer.fsRead path

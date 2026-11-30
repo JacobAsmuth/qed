@@ -419,6 +419,8 @@ private def isHardcodedSecretExpr (e : Expr) (fuel : Nat := 12) : Bool :=
 
 private structure SqlMatchCtx where
   env        : Environment
+  dbOwner    : Name := .anonymous
+  ctxExpr?   : Option Expr := none
   sqlDepth   : Nat := 0
   leanDepth  : Nat := 0
   sqlToLean  : Array (Option Nat) := #[]
@@ -670,6 +672,41 @@ private def isIdLamExpr (e : Expr) : Bool :=
   | .lam _ _ (.bvar 0) _ => true
   | _ => false
 
+private def findDbRlsFnSpec? (env : Environment) (dbOwner : Name) (sqlNm : String) : Option (String × Nat) :=
+  if dbOwner.isAnonymous || !hasOwnerMarker env dbOwner `_qed_database_marker then none
+  else match env.find? (dbOwner ++ `config) with
+    | some (.defnInfo dv) =>
+        let v := dv.value.consumeMData
+        if v.getAppFn.consumeMData.isConstOf `Qed.Server.Db.DbConfig.mk && v.getAppArgs.size == 12 then
+          (extractListElems? v.getAppArgs[11]!).bind fun elems =>
+            elems.findSome? fun elem =>
+              let e := elem.consumeMData
+              if e.getAppFn.consumeMData.isConstOf `Qed.Server.Db.RlsFnSchema.mk && e.getAppArgs.size == 4 then
+                match extractStrLit? e.getAppArgs[0]!, extractStrLit? e.getAppArgs[1]!, extractListElems? e.getAppArgs[2]! with
+                | some fnName, some sNm, some pTys => if sNm == sqlNm then some (fnName, pTys.size) else none
+                | _, _, _ => none
+              else none
+        else none
+    | _ => none
+
+private def extractRlsFnArgs (e : Expr) : Nat → Option (Array Expr)
+  | 0 => none
+  | f + 1 =>
+      let e := e.consumeMData
+      let fn := e.getAppFn.consumeMData; let args := e.getAppArgs
+      if fn.isConstOf `Qed.Server.Db.SqlExpr.rlsArgPair && args.size == 2 then
+        (extractRlsFnArgs args[1]! f).map fun rest => #[args[0]!] ++ rest
+      else some #[e]
+
+private def betaApplyDef (v : Expr) (args : Array Expr) : Option Expr :=
+  let rec go (e : Expr) (i : Nat) : Option Expr :=
+    if h : i < args.size then
+      match e.consumeMData with
+      | .lam _ _ b _ => go (b.instantiate1 args[i]) (i + 1)
+      | _ => none
+    else some e
+  go v 0
+
 private def sqlExprMatchesLean (c : SqlMatchCtx) (sqlE leanE : Expr) : Nat → Bool
   | 0 => false
   | f + 1 =>
@@ -757,6 +794,37 @@ private def sqlExprMatchesLean (c : SqlMatchCtx) (sqlE leanE : Expr) : Nat → B
             | some subTbl, some al, some leanTbl, .lam _ _ lBody _ =>
                 subTbl == leanTbl && sqlExprMatchesLean (c.pushRowScope (some al)) sArgs[2]! lBody f
             | _, _, _, _ => false
+        | .const `Qed.Server.Db.SqlExpr.rlsFnCall0 _ | .const `Qed.Server.Db.SqlExpr.rlsFnCall _ =>
+            let isZero := sFn.isConstOf `Qed.Server.Db.SqlExpr.rlsFnCall0
+            if (if isZero then sArgs.size != 2 else sArgs.size != 3) then false
+            else
+              let fbE := if isZero then sArgs[1]! else sArgs[2]!
+              let sqlArgs? := if isZero then some #[] else extractRlsFnArgs sArgs[1]! 64
+              match extractSqlIdent? sArgs[0]!, sqlArgs?, c.snapLevel?, c.ctxExpr? with
+              | some sqlNm, some sqlArgs, some sLvl, some ctxE =>
+                  match findDbRlsFnSpec? c.env c.dbOwner sqlNm with
+                  | some (fnName, expArity) =>
+                      let boolConst := c.dbOwner ++ Name.mkSimple s!"{fnName}_rlsBool"
+                      sqlArgs.size == expArity &&
+                      lFn.isConstOf boolConst && lArgs.size == 2 + expArity &&
+                      (match lArgs[0]!.consumeMData with
+                       | .bvar j => j < c.leanDepth && c.leanDepth - 1 - j == sLvl
+                       | _ => false) &&
+                      outerExprEq { c with sqlDepth := 0, sqlToLean := #[] } 0 ctxE lArgs[1]! 512 &&
+                      ((Array.range expArity).all fun i =>
+                        let sa := sqlArgs[i]!; let la := lArgs[2 + i]!
+                        sqlExprMatchesLean c sa la f ||
+                        (unwrapOptSome? la).any (sqlExprMatchesLean c sa · f) ||
+                        (let saC := sa.consumeMData
+                         saC.getAppFn.consumeMData.isConstOf `Qed.Server.Db.SqlExpr.param &&
+                         saC.getAppArgs.size == 1 &&
+                         saC.getAppArgs[0]!.consumeMData.isConstOf `Qed.Server.Db.SqlVal.null &&
+                         isOptNoneExpr la)) &&
+                      match c.env.find? boolConst with
+                      | some (.defnInfo dv) => (betaApplyDef dv.value lArgs).any (sqlExprMatchesLean c fbE · f)
+                      | _ => false
+                  | none => false
+              | _, _, _, _ => false
         | .const `Qed.Server.Db.SqlExpr.fn1 _ =>
             if sArgs.size != 2 then false
             else match sArgs[0]!.consumeMData.constName? with
@@ -999,11 +1067,11 @@ private def sqlWhereHasTopEqCol (col : String) (sqlW : Expr) : Nat → Bool
         | _ => false
       else false
 
-private def mkWhereMatchCtx (env : Environment) (tblName : String) (isCross : Bool) : SqlMatchCtx :=
+private def mkWhereMatchCtx (env : Environment) (dbOwner : Name) (ctxE : Expr) (tblName : String) (isCross : Bool) : SqlMatchCtx :=
   if isCross then
-    { env, sqlDepth := 0, leanDepth := 3, sqlToLean := #[], rowScopes := #[(some tblName, 1), (none, 1)], snapLevel? := some 0 }
+    { env, dbOwner, ctxExpr? := some ctxE, sqlDepth := 0, leanDepth := 3, sqlToLean := #[], rowScopes := #[(some tblName, 1), (none, 1)], snapLevel? := some 0 }
   else
-    { env, sqlDepth := 0, leanDepth := 2, sqlToLean := #[], rowScopes := #[(some tblName, 0), (none, 0)], snapLevel? := none }
+    { env, dbOwner, ctxExpr? := some ctxE, sqlDepth := 0, leanDepth := 2, sqlToLean := #[], rowScopes := #[(some tblName, 0), (none, 0)], snapLevel? := none }
 
 private def checkFieldColVal (env : Environment) (expectedFld : String) (colE valE expectedBase : Expr) : Bool :=
   extractSqlIdent? colE == some expectedFld &&
@@ -1255,7 +1323,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
     let rowBvar := Expr.bvar (conclDepth - (if isCross then 2 else 1))
     unless (checkPolicyApp tblPrefix allowedPols isCross ctxE conclDepth rowBvar concl).isSome do
       err s!"policy proof for `{tblName}` must conclude one of {allowedPols.toList} for the same `ctx` as `auth`"
-    unless sqlExprMatchesLean (mkWhereMatchCtx env tblName isCross) sqlW predBody 512 do
+    unless sqlExprMatchesLean (mkWhereMatchCtx env dbOwner ctxE tblName isCross) sqlW predBody 512 do
       err s!"SQL `WHERE` predicate on `{tblName}` does not match the Lean policy proof predicate"
   let checkSimpleQueryOp (expArity pIdx cfgIdx qIdx authIdx : Nat) (qCtor : Name) (qArity tblIdx whereIdx : Nat) (allowedPols : Array String) : Except String Unit := do
     if args.size != expArity then err s!"expected {expArity} arguments, got {args.size}"
@@ -1279,7 +1347,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
     let tblPrefix := dbOwner ++ Name.mkSimple tblName
     let some (isCross, predBody, concl, conclDepth) := extractRowPredGoal? dbOwner tblName pExpr
       | err s!"{opDesc} policy obligation on `{tblName}` malformed"
-    unless sqlExprMatchesLean (mkWhereMatchCtx env tblName isCross) sqlW predBody 512 do
+    unless sqlExprMatchesLean (mkWhereMatchCtx env dbOwner ctxE tblName isCross) sqlW predBody 512 do
       err s!"SQL `WHERE` predicate on `{opShort} {tblName}` does not match Lean proof predicate"
     let rowBvar := Expr.bvar (conclDepth - (if isCross then 2 else 1))
     if (checkPolicyApp tblPrefix #["ReadPolicy"] isCross ctxE conclDepth rowBvar concl).isSome then
@@ -1326,7 +1394,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
         unless invConcl.getAppFn.consumeMData.isConstOf (tblPrefix ++ `RowInv) && invConcl.getAppArgs.size == 1 do
           err s!"update RowInv obligation on `{tblName}` must conclude `{tblPrefix}.RowInv`"
         let newRowE := invConcl.getAppArgs[0]!.headBeta
-        unless sqlExprMatchesLean (mkWhereMatchCtx env tblName isCross) qArgs[2]! invPred 512 do
+        unless sqlExprMatchesLean (mkWhereMatchCtx env dbOwner ctxE tblName isCross) qArgs[2]! invPred 512 do
           err s!"SQL `WHERE` predicate on `update {tblName}` does not match Lean proof predicate"
         unless verifyUpdateSetsMatchNewRow env tblPrefix tblName isCross invDepth qArgs[1]! newRowE do
           err s!"SQL `SET` assignments on `update {tblName}` do not match verified post-update row expression"
@@ -1368,7 +1436,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
       let tblPrefix := dbOwner ++ Name.mkSimple tblName
       let some (isCross, predBody, concl, conclDepth) := extractRowPredGoal? dbOwner tblName args[4]!
         | err s!"projected select policy obligation on `{tblName}` malformed"
-      unless sqlExprMatchesLean (mkWhereMatchCtx env tblName isCross) qArgs[2]! predBody 512 do
+      unless sqlExprMatchesLean (mkWhereMatchCtx env dbOwner ctxE tblName isCross) qArgs[2]! predBody 512 do
         err s!"SQL `WHERE` predicate on projected select `{tblName}` does not match Lean proof predicate"
       let rowBvar := Expr.bvar (conclDepth - (if isCross then 2 else 1))
       if (checkPolicyApp tblPrefix #["ReadPolicy"] isCross ctxE conclDepth rowBvar concl).isSome then
@@ -1490,7 +1558,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
                 let conclDepth := depth + 2
                 unless (checkPolicyApp tblPrefix #["InsertPolicy"] isCross ctxE conclDepth (newRowE.liftLooseBVars 0 conclDepth) concl).isSome do
                   err s!"guarded insert on `{tblName}` must conclude `{tblPrefix}.InsertPolicy` for matching `ctx` and `newRow`"
-                let mCtx : SqlMatchCtx := { env, sqlDepth := 0, leanDepth := depth + 1, sqlToLean := #[], rowScopes := #[], snapLevel? := if isCross then some 0 else none }
+                let mCtx : SqlMatchCtx := { env, dbOwner, ctxExpr? := some ctxE, sqlDepth := 0, leanDepth := depth + 1, sqlToLean := #[], rowScopes := #[], snapLevel? := if isCross then some 0 else none }
                 unless sqlExprMatchesLean mCtx guardSql pEq.getAppArgs[1]!.headBeta 512 do
                   err s!"SQL insert guard on `{tblName}` does not match Lean proof predicate"
             | _ => err s!"guarded insert proof shape on `{tblName}` malformed"
@@ -1581,7 +1649,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
                 err s!"guarded insertMany on `{tblName}` must conclude `{tblPrefix}.InsertPolicy` for matching `ctx` and `r`"
               let rowLvl := if isCross then 1 else 0
               let mCtx : SqlMatchCtx := {
-                env, sqlDepth := 0, leanDepth := baseDepth + 3, sqlToLean := #[],
+                env, dbOwner, ctxExpr? := some ctxE, sqlDepth := 0, leanDepth := baseDepth + 3, sqlToLean := #[],
                 rowScopes := #[(some "_v", rowLvl), (none, rowLvl)], snapLevel? := if isCross then some 0 else none }
               unless sqlExprMatchesLean mCtx guardSql pEq.getAppArgs[1]!.headBeta 512 do
                 err s!"SQL insertMany guard on `{tblName}` does not match Lean proof predicate"
@@ -1732,7 +1800,7 @@ private def verifyServerRlsExpr (env : Environment) (declName modName : Name) (r
                   match declName with
                   | .str dbOwner "config" =>
                       unless hasOwnerMarker env dbOwner `_qed_database_marker && env.contains (dbOwner ++ `tables) &&
-                             args.size == 9 && extractBoolLit? args[7]! == some false do
+                             args.size == 12 && extractBoolLit? args[7]! == some false do
                         throw s!"rls gate: `DbConfig.mk` in `{declName}` ({modName}) must be an authentic `database` config"
                   | _ => throw s!"rls gate: `DbConfig.mk` is forbidden outside `<Db>.config` (found in `{declName}` in `{modName}`)"
                 else if c == `Qed.Server.ServerJob.mkSystem || c == `Qed.Server.VerifiedJob.mkSystem then
@@ -1917,7 +1985,7 @@ def isServerOnlyDeclName (env : Environment) : Name → Bool
       if s.startsWith "_closed_" then isServerOnlyDeclName env owner && !isBenignEmptyCseThunk env (.str owner s)
       else ((serverOnlyLeaves.contains s || s.endsWith "_step" || s.endsWith "_handler" || s.endsWith "_project") && isServerOwner env owner) ||
         (dbOnlyLeaves.contains s && hasOwnerMarker env owner `_qed_database_marker) ||
-        ((dbMetaLeaves.contains s || s.startsWith "ColReadPolicy_") && (hasOwnerMarker env owner `_qed_database_marker || hasOwnerMarker env owner.getPrefix `_qed_database_marker)) ||
+        ((dbMetaLeaves.contains s || s.startsWith "ColReadPolicy_" || s.endsWith "_rlsBool") && (hasOwnerMarker env owner `_qed_database_marker || hasOwnerMarker env owner.getPrefix `_qed_database_marker)) ||
         (s == "config" && hasOwnerMarker env owner `_qed_auth_marker) || (s == "spec" && hasOwnerMarker env owner `_qed_deploy_marker) ||
         (s == "baseUrl" && externalHasSecrets env owner) ||
         (s == "secrets" && (isServerOwner env owner || secretOwnerMarkers.any (hasOwnerMarker env owner ·))) ||

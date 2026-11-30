@@ -112,7 +112,7 @@ private def srvExItemP : Parser :=
   withP `Qed.Server.srvExWithStrEq (atomic (symbol "with" >> (identEq `env <|> identEq `header <|> identEq `file)) >> strLit >> "=" >> qExpr) <|>
   withP `Qed.Server.srvExWithExpr  (atomic (symbol "with" >> (identEq `user <|> identEq `role)) >> qExpr) <|>
   withP `Qed.Server.srvExWithHttp  (atomic (symbol "with" >> (identEq `http <|> identEq `http_error)) >> srvExMethod >> strLit >> "=>" >> numLit >> optional (checkLineEq >> qExpr)) <|>
-  withP `Qed.Server.srvExWithProc  (atomic (symbol "with" >> identEq `proc) >> strLit >> "=>" >> numLit >> optional (checkLineEq >> qExpr)) <|>
+  withP `Qed.Server.srvExWithProc  (atomic (symbol "with" >> identEq `proc) >> strLit >> optional (checkLineEq >> identEq `after >> numLit) >> "=>" >> numLit >> optional (checkLineEq >> qExpr)) <|>
   withP `Qed.Server.srvExDb        (atomic (symbol "with" >> identEq `db) >> ident >> "=" >> qExpr) <|>
   withP `Qed.Server.srvExCall      (atomic (identEq `call) >> ident >> checkNoWsBefore "" >> "(" >> commaSep qExpr >> ")") <|>
   withP `Qed.Server.srvExReq       (atomic (extHttpMethod >> strLit)) <|>

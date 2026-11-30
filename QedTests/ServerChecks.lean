@@ -757,6 +757,71 @@ bad_svc "Server invariant `no_proc` failed in `badNoProc`" BadNoProcSvc :
     no_proc
     return await Proc.execOk("echo", ["hi"])?
 
+bad_svc "Server invariant `no_proc` failed in `badNoProcSpawn`" BadNoProcSpawnSvc :
+  fn badNoProcSpawn() -> ProcHandle!:
+    no_proc
+    return await Proc.spawn("echo", ["hi"])?
+
+server HeartbeatWorkerSrv:
+  state heartbeats : Nat = 0
+  state cancelFlag : Bool = false
+
+  invariant boundedHeartbeats: heartbeats <= 100
+
+  fn runWithLease(cmd: String, maxTicks: Nat) -> String!:
+    let child = await Proc.spawn(cmd, ["build"])?
+    for _ in range(0, maxTicks):
+      let out? = await Proc.wait(child, 1000)?
+      if let some(out) = out?:
+        return f"exited:{out.stdout}"
+      atomic:
+        if heartbeats < 100:
+          heartbeats += 1
+        let cancelled = cancelFlag
+      if cancelled:
+        let killed = await Proc.kill(child)?
+        return f"cancelled:{killed.exitCode}"
+    let timed = await Proc.kill(child)?
+    return f"timedOut:{timed.exitCode}"
+
+  every 10s pollBuild -> Bool!:
+    let res = await runWithLease("docker", 3)?
+    return res.startsWith("exited:")
+
+  example heartbeatExitsAfterTwoTicks:
+    with proc "docker" after 2 => 0 "img-sha-1"
+    call runWithLease("docker", 5)
+    expect ok("exited:img-sha-1")
+    expect proc_calls == 1
+    expect proc_kills == 0
+    expect slept_ms == 2000
+    expect state.heartbeats == 2
+
+  example heartbeatCancelsAndKills:
+    with state = { heartbeats = 0, cancelFlag = true }
+    with proc "docker" after 5 => 0 "never"
+    call runWithLease("docker", 5)
+    expect ok("cancelled:137")
+    expect proc_calls == 1
+    expect proc_kills == 1
+    expect state.heartbeats == 1
+
+  example heartbeatTimesOutAndKills:
+    with proc "docker" after 10 => 0 "never"
+    call runWithLease("docker", 2)
+    expect ok("timedOut:137")
+    expect proc_calls == 1
+    expect proc_kills == 1
+    expect state.heartbeats == 2
+
+  example jobRunsWithHeartbeat:
+    with proc "docker" after 1 => 0 "job-ok"
+    call pollBuild()
+    expect ok(true)
+    expect proc_calls == 1
+    expect proc_kills == 0
+    expect state.heartbeats == 1
+
 bad_svc "Server invariant `no_fs` failed in `badNoFs`" BadNoFsSvc :
   fn badNoFs(p: String) -> String!:
     no_fs

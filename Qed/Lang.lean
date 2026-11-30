@@ -500,7 +500,7 @@ private def parseTypeModNode (m : Syntax) : Except (Syntax × String) TypeMod :=
 private def resolveBaseTypeTerm (baseId : Ident) : Term := match baseId.getId with
   | `Bytes => mkIdentFrom baseId `Qed.Bytes | `Json => mkIdentFrom baseId `Qed.Json | `Secret => mkIdentFrom baseId `Qed.Secret
   | `Timestamp => mkIdentFrom baseId `Qed.Timestamp | `Uuid => mkIdentFrom baseId `Qed.Uuid
-  | `WebhookUrl => mkIdentFrom baseId `Qed.Server.WebhookUrl | `ProcOutput => mkIdentFrom baseId `Qed.Server.ProcOutput | `OutboundResp => mkIdentFrom baseId `Qed.Server.OutboundResp
+  | `WebhookUrl => mkIdentFrom baseId `Qed.Server.WebhookUrl | `ProcOutput => mkIdentFrom baseId `Qed.Server.ProcOutput | `ProcHandle => mkIdentFrom baseId `Qed.Server.ProcHandle | `ProcRunResult => mkIdentFrom baseId `Qed.Server.ProcRunResult | `OutboundResp => mkIdentFrom baseId `Qed.Server.OutboundResp
   | `SqlIdent => mkIdentFrom baseId `Qed.Server.Db.SqlIdent | `SqlVal => mkIdentFrom baseId `Qed.Server.Db.SqlVal | `DbRow => mkIdentFrom baseId `Qed.Server.Db.DbRow
   | `PgHandle => mkIdentFrom baseId `Qed.Server.Db.PgHandle | `PgTableInfo => mkIdentFrom baseId `Qed.Server.Db.PgTableInfo
   | `PgColumnInfo => mkIdentFrom baseId `Qed.Server.Db.PgColumnInfo | `PgIndexInfo => mkIdentFrom baseId `Qed.Server.Db.PgIndexInfo

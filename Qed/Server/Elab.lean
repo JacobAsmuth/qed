@@ -688,7 +688,7 @@ private inductive SrvExCheck where | ok (rk : Nat) (val? : Option Term) | err (c
 private inductive SrvExStep where
   | withEq (kw : Name) (val : Term) | withStrEq (kw : Name) (key : String) (val : Term)
   | withHttp (isOk : Bool) (method url : String) (code : TSyntax `num) (payload? : Option Term)
-  | withProc (cmd : String) (code : TSyntax `num) (stdout? : Option Term)
+  | withProc (cmd : String) (polls? : Option (TSyntax `num)) (code : TSyntax `num) (stdout? : Option Term)
   | seedDb (tblRowId : Ident) (tblStr : String) (rows : Sum (Array Term) Term)
   | callRpc (dispId : Ident) (fnStr : String) (reqTy respTy : Term) (args : Array Term)
   | callHelper (defId : Ident) (usedEnvs : Array Ident) (takesCtx isMonadic isFallible : Bool) (args : Array Term)
@@ -707,7 +707,10 @@ private inductive SrvExStep where
       else let uu := unwrapParens1 vStx; let u? ← if uu.getKind == ``qedIdent && (uu.getArg 0).getId.eraseMacroScopes == `none then pure none else some <$> lowerSrvExVal vStx
            push (.withEq `user (← runPQ (mkOptTermPure u?)))
   | `Qed.Server.srvExWithHttp => push (.withHttp ((it.getArg 1).getId.eraseMacroScopes == `http) (it.getArg 2).getId.eraseMacroScopes.toString.toUpper (⟨it.getArg 3⟩ : TSyntax `str).getString ⟨it.getArg 5⟩ (← optVal 6))
-  | `Qed.Server.srvExWithProc => push (.withProc (⟨it.getArg 2⟩ : TSyntax `str).getString ⟨it.getArg 4⟩ (← optVal 5))
+  | `Qed.Server.srvExWithProc =>
+      let pollsOpt := it.getArg 3
+      let polls? : Option (TSyntax `num) := if pollsOpt.getNumArgs == 2 then some ⟨pollsOpt.getArg 1⟩ else none
+      push (.withProc (⟨it.getArg 2⟩ : TSyntax `str).getString polls? ⟨it.getArg 5⟩ (← optVal 6))
   | `Qed.Server.srvExDb =>
       let ((tblRowId, tblStr), rawRows) := (← resolveSrvExDbTable c ⟨it.getArg 2⟩, it.getArg 4)
       push (.seedDb tblRowId tblStr (← if rawRows.getKind == ``qedArrLit then Sum.inl <$> mapCmd (rawRows.getArg 1).getSepArgs lowerSrvExVal else Sum.inr <$> lowerSrvExVal rawRows))
@@ -738,7 +741,7 @@ private def srvExTraceSpecs : Array (Name × List Name) := #[
   (`http_calls, [`trace, `httpCalls, `length]), (`http, [`trace, `httpCalls, `toArray]),
   (`decrypt_calls, [`trace, `decryptCount]), (`encrypt_calls, [`trace, `encryptCount]),
   (`db_queries, [`trace, `dbQueries, `length]), (`cookies, [`trace, `cookies, `toArray]),
-  (`slept_ms, [`trace, `sleptMs]), (`proc_calls, [`trace, `procCalls, `length]),
+  (`slept_ms, [`trace, `sleptMs]), (`proc_calls, [`trace, `procCalls, `length]), (`proc_kills, [`trace, `procKills]),
   (`db_count, [`db, `countRows]), (`state, [`shared])]
 
 private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
@@ -767,8 +770,9 @@ private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
   | .withHttp isOk m u code p? =>
       let codeT ← if isOk then mkAscribePure ⟨code.raw⟩ (mkCIdent ``UInt32) else pure ⟨code.raw⟩
       letR stId (← mkAppC ``Qed.Server.Eval.pushHttpStub #[stId, ← mkAppC (if isOk then ``Qed.Server.Eval.HttpStub.ok else ``Qed.Server.Eval.HttpStub.err) #[Syntax.mkStrLit m, Syntax.mkStrLit u, codeT, p?.getD (Syntax.mkStrLit (if isOk then "" else "upstream error"))]])
-  | .withProc cmd code out? =>
-      letR stId (← mkAppC ``Qed.Server.Eval.pushProcStub #[stId, ← `(Qed.Server.Eval.ProcStub.mk $(Syntax.mkStrLit cmd) [] (Except.ok { exitCode := $(← mkAscribePure ⟨code.raw⟩ (mkCIdent ``UInt32)), stdout := $(out?.getD (Syntax.mkStrLit "")), stderr := "" }) false)])
+  | .withProc cmd polls? code out? =>
+      let pollsT : Term := polls?.elim (Syntax.mkNumLit "0") (⟨·.raw⟩)
+      letR stId (← mkAppC ``Qed.Server.Eval.pushProcStub #[stId, ← `(Qed.Server.Eval.ProcStub.mk $(Syntax.mkStrLit cmd) [] (Except.ok { exitCode := $(← mkAscribePure ⟨code.raw⟩ (mkCIdent ``UInt32)), stdout := $(out?.getD (Syntax.mkStrLit "")), stderr := "" }) false $pollsT)])
   | .seedDb tblRowId tblStr rows =>
       let rowsT ← match rows with | .inl elems => mkListLitPure (← mapPQ elems (mkAscribePure · tblRowId)) | .inr v => mkAscribePure v (← mkAppC ``List #[tblRowId])
       letR stId (← mkAppC ``Qed.Server.Eval.seedDbRows #[stId, Syntax.mkStrLit tblStr, mkIdentFrom tblRowId (tblRowId.getId ++ `schema), mkIdentFrom tblRowId (tblRowId.getId ++ `encodeRow), rowsT])

@@ -126,8 +126,10 @@ private def runVaultSuite (c : TestChecker) (label : String) (srv : NativeServer
 
 set_option warn.classDefReducibility false in
 @[noinline, nospecialize]
-private def withRedirectedDb (ep : DbEndpoint) : MonadServer IO :=
-  let (base, r) := (Native.mkNativeServerInst none none, fun cfg : DbConfig => { cfg with endpoint := ep, devFallback? := none, envEndpoints? := none })
+private def withRedirectedDb (ep : DbEndpoint) (migEp? : Option DbEndpoint := none) : MonadServer IO :=
+  let (base, r) := (Native.mkNativeServerInst none none, fun cfg : DbConfig =>
+    { cfg with endpoint := ep, devFallback? := none, envEndpoints? := none,
+               migrationEndpoint? := migEp?.orElse fun _ => cfg.migrationEndpoint?, migrationEnvEndpoints? := none })
   { exec := fun
       | .dbExec c q auth => base.exec (.dbExec (r c) q auth) | .dbExecDdl c => base.exec (.dbExecDdl (r c)) | .dbTxBegin c auth => base.exec (.dbTxBegin (r c) auth)
       | .dbTxExec c t q => base.exec (.dbTxExec (r c) t q) | .dbTxCommit c t => base.exec (.dbTxCommit (r c) t) | .dbTxRollback c t => base.exec (.dbTxRollback (r c) t) | eff => base.exec eff }
@@ -1142,7 +1144,10 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
       "SQL insertMany column names / `encodeRow` on `notes` do not match"),
     ("dbInsertMany_missing_policy",
       "def atk_dbInsertMany_missing_policy {m} [Monad m] [MonadServer m] (ctx : RequestCtx) (rows : Array GateDb.notes) (hInv : ∀ r ∈ rows, GateDb.notes.RowInv r) : m (Except ApiError (Array GateDb.notes)) :=\n  dbInsertMany (P := True) GateDb.config (sql!\"notes\") [sql!\"id\", sql!\"ownerId\", sql!\"body\"]\n    (fun r => [ToSql.toSql r.id, ToSql.toSql r.ownerId, ToSql.toSql r.body]) [] false none [] rows\n    GateDb.notes.decodeRow GateDb.notes.RowInv GateDb.notes.rowInvBool GateDb.notes.rowInvBool_sound hInv trivial none [] [] ctx.auth\n",
-      "insertMany policy proof on `notes` malformed")
+      "insertMany policy proof on `notes` malformed"),
+    ("forged_rlsFnCall0",
+      "def atk_forged_rlsFnCall0 {m} [Monad m] [MonadServer m] (ctx : RequestCtx) (uid : String) (hu : ctx.userId = some uid) : m (Except ApiError Nat) :=\n  dbCount (P := ∀ r : GateDb.notes, GateDb.notes.RowInv r → (r.ownerId == uid) = true → GateDb.notes.ReadPolicy ctx r)\n    GateDb.config (SqlQuery.count (sql!\"notes\") (.rlsFnCall0 (sql!\"pg_sleep\") (.binOp .eq (.col (sql!\"ownerId\")) (.param (ToSql.toSql uid)))))\n    (fun r _ heq => by simp [GateDb.notes.ReadPolicy, hu, beq_iff_eq.mp heq]) none ctx.auth\n",
+      "SQL `WHERE` predicate on `notes` does not match")
   ]
   let atkSrc := "import RlsGateFixture\nimport Qed.Server.Prim\nimport Qed.Server.Db.PgWire\nopen Qed Qed.Server Qed.Server.Db\n" ++
     String.intercalate "\n" (attacks.map fun (_, src, _) => src)
@@ -1853,6 +1858,95 @@ private def runPipelineRttSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
               else (·.isOk) <$> @MonadServer.dbTxCommit IO poolInst poolCfg tid
             return okQ && okEnd)
 
+private def runTwoRoleSecDefPgSuite (c : TestChecker) : IO Unit := do
+  -- Pure DDL checks: two-role emits SECURITY DEFINER + search_path + REVOKE FROM PUBLIC + NO FORCE RLS
+  let ddl := DbChecks.TwoRoleCloudDb.rlsDdl
+  c.checkAll [
+    ("[two-role-ddl] emits SECURITY DEFINER + pinned search_path + REVOKE ALL FROM PUBLIC",
+      hasAll ddl ["SECURITY DEFINER", "SET search_path = pg_catalog, public", "REVOKE ALL ON FUNCTION", "FROM PUBLIC"]),
+    ("[two-role-ddl] emits locked-down helpers qed_fn_isOperator, qed_fn_isSecretAdmin, qed_fn_canManageDoc",
+      hasAll ddl ["\"qed_fn_isOperator\"()", "\"qed_fn_isSecretAdmin\"()", "\"qed_fn_canManageDoc\"(TEXT, BIGINT)"]),
+    ("[two-role-ddl] emits ENABLE + NO FORCE ROW LEVEL SECURITY",
+      hasAll ddl ["ENABLE ROW LEVEL SECURITY", "NO FORCE ROW LEVEL SECURITY"]),
+    ("[two-role-ddl] single-role CloudPolicyDb still enforces FORCE ROW LEVEL SECURITY",
+      DbChecks.CloudPolicyDb.rlsDdl.contains "FORCE ROW LEVEL SECURITY" && !(DbChecks.CloudPolicyDb.rlsDdl.contains "NO FORCE ROW LEVEL SECURITY"))]
+  let rand ← Prim.randomHex 4
+  c.expectOk "[two-role-pg] provision two-role local DB (qed_migrator + qed_app)"
+    (← PgWire.LocalPg.resolveLocalTwoRoleUrls s!"two_role_{rand}") fun (migUrl, appUrl) => do
+      let twoRoleCfg : DbConfig := {
+        DbChecks.TwoRoleCloudDb.config with
+        endpoint := .postgresUrl appUrl false, devFallback? := none, envEndpoints? := none,
+        migrationEndpoint? := some (.postgresUrl migUrl false), migrationEnvEndpoints? := none }
+      -- 1. Fail-closed: same role for migration_url and url MUST be rejected before applying DDL
+      let sameRoleCfg : DbConfig := { twoRoleCfg with endpoint := .postgresUrl migUrl false }
+      c.checkErrContains "[two-role-pg] migrateDatabase rejects identical migrator and runtime role"
+        (← Native.migrateDatabase sameRoleCfg) "same PostgreSQL role"
+      -- 2. Apply schema + SECURITY DEFINER helpers + runtime grants via qed_migrator
+      c.expectOk "[two-role-pg] migrateDatabase succeeds with distinct migrator/runtime roles"
+        (← Native.migrateDatabase twoRoleCfg) fun _ => do
+          -- 3. Read-only prod startup verification via runtime qed_app passes (zero migration_url needed)
+          c.expectOk "[two-role-pg] verifyDatabaseSchema passes as NOBYPASSRLS non-owner qed_app"
+            (← MigrateExec.verifyDatabaseSchema appUrl false twoRoleCfg) fun () => pure ()
+          -- 4. Read-only startup verification FAILS CLOSED if runtime accidentally uses owner role (qed_migrator)
+          c.checkErrContains "[two-role-pg] verifyDatabaseSchema rejects owner role qed_migrator at runtime"
+            (← MigrateExec.verifyDatabaseSchema migUrl false twoRoleCfg) "owner/member of table"
+          -- 5. End-to-end RPC + raw SQL checks as NOBYPASSRLS runtime role qed_app
+          let appInst := withRedirectedDb (.postgresUrl appUrl false) (some (.postgresUrl migUrl false))
+          let asUser (u fn : String) (req := ByteArray.empty) := @DbChecks.TwoRoleCloudApi.dispatchM IO _ appInst (RequestCtx.forUser u) fn req
+          let asOps (fn : String) (req := ByteArray.empty) := @DbChecks.TwoRoleCloudApi.dispatchM IO _ appInst (RequestCtx.forPrincipal (.system "ops")) fn req
+          forList [("alice", false), ("bob", false), ("op1", true)] fun (u, isOp) => do
+            c.expectOk s!"[two-role-pg] seed account {u}" (← asUser u "seedAccount" (Qed.Proto.encode (u, isOp))) fun _ => pure ()
+          forList [("sec_admin", (3 : Nat)), ("sec_low", 1)] fun (u, lvl) => do
+            c.expectOk s!"[two-role-pg] seed secret_role {u}" (← asOps "seedSecretRole" (Qed.Proto.encode (u, lvl))) fun _ => pure ()
+          c.expectOk "[two-role-pg] alice creates d1" (← asUser "alice" "createDoc" (Qed.Proto.encode ("d1", "Alice Secret"))) fun _ => pure ()
+          c.expectOk "[two-role-pg] bob creates d2" (← asUser "bob" "createDoc" (Qed.Proto.encode ("d2", "Bob Secret"))) fun _ => pure ()
+          -- Self-referencing accounts.read -> qed_fn_isOperator() -> accounts works with ZERO 42P17!
+          c.checkProtoBy (α := Array DbChecks.TwoRoleCloudDb.accounts) "[two-role-pg] op1 lists all 3 accounts via self-referencing SECURITY DEFINER (zero 42P17)"
+            (← asUser "op1" "listAllAccountsAsOp") (·.map (·.id)) #["alice", "bob", "op1"]
+          c.checkProtoBy (α := Array DbChecks.TwoRoleCloudDb.accounts) "[two-role-pg] non-operator alice sees 0 accounts in op query"
+            (← asUser "alice" "listAllAccountsAsOp") (·.size) 0
+          -- Raw SQL as qed_app strictly enforces RLS despite NO FORCE ROW LEVEL SECURITY
+          c.checkOkBy "[two-role-pg] raw SQL as qed_app with alice sees only alice's own account"
+            (← PgWire.execParameterizedWithSession appUrl "SELECT \"id\" FROM \"accounts\" ORDER BY \"id\"" #[] "alice" "user:alice") (·.rows.size) 1
+          c.checkOkBy "[two-role-pg] raw SQL as qed_app with empty user sees 0 accounts"
+            (← PgWire.execParameterizedWithSession appUrl "SELECT \"id\" FROM \"accounts\"" #[] "" "") (·.rows.size) 0
+          -- Default-deny secret_roles (`USING (FALSE)`) cannot be read directly by qed_app,
+          -- yet SECURITY DEFINER helpers evaluate against full table (Snap-accurate!)
+          c.checkOkBy "[two-role-pg] raw SQL as qed_app cannot read default-deny secret_roles (0 rows)"
+            (← PgWire.execParameterizedWithSession appUrl "SELECT \"userId\" FROM \"secret_roles\"" #[] "sec_admin" "user:sec_admin") (·.rows.size) 0
+          c.checkProtoBy (α := Array DbChecks.TwoRoleCloudDb.secret_docs) "[two-role-pg] sec_admin (level 3) reads all docs via parameterized SECURITY DEFINER canManageDoc"
+            (← asUser "sec_admin" "listDocsForManager") (·.map (·.id)) #["d1", "d2"]
+          c.checkProtoBy (α := Array DbChecks.TwoRoleCloudDb.secret_docs) "[two-role-pg] sec_low (level 1 < 2) sees 0 docs via canManageDoc"
+            (← asUser "sec_low" "listDocsForManager") (·.size) 0
+          c.checkProtoBy (α := Array DbChecks.TwoRoleCloudDb.secret_docs) "[two-role-pg] alice sees only her own doc d1 via canManageDoc"
+            (← asUser "alice" "listDocsForManager") (·.map (·.id)) #["d1"]
+          c.checkProtoBy (α := Array DbChecks.TwoRoleCloudDb.secret_docs) "[two-role-pg] sec_admin reads all docs via SQL-lowered db.isSecretAdmin() + db.canManageDoc()"
+            (← asUser "sec_admin" "listDocsAsSecretAdmin") (·.map (·.id)) #["d1", "d2"]
+          -- 6. Migration planner + drift checks for SECURITY DEFINER helpers
+          let targetSnap := Migrate.DbSchemaSnap.ofDbConfig twoRoleCfg
+          c.expectOk "[two-role-pg] executeMigrationPlan records ledger & is idempotent on re-plan"
+            (← MigrateExec.executeMigrationPlan migUrl targetSnap [] { runtimeRole? := some "qed_app" }) fun _ => do
+              c.expectOk "[two-role-pg] re-introspect after executeMigrationPlan yields 0 ops"
+                (← MigrateExec.introspectPgCatalog migUrl false (some targetSnap.name)) fun liveAfter =>
+                  c.checkEq "[two-role-pg] 0 pending migration ops" (Migrate.planMigration liveAfter targetSnap).ops.length 0
+              -- Public EXECUTE leak is caught fail-closed by verifyDatabaseSchema and repaired by executeMigrationPlan!
+              c.expectOk "[two-role-pg] simulate PUBLIC EXECUTE grant drift"
+                (← PgWire.execDdl migUrl "GRANT EXECUTE ON FUNCTION \"qed_fn_isOperator\"() TO PUBLIC") fun () => do
+                  c.checkErrContains "[two-role-pg] verifyDatabaseSchema catches PUBLIC EXECUTE violation"
+                    (← MigrateExec.verifyDatabaseSchema appUrl false twoRoleCfg) "executable by PUBLIC"
+                  c.expectOk "[two-role-pg] executeMigrationPlan repairs PUBLIC EXECUTE violation"
+                    (← MigrateExec.executeMigrationPlan migUrl targetSnap [] { runtimeRole? := some "qed_app" }) fun n => do
+                      c.check "[two-role-pg] repair plan ran >= 1 op" (n ≥ 1)
+                      c.expectOk "[two-role-pg] verifyDatabaseSchema passes after repair"
+                        (← MigrateExec.verifyDatabaseSchema appUrl false twoRoleCfg) fun () => pure ()
+              -- Updating a helper body triggers syncRlsFn
+              let updatedSnap : Migrate.DbSchemaSnap := { targetSnap with rlsFns := targetSnap.rlsFns.map fun f =>
+                if f.name == "isOperator" then { f with bodySql := "(" ++ f.bodySql ++ ") AND TRUE" } else f }
+              c.expectOk "[two-role-pg] plan detects modified RlsFnSchema body"
+                (← MigrateExec.introspectPgCatalog migUrl false (some targetSnap.name)) fun liveMod => do
+                  let modPlan := Migrate.planMigration liveMod updatedSnap
+                  c.check "[two-role-pg] modified fn emits syncRlsFn op" (modPlan.ops.any fun | .syncRlsFn f => f.name == "isOperator" | _ => false)
+
 rollback_env qedServerMain DbChecks.BuildJobSrv
 rollback_env qedServerMain DbChecks.PrincipalApi
 
@@ -1883,6 +1977,7 @@ def run : IO Bool := do
         withTestPgDb c "[pg-rich] provision DB" "richtypes" fun rtUrl => runRichTypesPgSuite c rtUrl,
         withTestPgDb c "[pg-analytics] provision DB" "analytics" fun anUrl => runAnalyticsPgSuite c anUrl,
         withTestPgDb c "[pg-pipe] provision DB" "pipeline_rtt" fun pipeUrl => runPipelineRttSuite c pipeUrl,
+        runTwoRoleSecDefPgSuite c,
         runRlsGateNegativeSuite c tmpDir,
         do
           let devFallbackCfg : DbConfig := {

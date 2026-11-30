@@ -360,14 +360,16 @@ private def runDeployManifest (mod : String) (outFile : FilePath) (assetsDir? : 
 
 private def devDeployManifestUpToDate (outDir : FilePath) (mod : String) : IO Bool := do
   let depFile := outDir / "qed_deploy.json"
-  unless ← depFile.pathExists do return false
+  let some raw ← readTrimmed? depFile | return false
+  let sameRoot := match Qed.Json.parse raw with | .ok j => j.strAt? "rootModule" == some mod | .error _ => false
+  unless sameRoot do return false
   let some q ← resolveQedjsEnv (needBuild := false) | return false
-  let (rtMods, _) ← collectLocalModulesLoop true mod [mod] #[] #[]
+  let (localMods, _) ← collectLocalModulesLoop false mod [mod] #[] #[]
   let assets ← if ← outDir.pathExists then
       pure <| (← outDir.readDir).filterMap fun e =>
         if e.fileName == "server" || e.fileName == "qed_deploy.json" then none else some e.path
     else pure #[]
-  isUpToDate depFile (#[q.bin, modOleanPath mod] ++ rtMods.map modOleanPath ++ assets)
+  isUpToDate depFile (#[q.bin, modOleanPath mod, outDir / ".qed_target"] ++ localMods.map modOleanPath ++ assets)
 
 private def emitDeployManifest (outDir : FilePath) (mod : String) (prod : Bool := true) : IO Bool := do
   if !prod then if ← devDeployManifestUpToDate outDir mod then return true

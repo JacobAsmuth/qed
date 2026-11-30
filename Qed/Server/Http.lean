@@ -428,18 +428,6 @@ private def isBlockedStaticNameRange (pathOnly : String) (lo hi : Nat) : Bool :=
 
 def isBlockedStaticName (pathOnly : String) : Bool := isBlockedStaticNameRange pathOnly 0 pathOnly.utf8ByteSize
 
-private def isLowerHexGo (s : String) (i : Nat) : Nat → Bool
-  | 0 => true
-  | rem + 1 =>
-      if h : i < s.utf8ByteSize then
-        let b := s.getUTF8Byte ⟨i⟩ h
-        if (b >= 48 && b <= 57) || (b >= 97 && b <= 102) then isLowerHexGo s (i + 1) rem else false
-      else false
-
-private def isLowerHexRange (s : String) (lo hi : Nat) : Bool :=
-  let hiCap := min hi s.utf8ByteSize
-  isLowerHexGo s lo (hiCap - lo)
-
 def isContentHashedAssetRange (s : String) (lo hi : Nat) : Bool :=
   let hiCap := min hi s.utf8ByteSize
   let segLo := match rfindByteInRange s lo hiCap 47 with | some sl => sl + 1 | none => lo
@@ -453,7 +441,7 @@ def isContentHashedAssetRange (s : String) (lo hi : Nat) : Bool :=
           dot1 > segLo && !eqBytesAt s (dot1 - 1) "." &&
           ((extLen == 3 && (eqCIRange s extLo hiCap "mjs" 0 3 || eqCIRange s extLo hiCap "css" 0 3)) ||
            (extLen == 2 && eqCIRange s extLo hiCap "js" 0 2)) &&
-          hashLen >= 8 && hashLen <= 16 && isLowerHexRange s hashLo dot2
+          hashLen >= 8 && hashLen <= 16 && allBytesInRange (fun b => (b >= 48 && b <= 57) || (b >= 97 && b <= 102)) s hashLo dot2
 
 def isContentHashedAsset (relPath : String) : Bool :=
   isContentHashedAssetRange relPath 0 relPath.utf8ByteSize

@@ -27,16 +27,17 @@ def containsCI (haystack needle : String) : Bool := containsCIRange haystack 0 h
 @[inline] def pushU16BE (ba : ByteArray) (n : Nat) : ByteArray := (ba.push (UInt8.ofNat ((n >>> 8) &&& 0xFF))).push (UInt8.ofNat (n &&& 0xFF))
 @[inline] def pushU32BE (ba : ByteArray) (n : Nat) : ByteArray := pushU16BE (pushU16BE ba (n >>> 16)) n
 
-private def pushNatDigitsRec (dst : ByteArray) (n : Nat) : Nat → ByteArray
-  | 0 => dst
-  | fuel + 1 => (if n >= 10 then pushNatDigitsRec dst (n / 10) fuel else dst).push (UInt8.ofNat (48 + n % 10))
+private def pushNatDigitsRec (dst : ByteArray) (n : Nat) : ByteArray :=
+  if _ : n < 10 then dst.push (UInt8.ofNat (48 + n))
+  else (pushNatDigitsRec dst (n / 10)).push (UInt8.ofNat (48 + n % 10))
+termination_by n
 
 @[inline] def pushNatAscii (dst : ByteArray) (n : Nat) : ByteArray :=
   if n < 10 then dst.push (UInt8.ofNat (48 + n))
   else if n < 100 then (dst.push (UInt8.ofNat (48 + n / 10))).push (UInt8.ofNat (48 + n % 10))
   else if n < 1000 then ((dst.push (UInt8.ofNat (48 + n / 100))).push (UInt8.ofNat (48 + (n / 10) % 10))).push (UInt8.ofNat (48 + n % 10))
   else if n < 10000 then (((dst.push (UInt8.ofNat (48 + n / 1000))).push (UInt8.ofNat (48 + (n / 100) % 10))).push (UInt8.ofNat (48 + (n / 10) % 10))).push (UInt8.ofNat (48 + n % 10))
-  else pushNatDigitsRec dst n 24
+  else pushNatDigitsRec dst n
 
 def byteArrayContains (ba : ByteArray) (target : UInt8) : Bool :=
   let rec go (i : Nat) : Bool := if h : i < ba.size then if ba[i] == target then true else go (i + 1) else false

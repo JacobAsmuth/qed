@@ -44,6 +44,12 @@ def trimOws (s : String) : String := trimBy isOwsByte s
   go start
 @[inline] def findByte (s : String) (start : Nat) (target : UInt8) : Option Nat := findByteInRange s start s.utf8ByteSize target
 
+@[specialize 1] private def allBytesInRangeGo (p : UInt8 → Bool) (s : String) (i : Nat) : Nat → Bool
+  | 0 => true
+  | rem + 1 => if h : i < s.utf8ByteSize then if p (s.getUTF8Byte ⟨i⟩ h) then allBytesInRangeGo p s (i + 1) rem else false else false
+@[inline] def allBytesInRange (p : UInt8 → Bool) (s : String) (lo hi : Nat) : Bool :=
+  allBytesInRangeGo p s lo (min hi s.utf8ByteSize - lo)
+
 private def eqRangeGo (ci : Bool) (a : String) (aLo : Nat) (b : String) (bLo : Nat) (k : Nat) : Nat → Bool
   | 0 => true
   | rem + 1 =>
@@ -710,11 +716,8 @@ namespace Qed.Crypto
 private def rotr32 (x n : UInt32) : UInt32 := (x >>> n) ||| (x <<< (32 - n))
 
 private def readU32BE (bs : ByteArray) (off : Nat) : UInt32 :=
-  match Qed.Server.Net.readU32BE bs off with
-  | some v => UInt32.ofNat v
-  | none =>
-      let b (i : Nat) : UInt32 := UInt32.ofNat (bs.data.getD (off + i) 0).toNat
-      (b 0 <<< 24) ||| (b 1 <<< 16) ||| (b 2 <<< 8) ||| b 3
+  let b (i : Nat) : UInt32 := UInt32.ofNat (bs.data.getD (off + i) 0).toNat
+  (b 0 <<< 24) ||| (b 1 <<< 16) ||| (b 2 <<< 8) ||| b 3
 
 private def pushU32BE (bs : ByteArray) (w : UInt32) : ByteArray :=
   (((bs.push (UInt8.ofNat (w >>> 24).toNat)).push (UInt8.ofNat ((w >>> 16) &&& 0xFF).toNat)).push
@@ -1668,13 +1671,8 @@ deriving Inhabited
 @[inline] private def isHexSigByte (b : UInt8) : Bool :=
   (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
 
-private def isHexSigRange (s : String) (lo hi : Nat) : Bool :=
-  let hiCap := min hi s.utf8ByteSize
-  lo < hiCap &&
-    let rec go (i : Nat) : Bool :=
-      if h : i < hiCap then if isHexSigByte (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))) then go (i + 1) else false else true
-    termination_by min hi s.utf8ByteSize - i
-    go lo
+@[inline] private def isHexSigRange (s : String) (lo hi : Nat) : Bool :=
+  lo < min hi s.utf8ByteSize && allBytesInRange isHexSigByte s lo hi
 
 private def parseNatRange (s : String) (lo hi : Nat) : Option Nat :=
   let hiCap := min hi s.utf8ByteSize
@@ -1690,10 +1688,8 @@ private def parseNatRange (s : String) (lo hi : Nat) : Option Nat :=
 
 private def extractLowerAsciiRange (s : String) (lo hi : Nat) : String :=
   let hiCap := min hi s.utf8ByteSize
-  let rec hasUpper (i : Nat) : Bool :=
-    if h : i < hiCap then let b := s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _)); if b >= 65 && b <= 90 then true else hasUpper (i + 1) else false
-  termination_by min hi s.utf8ByteSize - i
-  if !hasUpper lo then if lo == 0 && hiCap == s.utf8ByteSize then s else String.Pos.Raw.extract s ⟨lo⟩ ⟨hiCap⟩
+  if allBytesInRange (fun b => b < 65 || b > 90) s lo hiCap then
+    if lo == 0 && hiCap == s.utf8ByteSize then s else String.Pos.Raw.extract s ⟨lo⟩ ⟨hiCap⟩
   else
     let rec copy (i : Nat) (out : ByteArray) : ByteArray :=
       if h : i < hiCap then copy (i + 1) (out.push (asciiLowerByte (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))))) else out

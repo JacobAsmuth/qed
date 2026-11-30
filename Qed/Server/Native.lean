@@ -219,26 +219,15 @@ private def parseGcpExpiresIn (j : Json) : Nat := match j.natAt? "expires_in" wi
 
 /-! ## Constant-Time HMAC Token Verification & Startup-Cached Server Config -/
 
-private def allDigitsRange (s : String) (lo hi : Nat) : Bool :=
-  let hiCap := min hi s.utf8ByteSize
-  if lo >= hiCap then false
-  else
-    let rec go (i : Nat) : Bool :=
-      if h : i < hiCap then
-        let b := s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))
-        if b >= 48 && b <= 57 then go (i + 1) else false
-      else true
-    termination_by min hi s.utf8ByteSize - i
-    go lo
-
 private def isReservedTokenTagRange (s : String) (lo hi : Nat) : Bool :=
   let hiCap := min hi s.utf8ByteSize
+  let isAllDigits (i : Nat) := i < hiCap && allBytesInRange (fun b => b >= 48 && b <= 57) s i hiCap
   if h1 : lo + 1 < hiCap then
     let b0 := s.getUTF8Byte ⟨lo⟩ (show lo < s.utf8ByteSize by have := Nat.min_le_right hi s.utf8ByteSize; omega)
-    if b0 == 118 then allDigitsRange s (lo + 1) hiCap
+    if b0 == 118 then isAllDigits (lo + 1)
     else if h2 : lo + 2 < hiCap then
       let b1 := s.getUTF8Byte ⟨lo + 1⟩ (show lo + 1 < s.utf8ByteSize by have := Nat.min_le_right hi s.utf8ByteSize; omega)
-      if (b0 == 116 && b1 == 120) || (b0 == 111 && b1 == 116) then allDigitsRange s (lo + 2) hiCap else false
+      if (b0 == 116 && b1 == 120) || (b0 == 111 && b1 == 116) then isAllDigits (lo + 2) else false
     else false
   else false
 

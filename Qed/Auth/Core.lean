@@ -24,8 +24,7 @@ def JwkKey.kid : JwkKey → String | .rsa k _ _ | .ecP256 k _ _ => k
 def JwkKey.alg : JwkKey → JwtAlg | .rsa _ _ _ => .rs256 | .ecP256 _ _ _ => .es256
 
 def parseJwk (j : Json) : Option JwkKey := do
-  let kty ← j.strAt? "kty"
-  if let some u := j.strAt? "use" then guard (u == "sig")
+  let kty ← j.strAt? "kty"; if let some u := j.strAt? "use" then guard (u == "sig")
   let kid := j.strAtD "kid"; let b64 (k : String) := (j.strAt? k).bind fun s => (base64UrlDecode s).toOption
   match kty with
   | "RSA" => let n ← b64 "n"; let e ← b64 "e"; guard (n.size >= 128 && !e.isEmpty); some (.rsa kid n e)
@@ -73,10 +72,7 @@ def parseJwtClaims (j : Json) : Except String JwtClaims := do
   .ok { iss, sub, aud, exp, nbf? := j.natAt? "nbf", iat? := j.natAt? "iat", nonce? := j.strAt? "nonce",
         email? := j.strAt? "email", emailVerified, flatClaims := rawFlat ++ [("email_verified", if emailVerified then "true" else "false")] }
 
-structure OidcValidationCfg where
-  (issuer audience : String) (clockSkewSec : Nat := 60) (expectedNonce? : Option String := none)
-deriving Inhabited
-
+structure OidcValidationCfg where (issuer audience : String) (clockSkewSec : Nat := 60) (expectedNonce? : Option String := none) deriving Inhabited
 structure VerifiedClaims (cfg : OidcValidationCfg) (nowSec : Nat) where
   (claims : JwtClaims) (alg : JwtAlg) (hIss : claims.iss = cfg.issuer) (hAud : cfg.audience ∈ claims.aud)
   (hNotExpired : nowSec < claims.exp + cfg.clockSkewSec) (hNbf : ∀ n, claims.nbf? = some n → n ≤ nowSec + cfg.clockSkewSec)
@@ -104,10 +100,7 @@ def validateJwtClaims : Except String (VerifiedClaims cfg nowSec) :=
 private theorem validateJwtClaims_err_of (hf : ∀ vc : VerifiedClaims cfg nowSec, vc.claims = c → False) : (validateJwtClaims cfg nowSec alg c).isOk = false := by
   cases h : validateJwtClaims cfg nowSec alg c with
   | error _ => rfl
-  | ok vc =>
-      exfalso; apply hf vc; unfold validateJwtClaims at h
-      repeat' ((try dsimp only at h); split at h <;> try cases h)
-      all_goals rfl
+  | ok vc => exfalso; apply hf vc; unfold validateJwtClaims at h; (repeat' ((try dsimp only at h); split at h <;> try cases h)); all_goals rfl
 
 theorem validateJwtClaims_rejects_expired (h : ¬ (nowSec < c.exp + cfg.clockSkewSec)) : (validateJwtClaims cfg nowSec alg c).isOk = false := validateJwtClaims_err_of cfg nowSec alg c fun vc hc => h (hc ▸ vc.hNotExpired)
 theorem validateJwtClaims_rejects_wrong_issuer (h : c.iss ≠ cfg.issuer) : (validateJwtClaims cfg nowSec alg c).isOk = false := validateJwtClaims_err_of cfg nowSec alg c fun vc hc => h (hc ▸ vc.hIss)
@@ -144,7 +137,6 @@ def mkAuthActionUrl (pfx : String) (returnTo : Qed.HrefTarget := Qed.HrefTarget.
   (Qed.Url.parse? (pfx ++ Qed.encodeSeg (sanitizeReturnTo (some returnTo.raw)))).getD Qed.Url.root
 
 structure AuthClaimSpec where (name typeName : String) (defaultValue : String := "") deriving Inhabited
-
 structure OidcAuthSpec where
   (name : String) (isManaged : Bool := false)
   (issuerEnv : String := "QED_AUTH_ISSUER") (issuerDefault? : Option String := none)

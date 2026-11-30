@@ -27,6 +27,7 @@ structure ServerInfo where
   (methods : Array ServerMethodInfo) (channels jobs : Array String := #[]) (databases : Array Lean.Name := #[])
   (authName? authConfig? : Option Lean.Name := none)
   (hasOnCreateAccount hasOnSignIn hasHttpRoutes hasWsProject : Bool := false)
+  (blockingHttpRoutes : Array String := #[]) (wsHasBlocking : Bool := false)
 deriving Inhabited
 
 initialize serverRegistry : Lean.SimplePersistentEnvExtension ServerInfo (Lean.NameMap ServerInfo) ← Qed.Diag.mkNameMapExt (·.serverName)
@@ -83,12 +84,12 @@ def lookupChannel? (env : Lean.Environment) (currNs : Lean.Name) (openDecls : Li
 section ReconnectParser
 open Lean Qed.Lang
 
-private def parseNatLitArg (stx : Syntax) : MacroM Nat :=
+@[noinline] private def parseNatLitArg (stx : Syntax) : MacroM Nat :=
   let u := unwrapParens1 stx
   if u.getKind == ``qedLitNum then pure (⟨u.getArg 0⟩ : TSyntax `num).getNat
   else Macro.throwErrorAt stx "expected a non-negative integer millisecond/retry literal in `reconnect` policy"
 
-private def parseOptNatLitArg (stx : Syntax) : MacroM (Option Nat) :=
+@[noinline] private def parseOptNatLitArg (stx : Syntax) : MacroM (Option Nat) :=
   let u := unwrapParens1 stx
   if u.getKind == ``qedIdent && (u.getArg 0).getId == `none then pure none
   else if u.getKind == ``qedCall && (u.getArg 0).getKind == ``qedIdent && ((u.getArg 0).getArg 0).getId == `some then
@@ -96,7 +97,7 @@ private def parseOptNatLitArg (stx : Syntax) : MacroM (Option Nat) :=
     if args.size == 1 && args[0]!.getKind == ``qedCallArgPos then some <$> parseNatLitArg args[0]![0] else Macro.throwErrorAt stx "expected `some(<nat>)` or `<nat>`"
   else some <$> parseNatLitArg u
 
-def parseReconnectExpr (exprStx : Syntax) : MacroM Reconnect := do
+@[noinline] def parseReconnectExpr (exprStx : Syntax) : MacroM Reconnect := do
   let u := unwrapParens1 exprStx
   if u.getKind == ``qedIdent then match (u.getArg 0).getId.eraseMacroScopes with
     | `off | `none => return .off | `default | `backoff => return .defaultPolicy
@@ -119,7 +120,7 @@ def parseReconnectExpr (exprStx : Syntax) : MacroM Reconnect := do
     | _ => Macro.throwErrorAt u s!"unknown `reconnect` policy `{fn}`; use `off`, `fixed(...)`, or `backoff(...)`"
   else Macro.throwErrorAt u "expected `reconnect` policy: `off`, `fixed(ms[, max])`, or `backoff(initMs, maxMs[, max])`"
 
-def Reconnect.toSyntaxTerm : Reconnect → MacroM Term
+@[noinline] def Reconnect.toSyntaxTerm : Reconnect → MacroM Term
   | .off => `(Qed.Reconnect.off) | .fixed d m? => `(Qed.Reconnect.fixed $(quote d) $(quote m?))
   | .backoff i mx m? => `(Qed.Reconnect.backoff $(quote i) $(quote mx) $(quote m?))
 
@@ -205,7 +206,7 @@ abbrev lookupService? (env : Lean.Environment) (currNs : Lean.Name) (openDecls :
   Qed.Diag.lookupNameMapExt? serviceRegistry env currNs openDecls svcRef (some `_qed_service_marker)
 
 structure FullstackInfo where
-  (fullstackName serverName : Lean.Name) (title : String)
+  (fullstackName serverName : Lean.Name) (title : String) (ssrHasBlocking : Bool := true)
 deriving Inhabited
 initialize fullstackRegistry : Lean.SimplePersistentEnvExtension FullstackInfo (Lean.NameMap FullstackInfo) ← Qed.Diag.mkNameMapExt (·.fullstackName)
 def findNamedArg? (named : Array (String × Lean.Syntax)) (key : String) : Option Lean.Syntax := (named.find? (·.1 == key)).map Prod.snd
@@ -220,8 +221,8 @@ open Lean Elab Command
 def resolveAppTargetIdent (env : Environment) (currNs : Name) (id : Ident) : Ident :=
   if env.contains (currNs ++ id.getId ++ `app) || env.contains (id.getId ++ `app) then mkIdentFrom id (id.getId ++ `app) else id
 
-@[noinline] def errAt {α : Type} (ref : Syntax) (msg : String) : CommandElabM α := throwErrorAt ref msg
-@[noinline] def liftMacroCmd {α : Type} (m : MacroM α) : CommandElabM α := liftMacroM m
+@[noinline, nospecialize] def errAt {α : Type} (ref : Syntax) (msg : String) : CommandElabM α := throwErrorAt ref msg
+@[noinline, nospecialize] def liftMacroCmd {α : Type} (m : MacroM α) : CommandElabM α := liftMacroM m
 @[noinline, nospecialize] def setOptOnce {m : Type → Type} [Monad m] [MonadError m] {α : Type} (cur : Option α) (ref : Syntax) (what : String) (mk : m α) : m (Option α) :=
   if cur.isSome then throwErrorAt ref s!"duplicate {what}" else some <$> mk
 abbrev runPQ            := @Qed.Lang.runPQ
@@ -258,7 +259,7 @@ abbrev mkStrArrDefPure  := @Qed.Lang.mkStrArrDefPure
   let cmd ← if noinline then `(command| @[noinline] def $defId $[$bs:bracketedBinder]* : $retTy := $body)
     else `(command| def $defId $[$bs:bracketedBinder]* : $retTy := $body)
   if noUnused then noUnusedVarsPure cmd else pure cmd
-@[noinline] def mkWsDecodeCb (onOk onStatus : Ident) (mkDec : Ident → PureQuotM Term) : PureQuotM Term := do
+@[noinline, nospecialize] def mkWsDecodeCb (onOk onStatus : Ident) (mkDec : Ident → PureQuotM Term) : PureQuotM Term := do
   let a := mkIdent `_wsMsg; `(fun $a:ident => match $(← mkDec a):term with | Except.ok v => $onOk v | Except.error e => $onStatus (Qed.SocketStatus.failed e))
 
 @[noinline] def elabParamTypeAbbrevs (refIdent : Ident) (ownerName fullOwnerName itemName : Name) (suffix : String) (tyTerms : Array Term) : CommandElabM (Array Name) := do

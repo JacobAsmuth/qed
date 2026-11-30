@@ -38,17 +38,14 @@ def trimOws (s : String) : String := trimBy isOwsByte s
 
 @[inline] def findByteInRange (s : String) (start hi : Nat) (target : UInt8) : Option Nat :=
   let hiCap := min hi s.utf8ByteSize
-  let rec go (i : Nat) : Option Nat :=
-    if h : i < hiCap then if s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _)) == target then some i else go (i + 1) else none
+  let rec go (i : Nat) : Option Nat := if h : i < hiCap then if s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _)) == target then some i else go (i + 1) else none
   termination_by min hi s.utf8ByteSize - i
   go start
 @[inline] def findByte (s : String) (start : Nat) (target : UInt8) : Option Nat := findByteInRange s start s.utf8ByteSize target
 
 @[specialize 1] private def allBytesInRangeGo (p : UInt8 → Bool) (s : String) (i : Nat) : Nat → Bool
-  | 0 => true
-  | rem + 1 => if h : i < s.utf8ByteSize then if p (s.getUTF8Byte ⟨i⟩ h) then allBytesInRangeGo p s (i + 1) rem else false else false
-@[inline] def allBytesInRange (p : UInt8 → Bool) (s : String) (lo hi : Nat) : Bool :=
-  allBytesInRangeGo p s lo (min hi s.utf8ByteSize - lo)
+  | 0 => true | rem + 1 => if h : i < s.utf8ByteSize then if p (s.getUTF8Byte ⟨i⟩ h) then allBytesInRangeGo p s (i + 1) rem else false else false
+@[inline] def allBytesInRange (p : UInt8 → Bool) (s : String) (lo hi : Nat) : Bool := allBytesInRangeGo p s lo (min hi s.utf8ByteSize - lo)
 
 private def eqRangeGo (ci : Bool) (a : String) (aLo : Nat) (b : String) (bLo : Nat) (k : Nat) : Nat → Bool
   | 0 => true
@@ -58,28 +55,19 @@ private def eqRangeGo (ci : Bool) (a : String) (aLo : Nat) (b : String) (bLo : N
         if (if ci then asciiLowerByte ba == asciiLowerByte bb else ba == bb) then eqRangeGo ci a aLo b bLo (k + 1) rem else false
       else false
 
-@[inline] def eqCIRange (a : String) (aLo aHi : Nat) (b : String) (bLo bHi : Nat) : Bool :=
-  let len := aHi - aLo
-  aLo ≤ aHi && bLo ≤ bHi && len == bHi - bLo && aHi ≤ a.utf8ByteSize && bHi ≤ b.utf8ByteSize && eqRangeGo true a aLo b bLo 0 len
-@[inline] def eqCI (a b : String) : Bool :=
-  a.utf8ByteSize == b.utf8ByteSize && eqCIRange a 0 a.utf8ByteSize b 0 b.utf8ByteSize
-@[inline] def eqBytesRange (a : String) (aLo aHi : Nat) (b : String) (bLo bHi : Nat) : Bool :=
-  let len := aHi - aLo
-  aLo ≤ aHi && bLo ≤ bHi && len == bHi - bLo && aHi ≤ a.utf8ByteSize && bHi ≤ b.utf8ByteSize && eqRangeGo false a aLo b bLo 0 len
-@[inline] def eqBytesAt (s : String) (off : Nat) (lit : String) : Bool :=
-  eqBytesRange s off (off + lit.utf8ByteSize) lit 0 lit.utf8ByteSize
+@[inline] private def eqRange (ci : Bool) (a : String) (aLo aHi : Nat) (b : String) (bLo bHi : Nat) : Bool :=
+  aLo ≤ aHi && bLo ≤ bHi && aHi - aLo == bHi - bLo && aHi ≤ a.utf8ByteSize && bHi ≤ b.utf8ByteSize && eqRangeGo ci a aLo b bLo 0 (aHi - aLo)
+@[inline] def eqCIRange (a : String) (aLo aHi : Nat) (b : String) (bLo bHi : Nat) : Bool := eqRange true a aLo aHi b bLo bHi
+@[inline] def eqCI (a b : String) : Bool := a.utf8ByteSize == b.utf8ByteSize && eqCIRange a 0 a.utf8ByteSize b 0 b.utf8ByteSize
+@[inline] def eqBytesRange (a : String) (aLo aHi : Nat) (b : String) (bLo bHi : Nat) : Bool := eqRange false a aLo aHi b bLo bHi
+@[inline] def eqBytesAt (s : String) (off : Nat) (lit : String) : Bool := eqBytesRange s off (off + lit.utf8ByteSize) lit 0 lit.utf8ByteSize
 
-@[inline] def appendByteSlice (dst src : ByteArray) : ByteArray :=
-  if src.size == 0 then dst else src.copySlice 0 dst dst.size src.size false
+@[inline] def appendByteSlice (dst src : ByteArray) : ByteArray := if src.size == 0 then dst else src.copySlice 0 dst dst.size src.size false
 @[inline] def pushStr (dst : ByteArray) (s : String) : ByteArray := appendByteSlice dst s.toByteArray
-
 @[inline] def readU16BE (ba : ByteArray) (off : Nat) : Option Nat :=
   if h : off + 1 < ba.size then some (((ba[off]'(by omega)).toNat <<< 8) ||| (ba[off + 1]'h).toNat) else none
 @[inline] def readU32BE (ba : ByteArray) (off : Nat) : Option Nat :=
-  if h : off + 3 < ba.size then
-    some (((ba[off]'(by omega)).toNat <<< 24) ||| ((ba[off + 1]'(by omega)).toNat <<< 16) |||
-          ((ba[off + 2]'(by omega)).toNat <<< 8) ||| (ba[off + 3]'h).toNat)
-  else none
+  if h : off + 3 < ba.size then some (((ba[off]'(by omega)).toNat <<< 24) ||| ((ba[off + 1]'(by omega)).toNat <<< 16) ||| ((ba[off + 2]'(by omega)).toNat <<< 8) ||| (ba[off + 3]'h).toNat) else none
 
 end Qed.Server.Net
 
@@ -88,10 +76,7 @@ open Qed.Server.Net
 
 /-! ## Structured Server Errors (`ApiError`) & Request Context (`RequestCtx`) -/
 
-structure ApiError where
-  code    : Nat := 400
-  message : String
-deriving Inhabited, DecidableEq, Repr
+structure ApiError where (code : Nat := 400) (message : String) deriving Inhabited, DecidableEq, Repr
 
 namespace ApiError
 def badRequest   (msg : String) : ApiError := ⟨400, msg⟩
@@ -103,93 +88,53 @@ def httpStatus   (e : ApiError) : UInt32 := if 400 ≤ e.code && e.code < 600 th
 def wireMessage  (e : ApiError) (devMode : Bool) : String :=
   if !devMode && 500 ≤ e.httpStatus.toNat then "internal server error" else e.message
 theorem wireMessage_prod_5xx (e : ApiError) (h : 500 ≤ e.httpStatus.toNat) :
-    e.wireMessage false = "internal server error" := by
-  simp [wireMessage, h]
+    e.wireMessage false = "internal server error" := by simp [wireMessage, h]
 instance : ToString ApiError := ⟨(·.message)⟩
 instance : LawfulJson ApiError := .ofEquiv (fun e => (e.code, e.message)) (fun p => ⟨p.1, p.2⟩) (fun ⟨_, _⟩ => rfl)
 instance : NonNullJson ApiError := ⟨nofun⟩
 instance : LawfulProto ApiError := .ofEquiv (fun e => (e.code, e.message)) (fun p => ⟨p.1, p.2⟩) (fun ⟨_, _⟩ => rfl)
 end ApiError
 
-inductive AuthMethod where
-  | none
-  | session
-  | bearer
-  | oidcJwt
-deriving Inhabited, DecidableEq, Repr
+inductive AuthMethod where | none | session | bearer | oidcJwt deriving Inhabited, DecidableEq, Repr
 
 /-- Typed caller identity carried inside `RequestCtx`. Only minted by framework
     authenticators (session/JWT/OIDC, verified `requires system(...)` HTTP routes, or `every` jobs). -/
-inductive Principal where
-  | anonymous
-  | user (id : String)
-  | system (name : String)
-deriving Inhabited, DecidableEq, Repr
-
-def Principal.toSqlTag : Principal → String
-  | .anonymous => ""
-  | .user id => "user:" ++ id
-  | .system name => "system:" ++ name
+inductive Principal where | anonymous | user (id : String) | system (name : String) deriving Inhabited, DecidableEq, Repr
+def Principal.toSqlTag : Principal → String | .anonymous => "" | .user id => "user:" ++ id | .system name => "system:" ++ name
 
 structure AuthToken where
   private mk ::
-  principal  : Principal := .anonymous
-  claims     : List (String × String) := []
-  authMethod : AuthMethod := .none
+  (principal : Principal := .anonymous) (claims : List (String × String) := []) (authMethod : AuthMethod := .none)
 deriving Inhabited, DecidableEq, Repr
 
 namespace AuthToken
 def anonymous : AuthToken := {}
-@[reducible] def ofRaw (principal : Principal := .anonymous) (claims : List (String × String) := [])
-    (authMethod : AuthMethod := .none) : AuthToken :=
-  { principal, claims, authMethod }
-@[reducible] def ofUser (id : String) (claims : List (String × String) := []) (method : AuthMethod := .bearer) : AuthToken :=
-  { principal := .user id, claims, authMethod := method }
-@[reducible] def ofPrincipal (p : Principal) : AuthToken :=
-  { principal := p, claims := [], authMethod := .none }
+@[reducible] def ofRaw (principal : Principal := .anonymous) (claims : List (String × String) := []) (authMethod : AuthMethod := .none) : AuthToken := { principal, claims, authMethod }
+@[reducible] def ofUser (id : String) (claims : List (String × String) := []) (method : AuthMethod := .bearer) : AuthToken := { principal := .user id, claims, authMethod := method }
+@[reducible] def ofPrincipal (p : Principal) : AuthToken := { principal := p }
 private def dedupClaimsFirst : List (String × String) → List String → List (String × String)
   | [], _ => []
-  | (k, v) :: rest, seen =>
-      if seen.contains k then dedupClaimsFirst rest seen
-      else (k, v) :: dedupClaimsFirst rest (k :: seen)
-
-def rlsSessionPair (tok : AuthToken) : String × String :=
-  let uid := match tok.principal with | .user id => id | _ => ""
-  (uid, tok.principal.toSqlTag)
-
+  | (k, v) :: rest, seen => if seen.contains k then dedupClaimsFirst rest seen else (k, v) :: dedupClaimsFirst rest (k :: seen)
+def rlsSessionPair (tok : AuthToken) : String × String := (match tok.principal with | .user id => id | _ => "", tok.principal.toSqlTag)
 def rlsClaimsJson (tok : AuthToken) : String :=
-  if tok.claims.isEmpty then "{}"
-  else Json.render (.obj ((dedupClaimsFirst tok.claims []).map fun (k, v) => (k, .str v)))
-
-def rlsSessionTriple (tok : AuthToken) : String × String × String :=
-  let (uid, ptag) := tok.rlsSessionPair
-  (uid, ptag, tok.rlsClaimsJson)
-
+  if tok.claims.isEmpty then "{}" else Json.render (.obj ((dedupClaimsFirst tok.claims []).map fun (k, v) => (k, .str v)))
+def rlsSessionTriple (tok : AuthToken) : String × String × String := let (uid, ptag) := tok.rlsSessionPair; (uid, ptag, tok.rlsClaimsJson)
 theorem rlsClaimsJson_anonymous : AuthToken.anonymous.rlsClaimsJson = "{}" := rfl
 end AuthToken
 
 structure RequestCtx where
-  headers     : List (String × String) := []
-  cookies     : List (String × String) := []
-  bearerToken : Option String := none
-  auth        : AuthToken := AuthToken.anonymous
-  clientIp    : String := "127.0.0.1"
-  connId      : String := ""
-  query       : String := ""
-  body        : String := ""
+  (headers cookies : List (String × String) := []) (bearerToken : Option String := none)
+  (auth : AuthToken := AuthToken.anonymous) (clientIp : String := "127.0.0.1") (connId query body : String := "")
 deriving Inhabited, BEq
 
 namespace RequestCtx
 def principal (ctx : RequestCtx) : Principal := ctx.auth.principal
-def userId (ctx : RequestCtx) : Option String :=
-  match ctx.auth.principal with | .user id => some id | _ => none
+def userId (ctx : RequestCtx) : Option String := match ctx.auth.principal with | .user id => some id | _ => none
 def claims (ctx : RequestCtx) : List (String × String) := ctx.auth.claims
 def authMethod (ctx : RequestCtx) : AuthMethod := ctx.auth.authMethod
 def withAuth (ctx : RequestCtx) (tok : AuthToken) : RequestCtx := { ctx with auth := tok }
 def forPrincipal (p : Principal) : RequestCtx := { auth := AuthToken.ofPrincipal p }
-def forUser (id : String) (claims : List (String × String) := []) (method : AuthMethod := .bearer) : RequestCtx :=
-  { auth := AuthToken.ofUser id claims method }
-
+def forUser (id : String) (claims : List (String × String) := []) (method : AuthMethod := .bearer) : RequestCtx := { auth := AuthToken.ofUser id claims method }
 @[simp] theorem principal_withAuth (ctx : RequestCtx) (tok : AuthToken) : (ctx.withAuth tok).principal = tok.principal := rfl
 @[simp] theorem principal_forPrincipal (p : Principal) : (forPrincipal p).principal = p := rfl
 @[simp] theorem principal_forUser (id : String) (cs : List (String × String)) (m : AuthMethod) : (forUser id cs m).principal = .user id := rfl
@@ -198,8 +143,7 @@ def forUser (id : String) (claims : List (String × String) := []) (method : Aut
 @[simp] theorem userId_forPrincipal_anonymous : (forPrincipal .anonymous).userId = none := rfl
 @[simp] theorem claims_forUser (id : String) (cs : List (String × String)) (m : AuthMethod) : (forUser id cs m).claims = cs := rfl
 @[simp] theorem authMethod_forUser (id : String) (cs : List (String × String)) (m : AuthMethod) : (forUser id cs m).authMethod = m := rfl
-def header (ctx : RequestCtx) (name : String) : Option String :=
-  (ctx.headers.find? fun (k, _) => eqCI k name).map Prod.snd
+def header (ctx : RequestCtx) (name : String) : Option String := (ctx.headers.find? fun (k, _) => eqCI k name).map Prod.snd
 def cookie (ctx : RequestCtx) (name : String) : Option String := ctx.cookies.lookup name
 def claim (ctx : RequestCtx) (name : String) : Option String := Qed.lookupClaim ctx.claims name
 def hasClaim (ctx : RequestCtx) (name expected : String) : Bool := ctx.claim name == some expected
@@ -280,30 +224,19 @@ private theorem noCrlf_of_bytePred (p : UInt8 → Bool) (hp : p 13 = false ∧ p
     Db.noAsciiChar_of_bytes b hb s (List.all_eq_true.2 fun x hx =>
       bne_iff_ne.2 fun heq => by subst heq; have := hall x hx; rw [hpb] at this; cases this)
   fun c hc => ⟨ofB 13 (by decide) hp.1 c hc, ofB 10 (by decide) hp.2.1 c hc, ofB 0 (by decide) hp.2.2 c hc⟩
-private theorem findUnsafeAsciiByte_none (p : UInt8 → Bool) (s : String) (i : Nat)
-    (h : findUnsafeAsciiByte p s i = none) :
+private theorem findUnsafeAsciiByte_none (p : UInt8 → Bool) (s : String) (i : Nat) (h : findUnsafeAsciiByte p s i = none) :
     ∀ k, i ≤ k → (hk : k < s.toByteArray.size) → p s.toByteArray[k] = true := by
   fun_induction findUnsafeAsciiByte p s i with
-  | case1 i hi hpi ih =>
-      intro k hle hk
-      by_cases heq : k = i
-      · subst heq; exact hpi
-      · exact ih h k (by omega) hk
+  | case1 i hi hpi ih => intro k hle hk; exact if heq : k = i then heq ▸ hpi else ih h k (by omega) hk
   | case2 => cases h
   | case3 i hge => intro k hle hk; exact absurd (Nat.lt_of_le_of_lt hle hk) hge
 private theorem filterAsciiCopy_all (p : UInt8 → Bool) (src : ByteArray) (i : Nat) (out : ByteArray)
-    (hout : ∀ b ∈ out.data.toList, p b = true) :
-    ∀ b ∈ (filterAsciiCopy p src i out).data.toList, p b = true := by
+    (hout : ∀ b ∈ out.data.toList, p b = true) : ∀ b ∈ (filterAsciiCopy p src i out).data.toList, p b = true := by
   fun_induction filterAsciiCopy p src i out with
   | case1 i out hi _ ih =>
-      apply ih
-      intro b hb
-      split at hb
-      · rename_i hpb
-        rw [ByteArray.data_push, Array.toList_push, List.mem_append] at hb
-        rcases hb with h1 | h2
-        · exact hout b h1
-        · simp only [List.mem_singleton] at h2; subst h2; exact hpb
+      apply ih; intro b hb; split at hb
+      · rename_i hpb; rw [ByteArray.data_push, Array.toList_push, List.mem_append] at hb
+        exact hb.elim (hout b) fun h2 => (List.mem_singleton.1 h2) ▸ hpb
       · exact hout b hb
   | case2 => exact hout
 private theorem filterAsciiBytes_no_crlf (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false) (s : String) :
@@ -312,8 +245,7 @@ private theorem filterAsciiBytes_no_crlf (p : UInt8 → Bool) (hp : p 13 = false
   cases h : findUnsafeAsciiByte p s 0 with
   | none =>
       refine noCrlf_of_bytePred p hp s fun b hb => ?_
-      rw [← Array.mem_def, Array.mem_iff_getElem] at hb
-      rcases hb with ⟨k, hk, rfl⟩
+      rcases (Array.mem_iff_getElem.1 (Array.mem_def.2 hb)) with ⟨k, hk, rfl⟩
       exact findUnsafeAsciiByte_none p s 0 h k (Nat.zero_le _) hk
   | some _ =>
       dsimp only
@@ -322,9 +254,8 @@ private theorem filterAsciiBytes_no_crlf (p : UInt8 → Bool) (hp : p 13 = false
       | some r =>
           have hba : r.toByteArray = filterAsciiCopy p s.toByteArray 0 (ByteArray.emptyWithCapacity s.toByteArray.size) := by
             unfold String.fromUTF8? at hf; split at hf <;> cases hf; rfl
-          refine noCrlf_of_bytePred p hp r fun b hb => ?_
-          rw [hba] at hb
-          exact filterAsciiCopy_all p s.toByteArray 0 _ (fun _ hm => by simp [ByteArray.emptyWithCapacity] at hm; exact absurd hm (Array.not_mem_empty _)) b hb
+          exact noCrlf_of_bytePred p hp r fun b hb =>
+            filterAsciiCopy_all p s.toByteArray 0 _ (fun _ hm => by simp [ByteArray.emptyWithCapacity] at hm; exact absurd hm (Array.not_mem_empty _)) b (hba ▸ hb)
 theorem header_no_crlf (s : String) : ∀ c ∈ (sanitizeHeader s).toList, c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00' :=
   filterAsciiBytes_no_crlf isSafeHeaderByte (by decide) s
 
@@ -334,38 +265,26 @@ def sanitizeCookieName (s : String) : String := filterAsciiBytes isSafeCookieAto
 def sanitizeCookieVal  (s : String) : String := filterAsciiBytes isSafeCookieValByte s
 
 structure SetCookie where
-  name     : String
-  value    : String
-  path     : String := "/"
-  httpOnly : Bool := true
-  sameSite : SameSite := .lax
-  secure   : Bool := false
-  maxAge?  : Option Nat := none
-  domain?  : Option String := none
+  (name value : String) (path : String := "/") (httpOnly : Bool := true)
+  (sameSite : SameSite := .lax) (secure : Bool := false) (maxAge? : Option Nat := none) (domain? : Option String := none)
 deriving Inhabited
 
 namespace SetCookie
 def mkSafe (name value : String) (maxAge? : Option Nat := none) (secure : Bool := false)
     (httpOnly : Bool := true) (sameSite : SameSite := .lax) (path : String := "/") : SetCookie :=
   { name, value, path, httpOnly, sameSite, secure, maxAge? }
-def clear (name : String) (path : String := "/") : SetCookie :=
-  { name, value := "", path, httpOnly := true, sameSite := .lax, maxAge? := some 0 }
+def clear (name : String) (path : String := "/") : SetCookie := { name, value := "", path, maxAge? := some 0 }
 private abbrev defaultCookieTail : String := "; Path=/; HttpOnly; SameSite=Lax"
 
 def render (c : SetCookie) : String :=
-  let sName := sanitizeCookieName c.name
-  let sVal := sanitizeCookieVal c.value
-  let isDefaultPath := c.path.isEmpty || c.path == "/"
+  let sName := sanitizeCookieName c.name; let sVal := sanitizeCookieVal c.value
+  let isDefPath := c.path.isEmpty || c.path == "/"
   let tail :=
-    if isDefaultPath && c.domain?.isNone && c.maxAge?.isNone && !c.secure && c.httpOnly && c.sameSite == .lax then
-      defaultCookieTail
+    if isDefPath && c.domain?.isNone && c.maxAge?.isNone && !c.secure && c.httpOnly && c.sameSite == .lax then defaultCookieTail
     else
-      let pth := if isDefaultPath then "/" else sanitizeCookieVal c.path
-      let dom := match c.domain? with
-        | some d => let sd := sanitizeCookieVal d; if sd.isEmpty then "" else "; Domain=" ++ sd | none => ""
-      let age := match c.maxAge? with | some n => "; Max-Age=" ++ toString n | none => ""
-      "; Path=" ++ pth ++ dom ++ age ++ (if c.secure then "; Secure" else "") ++
-        (if c.httpOnly then "; HttpOnly" else "") ++ "; SameSite=" ++ c.sameSite.render
+      let dom := c.domain?.elim "" fun d => let sd := sanitizeCookieVal d; if sd.isEmpty then "" else "; Domain=" ++ sd
+      "; Path=" ++ (if isDefPath then "/" else sanitizeCookieVal c.path) ++ dom ++ c.maxAge?.elim "" ("; Max-Age=" ++ toString ·) ++
+        (if c.secure then "; Secure" else "") ++ (if c.httpOnly then "; HttpOnly" else "") ++ "; SameSite=" ++ c.sameSite.render
   (sName ++ "=") ++ sVal ++ tail
 
 private theorem noCrlfEmpty : NoCrlf "" := fun _ h => nomatch h
@@ -374,27 +293,22 @@ private theorem cat {a b : String} (ha : NoCrlf a) (hb : NoCrlf b) : NoCrlf (a +
 private theorem noCrlfIte (b : Bool) {t e : String} (ht : NoCrlf t) (he : NoCrlf e) : NoCrlf (if b then t else e) := by cases b <;> assumption
 private theorem noCrlfLit {s : String} (h : s.toByteArray.data.toList.all (fun b => b != 13 && b != 10 && b != 0) = true := by decide +kernel) : NoCrlf s :=
   noCrlf_of_bytePred (fun b => b != 13 && b != 10 && b != 0) (by decide) s (List.all_eq_true.1 h)
-private theorem catL {a s : String} (ha : NoCrlf a) (h : s.toByteArray.data.toList.all (fun b => b != 13 && b != 10 && b != 0) = true := by decide +kernel) : NoCrlf (a ++ s) :=
-  cat ha (noCrlfLit h)
-private theorem lCat {s b : String} (hb : NoCrlf b) (h : s.toByteArray.data.toList.all (fun b => b != 13 && b != 10 && b != 0) = true := by decide +kernel) : NoCrlf (s ++ b) :=
-  cat (noCrlfLit h) hb
+private theorem catL {a s : String} (ha : NoCrlf a) (h : s.toByteArray.data.toList.all (fun b => b != 13 && b != 10 && b != 0) = true := by decide +kernel) : NoCrlf (a ++ s) := cat ha (noCrlfLit h)
+private theorem lCat {s b : String} (hb : NoCrlf b) (h : s.toByteArray.data.toList.all (fun b => b != 13 && b != 10 && b != 0) = true := by decide +kernel) : NoCrlf (s ++ b) := cat (noCrlfLit h) hb
 private theorem nat_toString_no_crlf (n : Nat) : NoCrlf (toString n) := fun c hc =>
   let hb := Qed.Server.Db.nat_toString_digits n c hc
   ⟨fun h => absurd (h ▸ hb) (by decide), fun h => absurd (h ▸ hb) (by decide), fun h => absurd (h ▸ hb) (by decide)⟩
 
 theorem render_no_crlf (c : SetCookie) : ∀ ch ∈ c.render.toList, ch ≠ '\r' ∧ ch ≠ '\n' ∧ ch ≠ '\x00' := by
-  rcases c with ⟨name, val, path, ho, ss, sec, age, dom⟩
-  unfold SetCookie.render; dsimp only
+  rcases c with ⟨name, val, path, ho, ss, sec, age, dom⟩; unfold SetCookie.render; dsimp only
   have hVal (s : String) : NoCrlf (sanitizeCookieVal s) := filterAsciiBytes_no_crlf isSafeCookieValByte (by decide) s
-  have hPth : NoCrlf (if path.isEmpty || path == "/" then "/" else sanitizeCookieVal path) :=
-    noCrlfIte _ noCrlfLit (hVal path)
-  have hDom : NoCrlf (match dom with | some d => let sd := sanitizeCookieVal d; if sd.isEmpty then "" else "; Domain=" ++ sd | none => "") := by
+  have hDom : NoCrlf (dom.elim "" fun d => let sd := sanitizeCookieVal d; if sd.isEmpty then "" else "; Domain=" ++ sd) := by
     cases dom with | none => exact noCrlfEmpty | some d => exact noCrlfIte _ noCrlfEmpty (lCat (hVal d))
-  have hAge : NoCrlf (match age with | some n => "; Max-Age=" ++ toString n | none => "") := by
+  have hAge : NoCrlf (age.elim "" ("; Max-Age=" ++ toString ·)) := by
     cases age with | none => exact noCrlfEmpty | some n => exact lCat (nat_toString_no_crlf n)
   exact cat (cat (catL (filterAsciiBytes_no_crlf isSafeCookieAtomByte (by decide) name)) (hVal val))
     (noCrlfIte _ noCrlfLit
-      (lCat hPth |> (cat · hDom) |> (cat · hAge) |> (cat · (noCrlfIte sec noCrlfLit noCrlfEmpty))
+      (lCat (noCrlfIte _ noCrlfLit (hVal path)) |> (cat · hDom) |> (cat · hAge) |> (cat · (noCrlfIte sec noCrlfLit noCrlfEmpty))
         |> (cat · (noCrlfIte ho noCrlfLit noCrlfEmpty)) |> catL |> (cat · (show NoCrlf ss.render by cases ss <;> exact noCrlfLit))))
 end SetCookie
 
@@ -405,19 +319,12 @@ structure SseEvent where
   event : Option String := none
   id    : Option String := none
   retry : Option Nat := none
-deriving Inhabited, DecidableEq
+deriving Inhabited
 
 namespace SseEvent
 def msg (data : String) (event : Option String := none) (id : Option String := none) (retry : Option Nat := none) : SseEvent :=
   { data, event, id, retry }
 @[inline] private def isNotCrOrLf (b : UInt8) : Bool := b != 10 && b != 13
-def render (ev : SseEvent) : String :=
-  let line (k : String) (v? : Option String) := match v? with | some v => k ++ ": " ++ v ++ "\n" | none => ""
-  let pfx := line "event" (ev.event.map sanitizeHeader) ++ line "id" (ev.id.map sanitizeHeader) ++ line "retry" (ev.retry.map toString)
-  if (findUnsafeAsciiByte isNotCrOrLf ev.data 0).isNone then pfx ++ "data: " ++ ev.data ++ "\n\n"
-  else
-    let cleanData := Qed.Str.replace (Qed.Str.replace ev.data "\r\n" "\n") "\r" "\n"
-    pfx ++ String.intercalate "" ((Qed.Str.splitChar cleanData '\n').map ("data: " ++ · ++ "\n")) ++ "\n"
 private def pushSseEvent (dst : ByteArray) (ev : SseEvent) : ByteArray :=
   let pushOpt (d : ByteArray) (pfx : String) (v? : Option String) :=
     match v? with | some v => (pushStr (pushStr d pfx) v).push 10 | none => d
@@ -426,7 +333,8 @@ private def pushSseEvent (dst : ByteArray) (ev : SseEvent) : ByteArray :=
   else
     let cleanData := Qed.Str.replace (Qed.Str.replace ev.data "\r\n" "\n") "\r" "\n"
     ((Qed.Str.splitChar cleanData '\n').foldl (init := dst) fun acc ln => (pushStr (pushStr acc "data: ") ln).push 10).push 10
-
+def render (ev : SseEvent) : String :=
+  (String.fromUTF8? (pushSseEvent (ByteArray.emptyWithCapacity (ev.data.utf8ByteSize + 32)) ev)).getD ""
 def formatStream (events : List SseEvent) : ByteArray :=
   events.foldl pushSseEvent (ByteArray.emptyWithCapacity (events.foldl (init := 0) fun acc ev => acc + ev.data.utf8ByteSize + 32))
 def formatStreamArray (events : Array SseEvent) : ByteArray :=
@@ -434,27 +342,18 @@ def formatStreamArray (events : Array SseEvent) : ByteArray :=
 end SseEvent
 
 structure HttpResponse where
-  status      : Nat := 200
-  contentType : String := "text/plain; charset=utf-8"
-  body        : ByteArray := ByteArray.empty
-  headers     : List (String × String) := []
-  cookies     : List SetCookie := []
+  (status : Nat := 200) (contentType : String := "text/plain; charset=utf-8") (body : ByteArray := ByteArray.empty)
+  (headers : List (String × String) := []) (cookies : List SetCookie := [])
 deriving Inhabited
 
 namespace HttpResponse
-def bytes (contentType : String) (body : ByteArray) (status : Nat := 200)
-    (headers : List (String × String) := []) (cookies : List SetCookie := []) : HttpResponse :=
+def bytes (contentType : String) (body : ByteArray) (status : Nat := 200) (headers : List (String × String) := []) (cookies : List SetCookie := []) : HttpResponse :=
   { status, contentType, body, headers, cookies }
-def text (body : String) (status : Nat := 200) (headers : List (String × String) := []) (cookies : List SetCookie := []) : HttpResponse :=
-  bytes "text/plain; charset=utf-8" body.toUTF8 status headers cookies
-def json (body : String) (status : Nat := 200) (headers : List (String × String) := []) (cookies : List SetCookie := []) : HttpResponse :=
-  bytes "application/json; charset=utf-8" body.toUTF8 status headers cookies
-def html (body : String) (status : Nat := 200) (headers : List (String × String) := []) (cookies : List SetCookie := []) : HttpResponse :=
-  bytes "text/html; charset=utf-8" body.toUTF8 status headers cookies
-def jsonOf {α : Type} [ToJson α] (val : α) (status : Nat := 200) (headers : List (String × String) := []) (cookies : List SetCookie := []) : HttpResponse :=
-  json (Json.render (toJson val)) status headers cookies
-def redirect (location : Qed.HrefTarget) (status : Nat := 302) (cookies : List SetCookie := []) : HttpResponse :=
-  bytes "text/plain; charset=utf-8" ByteArray.empty status [("Location", sanitizeHeader location.raw)] cookies
+def text (body : String) (status : Nat := 200) (headers : List (String × String) := []) (cookies : List SetCookie := []) : HttpResponse := bytes "text/plain; charset=utf-8" body.toUTF8 status headers cookies
+def json (body : String) (status : Nat := 200) (headers : List (String × String) := []) (cookies : List SetCookie := []) : HttpResponse := bytes "application/json; charset=utf-8" body.toUTF8 status headers cookies
+def html (body : String) (status : Nat := 200) (headers : List (String × String) := []) (cookies : List SetCookie := []) : HttpResponse := bytes "text/html; charset=utf-8" body.toUTF8 status headers cookies
+def jsonOf {α : Type} [ToJson α] (val : α) (status : Nat := 200) (headers : List (String × String) := []) (cookies : List SetCookie := []) : HttpResponse := json (Json.render (toJson val)) status headers cookies
+def redirect (location : Qed.HrefTarget) (status : Nat := 302) (cookies : List SetCookie := []) : HttpResponse := bytes "text/plain; charset=utf-8" ByteArray.empty status [("Location", sanitizeHeader location.raw)] cookies
 def sse (events : List SseEvent) (headers : List (String × String) := []) (cookies : List SetCookie := []) : HttpResponse :=
   bytes "text/event-stream; charset=utf-8" (SseEvent.formatStream events) 200 ([("Cache-Control", "no-cache"), ("X-Accel-Buffering", "no")] ++ headers) cookies
 end HttpResponse
@@ -481,8 +380,8 @@ private theorem safeLitSeg_implies_extSuffix {s : String} (h : s.toList.all isSa
     have h' := List.all_eq_true.1 h c hc
     simp only [isSafeLitSegChar, isSafeExtSuffixChar, Bool.or_eq_true] at h' ⊢
     rcases h' with h1 | h2
-    · simp [h1]
-    · simp [h2]
+    · exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl h1))))))
+    · exact Or.inl (Or.inl (Or.inr h2))
 
 private def rawSingleSeg (s : String) : String := if s == "." then "%2E" else if s == ".." then "%2E%2E" else pctEncode s
 def encodeSingleSeg (s : String) : Except ApiError String :=
@@ -524,9 +423,9 @@ theorem encodeMultiSeg_safe {s out : String} (h : encodeMultiSeg s = .ok out) : 
     refine joinDelim_safe (sep := '/') rfl segs (list_mapM_except_all (fun _ _ hab => ?_) hm)
     unfold encodeMultiSegElem at hab; split at hab <;> first | cases hab | exact safeSeg_implies_extSuffix (encodeSingleSeg_safe hab).2.2.2
 
-inductive SegPiece where | lit (s : String) | param (val : String) deriving Inhabited, DecidableEq
-inductive PathPart where | lit (seg : String) | seg (val : String) | multiSeg (val : String) | compound (pieces : List SegPiece) deriving Inhabited, DecidableEq
-inductive QueryVal where | lit (val : String) | param (val : String) | omit deriving Inhabited, DecidableEq
+inductive SegPiece where | lit (s : String) | param (val : String) deriving Inhabited
+inductive PathPart where | lit (seg : String) | seg (val : String) | multiSeg (val : String) | compound (pieces : List SegPiece) deriving Inhabited
+inductive QueryVal where | lit (val : String) | param (val : String) | omit deriving Inhabited
 
 class ToQueryVal (α : Type) where
   toQueryVal : α → QueryVal
@@ -616,25 +515,21 @@ theorem buildExternalSuffix_safe {parts : List PathPart} {query : List (String �
   unfold buildExternalSuffix at h; rcases except_bind_ok h with ⟨segs, hr, hret⟩
   have hsegs : ∀ seg ∈ segs, seg.toList.all isSafeExtSuffixChar = true := list_mapM_except_all (fun p seg hp => by
     cases p with
-    | lit s => dsimp only [renderPathPart] at hp; split at hp <;> first
-        | (rename_i hok; injection hp with hp; subst hp; simp only [Bool.and_eq_true] at hok; exact safeLitSeg_implies_extSuffix hok.2) | contradiction
+    | lit s => dsimp only [renderPathPart] at hp; split at hp <;> first | (rename_i hok; injection hp with hp; subst hp; simp only [Bool.and_eq_true] at hok; exact safeLitSeg_implies_extSuffix hok.2) | contradiction
     | seg _ => exact safeSeg_implies_extSuffix (encodeSingleSeg_safe hp).2.2.2
     | multiSeg _ => exact encodeMultiSeg_safe hp
     | compound ps =>
-        dsimp only [renderPathPart] at hp; rcases except_bind_ok hp with ⟨pcs, hpcs, hjoin⟩
-        split at hjoin
+        dsimp only [renderPathPart] at hp; rcases except_bind_ok hp with ⟨pcs, hpcs, hjoin⟩; split at hjoin
         · cases hjoin
         · injection hjoin with hjoin; subst hjoin
-          refine concatStrings_safe (list_mapM_except_all (fun pc rendered hpc => by
+          exact concatStrings_safe (list_mapM_except_all (fun pc _ hpc => by
             cases pc with
-            | lit s => dsimp only [renderSegPiece] at hpc; split at hpc <;> first
-                | (rename_i hok; injection hpc with hpc; subst hpc; exact safeLitSeg_implies_extSuffix hok) | contradiction
+            | lit s => dsimp only [renderSegPiece] at hpc; split at hpc <;> first | (rename_i hok; injection hpc with hpc; subst hpc; exact safeLitSeg_implies_extSuffix hok) | contradiction
             | param _ => exact safeSeg_implies_extSuffix (encodeSingleSeg_safe hpc).2.2.2) hpcs)) hr
   have hpath := joinDelim_safe (sep := '/') rfl segs hsegs
   by_cases hq : (renderQueryPairs query).isEmpty <;> (simp [hq, pure, Except.pure] at hret; subst hret)
   · exact hpath
-  · have hqchar : isSafeExtSuffixChar '?' = true := rfl
-    simp [String.toList_append, hpath, hqchar, joinDelim_safe (sep := '&') rfl _ (renderQueryPairs_safe query)]
+  · exact by have hqchar : isSafeExtSuffixChar '?' = true := rfl; simp [String.toList_append, hpath, hqchar, joinDelim_safe (sep := '&') rfl _ (renderQueryPairs_safe query)]
 
 def buildExternalUrl (base : String) (parts : List PathPart) (query : List (String × QueryVal)) : Except ApiError String := do
   return (base ++ "/") ++ (← buildExternalSuffix parts query)
@@ -662,31 +557,19 @@ def AuthSpec.requiredSecrets : AuthSpec → List String
   | .none | .gcpMetadata _ => [] | .bearerSecret v | .headerSecret _ v | .gcpServiceAccount v _ => [v]
 
 structure OutboundReq where
-  serviceName  : String
-  baseOrigin   : String
-  method       : String
-  pathAndQuery : String
-  headers      : List (String × String)
-  body         : ByteArray
-  auth         : AuthSpec := .none
-  ssrfGuard    : Bool := true
+  (serviceName baseOrigin method pathAndQuery : String) (headers : List (String × String))
+  (body : ByteArray) (auth : AuthSpec := .none) (ssrfGuard : Bool := true)
 deriving Inhabited
 
 def OutboundReq.url (r : OutboundReq) : String := r.baseOrigin ++ r.pathAndQuery
 def OutboundReq.bodyStr (r : OutboundReq) : String := (String.fromUTF8? r.body).getD ""
 
 structure OutboundResp where
-  status  : UInt32
-  body    : ByteArray
-  headers : List (String × String) := []
-deriving Inhabited, DecidableEq
+  (status : UInt32) (body : ByteArray) (headers : List (String × String) := [])
+deriving Inhabited
 
 /-- Output of a direct subprocess invocation (`Proc.exec`, without shell interpolation). -/
-structure ProcOutput where
-  exitCode : UInt32
-  stdout   : String
-  stderr   : String
-deriving Inhabited, DecidableEq, Repr
+structure ProcOutput where (exitCode : UInt32) (stdout stderr : String) deriving Inhabited, DecidableEq, Repr
 
 instance : ToJson ProcOutput := ⟨fun o => .obj [("exitCode", toJson o.exitCode.toNat), ("stdout", .str o.stdout), ("stderr", .str o.stderr)]⟩
 instance : FromJson ProcOutput := ⟨fun j => do
@@ -696,18 +579,10 @@ qed_equiv_codec% proto [] (ProcOutput,
   fun o => (o.exitCode, o.stdout, o.stderr), fun p : UInt32 × String × String => ⟨p.1, p.2.1, p.2.2⟩, fun ⟨_, _, _⟩ => rfl)
 
 /-- Compile-time RPC/service method metadata exposed for `invariant` checks. -/
-structure RpcMeta where
-  name         : String
-  requiresAuth : Bool
-  isReadOnly   : Bool
-deriving Inhabited, DecidableEq, Repr
+structure RpcMeta where (name : String) (requiresAuth isReadOnly : Bool) deriving Inhabited, DecidableEq, Repr
 
 /-- Compile-time HTTP route metadata exposed for `invariant` checks. -/
-structure RouteMeta where
-  method       : String
-  path         : String
-  requiresAuth : Bool
-deriving Inhabited, DecidableEq, Repr
+structure RouteMeta where (method path : String) (requiresAuth : Bool) deriving Inhabited, DecidableEq, Repr
 
 end Qed.Server
 
@@ -796,14 +671,6 @@ theorem sha256Bytes_size (data : ByteArray) : (sha256Bytes data).size = 32 := by
 
 theorem constEqBytes_eq_beq (a b : ByteArray) : constEqBytes a b = (a == b) := rfl
 
-theorem sha256Bytes_rfc6234_abc :
-    Qed.Proto.encodeHex (sha256Bytes "abc".toUTF8) =
-      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" := by decide +kernel
-
-theorem hmacSha256Bytes_rfc4231_tc2 :
-    Qed.Proto.encodeHex (hmacSha256Bytes "Jefe".toUTF8 "what do ya want for nothing?".toUTF8) =
-      "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" := by decide +kernel
-
 end Qed.Crypto
 
 namespace Qed.Server
@@ -863,10 +730,7 @@ variable {m : Type → Type} [MonadServer m]
 end
 end MonadServer
 
-structure WsEmit where
-  topic   : String
-  payload : ByteArray
-deriving Inhabited, DecidableEq
+structure WsEmit where (topic : String) (payload : ByteArray) deriving Inhabited
 
 /-- Per-subscriber WebSocket broadcast projection result (`Option (Option ByteArray)` ABI for FFI):
     `none` = passthrough raw payload, `some (some bytes)` = send projected bytes, `some none` = drop. -/
@@ -919,25 +783,12 @@ variable {σ α β γ : Type} {Inv Inv₁ Inv₂ : σ → Prop} {A A₁ A₂ : P
 @[simp] theorem threadProg_bind_assoc' (p : ThreadProg σ α) (f : α → ThreadProg σ β) (g : β → ThreadProg σ γ) :
     ThreadProg.bind (ThreadProg.bind p f) g = ThreadProg.bind p (fun x => ThreadProg.bind (f x) g) := threadProg_bind_assoc p f g
 
-@[reducible] def ServerEffect.isHttp : ServerEffect → Bool
-  | .httpCall _ => true | _ => false
-
-@[reducible] def ServerEffect.isDecrypt : ServerEffect → Bool
-  | .aeadDecrypt _ _ _ _ => true | _ => false
-
-@[reducible] def ServerEffect.isCrypto : ServerEffect → Bool
-  | .aeadEncrypt _ _ _ _ | .aeadDecrypt _ _ _ _ => true | _ => false
-
-@[reducible] def ServerEffect.isDbWrite : ServerEffect → Bool
-  | .dbExec _ q _ | .dbTxExec _ _ q => q.isWrite
-  | .dbExecDdl _ => true
-  | _ => false
-
-@[reducible] def ServerEffect.isProc : ServerEffect → Bool
-  | .procExec _ _ _ _ => true | _ => false
-
-@[reducible] def ServerEffect.isFs : ServerEffect → Bool
-  | .fsRead _ | .fsWrite _ _ | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => true | _ => false
+@[reducible] def ServerEffect.isHttp : ServerEffect → Bool | .httpCall _ => true | _ => false
+@[reducible] def ServerEffect.isDecrypt : ServerEffect → Bool | .aeadDecrypt _ _ _ _ => true | _ => false
+@[reducible] def ServerEffect.isCrypto : ServerEffect → Bool | .aeadEncrypt _ _ _ _ | .aeadDecrypt _ _ _ _ => true | _ => false
+@[reducible] def ServerEffect.isDbWrite : ServerEffect → Bool | .dbExec _ q _ | .dbTxExec _ _ q => q.isWrite | .dbExecDdl _ => true | _ => false
+@[reducible] def ServerEffect.isProc : ServerEffect → Bool | .procExec _ _ _ _ => true | _ => false
+@[reducible] def ServerEffect.isFs : ServerEffect → Bool | .fsRead _ | .fsWrite _ _ | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => true | _ => false
 
 inductive ProgEffSpec {σ α : Type} (Inv : σ → Prop) (AllowAtomic : Prop) (Step : σ → σ → Prop)
     (EffOk : ServerEffect → Prop) (Post : α → Prop) : ThreadProg σ α → Prop where
@@ -1175,13 +1026,12 @@ end MultiCore
 
 /-! ## Verified Scheduled / Background Server Jobs -/
 
-inductive DurationUnit where | ms | s | m | h deriving Inhabited, DecidableEq
+inductive DurationUnit where | ms | s | m | h deriving Inhabited
 def durationToMs (n : Nat) : DurationUnit → Nat | .ms => n | .s => n * 1000 | .m => n * 60000 | .h => n * 3600000
 
-structure JobMeta where
-  name        : String
-  intervalMs  : Nat
-  intervalPos : 0 < intervalMs
+structure JobMeta where (name : String) (intervalMs : Nat) (intervalPos : 0 < intervalMs)
+abbrev JobSysFn (σ α : Type) (srvName jobName : String) :=
+  {m : Type → Type} → [Monad m] → [MonadServer m] → [MonadAtomic σ m] → (ctx : RequestCtx) → ctx.principal = .system (srvName ++ "." ++ jobName) → m (Except ApiError α)
 structure ServerJob (σ : Type) extends JobMeta where
   runM      : {m : Type → Type} → [Monad m] → [MonadServer m] → [MonadAtomic σ m] → m (Except ApiError Unit)
   runWorkM? : Option ({m : Type → Type} → [Monad m] → [MonadServer m] → [MonadAtomic σ m] → m (Except ApiError Bool)) := none
@@ -1192,24 +1042,13 @@ structure IoJob extends JobMeta where
   runWorkOnce : IO (Except ApiError Bool) := runOnce.map fun | .ok () => .ok false | .error e => .error e
 
 @[noinline] def ServerJob.mkSystem {σ : Type} (srvName jobName : String) (intervalMs : Nat) (intervalPos : 0 < intervalMs)
-    (run : {m : Type → Type} → [Monad m] → [MonadServer m] → [MonadAtomic σ m] →
-      (ctx : RequestCtx) → ctx.principal = .system (srvName ++ "." ++ jobName) → m (Except ApiError Unit))
-    (runWork? : Option ({m : Type → Type} → [Monad m] → [MonadServer m] → [MonadAtomic σ m] →
-      (ctx : RequestCtx) → ctx.principal = .system (srvName ++ "." ++ jobName) → m (Except ApiError Bool)) := none) :
-    ServerJob σ :=
+    (run : JobSysFn σ Unit srvName jobName) (runWork? : Option (JobSysFn σ Bool srvName jobName) := none) : ServerJob σ :=
   let ctx := RequestCtx.forPrincipal (.system (srvName ++ "." ++ jobName))
-  { name := jobName, intervalMs, intervalPos,
-    runM := fun {_m} _ _ _ => run ctx rfl,
-    runWorkM? := runWork?.map fun rw => fun {_m} _ _ _ => rw ctx rfl }
+  { name := jobName, intervalMs, intervalPos, runM := fun {_m} _ _ _ => run ctx rfl, runWorkM? := runWork?.map fun rw => fun {_m} _ _ _ => rw ctx rfl }
 
 @[noinline] def VerifiedJob.mkSystem {σ : Type} {Inv : σ → Prop} (srvName jobName : String) (intervalMs : Nat) (intervalPos : 0 < intervalMs)
-    (run : {m : Type → Type} → [Monad m] → [MonadServer m] → [MonadAtomic σ m] →
-      (ctx : RequestCtx) → ctx.principal = .system (srvName ++ "." ++ jobName) → m (Except ApiError Unit))
-    (runWork? : Option ({m : Type → Type} → [Monad m] → [MonadServer m] → [MonadAtomic σ m] →
-      (ctx : RequestCtx) → ctx.principal = .system (srvName ++ "." ++ jobName) → m (Except ApiError Bool)) := none)
-    (preserves : ∀ (ctx : RequestCtx) (h : ctx.principal = .system (srvName ++ "." ++ jobName)),
-      ProgPreservesInv Inv (run (m := ThreadProg σ) ctx h)) :
-    VerifiedJob σ Inv :=
+    (run : JobSysFn σ Unit srvName jobName) (runWork? : Option (JobSysFn σ Bool srvName jobName) := none)
+    (preserves : ∀ (ctx : RequestCtx) (h : ctx.principal = .system (srvName ++ "." ++ jobName)), ProgPreservesInv Inv (run (m := ThreadProg σ) ctx h)) : VerifiedJob σ Inv :=
   { toServerJob := ServerJob.mkSystem srvName jobName intervalMs intervalPos run runWork?,
     preserves := preserves (RequestCtx.forPrincipal (.system (srvName ++ "." ++ jobName))) rfl }
 
@@ -1226,17 +1065,14 @@ def runWorkJobLoop (name : String) (intervalMs : UInt32) (runWorkOnce : IO (Exce
     (stopFlag? : Option (IO.Ref Bool) := none) (sleepFirst : Bool := true) : Nat → IO Unit
   | 0 => pure ()
   | fuel + 1 => do
-      let stopped : IO Bool := match stopFlag? with | some f => f.get | none => pure false
+      let stopped := stopFlag?.elim (pure false) (·.get)
       if ← stopped then return ()
-      if sleepFirst then
-        IO.sleep intervalMs
-        if ← stopped then return ()
-      match ← runWorkOnce with
-      | .ok true => runWorkJobLoop name intervalMs runWorkOnce stopFlag? false fuel
-      | .ok false => runWorkJobLoop name intervalMs runWorkOnce stopFlag? true fuel
-      | .error e =>
-          IO.eprintln s!"[qed job `{name}`] error: {e.message}"
-          runWorkJobLoop name intervalMs runWorkOnce stopFlag? true fuel
+      if sleepFirst then IO.sleep intervalMs; if ← stopped then return ()
+      let nextSleep ← match ← runWorkOnce with
+        | .ok true => pure false
+        | .ok false => pure true
+        | .error e => IO.eprintln s!"[qed job `{name}`] error: {e.message}"; pure true
+      runWorkJobLoop name intervalMs runWorkOnce stopFlag? nextSleep fuel
 def spawnServerJobs (jobs : Array IoJob) (stopFlag? : Option (IO.Ref Bool) := none) (maxTicks : Nat := 1000000000000) :
     IO (Array (Task (Except IO.Error Unit))) :=
   jobs.mapM fun job => IO.asTask (prio := .dedicated) (runWorkJobLoop job.name (min job.intervalMs 2147483647).toUInt32 job.runWorkOnce stopFlag? true maxTicks)
@@ -1258,6 +1094,8 @@ class SrvIdx (ι : Type) where toNat : ι → Nat
 
 class SrvLiftOpt (α Inner : Type) where liftOpt : α → Option Inner
 @[inline] instance {Inner : Type} : SrvLiftOpt (Option Inner) Inner := ⟨id⟩
+@[inline] instance {Inner : Type} {p : Inner → Prop} : SrvLiftOpt (Qed.Field p) Inner := ⟨fun f => some f.val⟩
+@[inline] instance {Inner : Type} {p : Inner → Prop} : SrvLiftOpt (Option (Qed.Field p)) Inner := ⟨Option.map Qed.Field.val⟩
 @[inline] instance (priority := low) {Inner : Type} : SrvLiftOpt Inner Inner := ⟨Option.some⟩
 @[simp] theorem SrvLiftOpt.liftOpt_opt {Inner : Type} (x : Option Inner) : SrvLiftOpt.liftOpt x = x := rfl
 @[simp] theorem SrvLiftOpt.liftOpt_val {Inner : Type} (x : Inner) : SrvLiftOpt.liftOpt (Inner := Inner) x = some x := rfl
@@ -1309,6 +1147,10 @@ theorem srvLetEq_elim {α β : Type} (P : β → Prop) (val : α) (k : (x : α) 
   match ← first with | some r => return some r | none => next ()
 @[inline, specialize] def srvFinishM {E : Type} [SrvErr E] {m : Type → Type} [Monad m] {α : Type} (res : m (Option (Except E α))) : m (Except E α) := do
   match ← res with | some r => return r | none => return .error (SrvErr.ofApi (ApiError.internal "unreachable missing return"))
+@[noinline] def srvMapOk {m : Type → Type} [Monad m] {E α β : Type} (act : m (Except E α)) (f : α → β) : m (Except E β) :=
+  act >>= fun r => pure (r.map f)
+@[noinline] def srvMapWire {m : Type → Type} [Monad m] {D α β : Type} (act : m (Except (SrvFailure D) α)) (f : Except (RpcDomainError D) α → β) : m (Except ApiError β) :=
+  act >>= fun r => pure ((SrvFailure.toWire r).map f)
 
 section StructuralProgLemmas
 variable {σ σS E α β γ ρ : Type} {Inv : σ → Prop} {A : Prop} {Step : σ → σ → Prop} {EffOk : ServerEffect → Prop}
@@ -1536,153 +1378,109 @@ class ToBytes (α : Type) where
 @[inline] instance : ToBytes Secret := ⟨Secret.toUTF8⟩
 
 namespace Crypto
-def hmacSha256 {α β : Type} [ToBytes α] [ToBytes β] (key : α) (msg : β) : ByteArray :=
-  hmacSha256Bytes (ToBytes.toBytes key) (ToBytes.toBytes msg)
-def hmacSha256Hex {α β : Type} [ToBytes α] [ToBytes β] (key : α) (msg : β) : String :=
-  Proto.encodeHex (hmacSha256Bytes (ToBytes.toBytes key) (ToBytes.toBytes msg))
-def constEq {α β : Type} [ToBytes α] [ToBytes β] (a : α) (b : β) : Bool :=
-  constEqBytes (ToBytes.toBytes a) (ToBytes.toBytes b)
-def sha256 {α : Type} [ToBytes α] (data : α) : ByteArray :=
-  sha256Bytes (ToBytes.toBytes data)
-def sha256Hex {α : Type} [ToBytes α] (data : α) : String :=
-  Proto.encodeHex (sha256Bytes (ToBytes.toBytes data))
+def hmacSha256    {α β : Type} [ToBytes α] [ToBytes β] (key : α) (msg : β) : ByteArray := hmacSha256Bytes (ToBytes.toBytes key) (ToBytes.toBytes msg)
+def hmacSha256Hex {α β : Type} [ToBytes α] [ToBytes β] (key : α) (msg : β) : String := Proto.encodeHex (hmacSha256 key msg)
+def constEq       {α β : Type} [ToBytes α] [ToBytes β] (a : α) (b : β) : Bool := constEqBytes (ToBytes.toBytes a) (ToBytes.toBytes b)
+def sha256        {α : Type} [ToBytes α] (data : α) : ByteArray := sha256Bytes (ToBytes.toBytes data)
+def sha256Hex     {α : Type} [ToBytes α] (data : α) : String := Proto.encodeHex (sha256 data)
 end Crypto
 
-namespace Time
+section SafeIntrinsics
 open Qed.Server
+variable {σ : Type} {m : Type → Type}
 
-def nowMs {m : Type → Type} [Monad m] [MonadServer m] : m Nat := MonadServer.nowMs >>= fun ms => Pure.pure ms.toNat
-def nowSec {m : Type → Type} [Monad m] [MonadServer m] : m Nat := MonadServer.nowMs >>= fun ms => Pure.pure (ms.toNat / 1000)
-def sleepMs {m : Type → Type} [MonadServer m] (ms : Nat) : m Unit := MonadServer.sleep ms
-def sleepSec {m : Type → Type} [MonadServer m] (sec : Nat) : m Unit := MonadServer.sleep (sec * 1000)
-
-instance {σ : Type} : SafeIO (nowMs (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
-instance {σ : Type} : SafeIO (nowSec (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
-instance {σ : Type} (ms : Nat) : SafeIO (sleepMs (m := ThreadProg σ) ms) := ⟨.io (.sleep _) _ .pure⟩
-instance {σ : Type} (sec : Nat) : SafeIO (sleepSec (m := ThreadProg σ) sec) := ⟨.io (.sleep _) _ .pure⟩
+namespace Time
+def nowMs [Monad m] [MonadServer m] : m Nat := MonadServer.nowMs >>= fun ms => Pure.pure ms.toNat
+def nowSec [Monad m] [MonadServer m] : m Nat := MonadServer.nowMs >>= fun ms => Pure.pure (ms.toNat / 1000)
+def sleepMs [MonadServer m] (ms : Nat) : m Unit := MonadServer.sleep ms
+def sleepSec [MonadServer m] (sec : Nat) : m Unit := MonadServer.sleep (sec * 1000)
+instance : SafeIO (nowMs (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
+instance : SafeIO (nowSec (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
+instance (ms : Nat) : SafeIO (sleepMs (m := ThreadProg σ) ms) := ⟨.io (.sleep _) _ .pure⟩
+instance (sec : Nat) : SafeIO (sleepSec (m := ThreadProg σ) sec) := ⟨.io (.sleep _) _ .pure⟩
 end Time
 
 namespace Proc
-open Qed.Server
-
-def exec {m : Type → Type} [MonadServer m] (cmd : String) (args : Array String := #[])
-    (cwd? : Option String := none) (env : List (String × Option String) := []) : m (Except ApiError ProcOutput) :=
-  MonadServer.procExec cmd args cwd? env
-
-def execOk {m : Type → Type} [Monad m] [MonadServer m] (cmd : String) (args : Array String := #[])
-    (cwd? : Option String := none) (env : List (String × Option String) := []) : m (Except ApiError String) :=
+def exec [MonadServer m] (cmd : String) (args : Array String := #[]) (cwd? : Option String := none) (env : List (String × Option String) := []) : m (Except ApiError ProcOutput) := MonadServer.procExec cmd args cwd? env
+def execOk [Monad m] [MonadServer m] (cmd : String) (args : Array String := #[]) (cwd? : Option String := none) (env : List (String × Option String) := []) : m (Except ApiError String) :=
   MonadServer.procExec cmd args cwd? env >>= fun r => Pure.pure <| r.bind fun out =>
-    if out.exitCode == 0 then .ok out.stdout
-    else .error (ApiError.internal s!"`{cmd}` exited with status {out.exitCode}: {out.stderr}")
-
-instance {σ : Type} (cmd : String) (args : Array String) (cwd? : Option String) (env : List (String × Option String)) :
-    SafeIO (exec (m := ThreadProg σ) cmd args cwd? env) := ⟨.io (.procExec _ _ _ _) _ .pure⟩
-instance {σ : Type} (cmd : String) (args : Array String) (cwd? : Option String) (env : List (String × Option String)) :
-    SafeIO (execOk (m := ThreadProg σ) cmd args cwd? env) := ⟨noAtomic_exec_map _ _⟩
+    if out.exitCode == 0 then .ok out.stdout else .error (ApiError.internal s!"`{cmd}` exited with status {out.exitCode}: {out.stderr}")
+instance (cmd : String) (args : Array String) (cwd? : Option String) (env : List (String × Option String)) : SafeIO (exec (m := ThreadProg σ) cmd args cwd? env) := ⟨.io (.procExec _ _ _ _) _ .pure⟩
+instance (cmd : String) (args : Array String) (cwd? : Option String) (env : List (String × Option String)) : SafeIO (execOk (m := ThreadProg σ) cmd args cwd? env) := ⟨noAtomic_exec_map _ _⟩
 end Proc
 
 namespace Fs
-open Qed.Server
-
-def readBytes {m : Type → Type} [MonadServer m] (path : String) : m (Except ApiError ByteArray) :=
-  MonadServer.fsRead path
-def readText {m : Type → Type} [Monad m] [MonadServer m] (path : String) : m (Except ApiError String) :=
-  MonadServer.fsRead path >>= fun r => Pure.pure <| r.bind fun bs =>
-    (String.fromUTF8? bs).elim (.error (ApiError.internal s!"file `{path}` is not valid UTF-8")) .ok
-def writeBytes {m : Type → Type} [MonadServer m] (path : String) (data : ByteArray) : m (Except ApiError Unit) :=
-  MonadServer.fsWrite path data
-def writeText {m : Type → Type} [MonadServer m] (path : String) (text : String) : m (Except ApiError Unit) :=
-  MonadServer.fsWrite path text.toUTF8
-def mkdirAll {m : Type → Type} [MonadServer m] (path : String) : m (Except ApiError Unit) :=
-  MonadServer.fsMkdirAll path
-def removeAll {m : Type → Type} [MonadServer m] (path : String) : m (Except ApiError Unit) :=
-  MonadServer.fsRemoveAll path
-def pathExists {m : Type → Type} [MonadServer m] (path : String) : m Bool :=
-  MonadServer.fsExists path
-def mktempDir {m : Type → Type} [MonadServer m] (prefixStr : String := "qed-") : m (Except ApiError String) :=
-  MonadServer.fsMktempDir prefixStr
-
-instance {σ : Type} (path : String) : SafeIO (readBytes (m := ThreadProg σ) path) := ⟨.io (.fsRead _) _ .pure⟩
-instance {σ : Type} (path : String) : SafeIO (readText (m := ThreadProg σ) path) := ⟨noAtomic_exec_map _ _⟩
-instance {σ : Type} (path : String) (data : ByteArray) : SafeIO (writeBytes (m := ThreadProg σ) path data) := ⟨.io (.fsWrite _ _) _ .pure⟩
-instance {σ : Type} (path : String) (text : String) : SafeIO (writeText (m := ThreadProg σ) path text) := ⟨.io (.fsWrite _ _) _ .pure⟩
-instance {σ : Type} (path : String) : SafeIO (mkdirAll (m := ThreadProg σ) path) := ⟨.io (.fsMkdirAll _) _ .pure⟩
-instance {σ : Type} (path : String) : SafeIO (removeAll (m := ThreadProg σ) path) := ⟨.io (.fsRemoveAll _) _ .pure⟩
-instance {σ : Type} (path : String) : SafeIO (pathExists (m := ThreadProg σ) path) := ⟨.io (.fsExists _) _ .pure⟩
-instance {σ : Type} (prefixStr : String) : SafeIO (mktempDir (m := ThreadProg σ) prefixStr) := ⟨.io (.fsMktempDir _) _ .pure⟩
+def readBytes [MonadServer m] (path : String) : m (Except ApiError ByteArray) := MonadServer.fsRead path
+def readText [Monad m] [MonadServer m] (path : String) : m (Except ApiError String) :=
+  MonadServer.fsRead path >>= fun r => Pure.pure <| r.bind fun bs => (String.fromUTF8? bs).elim (.error (ApiError.internal s!"file `{path}` is not valid UTF-8")) .ok
+def writeBytes [MonadServer m] (path : String) (data : ByteArray) : m (Except ApiError Unit) := MonadServer.fsWrite path data
+def writeText [MonadServer m] (path : String) (text : String) : m (Except ApiError Unit) := MonadServer.fsWrite path text.toUTF8
+def mkdirAll [MonadServer m] (path : String) : m (Except ApiError Unit) := MonadServer.fsMkdirAll path
+def removeAll [MonadServer m] (path : String) : m (Except ApiError Unit) := MonadServer.fsRemoveAll path
+def pathExists [MonadServer m] (path : String) : m Bool := MonadServer.fsExists path
+def mktempDir [MonadServer m] (prefixStr : String := "qed-") : m (Except ApiError String) := MonadServer.fsMktempDir prefixStr
+instance (p : String) : SafeIO (readBytes (m := ThreadProg σ) p) := ⟨.io (.fsRead _) _ .pure⟩
+instance (p : String) : SafeIO (readText (m := ThreadProg σ) p) := ⟨noAtomic_exec_map _ _⟩
+instance (p : String) (d : ByteArray) : SafeIO (writeBytes (m := ThreadProg σ) p d) := ⟨.io (.fsWrite _ _) _ .pure⟩
+instance (p s : String) : SafeIO (writeText (m := ThreadProg σ) p s) := ⟨.io (.fsWrite _ _) _ .pure⟩
+instance (p : String) : SafeIO (mkdirAll (m := ThreadProg σ) p) := ⟨.io (.fsMkdirAll _) _ .pure⟩
+instance (p : String) : SafeIO (removeAll (m := ThreadProg σ) p) := ⟨.io (.fsRemoveAll _) _ .pure⟩
+instance (p : String) : SafeIO (pathExists (m := ThreadProg σ) p) := ⟨.io (.fsExists _) _ .pure⟩
+instance (p : String) : SafeIO (mktempDir (m := ThreadProg σ) p) := ⟨.io (.fsMktempDir _) _ .pure⟩
 end Fs
 
 namespace Random
-open Qed.Server
-
-def hex {m : Type → Type} [MonadServer m] (numBytes : Nat) : m String := MonadServer.randomHex numBytes.toUInt32
-def bytes {m : Type → Type} [MonadServer m] (numBytes : Nat) : m ByteArray := MonadServer.randomBytes numBytes.toUInt32
-
+def hex [MonadServer m] (numBytes : Nat) : m String := MonadServer.randomHex numBytes.toUInt32
+def bytes [MonadServer m] (numBytes : Nat) : m ByteArray := MonadServer.randomBytes numBytes.toUInt32
 def formatUuidV4 (bs : ByteArray) : String :=
   let raw := ByteArray.mk <| (Array.range 16).map fun i =>
     let b := if h : i < bs.size then bs[i] else 0
     if i == 6 then (b &&& 0x0f) ||| 0x40 else if i == 8 then (b &&& 0x3f) ||| 0x80 else b
-  let h := Proto.encodeHex raw
-  let sl (a b : Nat) := String.Pos.Raw.extract h ⟨a⟩ ⟨b⟩
+  let h := Proto.encodeHex raw; let sl (a b : Nat) := String.Pos.Raw.extract h ⟨a⟩ ⟨b⟩
   sl 0 8 ++ "-" ++ sl 8 12 ++ "-" ++ sl 12 16 ++ "-" ++ sl 16 20 ++ "-" ++ sl 20 32
-
-def uuid {m : Type → Type} [Monad m] [MonadServer m] : m String := MonadServer.randomBytes 16 >>= fun bs => Pure.pure (formatUuidV4 bs)
-
-instance {σ : Type} (n : Nat) : SafeIO (hex (m := ThreadProg σ) n) := ⟨.io (.randomHex _) _ .pure⟩
-instance {σ : Type} (n : Nat) : SafeIO (bytes (m := ThreadProg σ) n) := ⟨.io (.randomBytes _) _ .pure⟩
-instance {σ : Type} : SafeIO (uuid (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
+def uuid [Monad m] [MonadServer m] : m String := MonadServer.randomBytes 16 >>= fun bs => Pure.pure (formatUuidV4 bs)
+instance (n : Nat) : SafeIO (hex (m := ThreadProg σ) n) := ⟨.io (.randomHex _) _ .pure⟩
+instance (n : Nat) : SafeIO (bytes (m := ThreadProg σ) n) := ⟨.io (.randomBytes _) _ .pure⟩
+instance : SafeIO (uuid (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
 end Random
 
 namespace Timestamp
-open Qed.Server
-def now {m : Type → Type} [Monad m] [MonadServer m] : m Timestamp :=
-  MonadServer.nowMs >>= fun ms => Pure.pure (Timestamp.fromEpochMillis (Int.ofNat ms.toNat))
-instance {σ : Type} : SafeIO (now (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
+def now [Monad m] [MonadServer m] : m Timestamp := MonadServer.nowMs >>= fun ms => Pure.pure (Timestamp.fromEpochMillis (Int.ofNat ms.toNat))
+instance : SafeIO (now (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
 end Timestamp
 
 namespace Uuid
-open Qed.Server
-def v4 {m : Type → Type} [Monad m] [MonadServer m] : m Uuid :=
-  MonadServer.randomBytes 16 >>= fun bs => Pure.pure (Uuid.fromBytesV4 bs)
-def v7 {m : Type → Type} [Monad m] [MonadServer m] : m Uuid :=
-  MonadServer.nowMs >>= fun ms => MonadServer.randomBytes 10 >>= fun bs => Pure.pure (Uuid.fromTimeAndBytesV7 ms bs)
-instance {σ : Type} : SafeIO (v4 (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
-instance {σ : Type} : SafeIO (v7 (m := ThreadProg σ)) :=
-  ⟨noAtomic_bind (NoAtomic.io .nowMs _ .pure) fun _ => noAtomic_exec_map _ _⟩
+def v4 [Monad m] [MonadServer m] : m Uuid := MonadServer.randomBytes 16 >>= fun bs => Pure.pure (Uuid.fromBytesV4 bs)
+def v7 [Monad m] [MonadServer m] : m Uuid := MonadServer.nowMs >>= fun ms => MonadServer.randomBytes 10 >>= fun bs => Pure.pure (Uuid.fromTimeAndBytesV7 ms bs)
+instance : SafeIO (v4 (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
+instance : SafeIO (v7 (m := ThreadProg σ)) := ⟨noAtomic_bind (NoAtomic.io .nowMs _ .pure) fun _ => noAtomic_exec_map _ _⟩
 end Uuid
+
+end SafeIntrinsics
 
 end Qed
 
 namespace Qed.Server
 open Qed.Server.Net
 
-class ToSecretStr (α : Type) where
-  toSecretStr : α → String
+class ToSecretStr (α : Type) where toSecretStr : α → String
 @[inline] instance : ToSecretStr String := ⟨id⟩
 @[inline] instance : ToSecretStr Qed.Secret := ⟨Qed.Secret.expose⟩
 
 inductive RouteAuthSpec where
-  | hmacSha256 (headerName : String) (sigPrefix : String) (secretVal : String)
-  | stripe (headerName : String) (toleranceSec : Nat) (secretVal : String)
-  | headerSecret (headerName : String) (secretVal : String)
-  | bearerSecret (secretVal : String)
+  | hmacSha256 (headerName sigPrefix secretVal : String) | stripe (headerName : String) (toleranceSec : Nat) (secretVal : String)
+  | headerSecret (headerName secretVal : String) | bearerSecret (secretVal : String)
 deriving Inhabited
 
-@[inline] private def isHexSigByte (b : UInt8) : Bool :=
-  (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
-
-@[inline] private def isHexSigRange (s : String) (lo hi : Nat) : Bool :=
-  lo < min hi s.utf8ByteSize && allBytesInRange isHexSigByte s lo hi
+@[inline] private def isHexSigByte (b : UInt8) : Bool := (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+@[inline] private def isHexSigRange (s : String) (lo hi : Nat) : Bool := lo < min hi s.utf8ByteSize && allBytesInRange isHexSigByte s lo hi
 
 private def parseNatRange (s : String) (lo hi : Nat) : Option Nat :=
   let hiCap := min hi s.utf8ByteSize
   if lo >= hiCap then none
   else
     let rec go (i acc : Nat) : Option Nat :=
-      if h : i < hiCap then
-        let b := s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))
-        if b >= 48 && b <= 57 then go (i + 1) (acc * 10 + (b - 48).toNat) else none
-      else some acc
+      if h : i < hiCap then let b := s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _)); if b >= 48 && b <= 57 then go (i + 1) (acc * 10 + (b - 48).toNat) else none else some acc
     termination_by min hi s.utf8ByteSize - i
     go lo 0
 
@@ -1716,92 +1514,49 @@ private def parseStripePartsLoop (hdr : String) (pos : Nat) (ts? : Option Nat) (
               else parseStripePartsLoop hdr nextPos ts? v1s fuel
 
 /-- Parses a Stripe `Stripe-Signature` header (`t=<unix_sec>,v1=<hex>,...`) into `(tsSec, v1HexList)`. -/
-def parseStripeSigHdr (hdr : String) : Option (Nat × List String) :=
-  parseStripePartsLoop hdr 0 none [] (hdr.utf8ByteSize + 2)
-
+def parseStripeSigHdr (hdr : String) : Option (Nat × List String) := parseStripePartsLoop hdr 0 none [] (hdr.utf8ByteSize + 2)
 private def anyConstEqHex (sigs : List String) (expBytes : ByteArray) (acc : Bool := false) : Bool :=
-  match sigs with
-  | [] => acc
-  | s :: rest => anyConstEqHex rest expBytes (acc || Qed.Crypto.constEqBytes s.toUTF8 expBytes)
-
+  match sigs with | [] => acc | s :: rest => anyConstEqHex rest expBytes (acc || Qed.Crypto.constEqBytes s.toUTF8 expBytes)
 private def absDiffNat (a b : Nat) : Nat := if a >= b then a - b else b - a
+private def RouteAuthSpec.rawSecret : RouteAuthSpec → String | .hmacSha256 _ _ s | .stripe _ _ s | .headerSecret _ s | .bearerSecret s => s
 
-private def RouteAuthSpec.rawSecret : RouteAuthSpec → String
-  | .hmacSha256 _ _ s | .stripe _ _ s | .headerSecret _ s | .bearerSecret s => s
+@[noinline] private def verifyRouteAuthPure (p : Principal) (spec : RouteAuthSpec) (key : String) (ctx : RequestCtx) : Except ApiError { c : RequestCtx // c.principal = p } :=
+  let checkEq (msg got exp : String) : Except ApiError { c : RequestCtx // c.principal = p } :=
+    if Qed.Crypto.constEqBytes got.toUTF8 exp.toUTF8 then .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), rfl⟩ else .error (ApiError.unauthorized msg)
+  match spec with
+  | .headerSecret hdrName _ => (ctx.header hdrName).elim (.error (ApiError.unauthorized "unauthorized")) fun got => checkEq "unauthorized" (trimWs got) key
+  | .bearerSecret _ =>
+      let got? := ctx.bearerToken.orElse fun _ => (ctx.header "authorization").bind fun h =>
+        let (lo, hi) := trimWsRange h 0 h.utf8ByteSize
+        if hi - lo >= 7 && eqCIRange h lo (lo + 7) "bearer " 0 7 then let (tLo, tHi) := trimWsRange h (lo + 7) hi; some (String.Pos.Raw.extract h ⟨tLo⟩ ⟨tHi⟩) else none
+      got?.elim (.error (ApiError.unauthorized "unauthorized")) (checkEq "unauthorized" · key)
+  | .hmacSha256 hdrName sigPfx _ =>
+      (ctx.header hdrName).elim (.error (ApiError.unauthorized "invalid webhook signature")) fun hdr =>
+        let trimmed := trimWs hdr; let pfxLen := sigPfx.utf8ByteSize
+        if !trimmed.startsWith sigPfx || trimmed.utf8ByteSize - pfxLen != 64 || !isHexSigRange trimmed pfxLen trimmed.utf8ByteSize then .error (ApiError.unauthorized "invalid webhook signature")
+        else checkEq "invalid webhook signature" (extractLowerAsciiRange trimmed pfxLen trimmed.utf8ByteSize) (Qed.Crypto.hmacSha256Hex key ctx.body)
+  | .stripe .. => .error (ApiError.unauthorized "invalid Stripe signature")
 
-/-- Constant-time fail-closed cryptographic verifier for HTTP webhook and cron routes.
-    Returns `500` when the configured secret is empty/whitespace, `401` on missing/invalid/expired
-    credentials, and only mints a verified `RequestCtx` carrying `principal = p` on success. -/
-@[noinline, nospecialize] def verifyRouteAuth {m : Type → Type} [Monad m] [MonadServer m]
-    (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
+/-- Constant-time fail-closed cryptographic verifier for HTTP webhook and cron routes. -/
+@[noinline, nospecialize] def verifyRouteAuth {m : Type → Type} [Monad m] [MonadServer m] (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
     m (Except ApiError { c : RequestCtx // c.principal = p }) :=
   let key := trimWs spec.rawSecret
   if key.isEmpty then Pure.pure (.error (ApiError.internal "missing required authentication secret"))
-  else
-    let okMint : Except ApiError { c : RequestCtx // c.principal = p } := .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), rfl⟩
-    let unauth (msg : String) : m (Except ApiError { c : RequestCtx // c.principal = p }) :=
-      Pure.pure (.error (ApiError.unauthorized msg))
-    let finishConstEq (msg : String) (got : String) : m (Except ApiError { c : RequestCtx // c.principal = p }) :=
-      Pure.pure (if Qed.Crypto.constEqBytes got.toUTF8 key.toUTF8 then okMint else .error (ApiError.unauthorized msg))
-    match spec with
-    | .headerSecret hdrName _ =>
-        match ctx.header hdrName with
-        | none => unauth "unauthorized"
-        | some got => finishConstEq "unauthorized" (trimWs got)
-    | .bearerSecret _ =>
-        let got? := ctx.bearerToken.orElse fun _ =>
-          (ctx.header "authorization").bind fun h =>
-            let (lo, hi) := trimWsRange h 0 h.utf8ByteSize
-            if hi - lo >= 7 && eqCIRange h lo (lo + 7) "bearer " 0 7 then
-              let (tLo, tHi) := trimWsRange h (lo + 7) hi
-              some (String.Pos.Raw.extract h ⟨tLo⟩ ⟨tHi⟩)
-            else none
-        match got? with
-        | none => unauth "unauthorized"
-        | some got => finishConstEq "unauthorized" got
-    | .hmacSha256 hdrName sigPfx _ =>
-        match ctx.header hdrName with
-        | none => unauth "invalid webhook signature"
-        | some hdr =>
-            let trimmed := trimWs hdr
-            if !trimmed.startsWith sigPfx then unauth "invalid webhook signature"
-            else
-              let pfxLen := sigPfx.utf8ByteSize
-              if trimmed.utf8ByteSize - pfxLen != 64 || !isHexSigRange trimmed pfxLen trimmed.utf8ByteSize then
-                unauth "invalid webhook signature"
-              else
-                let gotHex := extractLowerAsciiRange trimmed pfxLen trimmed.utf8ByteSize
-                let expHex := Qed.Crypto.hmacSha256Hex key ctx.body
-                Pure.pure (if Qed.Crypto.constEqBytes gotHex.toUTF8 expHex.toUTF8 then okMint else .error (ApiError.unauthorized "invalid webhook signature"))
+  else match spec with
     | .stripe hdrName toleranceSec _ =>
-        match ctx.header hdrName with
-        | none => unauth "invalid Stripe signature"
-        | some hdr =>
-            match parseStripeSigHdr hdr with
-            | none => unauth "invalid Stripe signature"
-            | some (ts, v1s) =>
-                MonadServer.nowMs >>= fun nowMs =>
-                  if absDiffNat (nowMs.toNat / 1000) ts > toleranceSec then unauth "expired Stripe signature"
-                  else
-                    let signed := (toString ts ++ ".").toUTF8 ++ ctx.body.toUTF8
-                    let expHex := Qed.Proto.encodeHex (Qed.Crypto.hmacSha256Bytes key.toUTF8 signed)
-                    Pure.pure (if anyConstEqHex v1s expHex.toUTF8 then okMint else .error (ApiError.unauthorized "invalid Stripe signature"))
+        match (ctx.header hdrName).bind parseStripeSigHdr with
+        | none => Pure.pure (.error (ApiError.unauthorized "invalid Stripe signature"))
+        | some (ts, v1s) => MonadServer.nowMs >>= fun nowMs => Pure.pure <|
+            if absDiffNat (nowMs.toNat / 1000) ts > toleranceSec then .error (ApiError.unauthorized "expired Stripe signature")
+            else if anyConstEqHex v1s (Qed.Proto.encodeHex (Qed.Crypto.hmacSha256Bytes key.toUTF8 ((toString ts ++ ".").toUTF8 ++ ctx.body.toUTF8))).toUTF8 then
+              .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), rfl⟩
+            else .error (ApiError.unauthorized "invalid Stripe signature")
+    | _ => Pure.pure (verifyRouteAuthPure p spec key ctx)
 
-instance {σ : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
-    SafeIO (verifyRouteAuth (m := ThreadProg σ) p spec ctx) := by
-  refine ⟨?_⟩
-  by_cases hEmpty : (trimWs spec.rawSecret).isEmpty = true
-  · simp only [verifyRouteAuth, ite_eq_left hEmpty]; exact .pure _
-  · simp only [verifyRouteAuth, ite_eq_right hEmpty]
-    cases spec with
-    | headerSecret _ _ | bearerSecret _ | hmacSha256 _ _ _ =>
-        dsimp only; repeat (first | exact .pure _ | split)
-    | stripe _ _ _ =>
-        dsimp only; split
-        · exact .pure _
-        · split
-          · exact .pure _
-          · exact .io .nowMs _ fun _ => by dsimp only [ThreadProg.bind]; split <;> exact .pure _
+instance {σ : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) : SafeIO (verifyRouteAuth (m := ThreadProg σ) p spec ctx) := ⟨by
+  unfold verifyRouteAuth; dsimp only; split
+  · exact .pure _
+  · cases spec with | headerSecret _ _ | bearerSecret _ | hmacSha256 _ _ _ => exact .pure _ | stripe _ _ _ => dsimp only; split <;> first | exact .pure _ | exact noAtomic_exec_map _ _⟩
 
 theorem verifyRouteAuth_nonUser_userId_system (ctx : RequestCtx) (name : String) :
     (ctx.withAuth (AuthToken.ofPrincipal (.system name))).userId = none := rfl

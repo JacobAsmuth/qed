@@ -17,36 +17,36 @@ syntax (name := srvLocalPlainStx) "srvLocalPlain(" term ")" : term
 section Guards
 open Lean Meta Elab Term
 
-private def isApiErrExcept (ty : Expr) : MetaM Bool := do
+@[noinline] private def isApiErrExcept (ty : Expr) : MetaM Bool := do
   if ty.isAppOfArity ``Except 2 then return (← whnf ty.getAppArgs[0]!).isConstOf ``ApiError
   return false
 
-private def elabGuardTerm (stx : Syntax) (expectedType? : Option Expr) : TermElabM (Expr × Expr) := do
+@[noinline] private def elabGuardTerm (stx : Syntax) (expectedType? : Option Expr) : TermElabM (Expr × Expr) := do
   let e ← elabTerm (stx.getArg 1) expectedType?; synthesizeSyntheticMVarsNoPostponing
   return (e, ← whnf (← inferType e))
 
-@[term_elab srvEnsureUnitStx] def elabSrvEnsureUnit : TermElab := fun stx _ => do
+@[noinline, term_elab srvEnsureUnitStx] def elabSrvEnsureUnit : TermElab := fun stx _ => do
   let (e, ty) ← elabGuardTerm stx none
   if ty.isAppOf ``Except || ty.isAppOf ``Option then
     throwErrorAt stx m!"unhandled fallible or optional expression of type `{← ppExpr ty}`; append `?` to propagate or `catch` to handle"
   ensureHasType (mkConst ``Unit) e
 
-@[term_elab srvRejectErrStx] def elabSrvRejectErr : TermElab := fun stx expectedType? => do
+@[noinline, term_elab srvRejectErrStx] def elabSrvRejectErr : TermElab := fun stx expectedType? => do
   let (e, ty) ← elabGuardTerm stx expectedType?
   if ← isApiErrExcept ty then
     throwErrorAt stx m!"unhandled fallible `T!` value of type `{← ppExpr ty}`; append `?` to propagate errors or use `catch` to recover"
   return e
 
-private def elabMonadicPlainGuard (errMsg : String) : TermElab := fun stx expectedType? => do
+@[noinline] private def elabMonadicPlainGuard (errMsg : String) : TermElab := fun stx expectedType? => do
   let (e, ty) ← elabGuardTerm stx expectedType?
   if let some inner := ty.getAppArgs.back? then
     if ← isApiErrExcept (← whnf inner) then throwErrorAt stx errMsg
   return e
 
-@[term_elab srvAwaitPlainStx] def elabSrvAwaitPlain : TermElab :=
+@[noinline, term_elab srvAwaitPlainStx] def elabSrvAwaitPlain : TermElab :=
   elabMonadicPlainGuard "unhandled fallible `await` expression; append `?` to propagate errors or use `let x = await ... catch err:` to handle them inline"
 
-@[term_elab srvLocalPlainStx] def elabSrvLocalPlain : TermElab :=
+@[noinline, term_elab srvLocalPlainStx] def elabSrvLocalPlain : TermElab :=
   elabMonadicPlainGuard "unhandled fallible expression; append `?` to propagate errors or use `let x = ... catch err:` to handle them inline"
 
 end Guards
@@ -60,60 +60,25 @@ inductive StateAccessRule where
   | invariantProp (curVar oldVar : Lean.Ident) (inOld : Bool)
   | forbidAsyncOutsideAtomic | forbidInRequires | forbidInEnsures | statelessServer
 
-structure SrvChanSig where
-  name : String
-  mkEmitId : Lean.Ident
-  paramCount : Nat
-  hasEnsures : Bool
+structure SrvChanSig where (name : String) (mkEmitId : Lean.Ident) (paramCount : Nat) (hasEnsures : Bool)
 
 structure SrvHelperSig where
-  name : String
-  defId : Lean.Ident
-  minParamCount : Nat
-  paramCount : Nat
-  isMonadic : Bool
-  isFallible : Bool := true
-  isAsyncIo : Bool := false
-  txUnsafeReason : String := ""
-  takesAtomic : Bool
-  takesEnvs : Bool := true
-  takesCtx : Bool := true
-  mutatesState : Bool
-  dbWrite : Bool
-  hasCookieOp : Bool := false
+  (name : String) (defId : Lean.Ident) (minParamCount paramCount : Nat)
+  (isMonadic : Bool) (isFallible : Bool := true) (isAsyncIo : Bool := false) (txUnsafeReason : String := "")
+  (takesAtomic : Bool) (usedEnvs : Array Lean.Ident := #[]) (takesCtx : Bool := true)
+  (mutatesState dbWrite : Bool) (hasCookieOp : Bool := false)
 
-inductive CallHoistCtx where
-  | normal | unwrap | rawMonadic
-deriving BEq
+inductive CallHoistCtx where | normal | unwrap | rawMonadic deriving BEq
 
 structure LowerCtx where
-  fnName : String
-  stateFields : Array String := #[]
-  envVars : Array String := #[]
-  envIdents : Array Lean.Ident := #[]
-  locals : Array String := #[]
-  stateRule : StateAccessRule := .statelessServer
-  allowAwait : Bool := false
-  allowUnwrap : Bool := false
-  hasFallible : Bool := false
-  innerOptTy? : Option Lean.Term := none
-  forbidCtxEnv : Bool := false
-  domainErrTy? : Option Lean.Term := none
-  channels : Array SrvChanSig := #[]
-  helpers : Array SrvHelperSig := #[]
-  emitAcc? : Option Lean.Ident := none
-  wrapReturnSumInl : Bool := false
-  dbs : Array (String × DatabaseInfo) := #[]
-  services : Array (String × ServiceInfo) := #[]
-  ctxTerm? : Option Lean.Term := none
-  activeDbTx? : Option (String × Lean.Ident) := none
-  txDbAliases : Array (String × DatabaseInfo × Lean.Term) := #[]
-  txScopeLabel? : Option String := none
-  callHoist : CallHoistCtx := .normal
-  isHttpRoute : Bool := false
-  isStreamRoute : Bool := false
-  mutLocals : Array Lean.Ident := #[]
-  loopMuts? : Option (Array Lean.Ident) := none
+  (fnName : String) (stateFields envVars locals : Array String := #[]) (envIdents : Array Lean.Ident := #[])
+  (stateRule : StateAccessRule := .statelessServer) (allowAwait allowUnwrap hasFallible forbidCtxEnv wrapReturnSumInl isHttpRoute isStreamRoute : Bool := false)
+  (innerOptTy? domainErrTy? ctxTerm? : Option Lean.Term := none)
+  (channels : Array SrvChanSig := #[]) (helpers : Array SrvHelperSig := #[]) (emitAcc? : Option Lean.Ident := none)
+  (dbs : Array (String × DatabaseInfo) := #[]) (services : Array (String × ServiceInfo) := #[])
+  (activeDbTx? : Option (String × Lean.Ident) := none) (txDbAliases : Array (String × DatabaseInfo × Lean.Term) := #[])
+  (txScopeLabel? : Option String := none) (callHoist : CallHoistCtx := .normal)
+  (mutLocals : Array Lean.Ident := #[]) (loopMuts? : Option (Array Lean.Ident) := none)
 
 inductive HoistedStep where
   | awaitUnwrap (ref : Lean.Syntax) (tmp : Lean.Ident) (callTerm : Lean.Term)
@@ -121,37 +86,24 @@ inductive HoistedStep where
   | pureUnwrap  (tmp : Lean.Ident) (valTerm : Lean.Term)
 
 structure LowerState where
-  nextId : Nat := 0
-  mutated : Array String := #[]
-  dbWrite : Bool := false
-  hasCookieOp : Bool := false
-  hasAsyncIo : Bool := false
-  txUnsafeReason : String := ""
-  extRoots : Array Lean.Name := #[]
-  hoisted : Array HoistedStep := #[]
+  (nextId : Nat := 0) (mutated : Array String := #[]) (dbWrite hasCookieOp hasAsyncIo : Bool := false)
+  (txUnsafeReason : String := "") (extRoots : Array Lean.Name := #[]) (hoisted : Array HoistedStep := #[])
 
 abbrev LowerM := StateRefT LowerState Lean.Elab.Command.CommandElabM
 
-private def recordTxUnsafe (reason : String) : LowerM Unit :=
-  if reason.isEmpty then pure ()
-  else modify fun s => if s.txUnsafeReason.isEmpty then { s with txUnsafeReason := reason } else s
+@[noinline] private def recordTxUnsafe (reason : String) : LowerM Unit :=
+  if reason.isEmpty then pure () else modify fun s => if s.txUnsafeReason.isEmpty then { s with txUnsafeReason := reason } else s
 
 private inductive LValStep where | field (id : Lean.Ident) | index (idxTerm : Lean.Term)
 private inductive BlockMode where | pure (inAtomic : Bool) (s₀ sCur : Lean.Ident) | async (stateTyTerm? : Option Lean.Term) | infallibleAsync
 
-@[noinline] private def lowerErr {α : Type} (ref : Lean.Syntax) (msg : String) : LowerM α := Lean.throwErrorAt ref msg
-@[noinline] private def foldlLower {α β : Type} (xs : Array α) (init : β) (f : β → α → LowerM β) : LowerM β :=
-  let rec go : Nat → β → LowerM β | 0, acc => pure acc | r + 1, acc => do let i := xs.size - (r + 1); if h : i < xs.size then go r (← f acc xs[i]) else pure acc
-  go xs.size init
-@[noinline] private def foldrLower {α β : Type} (xs : Array α) (init : β) (f : α → β → LowerM β) : LowerM β :=
-  let rec go : Nat → β → LowerM β | 0, acc => pure acc | j + 1, acc => do if h : j < xs.size then go j (← f xs[j] acc) else pure acc
-  go xs.size init
-@[noinline] private def mapLower {α β : Type} (xs : Array α) (f : α → LowerM β) : LowerM (Array β) :=
-  foldlLower xs (Array.mkEmpty xs.size) fun acc x => return acc.push (← f x)
-
-private def freshIdent (pfx : String) : LowerM Lean.Ident := do
-  let n := (← get).nextId; modify fun s => { s with nextId := n + 1 }
-  return Lean.mkIdent (Lean.Name.mkSimple s!"{pfx}{n}")
+@[noinline, nospecialize] private def lowerErr {α : Type} (ref : Lean.Syntax) (msg : String) : LowerM α := Lean.throwErrorAt ref msg
+@[noinline, nospecialize] private def foldlLower {α β : Type} (xs : Array α) (init : β) (f : β → α → LowerM β) : LowerM β := xs.foldlM f init
+@[noinline, nospecialize] private def foldrLower {α β : Type} (xs : Array α) (init : β) (f : α → β → LowerM β) : LowerM β := xs.foldrM f init
+@[noinline, nospecialize] private def mapLower {α β : Type} (xs : Array α) (f : α → LowerM β) : LowerM (Array β) := xs.mapM f
+@[noinline, nospecialize] private def liftLowerMacro {α : Type} (m : Lean.MacroM α) : LowerM α := liftM (liftMacroCmd m)
+@[noinline] private def freshIdent (pfx : String) : LowerM Lean.Ident := do
+  let n := (← get).nextId; modify fun s => { s with nextId := n + 1 }; return Lean.mkIdent (Lean.Name.mkSimple s!"{pfx}{n}")
 
 /-! ## Static AST Queries -/
 
@@ -175,45 +127,27 @@ private def matchSrvEmitStmt? (stx : Lean.Syntax) : Option (Lean.Ident × Array 
 private def stripQedPrefix : List String → List String
   | "Qed" :: rest => rest | xs => xs
 
-/-- Built-in fast local `MonadServer` primitives that auto-hoist without `await`. -/
-private def matchLocalEffectBuiltin? (chain : List String) : Option String :=
-  match stripQedPrefix chain with
-  | ["Time", "nowMs"] => some "Time.nowMs"
-  | ["Time", "nowSec"] => some "Time.nowSec"
-  | ["Timestamp", "now"] => some "Timestamp.now"
-  | ["Random", "hex"] => some "Random.hex"
-  | ["Random", "bytes"] => some "Random.bytes"
-  | ["Random", "uuid"] => some "Random.uuid"
-  | ["Uuid", "v4"] => some "Uuid.v4"
-  | ["Uuid", "v7"] => some "Uuid.v7"
-  | ["newId"] | ["Server", "newId"] => some "newId"
-  | ["mintBearerToken"] | ["Server", "mintBearerToken"] => some "mintBearerToken"
-  | _ => none
+private def localEffectBuiltins : Array (List String × String) := #[
+  (["Time", "nowMs"], "Time.nowMs"), (["Time", "nowSec"], "Time.nowSec"), (["Timestamp", "now"], "Timestamp.now"),
+  (["Random", "hex"], "Random.hex"), (["Random", "bytes"], "Random.bytes"), (["Random", "uuid"], "Random.uuid"),
+  (["Uuid", "v4"], "Uuid.v4"), (["Uuid", "v7"], "Uuid.v7"),
+  (["newId"], "newId"), (["Server", "newId"], "newId"), (["mintBearerToken"], "mintBearerToken"), (["Server", "mintBearerToken"], "mintBearerToken")]
+private def matchLocalEffectBuiltin? (chain : List String) : Option String := (localEffectBuiltins.find? (·.1 == stripQedPrefix chain)).map Prod.snd
 
-/-- Pure crypto/token builtins where `await` is rejected with a direct hint. -/
 private def matchPureCryptoBuiltin? (chain : List String) : Option String :=
   match stripQedPrefix chain with
-  | ["Crypto", m] =>
-      if m == "sha256" || m == "sha256Hex" || m == "hmacSha256" || m == "hmacSha256Hex" || m == "constEq" then
-        some s!"Crypto.{m}"
-      else none
+  | ["Crypto", m] => if ["sha256", "sha256Hex", "hmacSha256", "hmacSha256Hex", "constEq"].contains m then some s!"Crypto.{m}" else none
   | ["hashBearerToken"] | ["Server", "hashBearerToken"] => some "hashBearerToken"
   | _ => none
 
-/-- Classify non-transactional stdlib I/O builtins (`(summaryReason, txErrDetail)`). -/
 private def classifyTxUnsafeBuiltin? (chain : List String) : Option (String × String) :=
-  let disp := String.intercalate "." chain
+  let d := String.intercalate "." chain
   match stripQedPrefix chain with
-  | "Webhook" :: _ | "Server" :: "Webhook" :: _ | "Http" :: _ =>
-      some (s!"performs outbound HTTP (`{disp}`)", s!"cannot perform outbound HTTP call `{disp}`")
-  | ["Time", "sleepMs"] | ["Time", "sleepSec"] =>
-      some (s!"sleeps (`{disp}`)", s!"cannot sleep (`{disp}`)")
-  | "Proc" :: _ =>
-      some (s!"spawns a subprocess (`{disp}`)", s!"cannot spawn subprocess `{disp}`")
-  | "Fs" :: _ =>
-      some (s!"performs filesystem I/O (`{disp}`)", s!"cannot perform filesystem I/O `{disp}`")
-  | ["Db", "postgres"] =>
-      some ("queries an external PostgreSQL database", "cannot query external PostgreSQL via `Db.postgres`")
+  | "Webhook" :: _ | "Server" :: "Webhook" :: _ | "Http" :: _ => some (s!"performs outbound HTTP (`{d}`)", s!"cannot perform outbound HTTP call `{d}`")
+  | ["Time", "sleepMs"] | ["Time", "sleepSec"] => some (s!"sleeps (`{d}`)", s!"cannot sleep (`{d}`)")
+  | "Proc" :: _ => some (s!"spawns a subprocess (`{d}`)", s!"cannot spawn subprocess `{d}`")
+  | "Fs" :: _ => some (s!"performs filesystem I/O (`{d}`)", s!"cannot perform filesystem I/O `{d}`")
+  | ["Db", "postgres"] => some ("queries an external PostgreSQL database", "cannot query external PostgreSQL via `Db.postgres`")
   | _ => none
 
 def exprHasAwait (stx : Lean.Syntax) : Bool := stxAny (·.getKind == ``qedAwait) stx
@@ -226,17 +160,12 @@ def blockHasMonadicEffect (env : Lean.Environment) (currNs : Lean.Name) (openDec
     (helpers : Array SrvHelperSig) (services : Array (String × ServiceInfo)) (stmts : Array Lean.Syntax) : Bool :=
   blockHasAwait stmts || stmts.any (stxAny fun s =>
     if s.getKind != ``qedCall then false
-    else match extractDottedChain? (s.getArg 0) with
-      | none => false
-      | some [nm] => (matchLocalEffectBuiltin? [nm]).isSome || helpers.any fun h => h.isMonadic && h.name == nm
-      | some ch =>
-          (matchLocalEffectBuiltin? ch).isSome ||
-          match ch with
-          | [al, m] =>
-              let svc? := (services.find? (·.1 == al)).map Prod.snd
-                |>.orElse fun _ => lookupService? env currNs openDecls (Lean.Name.mkSimple al)
-              svc?.any fun si => si.methods.any fun mi => mi.isMonadic && mi.name == m
-          | _ => false)
+    else (extractDottedChain? (s.getArg 0)).any fun ch =>
+      (matchLocalEffectBuiltin? ch).isSome || match ch with
+        | [nm] => helpers.any fun h => h.isMonadic && h.name == nm
+        | [al, m] => ((services.find? (·.1 == al)).map Prod.snd |>.orElse fun _ => lookupService? env currNs openDecls (.mkSimple al)).any fun si =>
+            si.methods.any fun mi => mi.isMonadic && mi.name == m
+        | _ => false)
 def blockHasEmit (stmts : Array Lean.Syntax) : Bool := stmts.any (stxAny fun s => (matchSrvEmitStmt? s).isSome)
 def blockHasAtomic (stmts : Array Lean.Syntax) : Bool := stmts.any (stxAny (·.getKind == ``qedStmtAtomic))
 
@@ -307,7 +236,7 @@ private def userQLeaf? (env : Environment) (n : Name) : Option String :=
   | .str _ leaf => if leaf.endsWith "?" && !Qed.Diag.isToolchainRoot (Qed.Diag.modRootOf env n env.header.mainModule) (includeQed := true) then some leaf else none
   | _ => none
 
-def getKnownQLeafNames : CommandElabM (Std.HashSet String) := do
+@[noinline] def getKnownQLeafNames : CommandElabM (Std.HashSet String) := do
   let env ← getEnv; let mod := env.header.mainModule; let (cMod, impSet) ← importedQNamesCache.get
   let base ← if cMod == mod then pure impSet else do
     let s := env.constants.map₁.fold (init := knownQMethodSet) fun acc n _ => match userQLeaf? env n with | some l => acc.insert l | none => acc
@@ -329,7 +258,7 @@ private partial def stmtsHaveUnwrapAux (knownQ bound : Std.HashSet String) (stmt
     selfHas || stmtsHaveUnwrapAux knownQ nextBound stmts (i + 1)
   else false
 
-def stmtsHaveUnwrapM (initLocals : Array String) (stmts : Array Syntax) : CommandElabM Bool := do
+@[noinline] def stmtsHaveUnwrapM (initLocals : Array String) (stmts : Array Syntax) : CommandElabM Bool := do
   return stmtsHaveUnwrapAux (← getKnownQLeafNames) (initLocals.foldl (·.insert ·) {}) stmts 0
 
 private def peelTrailingQ (knownQ : Std.HashSet String) (isBound : String → Bool) (id : Ident) : Ident × Nat :=
@@ -339,7 +268,7 @@ private def peelTrailingQ (knownQ : Std.HashSet String) (isBound : String → Bo
   let (revBase, q) := go id.getId.toString.toList.reverse 0
   if q == 0 then (id, 0) else (mkIdentFrom id ((String.ofList revBase.reverse |>.splitOn ".").foldl Name.str .anonymous), q)
 
-private def checkStateRead (ref : Syntax) (ctx : LowerCtx) (field : String) : LowerM Ident :=
+@[noinline] private def checkStateRead (ref : Syntax) (ctx : LowerCtx) (field : String) : LowerM Ident :=
   match ctx.stateRule with
   | .pureStep sv _ => return sv
   | .invariantProp curV oldV inOld => return if inOld then oldV else curV
@@ -348,7 +277,7 @@ private def checkStateRead (ref : Syntax) (ctx : LowerCtx) (field : String) : Lo
   | .forbidInEnsures => lowerErr ref s!"`ensures` postcondition in `{ctx.fnName}` cannot reference mutable server state `{field}`; state postconditions on `result` and parameters only"
   | .statelessServer => lowerErr ref s!"unknown identifier `{field}`"
 
-private def resolveStateFieldBase (qctx : PureQuotCtx) (ref : Syntax) (ctx : LowerCtx) (field : Name) : LowerM Term := do
+@[noinline] private def resolveStateFieldBase (qctx : PureQuotCtx) (ref : Syntax) (ctx : LowerCtx) (field : Name) : LowerM Term := do
   let sv ← checkStateRead ref ctx field.toString
   if let .pureStep _ ovs := ctx.stateRule then if let some (_, ovId) := ovs.find? (·.1 == field.toString) then return ⟨mkIdentFrom ref ovId.getId⟩
   return qctx.runPure `(($sv).$(mkIdentFrom ref field):ident)
@@ -371,11 +300,11 @@ private def resolveStateFieldBase (qctx : PureQuotCtx) (ref : Syntax) (ctx : Low
         if !rest.isEmpty then modify fun s => { s with extRoots := pushUnique s.extRoots root }
         return ⟨id⟩
 
-private def checkAllowUnwrap (ref : Syntax) (ctx : LowerCtx)
+@[noinline] private def checkAllowUnwrap (ref : Syntax) (ctx : LowerCtx)
     (msg : String := s!"operator `?` cannot be used here in `{ctx.fnName}` (return type must be `T!` or `T?`, and `?` cannot appear inside lambdas or invariants)") : LowerM Unit := do
   unless ctx.allowUnwrap do lowerErr ref msg
 
-private def hoistPureUnwraps (ref : Syntax) (ctx : LowerCtx) (qCount : Nat) (term0 : Term) : LowerM Term := do
+@[noinline] private def hoistPureUnwraps (ref : Syntax) (ctx : LowerCtx) (qCount : Nat) (term0 : Term) : LowerM Term := do
   if qCount == 0 then return term0
   checkAllowUnwrap ref ctx
   let rec go : Nat → Term → LowerM Term
@@ -384,8 +313,8 @@ private def hoistPureUnwraps (ref : Syntax) (ctx : LowerCtx) (qCount : Nat) (ter
   go qCount term0
 
 private abbrev SrvExprM := ReaderT (LowerCtx × PureQuotCtx) LowerM
-@[noinline] private def exprErr {α : Type} (ref : Syntax) (msg : String) : SrvExprM α := liftM (lowerErr ref msg)
-@[noinline] private def mapSrvExpr {α β : Type} (xs : Array α) (f : α → SrvExprM β) : SrvExprM (Array β) := fun r => mapLower xs (f · r)
+@[noinline, nospecialize] private def exprErr {α : Type} (ref : Syntax) (msg : String) : SrvExprM α := liftM (lowerErr ref msg)
+@[noinline, nospecialize] private def mapSrvExpr {α β : Type} (xs : Array α) (f : α → SrvExprM β) : SrvExprM (Array β) := fun r => mapLower xs (f · r)
 
 @[noinline] private partial def lowerJsonPayload (go : ExprMode → Syntax → SrvExprM Term) (stx : Syntax) : SrvExprM Term := do
   let qctx := (← read).2; let u := unwrapParens1 stx
@@ -401,126 +330,94 @@ private abbrev SrvExprM := ReaderT (LowerCtx × PureQuotCtx) LowerM
 
 private def ctxHasIdent (ctx : LowerCtx) (s : String) : Bool := ctx.locals.contains s || ctx.stateFields.contains s || ctx.envVars.contains s
 
-private def withNormalHoist (act : SrvExprM Term) : SrvExprM Term :=
+@[noinline] private def withNormalHoist (act : SrvExprM Term) : SrvExprM Term :=
   withReader (fun (c, q) => ({ c with callHoist := .normal }, q)) act
 
-private def lookupCallService? (ctx : LowerCtx) (aliasName : String) : CommandElabM (Option (ServiceInfo × Bool)) := do
+@[noinline] private def lookupCallService? (ctx : LowerCtx) (aliasName : String) : CommandElabM (Option (ServiceInfo × Bool)) := do
   match ctx.services.find? (·.1 == aliasName) with
   | some (_, si) => return some (si, false)
   | none => return (lookupService? (← getEnv) (← getCurrNamespace) (← getOpenDecls) (Name.mkSimple aliasName)).map (·, true)
 
-private def isLocalEffectCall? (ctx : LowerCtx) (stx : Syntax) : CommandElabM Bool := do
+@[noinline] private def lookupCallTargetInfo? (ctx : LowerCtx) (ch : List String) : CommandElabM (Option (String × String × Bool × Bool × String)) := do
+  let some hd := ch.head? | return none
+  if ctxHasIdent ctx hd then return none
+  match ch with
+  | [_] => return (ctx.helpers.find? (·.name == hd)).map fun h => ("helper", hd, h.isMonadic, h.isAsyncIo, h.txUnsafeReason)
+  | [_, mNm] =>
+      if let some (si, _) ← lookupCallService? ctx hd then
+        return (si.methods.find? (·.name == mNm)).map fun m => ("service method", s!"{si.shortName}.{mNm}", m.isMonadic, m.isAsyncIo, m.txUnsafeReason)
+      return none
+  | _ => return none
+
+@[noinline] private def isLocalEffectCall? (ctx : LowerCtx) (stx : Syntax) : CommandElabM Bool := do
   let u := unwrapParens1 stx
   if u.getKind != ``qedCall then return false
-  let calleeStx := u.getArg 0
-  if let some ch := extractDottedChain? calleeStx then
-    if let some hd := ch.head? then
-      if !ctxHasIdent ctx hd then
-        if (matchLocalEffectBuiltin? ch).isSome then return true
-        if ch.length == 2 then
-          if let some (si, _) ← lookupCallService? ctx hd then
-            if let some m := si.methods.find? (·.name == ch[1]!) then return m.isMonadic && !m.isAsyncIo
-        if ch.length == 1 then
-          if let some h := ctx.helpers.find? (·.name == hd) then return h.isMonadic && !h.isAsyncIo
-  return false
+  let some ch := extractDottedChain? (u.getArg 0) | return false
+  let some hd := ch.head? | return false
+  if ctxHasIdent ctx hd then return false
+  if (matchLocalEffectBuiltin? ch).isSome then return true
+  return (← lookupCallTargetInfo? ctx ch).any fun (_, _, isMon, isAsyncIo, _) => isMon && !isAsyncIo
 
-private def checkOrRecordNonTxDb (ctx : LowerCtx) (ref : Syntax) (aliasName : String) : LowerM Unit := do
+@[noinline] private def checkOrRecordNonTxDb (ctx : LowerCtx) (ref : Syntax) (aliasName : String) : LowerM Unit := do
   if let some txLbl := ctx.txScopeLabel? then
-    if ctx.activeDbTx?.isSome then
-      lowerErr ref s!"cannot query database `{aliasName}` inside {txLbl}; run cross-database queries outside the transaction"
-    else
-      let txNames := String.intercalate ", " (ctx.txDbAliases.toList.map fun p => s!"`{p.1}`")
-      lowerErr ref s!"cannot query database `{aliasName}` directly inside {txLbl}; run queries through transaction parameter {txNames} instead"
-  else
-    recordTxUnsafe s!"queries database `{aliasName}` outside the transaction (pass `tx: {aliasName}.Tx` to join a transaction)"
+    if ctx.activeDbTx?.isSome then lowerErr ref s!"cannot query database `{aliasName}` inside {txLbl}; run cross-database queries outside the transaction"
+    else lowerErr ref s!"cannot query database `{aliasName}` directly inside {txLbl}; run queries through transaction parameter {String.intercalate ", " (ctx.txDbAliases.toList.map fun p => s!"`{p.1}`")} instead"
+  else recordTxUnsafe s!"queries database `{aliasName}` outside the transaction (pass `tx: {aliasName}.Tx` to join a transaction)"
 
-private def checkAwaitTarget (ctx : LowerCtx) (awaitRef rawCallStx : Syntax) : LowerM Unit := do
-  let u0 := unwrapParens1 rawCallStx
-  let callStx := if u0.getKind == ``qedUnwrap then unwrapParens1 (u0.getArg 0) else u0
-  -- 1. Reject unnecessary `await` on pure or fast local operations everywhere.
-  if callStx.getKind == ``qedCall then
-    if let some ch := extractDottedChain? (callStx.getArg 0) then
-      if let some hd := ch.head? then
-        if !ctxHasIdent ctx hd then
-          if let some nm := matchPureCryptoBuiltin? ch then
-            lowerErr awaitRef s!"unnecessary `await` on pure function `{nm}`; call it directly without `await`"
-          if let some nm := matchLocalEffectBuiltin? ch then
-            lowerErr awaitRef s!"unnecessary `await` on local operation `{nm}`; call it directly without `await`"
-          if ch.length == 1 then
-            if let some h := ctx.helpers.find? (·.name == hd) then
-              if !h.isMonadic then lowerErr awaitRef s!"unnecessary `await` on pure helper `{hd}`; call it directly without `await`"
-              if !h.isAsyncIo then lowerErr awaitRef s!"unnecessary `await` on local helper `{hd}`; call it directly without `await`"
-          if ch.length == 2 then
-            if let some (si, _) ← liftM (lookupCallService? ctx hd) then
-              if let some m := si.methods.find? (·.name == ch[1]!) then
-                if !m.isMonadic then lowerErr awaitRef s!"unnecessary `await` on pure service method `{si.shortName}.{ch[1]!}`; call it directly without `await`"
-                if !m.isAsyncIo then lowerErr awaitRef s!"unnecessary `await` on local service method `{si.shortName}.{ch[1]!}`; call it directly without `await`"
-  modify fun s => { s with hasAsyncIo := true }
-  -- 2. Enforce transaction allowlist (inside tx) or propagate `txUnsafeReason` (outside tx).
+@[noinline] private def checkAwaitTarget (ctx : LowerCtx) (awaitRef rawCallStx : Syntax) : LowerM Unit := do
+  let u0 := unwrapParens1 rawCallStx; let callStx := if u0.getKind == ``qedUnwrap then unwrapParens1 (u0.getArg 0) else u0
   let failOrRecord (txMsg reason : String) : LowerM Unit := do
-    if let some txLbl := ctx.txScopeLabel? then lowerErr awaitRef (txMsg.replace "{tx}" txLbl)
-    else recordTxUnsafe reason
+    if let some txLbl := ctx.txScopeLabel? then lowerErr awaitRef (txMsg.replace "{tx}" txLbl) else recordTxUnsafe reason
   if callStx.getKind == ``qedCall then
-    let calleeStx := callStx.getArg 0; let rawArgs := (callStx.getArg 2).getSepArgs
-    if let some (aliasName, _, _) := Db.extractDbQueryChain? calleeStx rawArgs then
+    let calleeStx := callStx.getArg 0; let ch? := extractDottedChain? calleeStx
+    let extCh? := ch?.filter fun ch => ch.head?.any (!ctxHasIdent ctx ·)
+    let targetInfo? ← match ch? with | some ch => liftM (lookupCallTargetInfo? ctx ch) | none => pure none
+    if let some ch := extCh? then
+      if let some nm := matchPureCryptoBuiltin? ch then lowerErr awaitRef s!"unnecessary `await` on pure function `{nm}`; call it directly without `await`"
+      if let some nm := matchLocalEffectBuiltin? ch then lowerErr awaitRef s!"unnecessary `await` on local operation `{nm}`; call it directly without `await`"
+    if let some (kind, disp, isMon, isAsyncIo, _) := targetInfo? then
+      if !isMon then lowerErr awaitRef s!"unnecessary `await` on pure {kind} `{disp}`; call it directly without `await`"
+      if !isAsyncIo then lowerErr awaitRef s!"unnecessary `await` on local {kind} `{disp}`; call it directly without `await`"
+    modify fun s => { s with hasAsyncIo := true }
+    if let some (aliasName, _, _) := Db.extractDbQueryChain? calleeStx (callStx.getArg 2).getSepArgs then
       if ctx.txDbAliases.any (·.1 == aliasName) || ctx.activeDbTx?.any (·.1 == aliasName) then return
       if ctx.dbs.any (·.1 == aliasName) then checkOrRecordNonTxDb ctx awaitRef aliasName; return
-    if let some ch := extractDottedChain? calleeStx then
-      if let some hd := ch.head? then
-        if !ctxHasIdent ctx hd then
-          if ch.length == 1 then
-            if let some h := ctx.helpers.find? (·.name == hd) then
-              if !h.txUnsafeReason.isEmpty then
-                failOrRecord s!"cannot call helper `{hd}` inside \{tx} because it {h.txUnsafeReason}" h.txUnsafeReason
-              return
-          if ch.length == 2 then
-            if let some (si, _) ← liftM (lookupCallService? ctx hd) then
-              if let some m := si.methods.find? (·.name == ch[1]!) then
-                if !m.txUnsafeReason.isEmpty then
-                  failOrRecord s!"cannot call service method `{si.shortName}.{ch[1]!}` inside \{tx} because it {m.txUnsafeReason}" m.txUnsafeReason
-                return
-          if (Qed.Diag.lookupNameMapExt? externalRegistry (← getEnv) (← getCurrNamespace) (← getOpenDecls) (Name.mkSimple hd)).isSome then
-            let disp := String.intercalate "." ch
-            failOrRecord s!"cannot call external HTTP service `{disp}` inside \{tx}; perform external I/O outside the transaction"
-              s!"calls external HTTP service `{disp}`"
-            return
-          if let some (reason, errHead) := classifyTxUnsafeBuiltin? ch then
-            failOrRecord s!"{errHead} inside \{tx}; perform external I/O outside the transaction" reason
-            return
+    if let some (kind, disp, _, _, txReason) := targetInfo? then
+      if !txReason.isEmpty then failOrRecord s!"cannot call {kind} `{disp}` inside \{tx} because it {txReason}" txReason
+      return
+    if let some ch := extCh? then
+      if (Qed.Diag.lookupNameMapExt? externalRegistry (← getEnv) (← getCurrNamespace) (← getOpenDecls) (.mkSimple ch.head!)).isSome then
+        let disp := String.intercalate "." ch
+        failOrRecord s!"cannot call external HTTP service `{disp}` inside \{tx}; perform external I/O outside the transaction" s!"calls external HTTP service `{disp}`"; return
+      if let some (reason, errHead) := classifyTxUnsafeBuiltin? ch then
+        failOrRecord s!"{errHead} inside \{tx}; perform external I/O outside the transaction" reason; return
+  else modify fun s => { s with hasAsyncIo := true }
   let sn := stxSnippet callStx
-  failOrRecord
-    s!"cannot `await` non-transactional operation{if sn.isEmpty then "" else s!" `{sn}`"} inside \{tx}; only queries on this transaction and transactional helpers may be awaited inside a transaction"
-    "performs non-transactional async I/O"
+  failOrRecord s!"cannot `await` non-transactional operation{if sn.isEmpty then "" else s!" `{sn}`"} inside \{tx}; only queries on this transaction and transactional helpers may be awaited inside a transaction" "performs non-transactional async I/O"
 
 @[noinline] private def finishLocalEffectCall (stx : Syntax) (mode : ExprMode) (dispName txUnsafeReason : String) (callTerm : Term) : SrvExprM Term := do
   let (ctx, qctx) ← read
   unless ctx.allowAwait do
     let whereDesc := match ctx.stateRule with
-      | .pureStep .. => "inside an `atomic:` block; call it before `atomic:`"
-      | .forbidInRequires => "inside `requires`"
-      | .forbidInEnsures => "inside `ensures`"
-      | .invariantProp .. => "inside `invariant`"
+      | .pureStep .. => "inside an `atomic:` block; call it before `atomic:`" | .forbidInRequires => "inside `requires`"
+      | .forbidInEnsures => "inside `ensures`" | .invariantProp .. => "inside `invariant`"
       | _ => "inside a pure lambda, query predicate, `atomic:`, `requires`, `ensures`, or `invariant`"
     exprErr stx s!"`{dispName}` is a server effect and cannot be used {whereDesc}"
   if !txUnsafeReason.isEmpty then
-    if let some txLbl := ctx.txScopeLabel? then
-      exprErr stx s!"cannot call `{dispName}` inside {txLbl} because it {txUnsafeReason}"
+    if let some txLbl := ctx.txScopeLabel? then exprErr stx s!"cannot call `{dispName}` inside {txLbl} because it {txUnsafeReason}"
     liftM <| recordTxUnsafe txUnsafeReason
   match ctx.callHoist with
   | .rawMonadic => return callTerm
-  | .unwrap =>
+  | h =>
       let tmp ← liftM <| freshIdent "_srvLoc"
-      modify fun s => { s with hoisted := s.hoisted.push (.awaitUnwrap stx tmp callTerm) }
-      return qctx.runPure (finishTermMode mode ⟨tmp⟩)
-  | .normal =>
-      let tmp ← liftM <| freshIdent "_srvLoc"
-      modify fun s => { s with hoisted := s.hoisted.push (.awaitPlain stx tmp callTerm false) }
+      modify fun s => { s with hoisted := s.hoisted.push (if h == .unwrap then .awaitUnwrap stx tmp callTerm else .awaitPlain stx tmp callTerm false) }
       return qctx.runPure (finishTermMode mode ⟨tmp⟩)
 
-@[noinline] private def lowerCheckedCall (stx : Syntax) (rawArgs : Array Syntax) (go : ExprMode → Syntax → SrvExprM Term)
-    (kindLabel arityLabel dispName : String) (forbidInEnsures : Bool) (minP maxP : Nat)
+@[noinline] private def lowerCheckedCall (stx : Syntax) (mode : ExprMode) (rawArgs : Array Syntax) (go : ExprMode → Syntax → SrvExprM Term)
+    (kindLabel arityLabel dispName : String) (isMonadic forbidInEnsures : Bool) (minP maxP : Nat)
     (dbWrite hasCookieOp mutatesState isAsyncIo : Bool) (txUnsafeReason : String) (extRoot? : Option Name) (fnTerm : Term) (preArgs : Array Term) : SrvExprM Term := do
   let (ctx, qctx) ← read
+  if isMonadic && isAsyncIo && ctx.callHoist != .rawMonadic then exprErr stx s!"async {arityLabel} `{dispName}` requires `await`"
   if ctx.forbidCtxEnv && forbidInEnsures then exprErr stx s!"{kindLabel} `{dispName}` cannot be called inside `ensures` or client-checked `requires`"
   if rawArgs.any (·.getKind == ``qedCallArgNamed) then exprErr stx s!"named arguments are not supported when calling {kindLabel} `{dispName}`"
   if rawArgs.size < minP || rawArgs.size > maxP then
@@ -528,12 +425,12 @@ private def checkAwaitTarget (ctx : LowerCtx) (awaitRef rawCallStx : Syntax) : L
   let argTerms ← mapSrvExpr rawArgs fun ra => withNormalHoist (go .val (ra.getArg 0))
   if dbWrite || hasCookieOp || mutatesState || isAsyncIo || extRoot?.isSome then
     modify fun s => { s with
-      dbWrite := s.dbWrite || dbWrite, hasCookieOp := s.hasCookieOp || hasCookieOp,
-      hasAsyncIo := s.hasAsyncIo || isAsyncIo,
+      dbWrite := s.dbWrite || dbWrite, hasCookieOp := s.hasCookieOp || hasCookieOp, hasAsyncIo := s.hasAsyncIo || isAsyncIo,
       mutated := if mutatesState then pushUnique s.mutated "__helper__" else s.mutated,
       extRoots := extRoot?.elim s.extRoots (pushUnique s.extRoots) }
   liftM <| recordTxUnsafe txUnsafeReason
-  return qctx.runPure (mkAppTermsPure fnTerm (preArgs ++ argTerms))
+  let callT := qctx.runPure (mkAppTermsPure fnTerm (preArgs ++ argTerms))
+  if isMonadic && !isAsyncIo then finishLocalEffectCall stx mode dispName txUnsafeReason callT else return callT
 
 @[noinline] private def lowerFailCall (stx : Syntax) (rawArgs : Array Syntax) (go : ExprMode → Syntax → SrvExprM Term) : SrvExprM Term := do
   let (ctx, qctx) ← read
@@ -588,34 +485,20 @@ private def httpRespSpecs : Array (String × Name × Nat) := #[
     if chain.length == 2 && !ctxHasIdent ctx aliasName then
       let methName := chain[1]!
       if aliasName == "Db" && methName == "postgres" then
-        if let some txLbl := ctx.txScopeLabel? then
-          exprErr stx s!"cannot open external PostgreSQL handle `Db.postgres` inside {txLbl}; query external databases outside the transaction"
+        if let some txLbl := ctx.txScopeLabel? then exprErr stx s!"cannot open external PostgreSQL handle `Db.postgres` inside {txLbl}; query external databases outside the transaction"
         liftM <| recordTxUnsafe "queries an external PostgreSQL database"
         let (posArgs, namedArgs) ← splitCallArgs "Db.postgres" rawArgs (some ["ssrf_guard", "name"])
-        if posArgs.size < 1 || posArgs.size > 2 then
-          exprErr stx "`Db.postgres(url[, ssrf_guard = true][, name = \"dynamic_pg\"])` expects a PostgreSQL URL"
-        let urlT ← withNormalHoist (go .val posArgs[0]!)
-        let ssrfT ← match findNamedArg? namedArgs "ssrf_guard" with
-          | some s => withNormalHoist (go .val s)
-          | none => if let some p1 := posArgs[1]? then withNormalHoist (go .val p1) else pure (mkCIdent `Bool.true)
-        let nameT ← match findNamedArg? namedArgs "name" with
-          | some s => withNormalHoist (go .val s)
-          | none => pure (Syntax.mkStrLit "dynamic_pg")
-        return some (qctx.runPure (Db.mkAppC `Qed.Server.Db.PgHandle.connect #[urlT, ssrfT, nameT]))
+        if posArgs.size < 1 || posArgs.size > 2 then exprErr stx "`Db.postgres(url[, ssrf_guard = true][, name = \"dynamic_pg\"])` expects a PostgreSQL URL"
+        let optV (k : String) (fb? : Option Syntax) (defT : Term) := match (findNamedArg? namedArgs k).orElse fun _ => fb? with | some s => withNormalHoist (go .val s) | none => pure defT
+        return some (qctx.runPure (Db.mkAppC `Qed.Server.Db.PgHandle.connect #[← withNormalHoist (go .val posArgs[0]!), ← optV "ssrf_guard" posArgs[1]? (mkCIdent `Bool.true), ← optV "name" none (Syntax.mkStrLit "dynamic_pg")]))
       let svcOpt? ← liftM (m := CommandElabM) (lookupCallService? ctx aliasName)
       if let some (svcInfo, isDirect) := svcOpt? then
         let some m := svcInfo.methods.find? (·.name == methName)
           | exprErr stx s!"service `{svcInfo.shortName}` has no method `{methName}`{Qed.Diag.didYouMean methName (svcInfo.methods.toList.map (·.name))}"
-        let dispName := s!"{svcInfo.shortName}.{methName}"
-        if m.isMonadic && m.isAsyncIo && ctx.callHoist != .rawMonadic then
-          exprErr stx s!"async service method `{dispName}` requires `await`"
         let preArgs : Array Term := if m.takesCtx then #[ctx.ctxTerm?.getD ⟨(mkIdent `ctx).raw⟩] else #[]
-        let callT ← lowerCheckedCall stx rawArgs go (if m.isMonadic then "monadic service method" else "service method") "service method"
-          dispName m.isMonadic m.minParamCount m.paramCount m.dbWrite m.hasCookieOp false m.isAsyncIo m.txUnsafeReason
-          (if isDirect then some (Name.mkSimple aliasName) else none) (mkIdentFrom stx m.defConst : Term) preArgs
-        if m.isMonadic && !m.isAsyncIo then
-          return some (← finishLocalEffectCall stx mode dispName m.txUnsafeReason callT)
-        return some callT
+        return some (← lowerCheckedCall stx mode rawArgs go (if m.isMonadic then "monadic service method" else "service method") "service method"
+          s!"{svcInfo.shortName}.{methName}" m.isMonadic m.isMonadic m.minParamCount m.paramCount m.dbWrite m.hasCookieOp false m.isAsyncIo m.txUnsafeReason
+          (if isDirect then some (Name.mkSimple aliasName) else none) (mkIdentFrom stx m.defConst : Term) preArgs)
   if calleeStx.getKind == ``qedIdent then
     let cname := (calleeStx.getArg 0).getId.eraseMacroScopes
     if cname == `old then
@@ -628,21 +511,15 @@ private def httpRespSpecs : Array (String × Name × Nat) := #[
     let cstr := cname.toString
     if !ctxHasIdent ctx cstr then
       if let some hSig := ctx.helpers.find? (·.name == cstr) then
-        if hSig.isMonadic && hSig.isAsyncIo && ctx.callHoist != .rawMonadic then
-          exprErr stx s!"async helper `{cstr}` requires `await`"
-        let envArgs : Array Term := if hSig.takesEnvs then ctx.envIdents.map (⟨·.raw⟩) else #[]
-        let ctxArgs : Array Term := if hSig.takesCtx then #[ctx.ctxTerm?.getD ⟨(mkIdent `ctx).raw⟩] else #[]
-        let callT ← lowerCheckedCall stx rawArgs go "server helper" "helper" cstr true
+        let preArgs : Array Term := hSig.usedEnvs.map (⟨·.raw⟩) ++ (if hSig.takesCtx then #[ctx.ctxTerm?.getD ⟨(mkIdent `ctx).raw⟩] else #[])
+        return some (← lowerCheckedCall stx mode rawArgs go "server helper" "helper" cstr hSig.isMonadic true
           hSig.minParamCount hSig.paramCount hSig.dbWrite hSig.hasCookieOp hSig.mutatesState hSig.isAsyncIo hSig.txUnsafeReason
-          none (hSig.defId : Term) (envArgs ++ ctxArgs)
-        if hSig.isMonadic && !hSig.isAsyncIo then
-          return some (← finishLocalEffectCall stx mode cstr hSig.txUnsafeReason callT)
-        return some callT
+          none (hSig.defId : Term) preArgs)
       if ctx.isHttpRoute then if let some (_, ctorNm, defSt) := httpRespSpecs.find? (·.1 == cstr) then
         return some (← lowerHttpRespCall stx cstr ctorNm defSt rawArgs go)
   return none
 
-private def hoistAwait (recGo : ExprMode → Syntax → SrvExprM Term) (stx awaitRef callStx : Syntax) (isUnwrap : Bool) (mode : ExprMode) : SrvExprM Term := do
+@[noinline] private def hoistAwait (recGo : ExprMode → Syntax → SrvExprM Term) (stx awaitRef callStx : Syntax) (isUnwrap : Bool) (mode : ExprMode) : SrvExprM Term := do
   let (ctx, qctx) ← read
   unless ctx.allowAwait do exprErr awaitRef "`await` cannot be used inside an `atomic` block, lambda, `requires`, or `invariant`; perform external I/O outside `atomic`"
   liftM <| checkAwaitTarget ctx awaitRef callStx
@@ -679,24 +556,27 @@ private def hoistAwait (recGo : ExprMode → Syntax → SrvExprM Term) (stx awai
       else hoistAwait recGo stx stx argRaw false mode
     lowerArrElem := fun t => do return (← read).2.runPure `(srvAutoField($t))
     wrapNamedField := fun t => do return (← read).2.runPure `(srvAutoField($t))
-    lowerType := fun t => liftM (m := CommandElabM) (liftMacroM (return (← lowerQedType t false).1))
-    lowerPat := fun p => liftM (m := CommandElabM) (liftMacroM (lowerQedPat p))
+    lowerType := fun t => liftM (liftLowerMacro (return (← lowerQedType t false).1))
+    lowerPat := fun p => liftM (liftLowerMacro (lowerQedPat p))
     withLocals := fun names k => withReader (fun (c, q) => ({ c with locals := c.locals ++ names, allowAwait := false, allowUnwrap := false, callHoist := .normal }, q)) k
     useDirectArray := false
     freshIdent := fun pfx => liftM <| freshIdent pfx }
 
-private partial def lowerExprM (mode : ExprMode) (stx : Syntax) : SrvExprM Term := lowerQedExpr (mkSrvLowerHooks lowerExprM) mode stx
+@[noinline] private partial def lowerExprM (mode : ExprMode) (stx : Syntax) : SrvExprM Term := lowerQedExpr (mkSrvLowerHooks lowerExprM) mode stx
 
 @[noinline] def lowerExpr (ctx : LowerCtx) (mode : ExprMode) (stx : Syntax) : LowerM Term := do
   (lowerExprM mode stx).run (ctx, ← liftM Lang.getPureQuotCtxCmd)
 
-private def withCollectedHoists {α : Type} (act : LowerM α) : LowerM (α × Array HoistedStep) := do
+@[noinline, nospecialize] private def withCollectedHoists {α : Type} (act : LowerM α) : LowerM (α × Array HoistedStep) := do
   let saved := (← get).hoisted; modify fun s => { s with hoisted := #[] }
   let res ← act; let steps := (← get).hoisted; modify fun s => { s with hoisted := saved }; return (res, steps)
 
+@[noinline] private def lowerValHoist (qctx : PureQuotCtx) (ctx : LowerCtx) (stx : Syntax) (mode : ExprMode := .val) : LowerM (Term × Array HoistedStep) :=
+  withCollectedHoists ((lowerExprM mode stx).run (ctx, qctx))
+
 /-! ## LValue Mutation Path Parsing & Pure Quotation Builders -/
 
-private partial def parseLValPath (qctx : PureQuotCtx) (ctx : LowerCtx) (stx : Syntax) : LowerM (Ident × Array LValStep) := do
+@[noinline] private partial def parseLValPath (qctx : PureQuotCtx) (ctx : LowerCtx) (stx : Syntax) : LowerM (Ident × Array LValStep) := do
   match stx.getKind with
   | ``qedIdent =>
       match (stx.getArg 0).getId.components with
@@ -733,30 +613,23 @@ private partial def parseLValPath (qctx : PureQuotCtx) (ctx : LowerCtx) (stx : S
   else k (← mkLeafNew curVal)
 
 private def pureOvs (ctx : LowerCtx) : Array (String × Ident) := match ctx.stateRule with | .pureStep _ ovs => ovs | _ => #[]
-private def materializeState (sCur : Ident) (ovs : Array (String × Ident)) : PureQuotM Term := do
+@[noinline] private def materializeState (sCur : Ident) (ovs : Array (String × Ident)) : PureQuotM Term := do
   if ovs.isEmpty then pure sCur
   else let fIds := ovs.map fun p => mkIdent (Name.mkSimple p.1); let fVars : Array Term := ovs.map (⟨·.2.raw⟩); `({ $sCur with $[$fIds:ident := $fVars:term],* })
-
-private def mkPureLeaf (ctx : LowerCtx) (stTerm optTerm : Term) : PureQuotM Term := do
+@[noinline] private def mkPureLeaf (ctx : LowerCtx) (stTerm optTerm : Term) : PureQuotM Term := do
   match ctx.emitAcc? with | some esId => Db.mkPairTerm stTerm (← Db.mkPairTerm esId optTerm) | none => Db.mkPairTerm stTerm optTerm
-
-private def mkPureErrLeaf (ctx : LowerCtx) (s₀ : Ident) (errTerm : Term) : PureQuotM Term := do
+@[noinline] private def mkPureErrLeaf (ctx : LowerCtx) (s₀ : Ident) (errTerm : Term) : PureQuotM Term := do
   let optErr ← Db.mkOptTerm (some (← Db.mkAppC ``Except.error #[errTerm]))
-  match ctx.emitAcc? with
-  | some _ => Db.mkPairTerm s₀ (← Db.mkPairTerm (← `(([] : List Qed.Server.WsEmit))) optErr)
-  | none => Db.mkPairTerm s₀ optErr
-
-private def wrapLoopStep (isPure : Bool) (lm : Array Ident) (ctor : Name) (val? : Option Term := none) : PureQuotM Term := do
-  let stPack ← mkMutPack lm.toList
-  let step ← Db.mkAppC ctor (match val? with | some v => #[stPack, v] | none => #[stPack])
+  match ctx.emitAcc? with | some _ => Db.mkPairTerm s₀ (← Db.mkPairTerm (← `(([] : List Qed.Server.WsEmit))) optErr) | none => Db.mkPairTerm s₀ optErr
+@[noinline] private def wrapLoopStep (isPure : Bool) (lm : Array Ident) (ctor : Name) (val? : Option Term := none) : PureQuotM Term := do
+  let pack ← mkMutPack lm.toList
+  let step ← Db.mkAppC ctor (val?.elim #[pack] fun v => #[pack, v])
   if isPure then pure step else Db.mkAppC ``Pure.pure #[step]
-
-private def wrapLoopRet (mode : BlockMode) (ctx : LowerCtx) (val : Term) (pureLeaf : Term → PureQuotM Term) : PureQuotM Term :=
+@[noinline] private def wrapLoopRet (mode : BlockMode) (ctx : LowerCtx) (val : Term) (pureLeaf : Term → PureQuotM Term) : PureQuotM Term :=
   match ctx.loopMuts? with
   | some lm => wrapLoopStep (mode matches .pure ..) lm ``Qed.QedLoopStep.ret (some val)
   | none => match mode with | .pure .. => pureLeaf val | .async _ => do Db.mkAppC ``Pure.pure #[← Db.mkOptTerm (some val)] | .infallibleAsync => Db.mkAppC ``Pure.pure #[val]
-
-private def mkOkLeaf (mode : BlockMode) (ctx : LowerCtx) (valTerm : Term) (isUnitEmpty : Bool := false) : PureQuotM Term := do
+@[noinline] private def mkOkLeaf (mode : BlockMode) (ctx : LowerCtx) (valTerm : Term) (isUnitEmpty : Bool := false) : PureQuotM Term := do
   let ok ← match mode with
     | .infallibleAsync => if isUnitEmpty then pure valTerm else `(srvAutoField($valTerm))
     | _ => do
@@ -766,11 +639,9 @@ private def mkOkLeaf (mode : BlockMode) (ctx : LowerCtx) (valTerm : Term) (isUni
         let payload ← if ctx.wrapReturnSumInl then Db.mkAppC ``Sum.inl #[inner] else pure inner
         Db.mkAppC ``Except.ok #[payload]
   wrapLoopRet mode ctx ok fun v => do match mode with | .pure _ _ sCur => mkPureLeaf ctx (← materializeState sCur (pureOvs ctx)) (← Db.mkOptTerm (some v)) | _ => pure v
-
-private def mkErrLeaf (mode : BlockMode) (ctx : LowerCtx) (errTerm : Term) : PureQuotM Term := do
+@[noinline] private def mkErrLeaf (mode : BlockMode) (ctx : LowerCtx) (errTerm : Term) : PureQuotM Term := do
   wrapLoopRet mode ctx (← Db.mkAppC ``Except.error #[errTerm]) fun _ => match mode with | .pure _ s₀ _ => mkPureErrLeaf ctx s₀ errTerm | _ => unreachable!
-
-private def mkEmptyLeaf (qctx : PureQuotCtx) (mode : BlockMode) (ctx : LowerCtx) : LowerM Term := do
+@[noinline] private def mkEmptyLeaf (qctx : PureQuotCtx) (mode : BlockMode) (ctx : LowerCtx) : LowerM Term := do
   if let some lm := ctx.loopMuts? then return qctx.runPure (wrapLoopStep (mode matches .pure ..) lm ``Qed.QedLoopStep.next)
   match mode with
   | .pure _ _ sCur => return qctx.runPure do mkPureLeaf ctx (← materializeState sCur (pureOvs ctx)) (mkCIdent `Option.none)
@@ -812,6 +683,13 @@ end ExprLowering
 section BlockLowering
 open Lean Elab Command
 
+private def isFailCallExpr (e : Syntax) : Bool :=
+  let u := unwrapParens1 e
+  u.getKind == ``qedCall && (u.getArg 0).getKind == ``qedIdent && ((u.getArg 0).getArg 0).getId == `fail
+
+private def srvErrTyTerm (ctx : LowerCtx) : PureQuotM Term :=
+  match ctx.domainErrTy? with | some et => Db.mkAppC `Qed.Server.SrvFailure #[et] | none => pure (mkCIdent `Qed.Server.ApiError)
+
 @[noinline] private def wrapUnwrapStep (mode : BlockMode) (ctx : LowerCtx) (tmp : Ident) (valTerm acc : Term) : PureQuotM Term := do
   let (eId, earlyId) := (mkIdent `_e, mkIdent `_early)
   if !ctx.hasFallible then if let some innerTy := ctx.innerOptTy? then
@@ -824,8 +702,7 @@ open Lean Elab Command
         return ← `(match $scrut:term with | Except.error (Except.ok none) => $noneLeaf | Except.error (Except.error $eId:ident) => $(← mkPureErrLeaf ctx s₀ eId) | Except.ok $tmp:ident => $acc)
     | .async _ => return ← `(match $scrut:term with | Except.error _early => Pure.pure (some _early) | Except.ok $tmp:ident => $acc)
     | .infallibleAsync => unreachable!
-  let errTy ← match ctx.domainErrTy? with | some et => Db.mkAppC `Qed.Server.SrvFailure #[et] | none => pure (mkCIdent `Qed.Server.ApiError)
-  `(match Qed.Server.SrvUnwrap.unwrap (E := $errTy) $valTerm with | Except.error $eId:ident => $(← mkErrLeaf mode ctx eId) | Except.ok $tmp:ident => $acc)
+  `(match Qed.Server.SrvUnwrap.unwrap (E := $(← srvErrTyTerm ctx)) $valTerm with | Except.error $eId:ident => $(← mkErrLeaf mode ctx eId) | Except.ok $tmp:ident => $acc)
 
 @[noinline] private def wrapHoists (qctx : PureQuotCtx) (mode : BlockMode) (ctx : LowerCtx) (steps : Array HoistedStep) (body : Term) : LowerM Term :=
   foldrLower steps body fun step acc => do
@@ -837,12 +714,11 @@ open Lean Elab Command
         let rawTmp ← freshIdent "_srvRaw"
         return qctx.runPure do `($callTerm >>= fun $rawTmp:ident => $(← wrapUnwrapStep mode ctx tmp ⟨rawTmp⟩ acc))
     | .awaitPlain _ tmp callTerm isExp, .async _ | .awaitPlain _ tmp callTerm isExp, .infallibleAsync =>
-        if isExp then return qctx.runPure `((srvAwaitPlain($callTerm)) >>= fun $tmp:ident => $acc)
-        else return qctx.runPure `((srvLocalPlain($callTerm)) >>= fun $tmp:ident => $acc)
+        return qctx.runPure (if isExp then `((srvAwaitPlain($callTerm)) >>= fun $tmp:ident => $acc) else `((srvLocalPlain($callTerm)) >>= fun $tmp:ident => $acc))
     | .pureUnwrap tmp valTerm, _ => return qctx.runPure (wrapUnwrapStep mode ctx tmp valTerm acc)
 
-private def lowerOptTypeNode (optNode : Syntax) : LowerM (Option Term) :=
-  if optNode.getNumArgs == 2 then some <$> liftMacroM (return (← lowerQedType (optNode.getArg 1) false).1) else pure none
+@[noinline] private def lowerOptTypeNode (optNode : Syntax) : LowerM (Option Term) :=
+  if optNode.getNumArgs == 2 then some <$> liftLowerMacro (return (← lowerQedType (optNode.getArg 1) false).1) else pure none
 
 @[noinline] private def bindLet (qctx : PureQuotCtx) (mode : BlockMode) (xStx : Syntax) (ty? : Option Term) (val cont : Term) : LowerM Term := do
   match mode with
@@ -850,7 +726,7 @@ private def lowerOptTypeNode (optNode : Syntax) : LowerM (Option Term) :=
       let hEq ← freshIdent "_srvEq"
       let (bindId, body) ← if xStx.isIdent then pure (⟨xStx⟩, cont)
         else if xStx.getKind == ``qedLetPatTuple then
-          let tupId ← freshIdent "_srvTup"; let pat ← liftMacroM (lowerLetBinderPat xStx)
+          let tupId ← freshIdent "_srvTup"; let pat ← liftLowerMacro (lowerLetBinderPat xStx)
           pure (tupId, qctx.runPure `(let $pat:term := $tupId:ident; $cont))
         else pure (← freshIdent "_srvDiscard", cont)
       return qctx.runPure do
@@ -896,12 +772,12 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
   let (scrutTerms, allSteps) ← withCollectedHoists <| mapLower (stmt.getArg 1).getSepArgs fun s => (lowerExprM .val s).run (ctx, qctx)
   let termCheck := blockAlwaysTerminates ctx.loopMuts?.isSome
   let alts ← mapLower (stmt.getArg 3).getArgs fun c => do
-    let altTerms ← liftMacroM (lowerCasePatAlts (c.getArg 1))
+    let altTerms ← liftLowerMacro (lowerCasePatAlts (c.getArg 1))
     let pIds := collectCasePatIds (extractCasePatAlts (c.getArg 1)); let cStmts := suiteStmts (c.getArg 3)
     return qctx.runPure (mkMatchAltFromAlts altTerms (← lowerArm (pushPatLocals ctx pIds) (if termCheck cStmts then cStmts else cStmts ++ rest)))
   return (qctx.runPure `(match $[$scrutTerms:term],* with $[$alts:matchAlt]*), allSteps)
 
-private def extractSrvLetCatch? (clausesNode : Syntax) : LowerM (Option Syntax) :=
+@[noinline] private def extractSrvLetCatch? (clausesNode : Syntax) : LowerM (Option Syntax) :=
   foldlLower clausesNode.getArgs none fun catchOpt? cl => do
     match cl.getKind with
     | `Qed.Lang.letCatch =>
@@ -911,7 +787,7 @@ private def extractSrvLetCatch? (clausesNode : Syntax) : LowerM (Option Syntax) 
         lowerErr cl "`predict`, `on_confirm`, and `rollback` are only supported on client `component` `await` calls, not in `server` functions"
     | _ => return catchOpt?
 
-private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
+@[noinline] private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
   if stmt.getKind == ``qedStmtAssign && stmt.getNumArgs > 3 && (stmt.getArg 3).getNumArgs > 0 then
     lowerErr ((stmt.getArg 3).getArg 0) "`predict` is only supported on client `component` `await` calls, not in `server` functions"
 
@@ -956,18 +832,17 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
           if ← liftM (isLocalEffectCall? ctx uRet) then pure (some uRet) else pure none
         else pure none
       if let some targetStx := retMonadicTarget? then
-        let (callTerm, steps) ← withCollectedHoists ((lowerExprM .val targetStx).run ({ ctx with callHoist := .rawMonadic }, qctx)); let rawId ← freshIdent "_retAw"
+        let (callTerm, steps) ← lowerValHoist qctx { ctx with callHoist := .rawMonadic } targetStx; let rawId ← freshIdent "_retAw"
         return ← wrapHoists qctx mode ctx steps <| qctx.runPure do
-          let errTy ← match ctx.domainErrTy? with | some et => Db.mkAppC `Qed.Server.SrvFailure #[et] | none => pure (mkCIdent `Qed.Server.ApiError)
-          let liftCall ← `(Qed.Server.SrvRetAwait.liftRet (E := $errTy) $rawId)
+          let liftCall ← `(Qed.Server.SrvRetAwait.liftRet (E := $(← srvErrTyTerm ctx)) $rawId)
           let innerRes ← match ctx.innerOptTy? with
             | some innerTy => `(match $liftCall:term with | Except.ok _v => Except.ok (Qed.Server.SrvLiftOpt.liftOpt (Inner := $innerTy) _v) | Except.error _e => Except.error _e)
             | none => pure liftCall
           let wrappedRes ← match ctx.loopMuts? with | none => Db.mkOptTerm (some innerRes) | some lm => wrapLoopStep true lm ``Qed.QedLoopStep.ret (some innerRes)
           `($callTerm >>= fun $rawId:ident => Pure.pure $wrappedRes)
-  let isFail := uRet.getKind == ``qedCall && (uRet.getArg 0).getKind == ``qedIdent && ((uRet.getArg 0).getArg 0).getId == `fail
+  let isFail := isFailCallExpr uRet
   if isFail && !ctx.hasFallible then lowerErr retExpr s!"`fail(...)` can only be returned from a fallible `T!` function (`{ctx.fnName}` is not declared `-> ...!`)"
-  let (term, steps) ← withCollectedHoists ((lowerExprM .val retExpr).run (ctx, qctx))
+  let (term, steps) ← lowerValHoist qctx ctx retExpr
   wrapHoists qctx mode ctx steps (qctx.runPure <| if isFail then mkErrLeaf mode ctx term else mkOkLeaf mode ctx term)
 
 @[noinline] private def lowerLetCore (qctx : PureQuotCtx) (mode : BlockMode) (ctx : LowerCtx) (stmt : Syntax) (rest : Array Syntax)
@@ -989,10 +864,8 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
       else pure none
     let (scrutTerm, steps, awaitCall?) : Term × Array HoistedStep × Option (Term × Ident) ←
       match catchTarget? with
-      | some tgt =>
-          let (c, s) ← withCollectedHoists ((lowerExprM .val tgt).run ({ ctx with callHoist := .rawMonadic }, qctx))
-          let r ← freshIdent "_catchAw"; pure (⟨r⟩, s, some (c, r))
-      | none => let (r, s) ← withCollectedHoists ((lowerExprM .val rhsStx).run (ctx, qctx)); pure (r, s, none)
+      | some tgt => let (c, s) ← lowerValHoist qctx { ctx with callHoist := .rawMonadic } tgt; let r ← freshIdent "_catchAw"; pure (⟨r⟩, s, some (c, r))
+      | none => let (r, s) ← lowerValHoist qctx ctx rhsStx; pure (r, s, none)
     let mkUnwrap (errBody okPat okBody : Term) : Term :=
       qctx.runPure `(match Qed.Server.SrvUnwrap.unwrap (E := Qed.Server.ApiError) $scrutTerm with | Except.error $errId:ident => $errBody | Except.ok $okPat:term => $okBody)
     let innerTerm ← if let some fbTerm ← lowerCatchFallback? qctx catchCtx catchStmts then
@@ -1004,11 +877,11 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
         match ty? with
         | some ty => let okValId ← freshIdent "_catchOk"; pure <| mkUnwrap errBody ⟨okValId.raw⟩ (qctx.runPure (mkLetBindTerm xStx (some ty) ⟨okValId.raw⟩ okTerm))
         | none =>
-            let okPat ← if xStx.isIdent then pure ⟨xStx⟩ else if xStx.getKind == ``qedLetPatTuple then liftMacroM (lowerLetBinderPat xStx) else pure ⟨(mkIdent `_srvDiscard).raw⟩
+            let okPat ← if xStx.isIdent then pure ⟨xStx⟩ else if xStx.getKind == ``qedLetPatTuple then liftLowerMacro (lowerLetBinderPat xStx) else pure ⟨(mkIdent `_srvDiscard).raw⟩
             pure <| mkUnwrap errBody okPat okTerm
     wrapHoists qctx mode ctx steps (match awaitCall? with | some (c, r) => qctx.runPure `($c >>= fun $r:ident => $innerTerm) | none => innerTerm)
   else
-    let (rhsTerm, steps) ← withCollectedHoists ((lowerExprM .val rhsRaw).run (ctx, qctx))
+    let (rhsTerm, steps) ← lowerValHoist qctx ctx rhsRaw
     let checkedRhs := if steps.isEmpty then qctx.runPure `(srvRejectUnhandledErr($rhsTerm)) else rhsTerm
     wrapHoists qctx mode ctx steps (← bindLet qctx mode xStx ty? checkedRhs (← recBlock nextCtx rest))
 
@@ -1018,17 +891,17 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
   let (lvalStx, steps, mkLeaf) : Syntax × Array HoistedStep × (Array LValStep → Term → LowerM Term) ←
     if stmt.getKind == ``qedStmtAssign then
       let opStr := ((stmt.getArg 1).reprint.getD "=").trimAscii.toString
-      let (rhsTerm, steps) ← withCollectedHoists ((lowerExprM .val (stmt.getArg 2)).run (pCtx, qctx))
+      let (rhsTerm, steps) ← lowerValHoist qctx pCtx (stmt.getArg 2)
       pure (stmt.getArg 0, steps, fun pathSteps curLeaf => do
         let val ← match applyAssignOpPure qctx (stmt.getArg 1) opStr curLeaf rhsTerm with
           | .ok t => pure t | .error (ref, msg) => lowerErr ref msg
         return if pathSteps.isEmpty then qctx.runPure `(srvAutoField($val)) else val)
     else if let some (targetStx, elemStx) := matchPushCall? (stmt.getArg 0) then
-      let (elemTerm, steps) ← withCollectedHoists ((lowerExprM .val elemStx).run (pCtx, qctx))
+      let (elemTerm, steps) ← lowerValHoist qctx pCtx elemStx
       pure (targetStx, steps, fun _ curArr => pure <| qctx.runPure `(($curArr).push (srvAutoField($elemTerm))))
     else
       let some (targetStx, keyStx) := matchRemoveCall? (stmt.getArg 0) | unreachable!
-      let (keyTerm, steps) ← withCollectedHoists ((lowerExprM .val keyStx).run (pCtx, qctx))
+      let (keyTerm, steps) ← lowerValHoist qctx pCtx keyStx
       pure (targetStx, steps, fun _ curDict => pure <| qctx.runPure (Db.mkAppC `Qed.Dict.remove #[curDict, keyTerm]))
   let (rootField, pathSteps) ← parseLValPath qctx pCtx lvalStx; let curRoot ← resolveStateFieldBase qctx lvalStx pCtx rootField.getId
   let fNext ← freshIdent s!"_fld_{rootField.getId}_"; let hFNext ← freshIdent "_srvEq"
@@ -1052,7 +925,7 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
   let (atomCtx, bodyStmts, isFinish, mkOnResult) : LowerCtx × Array Syntax × Bool × (Term → LowerM Term) ←
     if alwaysRet then pure (baseAtomCtx, atomStmts, true, fun res => pure <| qctx.runPure (mkLoopRet res))
     else if !exportedIds.isEmpty then
-      let hasEarlyOk := atomStmts.any (stxAny fun s => s.getKind == ``qedStmtReturn && ((s.getArg 1).getNumArgs == 0 || !((unwrapParens1 (s.getArg 1)[0]).getKind == ``qedCall && ((unwrapParens1 (s.getArg 1)[0]).getArg 0).getKind == ``qedIdent && (((unwrapParens1 (s.getArg 1)[0]).getArg 0).getArg 0).getId == `fail)))
+      let hasEarlyOk := atomStmts.any (stxAny fun s => s.getKind == ``qedStmtReturn && ((s.getArg 1).getNumArgs == 0 || !isFailCallExpr (s.getArg 1)[0]))
       let expTuple := qctx.runPure (buildTupleVal (exportedIds.map (⟨·.raw⟩)))
       pure (if hasEarlyOk then { baseAtomCtx with wrapReturnSumInl := true } else { baseAtomCtx with innerOptTy? := none },
         atomStmts.push (Syntax.node (.fromRef stmt) `Qed.Server.atomicExport #[expTuple.raw]), true, fun res => do
@@ -1094,21 +967,21 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
       return match someTy? with | some tyNm => qctx.runPure do Db.mkOptTerm (some (← `(($v : $(mkCIdent tyNm))))) | none => v
   | none => pure defTerm
 
-@[noinline] private def lowerSideEffectCall (qctx : PureQuotCtx) (ctx : LowerCtx) (stmt : Syntax) (fn : String) (rawArgs : Array Syntax) : LowerM (Name × Term × Array HoistedStep) := do
-  let noneT := mkCIdent `Option.none
-  if fn == "send" then
+@[noinline] private def lowerSideEffectCall (qctx : PureQuotCtx) (ctx : LowerCtx) (isPure : Bool) (stmt : Syntax) (fn : String) (rawArgs : Array Syntax) : LowerM (Name × Term × Array HoistedStep) := do
+  let (isSend, isClear, noneT) := (fn == "send", fn == "clearCookie", mkCIdent `Option.none)
+  if isPure then lowerErr stmt (if isSend then "cannot call `send(...)` inside an `atomic:` block; emit SSE events outside `atomic:`" else "cannot call `setCookie`/`clearCookie` inside an `atomic:` block; emit cookies outside `atomic:`")
+  if let some txLbl := ctx.txScopeLabel? then
+    lowerErr stmt (if isSend then s!"cannot call `send(...)` inside {txLbl}; emit SSE events after the transaction commits" else s!"cannot call `{fn}` inside {txLbl}; modify cookies after the transaction commits")
+  recordTxUnsafe (if isSend then "streams an SSE event" else "modifies cookies")
+  if isSend then
     unless ctx.isStreamRoute do lowerErr stmt "`send(...)` is only available inside `stream \"/...\":` routes"
     let (argT, steps) ← withCollectedHoists do
       let (pos, named) ← splitCallArgs "send" rawArgs (some ["data", "event", "id", "retry"]) (errRef := stmt)
       let some dataStx := pos[0]? |>.orElse (fun _ => findNamedArg? named "data") | lowerErr stmt "`send(data[, event = ..., id = ..., retry = ...])` requires an event data string"
       if pos.size > 1 then lowerErr stmt "`send(...)` takes one positional `data` argument; pass `event = ...`, `id = ...`, or `retry = ...` as named arguments"
-      let dT ← (lowerExprM .val dataStx).run (ctx, qctx)
-      return qctx.runPure (Db.mkAppC `Qed.Server.SseEvent.mk #[dT,
-        ← lowerOptArg qctx ctx named "event" noneT (some ``String),
-        ← lowerOptArg qctx ctx named "id" noneT (some ``String),
-        ← lowerOptArg qctx ctx named "retry" noneT (some ``Nat)])
+      return qctx.runPure (Db.mkAppC `Qed.Server.SseEvent.mk #[← (lowerExprM .val dataStx).run (ctx, qctx),
+        ← lowerOptArg qctx ctx named "event" noneT (some ``String), ← lowerOptArg qctx ctx named "id" noneT (some ``String), ← lowerOptArg qctx ctx named "retry" noneT (some ``Nat)])
     return (`Qed.Server.MonadServer.sendSse, argT, steps)
-  let isClear := fn == "clearCookie"
   let (argT, steps) ← withCollectedHoists do
     let (pos, named) ← splitCallArgs fn rawArgs (if isClear then none else some ["name", "value", "path", "httpOnly", "secure", "sameSite", "maxAge", "domain"]) (errRef := stmt)
     let some nameStx := pos[0]? |>.orElse (fun _ => findNamedArg? named "name")
@@ -1118,13 +991,9 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
       let pathT ← match (findNamedArg? named "path").orElse (fun _ => pos[1]?) with | some s => (lowerExprM .val s).run (ctx, qctx) | none => pure (Syntax.mkStrLit "/")
       return qctx.runPure (Db.mkAppC `Qed.Server.SetCookie.clear #[nT, pathT])
     let some valStx := pos[1]? |>.orElse (fun _ => findNamedArg? named "value") | lowerErr stmt "`setCookie(name, value, ...)` requires a cookie value"
-    let vT ← (lowerExprM .val valStx).run (ctx, qctx)
-    let pT ← lowerOptArg qctx ctx named "path" (Syntax.mkStrLit "/")
-    let hoT ← lowerOptArg qctx ctx named "httpOnly" (mkCIdent ``Bool.true)
-    let ssT ← lowerOptArg qctx ctx named "sameSite" (mkCIdent `Qed.Server.SameSite.lax)
-    let secT ← lowerOptArg qctx ctx named "secure" (mkCIdent ``Bool.false)
-    let maT ← lowerOptArg qctx ctx named "maxAge" noneT (some ``Nat)
-    let domT ← lowerOptArg qctx ctx named "domain" noneT (some ``String)
+    let (vT, pT, hoT, ssT, secT, maT, domT) := (← (lowerExprM .val valStx).run (ctx, qctx), ← lowerOptArg qctx ctx named "path" (Syntax.mkStrLit "/"),
+      ← lowerOptArg qctx ctx named "httpOnly" (mkCIdent ``Bool.true), ← lowerOptArg qctx ctx named "sameSite" (mkCIdent `Qed.Server.SameSite.lax),
+      ← lowerOptArg qctx ctx named "secure" (mkCIdent ``Bool.false), ← lowerOptArg qctx ctx named "maxAge" noneT (some ``Nat), ← lowerOptArg qctx ctx named "domain" noneT (some ``String))
     return qctx.runPure do Db.mkAppC `Qed.Server.SetCookie.mk #[nT, vT, pT, hoT, ← `(($ssT : Qed.Server.SameSite)), secT, maT, domT]
   modify fun s => { s with hasCookieOp := true }
   return (`Qed.Server.MonadServer.setCookie, argT, steps)
@@ -1161,12 +1030,13 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
   let binderStx := stmt.getArg 1; let iterStx := stmt.getArg 3; let bodyStmts := suiteStmts (stmt.getArg 5)
   if let some badInv := (forSuiteInvs (stmt.getArg 5))[0]? then
     lowerErr badInv "loop `invariant` clauses are only supported in pure `fn` functions"
-  for bNm in collectLetBinderIds binderStx do
-    if ctx.mutLocals.any (·.getId.eraseMacroScopes == bNm) then lowerErr binderStx s!"`for` loop variable `{bNm}` shadows mutable variable `{bNm}`; use a different loop variable name"
-  let (iterTerm, steps) ← withCollectedHoists ((lowerExprM .val iterStx).run (ctx, qctx))
+  let binderIds := collectLetBinderIds binderStx
+  foldlLower binderIds () fun _ bNm =>
+    if ctx.mutLocals.any (·.getId.eraseMacroScopes == bNm) then lowerErr binderStx s!"`for` loop variable `{bNm}` shadows mutable variable `{bNm}`; use a different loop variable name" else pure ()
+  let (iterTerm, steps) ← lowerValHoist qctx ctx iterStx
   let mutated := collectMutatedIds bodyStmts; let usedMuts := ctx.mutLocals.filter fun m => mutated.contains m.getId.eraseMacroScopes
   let (stParam, resSt, resRet, retValId) := (← freshIdent "_srvLoopSt", ← freshIdent "_srvLoopStOut", ← freshIdent "_srvLoopRetOut", ← freshIdent "_srvLoopRet")
-  let bodyInner ← recBlock { pushPatLocals ctx (collectLetBinderIds binderStx) with loopMuts? := some usedMuts } bodyStmts
+  let bodyInner ← recBlock { pushPatLocals ctx binderIds with loopMuts? := some usedMuts } bodyStmts
   let restTerm ← recBlock ctx rest; let isRange := isRangeCallExpr iterStx; let isPure := mode matches .pure ..
   let fullTerm := qctx.runPure do
     let initSt ← mkMutPack usedMuts.toList; let bodyWithUnpack ← wrapMutUnpack stParam usedMuts.toList bodyInner
@@ -1186,8 +1056,8 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
     (recSame : LowerCtx → Array Syntax → LowerM Term) : LowerM Term := do
   if let some act := tryMatchLocalMut? bCtx.mutLocals stmt then
     rejectSrvAssignPredict stmt
-    let (rhsTerm, steps) ← withCollectedHoists ((lowerExprM .val act.rhsSyntax).run (bCtx, qctx))
-    let newVal ← liftMacroM (applyLocalMutRhs act rhsTerm); let lId := act.targetIdent; let cont ← recSame bCtx rest
+    let (rhsTerm, steps) ← lowerValHoist qctx bCtx act.rhsSyntax
+    let newVal ← liftLowerMacro (applyLocalMutRhs act rhsTerm); let lId := act.targetIdent; let cont ← recSame bCtx rest
     return ← wrapHoists qctx mode bCtx steps (qctx.runPure `(let $lId:ident := $newVal; $cont))
   let (isPure, isInf) := (mode matches .pure .., mode matches .infallibleAsync)
   if !isInf then
@@ -1206,12 +1076,7 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
         | .infallibleAsync => unreachable!
       return ← wrapHoists qctx mode bCtx steps body
     if let some (fn, rawArgs) := (matchNamedStmtCall? stmt).filter fun (n, _) => n == "setCookie" || n == "clearCookie" || n == "send" then
-      if isPure then lowerErr stmt (if fn == "send" then "cannot call `send(...)` inside an `atomic:` block; emit SSE events outside `atomic:`" else "cannot call `setCookie`/`clearCookie` inside an `atomic:` block; emit cookies outside `atomic:`")
-      if let some txLbl := bCtx.txScopeLabel? then
-        lowerErr stmt (if fn == "send" then s!"cannot call `send(...)` inside {txLbl}; emit SSE events after the transaction commits"
-          else s!"cannot call `{fn}` inside {txLbl}; modify cookies after the transaction commits")
-      recordTxUnsafe (if fn == "send" then "streams an SSE event" else "modifies cookies")
-      let (effNm, argT, steps) ← lowerSideEffectCall qctx bCtx stmt fn rawArgs; let cont ← recSame bCtx rest
+      let (effNm, argT, steps) ← lowerSideEffectCall qctx bCtx isPure stmt fn rawArgs; let cont ← recSame bCtx rest
       return ← wrapHoists qctx mode bCtx steps (qctx.runPure `($(mkCIdent effNm) $argT >>= fun _ => $cont))
     let targetStx? := if stmt.getKind == ``qedStmtAssign then some (stmt.getArg 0)
       else ((matchPushCall? (stmt.getArg 0)).orElse fun _ => matchRemoveCall? (stmt.getArg 0)).map Prod.fst
@@ -1223,7 +1088,7 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
       | _ =>
           rejectSrvAssignPredict stmt; let _ ← parseLValPath qctx bCtx targetStx
           lowerErr stmt s!"cannot mutate server state outside an `atomic:` block in `{bCtx.fnName}` because `{bCtx.fnName}` uses `await`"
-  let eStx := stmt.getArg 0; let (eTerm, steps) ← withCollectedHoists ((lowerExprM .val eStx).run (bCtx, qctx))
+  let eStx := stmt.getArg 0; let (eTerm, steps) ← lowerValHoist qctx bCtx eStx
   let valTerm := if !isInf && isBareUnwrapExpr (!isPure) (← liftM getKnownQLeafNames) bCtx eStx then eTerm else qctx.runPure `(srvEnsureUnit($eTerm))
   wrapHoists qctx mode bCtx steps (← bindLet qctx mode Syntax.missing none valTerm (← recSame bCtx rest))
 
@@ -1245,7 +1110,7 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
   | ``qedStmtLetMut =>
       let lId : Ident := ⟨stmt.getArg 2⟩; let nm := lId.getId.eraseMacroScopes
       if bCtx.mutLocals.any (·.getId.eraseMacroScopes == nm) then lowerErr lId s!"mutable variable `{nm}` is already declared in this scope; update it with `{nm} = ...`"
-      let (rhsTerm, steps) ← withCollectedHoists ((lowerExprM .val (stmt.getArg 5)).run (bCtx, qctx))
+      let (rhsTerm, steps) ← lowerValHoist qctx bCtx (stmt.getArg 5)
       let checkedRhs := if steps.isEmpty then qctx.runPure `(srvRejectUnhandledErr($rhsTerm)) else rhsTerm
       let cont ← recSame { bCtx with locals := bCtx.locals.push nm.toString, mutLocals := bCtx.mutLocals.push lId } rest
       let ty? ← lowerOptTypeNode (stmt.getArg 3)
@@ -1253,19 +1118,19 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
   | ``qedStmtReturn => lowerReturn qctx mode bCtx stmt
   | ``qedStmtLet => lowerLetCore qctx mode bCtx stmt rest recSame
   | ``qedStmtLetElse =>
-      let patStx := stmt.getArg 1; let patTerm ← liftMacroM (lowerQedPat patStx)
-      let (scrutTerm, steps) ← withCollectedHoists ((lowerExprM .val (stmt.getArg 3)).run (bCtx, qctx)); let elseStmts := extractLetElseStmts stmt
+      let patStx := stmt.getArg 1; let patTerm ← liftLowerMacro (lowerQedPat patStx)
+      let (scrutTerm, steps) ← lowerValHoist qctx bCtx (stmt.getArg 3); let elseStmts := extractLetElseStmts stmt
       unless blockAlwaysTerminates bCtx.loopMuts?.isSome elseStmts do
         lowerErr stmt (if bCtx.loopMuts?.isSome then "guard `let ... = ... else` branch must `return`, `break`, or `continue` on all paths" else "guard `let ... = ... else` branch must `return` on all paths")
       let hMatch ← freshIdent "_srvM"; let thenT ← recSame (pushPatLocals bCtx (collectQedPatIds patStx)) rest; let elseT ← recSame bCtx elseStmts
       wrapHoists qctx mode bCtx steps (qctx.runPure `(match $hMatch:ident : $scrutTerm:term with | $patTerm => $thenT | _ => $elseT))
   | ``qedStmtIf =>
-      let (condTerm, steps) ← withCollectedHoists ((lowerExprM .propGuard (stmt.getArg 1)).run (bCtx, qctx)); let hGuard ← freshIdent "_srvG"
+      let (condTerm, steps) ← lowerValHoist qctx bCtx (stmt.getArg 1) .propGuard; let hGuard ← freshIdent "_srvG"
       wrapHoists qctx mode bCtx steps (← lowerBranch qctx mode bCtx rest (suiteStmts (stmt.getArg 3)) bCtx (desugarElifs (stmt.getArg 4).getArgs (stmt.getArg 5)) isPure
         (fun t e => `(if $hGuard:ident : $condTerm then $t else $e)) recSame recWithState)
   | ``qedStmtIfLet =>
-      let patStx := stmt.getArg 2; let patTerm ← liftMacroM (lowerQedPat patStx)
-      let (scrutTerm, steps) ← withCollectedHoists ((lowerExprM .val (stmt.getArg 4)).run (bCtx, qctx)); let hMatch ← freshIdent "_srvM"
+      let patStx := stmt.getArg 2; let patTerm ← liftLowerMacro (lowerQedPat patStx)
+      let (scrutTerm, steps) ← lowerValHoist qctx bCtx (stmt.getArg 4); let hMatch ← freshIdent "_srvM"
       wrapHoists qctx mode bCtx steps (← lowerBranch qctx mode bCtx rest (suiteStmts (stmt.getArg 6)) (pushPatLocals bCtx (collectQedPatIds patStx))
         (desugarElifs (stmt.getArg 7).getArgs (stmt.getArg 8)) false (fun t e => `(match $hMatch:ident : $scrutTerm:term with | $patTerm => $t | _ => $e)) recSame recWithState)
   | ``qedStmtMatch =>
@@ -1295,12 +1160,12 @@ private def rejectSrvAssignPredict (stmt : Syntax) : LowerM Unit := do
       let sn := stxSnippet stmt
       lowerErr stmt s!"unsupported statement{if sn.isEmpty then s!"({k})" else s!" `{sn}`"} in {if isPure then "server" else if isInf then "infallible async" else "async server"} function `{ctx.fnName}`"
 
-private def lowerBlock (mode : BlockMode) (ctx : LowerCtx) (stmts : Array Syntax) : LowerM Term := do
+@[noinline] private def lowerBlock (mode : BlockMode) (ctx : LowerCtx) (stmts : Array Syntax) : LowerM Term := do
   lowerBlockGo (← liftM Lang.getPureQuotCtxCmd) mode ctx stmts
 
-def lowerPureBlock (ctx : LowerCtx) (inAtomic : Bool) (s₀ sCur : Ident) (stmts : Array Syntax) : LowerM Term := lowerBlock (.pure inAtomic s₀ sCur) ctx stmts
-def lowerAsyncBlock (ctx : LowerCtx) (stateTyTerm? : Option Term) (stmts : Array Syntax) : LowerM Term := lowerBlock (.async stateTyTerm?) ctx stmts
-def lowerInfallibleAsyncBlock (ctx : LowerCtx) (stmts : Array Syntax) : LowerM Term := lowerBlock .infallibleAsync ctx stmts
+@[noinline] def lowerPureBlock (ctx : LowerCtx) (inAtomic : Bool) (s₀ sCur : Ident) (stmts : Array Syntax) : LowerM Term := lowerBlock (.pure inAtomic s₀ sCur) ctx stmts
+@[noinline] def lowerAsyncBlock (ctx : LowerCtx) (stateTyTerm? : Option Term) (stmts : Array Syntax) : LowerM Term := lowerBlock (.async stateTyTerm?) ctx stmts
+@[noinline] def lowerInfallibleAsyncBlock (ctx : LowerCtx) (stmts : Array Syntax) : LowerM Term := lowerBlock .infallibleAsync ctx stmts
 
 end BlockLowering
 end Qed.Server

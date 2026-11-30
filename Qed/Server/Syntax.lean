@@ -140,7 +140,7 @@ def srvDocClause : Parser := withP `Qed.Server.srvDocClause (Command.docComment 
 
 end SrvParsers
 
-def lowerSrvType (stx : Lean.Syntax) (allowFallible : Bool := false) (ctxDesc : String := "") : Lean.MacroM Qed.Lang.LoweredQedType :=
+@[noinline] def lowerSrvType (stx : Lean.Syntax) (allowFallible : Bool := false) (ctxDesc : String := "") : Lean.MacroM Qed.Lang.LoweredQedType :=
   Qed.Lang.lowerQedTypeInfo stx (allowFallible := allowFallible) (allowHigherOrder := false) (ctxDesc? := if ctxDesc.isEmpty then none else some ctxDesc)
 
 syntax (name := srvAutoFieldStx) "srvAutoField(" term ")" : term

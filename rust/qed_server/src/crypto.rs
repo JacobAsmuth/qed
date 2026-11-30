@@ -1,93 +1,81 @@
-use std::{cell::RefCell, convert::identity, ffi::{c_void, CString}, io::Read, mem::MaybeUninit, os::fd::{AsRawFd, FromRawFd}, sync::{OnceLock, RwLock}, thread::LocalKey, time::{SystemTime, UNIX_EPOCH}};
-use ring::{aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN}, digest, hmac, pbkdf2, rand::{SecureRandom, SystemRandom},
+use std::{cell::RefCell, convert::identity, ffi::{c_void, CString}, mem::MaybeUninit, sync::RwLock, thread::LocalKey, time::{SystemTime, UNIX_EPOCH}};
+use ring::{aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN}, digest, hmac, rand::{SecureRandom, SystemRandom},
     signature::{EcdsaKeyPair, KeyPair, RsaKeyPair, UnparsedPublicKey, VerificationAlgorithm, ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256}};
 
 use crate::lean_ffi::*;
-use crate::{close_fd, parse_pem_blocks, read_unpoison, write_unpoison};
+use crate::{close_fd, last_errno, open_cstr, read_fd, read_fd_uninit, read_unpoison, write_unpoison};
 
 const MAX_STATIC_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const KEY_CACHE_SLOTS: usize = 4;
 const KEY_CACHE_MAX_KEY: usize = 256;
-const RSA_DER_BUF_CAP: usize = 1120;
 
-// ---- Thread-Safe Shared StateBox & Anchored Static File Reader ----
+static STATE_BOX_CLASS: ExtClass = ExtClass::new();
+static STATIC_DIR_CLASS: ExtClass = ExtClass::new();
 
-struct ExtClassCell(*mut LeanExtClass);
-unsafe impl Send for ExtClassCell {}
-unsafe impl Sync for ExtClassCell {}
-static STATE_BOX_CLASS: OnceLock<ExtClassCell> = OnceLock::new();
-static STATIC_DIR_CLASS: OnceLock<ExtClassCell> = OnceLock::new();
-
-extern "C" fn drop_ext<T>(ptr: *mut c_void) { if !ptr.is_null() { unsafe { drop(Box::from_raw(ptr as *mut T)); } } }
 extern "C" fn noop_foreach(_: *mut c_void, _: *mut LeanObj) {}
-fn alloc_ext_io<T>(cell: &OnceLock<ExtClassCell>, fe: ForeachProc, val: T) -> *mut LeanObj {
-    let cls = cell.get_or_init(|| ExtClassCell(unsafe { lean_register_external_class(drop_ext::<T>, fe) })).0;
-    unsafe { qed_lean_io_mk_ok(qed_lean_alloc_ext(cls, Box::into_raw(Box::new(val)) as *mut c_void)) }
-}
-
 struct StateBoxInner(RwLock<Option<LeanRef>>);
 extern "C" fn state_box_foreach(ptr: *mut c_void, f: *mut LeanObj) {
-    if !ptr.is_null() { if let Ok(g) = unsafe { (*(ptr as *const StateBoxInner)).0.read() } { if let Some(o) = g.as_ref() { unsafe { qed_lean_inc(f); qed_lean_dec(lean_apply_1(f, o.clone_ptr())); } } } }
+    if !ptr.is_null() { if let Ok(g) = unsafe { &*(ptr as *const StateBoxInner) }.0.read() { if let Some(o) = g.as_ref() { drop(val(f).apply1_inc(o.clone_ptr())); } } }
 }
-struct StaticDirInner(libc::c_int);
-impl Drop for StaticDirInner { fn drop(&mut self) { close_fd(self.0); } }
+struct OwnedFd(libc::c_int);
+impl Drop for OwnedFd { fn drop(&mut self) { close_fd(self.0); } }
 
-fn open_beneath_nofollow(dirfd: libc::c_int, rel_path: &str) -> Option<libc::c_int> {
+fn open_beneath_nofollow(dirfd: libc::c_int, rel_path: &str) -> Option<OwnedFd> {
     if dirfd < 0 || rel_path.is_empty() || rel_path.starts_with('/') { return None; }
     #[cfg(target_os = "linux")]
     {
         #[repr(C)] struct OpenHow { flags: u64, mode: u64, resolve: u64 }
         let bytes = rel_path.as_bytes();
         if bytes.contains(&0) { return None; }
-        let how = OpenHow { flags: (libc::O_RDONLY | libc::O_CLOEXEC) as u64, mode: 0, resolve: 0x0C };
-        let (mut stack, heap) = ([0u8; 512], (bytes.len() >= 512).then(|| CString::new(bytes).ok()).flatten());
+        let (how, mut stack, heap) = (OpenHow { flags: (libc::O_RDONLY | libc::O_CLOEXEC) as u64, mode: 0, resolve: 0x0C }, [0u8; 512], (bytes.len() >= 512).then(|| CString::new(bytes).ok()).flatten());
         let cptr = if bytes.len() < 512 { stack[..bytes.len()].copy_from_slice(bytes); stack.as_ptr() as *const libc::c_char } else { heap.as_ref()?.as_ptr() };
         let fd = unsafe { libc::syscall(libc::SYS_openat2, dirfd, cptr, &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
-        if fd >= 0 { return Some(fd as libc::c_int); }
-        if crate::last_errno() != libc::ENOSYS { return None; }
+        if fd >= 0 { return Some(OwnedFd(fd as libc::c_int)); }
+        if last_errno() != libc::ENOSYS { return None; }
     }
     let (mut segs, mut cur, mut owned) = (rel_path.split('/').peekable(), dirfd, false);
     while let Some(seg) = segs.next() {
         let Some(cs) = (!seg.is_empty() && seg != "." && seg != "..").then(|| CString::new(seg).ok()).flatten() else { if owned { close_fd(cur); } return None; };
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | if segs.peek().is_none() { 0 } else { libc::O_DIRECTORY };
-        let next = unsafe { libc::openat(cur, cs.as_ptr(), flags) };
+        let next = unsafe { libc::openat(cur, cs.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | if segs.peek().is_none() { 0 } else { libc::O_DIRECTORY }) };
         if owned { close_fd(cur); }
         if next < 0 { return None; }
         (cur, owned) = (next, true);
     }
-    Some(cur)
+    Some(OwnedFd(cur))
 }
 
-fn read_fd_uninit(fd: libc::c_int, dst: &mut [MaybeUninit<u8>]) -> Option<usize> {
-    let mut filled = 0;
-    while filled < dst.len() {
-        let n = unsafe { libc::read(fd, dst[filled..].as_mut_ptr() as *mut c_void, dst.len() - filled) };
-        if n == 0 { break; }
-        if n > 0 { filled += n as usize; } else if crate::last_errno() != libc::EINTR { return None; }
-    }
-    Some(filled)
+fn stat_regular(fd: libc::c_int) -> Option<(usize, usize)> {
+    let mut st = MaybeUninit::<libc::stat>::uninit();
+    let st = if unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0 { unsafe { st.assume_init() } } else { return None };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_size < 0 || (st.st_size as u64) > MAX_STATIC_FILE_BYTES { return None; }
+    let mtime_ms = if st.st_mtime < 0 { 0 } else { ((st.st_mtime as u128) * 1000 + (st.st_mtime_nsec.max(0) as u128) / 1_000_000).min(usize::MAX as u128) as usize };
+    Some((st.st_size as usize, mtime_ms))
 }
-
-fn read_static_ba(mut file: std::fs::File, meta_len: usize) -> Option<(usize, *mut LeanObj)> {
+fn read_static_ba(fd: libc::c_int, meta_len: usize) -> Option<(usize, *mut LeanObj)> {
     enum ReadErr { Io, Grew(Vec<u8>) }
     match alloc_ba_with(meta_len, |dst| {
-        let filled = read_fd_uninit(file.as_raw_fd(), dst).ok_or(ReadErr::Io)?;
-        let mut extra = [MaybeUninit::uninit(); 64];
-        let extra_n = if filled == meta_len { read_fd_uninit(file.as_raw_fd(), &mut extra).ok_or(ReadErr::Io)? } else { 0 };
-        if extra_n == 0 { return Ok(filled); }
-        let base = filled.checked_add(extra_n).filter(|&b| (b as u64) <= MAX_STATIC_FILE_BYTES).ok_or(ReadErr::Io)?;
-        let mut out = Vec::with_capacity(base + 1024);
-        out.extend(dst[..filled].iter().chain(&extra[..extra_n]).map(|b| unsafe { b.assume_init() }));
-        file.by_ref().take(MAX_STATIC_FILE_BYTES - base as u64 + 1).read_to_end(&mut out).map_err(|_| ReadErr::Io)?;
-        if (out.len() as u64) > MAX_STATIC_FILE_BYTES { Err(ReadErr::Io) } else { Err(ReadErr::Grew(out)) }
-    }) {
-        Ok(ba) => Some((unsafe { ba_slice(ba).len() }, ba)),
-        Err(ReadErr::Grew(out)) => Some((out.len(), mk_ba(&out))),
-        Err(ReadErr::Io) => None,
-    }
+        let mut filled = 0;
+        while filled < dst.len() { match read_fd_uninit(fd, &mut dst[filled..]) { 0 => break, n if n > 0 => filled += n as usize, _ if last_errno() == libc::EINTR => {} _ => return Err(ReadErr::Io) } }
+        let (mut chunk, mut out) = ([0u8; 8192], Vec::new());
+        if filled == meta_len {
+            loop {
+                match read_fd(fd, &mut chunk) {
+                    0 => break,
+                    k if k > 0 => {
+                        if out.is_empty() {
+                            if (filled as u64) + (k as u64) > MAX_STATIC_FILE_BYTES { return Err(ReadErr::Io); }
+                            out.reserve(filled + k as usize + 1024); out.extend(dst[..filled].iter().map(|b| unsafe { b.assume_init() }));
+                        }
+                        out.extend_from_slice(&chunk[..k as usize]); if (out.len() as u64) > MAX_STATIC_FILE_BYTES { return Err(ReadErr::Io); }
+                    }
+                    _ if last_errno() == libc::EINTR => {}
+                    _ => return Err(ReadErr::Io),
+                }
+            }
+        }
+        if out.is_empty() { Ok(filled) } else { Err(ReadErr::Grew(out)) }
+    }) { Ok((ba, len)) => Some((len, ba)), Err(ReadErr::Grew(out)) => Some((out.len(), mk_ba(&out))), Err(ReadErr::Io) => None }
 }
-
-// ---- Shared MRU Key Cache, In-Place AEAD, RSA/ECDSA & DER ----
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |d, (&x, &y)| d | (x ^ y))) == 0 }
 
@@ -97,14 +85,11 @@ impl<V> KeyCache<V> {
     const fn new() -> Self { Self { slots: Vec::new(), order: [0, 1, 2, 3] } }
     fn get_or_try_insert<E>(&mut self, kb: &[u8], build: impl FnOnce(&[u8]) -> Result<V, E>) -> Result<&V, E> {
         if let Some(rank) = (0..self.slots.len()).find(|&r| { let s = &self.slots[self.order[r] as usize]; ct_eq(&s.raw[..s.len], kb) }) {
-            if rank > 0 { self.order[..=rank].rotate_right(1); }
-            return Ok(&self.slots[self.order[0] as usize].val);
+            if rank > 0 { self.order[..=rank].rotate_right(1); } return Ok(&self.slots[self.order[0] as usize].val);
         }
         let (val, len) = (build(kb)?, self.slots.len());
-        let idx = if len < KEY_CACHE_SLOTS {
-            self.slots.push(KeyCacheEntry { len: 0, raw: [0; KEY_CACHE_MAX_KEY], val });
-            self.order[..=len].rotate_right(1); self.order[0] = len as u8; len
-        } else { let v = self.order[KEY_CACHE_SLOTS - 1] as usize; self.slots[v].val = val; self.order.rotate_right(1); v };
+        let idx = if len < KEY_CACHE_SLOTS { self.slots.push(KeyCacheEntry { len: 0, raw: [0; KEY_CACHE_MAX_KEY], val }); self.order[..=len].rotate_right(1); self.order[0] = len as u8; len }
+        else { let v = self.order[KEY_CACHE_SLOTS - 1] as usize; self.slots[v].val = val; self.order.rotate_right(1); v };
         let s = &mut self.slots[idx]; s.len = kb.len(); s.raw[..kb.len()].copy_from_slice(kb); Ok(&s.val)
     }
     fn with<R, E>(tl: &'static LocalKey<RefCell<Self>>, kb: &[u8], build: impl FnOnce(&[u8]) -> Result<V, E>, f: impl FnOnce(&V) -> Result<R, E>) -> Result<R, E> {
@@ -116,159 +101,101 @@ thread_local! {
     static AEAD_KEY_CACHE: RefCell<KeyCache<LessSafeKey>> = const { RefCell::new(KeyCache::new()) };
 }
 
-fn with_hmac_key<R>(kb: &[u8], f: impl FnOnce(&hmac::Key) -> R) -> R {
-    KeyCache::with(&HMAC_KEY_CACHE, kb, |k| Ok::<_, std::convert::Infallible>(hmac::Key::new(hmac::HMAC_SHA256, k)), |k| Ok(f(k))).unwrap_or_else(|e| match e {})
-}
+fn with_hmac_key<R>(kb: &[u8], f: impl FnOnce(&hmac::Key) -> R) -> R { KeyCache::with(&HMAC_KEY_CACHE, kb, |k| Ok::<_, std::convert::Infallible>(hmac::Key::new(hmac::HMAC_SHA256, k)), |k| Ok(f(k))).unwrap_or_else(|e| match e {}) }
 fn with_aead_key<R>(key: &[u8], f: impl FnOnce(&LessSafeKey) -> Result<R, &'static str>) -> Result<R, &'static str> {
     if key.is_empty() { return Err("encryption key must not be empty"); }
-    KeyCache::with(&AEAD_KEY_CACHE, key, |raw| {
-        let mut ctx = digest::Context::new(&digest::SHA256); ctx.update(b"qed-aead-aes256gcm-v1:"); ctx.update(raw);
-        Ok(LessSafeKey::new(UnboundKey::new(&AES_256_GCM, ctx.finish().as_ref()).map_err(|_| "AEAD key init failed")?))
-    }, f)
+    KeyCache::with(&AEAD_KEY_CACHE, key, |raw| { let mut ctx = digest::Context::new(&digest::SHA256); ctx.update(b"qed-aead-aes256gcm-v1:"); ctx.update(raw); Ok(LessSafeKey::new(UnboundKey::new(&AES_256_GCM, ctx.finish().as_ref()).map_err(|_| "AEAD key init failed")?)) }, f)
 }
-fn aead_seal_into(key: &[u8], aad: &[u8], pt: &[u8], dst: &mut [MaybeUninit<u8>]) -> Result<usize, &'static str> {
+fn aead_seal_parts(key: &[u8], aad: &[u8], pt_buf: &mut [u8]) -> Result<([u8; NONCE_LEN], ring::aead::Tag), &'static str> {
     with_aead_key(key, |lsk| {
         let mut nonce = [0u8; NONCE_LEN]; SystemRandom::new().fill(&mut nonce).map_err(|_| "CSPRNG failure")?;
-        dst[..NONCE_LEN].write_copy_of_slice(&nonce);
-        let pt_buf = dst[NONCE_LEN..NONCE_LEN + pt.len()].write_copy_of_slice(pt);
         let tag = lsk.seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), pt_buf).map_err(|_| "AEAD encryption failed")?;
-        dst[NONCE_LEN + pt.len()..].write_copy_of_slice(tag.as_ref()); Ok(dst.len())
+        Ok((nonce, tag))
     })
 }
 fn aead_open_in_place(key: &[u8], aad: &[u8], nonce: [u8; NONCE_LEN], buf: &mut [u8]) -> Result<usize, &'static str> {
     with_aead_key(key, |lsk| Ok(lsk.open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad), buf).map_err(|_| "AEAD decryption failed")?.len()))
 }
 fn ec_p256_pair(pkcs8: &[u8], rng: &SystemRandom, err: &'static str) -> Result<EcdsaKeyPair, &'static str> { EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8, rng).map_err(|_| err) }
-fn parse_rsa_keypair(pem: &str) -> Option<RsaKeyPair> {
-    parse_pem_blocks(pem, "PRIVATE KEY").into_iter().next().and_then(|d| RsaKeyPair::from_pkcs8(&d).ok())
-        .or_else(|| parse_pem_blocks(pem, "RSA PRIVATE KEY").into_iter().next().and_then(|d| RsaKeyPair::from_der(&d).ok()))
-}
 fn verify_pub<A: VerificationAlgorithm>(alg: &'static A, key: &[u8], msg: &[u8], sig: &[u8]) -> bool { UnparsedPublicKey::new(alg, key).verify(msg, sig).is_ok() }
-fn der_write_tlv_hdr(out: &mut [u8], pos: &mut usize, tag: u8, len: usize) {
-    let h: &[u8] = if len < 0x80 { &[tag, len as u8] } else if len < 0x100 { &[tag, 0x81, len as u8] } else { &[tag, 0x82, (len >> 8) as u8, len as u8] };
-    out[*pos..*pos + h.len()].copy_from_slice(h); *pos += h.len();
-}
-fn encode_rsa_pub_der<'a>(n: &[u8], e: &[u8], buf: &'a mut [u8; RSA_DER_BUF_CAP]) -> Option<&'a [u8]> {
-    if n.is_empty() || e.is_empty() || n.len() > 1024 || e.len() > 64 { return None; }
-    let mut pos = 4;
-    for raw in [n, e] {
-        let trimmed = raw.iter().position(|&b| b != 0).map_or(&[0u8][..], |i| &raw[i..]);
-        let pad = trimmed[0] & 0x80 != 0;
-        der_write_tlv_hdr(buf, &mut pos, 0x02, trimmed.len() + usize::from(pad));
-        if pad { buf[pos] = 0; pos += 1; }
-        buf[pos..pos + trimmed.len()].copy_from_slice(trimmed); pos += trimmed.len();
-    }
-    let body_len = pos - 4;
-    let hdr_len = 2 + usize::from(body_len >= 0x80) + usize::from(body_len >= 0x100);
-    let mut start = 4 - hdr_len; der_write_tlv_hdr(buf, &mut start, 0x30, body_len);
-    Some(&buf[4 - hdr_len..pos])
-}
 
 ffi_export! {
-    qed_server_state_new(init: *mut LeanObj) => { lean_mark_mt(init); alloc_ext_io(&STATE_BOX_CLASS, state_box_foreach, StateBoxInner(RwLock::new(Some(LeanRef(init))))) };
-    qed_server_state_read(box_obj: *mut LeanObj, f: *mut LeanObj) => {
-        let snap = read_unpoison(&(*(qed_lean_get_ext(box_obj) as *const StateBoxInner)).0).as_ref().expect("StateBox empty").clone_ptr();
-        qed_lean_io_mk_ok(lean_apply_1(f, snap))
-    };
+    qed_server_state_new(init: *mut LeanObj) => { let r = LeanRef(init); r.mark_mt(); STATE_BOX_CLASS.alloc_io(state_box_foreach, StateBoxInner(RwLock::new(Some(r)))) };
+    qed_server_state_read(box_obj: *mut LeanObj, f: *mut LeanObj) => { let snap = read_unpoison(&ext_ref::<StateBoxInner>(box_obj).0).as_ref().expect("StateBox empty").clone_ptr(); mk_io_ok(val(f).apply1(snap)) };
     qed_server_state_modify(box_obj: *mut LeanObj, f: *mut LeanObj) => {
-        let mut g = write_unpoison(&(*(qed_lean_get_ext(box_obj) as *const StateBoxInner)).0);
-        let pair = LeanRef(lean_apply_1(f, g.take().expect("StateBox empty").into_raw()));
+        let mut g = write_unpoison(&ext_ref::<StateBoxInner>(box_obj).0);
+        let pair = LeanRef(val(f).apply1(g.take().expect("StateBox empty").into_raw()));
         let (new_st, ret_val) = (pair.borrow().field(0).clone_mt(), pair.borrow().field(1).clone_st());
-        *g = Some(new_st); qed_lean_io_mk_ok(ret_val.into_raw())
+        *g = Some(new_st); drop(g); mk_io_ok(ret_val.into_raw())
     };
-    qed_server_open_static_dir(path_obj: *mut LeanObj) => alloc_ext_io(&STATIC_DIR_CLASS, noop_foreach, StaticDirInner(
-        CString::new(str_slice(path_obj)).ok().map_or(-1, |cs| libc::open(cs.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC))
-    ));
+    qed_server_open_static_dir(path_obj: *mut LeanObj) => STATIC_DIR_CLASS.alloc_io(noop_foreach, OwnedFd(CString::new(val(path_obj).as_str()).ok().map_or(-1, |cs| open_cstr(&cs, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC))));
     qed_server_read_static_file(dir_obj: *mut LeanObj, rel_obj: *mut LeanObj, head_only: u8) => {
-        let dirfd = (*(qed_lean_get_ext(dir_obj) as *const StaticDirInner)).0;
-        let res = (|| -> Option<*mut LeanObj> {
-            let file = std::fs::File::from_raw_fd(open_beneath_nofollow(dirfd, str_slice(rel_obj))?);
-            let meta = file.metadata().ok().filter(|m| m.is_file() && m.len() <= MAX_STATIC_FILE_BYTES)?;
-            let mtime_ms = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0usize, |d| d.as_millis().min(usize::MAX as u128) as usize);
-            let (size, ba_obj) = if head_only != 0 { (meta.len() as usize, mk_ba(&[])) } else { read_static_ba(file, meta.len() as usize)? };
-            Some(qed_lean_mk_prod(qed_lean_usize_to_nat(size), qed_lean_mk_prod(qed_lean_usize_to_nat(mtime_ms), ba_obj)))
-        })();
-        qed_lean_io_mk_ok(mk_opt(res))
+        let dirfd = ext_ref::<OwnedFd>(dir_obj).0;
+        mk_io_ok(mk_opt((|| -> Option<*mut LeanObj> {
+            let fd = open_beneath_nofollow(dirfd, val(rel_obj).as_str())?; let (meta_len, mtime_ms) = stat_regular(fd.0)?;
+            let (size, ba_obj) = if head_only != 0 { (meta_len, mk_ba(&[])) } else { read_static_ba(fd.0, meta_len)? };
+            Some(mk_prod(usize_to_nat(size), mk_prod(usize_to_nat(mtime_ms), ba_obj)))
+        })()))
     };
-    qed_server_now_ms() => qed_lean_io_mk_ok(qed_lean_box_u64(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)));
-    qed_server_random_bytes(num_bytes: u32) => {
-        let n = (num_bytes as usize).min(65536);
-        match alloc_ba_with(n, |dst| {
-            let mut tmp = [0u8; 64];
-            if n <= 64 { SystemRandom::new().fill(&mut tmp[..n]).map_err(|_| ())?; dst.write_copy_of_slice(&tmp[..n]); }
-            else { let mut v = vec![0u8; n]; SystemRandom::new().fill(&mut v).map_err(|_| ())?; dst.write_copy_of_slice(&v); }
-            Ok(n)
-        }) { Ok(ba) => qed_lean_io_mk_ok(ba), Err(()) => qed_lean_io_mk_err(c"CSPRNG failure".as_ptr()) }
+    qed_server_now_ms() => mk_io_ok(box_u64(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)));
+    qed_server_sha256_pure(data_obj: *mut LeanObj) => mk_ba(digest::digest(&digest::SHA256, val(data_obj).as_bytes()).as_ref());
+    qed_server_hmac_sha256_pure(key_obj: *mut LeanObj, msg_obj: *mut LeanObj) => mk_ba(with_hmac_key(val(key_obj).as_bytes(), |k| hmac::sign(k, val(msg_obj).as_bytes())).as_ref());
+    qed_server_const_eq_pure(a_obj: *mut LeanObj, b_obj: *mut LeanObj) -> u8 => u8::from(ct_eq(val(a_obj).as_bytes(), val(b_obj).as_bytes()));
+    qed_server_pub_verify(alg: u8, key_obj: *mut LeanObj, msg_obj: *mut LeanObj, sig_obj: *mut LeanObj) => {
+        let (key, msg, sig) = (val(key_obj).as_bytes(), val(msg_obj).as_bytes(), val(sig_obj).as_bytes());
+        mk_io_bool(match alg { 0 => verify_pub(&RSA_PKCS1_2048_8192_SHA256, key, msg, sig), 1 => verify_pub(&ECDSA_P256_SHA256_FIXED, key, msg, sig), _ => false })
     };
-    qed_server_sha256_pure(data_obj: *mut LeanObj) => mk_ba(digest::digest(&digest::SHA256, ba_slice(data_obj)).as_ref());
-    qed_server_hmac_sha256_pure(key_obj: *mut LeanObj, msg_obj: *mut LeanObj) => mk_ba(with_hmac_key(ba_slice(key_obj), |k| hmac::sign(k, ba_slice(msg_obj))).as_ref());
-    qed_server_rsa_sha256_sign(pem_obj: *mut LeanObj, msg_obj: *mut LeanObj) => mk_io_except(
-        parse_rsa_keypair(str_slice(pem_obj)).ok_or("failed to parse RSA private key PEM").and_then(|kp| {
-            let mut sig = vec![0u8; kp.public().modulus_len()];
-            kp.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), ba_slice(msg_obj), &mut sig).map_err(|_| "RSA-SHA256 signing failed")?; Ok(sig)
-        }), |sig| mk_ba(&sig));
-    qed_server_rsa_sha256_verify(pem_obj: *mut LeanObj, msg_obj: *mut LeanObj, sig_obj: *mut LeanObj) =>
-        mk_io_bool(parse_rsa_keypair(str_slice(pem_obj)).is_some_and(|kp| verify_pub(&RSA_PKCS1_2048_8192_SHA256, kp.public_key().as_ref(), ba_slice(msg_obj), ba_slice(sig_obj))));
-    qed_server_pbkdf2_sha256(password_obj: *mut LeanObj, salt_obj: *mut LeanObj, iterations: u32) => {
-        let mut out = [0u8; 32];
-        pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, std::num::NonZeroU32::new(iterations.max(1)).unwrap(), ba_slice(salt_obj), ba_slice(password_obj), &mut out);
-        qed_lean_io_mk_ok(mk_ba(&out))
-    };
-    qed_server_rsa_jwk_verify(n_obj: *mut LeanObj, e_obj: *mut LeanObj, msg_obj: *mut LeanObj, sig_obj: *mut LeanObj) => {
-        let mut der_buf = [0u8; RSA_DER_BUF_CAP];
-        mk_io_bool(encode_rsa_pub_der(ba_slice(n_obj), ba_slice(e_obj), &mut der_buf).is_some_and(|der| verify_pub(&RSA_PKCS1_2048_8192_SHA256, der, ba_slice(msg_obj), ba_slice(sig_obj))))
-    };
-    qed_server_ec_p256_jwk_verify(x_obj: *mut LeanObj, y_obj: *mut LeanObj, msg_obj: *mut LeanObj, sig_obj: *mut LeanObj) => {
-        let (x, y) = (ba_slice(x_obj), ba_slice(y_obj));
-        mk_io_bool(x.len() == 32 && y.len() == 32 && { let mut raw = [0u8; 65]; raw[0] = 0x04; raw[1..33].copy_from_slice(x); raw[33..65].copy_from_slice(y); verify_pub(&ECDSA_P256_SHA256_FIXED, &raw, ba_slice(msg_obj), ba_slice(sig_obj)) })
+    qed_server_priv_sign(alg: u8, key_obj: *mut LeanObj, msg_obj: *mut LeanObj) => {
+        let (der, msg, rng) = (val(key_obj).as_bytes(), val(msg_obj).as_bytes(), SystemRandom::new());
+        mk_io_except(match alg {
+            0 | 1 => (if alg == 0 { RsaKeyPair::from_pkcs8(der) } else { RsaKeyPair::from_der(der) }).map_err(|_| "failed to parse RSA private key").and_then(|kp| {
+                let mut sig = vec![0u8; kp.public().modulus_len()]; kp.sign(&RSA_PKCS1_SHA256, &rng, msg, &mut sig).map_err(|_| "RSA-SHA256 signing failed")?; Ok(sig)
+            }),
+            2 => ec_p256_pair(der, &rng, "invalid P-256 PKCS#8 private key").and_then(|kp| kp.sign(&rng, msg).map(|s| s.as_ref().to_vec()).map_err(|_| "ES256 signing failed")),
+            _ => Err("unsupported signing algorithm"),
+        }, |sig| mk_ba(&sig))
     };
     qed_server_ec_p256_keygen() => mk_io_except((|| -> Result<_, &'static str> {
         let rng = SystemRandom::new();
         let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).map_err(|_| "P-256 keygen failed")?;
         let pb = ec_p256_pair(doc.as_ref(), &rng, "P-256 key parse failed")?.public_key().as_ref().to_vec();
         if pb.len() != 65 || pb[0] != 0x04 { return Err("unexpected P-256 public key format"); }
-        Ok(qed_lean_mk_prod(mk_ba(doc.as_ref()), qed_lean_mk_prod(mk_ba(&pb[1..33]), mk_ba(&pb[33..65]))))
+        Ok(mk_prod(mk_ba(doc.as_ref()), mk_prod(mk_ba(&pb[1..33]), mk_ba(&pb[33..65]))))
     })(), identity);
-    qed_server_ec_p256_sign(pkcs8_obj: *mut LeanObj, msg_obj: *mut LeanObj) => {
-        let rng = SystemRandom::new();
-        mk_io_except(ec_p256_pair(ba_slice(pkcs8_obj), &rng, "invalid P-256 PKCS#8 private key").and_then(|kp| kp.sign(&rng, ba_slice(msg_obj)).map_err(|_| "ES256 signing failed")), |sig| mk_ba(sig.as_ref()))
-    };
-    qed_server_aead_encrypt(key_obj: *mut LeanObj, aad_obj: *mut LeanObj, pt_obj: *mut LeanObj) => {
-        let (key, aad, pt) = (ba_slice(key_obj), ba_slice(aad_obj), ba_slice(pt_obj));
-        mk_io_except(pt.len().checked_add(NONCE_LEN + AES_256_GCM.tag_len()).ok_or("AEAD plaintext too large").and_then(|total| alloc_ba_with(total, |dst| aead_seal_into(key, aad, pt, dst))), identity)
-    };
-    qed_server_aead_decrypt(key_obj: *mut LeanObj, aad_obj: *mut LeanObj, ct_obj: *mut LeanObj) => {
-        let (key, aad, ct) = (ba_slice(key_obj), ba_slice(aad_obj), ba_slice(ct_obj));
-        mk_io_except(if ct.len() < NONCE_LEN + AES_256_GCM.tag_len() { Err("AEAD ciphertext too short") }
-            else { alloc_ba_with(ct.len() - NONCE_LEN, |dst| aead_open_in_place(key, aad, ct[..NONCE_LEN].try_into().unwrap(), dst.write_copy_of_slice(&ct[NONCE_LEN..]))) }, identity)
+    qed_server_aead_crypt(encrypt: u8, key_obj: *mut LeanObj, aad_obj: *mut LeanObj, data_obj: *mut LeanObj) => {
+        let (key, aad, data, min_ov) = (val(key_obj).as_bytes(), val(aad_obj).as_bytes(), val(data_obj).as_bytes(), NONCE_LEN + AES_256_GCM.tag_len());
+        mk_io_except(if encrypt != 0 {
+            data.len().checked_add(min_ov).ok_or("AEAD plaintext too large").and_then(|total| alloc_ba_with(total, |dst| {
+                let (n, t) = aead_seal_parts(key, aad, dst[NONCE_LEN..NONCE_LEN + data.len()].write_copy_of_slice(data))?;
+                dst[..NONCE_LEN].write_copy_of_slice(&n); dst[NONCE_LEN + data.len()..].write_copy_of_slice(t.as_ref()); Ok(dst.len())
+            }).map(|(ba, _)| ba))
+        } else if data.len() < min_ov { Err("AEAD ciphertext too short") } else {
+            alloc_ba_with(data.len() - NONCE_LEN, |dst| aead_open_in_place(key, aad, data[..NONCE_LEN].try_into().unwrap(), dst.write_copy_of_slice(&data[NONCE_LEN..]))).map(|(ba, _)| ba)
+        }, identity)
     };
 }
-
-#[no_mangle] pub unsafe extern "C" fn qed_server_const_eq_pure(a_obj: *mut LeanObj, b_obj: *mut LeanObj) -> u8 { u8::from(ct_eq(ba_slice(a_obj), ba_slice(b_obj))) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::TempDir;
+    use std::os::fd::AsRawFd;
 
     fn test_aead_seal(key: &[u8], aad: &[u8], pt: &[u8]) -> Result<Vec<u8>, &'static str> {
-        let mut out = vec![MaybeUninit::uninit(); NONCE_LEN + pt.len() + AES_256_GCM.tag_len()];
-        aead_seal_into(key, aad, pt, &mut out)?; Ok(out.into_iter().map(|b| unsafe { b.assume_init() }).collect())
+        let mut buf = pt.to_vec(); let (n, t) = aead_seal_parts(key, aad, &mut buf)?; Ok([&n[..], &buf, t.as_ref()].concat())
     }
     fn test_aead_open(key: &[u8], aad: &[u8], ct: &[u8]) -> Result<Vec<u8>, &'static str> {
         if ct.len() < NONCE_LEN + AES_256_GCM.tag_len() { return Err("AEAD ciphertext too short"); }
-        let mut buf = ct[NONCE_LEN..].to_vec();
-        let n = aead_open_in_place(key, aad, ct[..NONCE_LEN].try_into().unwrap(), &mut buf)?; buf.truncate(n); Ok(buf)
+        let mut buf = ct[NONCE_LEN..].to_vec(); let n = aead_open_in_place(key, aad, ct[..NONCE_LEN].try_into().unwrap(), &mut buf)?; buf.truncate(n); Ok(buf)
     }
 
     #[test]
-    fn encode_rsa_pub_der_edge_cases() {
-        let mut buf = [0u8; RSA_DER_BUF_CAP];
-        for (n, e) in [(&[][..], &[1u8][..]), (&[1], &[]), (&[1; 1025], &[1]), (&[1], &[1; 65])] { assert!(encode_rsa_pub_der(n, e, &mut buf).is_none()); }
-        for (n, e, pfx, len) in [
-            (&[0, 0, 0x80, 0x01][..], &[0, 0][..], &[0x30, 0x08, 0x02, 0x03, 0x00, 0x80, 0x01, 0x02, 0x01, 0x00][..], 10),
-            (&[0x80u8; 128][..], &[0x01, 0x00, 0x01][..], &[0x30, 0x81, 0x89, 0x02, 0x81, 0x81, 0x00][..], 140),
-            (&[0xFFu8; 1024][..], &[0xFFu8; 64][..], &[0x30, 0x82, 0x04, 0x48, 0x02, 0x82, 0x04, 0x01][..], 1100),
-        ] { let d = encode_rsa_pub_der(n, e, &mut buf).unwrap(); assert_eq!((&d[..pfx.len()], d.len()), (pfx, len)); }
+    fn static_open_beneath_blocks_escape_and_stats_regular() {
+        let tmp = TempDir::new("static");
+        std::fs::create_dir_all(tmp.0.join("sub")).unwrap(); std::fs::write(tmp.0.join("sub/ok.txt"), b"hello-static").unwrap();
+        let dir = std::fs::File::open(&tmp.0).unwrap();
+        assert_eq!(stat_regular(open_beneath_nofollow(dir.as_raw_fd(), "sub/ok.txt").unwrap().0).unwrap().0, 12);
+        for bad in ["", "/etc/passwd", "../ok.txt", "sub/../../etc/passwd", "sub"] { assert!(open_beneath_nofollow(dir.as_raw_fd(), bad).and_then(|f| stat_regular(f.0)).is_none(), "expected reject for `{bad}`"); }
     }
     #[test]
     fn shared_key_cache_mru_eviction_and_oversized() {

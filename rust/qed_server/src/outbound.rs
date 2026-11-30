@@ -2,11 +2,27 @@ use std::{cell::RefCell, collections::HashMap, io::{self, Read, Write}, net::{Ip
 use rustls::{client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier}, pki_types::{CertificateDer, ServerName, UnixTime}, ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme, StreamOwned};
 
 use crate::lean_ffi::*;
-use crate::{HandleTable, bind_loopback_nonblock, is_wouldblock, last_errno, lock_unpoison, rem_timeout_ms};
+use crate::{HandleTable, bind_loopback_nonblock, is_wouldblock, last_errno, lock_unpoison, poll_in, rem_timeout_ms};
 
 const POOL_TTL: Duration = Duration::from_secs(30);
 const READ_BUF_CAP: usize = 65536;
 const BAD_HANDLE: &str = "invalid outbound connection handle";
+
+fn parse_pem_certs(pem: &str) -> Vec<CertificateDer<'static>> {
+    let (mut blocks, mut rest) = (Vec::new(), pem);
+    while let Some((_, after)) = rest.split_once("-----BEGIN CERTIFICATE-----") {
+        let Some((body, tail)) = after.split_once("-----END CERTIFICATE-----") else { break };
+        let (mut out, mut buf, mut bits, mut ok) = (Vec::with_capacity(body.len() * 3 / 4), 0u32, 0u8, true);
+        for b in body.bytes() {
+            let v = match b { b'A'..=b'Z' => b - b'A', b'a'..=b'z' => b - b'a' + 26, b'0'..=b'9' => b - b'0' + 52, b'+' => 62, b'/' => 63, b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue, _ => { ok = false; break; } };
+            buf = (buf << 6) | (v as u32); bits += 6;
+            if bits >= 8 { bits -= 8; out.push((buf >> bits) as u8); }
+        }
+        if ok && !out.is_empty() { blocks.push(CertificateDer::from(out)); }
+        rest = tail;
+    }
+    blocks
+}
 
 #[derive(Debug)]
 struct NoVerify;
@@ -24,11 +40,10 @@ fn tls_config() -> Arc<ClientConfig> {
         Arc::new(if std::env::var("QED_INSECURE_SKIP_TLS_VERIFY").as_deref() == Ok("1") {
             b.dangerous().with_custom_certificate_verifier(Arc::new(NoVerify)).with_no_client_auth()
         } else {
-            let mut roots = RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let mut roots = RootCertStore::empty(); roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             if let Some(p) = ["QED_CA_CERT_FILE", "SSL_CERT_FILE"].into_iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty())) {
                 match std::fs::read_to_string(&p) {
-                    Ok(pem) => if let (0, ign) = roots.add_parsable_certificates(crate::parse_pem_blocks(&pem, "CERTIFICATE").into_iter().map(CertificateDer::from)) { eprintln!("warning: no valid CA certificates loaded from `{p}` (ignored: {ign})"); },
+                    Ok(pem) => if let (0, ign) = roots.add_parsable_certificates(parse_pem_certs(&pem)) { eprintln!("warning: no valid CA certificates loaded from `{p}` (ignored: {ign})"); },
                     Err(e) => eprintln!("warning: failed to read CA bundle `{p}`: {e}"),
                 }
             }
@@ -94,9 +109,7 @@ fn check_ssrf_lean(addrs: &[SocketAddr], is_blocked_fn: *mut LeanObj) -> Result<
     if addrs.is_empty() { return Err("SSRF blocked: empty DNS resolution".to_owned()); }
     for addr in addrs {
         let ba = match addr.ip() { IpAddr::V4(v4) => mk_ba(&v4.octets()), IpAddr::V6(v6) => mk_ba(&v6.octets()) };
-        if unsafe { qed_lean_inc(is_blocked_fn); let r = lean_apply_1(is_blocked_fn, ba); let b = qed_lean_unbox(r) != 0; qed_lean_dec(r); b } {
-            return Err("SSRF blocked: private/internal IP address".to_owned());
-        }
+        if val(is_blocked_fn).apply_bool(ba) { return Err("SSRF blocked: private/internal IP address".to_owned()); }
     }
     Ok(())
 }
@@ -106,7 +119,7 @@ fn with_active<T>(handle: u64, f: impl FnOnce(&mut OutStream) -> Result<T, Strin
 
 ffi_export! {
     qed_server_outbound_acquire(is_tls: u8, host_obj: *mut LeanObj, port: u16, ssrf_guard: u8, is_blocked_fn: *mut LeanObj) => {
-        let (want_tls, want_ssrf, host) = (is_tls != 0, ssrf_guard != 0, str_slice(host_obj));
+        let (want_tls, want_ssrf, host) = (is_tls != 0, ssrf_guard != 0, val(host_obj).as_str());
         let res: Result<(u64, usize), String> = (|| {
             let key: PoolKey = (want_tls, host.to_owned(), port, want_ssrf);
             while let Some(conn) = lock_unpoison(global_pool()).pop_entry(&key, Instant::now()) {
@@ -123,10 +136,9 @@ ffi_export! {
             let stream = if want_tls { wrap_tls(sock, host, "TLS")? } else { OutStream::Plain(sock) };
             Ok((insert_active(OutConn { key, peer_addr, stream }), 0))
         })();
-        mk_io_except(res, |(id, reused)| qed_lean_mk_prod(qed_lean_usize_to_nat(id as usize), qed_lean_usize_to_nat(reused)))
+        mk_io_except(res, |(id, reused)| mk_prod(usize_to_nat(id as usize), usize_to_nat(reused)))
     };
-    qed_server_outbound_write_all(handle: u64, data_obj: *mut LeanObj) =>
-        mk_io_except_unit(with_active(handle, |s| s.write_all(ba_slice(data_obj)).map_err(|e| format!("write failed: {e}"))));
+    qed_server_outbound_write_all(handle: u64, data_obj: *mut LeanObj) => mk_io_except_unit(with_active(handle, |s| s.write_all(val(data_obj).as_bytes()).map_err(|e| format!("write failed: {e}"))));
     qed_server_outbound_read_some(handle: u64, max_bytes: u32) => {
         let want = (max_bytes as usize).clamp(1, READ_BUF_CAP);
         READ_SCRATCH.with(|cell| {
@@ -136,13 +148,12 @@ ffi_export! {
     };
     qed_server_outbound_upgrade_tls(handle: u64, host_obj: *mut LeanObj) => mk_io_except_unit((|| -> Result<(), String> {
         let OutConn { mut key, peer_addr, stream } = remove_active(handle).ok_or_else(|| BAD_HANDLE.to_owned())?;
-        let stream = match stream { OutStream::Plain(sock) => { key.0 = true; wrap_tls(sock, str_slice(host_obj), "STARTTLS")? } tls => tls };
+        let stream = match stream { OutStream::Plain(sock) => { key.0 = true; wrap_tls(sock, val(host_obj).as_str(), "STARTTLS")? } tls => tls };
         ACTIVE_CONNS.insert_at(handle, Arc::new(Mutex::new(OutConn { key, peer_addr, stream }))); Ok(())
     })());
     qed_server_outbound_is_alive(handle: u64) => mk_io_bool(ACTIVE_CONNS.get(handle).is_some_and(|arc| socket_is_alive(lock_unpoison(&arc).stream.raw_fd())));
     qed_server_outbound_release(handle: u64, keep_alive: u8) => { if let Some(conn) = remove_active(handle) { if keep_alive != 0 { lock_unpoison(global_pool()).push(conn, Instant::now()); } } mk_io_unit() };
-    qed_server_free_port() => qed_lean_io_mk_ok(qed_lean_box(bind_loopback_nonblock(0).map_or(0, |(_, p)| p) as usize));
-    qed_server_tcp_listen(port: u16) => mk_io_except(bind_loopback_nonblock(port).map(|(l, p)| (LISTENERS.insert(Arc::new(l)), p)), |(id, p)| qed_lean_mk_prod(qed_lean_box_u64(id), qed_lean_box(p as usize)));
+    qed_server_tcp_listen(port: u16) => mk_io_except(bind_loopback_nonblock(port).map(|(l, p)| (LISTENERS.insert(Arc::new(l)), p)), |(id, p)| mk_prod(box_u64(id), qed_lean_box(p as usize)));
     qed_server_tcp_accept(listener_id: u64, timeout_ms: u32) => {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         mk_io_except(loop {
@@ -151,11 +162,11 @@ ffi_export! {
                 Ok((sock, peer)) => { let _ = sock.set_nonblocking(false); configure_sock(&sock); break Ok(insert_active(OutConn { key: (false, peer.ip().to_string(), peer.port(), false), peer_addr: peer, stream: OutStream::Plain(sock) })); }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let Some(rem) = rem_timeout_ms(deadline, 1) else { break Err("timeout".to_owned()) };
-                    if crate::poll_in(l.as_raw_fd(), rem) < 0 && last_errno() != libc::EINTR { break Err(format!("tcp accept failed: {}", io::Error::last_os_error())); }
+                    if poll_in(l.as_raw_fd(), rem) < 0 && last_errno() != libc::EINTR { break Err(format!("tcp accept failed: {}", io::Error::last_os_error())); }
                 }
                 Err(e) => break Err(format!("tcp accept failed: {e}")),
             }
-        }, |id| qed_lean_box_u64(id))
+        }, box_u64)
     };
     qed_server_tcp_close_listener(listener_id: u64) => { LISTENERS.remove(listener_id); mk_io_unit() };
 }

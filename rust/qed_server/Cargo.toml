@@ -18,14 +18,30 @@ cc = "1"
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 8
+codegen-units = 4
 panic = "abort"
 debug = 0
 
 [profile.release.package."*"]
-opt-level = "s"
-codegen-units = 16
+opt-level = "z"
+codegen-units = 1
 debug = 0
+
+[profile.release.package.cc]
+opt-level = 0
+codegen-units = 16
+
+[profile.release.package.shlex]
+opt-level = 0
+codegen-units = 16
+
+[profile.release.package.find-msvc-tools]
+opt-level = 0
+codegen-units = 16
+
+[profile.release.package.rustls]
+codegen-units = 2
 
 [profile.release.package.ring]
 opt-level = 3
+codegen-units = 1

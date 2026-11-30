@@ -1,52 +1,23 @@
 #include <lean/lean.h>
-#include <pthread.h>
 #include <string.h>
 
-static pthread_once_t qed_empty_once = PTHREAD_ONCE_INIT;
-static lean_object *qed_empty[2]; /* 0 = ByteArray, 1 = String */
-
-static void qed_init_empty(void) {
-    lean_object *ba = lean_alloc_sarray(1, 0, 0), *s = lean_mk_string("");
-    lean_mark_persistent(ba); lean_mark_persistent(s);
-    __atomic_store_n(&qed_empty[0], ba, __ATOMIC_RELEASE);
-    __atomic_store_n(&qed_empty[1], s, __ATOMIC_RELEASE);
+lean_object *qed_lean_mk_ctor(unsigned tag, lean_object *a, lean_object *b) {
+    lean_object *o = lean_alloc_ctor(tag, b ? 2 : 1, 0);
+    lean_ctor_set(o, 0, a); if (b) lean_ctor_set(o, 1, b); return o;
 }
-static inline lean_object *qed_get_empty(int idx) {
-    lean_object *o = __atomic_load_n(&qed_empty[idx], __ATOMIC_ACQUIRE);
-    if (__builtin_expect(o != NULL, 1)) return o;
-    pthread_once(&qed_empty_once, qed_init_empty);
-    return __atomic_load_n(&qed_empty[idx], __ATOMIC_ACQUIRE);
-}
-
-lean_object *qed_lean_io_mk_ok(lean_object *v) { return lean_io_result_mk_ok(v); }
-lean_object *qed_lean_io_mk_err(const char *msg) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg))); }
-lean_object *qed_lean_io_ok_val(lean_object *r) { return lean_io_result_is_ok(r) ? lean_io_result_get_value(r) : NULL; }
-lean_object *qed_lean_mk_ctor_1(unsigned tag, lean_object *a) { lean_object *o = lean_alloc_ctor(tag, 1, 0); lean_ctor_set(o, 0, a); return o; }
-lean_object *qed_lean_mk_prod(lean_object *a, lean_object *b) { lean_object *o = lean_alloc_ctor(0, 2, 0); lean_ctor_set(o, 0, a); lean_ctor_set(o, 1, b); return o; }
 lean_object *qed_lean_mk_ba(const uint8_t *data, size_t len) {
-    if (len == 0) return qed_get_empty(0);
-    lean_object *ba = lean_alloc_sarray(1, len, len);
-    if (data) memcpy(lean_sarray_cptr(ba), data, len);
+    lean_object *ba = lean_alloc_sarray(1, data ? len : 0, len);
+    if (data && len) memcpy(lean_sarray_cptr(ba), data, len);
     return ba;
 }
-lean_object *qed_lean_alloc_ba_uninit(size_t cap) { return lean_alloc_sarray(1, 0, cap); }
 uint8_t *qed_lean_ba_slice(lean_object *ba, size_t *len) { *len = lean_sarray_size(ba); return lean_sarray_cptr(ba); }
 void qed_lean_ba_set_size(lean_object *ba, size_t sz) { lean_sarray_set_size(ba, sz); }
-/* Caller (`mk_str(&str)` in Rust) guarantees valid UTF-8. Fast-path unchecked when NUL-free. */
-lean_object *qed_lean_mk_str_bytes(const uint8_t *data, size_t len) {
-    if (len == 0) return qed_get_empty(1);
-    return memchr(data, 0, len) == NULL ? lean_mk_string_from_bytes_unchecked((const char *)data, len)
-                                        : lean_mk_string_from_bytes((const char *)data, len);
-}
 const uint8_t *qed_lean_str_slice(lean_object *s, size_t *len) { size_t n = lean_string_size(s); *len = n ? n - 1 : 0; return (const uint8_t *)lean_string_cstr(s); }
 lean_object *qed_lean_array_with_cap(size_t cap) { return lean_alloc_array(0, cap); }
 size_t qed_lean_array_size(lean_object *a) { return lean_array_size(a); }
 lean_object *qed_lean_array_get_core(lean_object *a, size_t i) { return lean_array_get_core(a, i); }
 lean_object *qed_lean_ctor_get(lean_object *o, unsigned i) { return lean_ctor_get(o, i); }
 unsigned qed_lean_obj_tag(lean_object *o) { return lean_obj_tag(o); }
-lean_object *qed_lean_usize_to_nat(size_t n) { return lean_usize_to_nat(n); }
-size_t qed_lean_usize_of_nat(lean_object *o) { return lean_usize_of_nat(o); }
-lean_object *qed_lean_box_u32(uint32_t n) { return lean_box_uint32(n); }
 lean_object *qed_lean_box_u64(uint64_t n) { return lean_box_uint64(n); }
 void qed_lean_inc(lean_object *o) { lean_inc(o); }
 void qed_lean_dec(lean_object *o) { lean_dec(o); }

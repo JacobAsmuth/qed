@@ -1,28 +1,27 @@
-use std::{collections::HashMap, net::TcpListener, sync::{atomic::{AtomicU64, Ordering}, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard}, time::Instant};
+use std::{collections::HashMap, ffi::CStr, mem::MaybeUninit, net::TcpListener, sync::{atomic::{AtomicU64, Ordering}, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard}, time::Instant};
 
 mod crypto; mod gzip; mod lean_ffi; mod outbound; mod server; mod watch;
 
 pub(crate) fn last_errno() -> i32 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) }
 pub(crate) fn is_wouldblock(e: i32) -> bool { e == libc::EAGAIN || e == libc::EWOULDBLOCK }
 pub(crate) fn close_fd(fd: libc::c_int) { if fd >= 0 { unsafe { libc::close(fd) }; } }
+pub(crate) fn open_cstr(path: &CStr, flags: libc::c_int) -> libc::c_int { unsafe { libc::open(path.as_ptr(), flags) } }
+pub(crate) fn read_fd_uninit(fd: libc::c_int, dst: &mut [MaybeUninit<u8>]) -> isize { unsafe { libc::read(fd, dst.as_mut_ptr() as *mut _, dst.len()) } }
+pub(crate) fn read_fd(fd: libc::c_int, dst: &mut [u8]) -> isize { unsafe { libc::read(fd, dst.as_mut_ptr() as *mut _, dst.len()) } }
+pub(crate) fn available_cpus() -> usize { let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }; if n > 0 { n as usize } else { 2 } }
 #[inline] pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 #[inline] pub(crate) fn read_unpoison<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> { rw.read().unwrap_or_else(|e| e.into_inner()) }
 #[inline] pub(crate) fn write_unpoison<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> { rw.write().unwrap_or_else(|e| e.into_inner()) }
 #[inline] pub(crate) fn wait_unpoison<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> { cv.wait(g).unwrap_or_else(|e| e.into_inner()) }
-
-pub(crate) fn set_sockopt(fd: libc::c_int, level: libc::c_int, name: libc::c_int, val: libc::c_int) {
-    unsafe { let _ = libc::setsockopt(fd, level, name, &val as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _); }
-}
+pub(crate) fn set_sockopt(fd: libc::c_int, level: libc::c_int, name: libc::c_int, val: libc::c_int) { unsafe { let _ = libc::setsockopt(fd, level, name, &val as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _); } }
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn set_nonblocking(fd: libc::c_int) {
-    unsafe { let f = libc::fcntl(fd, libc::F_GETFL, 0); if f >= 0 { let _ = libc::fcntl(fd, libc::F_SETFL, f | libc::O_NONBLOCK); } }
-}
-pub(crate) fn poll_in(fd: libc::c_int, timeout_ms: libc::c_int) -> libc::c_int {
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 }; unsafe { libc::poll(&mut pfd, 1, timeout_ms) }
-}
-pub(crate) fn rem_timeout_ms(deadline: Instant, min_ms: u128) -> Option<i32> {
-    deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(|d| d.as_millis().clamp(min_ms, i32::MAX as u128) as i32)
-}
+pub(crate) fn set_nonblocking(fd: libc::c_int) { unsafe { let f = libc::fcntl(fd, libc::F_GETFL, 0); if f >= 0 { let _ = libc::fcntl(fd, libc::F_SETFL, f | libc::O_NONBLOCK); } } }
+#[cfg(target_os = "macos")] pub(crate) const ZERO_KEV: libc::kevent = libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+#[cfg(target_os = "macos")] pub(crate) fn kqueue_new() -> libc::c_int { unsafe { libc::kqueue() } }
+#[cfg(target_os = "macos")] pub(crate) fn kevent_call(kq: libc::c_int, ch: &[libc::kevent], ev: &mut [libc::kevent], ts: Option<&libc::timespec>) -> libc::c_int { unsafe { libc::kevent(kq, ch.as_ptr(), ch.len() as _, ev.as_mut_ptr(), ev.len() as _, ts.map_or(std::ptr::null(), |t| t as *const _)) } }
+pub(crate) fn poll_fds(pfds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> libc::c_int { unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) } }
+pub(crate) fn poll_in(fd: libc::c_int, timeout_ms: libc::c_int) -> libc::c_int { poll_fds(&mut [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }], timeout_ms) }
+pub(crate) fn rem_timeout_ms(deadline: Instant, min_ms: u128) -> Option<i32> { deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(|d| d.as_millis().clamp(min_ms, i32::MAX as u128) as i32) }
 pub(crate) fn bind_loopback_nonblock(port: u16) -> Result<(TcpListener, u16), String> {
     let l = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("failed to bind 127.0.0.1:{port}: {e}"))?;
     let p = l.local_addr().map_err(|e| format!("failed to query local TCP address: {e}"))?.port();
@@ -43,8 +42,8 @@ impl WakeFd {
     pub(crate) fn wake(&self) { if self.1 >= 0 { let _ = unsafe { libc::write(self.1, &1u64 as *const u64 as *const _, 8) }; } }
     pub(crate) fn drain(&self) {
         if self.0 < 0 { return; }
-        #[cfg(target_os = "linux")] { let mut v = 0u64; let _ = unsafe { libc::read(self.0, &mut v as *mut u64 as *mut _, 8) }; }
-        #[cfg(not(target_os = "linux"))] { let mut b = [0u8; 64]; while unsafe { libc::read(self.0, b.as_mut_ptr() as *mut _, 64) } > 0 {} }
+        #[cfg(target_os = "linux")] { let mut b = [0u8; 8]; let _ = read_fd(self.0, &mut b); }
+        #[cfg(not(target_os = "linux"))] { let mut b = [0u8; 64]; while read_fd(self.0, &mut b) > 0 {} }
     }
 }
 impl Drop for WakeFd { fn drop(&mut self) { close_fd(self.0); if self.1 != self.0 { close_fd(self.1); } } }
@@ -58,22 +57,6 @@ impl<T> HandleTable<T> {
     pub(crate) fn remove(&self, id: u64) -> Option<T> { write_unpoison(self.shard(id)).remove(&id) }
 }
 impl<T: Clone> HandleTable<T> { pub(crate) fn get(&self, id: u64) -> Option<T> { read_unpoison(self.shard(id)).get(&id).cloned() } }
-
-pub(crate) fn parse_pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
-    let (begin, end, mut blocks, mut rest) = (format!("-----BEGIN {label}-----"), format!("-----END {label}-----"), Vec::new(), pem);
-    while let Some((_, after)) = rest.split_once(&begin) {
-        let Some((body, tail)) = after.split_once(&end) else { break };
-        let (mut out, mut buf, mut bits, mut ok) = (Vec::with_capacity(body.len() * 3 / 4), 0u32, 0u8, true);
-        for b in body.bytes() {
-            let v = match b { b'A'..=b'Z' => b - b'A', b'a'..=b'z' => b - b'a' + 26, b'0'..=b'9' => b - b'0' + 52, b'+' => 62, b'/' => 63, b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue, _ => { ok = false; break; } };
-            buf = (buf << 6) | (v as u32); bits += 6;
-            if bits >= 8 { bits -= 8; out.push((buf >> bits) as u8); }
-        }
-        if ok && !out.is_empty() { blocks.push(out); }
-        rest = tail;
-    }
-    blocks
-}
 
 #[cfg(test)]
 pub(crate) mod tests {

@@ -1,5 +1,7 @@
 import Cli.Common
 import Cli.Watch
+import Std.Data.HashMap
+import Std.Data.HashSet
 import Qed.Deploy
 import Qed.Server.Native
 open System (FilePath)
@@ -129,16 +131,326 @@ private def serverLocalAndTargets (mod : String) : IO (Array String × Array Str
   let (rtMods, metaMods) ← collectLocalModulesLoop true mod [mod] #[] #[]
   return (rtMods, metaMods, (rtMods.map (s!"+{·}:c.o")) ++ #["qed/QedServer:static", "qed/QedRuntime:static", "qed/libqed_server"])
 
-private def findMetaInitSyms (rtMods metaMods : Array String) : IO (Array String) := do
-  if metaMods.isEmpty then return #[]
-  let suffixes := metaMods.map fun m => "_" ++ (m.replace "_" "__" |>.replace "." "_") ++ "(uint8_t builtin);"
-  rtMods.foldlM (init := #[]) fun acc rm => do
-    let cPath : FilePath := ".lake" / "build" / "ir" / ((rm.replace "." "/") ++ ".c")
-    if !(← cPath.pathExists) then return acc
-    return ((← IO.FS.readFile cPath).splitOn "\n").foldl (init := acc) fun a line =>
-      if line.startsWith "lean_object* initialize_" && suffixes.any (line.endsWith ·) then
-        let sym := ((line.drop 13).toString.splitOn "(").headD ""; if !sym.isEmpty && !a.contains sym then a.push sym else a
-      else a
+private def readUInt (be : Bool) (w : Nat) (b : ByteArray) (o : Nat) : Nat :=
+  w.fold (init := 0) fun k _ acc =>
+    if be then (acc <<< 8) ||| (b.get! (o + k)).toNat
+    else acc ||| ((b.get! (o + k)).toNat <<< (8 * k))
+private def asciiSlice (b : ByteArray) (s e : Nat) : String := (String.fromUTF8? (b.extract s e)).getD ""
+
+private partial def readExactBytesLoop (h : IO.FS.Handle) (want : Nat) (acc : ByteArray) : IO ByteArray := do
+  if acc.size >= want then return acc
+  let chunk ← h.read (want - acc.size).toUSize
+  if chunk.size == 0 then return acc else readExactBytesLoop h want (acc ++ chunk)
+
+private partial def scanZeroByte (b : ByteArray) (stop i : Nat) : Nat :=
+  if i < stop && b.get! i != 0 then scanZeroByte b stop (i + 1) else i
+
+private partial def parseNullStringsLoop (b : ByteArray) (stop : Nat) (stripUnder : Bool) (i : Nat) (acc : Std.HashSet String) : Std.HashSet String :=
+  if i >= stop then acc
+  else
+    let j := scanZeroByte b stop i
+    let acc' := if j > i then
+        let s := asciiSlice b i j
+        acc.insert (if stripUnder && s.startsWith "_" then (s.drop 1).toString else s)
+      else acc
+    parseNullStringsLoop b stop stripUnder (j + 1) acc'
+
+private def parseArSymtab? (hdr body : ByteArray) (acc : Std.HashSet String) : Option (Std.HashSet String) := do
+  let rawName := (asciiSlice hdr 8 24).cliTrim
+  let (name, off) := if rawName.startsWith "#1/" then
+      let extLen := (rawName.drop 3).toString.cliTrim.toNat?.getD 0
+      if extLen > body.size then ("", 0) else ((asciiSlice body 0 extLen).replace "\x00" "" |>.cliTrim, extLen)
+    else (rawName, 0)
+  let parseGnu (w : Nat) :=
+    if off + w > body.size then none else
+      let strOff := off + w + w * readUInt true w body off
+      if strOff > body.size then none else some (parseNullStringsLoop body body.size false strOff acc)
+  let parseBsd (w : Nat) :=
+    if off + w > body.size then none else
+      let strLenOff := off + w + readUInt false w body off
+      if strLenOff + w > body.size then none else
+        some (parseNullStringsLoop body (min body.size (strLenOff + w + readUInt false w body strLenOff)) true (strLenOff + w) acc)
+  if name == "/" then parseGnu 4
+  else if name == "/SYM64/" then parseGnu 8
+  else if name == "__.SYMDEF" || name == "__.SYMDEF SORTED" then parseBsd 4
+  else if name == "__.SYMDEF_64" || name == "__.SYMDEF_64 SORTED" then parseBsd 8
+  else none
+
+private def readOneArchiveSyms (path : FilePath) (acc : Std.HashSet String) : IO (Std.HashSet String) := do
+  if !(← path.pathExists) then return acc
+  let parsed? : Option (Std.HashSet String) ← try
+      let h ← IO.FS.Handle.mk path .read
+      let hdr ← readExactBytesLoop h 68 ByteArray.empty
+      if hdr.size < 68 || asciiSlice hdr 0 8 != "!<arch>\n" || asciiSlice hdr 66 68 != "`\n" then pure none
+      else match (asciiSlice hdr 56 66).cliTrim.toNat? with
+        | none => pure none
+        | some sz =>
+            let body ← readExactBytesLoop h sz ByteArray.empty
+            pure (if body.size < sz then none else parseArSymtab? hdr body acc)
+    catch _ => pure none
+  if let some s := parsed? then return s
+  let (code, out) ← shOut "nm" #["-g", "--defined-only", path.toString]
+  if code != 0 then return acc
+  return (out.splitOn "\n").foldl (init := acc) fun s line =>
+    match (line.splitOn " ").filter (!·.isEmpty) with
+    | [_, _, sym] => s.insert (if System.Platform.isOSX && sym.startsWith "_" then (sym.drop 1).toString else sym)
+    | _ => s
+
+initialize archiveSymsCache : IO.Ref (Option (Array (String × Int × UInt64) × Std.HashSet String)) ← IO.mkRef none
+
+@[noinline] def readArchiveDefinedSyms (paths : Array FilePath) : IO (Std.HashSet String) := do
+  let stamps ← paths.mapM fun p => do let (mt, sz) := (← fileStamp p).getD (0, 0); return (p.toString, mt, sz)
+  if let some (prev, syms) ← archiveSymsCache.get then if prev == stamps then return syms
+  let syms ← paths.foldlM (init := {}) fun acc p => readOneArchiveSyms p acc
+  archiveSymsCache.set (some (stamps, syms)); return syms
+
+private def isCIdStart (b : UInt8) : Bool := (65 ≤ b && b ≤ 90) || (97 ≤ b && b ≤ 122) || b == 95
+private def isCIdCont (b : UInt8) : Bool := isCIdStart b || (48 ≤ b && b ≤ 57)
+
+private partial def skipCStrLit (b : ByteArray) (n i : Nat) (esc : Bool := false) : Nat :=
+  if i >= n then n
+  else
+    let c := b.get! i
+    if esc then skipCStrLit b n (i + 1) false
+    else if c == 92 then skipCStrLit b n (i + 1) true
+    else if c == 34 then i + 1
+    else skipCStrLit b n (i + 1) false
+
+private partial def braceDeltaLoop (b : ByteArray) (n i : Nat) (d : Int) : Int :=
+  if i >= n then d
+  else
+    let c := b.get! i
+    if c == 34 then braceDeltaLoop b n (skipCStrLit b n (i + 1)) d
+    else braceDeltaLoop b n (i + 1) (if c == 123 then d + 1 else if c == 125 then d - 1 else d)
+
+private def braceDelta (line : String) : Int := let b := line.toUTF8; braceDeltaLoop b b.size 0 0
+
+private partial def findFirstDelim (b : ByteArray) (n i : Nat) : Option Nat :=
+  if i >= n then none
+  else
+    let c := b.get! i
+    if c == 34 then findFirstDelim b n (skipCStrLit b n (i + 1))
+    else if c == 40 || c == 61 || c == 59 then some i
+    else findFirstDelim b n (i + 1)
+
+private partial def skipBackWs (b : ByteArray) (i : Nat) : Nat :=
+  if i > 0 && (b.get! (i - 1) == 32 || b.get! (i - 1) == 9) then skipBackWs b (i - 1) else i
+private partial def scanBackCId (b : ByteArray) (i : Nat) : Nat :=
+  if i > 0 && isCIdCont (b.get! (i - 1)) then scanBackCId b (i - 1) else i
+private partial def scanCIdEnd (b : ByteArray) (n i : Nat) : Nat :=
+  if i < n && isCIdCont (b.get! i) then scanCIdEnd b n (i + 1) else i
+
+private def declSymName? (line : String) : Option String :=
+  let b := line.toUTF8
+  match findFirstDelim b b.size 0 with
+  | none => none
+  | some k => let e := skipBackWs b k; let s := scanBackCId b e; if s < e && isCIdStart (b.get! s) then some (asciiSlice b s e) else none
+
+private partial def collectCIdentsLoop (b : ByteArray) (n i : Nat) (acc : Array String) : Array String :=
+  if i >= n then acc
+  else
+    let c := b.get! i
+    if c == 34 then collectCIdentsLoop b n (skipCStrLit b n (i + 1)) acc
+    else if isCIdStart c then let j := scanCIdEnd b n (i + 1); collectCIdentsLoop b n j (acc.push (asciiSlice b i j))
+    else collectCIdentsLoop b n (i + 1) acc
+
+private def collectCIdents (code : String) : Array String := let b := code.toUTF8; collectCIdentsLoop b b.size 0 #[]
+private partial def skipBraceBlock (lines : Array String) (i : Nat) (depth : Int) : Nat :=
+  if i >= lines.size || depth <= 0 then i else skipBraceBlock lines (i + 1) (depth + braceDelta lines[i]!)
+private def isSkippableCTop (t : String) : Bool :=
+  t.isEmpty || t.startsWith "//" || t.startsWith "#" || t.startsWith "}" || t.startsWith "extern \"C\""
+private def isInitDeclLine (l : String) : Bool :=
+  l.startsWith "lean_object* initialize_" || l.startsWith "lean_object* runtime_initialize_" ||
+  l.startsWith "lean_object* meta_initialize_" || l.startsWith "void lean_initialize"
+private def modCPath (m : String) : FilePath := ".lake" / "build" / "ir" / ((m.replace "." "/") ++ ".c")
+private def isUnlinkedCandidateSym (hasMeta : Bool) (s : String) : Bool := s.startsWith "lp_qed_" || (hasMeta && s.startsWith "lp_")
+
+private partial def scanCSymsLoop (lines : Array String) (i : Nat)
+    (extNonInit extInit localExp : Std.HashSet String) : Std.HashSet String × Std.HashSet String × Std.HashSet String :=
+  if i >= lines.size then (extNonInit, extInit, localExp)
+  else
+    let l := lines[i]!; let t := l.cliTrim
+    if isSkippableCTop t then scanCSymsLoop lines (i + 1) extNonInit extInit localExp
+    else if (l.startsWith "LEAN_EXPORT " || l.startsWith "static ") && t.endsWith "{" then
+      let localExp' := if l.startsWith "LEAN_EXPORT " then (declSymName? l).elim localExp localExp.insert else localExp
+      scanCSymsLoop lines (skipBraceBlock lines (i + 1) (braceDelta l)) extNonInit extInit localExp'
+    else if l.startsWith "LEAN_EXPORT " then
+      scanCSymsLoop lines (i + 1) extNonInit extInit ((declSymName? l).elim localExp localExp.insert)
+    else if l.startsWith "static " then scanCSymsLoop lines (i + 1) extNonInit extInit localExp
+    else if l.startsWith "lean_object* initialize_" && t.endsWith "(uint8_t builtin);" then
+      let sym := ((l.drop 13).toString.splitOn "(").headD ""
+      scanCSymsLoop lines (i + 1) extNonInit (if sym.isEmpty then extInit else extInit.insert sym) localExp
+    else if t.endsWith ";" && !isInitDeclLine l then
+      scanCSymsLoop lines (i + 1) ((declSymName? l).elim extNonInit extNonInit.insert) extInit localExp
+    else scanCSymsLoop lines (i + 1) extNonInit extInit localExp
+
+private def scanExternalCSyms (cPaths : Array FilePath) : IO (Std.HashSet String × Std.HashSet String × Std.HashSet String) :=
+  cPaths.foldlM (init := ({}, {}, {})) fun (en, ei, le) p => do
+    if !(← p.pathExists) then return (en, ei, le)
+    return scanCSymsLoop ((← IO.FS.readFile p).splitOn "\n").toArray 0 en ei le
+
+private structure CFileIndex where
+  extDecls   : Std.HashMap String String := {}
+  localDecls : Std.HashMap String (Array (Nat × String)) := {}
+  localDefs  : Std.HashMap String (Nat × String) := {}
+  initStmts  : Std.HashMap String (Array String) := {}
+
+private def CFileIndex.defines (idx : CFileIndex) (sym : String) : Bool := idx.localDecls.contains sym || idx.localDefs.contains sym
+
+private partial def parseInitBodyLoop (bl : Array String) (j : Nat) (acc : Std.HashMap String (Array String)) : Std.HashMap String (Array String) :=
+  if j >= bl.size then acc
+  else
+    let t := bl[j]!.cliTrim
+    match t.splitOn " = _init_" with
+    | [lhs, rhs] =>
+        let sym := lhs.cliTrim
+        if !sym.isEmpty && rhs == sym ++ "();" then
+          let hasPersist := j + 1 < bl.size && bl[j + 1]!.cliTrim == s!"lean_mark_persistent({sym});"
+          let stmts := if hasPersist then #[s!"  {t}", s!"  {bl[j + 1]!.cliTrim}"] else #[s!"  {t}"]
+          parseInitBodyLoop bl (if hasPersist then j + 2 else j + 1) (acc.insert sym stmts)
+        else parseInitBodyLoop bl (j + 1) acc
+    | _ => parseInitBodyLoop bl (j + 1) acc
+
+private partial def indexCFileLoop (lines : Array String) (i : Nat) (idx : CFileIndex) : CFileIndex :=
+  if i >= lines.size then idx
+  else
+    let l := lines[i]!; let t := l.cliTrim
+    if isSkippableCTop t then indexCFileLoop lines (i + 1) idx
+    else if (l.startsWith "LEAN_EXPORT " || l.startsWith "static ") && t.endsWith "{" then
+      let endIdx := skipBraceBlock lines (i + 1) (braceDelta l)
+      let bodyLines := lines.extract i endIdx
+      let idx' := match declSymName? l with
+        | none => idx
+        | some sym =>
+            if sym.startsWith "initialize_" then { idx with initStmts := parseInitBodyLoop bodyLines 0 idx.initStmts }
+            else { idx with localDefs := idx.localDefs.insert sym (i, "\n".intercalate bodyLines.toList ++ "\n") }
+      indexCFileLoop lines endIdx idx'
+    else if (l.startsWith "LEAN_EXPORT " || l.startsWith "static ") && t.endsWith ";" then
+      let idx' := match declSymName? l with
+        | some sym => { idx with localDecls := idx.localDecls.insert sym ((idx.localDecls.getD sym #[]).push (i, l ++ "\n")) }
+        | none => idx
+      indexCFileLoop lines (i + 1) idx'
+    else if t.endsWith ";" && !isInitDeclLine l then
+      let idx' := match declSymName? l with | some sym => { idx with extDecls := idx.extDecls.insert sym (l ++ "\n") } | none => idx
+      indexCFileLoop lines (i + 1) idx'
+    else indexCFileLoop lines (i + 1) idx
+
+private def indexCFile (src : String) : CFileIndex := indexCFileLoop (src.splitOn "\n").toArray 0 {}
+private def pushUniqPath (arr : Array FilePath) (p : FilePath) : Array FilePath := if arr.contains p then arr else arr.push p
+private def isUpperStart (s : String) : Bool := let b := s.toUTF8; b.size > 0 && 65 ≤ b.get! 0 && b.get! 0 ≤ 90
+
+private def hintPathsForSym (sym : String) (qedIrDir : FilePath) : IO (Array FilePath) := do
+  let mut out : Array FilePath := #[]
+  if sym.contains "__private_" then
+    for part in (sym.splitOn "__private_").drop 1 do
+      let modRaw := (part.splitOn "_0__").headD ""
+      if modRaw.startsWith "Qed_" then
+        let p := qedIrDir / ((modRaw.replace "_" "/") ++ ".c")
+        if ← p.pathExists then out := pushUniqPath out p
+  let tail := (sym.splitOn "___at___00").getLastD sym
+  let cleaned := match tail.splitOn "_0__" with | _ :: rest :: _ => rest | _ => tail
+  let segs := (cleaned.splitOn "_").takeWhile isUpperStart
+  if segs.head? == some "Qed" then
+    for k in (List.range segs.length).reverse do
+      let rel := "/".intercalate (segs.take (k + 1))
+      let fPath := qedIrDir / (rel ++ ".c"); if ← fPath.pathExists then out := pushUniqPath out fPath
+      let dPath := qedIrDir / rel
+      if ← andB (← dPath.pathExists) (try dPath.isDir catch _ => pure false) then
+        for e in (← dPath.readDir) do if e.path.extension == some "c" then out := pushUniqPath out e.path
+  return out
+
+private def qedInitBuiltinDecls : Array String := #[
+  "lean_initialize_runtime_module", "initialize_Init", "lean_initialize", "initialize_cadical",
+  "initialize_libuv", "lean_setup_args", "lean_libuv_version", "initialize_qed_Qed", "runtime_initialize_Init"]
+
+private structure ShimCtx where
+  (rtSyms localDefs : Std.HashSet String) (qedIrDir : FilePath) (metaModCFiles allQedCFiles : Array FilePath)
+
+private def findDefFile (ctx : ShimCtx) (sym : String) (hintFile? : Option FilePath) (parsed : Std.HashMap String CFileIndex) :
+    IO (Option (FilePath × CFileIndex) × Std.HashMap String CFileIndex) := do
+  let mut cur := parsed
+  if let some hf := hintFile? then
+    let key := hf.toString
+    let idx ← match cur.get? key with
+      | some i => pure i
+      | none => let i := indexCFile (← IO.FS.readFile hf); cur := cur.insert key i; pure i
+    if idx.defines sym then return (some (hf, idx), cur)
+  let candidates ← if sym.startsWith "lp_qed_" || sym.startsWith "_init_lp_qed_" then
+      (· ++ ctx.allQedCFiles) <$> hintPathsForSym sym ctx.qedIrDir
+    else pure ctx.metaModCFiles
+  let mut checked : Std.HashSet String := {}
+  for p in candidates do
+    let key := p.toString
+    if !checked.contains key then
+      checked := checked.insert key
+      match cur.get? key with
+      | some idx => if idx.defines sym then return (some (p, idx), cur)
+      | none =>
+          if ← p.pathExists then
+            let src ← IO.FS.readFile p
+            if src.contains sym then
+              let idx := indexCFile src; cur := cur.insert key idx
+              if idx.defines sym then return (some (p, idx), cur)
+  return (none, cur)
+
+private partial def extractClosureLoop (ctx : ShimCtx) (queue : Array (String × Option FilePath))
+    (seen : Std.HashSet String) (parsed : Std.HashMap String CFileIndex)
+    (wantByFile : Std.HashMap String (Std.HashSet String)) (wantExt : Std.HashMap String String)
+    (initLinesRev : Array (Array String)) :
+    IO (Std.HashMap String CFileIndex × Std.HashMap String (Std.HashSet String) × Std.HashMap String String × Array (Array String)) := do
+  if queue.isEmpty then return (parsed, wantByFile, wantExt, initLinesRev)
+  let (sym, hintFile?) := queue.back!; let queue := queue.pop
+  if seen.contains sym then extractClosureLoop ctx queue seen parsed wantByFile wantExt initLinesRev
+  else
+    let seen := seen.insert sym
+    let (found?, parsed) ← findDefFile ctx sym hintFile? parsed
+    match found? with
+    | none => extractClosureLoop ctx queue seen parsed wantByFile wantExt initLinesRev
+    | some (defPath, idx) =>
+        let fKey := defPath.toString
+        let wantByFile := wantByFile.insert fKey ((wantByFile.getD fKey {}).insert sym)
+        let initLinesRev := match idx.initStmts.get? sym with | some s => initLinesRev.push s | none => initLinesRev
+        let mut q := queue; let mut wantExt := wantExt
+        for comp in #[s!"_init_{sym}", s!"{sym}_once", s!"{sym}_value"] do
+          if !seen.contains comp && idx.defines comp then q := q.push (comp, some defPath)
+        let defTexts := match idx.localDefs.get? sym with | some (_, b) => #[b] | none => #[]
+        for txt in (idx.localDecls.getD sym #[]).map Prod.snd ++ defTexts do
+          for tok in collectCIdents txt do
+            if !seen.contains tok then
+              if idx.defines tok then q := q.push (tok, some defPath)
+              else if let some extLine := idx.extDecls.get? tok then
+                if isUnlinkedCandidateSym (!ctx.metaModCFiles.isEmpty) tok && !ctx.rtSyms.contains tok && !ctx.localDefs.contains tok then
+                  q := q.push (tok, none)
+                else if !wantExt.contains tok then wantExt := wantExt.insert tok extLine
+        extractClosureLoop ctx q seen parsed wantByFile wantExt initLinesRev
+
+@[noinline] def extractSpecShimsC (missingSyms : Array String) (rtSyms localDefs : Std.HashSet String)
+    (qedIrDir : FilePath) (metaModCFiles : Array FilePath := #[]) : IO (String × Array String) := do
+  if missingSyms.isEmpty then return ("", #[])
+  let (qedSubDir, qedRootC) := (qedIrDir / "Qed", qedIrDir / "Qed.c")
+  let subFiles ← if ← qedSubDir.pathExists then (·.qsort (·.toString < ·.toString)) <$> collect qedSubDir "c" else pure #[]
+  let allQedCFiles ← if ← qedRootC.pathExists then pure (subFiles.push qedRootC) else pure subFiles
+  let ctx : ShimCtx := { rtSyms, localDefs, qedIrDir, metaModCFiles, allQedCFiles }
+  let (parsed, wantByFile, wantExt, initLinesRev) ← extractClosureLoop ctx (missingSyms.map (·, none)) {} {} {} {} #[]
+  if wantByFile.isEmpty then return ("", #[])
+  let definedAll : Std.HashSet String := wantByFile.fold (init := {}) fun acc _ syms => syms.fold (init := acc) fun a s => a.insert s
+  let extPart := String.join <| (wantExt.toArray.qsort (·.1 < ·.1)).toList.filterMap fun (sym, line) =>
+    if definedAll.contains sym || qedInitBuiltinDecls.contains sym || sym.startsWith "initialize_qed_" then none else some line
+  let mut protoParts : Array String := #[]; let mut declParts : Array String := #[]; let mut defParts : Array String := #[]
+  for fKey in (wantByFile.toArray.map Prod.fst).qsort (· < ·) do
+    let idx := parsed.getD fKey {}
+    let mut fDecls : Array (Nat × String) := #[]; let mut fDefs : Array (Nat × String) := #[]
+    for sym in wantByFile.getD fKey {} do
+      if let some (li, body) := idx.localDefs.get? sym then
+        fDefs := fDefs.push (li, body)
+        let hdr := ((body.splitOn "\n").headD "").cliTrim
+        if hdr.endsWith "{" then protoParts := protoParts.push ((hdr.dropEnd 1).toString ++ ";\n")
+      for (li, line) in idx.localDecls.getD sym #[] do
+        if !(idx.localDefs.contains sym && !line.contains "=" && line.cliTrim.endsWith ");") then fDecls := fDecls.push (li, line)
+    for (_, line) in fDecls.qsort (·.1 < ·.1) do declParts := declParts.push line
+    for (_, body) in fDefs.qsort (·.1 < ·.1) do defParts := defParts.push body
+  return (extPart ++ String.join (protoParts.qsort (· < ·)).toList ++ String.join declParts.toList ++ String.join defParts.toList,
+    initLinesRev.reverse.foldl (init := #[]) (· ++ ·))
 
 private def staticLibPaths : List (String × FilePath) :=
   [("qed/QedServer:static", ".lake" / "build" / "lib" / "libqed_QedServer.a"), ("qed/QedRuntime:static", ".lake" / "build" / "lib" / "libqed_QedRuntime.a"), ("qed/libqed_server", ".lake" / "build" / "lib" / "libqed_server.a")]
@@ -147,10 +459,12 @@ private def linuxInitWrapsBase : List (String × String) := [("initialize_Std_Da
 private def lean436DeadInitSubs : List String := splitWords "Tactics TacticsExtra ByCases RCases WFTactics MetaTypes Meta NotationExtra SimpLemmas PropLemmas Conv Simproc CbvSimproc SizeOfLemmas BinderPredicates Ext Omega MacroTrace Grind GrindInstances Sym Try BinderNameHint MethodSpecsSimp LawfulBEqTactics Data_Array_Lemmas Data_ByteArray_Lemmas Data_List_Lemmas Data_BitVec_Lemmas Data_String_Lemmas Data_Option_Lemmas Data_Fin_Lemmas Data_Char_Lemmas Data_Int_Lemmas Data_Order_Lemmas Data_Nat_Bitwise_Lemmas Data_Nat_Internal_Linear Data_Nat_Simproc Data_Int_Linear Data_Float_Model_Float Data_Float_Model_Float32"
 private def linuxWrapSyms (trimInit436 : Bool) : List String := ("initialize_Init" :: linuxInitWrapsBase.map Prod.fst) ++ if trimInit436 then lean436DeadInitSubs.map ("runtime_initialize_Init_" ++ ·) else []
 
-@[noinline] private def qedRuntimeInitCSrc (metaInitSyms : Array String := #[]) (prod trimInit436 : Bool := false) : String :=
+@[noinline] def qedRuntimeInitCSrc (qedSubmodInitSyms metaInitSyms : Array String := #[]) (specShimC : String := "")
+    (specInitLines : Array String := #[]) (prod trimInit436 : Bool := false) : String :=
   let callLine (s : String) := s!"  res = {s}(builtin); if (lean_io_result_is_error(res)) return res; lean_dec_ref(res);"
   let syms := qedRuntimeInitMods.map fun m => "initialize_qed_" ++ m.replace "." "_"
   let decls := "\n".intercalate (syms.map fun s => s!"lean_object* {s}(uint8_t builtin);")
+  let qedSubStubs := "\n".intercalate (qedSubmodInitSyms.toList.map fun s => s!"LEAN_EXPORT lean_object* {s}(uint8_t b) \{ return initialize_qed_Qed(b); }")
   let metaStubs := "\n".intercalate (metaInitSyms.toList.map fun s => s!"LEAN_EXPORT lean_object* {s}(uint8_t b) \{ (void)b; return lean_io_result_mk_ok(lean_box(0)); }")
   let linuxTrim := if System.Platform.isOSX then "" else
     let baseWraps := "\n".intercalate (linuxInitWrapsBase.map fun (o, t) => s!"lean_object* {t}(uint8_t b);\nLEAN_EXPORT lean_object* __wrap_{o}(uint8_t b) \{ return {t}(b); }")
@@ -159,12 +473,38 @@ private def linuxWrapSyms (trimInit436 : Bool) : List String := ("initialize_Ini
       "\n".intercalate (lean436DeadInitSubs.map fun m => s!"LEAN_EXPORT lean_object* __wrap_runtime_initialize_Init_{m}(uint8_t b) \{ return _qed_noop_init(b); }")
     let demangle := if prod then "\nLEAN_EXPORT char* __cxa_demangle(const char* m, char* b, size_t* l, int* s) { (void)m;(void)b;(void)l; if (s) *s = -2; return (char*)0; }" else ""
     s!"lean_object* runtime_initialize_Init(uint8_t b);\nLEAN_EXPORT lean_object* __wrap_initialize_Init(uint8_t b) \{ return runtime_initialize_Init(b); }\n{baseWraps}{deadWraps}{demangle}\n"
-  "#include <lean/lean.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid lean_initialize_runtime_module(void);\nlean_object* initialize_Init(uint8_t builtin);\n" ++
+  let pragmas := if specShimC.isEmpty then "" else
+    "#if defined(__clang__)\n#pragma clang diagnostic ignored \"-Wunused-parameter\"\n#pragma clang diagnostic ignored \"-Wunused-label\"\n#pragma clang diagnostic ignored \"-Wincompatible-pointer-types-discards-qualifiers\"\n#elif defined(__GNUC__) && !defined(__CLANG__)\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n#pragma GCC diagnostic ignored \"-Wunused-label\"\n#pragma GCC diagnostic ignored \"-Wdiscarded-qualifiers\"\n#endif\n"
+  let extraInits := if specInitLines.isEmpty then "" else "\n" ++ "\n".intercalate specInitLines.toList
+  "#include <lean/lean.h>\n" ++ pragmas ++ "#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid lean_initialize_runtime_module(void);\nlean_object* initialize_Init(uint8_t builtin);\nlean_object* initialize_qed_Qed(uint8_t builtin);\n" ++
   decls ++ "\nLEAN_EXPORT void lean_initialize(void) { lean_initialize_runtime_module(); }\nLEAN_EXPORT void initialize_cadical(void) {}\n" ++
   "LEAN_EXPORT void initialize_libuv(void) {}\nLEAN_EXPORT char** lean_setup_args(int argc, char** argv) { (void)argc; return argv; }\nLEAN_EXPORT lean_object* lean_libuv_version(void) { return lean_box(0); }\n" ++
-  linuxTrim ++ (if metaStubs.isEmpty then "" else metaStubs ++ "\n") ++
+  linuxTrim ++ (if qedSubStubs.isEmpty then "" else qedSubStubs ++ "\n") ++ (if metaStubs.isEmpty then "" else metaStubs ++ "\n") ++
+  specShimC ++
   "static bool _G_qed_rt_initialized = false;\nLEAN_EXPORT lean_object* initialize_qed_Qed(uint8_t builtin) {\n  lean_object* res; if (_G_qed_rt_initialized) return lean_io_result_mk_ok(lean_box(0)); _G_qed_rt_initialized = true;\n  lean_initialize(); res = initialize_Init(builtin); if (lean_io_result_is_error(res)) return res; lean_dec_ref(res);\n" ++
-  "\n".intercalate (syms.map callLine) ++ "\n  return lean_io_result_mk_ok(lean_box(0));\n}\n#ifdef __cplusplus\n}\n#endif\n"
+  "\n".intercalate (syms.map callLine) ++ extraInits ++ "\n  return lean_io_result_mk_ok(lean_box(0));\n}\n#ifdef __cplusplus\n}\n#endif\n"
+
+@[noinline] private def buildQedRuntimeInitC (srvC : FilePath) (rtLocalMods metaLocalMods linkInputs : Array String)
+    (fwRoot : FilePath) (prod trimInit436 : Bool) : IO String := do
+  let archivePaths := linkInputs.filterMap fun p =>
+    if p.endsWith "libqed_QedRuntime.a" || p.endsWith "libqed_QedServer.a" then some (FilePath.mk p) else none
+  let rtSyms ← readArchiveDefinedSyms archivePaths
+  let (extNonInit, extInit, localDefs) ← scanExternalCSyms (#[srvC] ++ rtLocalMods.map modCPath)
+  let metaSufs := metaLocalMods.map fun m => "_" ++ (m.replace "_" "__" |>.replace "." "_")
+  let mut qedSubInits : Array String := #[]; let mut metaInits : Array String := #[]; let mut missingSyms : Array String := #[]
+  for sym in extInit do
+    if sym != "initialize_qed_Qed" && !rtSyms.contains sym && !localDefs.contains sym then
+      if sym.startsWith "initialize_qed_Qed_" then qedSubInits := qedSubInits.push sym
+      else if metaSufs.any (sym.endsWith ·) then metaInits := metaInits.push sym
+  for sym in extNonInit do
+    if isUnlinkedCandidateSym (!metaLocalMods.isEmpty) sym && !rtSyms.contains sym && !localDefs.contains sym then
+      missingSyms := missingSyms.push sym
+  let qedIrDir := (linkInputs.find? (·.endsWith "libqed_QedRuntime.a")).bind (fun p => (FilePath.mk p).parent.bind FilePath.parent)
+    |>.map (· / "ir") |>.getD (fwRoot / ".lake" / "build" / "ir")
+  let metaCFiles ← metaLocalMods.foldlM (init := #[]) fun acc m => do
+    let p := modCPath m; return if ← p.pathExists then acc.push p else acc
+  let (specShimC, specInitLines) ← extractSpecShimsC (missingSyms.qsort (· < ·)) rtSyms localDefs qedIrDir metaCFiles
+  return qedRuntimeInitCSrc (qedSubInits.qsort (· < ·)) (metaInits.qsort (· < ·)) specShimC specInitLines prod trimInit436
 
 private def resolveDirectLinkInputs (cObjTargets : Array String) : IO (Option (Array String)) :=
   cObjTargets.foldlM (init := some #[]) fun acc? t => do
@@ -262,12 +602,13 @@ private def classifyQedjsError (out : String) : BuildStatus :=
     (fwRoot genDir modOlean srvBin srvTmp : FilePath) (inRepo prod sameServer : Bool) : IO (Bool × Bool) := do
   let (srvLean, srvC, rtInitC) := (genDir / "ServerMain.lean", genDir / "ServerMain.c", genDir / "QedRuntimeInit.c")
   let trimInit436 ← andB (!System.Platform.isOSX && prod) (return (← readTrimmed? "lean-toolchain").any (·.contains "v4.36."))
-  let (srvChanged, rtInitChanged) := (← writeIfChanged srvLean serverMainSrc, ← writeIfChanged rtInitC (qedRuntimeInitCSrc (← findMetaInitSyms rtLocalMods metaLocalMods) prod trimInit436))
+  let srvChanged ← writeIfChanged srvLean serverMainSrc
   let some linkInputs ← resolveLinkMeta genDir cObjTargets inRepo | return (false, false)
   let nativeOlean := fwRoot / ".lake" / "build" / "lib" / "lean" / "Qed" / "Server" / "Native.olean"
   let srvCDeps := #[srvLean, modOlean] ++ (if ← nativeOlean.pathExists then #[nativeOlean] else #[])
   if ← orB srvChanged ((!·) <$> isUpToDate srvC srvCDeps) then
     if (← shLean q.leanPath #["-R", genDir.toString, srvLean.toString, "-c", srvC.toString]) != 0 then return (false, false)
+  let rtInitChanged ← writeIfChanged rtInitC (← buildQedRuntimeInitC srvC rtLocalMods metaLocalMods linkInputs fwRoot prod trimInit436)
   if !(← orB (!sameServer || rtInitChanged) ((!·) <$> isUpToDate srvBin (#[srvC, rtInitC] ++ linkInputs.map FilePath.mk))) then return (true, false)
   let platFlags := if System.Platform.isOSX then #["-Wl,-undefined,dynamic_lookup"] else
     #["-Wl,--allow-shlib-undefined"] ++ ((linuxWrapSyms trimInit436).toArray.map (s!"-Wl,--wrap={·}")) ++ (if prod then #["-Wl,-s", "-Wl,--icf=safe"] else #[])
@@ -310,13 +651,18 @@ structure BuildHooks where
     | none => pure (true, false) | some src => buildServerPhase q src rtLocalMods metaLocalMods cObjTargets fwRoot genDir modOlean srvBin srvTmp inRepo prod sameServer
   let cliRes := match ← IO.wait tClient with | .ok r => r | .error _ => .error .buildFailed
   let postOk ← waitAllOk postTasks
-  let cleanup (_ : Unit) : IO Unit := do if linkedTmp then removeIfExists srvTmp; [outDir / "app.mjs", outDir / "app.mjs.map", outDir / "styles.css", genDir / "deploy_base.json"].forM removeIfExists
+  let cleanup (_ : Unit) : IO Unit := do
+    if linkedTmp then removeIfExists srvTmp
+    [outDir / "app.mjs", outDir / "app.mjs.map", outDir / "styles.css", genDir / "deploy_base.json"].forM removeIfExists
   if !postOk then cleanup (); return .verifyFailed
   let (hasCss, sheets) ← match cliRes with | .ok res => pure res | .error st => cleanup (); return st
   if !srvOk then cleanup (); return .buildFailed
   writeClientShell outDir prod hasCss sheets (sseUrl := sseUrl)
   if prod then finalizeProdAssets outDir hasCss sheets else removeIfExists (outDir / "qed_manifest.json")
-  if emitDeploy then if !(← patchDeployManifestAssets outDir (genDir / "deploy_base.json")) then if linkedTmp then removeIfExists srvTmp; return .manifestFailed
+  if emitDeploy then
+    if !(← patchDeployManifestAssets outDir (genDir / "deploy_base.json")) then
+      if linkedTmp then removeIfExists srvTmp
+      return .manifestFailed
   if linkedTmp then IO.FS.rename srvTmp srvBin
   discard <| writeIfChanged stampPath (stampVal ++ "\n"); return .ok
 

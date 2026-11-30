@@ -1,4 +1,5 @@
 import QedTests.Native.Harness
+import Cli.Build
 import Cli.Watch
 import Js.Backend
 open System (FilePath)
@@ -21,7 +22,64 @@ private def checkSourceMapJson (c : TestChecker) (tag : String) (mapPath : FileP
       c.checkJsonArr s!"{tag} sourcemap has non-empty names" sm "names" (!·.isEmpty)
       c.checkJsonPath s!"{tag} sourcemap has non-empty VLQ mappings" sm "mappings" fun | .str m => !m.isEmpty && m.contains ";" | _ => false
 
-private def runPureVlqAndWatcherChecks (c : TestChecker) (scratch : String) : IO Unit := do
+private def extractExportedSpecSym? (line : String) : Option String :=
+  if !line.startsWith "LEAN_EXPORT " || !line.contains "_spec__" then none
+  else
+    let before := (line.splitOn "(").headD ""
+    let tok := ((before.splitOn " ").filter (!·.isEmpty)).getLastD ""
+    if tok.startsWith "lp_qed_" then some tok else none
+
+private def runSpecShimContractChecks (c : TestChecker) (root : FilePath) (scratch : String) : IO Unit := do
+  let rtLib := root / ".lake" / "build" / "lib" / "libqed_QedRuntime.a"
+  let srvLib := root / ".lake" / "build" / "lib" / "libqed_QedServer.a"
+  let rtSyms ← Qed.Cli.readArchiveDefinedSyms #[rtLib, srvLib]
+  c.checkAll [
+    ("ar symtab reads >5000 symbols from QedRuntime + QedServer", rtSyms.size > 5000),
+    ("ar symtab contains runtime Qed.Server.Core init", rtSyms.contains "initialize_qed_Qed_Server_Core"),
+    ("ar symtab contains Qed.Server.Native init", rtSyms.contains "initialize_qed_Qed_Server_Native"),
+    ("ar symtab excludes unlinked Qed.Schema init", !rtSyms.contains "initialize_qed_Qed_Schema")]
+  let irDir := root / ".lake" / "build" / "ir"
+  let diagLines := ((← IO.FS.readFile (irDir / "Qed" / "Diag.c")).splitOn "\n").toArray
+  let dbElabLines := ((← IO.FS.readFile (irDir / "Qed" / "Server" / "Db" / "Elab.c")).splitOn "\n").toArray
+  let diagSpec? := diagLines.findSome? fun l =>
+    if l.contains "stripStatePrefixes_spec__" && l.cliTrim.endsWith "{" then extractExportedSpecSym? l else none
+  let dbElabSpec? := dbElabLines.findSome? fun l =>
+    if l.contains "renderSqlLit_x3f_spec__" && l.cliTrim.endsWith "{" then extractExportedSpecSym? l else none
+  let closedSpec? := diagLines.findSome? fun l =>
+    if l.contains "rewriteNotEqAtom_spec__" && l.cliTrim.endsWith "{" then extractExportedSpecSym? l else none
+  let eagerInitSym? := diagLines.findSome? fun l =>
+    let t := l.cliTrim
+    if t.startsWith "lp_qed_" && t.contains "_spec__" && t.contains " = _init_" then some ((t.splitOn " = ").headD "").cliTrim else none
+  let mut targets : Array String := #[]
+  for sym? in #[diagSpec?, dbElabSpec?, closedSpec?, eagerInitSym?] do
+    if let some s := sym? then if !targets.contains s then targets := targets.push s
+  c.check "discovered real _spec__ symbols in Diag.c + Db/Elab.c (incl. eager _init_)"
+    (diagSpec?.isSome && dbElabSpec?.isSome && closedSpec?.isSome && eagerInitSym?.isSome)
+    s!"diag={diagSpec?} db={dbElabSpec?} closed={closedSpec?} eager={eagerInitSym?}"
+  if targets.isEmpty then return
+  let (shimC, initLines) ← Qed.Cli.extractSpecShimsC targets rtSyms {} irDir
+  c.checkAll [
+    ("extractSpecShimsC emits all discovered _spec__ defs", targets.all fun s => shimC.contains s!" {s}(" || shimC.contains s!" {s};"),
+    ("extractSpecShimsC extracts eager _init_ statement for initialize_qed_Qed", !initLines.isEmpty)]
+  let rtInitSrc := Qed.Cli.qedRuntimeInitCSrc #["initialize_qed_Qed_Schema", "initialize_qed_Qed_Server_Elab"] #["initialize_app_MetaHelper"] shimC initLines
+  c.checkAll [
+    ("qedRuntimeInitCSrc stubs unlinked Qed submodule inits via initialize_qed_Qed", rtInitSrc.contains "initialize_qed_Qed_Schema(uint8_t b) { return initialize_qed_Qed(b); }"),
+    ("qedRuntimeInitCSrc wires extracted eager _init_ into initialize_qed_Qed", initLines.all (rtInitSrc.contains ·))]
+  let shimDir := FilePath.mk scratch / "shim_contract"
+  IO.FS.createDirAll shimDir
+  let initC := shimDir / "QedRuntimeInit.c"; let mainC := shimDir / "main.c"; let outBin := shimDir / "shim_test"
+  IO.FS.writeFile initC rtInitSrc
+  let refDecls := "\n".intercalate (targets.toList.map fun s => s!"extern void* {s};")
+  let refArr := ", ".intercalate (targets.toList.map fun s => s!"(void*)&{s}")
+  IO.FS.writeFile mainC s!"#include <lean/lean.h>\nextern lean_object* initialize_qed_Qed_Schema(uint8_t);\n{refDecls}\nvoid* volatile _qed_refs[] = \{ {refArr}, (void*)initialize_qed_Qed_Schema };\nint main(void) \{ return _qed_refs[0] == 0; }\n"
+  match ← Qed.Cli.resolveServerLinker with
+  | none => c.check "resolveServerLinker available for shim C compile check" false
+  | some (cc, pre, post) =>
+      let platFlags := if System.Platform.isOSX then #["-Wl,-undefined,dynamic_lookup"] else #["-Wl,--allow-shlib-undefined"]
+      let (rc, out, err) ← runCmd cc (pre ++ #["-O0", initC.toString, mainC.toString, srvLib.toString, rtLib.toString, "-pthread"] ++ platFlags ++ #["-o", outBin.toString] ++ post)
+      c.check "extracted C shims + QedRuntimeInit.c compile and link cleanly against QedRuntime + QedServer" (rc == 0) (out ++ err)
+
+private def runPureVlqAndWatcherChecks (c : TestChecker) (root : FilePath) (scratch : String) : IO Unit := do
   forList [(0, "A"), (1, "C"), (-1, "D"), (16, "gB"), (-16, "hB"), (123, "2H")] fun (n, want) => c.checkEq s!"VLQ encode {n}" (Js.encodeVlqInt n) want
   let (seenIds, _, idsClean) := (List.range 400).foldl (init := (({} : Std.HashSet String), 0, true)) fun (seen, idx, ok) _ =>
     let (nm, nextIdx) := Js.nextShortIdent Js.jsMinReservedSet idx
@@ -30,6 +88,7 @@ private def runPureVlqAndWatcherChecks (c : TestChecker) (scratch : String) : IO
     ("VLQ encode/decode round-trip on all samples", [0, 1, -1, 15, -15, 16, -16, 123, -123, 1024, -1024, 99999, -99999].all fun v => Js.decodeVlqInt (Js.encodeVlqInt v) == some v),
     ("400 generated short identifiers are unique and skip reserved words/$", seenIds.size == 400 && idsClean)]
   runTasks [
+    (runSpecShimContractChecks c root scratch),
     (do
       let (watchRoot, watchRt) := (FilePath.mk scratch / "watch_proj", FilePath.mk scratch / "watch_rt")
       IO.FS.createDirAll (watchRoot / ".lake"); IO.FS.createDirAll watchRt
@@ -73,7 +132,7 @@ def run : IO Bool := do
     logTiming s!"cli-scaffold: {label}" t0
     c.check label (code == 0) (out ++ err)
   withTempDir "qed-scaffold-test" fun scratch => do
-    let tSide ← IO.asTask (prio := .dedicated) (runPureVlqAndWatcherChecks c scratch)
+    let tSide ← IO.asTask (prio := .dedicated) (runPureVlqAndWatcherChecks c root scratch)
     let appDir := FilePath.mk s!"{scratch}/app"
     runCli "qed new succeeds" root #["new", appDir.toString]
     c.checkEq "lean-toolchain matches repo" (← IO.FS.readFile (appDir / "lean-toolchain")) (← IO.FS.readFile (root / "lean-toolchain"))
@@ -121,6 +180,34 @@ def run : IO Bool := do
     let appName2 := dropChars (Qed.Json.pathStr (← IO.FS.readFile (distDir / "qed_manifest.json")) "app")
     c.check "prod --sourcemap appends hashed sourceMappingURL" ((← IO.FS.readFile (distDir / appName2)).contains s!"//# sourceMappingURL={appName2}.map")
     checkSourceMapJson c "prod" (distDir / s!"{appName2}.map") appName2
+    -- Issue #24 regression: cross-module LCNF specialization reuse from unlinked Qed elaborators,
+    -- direct unlinked Qed.* submodule import, and failed-link dist cleanup.
+    IO.FS.createDirAll (appDir / "App")
+    IO.FS.writeFile (appDir / "App" / "SubmodHelper.lean")
+      "import Qed.Schema\n\nnamespace App.SubmodHelper\ndef filterNonEmpty (xs : List String) : List String := xs.filter (!·.isEmpty)\ndef formatParts (raw : String) : String := \"|\".intercalate (filterNonEmpty (raw.splitOn \",\"))\nend App.SubmodHelper\n"
+    IO.FS.writeFile (appDir / "App" / "Issue24.lean")
+      "import Qed\nimport App.SubmodHelper\nopen Qed\n\ncomponent MiniView:\n  state label = \"ok\"\n  view:\n    <div>{label}</div>\n\nserver MiniApi:\n  rpc ping(raw: String) -> String:\n    let parts = App.SubmodHelper.formatParts(raw)\n    let tok = Qed.Server.mintBearerToken(\"user1\", 3600) catch _e: \"err\"\n    return f\"{parts}:{tok.startsWith(\"v3.\")}\"\n\nfullstack MiniApp:\n  server MiniApi\n  client MiniView\n  title \"Issue24\"\n"
+    let issue24Env := cleanEnv.map fun (k, v) => if k == "QED_WEB_ROOT" then (k, some "App.Issue24") else (k, v)
+    let (i24Code, i24Out, i24Err) ← runCmd cli #["build"] (cwd := some appDir) (env := issue24Env)
+    c.check "issue24 external fullstack build links cross-module elab specs + direct Qed.Schema import" (i24Code == 0) (i24Out ++ i24Err)
+    if i24Code == 0 then
+      let rtInitC ← IO.FS.readFile (appDir / ".qed" / "gen" / "App.Issue24" / "QedRuntimeInit.c")
+      c.checkAll [
+        ("issue24 QedRuntimeInit.c stubs direct Qed.Schema import", rtInitC.contains "initialize_qed_Qed_Schema(uint8_t b)"),
+        ("issue24 QedRuntimeInit.c extracts Diag filter spec shim", rtInitC.contains "Qed_Diag_stripStatePrefixes_spec__"),
+        ("issue24 QedRuntimeInit.c extracts Db.Elab renderSqlLit spec shim", rtInitC.contains "Qed_Server_Db_renderSqlLit_x3f_spec__")]
+      withNativeServer c "issue24 fullstack native server healthy" distDir.toString #[("QED_AUTH_SECRET", some "issue24-test-secret")] (dev := false) fun srv => do
+        let sameOrig := ("Origin", s!"http://127.0.0.1:{srv.port}")
+        c.checkHttp "issue24 RPC executes filterNonEmpty + mintBearerToken"
+          (← httpRpc srv.port "MiniApi" "ping" (Qed.Proto.encode "a,,b,,c") none #[sameOrig, ("Sec-Fetch-Site", "same-origin")])
+          (contains := ["a|b|c:true"])
+    let badOut := appDir / ".qed" / "bad-link-out"
+    let badLinkEnv := cleanEnv.map (fun (k, v) => if k == "QED_OUT_DIR" then (k, some badOut.toString) else (k, v))
+      |>.push ("LEAN_CC", some "/nonexistent-qed-cc")
+    let (badCode, _, _) ← runCmd cli #["build", "--dev", "--no-verify"] (cwd := some appDir) (env := badLinkEnv)
+    c.checkAll [
+      ("failed server link returns non-zero exit code", badCode != 0),
+      ("failed server link cleans up stale app.mjs when linkedTmp = false", !(← (badOut / "app.mjs").pathExists))]
     let appLean := appDir / "App.lean"; let validSrc ← IO.FS.readFile appLean
     let withBenign := (validSrc.replace "<span>{quantity}</span>" "<span>{my_handler(my_step(quantity + initState - 1))}</span>\n      <small>{admitted_sorry_msg}</small>").replace "open Qed\n"
       ("open Qed\n\n-- comments mentioning sorry, admit, native_decide must be ignored\n/- nested /- block comment with sorry and admit -/ still comment -/\n" ++

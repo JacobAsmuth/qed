@@ -321,7 +321,7 @@ initialize serverLinkerCache : IO.Ref (Option (Option (String × Array String ×
   if let some cached ← serverLinkerCache.get then return cached
   let res? ← do
     let some leanc ← resolveLeancBin | pure none
-    let cacheKey := s!"{(← readTrimmed? "lean-toolchain").getD ""}|{leanc}|{(← env "LEAN_CC").getD ""}"; let cachePath? ← qedCacheFile "qed_linker_cache.txt"
+    let cacheKey := s!"v2|{(← readTrimmed? "lean-toolchain").getD ""}|{leanc}|{(← env "LEAN_CC").getD ""}"; let cachePath? ← qedCacheFile "qed_linker_cache.txt"
     if let some cp := cachePath? then
       if let some raw ← readTrimmed? cp then
         if let [k, cc, preS, postS] := raw.splitOn "\n" then
@@ -332,7 +332,7 @@ initialize serverLinkerCache : IO.Ref (Option (Option (String × Array String ×
     match toks[0]?, toks.idxOf? "-v", toks.idxOf? "-o" with
     | some cc, some iv, some io =>
         if ← andB (o.exitCode == 0 && io + 2 <= toks.size && toks[io + 1]? == some "/dev/null") (FilePath.mk cc).pathExists then
-          let drop := #["-lleancpp", "-lcadical", "-lLake", "-lLeanExport"]
+          let drop := #["-lcadical", "-lLake", "-lLeanExport"]
           let (pre, post) := (toks.extract 1 iv, (toks.extract (io + 2) toks.size).filter (!drop.contains ·))
           if let some cp := cachePath? then writeFileAtomic cp s!"{cacheKey}\n{cc}\n{"\t".intercalate pre.toList}\n{"\t".intercalate post.toList}"
           pure (some (cc, pre, post))
@@ -345,7 +345,7 @@ def pathToModule (base p : FilePath) : Option String :=
   let rel := if s.startsWith pref then (s.drop pref.length).toString else s
   if rel.endsWith ".lean" then some ((rel.dropEnd 5).toString.replace "/" ".") else none
 
-private def fileStamp (p : FilePath) : IO (Option (Int × UInt64)) := do
+def fileStamp (p : FilePath) : IO (Option (Int × UInt64)) := do
   if !(← p.pathExists) then return none
   try let m ← p.metadata; return some (m.modified.sec * 1000000000 + Int.ofNat m.modified.nsec.toNat, m.byteSize) catch _ => return none
 

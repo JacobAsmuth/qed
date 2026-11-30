@@ -1,6 +1,7 @@
 import Cli.Verify
 import Cli.Watch
 import Cli.DevAuth
+import Qed.Deploy
 import Qed.Server.Native
 open System (FilePath)
 
@@ -183,29 +184,44 @@ private def qedRuntimeInitMods : Array String := #[
   "Qed.Auth.Core", "Qed.Server.Db.Runtime", "Qed.Server.ExternalCore",
   "Qed.Server.Eval", "Qed.Cloud.Gcp"]
 
-private def qedRuntimeInitCSrc (metaInitSyms : Array String := #[]) : String :=
+private def linuxInitWraps : Array (String × String) := #[
+  ("initialize_Init", "runtime_initialize_Init"), ("initialize_Std_Data_HashMap", "runtime_initialize_Std_Data_HashMap_Basic"),
+  ("initialize_Std_Data_HashSet", "runtime_initialize_Std_Data_HashMap_Basic"), ("initialize_Std_Data_HashMap_Basic", "runtime_initialize_Std_Data_HashMap_Basic"),
+  ("initialize_Std_Sync_Mutex", "runtime_initialize_Std_Sync_Mutex"), ("initialize_Std_Sync_SharedMutex", "runtime_initialize_Std_Sync_SharedMutex")]
+
+private def qedRuntimeInitCSrc (metaInitSyms : Array String := #[]) (prod : Bool := false) : String :=
   let syms := qedRuntimeInitMods.map fun m => "initialize_qed_" ++ m.replace "." "_"
   let decls := "\n".intercalate (syms.toList.map fun s => s!"lean_object* {s}(uint8_t builtin);")
-  let calls := "\n".intercalate (syms.toList.map fun s => s!"  res = {s}(builtin);\n  if (lean_io_result_is_error(res)) return res;\n  lean_dec_ref(res);")
-  let metaStubs := "\n".intercalate (metaInitSyms.toList.map fun s =>
-    s!"LEAN_EXPORT lean_object* {s}(uint8_t builtin) \{ (void)builtin; return lean_io_result_mk_ok(lean_box(0)); }")
+  let calls := "\n".intercalate (syms.toList.map fun s => s!"  res = {s}(builtin); if (lean_io_result_is_error(res)) return res; lean_dec_ref(res);")
+  let metaStubs := "\n".intercalate (metaInitSyms.toList.map fun s => s!"LEAN_EXPORT lean_object* {s}(uint8_t b) \{ (void)b; return lean_io_result_mk_ok(lean_box(0)); }")
+  let linuxTrim := if System.Platform.isOSX then "" else
+    "\n".intercalate (linuxInitWraps.toList.map fun (o, t) => s!"lean_object* {t}(uint8_t b);\nLEAN_EXPORT lean_object* __wrap_{o}(uint8_t b) \{ return {t}(b); }") ++
+    (if prod then "\nLEAN_EXPORT char* __cxa_demangle(const char* m, char* b, size_t* l, int* s) { (void)m;(void)b;(void)l; if (s) *s = -2; return (char*)0; }" else "") ++ "\n"
   "#include <lean/lean.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n" ++
-  "void lean_initialize_runtime_module(void);\nlean_object* initialize_Init(uint8_t builtin);\n" ++
-  decls ++ "\n" ++
-  "LEAN_EXPORT void lean_initialize(void) { lean_initialize_runtime_module(); }\n" ++
-  (if metaStubs.isEmpty then "" else metaStubs ++ "\n") ++
-  "static bool _G_qed_rt_initialized = false;\n" ++
-  "LEAN_EXPORT lean_object* initialize_qed_Qed(uint8_t builtin) {\n" ++
-  "  lean_object* res;\n" ++
-  "  if (_G_qed_rt_initialized) return lean_io_result_mk_ok(lean_box(0));\n" ++
-  "  _G_qed_rt_initialized = true;\n" ++
-  "  lean_initialize();\n" ++
-  "  res = initialize_Init(builtin);\n" ++
-  "  if (lean_io_result_is_error(res)) return res;\n" ++
-  "  lean_dec_ref(res);\n" ++
-  calls ++ "\n" ++
-  "  return lean_io_result_mk_ok(lean_box(0));\n}\n" ++
-  "#ifdef __cplusplus\n}\n#endif\n"
+  "void lean_initialize_runtime_module(void);\nlean_object* initialize_Init(uint8_t builtin);\n" ++ decls ++ "\n" ++
+  "LEAN_EXPORT void lean_initialize(void) { lean_initialize_runtime_module(); }\nLEAN_EXPORT void initialize_cadical(void) {}\n" ++
+  linuxTrim ++ (if metaStubs.isEmpty then "" else metaStubs ++ "\n") ++
+  "static bool _G_qed_rt_initialized = false;\nLEAN_EXPORT lean_object* initialize_qed_Qed(uint8_t builtin) {\n" ++
+  "  lean_object* res; if (_G_qed_rt_initialized) return lean_io_result_mk_ok(lean_box(0)); _G_qed_rt_initialized = true;\n" ++
+  "  lean_initialize(); res = initialize_Init(builtin); if (lean_io_result_is_error(res)) return res; lean_dec_ref(res);\n" ++
+  calls ++ "\n  return lean_io_result_mk_ok(lean_box(0));\n}\n#ifdef __cplusplus\n}\n#endif\n"
+
+initialize serverLinkerCache : IO.Ref (Option (Option (String × Array String × Array String))) ← IO.mkRef none
+
+private def resolveServerLinker : IO (Option (String × Array String × Array String)) := do
+  if let some cached ← serverLinkerCache.get then return cached
+  let res? ← do
+    let some leanc ← resolveLeancBin | pure none
+    let o ← IO.Process.output { cmd := leanc, args := #["-v", "-###", "-x", "c", "/dev/null", "-o", "/dev/null"] }
+    let toks := (((o.stderr.splitOn "\n").headD "").splitOn " ").filter (!·.isEmpty) |>.toArray
+    match toks[0]?, toks.idxOf? "-v", toks.idxOf? "-o" with
+    | some cc, some iv, some io =>
+        if ← andB (o.exitCode == 0 && io + 2 <= toks.size && toks[io + 1]? == some "/dev/null") (FilePath.mk cc).pathExists then
+          let drop := #["-lleancpp", "-lcadical", "-lLake", "-lLeanExport"]
+          pure (some (cc, toks.extract 1 iv, (toks.extract (io + 2) toks.size).filter (!drop.contains ·)))
+        else pure none
+    | _, _, _ => pure none
+  serverLinkerCache.set (some res?); return res?
 
 private def resolveDirectLinkInputs (cObjTargets : Array String) : IO (Option (Array String)) :=
   cObjTargets.foldlM (init := some #[]) fun acc? t => do
@@ -260,8 +276,51 @@ private def prebuiltArtifactsReady (mod : String) (inRepo needDrv buildServer : 
   if !buildServer then return true
   if inRepo then return (← resolveDirectLinkInputs cObjTargets).isSome else return false
 
+private def guessAssetMime (name : String) : Option String :=
+  #[(".mjs", "text/javascript; charset=utf-8"), (".js", "text/javascript; charset=utf-8"), (".css", "text/css; charset=utf-8"),
+    (".html", "text/html; charset=utf-8"), (".map", "application/json; charset=utf-8")].findSome? fun (e, m) => if name.endsWith e then some m else none
+
+private partial def scanAssetsRec (outPrefix : String) (curDir : FilePath) (relPrefix : String)
+    (acc : Array Qed.Deploy.DeployAssetManifest) : ExceptT String IO (Array Qed.Deploy.DeployAssetManifest) := do
+  let checkReal (p : FilePath) (err : String) : ExceptT String IO FilePath := do
+    let r ← IO.FS.realPath p; if !r.toString.startsWith outPrefix then throw err else pure r
+  (← curDir.readDir).foldlM (init := acc) fun out entry => do
+    let name := entry.fileName; let relPath := if relPrefix.isEmpty then name else s!"{relPrefix}/{name}"
+    let smd ← entry.path.symlinkMetadata
+    match smd.type with
+    | .symlink =>
+        if ← orB (guessAssetMime name).isSome (try entry.path.isDir catch _ => pure false : IO Bool) then throw s!"asset `{relPath}` is a symlink (rejected)"
+        return out
+    | .dir => scanAssetsRec outPrefix (← checkReal entry.path s!"asset directory `{relPath}` resolves outside build dir") relPath out
+    | .file => match guessAssetMime name with
+        | none => return out
+        | some mime =>
+            discard <| checkReal entry.path s!"asset `{relPath}` resolves outside build dir (symlink escape rejected)"
+            let path := "/" ++ relPath
+            if !Qed.Deploy.isValidAssetPath path then throw s!"deploy manifest: invalid asset path `{path}`"
+            return out.push { path, mime, bytes := smd.byteSize.toNat }
+    | _ => return out
+
+private def patchDeployManifestAssets (outDir deployBasePath : FilePath) : IO Bool := do
+  let act : ExceptT String IO Unit := do
+    let .ok (.obj fields) := Qed.Json.parse (← IO.FS.readFile deployBasePath).cliTrim | throw s!"invalid base deploy manifest `{deployBasePath}`"
+    let rd ← IO.FS.realPath outDir
+    let assets := ((← scanAssetsRec (dirPrefix rd) rd "" #[]).qsort (·.path < ·.path)).toList
+    let aJson : Qed.Json := .arr (assets.map fun a => .obj [("path", .str a.path), ("mime", .str a.mime), ("bytes", Qed.toJson a.bytes)])
+    IO.FS.writeFile (outDir / "qed_deploy.json") (Qed.Json.render (.obj (fields.map fun (k, v) => if k == "assets" then ("assets", aJson) else (k, v))) ++ "\n")
+  match ← act.run with | .ok () => return true | .error e => IO.eprintln (red e); return false
+
+private inductive BuildStatus where | ok | verifyFailed | buildFailed | manifestFailed
+
+private def classifyQedjsError (out : String) : BuildStatus :=
+  if ["kernel gate:", "rls gate:", "module provenance gate:"].any (out.contains ·) then .verifyFailed
+  else if ["deploy manifest:", "unknown `deploy` target", "multiple `deploy` blocks"].any (out.contains ·) then .manifestFailed
+  else .buildFailed
+
 private def buildWithNativeServer (mod : String) (clientAppExpr? cssAppExpr? serverMainSrc? : Option String)
-    (outDir : FilePath) (prod alreadyBuilt cObjsBuilt wantMap : Bool) (sseUrl : String) : IO Bool := do
+    (outDir : FilePath) (prod alreadyBuilt cObjsBuilt wantMap : Bool) (sseUrl : String)
+    (emitDeploy : Bool := false) (verifyTarget? : Option (Array String × Bool) := none)
+    (postTasks : List (Task (Except IO.Error Bool)) := []) (qedjs? : Option QedjsEnv := none) : IO BuildStatus := do
   let buildServer := serverMainSrc?.isSome
   let (rtLocalMods, metaLocalMods, cObjTargets) ← if buildServer then serverLocalAndTargets mod else pure (#[], #[], #[])
   let (inRepo, prebuilt, needDrv) := (← isInRepo, (← env "QED_PREBUILT") == some "1", clientAppExpr?.isSome || cssAppExpr?.isSome)
@@ -270,110 +329,111 @@ private def buildWithNativeServer (mod : String) (clientAppExpr? cssAppExpr? ser
   if !effCObjs then
     let lakeTargets := (if effBuilt || prebuilt then #[] else #[mod]) ++ (if effBuilt || !needDrv then #[] else #["Qed.Driver"]) ++
       (if inRepo && !prebuilt && !effBuilt then #["qedjs"] else #[]) ++ cObjTargets
-    if !lakeTargets.isEmpty then if (← shLakeBuild (#["build"] ++ lakeTargets)) != 0 then return false
-  let some q ← resolveQedjsEnv (needBuild := !inRepo && !prebuilt && !effBuilt) | return false
+    if !lakeTargets.isEmpty then if (← shLakeBuild (#["build"] ++ lakeTargets)) != 0 then return .buildFailed
+  let some q ← qedjs?.elim (resolveQedjsEnv (needBuild := !inRepo && !prebuilt && !effBuilt)) (pure ∘ some) | return .buildFailed
   let (rtPath, genDir) := (← runtimeFile "qed_rt.mjs", FilePath.mk ".qed" / "gen" / mod)
-  if needDrv || buildServer then IO.FS.createDirAll genDir
-  IO.FS.createDirAll outDir
-  let (modOlean, appMjs, appMap, cssPath, cssMetaPath, srvBin) :=
-    (modOleanPath mod, outDir / "app.mjs", outDir / "app.mjs.map", outDir / "styles.css", genDir / "css_meta.txt", outDir / "server")
+  IO.FS.createDirAll genDir; IO.FS.createDirAll outDir
+  let (modOlean, appMjs, appMap, cssPath, cssMetaPath, deployBasePath, srvBin, srvTmp) :=
+    (modOleanPath mod, outDir / "app.mjs", outDir / "app.mjs.map", outDir / "styles.css", genDir / "css_meta.txt", genDir / "deploy_base.json", outDir / "server", outDir / "server.tmp")
   if !buildServer then removeIfExists srvBin
   if !wantMap then removeIfExists appMap
   let (stampPath, stampVal) := (outDir / ".qed_target", s!"{mod}|{prod}|{wantMap}")
   let prevStamp? ← readTrimmed? stampPath
   let sameClient := prevStamp? == some stampVal
   let sameServer := match prevStamp?.map (·.splitOn "|") with | some (pm :: pp :: _) => pm == mod && pp == toString prod | _ => false
-  let tClient ← IO.asTask do
+  let tClient : Task (Except IO.Error (Except BuildStatus (Bool × List String))) ← IO.asTask do
     let (cliGen?, jsDeps) ← match clientAppExpr? with
       | some appExpr =>
-          let some (gd, cliOlean) ← compileClientMain q.leanPath mod appExpr inRepo | return false
+          let some (gd, cliOlean) ← compileClientMain q.leanPath mod appExpr inRepo | return .error .buildFailed
           pure (some gd, #[cliOlean, q.bin, rtPath, modOlean])
       | none         => pure (none, #[q.bin, rtPath, modOlean])
-    let cached? ← if ← andB (sameClient && !prod) (do andB (← orB (!wantMap) appMap.pathExists) (isUpToDate appMjs jsDeps)) then
+    let deployCached ← if !emitDeploy then pure true else isUpToDate deployBasePath jsDeps
+    let cached? ← if ← andB (sameClient && !prod && deployCached) (do andB (← orB (!wantMap) appMap.pathExists) (isUpToDate appMjs jsDeps)) then
         tryCachedCss outDir cssPath cssMetaPath cssAppExpr? jsDeps else pure none
-    let (hasCss, sheets) ← match cached? with
-      | some res => pure res
-      | none =>
-          let args := (if prod then #["--min"] else #[]) ++ (if wantMap then #["--sourcemap"] else #[]) ++ #["--rt", rtPath.toString] ++
-            (cssAppExpr?.elim #[] fun e => #["--css", cssPath.toString, e]) ++ #[appMjs.toString, if cliGen?.isSome then "ClientMain" else mod, "--"] ++ driverEntries
-          let (ok, out) ← q.runOut args (extraPath := cliGen?.map FilePath.toString); if !ok then return false
-          if cssAppExpr?.isSome then
-            let (hc, shs) ← parseCssOutput outDir out; discard <| writeIfChanged cssMetaPath ("\n".intercalate ((if hc then "1" else "0") :: shs) ++ "\n"); pure (hc, shs)
-          else pure (false, [])
-    writeClientShell outDir prod hasCss sheets (sseUrl := sseUrl)
-    if prod then finalizeProdAssets outDir hasCss sheets else removeIfExists (outDir / "qed_manifest.json")
-    return true
-  let srvOk ← match serverMainSrc? with
-    | none => pure true
+    match cached? with
+    | some res =>
+        if let some (vMods, skipFw) := verifyTarget? then
+          if !(← q.run (#["--verify-env"] ++ (if skipFw then #["--skip-qed"] else #[]) ++ vMods) (quiet := true)) then return .error .verifyFailed
+        return .ok res
+    | none =>
+        let vArgs := verifyTarget?.elim #[] fun (vMods, skipFw) => (if skipFw then #["--skip-qed"] else #[]) ++ #["--verify-mods", ",".intercalate vMods.toList]
+        let args := (if prod then #["--min"] else #[]) ++ (if wantMap then #["--sourcemap"] else #[]) ++ #["--rt", rtPath.toString] ++
+          (cssAppExpr?.elim #[] fun e => #["--css", cssPath.toString, e]) ++ (if emitDeploy then #["--deploy-manifest", deployBasePath.toString, mod] else #[]) ++ vArgs ++
+          #[appMjs.toString, if cliGen?.isSome then "ClientMain" else mod, "--"] ++ driverEntries
+        let (ok, out) ← q.runOut args (extraPath := cliGen?.map FilePath.toString); if !ok then return .error (classifyQedjsError out)
+        if cssAppExpr?.isSome then
+          let (hc, shs) ← parseCssOutput outDir out; discard <| writeIfChanged cssMetaPath ("\n".intercalate ((if hc then "1" else "0") :: shs) ++ "\n"); return .ok (hc, shs)
+        else return .ok (false, [])
+  let (srvOk, linkedTmp) ← match serverMainSrc? with
+    | none => pure (true, false)
     | some serverMainSrc => do
         let (srvLean, srvC, rtInitC) := (genDir / "ServerMain.lean", genDir / "ServerMain.c", genDir / "QedRuntimeInit.c")
-        let srvChanged ← writeIfChanged srvLean serverMainSrc
-        let rtInitChanged ← writeIfChanged rtInitC (qedRuntimeInitCSrc (← findMetaInitSyms rtLocalMods metaLocalMods))
-        let some linkInputs ← resolveLinkMeta genDir cObjTargets inRepo | return false
-        let linkFiles := linkInputs.map FilePath.mk
+        let (srvChanged, rtInitChanged) := (← writeIfChanged srvLean serverMainSrc, ← writeIfChanged rtInitC (qedRuntimeInitCSrc (← findMetaInitSyms rtLocalMods metaLocalMods) prod))
+        let some linkInputs ← resolveLinkMeta genDir cObjTargets inRepo | pure (false, false)
         let fwRoot ← if inRepo then pure (FilePath.mk ".") else frameworkHome
         let nativeOlean := fwRoot / ".lake" / "build" / "lib" / "lean" / "Qed" / "Server" / "Native.olean"
         let srvCDeps := #[srvLean, modOlean] ++ (if ← nativeOlean.pathExists then #[nativeOlean] else #[])
-        if ← orB srvChanged ((!·) <$> isUpToDate srvC srvCDeps) then
-          if (← shLean q.leanPath #["-R", genDir.toString, srvLean.toString, "-c", srvC.toString]) != 0 then return false
-        if ← orB (!sameServer || rtInitChanged) ((!·) <$> isUpToDate srvBin (#[srvC, rtInitC] ++ linkFiles)) then
-          let srvTmp := outDir / "server.tmp"
-          let stripFlag := if prod && !System.Platform.isOSX then #["-Wl,-s"] else #[]
-          let compileArgs := (if prod then #["-O3", "-DNDEBUG"] else #["-O0"]) ++ #[srvC.toString, rtInitC.toString] ++ linkInputs ++
-            #["-pthread", if System.Platform.isOSX then "-Wl,-undefined,dynamic_lookup" else "-Wl,--allow-shlib-undefined"] ++ stripFlag ++ #["-o", srvTmp.toString]
-          let linkCode ← match ← resolveLeancBin with
-            | some leanc => sh leanc compileArgs
-            | none => sh "lake" (#["env", "leanc"] ++ compileArgs)
-          if linkCode != 0 then return false
-          if prod && System.Platform.isOSX then
-            if (← sh "strip" #["-x", srvTmp.toString]) != 0 then return false
-          IO.FS.rename srvTmp srvBin
-        pure true
-  let cliOk := (← IO.wait tClient).toOption.getD false
-  if cliOk && srvOk then discard <| writeIfChanged stampPath (stampVal ++ "\n")
-  return cliOk && srvOk
+        let cOk ← if ← orB srvChanged ((!·) <$> isUpToDate srvC srvCDeps) then
+            pure ((← shLean q.leanPath #["-R", genDir.toString, srvLean.toString, "-c", srvC.toString]) == 0)
+          else pure true
+        if !cOk then pure (false, false)
+        else if ← orB (!sameServer || rtInitChanged) ((!·) <$> isUpToDate srvBin (#[srvC, rtInitC] ++ linkInputs.map FilePath.mk)) then
+          let platFlags := if System.Platform.isOSX then #["-Wl,-undefined,dynamic_lookup"] else
+            #["-Wl,--allow-shlib-undefined"] ++ (linuxInitWraps.map fun (o, _) => s!"-Wl,--wrap={o}") ++ (if prod then #["-Wl,-s", "-Wl,--icf=safe"] else #[])
+          let cArgs := (if prod then #["-O3", "-DNDEBUG"] else #["-O0"]) ++
+            #["-fno-asynchronous-unwind-tables", "-fno-unwind-tables", srvC.toString, rtInitC.toString] ++ linkInputs ++ #["-pthread"] ++ platFlags ++ #["-o", srvTmp.toString]
+          let rc ← match ← resolveServerLinker with
+            | some (cc, pre, post) => sh cc (pre ++ cArgs ++ post)
+            | none => match ← resolveLeancBin with | some lc => sh lc cArgs | none => sh "lake" (#["env", "leanc"] ++ cArgs)
+          let ok ← if rc != 0 then pure false else if prod && System.Platform.isOSX then pure ((← sh "strip" #["-x", srvTmp.toString]) == 0) else pure true
+          if !ok then removeIfExists srvTmp; pure (false, false) else pure (true, true)
+        else pure (true, false)
+  let cliRes := match ← IO.wait tClient with | .ok r => r | .error _ => .error .buildFailed
+  let postOk ← waitAllOk postTasks
+  let cleanup (_ : Unit) : IO Unit := do
+    if linkedTmp then removeIfExists srvTmp
+    removeIfExists appMjs; removeIfExists appMap; removeIfExists cssPath; removeIfExists deployBasePath
+  if !postOk then cleanup (); return .verifyFailed
+  let (hasCss, sheets) ← match cliRes with
+    | .ok res => pure res
+    | .error st => cleanup (); return st
+  if !srvOk then cleanup (); return .buildFailed
+  writeClientShell outDir prod hasCss sheets (sseUrl := sseUrl)
+  if prod then finalizeProdAssets outDir hasCss sheets else removeIfExists (outDir / "qed_manifest.json")
+  if emitDeploy then
+    if !(← patchDeployManifestAssets outDir deployBasePath) then
+      if linkedTmp then removeIfExists srvTmp
+      return .manifestFailed
+  if linkedTmp then IO.FS.rename srvTmp srvBin
+  discard <| writeIfChanged stampPath (stampVal ++ "\n"); return .ok
 
 private def standaloneServerSrc (mod appName : String) (prod fastClientDev : Bool) : IO (Option String) := do
   if !prod && fastClientDev then return none
   let impLines := "\n".intercalate ((← serverImportModules mod).toList.map (s!"import {·}"))
   return some s!"{impLines}\nimport Qed.Server.Native\n\ndef main (args : List String) : IO UInt32 :=\n  Qed.Server.Native.runStandaloneApp {appName} \"{(appName.splitOn ".").headD "qed"}\" args\n"
 
-def buildJs (outDir : FilePath) (prod : Bool) (alreadyBuilt : Bool := false) (cObjsBuilt : Bool := false)
-    (fastClientDev : Bool := false) (sourceMap : Bool := false) (sseUrl : String := "") (mod? : Option String := none) : IO Bool := do
+private def buildJsStatus (outDir : FilePath) (prod : Bool) (alreadyBuilt : Bool := false) (cObjsBuilt : Bool := false)
+    (fastClientDev : Bool := false) (sourceMap : Bool := false) (sseUrl : String := "") (mod? : Option String := none)
+    (emitDeploy : Bool := false) (verifyTarget? : Option (Array String × Bool) := none)
+    (postTasks : List (Task (Except IO.Error Bool)) := []) (qedjs? : Option QedjsEnv := none) : IO BuildStatus := do
   let mod ← mod?.elim jsRoot pure
   let (cli?, css?, srv?) ← match ← resolveAppMode mod with
     | .fullstack fs => pure (some s!"{fs}.clientApp", some s!"{fs}.clientApp", some s!"import {mod}\nimport Qed.Server.Native\n\nqedServerMain {fs}\n")
     | .component a  => pure (some a, some a, ← standaloneServerSrc mod a prod fastClientDev)
     | .ssr a        => pure (none, some a, ← standaloneServerSrc mod a prod fastClientDev)
     | .raw          => pure (none, none, none)
-  buildWithNativeServer mod cli? css? srv? outDir prod alreadyBuilt cObjsBuilt (!prod || sourceMap) sseUrl
+  buildWithNativeServer mod cli? css? srv? outDir prod alreadyBuilt cObjsBuilt (!prod || sourceMap) sseUrl emitDeploy verifyTarget? postTasks qedjs?
+
+def buildJs (outDir : FilePath) (prod : Bool) (alreadyBuilt : Bool := false) (cObjsBuilt : Bool := false)
+    (fastClientDev : Bool := false) (sourceMap : Bool := false) (sseUrl : String := "") (mod? : Option String := none)
+    (emitDeploy : Bool := false) : IO Bool := do
+  return (← buildJsStatus outDir prod alreadyBuilt cObjsBuilt fastClientDev sourceMap sseUrl mod? emitDeploy) matches .ok
 
 private def clientBundlePaths (outDir : FilePath) : IO (List FilePath) := do
   if ← (outDir / "app.mjs").pathExists then return ["app.mjs", "qed_rt.mjs", "qed_dom.mjs", "qed_host.mjs"].map (outDir / FilePath.mk ·)
   if !(← outDir.pathExists) then return []
   return (← outDir.readDir).toList.filterMap fun e => if isHashedManagedAsset e.fileName && e.fileName.endsWith ".mjs" then some e.path else none
 
-private def runDeployManifest (mod : String) (outFile : FilePath) (assetsDir? : Option FilePath) (needBuild : Bool) (mods? : Option (Array String) := none) : IO (Bool × String) := do
-  let some q ← resolveQedjsEnv (needBuild := needBuild) | return (false, "✗ could not locate qedjs")
-  let mods ← mods?.elim (serverImportModules mod) pure
-  q.runOut (#["--emit-deploy-manifest", outFile.toString, mod] ++ (assetsDir?.elim #[] fun d => #["--assets-dir", d.toString]) ++ mods) (quiet := true)
-
-private def devDeployManifestUpToDate (outDir : FilePath) (mod : String) : IO Bool := do
-  let depFile := outDir / "qed_deploy.json"
-  let some raw ← readTrimmed? depFile | return false
-  let sameRoot := match Qed.Json.parse raw with | .ok j => j.strAt? "rootModule" == some mod | .error _ => false
-  unless sameRoot do return false
-  let some q ← resolveQedjsEnv (needBuild := false) | return false
-  let (localMods, _) ← collectLocalModulesLoop false mod [mod] #[] #[]
-  let assets ← if ← outDir.pathExists then
-      pure <| (← outDir.readDir).filterMap fun e =>
-        if e.fileName == "server" || e.fileName == "qed_deploy.json" then none else some e.path
-    else pure #[]
-  isUpToDate depFile (#[q.bin, modOleanPath mod, outDir / ".qed_target"] ++ localMods.map modOleanPath ++ assets)
-
-private def emitDeployManifest (outDir : FilePath) (mod : String) (prod : Bool := true) : IO Bool := do
-  if !prod then if ← devDeployManifestUpToDate outDir mod then return true
-  Prod.fst <$> runDeployManifest mod (outDir / "qed_deploy.json") (some outDir) false
 private def deployManifestHasAuth (outDir : FilePath) : IO Bool := do
   let some raw ← readTrimmed? (outDir / "qed_deploy.json") | return false
   return match Qed.Json.parse raw with | .ok j => (j.get? "auth").any (fun | .obj _ => true | _ => false) | .error _ => false
@@ -381,7 +441,9 @@ private def deployManifestHasAuth (outDir : FilePath) : IO Bool := do
 def cmdManifest (args : List String) : IO UInt32 := do
   let mod ← jsRoot; let outPath := FilePath.mk (args.getD 0 (distDir / "qed_deploy.json").toString); let mods ← serverImportModules mod
   if (← sh "lake" (#["build"] ++ mods)) != 0 then IO.eprintln (red "✗ build failed"); return 1
-  let (ok, out) ← runDeployManifest mod outPath (if ← distDir.pathExists then some distDir else none) true (some mods)
+  let some q ← resolveQedjsEnv (needBuild := true) | IO.eprintln (red "✗ could not locate qedjs"); return 1
+  let assetsArgs := if ← distDir.pathExists then #["--assets-dir", distDir.toString] else #[]
+  let (ok, out) ← q.runOut (#["--emit-deploy-manifest", outPath.toString, mod] ++ assetsArgs ++ mods) (quiet := true)
   if !ok then IO.eprintln (red out.cliTrim); return 1
   IO.println (green s!"✓ {out.cliTrim}"); return 0
 
@@ -393,24 +455,30 @@ def cmdBuild (prod : Bool) (skipVerify : Bool := false) (sourceMap : Bool := fal
   let skip ← andB (!prod) (orB skipVerify ((· == some "1") <$> env "QED_SKIP_VERIFY"))
   let wantMap ← orB (!prod || sourceMap) ((· == some "1") <$> env "QED_SOURCEMAP")
   let mod ← mod?.elim jsRoot pure
-  let (alreadyBuilt, cObjsBuilt) ← if skip then pure (false, false) else do
+  let (alreadyBuilt, cObjsBuilt, verifyTarget?, postTasks, q?) ← if skip then pure (false, false, none, [], none) else do
     let extraLakeTargets ← match ← resolveAppMode mod with
       | .raw => pure (if mod?.isSome then #[mod] else #[])
       | .ssr _ => pure ((if mod?.isSome then #[mod] else #[]) ++ (← serverCObjTargets mod))
       | _ => pure ((if mod?.isSome then #[mod] else #[]) ++ #["Qed.Driver"] ++ (← serverCObjTargets mod))
-    if !(← verify (checkExterns := false) (extraLakeTargets := extraLakeTargets) (targetMod? := some mod) (strictBaseline := prod)) then IO.eprintln (red "✗ verification failed"); return 1
-    pure (true, !extraLakeTargets.isEmpty)
+    let some (q?, post) ← startVerifyPostBuild (checkExterns := false) (extraLakeTargets := extraLakeTargets) (targetMod? := some mod) (strictBaseline := prod)
+      | do IO.eprintln (red "✗ verification failed"); return 1
+    let vt ← kernelVerifyTarget (some mod)
+    pure (true, !extraLakeTargets.isEmpty, some vt, post, q?)
   let outOverride ← if prod then pure none else env "QED_OUT_DIR"
   let outDir := outDir?.getD (outOverride.elim (if prod then distDir else devDir) FilePath.mk)
   if outOverride.isNone then step s!"compiling Lean → {outDir}/"
-  if !(← buildJs outDir prod (alreadyBuilt := alreadyBuilt) (cObjsBuilt := cObjsBuilt) (sourceMap := wantMap) (mod? := some mod)) then IO.eprintln (red "✗ build failed"); return 1
-  if !(← emitDeployManifest outDir mod prod) then IO.eprintln (red "✗ deploy manifest validation failed"); return 1
-  if outOverride.isNone then
-    let bundlePaths ← clientBundlePaths outDir
-    let rawBytes ← bundlePaths.foldlM (init := ByteArray.empty) fun acc p => return acc ++ (← IO.FS.readBinFile p)
-    let sz ← if bundlePaths.isEmpty then pure 0 else (·.size) <$> Qed.Server.Prim.gzipCompress rawBytes
-    IO.println (green s!"✓ build complete → {outDir}{if ← (outDir / "server").pathExists then s!" + native binary {outDir}/server" else ""}, {sz} bytes gzipped to the client")
-  return 0
+  match ← buildJsStatus outDir prod (alreadyBuilt := alreadyBuilt) (cObjsBuilt := cObjsBuilt) (sourceMap := wantMap) (mod? := some mod)
+      (emitDeploy := true) (verifyTarget? := verifyTarget?) (postTasks := postTasks) (qedjs? := q?) with
+  | .verifyFailed => IO.eprintln (red "✗ verification failed"); return 1
+  | .buildFailed => IO.eprintln (red "✗ build failed"); return 1
+  | .manifestFailed => IO.eprintln (red "✗ deploy manifest validation failed"); return 1
+  | .ok =>
+      if outOverride.isNone then
+        let bundlePaths ← clientBundlePaths outDir
+        let rawBytes ← bundlePaths.foldlM (init := ByteArray.empty) fun acc p => return acc ++ (← IO.FS.readBinFile p)
+        let sz ← if bundlePaths.isEmpty then pure 0 else (·.size) <$> Qed.Server.Prim.gzipCompress rawBytes
+        IO.println (green s!"✓ build complete → {outDir}{if ← (outDir / "server").pathExists then s!" + native binary {outDir}/server" else ""}, {sz} bytes gzipped to the client")
+      return 0
 
 def cmdServe (args : List String) : IO UInt32 := do
   let posArgs := args.filter (· != "--dev")
@@ -492,16 +560,15 @@ private partial def devWatchLoop (qh : FilePath) (port sseUrl : String) (portNum
   devWatchLoop qh port sseUrl portNum sse? devEnv st
 
 def cmdDev : IO UInt32 := do
-  IO.FS.createDirAll devDir; let (qh, mod) := (← frameworkHome, ← jsRoot)
+  IO.FS.createDirAll devDir; let qh ← frameworkHome
   let sse? := (← Watch.DevSseServer.start (parsePort ((← env "QED_DEV_SSE_PORT").getD "0") 0)).toOption
   let sseUrl := (sse?.map (·.url)).getD ""
   let initWatcher? := (← Watch.FileWatcher.open "." (qh / "runtime").toString devSkipDirs.toArray).toOption
   let (initLeanMt, initCssMt, initRtMt) ← if initWatcher?.isSome then pure (0, 0, 0) else scanDevMtimes qh
   let t0 ← IO.monoMsNow; step "initial build"; clearLastBuildError
-  let initOk ← buildJs devDir (prod := false) (fastClientDev := true) (sourceMap := true) (sseUrl := sseUrl)
+  let initOk ← buildJs devDir (prod := false) (fastClientDev := true) (sourceMap := true) (sseUrl := sseUrl) (emitDeploy := true)
   let elapsed := (← IO.monoMsNow) - t0
   let (devEnv, devAuthNote) ← if initOk then
-      discard <| emitDeployManifest devDir mod
       let auth ← if ← deployManifestHasAuth devDir then
           if (← env "QED_AUTH_ISSUER").isNone then
             let authPort ← Qed.Server.Prim.freePort; discard <| spawnBg (← IO.appPath).toString #["dev-auth", toString authPort.toNat]; waitDevServerHealthy authPort

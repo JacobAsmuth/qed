@@ -4,31 +4,19 @@ import Qed.Lang
 
 namespace Qed
 
-@[noinline, nospecialize] private def wrapLocalView {S M O : Type} [ToJson S] [FromJson S] [ToJson O] (init : S) (view : S → Html M) (update : S → M → S × Option O) : String → Html LocalMsg :=
-  let dec (s : String) : S := ((Json.parse s).bind FromJson.fromJson).toOption.getD init
-  fun s => (view (dec s)).map fun m => { run := fun st => let (s', o) := update (dec st) m; (Json.render (ToJson.toJson s'), o.map (Json.render ∘ toJson)) }
-
-@[noinline, nospecialize] def LocalDef.of {S M O : Type} [ToJson S] [FromJson S] [ToJson O] (id : String) (init : S) (view : S → Html M) (update : S → M → S × Option O)
-    (hvalid : ∀ s, Html.valid (view s) = true := by qedProveValidHtml) : LocalDef :=
-  { id, init := Json.render (ToJson.toJson init), view := wrapLocalView init view update, valid_view := ⟨fun _ => by simpa [wrapLocalView, Html.valid] using hvalid _, trivial⟩ }
-
-@[noinline, nospecialize] def LocalDef.ofSimple {S M : Type} [ToJson S] [FromJson S] (id : String) (init : S) (view : S → Html M) (update : S → M → S)
-    (hvalid : ∀ s, Html.valid (view s) = true := by qedProveValidHtml) : LocalDef :=
-  LocalDef.of (O := String) id init view (fun s m => (update s m, none)) hvalid
-
-@[noinline, nospecialize] def LocalDef.ofProps {P S M O : Type} [FromJson P] [ToJson S] [FromJson S] [ToJson O] (id : String) (init : S) (view : P → S → Html M) (update : P → S → M → S × Option O)
-    (hvalid : ∀ p s, Html.valid (view p s) = true := by qedProveValidHtml) : LocalDef :=
-  { id, init := Json.render (toJson init), view := fun _ => .text ""
-    viewProps := some fun props => match (Json.parse props).bind (FromJson.fromJson (α := P)) with
-      | .error e => fun _ => .text s!"Invalid component props: {e}" | .ok p => wrapLocalView init (view p) (update p)
-    valid_view := ⟨fun _ => rfl, fun props _ => by dsimp only; cases (Json.parse props).bind (FromJson.fromJson (α := P)) with | error _ => rfl | ok p => simpa [wrapLocalView, Html.valid] using hvalid p _⟩ }
+@[inline] def LocalDef.of {S M O : Type} [ToJson S] [FromJson S] [ToJson O] (id : String) (init : S) (view : S → Html M) (update : S → M → S × Option O)
+    (hvalid : ∀ s, Html.valid (view s) = true := by qedProveValidHtml) : LocalDef := LocalDef.ofCore id init view update hvalid
+@[inline] def LocalDef.ofSimple {S M : Type} [ToJson S] [FromJson S] (id : String) (init : S) (view : S → Html M) (update : S → M → S)
+    (hvalid : ∀ s, Html.valid (view s) = true := by qedProveValidHtml) : LocalDef := LocalDef.ofSimpleCore id init view update hvalid
+@[inline] def LocalDef.ofProps {P S M O : Type} [FromJson P] [ToJson S] [FromJson S] [ToJson O] (id : String) (init : S) (view : P → S → Html M) (update : P → S → M → S × Option O)
+    (hvalid : ∀ p s, Html.valid (view p s) = true := by qedProveValidHtml) : LocalDef := LocalDef.ofPropsCore id init view update hvalid
 
 theorem LocalDef.of_view_roundtrip {S M O : Type} [LawfulJson S] [ToJson O] (id : String) (init s : S) (view : S → Html M)
     (update : S → M → S × Option O) (hvalid : ∀ x, Html.valid (view x) = true) (hdepth : LawfulJson.depthBound S ≤ 64) :
     (LocalDef.of id init view update hvalid).view (Json.render (toJson s)) =
       (view s).map (fun m => { run := fun st => let (s', o) := update (((Json.parse st).bind FromJson.fromJson).toOption.getD init) m
         (Json.render (ToJson.toJson s'), o.map fun x => Json.render (ToJson.toJson x)) }) := by
-  simp only [LocalDef.of, wrapLocalView, LocalDef.decode_toJson_eq s init hdepth]; rfl
+  simp only [LocalDef.of, LocalDef.ofCore, LocalDef.wrapView, LocalDef.decode_toJson_eq s init hdepth]; rfl
 
 theorem LocalDef.ofProps_view_roundtrip {P S M O : Type} [LawfulJson P] [LawfulJson S] [ToJson O] (id : String) (init s : S) (p : P)
     (view : P → S → Html M) (update : P → S → M → S × Option O) (hvalid : ∀ p x, Html.valid (view p x) = true)
@@ -36,15 +24,15 @@ theorem LocalDef.ofProps_view_roundtrip {P S M O : Type} [LawfulJson P] [LawfulJ
     (LocalDef.ofProps id init view update hvalid).viewForProps (Json.render (toJson p)) (Json.render (toJson s)) =
       (view p s).map (fun m => { run := fun st => let (next, out) := update p (((Json.parse st).bind FromJson.fromJson).toOption.getD init) m
         (Json.render (toJson next), out.map (Json.render ∘ toJson)) }) := by
-  simp only [LocalDef.viewForProps, LocalDef.ofProps, wrapLocalView, Option.map_some, Option.getD_some]
+  simp only [LocalDef.viewForProps, LocalDef.ofProps, LocalDef.ofPropsCore, LocalDef.wrapView, Option.map_some, Option.getD_some]
   rw [LawfulJson.parse_render_toJson p hdepthP]; simp only [LocalDef.decode_toJson_eq s init hdepthS]
 
 namespace Internal
-def mkApp (init : Model) (update : Model → Msg → Model × Cmd Msg) (template : View Model Msg) (start : Cmd Msg := .none)
+@[inline] def mkApp (init : Model) (update : Model → Msg → Model × Cmd Msg) (template : View Model Msg) (start : Cmd Msg := .none)
     (locals : List LocalDef := []) (styles : List Style := []) (onPort : Option (String → String → Option Msg) := none)
     (onSession : Option (Option String → Msg) := none) (valid_view : ∀ m, Html.valid (View.render template m) = true := by qedProveValidHtml) : App Model Msg :=
   mkAppCore init update template start locals styles onPort onSession valid_view
-def mkRoutedApp {R : Type} [Router R] [Inhabited R] (init : Model) (update : Model → Msg → Model × Cmd Msg) (template : View Model Msg)
+@[inline] def mkRoutedApp {R : Type} [Router R] [Inhabited R] (init : Model) (update : Model → Msg → Model × Cmd Msg) (template : View Model Msg)
     (onRoute : R → Msg) (start : Cmd Msg := .none) (locals : List LocalDef := []) (styles : List Style := [])
     (onPort : Option (String → String → Option Msg) := none) (onSession : Option (Option String → Msg) := none)
     (valid_view : ∀ m, Html.valid (View.render template m) = true := by qedProveValidHtml) : App Model Msg :=
@@ -53,17 +41,17 @@ defAppProjSimps mkApp (init : Model) (u : Model → Msg → Model × Cmd Msg) (t
   [init := (init, s), update := u, template := t, dehydrate := fun _ => "", rehydrate := fun _ => none]
 defAppProjSimps mkRoutedApp {R : Type} [Router R] [Inhabited R] (init : Model) (u : Model → Msg → Model × Cmd Msg) (t : View Model Msg) (r : R → Msg) (s l st p os hv) =>
   mkRoutedApp init u t r s l st p os hv with [init := (init, s), update := u, template := t, dehydrate := fun _ => "", rehydrate := fun _ => none]
-@[reducible, noinline, nospecialize] def App.withDehydrate {Model Msg : Type} (d : Dehydrate Model) (app : App Model Msg)
+@[reducible, inline] def App.withDehydrate {Model Msg : Type} (d : Dehydrate Model) (app : App Model Msg)
     (hview : ∀ m, View.render app.template (d.project m) = View.render app.template m := by qedProveDehydrateView) : App Model Msg := App.withDehydrateCore d app hview
 defAppProjSimps App.withDehydrate (d : Dehydrate Model) (app : App Model Msg) (hv) => App.withDehydrate d app hv with
   [init := app.init, update := app.update, template := app.template, dehydrate := d.dehydrate, rehydrate := d.rehydrate]
 @[simp] theorem App.withDehydrate_rehydrate_dehydrate (d : Dehydrate Model) (app : App Model Msg) (hv) (m : Model) :
     (App.withDehydrate d app hv).rehydrate ((App.withDehydrate d app hv).dehydrate m) = some (d.project m) := d.round_trip m
-@[reducible, noinline, nospecialize] def App.withFullDehydrate {Model Msg : Type} [LawfulJson Model] (app : App Model Msg) : App Model Msg := App.withDehydrate Dehydrate.full app (fun _ => rfl)
+@[reducible, inline] def App.withFullDehydrate {Model Msg : Type} [LawfulJson Model] (app : App Model Msg) : App Model Msg := App.withDehydrateCore Dehydrate.full app (fun _ => rfl)
 end Internal
 
 set_option linter.unusedVariables false in
-@[noinline, nospecialize] def App.guardRehydrate {Model Msg : Type} (Inv : Model → Prop) [DecidablePred Inv] (app : App Model Msg)
+@[inline] def App.guardRehydrate {Model Msg : Type} (Inv : Model → Prop) [DecidablePred Inv] (app : App Model Msg)
     (hpres : ∀ m m', Inv m → app.rehydrate (app.dehydrate m) = some m' → Inv m' := by qedProveDehydrateInv) : App Model Msg := App.guardRehydrateCore Inv app hpres
 defAppProjSimps App.guardRehydrate {Model Msg : Type} (Inv : Model → Prop) [DecidablePred Inv] (app : App Model Msg) (hp) =>
   App.guardRehydrate Inv app hp with [init := app.init, update := app.update, template := app.template, dehydrate := app.dehydrate]

@@ -491,36 +491,37 @@ private def isBuiltinQedFStrOnly (inRepo : Bool) (f : FilePath) (info : SyntaxSc
 private def addAllUnique (src arr : Array String) (seen : Std.HashSet String) : Array String × Std.HashSet String × Bool :=
   src.foldl (init := (arr, seen, false)) fun (a, s, ch) t => if s.contains t then (a, s, ch) else (a.push t, s.insert t, true)
 
+private def parMap {α β : Type} (xs : Array α) (f : α → β) : Array β :=
+  if xs.size < 16 then xs.map f else
+    let nW := min 8 xs.size; let chunk := (xs.size + nW - 1) / nW
+    (nW.fold (init := #[]) fun w _ acc => let s := w * chunk; let e := min xs.size (s + chunk); if s < e then acc.push (Task.spawn fun _ => (xs.extract s e).map f) else acc).foldl
+      (init := Array.mkEmpty xs.size) fun acc t => acc ++ t.get
+
 private def scanFixpoint (filesCs : Array (FilePath × String × Array Char)) (inRepo : Bool) :
     Nat → Array String → Std.HashSet String → CustomTokenMap → Bool → Bool → Bool → Bool →
     Array (FilePath × String × Array Char × SyntaxScanInfo) →
     (Array (FilePath × String × Array Char × SyntaxScanInfo) × CustomTokenMap × Bool × Bool)
   | 0, _, _, prepared, projInterp, _, projUB, _, loaded => (loaded, prepared, projInterp, projUB)
   | fuel + 1, known, knownSet, prepared, _, projSynGen, projUB, projUD, _ =>
-      let (iterLoaded, allHdr, _, allLex, _, hasInterp, hasSynGen, hasUB, hasUD) :=
-        filesCs.foldl (init := (Array.mkEmpty filesCs.size, #[], ({} : Std.HashSet String), #[], ({} : Std.HashSet String), false, projSynGen, projUB, projUD))
-          fun (ld, ah, hs, al, ls, hi, hsg, hub, hud) (f, src, cs) =>
-            let info := extractLoop { cs, n := cs.size, known := prepared, ignoreDelim := projUD } 0 0 0 0 0 0 0 24 #[] {}
-            let (ah', hs', _) := addAllUnique info.headerTokens ah hs
-            let (al', ls', _) := addAllUnique info.allLexerStrings al ls
-            let hi' := hi || (info.interpCount > 0 && !isBuiltinQedFStrOnly inRepo f info)
-            (ld.push (f, src, cs, info), ah', hs', al', ls', hi', hsg || info.hasSyntaxGen, hub || info.hasUnbalancedBrace, hud || info.hasUnbalancedDelim)
-      let delimFlipped := !projUD && hasUD
+      let extracted := parMap filesCs fun (f, src, cs) => (f, src, cs, extractLoop { cs, n := cs.size, known := prepared, ignoreDelim := projUD } 0 0 0 0 0 0 0 24 #[] {})
+      let (allHdr, _, allLex, _, hasInterp, hasSynGen, hasUB, hasUD) :=
+        extracted.foldl (init := (#[], ({} : Std.HashSet String), #[], ({} : Std.HashSet String), false, projSynGen, projUB, projUD))
+          fun (ah, hs, al, ls, hi, hsg, hub, hud) (f, _, _, info) =>
+            let (ah', hs', _) := addAllUnique info.headerTokens ah hs; let (al', ls', _) := addAllUnique info.allLexerStrings al ls
+            (ah', hs', al', ls', hi || (info.interpCount > 0 && !isBuiltinQedFStrOnly inRepo f info), hsg || info.hasSyntaxGen, hub || info.hasUnbalancedBrace, hud || info.hasUnbalancedDelim)
       let (k', ks', added) := addAllUnique (if hasSynGen then allLex else allHdr) known knownSet
-      if !added && !delimFlipped then (iterLoaded, prepared, hasInterp, hasUB)
-      else scanFixpoint filesCs inRepo fuel k' ks' (if added then prepareCustomTokens k' else prepared) hasInterp hasSynGen hasUB hasUD iterLoaded
+      if !added && !(!projUD && hasUD) then (extracted, prepared, hasInterp, hasUB)
+      else scanFixpoint filesCs inRepo fuel k' ks' (if added then prepareCustomTokens k' else prepared) hasInterp hasSynGen hasUB hasUD extracted
 
 private def scanFilesForbidden (fileSrcs : Array (FilePath × String)) (inRepo : Bool) : Array (FilePath × Nat × String) :=
   if !fileSrcs.any (fun (_, s) => hasForbiddenSubstr s) then #[]
   else
-    let filesCs := fileSrcs.map fun (f, s) => (f, s, s.toList.toArray)
+    let filesCs := parMap fileSrcs fun (f, s) => (f, s, s.toList.toArray)
     let maxIters := max 64 (max (fileSrcs.size * 8) ((fileSrcs.foldl (init := 0) fun a (_, s) => a + s.length) / 8))
     let (loaded, prepared, projInterp, projUB) := scanFixpoint filesCs inRepo maxIters #[] {} {} false false false false #[]
-    loaded.foldl (init := #[]) fun acc (f, src, cs, info) =>
-      if !hasForbiddenSubstr src then acc
-      else
-        let useAllInterp := projInterp || info.hasAtInterpMacro || (info.interpCount > 0 && !isBuiltinQedFStrOnly inRepo f info)
-        (findForbiddenTokensWith cs prepared useAllInterp projUB).foldl (init := acc) fun a (ln, tok) => a.push (f, ln, tok)
+    (parMap (loaded.filter fun (_, src, _, _) => hasForbiddenSubstr src) fun (f, _, cs, info) =>
+      let useAllInterp := projInterp || info.hasAtInterpMacro || (info.interpCount > 0 && !isBuiltinQedFStrOnly inRepo f info)
+      (findForbiddenTokensWith cs prepared useAllInterp projUB).map fun (ln, tok) => (f, ln, tok)).foldl (init := #[]) (· ++ ·)
 
 def findForbiddenTokens (src : String) : Array (Nat × String) :=
   (scanFilesForbidden #[(⟨""⟩, src)] false).map fun (_, ln, tok) => (ln, tok)
@@ -615,22 +616,26 @@ private def ensureQedjsEnv (q? : Option QedjsEnv) (needBuild : Bool := true) : I
 
 private def addUniq (xs : Array String) (m : String) : Array String := if xs.contains m then xs else xs.push m
 
-def kernelEnvClean (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (targetMod? : Option String := none) : IO Bool := do
+def kernelVerifyTarget (targetMod? : Option String := none) : IO (Array String × Bool) := do
   let (root, hasExamples) := (← webRoot, ← isInRepo)
-  let some q ← ensureQedjsEnv q? (!hasExamples) | return false
   if hasExamples then
     let mods := targetMod?.elim id (fun tm ms => addUniq ms tm) (addUniq #[
       "Qed", "Qed.Driver", "Qed.Server.Native", "Qed.Server.Db.Migrate", "Qed.Server.Db.MigrateExec", "Qed.Cloud.Proofs", "Qed.Cloud.GcpApi", "Qed.Cloud.Executor",
       "Qed.Proofs.DomArena", "Qed.Proofs.ViewPatch", "Qed.Proofs.KeyedReconcile", "Qed.Proofs.Hydration", "Js.Backend", "Js.Proofs",
       "Examples.Counter", "Examples.Todo", "Examples.Signup", "Examples.Chat", "Examples.Bookshelf", "Examples.CloudBooks", "Examples.LiveRoom",
       "QedTests.ServerChecks", "QedTests.DbChecks", "QedTests.SpeculativeChecks", "QedTests.JsGate", "QedTests.VerificationChecks", "QedTests.CloudChecks"] root)
-    q.run (#["--verify-env"] ++ mods) (quiet := true)
+    return (mods, false)
   else
     let jsMod ← jsRoot; let mut mods := #[root]
     if ← (modLeanPath jsMod).pathExists then mods := addUniq mods jsMod
     if let some tm := targetMod? then mods := addUniq mods tm
-    if !alreadyBuilt then if (← shQuiet "lake" (#["build"] ++ mods)) != 0 then return false
-    q.run (#["--verify-env", "--skip-qed"] ++ mods) (quiet := true)
+    return (mods, true)
+
+def kernelEnvClean (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (targetMod? : Option String := none) : IO Bool := do
+  let (mods, skipFw) ← kernelVerifyTarget targetMod?
+  let some q ← ensureQedjsEnv q? skipFw | return false
+  if skipFw && !alreadyBuilt then if (← shQuiet "lake" (#["build"] ++ mods)) != 0 then return false
+  q.run (#["--verify-env"] ++ (if skipFw then #["--skip-qed"] else #[]) ++ mods) (quiet := true)
 
 def externsCovered (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) : IO Bool := do
   let rtPath ← runtimeFile "qed_rt.mjs"
@@ -655,22 +660,22 @@ def externsCovered (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false)
   q.run (#["--check-externs", rtPath.toString] ++ mods ++ #["--"] ++ entries) (quiet := true)
 
 private def spawnIf (cond : Bool) (act : IO Bool) : IO (Task (Except IO.Error Bool)) := IO.asTask (if cond then act else pure true)
-private def waitAllOk (tasks : List (Task (Except IO.Error Bool))) : IO Bool :=
+def waitAllOk (tasks : List (Task (Except IO.Error Bool))) : IO Bool :=
   tasks.foldlM (init := true) fun ok t => return ((← IO.wait t).toOption.getD false) && ok
 
-def verify (checkExterns : Bool := true) (extraLakeTargets : Array String := #[]) (targetMod? : Option String := none)
-    (strictBaseline : Bool := true) : IO Bool := do
+def startVerifyPostBuild (checkExterns : Bool := true) (extraLakeTargets : Array String := #[]) (targetMod? : Option String := none)
+    (strictBaseline : Bool := true) : IO (Option (Option QedjsEnv × List (Task (Except IO.Error Bool)))) := do
   step "verifying proofs & axioms"
   let hasExamples ← isInRepo
   let tGrep ← IO.asTask grepForbidden; let tEff ← spawnIf hasExamples effectsCovered
-  let tGraph ← spawnIf hasExamples buildGraphClean; let tLp ← IO.asTask lakeEnvLeanPath
-  if !(← waitAllOk [tGrep]) then
-    discard <| waitAllOk [tEff, tGraph]; discard <| IO.wait tLp; return false
+  let tGraph ← spawnIf hasExamples buildGraphClean; let tLp ← IO.asTask (if hasExamples then lakeEnvLeanPath else pure none)
   let base ← if hasExamples then pure #["Qed", "Qed.Driver", "QedServer", "QedProofs", "JsProofs", "qedjs", "Examples", "QedTests"]
     else do let (root, jsMod) := (← webRoot, ← jsRoot); pure (if checkExterns && jsMod != root then #[root, jsMod] else #[root])
   let extra := targetMod?.elim extraLakeTargets (addUniq extraLakeTargets ·)
-  if (← shLakeBuild (#["build"] ++ base ++ extra.filter (!base.contains ·))) != 0 then
-    discard <| waitAllOk [tEff, tGraph]; discard <| IO.wait tLp; return false
+  let buildOk := (← shLakeBuild (#["build"] ++ base ++ extra.filter (!base.contains ·))) == 0
+  let grepOk ← waitAllOk [tGrep]
+  if !buildOk || !grepOk then
+    discard <| waitAllOk [tEff, tGraph]; discard <| IO.wait tLp; return none
   let lp? := (← IO.wait tLp).toOption.join
   let q? ← match ← resolveQedjsBin (needBuild := false), lp? with
     | some bin, some leanPath => pure (some { bin, leanPath : QedjsEnv }) | _, _ => resolveQedjsEnv (needBuild := false)
@@ -681,8 +686,13 @@ def verify (checkExterns : Bool := true) (extraLakeTargets : Array String := #[]
     if !(← defaultBaselinePath.pathExists) then return true
     let checkMod ← match targetMod? with | some tm => pure tm | none => jsRoot
     checkBaselineCompat q checkMod defaultBaselinePath (strict := strictBaseline)
+  return some (q?, [tEff, tGraph, tAxiom, tExt, tBaseline])
+
+def verify (checkExterns : Bool := true) (extraLakeTargets : Array String := #[]) (targetMod? : Option String := none)
+    (strictBaseline : Bool := true) : IO Bool := do
+  let some (q?, postTasks) ← startVerifyPostBuild checkExterns extraLakeTargets targetMod? strictBaseline | return false
   let okKernel ← kernelEnvClean q? (alreadyBuilt := true) (targetMod? := targetMod?)
-  return (← waitAllOk [tEff, tGraph, tAxiom, tExt, tBaseline]) && okKernel
+  return (← waitAllOk postTasks) && okKernel
 
 def cmdCheck : IO UInt32 := do
   if ← verify (checkExterns := true) (strictBaseline := false) then IO.println (green "✓ verified"); return 0

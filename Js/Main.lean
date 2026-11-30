@@ -11,11 +11,13 @@ def parseEntry (s : String) : Name × String :=
 def splitDashes : List String → List String × List String
   | [] => ([], []) | "--" :: rest => ([], rest) | a :: rest => let (h, t) := splitDashes rest; (a :: h, t)
 
-private unsafe def enableInitExecUnsafe : IO Unit := Lean.enableInitializersExecution
-@[implemented_by enableInitExecUnsafe] private opaque enableInitExec : IO Unit
-
 private def fail {α : Type} (msg : String) : IO α := throw (IO.userError msg)
 private def orThrow {α : Type} : Except String α → IO α | .ok v => pure v | .error e => fail e
+
+private def readNameMapExt {α : Type} [Inhabited α] (ext : SimplePersistentEnvExtension α (NameMap α))
+    (keyOf : α → Name) (env : Environment) : NameMap α :=
+  env.header.moduleNames.size.fold (init := {}) fun i _ acc =>
+    (ext.getModuleEntries env i).foldl (fun m x => m.insert (keyOf x) x) acc
 
 private def isStrictlyInsideDir (realDir realPath : System.FilePath) : Bool :=
   let base := realDir.toString
@@ -41,17 +43,19 @@ private def verifyModuleProvenance (env : Environment) : IO Unit := do
             let r ← IO.FS.realPath cand; fwRoot? := some r; pure r
       checkOlean modName "framework" fwRoot "Qed library"
 
-private def loadEnv (mods : List String) (loadExts : Bool := false) : IO Environment := do
-  if loadExts then enableInitExec
-  let env ← importModules (mods.map fun m => ({ module := m.toName } : Import)).toArray {} (trustLevel := 1024) (leakEnv := true) (loadExts := loadExts)
+private def loadEnv (mods : List String) : IO Environment := do
+  let env ← importModules (mods.map fun m => ({ module := m.toName } : Import)).toArray {} (trustLevel := 1024) (leakEnv := true) (loadExts := false)
   verifyModuleProvenance env; return env
 
 private structure JsCliFlags where
   min : Bool := false
   sourceMap : Bool := false
   skipVerify : Bool := false
+  skipQed : Bool := false
   rt? : Option String := none
   css? : Option (String × String) := none
+  deployOut? : Option (String × String) := none
+  verifyMods : List String := []
   assetsDir? : Option String := none
   deployName? : Option String := none
   dbName? : Option String := none
@@ -61,13 +65,17 @@ private def parseJsFlags : List String → JsCliFlags → Except String (JsCliFl
   | "--min" :: r, f => parseJsFlags r { f with min := true }
   | "--sourcemap" :: r, f => parseJsFlags r { f with sourceMap := true }
   | "--skip-verify" :: r, f => parseJsFlags r { f with skipVerify := true }
+  | "--skip-qed" :: r, f => parseJsFlags r { f with skipQed := true }
   | "--rt" :: p :: r, f => parseJsFlags r { f with rt? := some p }
   | "--assets-dir" :: d :: r, f => parseJsFlags r { f with assetsDir? := some d }
   | "--deploy" :: n :: r, f => parseJsFlags r { f with deployName? := some n }
   | "--db" :: n :: r, f => parseJsFlags r { f with dbName? := some n }
+  | "--verify-mods" :: ms :: r, f => parseJsFlags r { f with verifyMods := f.verifyMods ++ (ms.splitOn ",").filter (!·.isEmpty) }
   | "--css" :: cp :: ad :: r, f => parseJsFlags r { f with css? := some (cp, ad) }
+  | "--deploy-manifest" :: outJson :: rootMod :: r, f => parseJsFlags r { f with deployOut? := some (outJson, rootMod) }
   | ["--css"], _ | ["--css", _], _ => .error "missing arguments for `--css <out.css> <appDecl>`"
-  | [a], f => if a == "--rt" || a == "--assets-dir" || a == "--deploy" || a == "--db" then .error s!"missing argument for `{a}`" else .ok (f, [a])
+  | ["--deploy-manifest"], _ | ["--deploy-manifest", _], _ => .error "missing arguments for `--deploy-manifest <out.json> <rootMod>`"
+  | [a], f => if ["--rt", "--assets-dir", "--deploy", "--db", "--verify-mods"].contains a then .error s!"missing argument for `{a}`" else .ok (f, [a])
   | a :: r, f => do let (f', rem) ← parseJsFlags r f; return (f', a :: rem)
 
 private def writeFileMkdir (path : System.FilePath) (content : String) : IO Unit := do
@@ -154,7 +162,7 @@ private partial def scanDeployAssetsRec (realDir curDir : System.FilePath) (relP
 
 private def findDeploySpec (env : Environment) (rootMod : String) (deployName? : Option String := none) :
     Except String (Option Qed.Cloud.DeploySpec) :=
-  let reg : List (Name × Qed.Cloud.DeployInfo) := (Qed.Cloud.deployRegistry.getState env).toList
+  let reg : List (Name × Qed.Cloud.DeployInfo) := (readNameMapExt Qed.Cloud.deployRegistry (·.deployName) env).toList
   let inRoot := (env.getModuleIdx? rootMod.toName).elim [] fun idx => reg.filter fun (_, di) => env.getModuleIdxFor? di.specConst == some idx
   match deployName? with
   | some want =>
@@ -167,40 +175,37 @@ private def findDeploySpec (env : Environment) (rootMod : String) (deployName? :
 
 private def resolveDeployServer (env : Environment) (deploy? : Option Qed.Cloud.DeploySpec) : Option Name :=
   deploy?.bind fun d =>
-    ((Qed.Server.fullstackRegistry.getState env).toList.findSome? fun (n, fi) =>
+    ((readNameMapExt Qed.Server.fullstackRegistry (·.fullstackName) env).toList.findSome? fun (n, fi) =>
       if n.toString == d.appName || fi.fullstackName.toString == d.appName then some fi.serverName else none).orElse
-    fun _ => (Qed.serverRegistry.getState env).toList.findSome? fun (n, si) =>
+    fun _ => (readNameMapExt Qed.serverRegistry (·.serverName) env).toList.findSome? fun (n, si) =>
       if n.toString == d.appName || si.serverName.toString == d.appName then some si.serverName else none
 
-private def toDeployDbManifest (di : Qed.Server.DatabaseInfo) : Qed.Deploy.DeployDbManifest := {
-  shortName := di.shortName, secrets := di.secrets.toList, hasDevFallback := di.hasDevFallback,
-  isManaged := di.isManaged, envSpecs := di.envSpecs,
-  tables := di.tables.toList.map fun t => {
-    tableName := t.tableName, hasReadPolicy := t.hasReadPolicy, hasInsertPolicy := t.hasInsertPolicy,
-    hasUpdatePolicy := t.hasUpdatePolicy, hasDeletePolicy := t.hasDeletePolicy, hasTransInv := t.hasTransInv,
-    columns := t.columns.toList.map fun c => {
-      name := c.name, isPrimaryKey := c.isPrimaryKey, isImmutable := c.isImmutable,
-      isUnique := c.isUnique, isNullable := c.isNullable, refs? := c.refs? } } }
+private def toDeployDbManifest (di : Qed.Server.DatabaseInfo) : Qed.Deploy.DeployDbManifest :=
+  { shortName := di.shortName, secrets := di.secrets.toList, hasDevFallback := di.hasDevFallback, isManaged := di.isManaged, envSpecs := di.envSpecs
+    tables := di.tables.toList.map fun t =>
+      { tableName := t.tableName, hasReadPolicy := t.hasReadPolicy, hasInsertPolicy := t.hasInsertPolicy,
+        hasUpdatePolicy := t.hasUpdatePolicy, hasDeletePolicy := t.hasDeletePolicy, hasTransInv := t.hasTransInv
+        columns := t.columns.toList.map fun c =>
+          { name := c.name, isPrimaryKey := c.isPrimaryKey, isImmutable := c.isImmutable, isUnique := c.isUnique, isNullable := c.isNullable, refs? := c.refs? } } }
 
-private def toDeployServerManifest (si : Qed.ServerInfo) : Qed.Deploy.DeployServerManifest := {
-  name := si.serverName.toString, shortName := si.shortName, hasState := si.hasState,
-  ownSecrets := si.ownSecrets.toList, hasHttpRoutes := si.hasHttpRoutes,
-  methods := si.methods.toList.map fun mt => { name := mt.name, isReadOnly := mt.isReadOnly, requiresAuth := mt.requiresAuth },
-  channels := si.channels.toList, jobs := si.jobs.toList }
+private def toDeployServerManifest (si : Qed.ServerInfo) : Qed.Deploy.DeployServerManifest :=
+  { name := si.serverName.toString, shortName := si.shortName, hasState := si.hasState, ownSecrets := si.ownSecrets.toList, hasHttpRoutes := si.hasHttpRoutes
+    methods := si.methods.toList.map fun mt => { name := mt.name, isReadOnly := mt.isReadOnly, requiresAuth := mt.requiresAuth }
+    channels := si.channels.toList, jobs := si.jobs.toList }
 
 private def extractFromEnv (env : Environment) (rootMod : String)
     (targetServer? : Option Name := none) (explicitTarget : Bool := false) : Qed.Deploy.DeployManifest :=
-  let (srvReg, dbReg, authReg, extReg) :=
-    (Qed.serverRegistry.getState env, Qed.Server.databaseRegistry.getState env, Qed.Server.authRegistry.getState env, Qed.Server.externalRegistry.getState env)
+  let srvReg := readNameMapExt Qed.serverRegistry (·.serverName) env
+  let dbReg := readNameMapExt Qed.Server.databaseRegistry (·.dbName) env
+  let authReg := readNameMapExt Qed.Server.authRegistry (·.authName) env
+  let extReg := readNameMapExt Qed.Server.externalRegistry (·.serviceName) env
   let modIdx? := env.getModuleIdx? rootMod.toName
   let inRootMod (c : Name) : Bool := match modIdx?, env.getModuleIdxFor? c with
     | some ri, some di => ri == di | _, _ => rootMod.isEmpty || c.toString == rootMod || c.toString.startsWith (rootMod ++ ".")
   let server? : Option Qed.ServerInfo := match targetServer? with
-    | some srvName => srvReg.find? srvName
-    | none => if explicitTarget then none else (srvReg.toList.find? fun (_, si) => inRootMod (si.serverName ++ `dispatchM)).map Prod.snd
-  let databases : List Qed.Server.DatabaseInfo := match server? with
-    | some si => dbReg.toList.filterMap fun (_, di) => if si.databases.contains di.configConst then some di else none
-    | none => if explicitTarget then [] else dbReg.toList.filterMap fun (_, di) => if inRootMod di.configConst then some di else none
+    | some n => srvReg.find? n | none => if explicitTarget then none else (srvReg.toList.find? fun (_, si) => inRootMod (si.serverName ++ `dispatchM)).map Prod.snd
+  let databases : List Qed.Server.DatabaseInfo := dbReg.toList.filterMap fun (_, di) =>
+    if match server? with | some si => si.databases.contains di.configConst | none => !explicitTarget && inRootMod di.configConst then some di else none
   let authInfo? : Option Qed.Server.AuthInfo := match server? with
     | some si => si.authName?.bind authReg.find?
     | none => if explicitTarget then none else (authReg.toList.find? fun (_, ai) => inRootMod ai.configConst).map Prod.snd
@@ -213,75 +218,66 @@ private def extractFromEnv (env : Environment) (rootMod : String)
     egress := (rawEgress.filter fun o => !o.isEmpty && Qed.Deploy.isValidEgressOrigin o).eraseDups,
     databases := databases.map toDeployDbManifest, auth? := authInfo?.map (·.spec), server? := server?.map toDeployServerManifest }
 
-private def prepareDeployManifest (rootMod : String) (rest : List String) :
+private def buildDeployManifest (env : Environment) (rootMod : String) (deployName? assetsDir? : Option String) :
     IO (Qed.Deploy.DeployManifest × Option Qed.Cloud.DeploySpec) := do
-  let (flags, mods) ← orThrow (parseJsFlags rest {}); let targetMods := if mods.isEmpty then [rootMod] else mods
-  discard <| orThrow (Js.verifyProjectEnv (← loadEnv targetMods (loadExts := false)) (skipFramework := false))
-  let env ← loadEnv targetMods (loadExts := true)
-  let assets ← flags.assetsDir?.elim (pure []) fun d => do
+  let assets ← assetsDir?.elim (pure []) fun d => do
     let dir := System.FilePath.mk d
     if !(← dir.pathExists) then pure [] else
       let rd ← IO.FS.realPath dir; return ((← scanDeployAssetsRec rd rd "" #[]).qsort (·.path < ·.path)).toList
-  let deploy? ← orThrow (findDeploySpec env rootMod flags.deployName?)
-  let manifest : Qed.Deploy.DeployManifest := {
-    extractFromEnv env rootMod (resolveDeployServer env deploy?) (explicitTarget := deploy?.isSome) with deploy?, assets
-  }
+  let deploy? ← orThrow (findDeploySpec env rootMod deployName?)
+  let manifest : Qed.Deploy.DeployManifest := { extractFromEnv env rootMod (resolveDeployServer env deploy?) (explicitTarget := deploy?.isSome) with deploy?, assets }
   orThrow manifest.validate; return (manifest, deploy?)
+
+private def prepareDeployManifest (rootMod : String) (rest : List String) :
+    IO (Qed.Deploy.DeployManifest × Option Qed.Cloud.DeploySpec) := do
+  let (flags, mods) ← orThrow (parseJsFlags rest {})
+  let env ← loadEnv (if mods.isEmpty then [rootMod] else mods)
+  discard <| orThrow (Js.verifyProjectEnv env (skipFramework := false))
+  buildDeployManifest env rootMod flags.deployName? flags.assetsDir?
 
 private def extractDbSchemaBaseline (rootMod : String) (rest : List String) : IO Qed.Server.Db.Migrate.SchemaBaseline := do
   let (flags, mods) ← orThrow (parseJsFlags rest {})
-  let targetMods := if mods.isEmpty then [rootMod] else mods
-  if !flags.skipVerify then
-    discard <| orThrow (Js.verifyProjectEnv (← loadEnv targetMods (loadExts := false)) (skipFramework := false))
-  let env ← loadEnv targetMods (loadExts := true)
-  let srvReg := Qed.serverRegistry.getState env
-  let dbReg := Qed.Server.databaseRegistry.getState env
-  let isUserConst (c : Name) : Bool :=
-    match env.getModuleIdxFor? c with
-    | some idx =>
-        match env.header.moduleNames[idx.toNat]? with
-        | some mn => !Js.isFrameworkModule mn && !Js.isToolchainModule mn
-        | none => false
-    | none => true
+  let env ← loadEnv (if mods.isEmpty then [rootMod] else mods)
+  if !flags.skipVerify then discard <| orThrow (Js.verifyProjectEnv env (skipFramework := false))
+  let srvReg := readNameMapExt Qed.serverRegistry (·.serverName) env
+  let dbReg := readNameMapExt Qed.Server.databaseRegistry (·.dbName) env
+  let isUserConst (c : Name) : Bool := (env.getModuleIdxFor? c).elim true fun idx =>
+    (env.header.moduleNames[idx.toNat]?).any fun mn => !Js.isFrameworkModule mn && !Js.isToolchainModule mn
   let (activeServers, rawDbs) ← match flags.deployName? with
-    | some wantDeploy =>
-        let deploy? ← orThrow (findDeploySpec env rootMod (some wantDeploy))
-        let some srvName := resolveDeployServer env deploy?
-          | fail s!"`deploy {wantDeploy}` does not reference a server in `{rootMod}`"
-        let some si := srvReg.find? srvName
-          | fail s!"unknown server `{srvName}` for `deploy {wantDeploy}`"
-        let srvDbs := dbReg.toList.filterMap fun (_, di) => if si.databases.contains di.configConst then some di else none
-        pure ([si], srvDbs)
-    | none =>
-        let userSrvs := srvReg.toList.filterMap fun (_, si) =>
-          if isUserConst (si.serverName ++ `dispatchM) then some si else none
-        let srvDbConsts := userSrvs.flatMap (·.databases.toList)
-        let allUserDbs := dbReg.toList.filterMap fun (_, di) =>
-          if srvDbConsts.contains di.configConst || isUserConst di.configConst then some di else none
-        pure (userSrvs, allUserDbs)
-  let sortedRaw := (rawDbs.toArray.qsort fun a b => a.shortName < b.shortName || (a.shortName == b.shortName && a.dbName.toString < b.dbName.toString)).toList
-  let dbs ← match flags.dbName? with
-    | none => pure sortedRaw
     | some want =>
-        let matched := sortedRaw.filter fun di => di.shortName == want || di.dbName.toString == want
-        if !matched.isEmpty then pure matched
-        else
-          let anyMatched := dbReg.toList.filterMap fun (_, di) =>
-            if di.shortName == want || di.dbName.toString == want then some di else none
-          if !anyMatched.isEmpty then pure anyMatched
-          else fail s!"unknown database `{want}` in `{rootMod}`"
-  let authPrimaryConsts : List Name := activeServers.filterMap fun si =>
-    if si.hasOnCreateAccount then si.databases[0]? else none
+        let some srvName := resolveDeployServer env (← orThrow (findDeploySpec env rootMod (some want)))
+          | fail s!"`deploy {want}` does not reference a server in `{rootMod}`"
+        let some si := srvReg.find? srvName | fail s!"unknown server `{srvName}` for `deploy {want}`"
+        pure ([si], dbReg.toList.filterMap fun (_, di) => if si.databases.contains di.configConst then some di else none)
+    | none =>
+        let userSrvs := srvReg.toList.filterMap fun (_, si) => if isUserConst (si.serverName ++ `dispatchM) then some si else none
+        let srvDbs := userSrvs.flatMap (·.databases.toList)
+        pure (userSrvs, dbReg.toList.filterMap fun (_, di) => if srvDbs.contains di.configConst || isUserConst di.configConst then some di else none)
+  let sortedRaw := (rawDbs.toArray.qsort fun a b => a.shortName < b.shortName || (a.shortName == b.shortName && a.dbName.toString < b.dbName.toString)).toList
+  let dbs ← flags.dbName?.elim (pure sortedRaw) fun want => do
+    let matchesDb (di : Qed.Server.DatabaseInfo) := di.shortName == want || di.dbName.toString == want
+    let m1 := sortedRaw.filter matchesDb
+    if !m1.isEmpty then pure m1 else
+      let m2 := dbReg.toList.filterMap fun (_, di) => if matchesDb di then some di else none
+      if !m2.isEmpty then pure m2 else fail s!"unknown database `{want}` in `{rootMod}`"
+  let authPrimary := activeServers.filterMap fun si => if si.hasOnCreateAccount then si.databases[0]? else none
   let snaps ← dbs.mapM fun di => do
-    let cfg ← evalDbConfig env di.configConst
-    let encCols : List (String × List Qed.Server.Db.Migrate.EncColMeta) := di.tables.toList.filterMap fun t =>
-      let ems := t.columns.toList.filterMap fun c =>
-        c.encKey?.map fun ek =>
-          { colName := c.name, keyEnv := ek.keyEnv, fallback? := ek.fallback?, prevKeys := ek.prevKeys : Qed.Server.Db.Migrate.EncColMeta }
+    let encCols := di.tables.toList.filterMap fun t =>
+      let ems := t.columns.toList.filterMap fun c => c.encKey?.map fun ek => { colName := c.name, keyEnv := ek.keyEnv, fallback? := ek.fallback?, prevKeys := ek.prevKeys : Qed.Server.Db.Migrate.EncColMeta }
       if ems.isEmpty then none else some (t.tableName, ems)
-    let hasAuthUsers := authPrimaryConsts.contains di.configConst
-    return Qed.Server.Db.Migrate.DbSchemaSnap.ofDbConfig cfg encCols hasAuthUsers
+    return Qed.Server.Db.Migrate.DbSchemaSnap.ofDbConfig (← evalDbConfig env di.configConst) encCols (authPrimary.contains di.configConst)
   return Qed.Server.Db.Migrate.SchemaBaseline.mkChecked rootMod snaps
+
+private def verifyModsAuto (mods : List String) (skipFw : Bool) : IO Nat := do
+  if let some env ← tryImport mods then orThrow (Js.verifyProjectEnv env skipFw)
+  else let (fw, usr) := mods.partition (Js.isFrameworkModule ·.toName); parSum (verifyModBatch fw skipFw) (verifyModBatch usr skipFw)
+
+private def writeOrPrint (outPath rendered summary : String) : IO Unit := do
+  if outPath == "-" then IO.println rendered else writeFileMkdir outPath (rendered ++ "\n"); IO.println s!"wrote {outPath} ({summary})"
+
+private def parseModDecls (usage : String) : List String → IO (String × List String)
+  | m :: "--" :: ds | m :: ds => if ds.isEmpty then fail usage else pure (m, ds)
+  | [] => fail usage
 
 def main (args : List String) : IO Unit := do
   Lean.initSearchPath (← Lean.findSysroot)
@@ -290,34 +286,25 @@ def main (args : List String) : IO Unit := do
     let (m, _) ← prepareDeployManifest rootMod rest; writeFileMkdir outJson (m.render ++ "\n")
     IO.println s!"wrote {outJson} (mode={m.mode}, secrets={m.secrets.length}, dbs={m.databases.length}, egress={m.egress.length}, auth={m.auth?.isSome})"
   | "--emit-db-schema" :: outJson :: rootMod :: rest =>
-    let baseline ← extractDbSchemaBaseline rootMod rest
-    let rendered := Qed.Json.render (Qed.toJson baseline)
-    if outJson == "-" then IO.println rendered
-    else writeFileMkdir outJson (rendered ++ "\n"); IO.println s!"wrote {outJson} (dbs={baseline.databases.length}, hash={baseline.schemaHash})"
+    let b ← extractDbSchemaBaseline rootMod rest
+    writeOrPrint outJson (Qed.Json.render (Qed.toJson b)) s!"dbs={b.databases.length}, hash={b.schemaHash}"
   | "--emit-cloud-plan" :: outJson :: rootMod :: envStr :: prStr :: prodProject :: nonProdProject :: tenantStr :: appStr :: buildHash :: rest =>
     let key ← orThrow (Qed.Cloud.DeployKey.mkCheckedStr prodProject nonProdProject tenantStr appStr envStr prStr)
     let (manifest, deploy?) ← prepareDeployManifest rootMod rest
     let spec := deploy?.getD { name := rootMod, appName := rootMod }; orThrow spec.validate
-    let plan := Qed.Cloud.compileInfra key buildHash spec manifest; let rendered := Qed.Json.render plan.toJson
-    if outJson == "-" then IO.println rendered
-    else writeFileMkdir outJson (rendered ++ "\n"); IO.println s!"wrote {outJson} (service={plan.cloudRunName}, regions={plan.regions.length}, secrets={plan.secretNames.length})"
+    let p := Qed.Cloud.compileInfra key buildHash spec manifest
+    writeOrPrint outJson (Qed.Json.render p.toJson) s!"service={p.cloudRunName}, regions={p.regions.length}, secrets={p.secretNames.length}"
   | "--verify-env" :: rest =>
     let skipFw := rest.contains "--skip-qed"; let mods := rest.filter (· ≠ "--skip-qed")
     if mods.isEmpty then fail "usage: qedjs --verify-env [--skip-qed] <module>…"
-    let total ← if let some env ← tryImport mods then orThrow (Js.verifyProjectEnv env skipFw)
-      else let (fw, usr) := mods.partition (Js.isFrameworkModule ·.toName); parSum (verifyModBatch fw skipFw) (verifyModBatch usr skipFw)
-    IO.println s!"kernel-verified {total} declarations across {mods.length} root module(s)"
+    IO.println s!"kernel-verified {← verifyModsAuto mods skipFw} declarations across {mods.length} root module(s)"
   | "--check-externs" :: rtPath :: rest =>
     let (mods, entryArgs) := splitDashes rest
     if mods.isEmpty || entryArgs.isEmpty then fail "usage: qedjs --check-externs <rt.mjs> <module>… -- <decl>[:<export>]…"
     let (_, externs) ← orThrow (Js.collectProgramExterns (← loadEnv mods) (entryArgs.map (parseEntry · |>.1)))
     orThrow (Js.checkRtExterns (Js.rtExports (← IO.FS.readFile rtPath)) externs)
   | "--check-leak-each" :: rest =>
-    let (mod, decls) ← match rest with
-      | m :: "--" :: ds => pure (m, ds)
-      | m :: ds => pure (m, ds)
-      | [] => fail "usage: qedjs --check-leak-each <module> <decl1> [<decl2> ...]"
-    if decls.isEmpty then fail "usage: qedjs --check-leak-each <module> <decl1> [<decl2> ...]"
+    let (mod, decls) ← parseModDecls "usage: qedjs --check-leak-each <module> <decl1> [<decl2> ...]" rest
     let env ← loadEnv [mod]; let mut failed := 0
     for decl in decls do
       match Js.collectProgramExterns env [(parseEntry decl).1] with
@@ -325,30 +312,28 @@ def main (args : List String) : IO Unit := do
           let ok := err.contains "client bundle leak gate"
           IO.println s!"{if ok then "PASS" else "FAIL"}\t{decl}\t{err.replace "\n" " "}"
           if !ok then failed := failed + 1
-      | .ok _ =>
-          IO.println s!"FAIL\t{decl}\tallowed in client bundle (not blocked by client bundle leak gate)"
-          failed := failed + 1
+      | .ok _ => IO.println s!"FAIL\t{decl}\tallowed in client bundle (not blocked by client bundle leak gate)"; failed := failed + 1
     if failed > 0 then fail s!"leak gate check failed for {failed}/{decls.length} declaration(s) in `{mod}`"
   | "--verify-decl-each" :: rest =>
-    let (mod, decls) ← match rest with
-      | m :: "--" :: ds => pure (m, ds)
-      | m :: ds => pure (m, ds)
-      | [] => fail "usage: qedjs --verify-decl-each <module> [--] <decl1> [<decl2> ...]"
-    if decls.isEmpty then fail "usage: qedjs --verify-decl-each <module> [--] <decl1> [<decl2> ...]"
-    let env ← loadEnv [mod]
-    let results ← orThrow (Js.verifyDeclsInModule env mod.toName (decls.map String.toName))
-    for (decl, res) in results do
-      match res with
-      | .error err => IO.println s!"REJECT\t{decl}\t{err.replace "\n" " "}"
-      | .ok ()     => IO.println s!"ALLOW\t{decl}\tok"
+    let (mod, decls) ← parseModDecls "usage: qedjs --verify-decl-each <module> [--] <decl1> [<decl2> ...]" rest
+    for (decl, res) in ← orThrow (Js.verifyDeclsInModule (← loadEnv [mod]) mod.toName (decls.map String.toName)) do
+      match res with | .error err => IO.println s!"REJECT\t{decl}\t{err.replace "\n" " "}" | .ok () => IO.println s!"ALLOW\t{decl}\tok"
   | _ =>
     let (flags, cleanArgs) ← orThrow (parseJsFlags args {})
     match splitDashes cleanArgs with
     | (out :: mods, rest) =>
-      let env ← loadEnv mods
-      let avail? ← flags.rt?.mapM fun rtPath => Js.rtExports <$> IO.FS.readFile rtPath
-      writeJsBundle env avail? out rest flags.min flags.sourceMap
-      if let some (cssOut, appDecl) := flags.css? then
-        discard <| orThrow (Js.verifyProjectEnv env (skipFramework := false))
-        try emitCssForApp env cssOut (parseEntry appDecl).1 catch _ => IO.println "HAS_CSS:0"
-    | ([], _) => fail "usage: qedjs [--min] [--sourcemap] [--rt <rt.mjs>] [--css <out.css> <appDecl>] <out.mjs> <module>… -- <decl>[:<export>]…"
+      let extraMods := flags.verifyMods.filter (!mods.contains ·)
+      let (env, extraInEnv) ← if extraMods.isEmpty then pure (← loadEnv mods, true)
+        else if let some combined ← tryImport (mods ++ extraMods) then pure (combined, true) else pure (← loadEnv mods, false)
+      if flags.css?.isSome || flags.deployOut?.isSome || !flags.verifyMods.isEmpty then
+        discard <| orThrow (Js.verifyProjectEnv env (skipFramework := flags.skipQed))
+        if !extraInEnv then discard <| verifyModsAuto extraMods flags.skipQed
+      let writeDeploy (_ : Unit) : IO Unit := do
+        if let some (deployOut, rootMod) := flags.deployOut? then
+          let (m, _) ← buildDeployManifest env rootMod flags.deployName? flags.assetsDir?
+          writeFileMkdir deployOut (m.render ++ "\n")
+      if flags.assetsDir?.isNone then writeDeploy ()
+      writeJsBundle env (← flags.rt?.mapM fun rtPath => Js.rtExports <$> IO.FS.readFile rtPath) out rest flags.min flags.sourceMap
+      if let some (cssOut, appDecl) := flags.css? then try emitCssForApp env cssOut (parseEntry appDecl).1 catch _ => IO.println "HAS_CSS:0"
+      if flags.assetsDir?.isSome then writeDeploy ()
+    | ([], _) => fail "usage: qedjs [--min] [--sourcemap] [--rt <rt.mjs>] [--css <out.css> <appDecl>] [--deploy-manifest <out.json> <rootMod>] <out.mjs> <module>… -- <decl>[:<export>]…"

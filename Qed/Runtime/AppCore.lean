@@ -127,4 +127,23 @@ def composeKey {PModel CModel Props : Type} (getKey : PModel → String) (getPro
   if pk.isEmpty then "" else match getProps pm with
     | none => "" | some p => let ck := childKey p (getState pm); if ck.isEmpty then "" else pk ++ "|" ++ ck
 end KeyedLifecycle
+
+@[noinline, nospecialize] def LocalDef.wrapView {S M O : Type} [ToJson S] [FromJson S] [ToJson O] (init : S) (view : S → Html M) (update : S → M → S × Option O) : String → Html LocalMsg :=
+  let dec (s : String) : S := ((Json.parse s).bind FromJson.fromJson).toOption.getD init
+  fun s => (view (dec s)).map fun m => { run := fun st => let (s', o) := update (dec st) m; (Json.render (ToJson.toJson s'), o.map (Json.render ∘ toJson)) }
+
+@[noinline, nospecialize] def LocalDef.ofCore {S M O : Type} [ToJson S] [FromJson S] [ToJson O] (id : String) (init : S) (view : S → Html M) (update : S → M → S × Option O)
+    (hvalid : ∀ s, Html.valid (view s) = true) : LocalDef :=
+  { id, init := Json.render (ToJson.toJson init), view := LocalDef.wrapView init view update, valid_view := ⟨fun _ => by simpa [LocalDef.wrapView, Html.valid] using hvalid _, trivial⟩ }
+
+@[noinline, nospecialize] def LocalDef.ofSimpleCore {S M : Type} [ToJson S] [FromJson S] (id : String) (init : S) (view : S → Html M) (update : S → M → S)
+    (hvalid : ∀ s, Html.valid (view s) = true) : LocalDef :=
+  LocalDef.ofCore (O := String) id init view (fun s m => (update s m, none)) hvalid
+
+@[noinline, nospecialize] def LocalDef.ofPropsCore {P S M O : Type} [FromJson P] [ToJson S] [FromJson S] [ToJson O] (id : String) (init : S) (view : P → S → Html M) (update : P → S → M → S × Option O)
+    (hvalid : ∀ p s, Html.valid (view p s) = true) : LocalDef :=
+  { id, init := Json.render (toJson init), view := fun _ => .text ""
+    viewProps := some fun props => match (Json.parse props).bind (FromJson.fromJson (α := P)) with
+      | .error e => fun _ => .text s!"Invalid component props: {e}" | .ok p => LocalDef.wrapView init (view p) (update p)
+    valid_view := ⟨fun _ => rfl, fun props _ => by dsimp only; cases (Json.parse props).bind (FromJson.fromJson (α := P)) with | error _ => rfl | ok p => simpa [LocalDef.wrapView, Html.valid] using hvalid p _⟩ }
 end Qed

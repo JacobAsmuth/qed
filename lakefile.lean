@@ -40,16 +40,18 @@ lean_lib QedRuntime where
     `Qed.Date, `Qed.Dict, `Qed.Diff, `Qed.Field, `Qed.Html, `Qed.Json, `Qed.Json.Basic,
     `Qed.Json.Lawful, `Qed.Json.Proofs, `Qed.Notation, `Qed.Proto.Basic, `Qed.Proto.Lawful,
     `Qed.Proto.Proofs, `Qed.Render, `Qed.Resource, `Qed.Resource.Basic, `Qed.Router.Basic,
-    `Qed.Runtime.App, `Qed.Runtime.AppCore, `Qed.Runtime.Cmd, `Qed.Runtime.LocalCore,
+    `Qed.Runtime.AppCore, `Qed.Runtime.Cmd, `Qed.Runtime.LocalCore,
     `Qed.Schema.Codec, `Qed.Server.Core, `Qed.Server.Db.Core, `Qed.Server.Db.Runtime,
     `Qed.Server.Eval, `Qed.Server.ExternalCore, `Qed.Socket, `Qed.Socket.Basic,
     `Qed.Speculative.Core, `Qed.Ssr, `Qed.Style.Contrast, `Qed.Style.Core, `Qed.View.Core]
+  moreLeancArgs := #["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 
 lean_lib QedServer where
   roots := #[`Qed.Server.Net, `Qed.Server.Http, `Qed.Server.Prim,
     `Qed.Server.Db.PgWire, `Qed.Server.Db.Migrate, `Qed.Server.Db.MigrateExec,
     `Qed.Auth.Oidc, `Qed.Server.Native, `Qed.Cloud.Protocol, `Qed.Cloud.Executor]
   moreLinkArgs := #["-pthread"]
+  moreLeancArgs := #["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 
 lean_lib QedProofs where
   roots := #[`Qed.Proofs.DomArena, `Qed.Proofs.ViewPatch, `Qed.Proofs.KeyedReconcile, `Qed.Proofs.Hydration]

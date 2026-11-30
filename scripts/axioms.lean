@@ -101,7 +101,7 @@ CloudBooks.Catalog: inv_init list_readOnly findAt_readOnly cover_inv order_inv o
 Qed.Cached: put_stale_preserves_state put_matching_updates_state put_non_ok_preserves_seen lookup_put_ok
   lookup_put_ok_sound put_seen_length_le all_put all_lookup_state
 Qed.Query: wrap_preserves_inv wrap_noop_when_keys_unchanged boot_preserves_inv
-Qed.Html: validIn_everyElementSafe valid_everyElementSafe canonicalList_eq_map
+Qed.Html: validIn_everyElementSafe valid_everyElementSafe canonicalList_eq_map render_eq_renderFast
 Qed.Item: render_no_lt renderList_no_lt render_no_closeSeq renderList_no_closeSeq
 Qed.Style: rule_no_lt renderGlobal_no_lt renderGlobal_no_closeSeq keyframesRule_no_lt keyframesRule_no_closeSeq
 Qed.LocalDef: valid_viewForProps dedupe_mem dedupe_ids_nodup decode_toJson_eq of_view_roundtrip
@@ -156,12 +156,15 @@ Qed.Auth: parseJwtAlg_rejects_none parseJwtAlg_rejects_hs256 validateJwtClaims_r
   validateJwtClaims_rejects_empty_sub isSafeReturnTo_rejects_protocol_relative
   isSafeReturnTo_rejects_javascript sanitizeReturnTo_safe
 Qed.Deploy: validate_rejects_bad_version validate_rejects_unsafe_auth_callback validate_default_ok
-Qed.Base64: decode_encode encode_length encodeUrl_length
+Qed.Base64: decode_encode encode_length encodeUrl_length encode_eq_fast encodeUrl_eq_fast
+  decode_eq_fast decodeUrl_eq_fast
 Qed.Str: nat_toString_injective int_toString_injective str_split_sep_inj str_append_ne_of_diff_prefix
-  nat_toString_all int_toString_all str_length_bounds_of_mem_list dite_eq_cases
+  nat_toString_all int_toString_all str_length_bounds_of_mem_list dite_eq_cases splitChar_eq_fast
+  containsBytes_eq_fast
 Qed.Mapping: decode_encode
 Qed.Codec: run_refine_text run_refine_textarea
-Qed: toString_field fromUTF8?_toUTF8
+Qed: toString_field fromUTF8?_toUTF8 isSafeUrl_eq_fast isSafeRenderedKey_eq_fast isSafeAttrName_eq_fast
+  isUrlAttrName_eq_fast parse_eq_parseFast
 DbChecks.EncVaultDb.entries: rowInvBool_sound
 DbChecks.EncVaultApi: save_ensures edit_ensures get_ensures
 DbChecks.Base64BoundsMap: encode_ok decode_ok roundtrip decode_encode
@@ -197,6 +200,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 446 do
-    throwError "expected 446 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 458 do
+    throwError "expected 458 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

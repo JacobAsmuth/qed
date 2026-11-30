@@ -2,7 +2,7 @@
 
 **A full-stack web framework where the compiler proves your app's behavior, not just its types.**
 
-Qed embeds a Python-esque web language (JSX components, scoped CSS, schemas, routing, and an optional native server) inside [Lean 4](https://lean-lang.org). You write behavioral invariants alongside your components, forms, styles, and server handlers, and Lean's kernel checks that they hold across all state transitions and inputs at compile time.
+Qed embeds a Python-esque web language covering JSX components, scoped CSS, schemas, routing, and an optional native server inside [Lean 4](https://lean-lang.org). You write behavioral invariants alongside your components, forms, styles, and server handlers, and Lean's kernel checks that they hold across all state transitions and inputs at compile time.
 
 - **JavaScript in the browser:** Proofs live in Lean's `Prop` universe and are erased at compile time, emitting standard ES modules.
 - **Opt-in proofs, ASCII syntax:** Arithmetic, boolean, `Option`, and view invariants are proved automatically; drop into Lean tactics with `prove:` when you want custom domain proofs.
@@ -46,7 +46,7 @@ Invariant `Quantity.inRange` failed in `Quantity.update`:
 Hint: Guard the failing branch with `if ...:`, fix the update, or weaken the invariant.
 ```
 
-Qed checks that `inRange` holds on the initial state, across every action, and across SSR dehydration and rehydration. For properties like ID uniqueness across arrays, you can lift child invariants with `for_each` or supply a short Lean proof with `prove:`. See the [invariant guide](docs/invariants.md).
+Qed checks that `inRange` holds on the initial state, across every action, and across SSR dehydration and rehydration. For properties like ID uniqueness across arrays, you can lift child invariants with `for_each` or supply a short Lean proof with `prove:`. See [Invariants and proofs](docs/language-reference.md#6-invariants-view-predicates-and-proofs) in the language reference.
 
 ---
 
@@ -140,7 +140,7 @@ server NotesApi:
       .updateOne(r => { status = "published", version = r.version + 1 })?
 ```
 
-If an endpoint reads, updates, or deletes a row without proving the table's `policy` (for example, forgetting `r.ownerId == uid` in `getNote`), compilation fails:
+If an endpoint reads, updates, or deletes a row without proving the table's `policy`, such as forgetting `r.ownerId == uid` in `getNote`, compilation fails:
 
 ```text
 Database read policy `NotesDb.notes.read` failed in `getNote → NotesDb.notes.findOne`:
@@ -152,7 +152,7 @@ Hint: Ensure `.where(r => ...)` (together with `requires` / `if` guards) implies
 - **Row-level policies:** `policy read` / `write` / `insert` / `update` / `delete` are checked on every query against `ctx` and `row`.
 - **Column & transition checks:** Column `where` rules, `immutable` fields, `old(...)` invariants, and `transition` rules are proved on every `insert` and `update`, and `where` constraints connect through `requires` back to client RPC callers.
 - **Parameterized queries:** Query values are always sent as bound parameters, never interpolated into SQL strings.
-- **PostgreSQL-native:** Production runs on PostgreSQL over Qed's verified v3 wire protocol with automatic migrations and `FORCE ROW LEVEL SECURITY`; local development and tests (`dev local` / `local`) auto-manage an isolated local PostgreSQL 17 server with identical RLS enforcement.
+- **PostgreSQL-native:** Production runs on PostgreSQL over Qed's verified v3 wire protocol with automatic migrations and `FORCE ROW LEVEL SECURITY`. Local development and tests using `dev local` or `local` auto-manage an isolated local PostgreSQL 17 server with identical RLS enforcement.
 
 See [DbChecks](QedTests/DbChecks.lean) for positive and negative compile-time examples.
 
@@ -207,7 +207,7 @@ component ModeButtons:
     </div>
 ```
 
-Each `style` compiles to a scoped, build-time-extracted class. The `exactlyOne` invariant proves that in every reachable state, one button carries `enabledStyle` and the other carries `disabledStyle`; styling both identically or leaving one unstyled fails the build. See [Styling & verified CSS](docs/styling.md).
+Each `style` compiles to a scoped, build-time-extracted class. The `exactlyOne` invariant proves that in every reachable state, one button carries `enabledStyle` and the other carries `disabledStyle`; styling both identically or leaving one unstyled fails the build. See [Verified styling](docs/language-reference.md#5-verified-styling) in the language reference.
 
 ---
 
@@ -252,14 +252,12 @@ qed clean      # remove build outputs
 
 ## Learn more
 
+- **[Language reference](docs/language-reference.md):** Complete grammar, types, `schema`, `router`, `component` & JSX, unified `style` blocks, invariants & `example` traces, `external`, `auth`, `database`, `server`, `fullstack`, `deploy`, and stdlib.
 - **[Example tour](Examples/README.md):** Seven progressive examples: [Counter](Examples/Counter.lean), [Todo](Examples/Todo.lean), [Signup](Examples/Signup.lean), [Chat](Examples/Chat.lean), [Bookshelf](Examples/Bookshelf.lean), [CloudBooks](Examples/CloudBooks.lean), and [LiveRoom](Examples/LiveRoom.lean).
-- **[Components & apps](docs/components.md):** Props, `slot`s, `children`, `bind:`, `route`, `query`, `subscribe`, optimistic `predict`, `<Await>`, and stateful composition.
-- **[Styling & verified CSS](docs/styling.md):** Unified `style` blocks with deterministic `extends`, typed design tokens, dark mode, `@keyframes`, WCAG contrast proofs, `strict_tokens`, token coverage invariants, and build-time CSS extraction.
-- **[Invariants](docs/invariants.md):** Automatic proofs, `prove:` tactic proofs, `for_each` collection lifts, and view/styling predicates.
 - **[How Qed works](docs/architecture.md):** Compilation pipeline, trusted computing base, verification gates, and source map.
 - **[Rendering & DOM proofs](docs/rendering.md):** Direct signal updates, keyed reconciliation, and verified memoization.
 
-Because Qed apps live inside Lean 4 files, you can drop down to full Lean definitions and `prove:` tactic blocks whenever you need custom data structures or domain lemmas. JavaScript interop uses [typed ports](docs/components.md).
+Because Qed apps live inside Lean 4 files, you can drop down to full Lean definitions and `prove:` tactic blocks whenever you need custom data structures or domain lemmas. JavaScript interop uses [typed ports](docs/language-reference.md#4-components-and-jsx).
 
 Questions and issues: [GitHub issues](https://github.com/JacobAsmuth/qed/issues).
 

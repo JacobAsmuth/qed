@@ -8,6 +8,8 @@ def cmdDoctor : IO UInt32 := do
   for c in ["lean", "lake", "cargo"] do IO.println s!"  {if ← onPath c then green "✓" else red "✗"} {c}"
   return 0
 
+def cmdClean : IO UInt32 := do discard <| sh "lake" #["clean"]; discard <| sh "rm" #["-rf", distDir.toString, ".qed"]; IO.println (green "✓ cleaned"); return 0
+
 def cmdNew (dir : String) : IO UInt32 := do
   let root : FilePath := dir
   if ← root.pathExists then IO.eprintln (red s!"{dir} already exists"); return 1
@@ -38,7 +40,7 @@ private def copyWithSufs (srcDir dstDir : FilePath) (base : String) (sufs : List
   for suf in sufs do copyFileIfExists (srcDir / (base ++ suf)) (dstDir / (base ++ suf))
 
 private def extractLeanLibBlock (lakeSrc libName : String) : Except String String :=
-  let block := ((lakeSrc.splitOn "\n").dropWhile (!·.startsWith s!"lean_lib {libName}")).takeWhile (!·.cliTrim.isEmpty)
+  let block := extractLakeLibLines lakeSrc libName
   if block.isEmpty then .error s!"could not find `lean_lib {libName}` block in source lakefile.lean"
   else .ok ("\n".intercalate block)
 
@@ -89,7 +91,7 @@ def usage : IO UInt32 := do
     ("stage-sdk <d>", "stage prebuilt Qed SDK (`Qed`, `QedRuntime`, `QedServer`, `libqed_server.a`) for containers"),
     ("test", "run the native test suite (if present)"), ("check", "verify proofs + no-sorry + axioms"),
     ("clean", "remove build outputs"), ("new <dir>", "scaffold a new app"),
-    ("doctor", "report which dependencies are present")].map fun (c, d) => s!"  {c}{String.ofList (List.replicate (15 - c.length) ' ')}{d}\n")
+    ("doctor", "report which dependencies are present")].map fun (c, d) => s!"  {c}{spaces (15 - c.length)}{d}\n")
   return 0
 
 end Qed.Cli

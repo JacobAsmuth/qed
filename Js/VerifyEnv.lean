@@ -12,7 +12,22 @@ def allowedKernelAxioms : List Name := [``propext, ``Classical.choice, ``Quot.so
 @[inline] private def withPriv (p : Name → Bool) (n : Name) : Bool := p n || (Lean.isPrivateName n && p (Lean.privateToUserName n))
 @[specialize] private def hasNamePrefix (p : Name → Bool) : Name → Bool
   | .anonymous => false | .num parent _ => hasNamePrefix p parent | n@(.str parent _) => p n || hasNamePrefix p parent
-@[inline] private def exprHasConst (p : Name → Bool) (e : Expr) : Bool := e.foldConsts false fun c acc => acc || p c
+@[specialize] private def exprHasConstSteps (p : Name → Bool) : Nat → Expr → Nat × Option Bool
+  | 0, _ => (0, none)
+  | fuel + 1, e => match e with
+    | .const c _ => (fuel, some (p c))
+    | .app fn a => match exprHasConstSteps p fuel fn with
+        | (r, some false) => exprHasConstSteps p r a | res => res
+    | .lam _ t b _ | .forallE _ t b _ => match exprHasConstSteps p fuel t with
+        | (r, some false) => exprHasConstSteps p r b | res => res
+    | .letE _ t v b _ => match exprHasConstSteps p fuel t with
+        | (r1, some false) => match exprHasConstSteps p r1 v with
+            | (r2, some false) => exprHasConstSteps p r2 b | res => res
+        | res => res
+    | .mdata _ b | .proj _ _ b => exprHasConstSteps p fuel b
+    | _ => (fuel, some false)
+@[inline] private def exprHasConst (p : Name → Bool) (e : Expr) : Bool :=
+  match (exprHasConstSteps p 256 e).2 with | some b => b | none => e.foldConsts false fun c acc => acc || p c
 private def rootTwoAux : Name → Option String → Option (String × Option String)
   | .str .anonymous r, second => some (r, second) | .str p s, _ => rootTwoAux p (some s) | .num p _, _ => rootTwoAux p none | .anonymous, _ => none
 private def metaLeanPrefixes : Array String := #["Syntax", "TSyntax", "Macro", "Elab", "Meta", "Parser", "PrettyPrinter", "Environment", "IR"]
@@ -143,7 +158,27 @@ def isCompileTimeMetaDecl (env : Environment) (declName : Name) (ci : ConstantIn
     | _ => false))
 
 @[inline] private def pushUnseen (clean : Std.HashSet Name) (stack : Array Name) (n : Name) : Array Name := if clean.contains n then stack else stack.push n
-private def pushExprDeps (e : Expr) (clean : Std.HashSet Name) (stack : Array Name) : Array Name := e.foldConsts stack fun c acc => if clean.contains c then acc else acc.push c
+private def pushExprDepsSteps (clean : Std.HashSet Name) : Nat → Expr → Array Name → Nat × Array Name × Bool
+  | 0, _, st => (0, st, false)
+  | fuel + 1, e, st => match e with
+    | .const c _ => (fuel, if clean.contains c then st else st.push c, true)
+    | .app fn a =>
+        let (r, st, ok) := pushExprDepsSteps clean fuel fn st
+        if ok then pushExprDepsSteps clean r a st else (0, st, false)
+    | .lam _ t b _ | .forallE _ t b _ =>
+        let (r, st, ok) := pushExprDepsSteps clean fuel t st
+        if ok then pushExprDepsSteps clean r b st else (0, st, false)
+    | .letE _ t v b _ =>
+        let (r1, st, ok1) := pushExprDepsSteps clean fuel t st
+        if ok1 then
+          let (r2, st, ok2) := pushExprDepsSteps clean r1 v st
+          if ok2 then pushExprDepsSteps clean r2 b st else (0, st, false)
+        else (0, st, false)
+    | .mdata _ b | .proj _ _ b => pushExprDepsSteps clean fuel b st
+    | _ => (fuel, st, true)
+private def pushExprDeps (e : Expr) (clean : Std.HashSet Name) (stack : Array Name) : Array Name :=
+  let (_, st, ok) := pushExprDepsSteps clean 512 e stack
+  if ok then st else e.foldConsts stack fun c acc => if clean.contains c then acc else acc.push c
 private def pushConstDeps (ci : ConstantInfo) (clean : Std.HashSet Name) (stack : Array Name) (withRecAll : Bool := true) : Array Name :=
   let s := pushExprDeps ci.type clean stack
   match ci with
@@ -1750,7 +1785,7 @@ private def irCallSite (irName modName : Name) (transitive : Bool) : String :=
   s!"{if transitive then "transitively called in IR" else "called"} by `{irName}` in `{modName}`"
 
 private def checkIrCallee (env : Environment) (checkNonFw checkTcPartials : Bool)
-    (irName modName : Name) (transitive : Bool) (c : Name) : Except String Unit := do
+    (irName modName : Name) (transitive : Bool) (c : Name) (cleanPartials : Std.HashSet Name := {}) : Except String Unit := do
   if isRuntimeLoopConst c then
     throw s!"kernel gate: unbounded `while`/`repeat`/`partial_fixpoint` loop (`{c}`) is {irCallSite irName modName transitive}"
   if checkNonFw && isMutableRefConst c then
@@ -1761,8 +1796,37 @@ private def checkIrCallee (env : Environment) (checkNonFw checkTcPartials : Bool
       throw s!"rls gate: forbidden server/DB/auth primitive (`{c}`) is {irCallSite irName modName transitive} outside framework modules"
   if checkTcPartials then
     let owner := (owningKernelConst? env c).getD c
-    if isForbiddenToolchainPartial env owner then
+    if !cleanPartials.contains owner && isForbiddenToolchainPartial env owner then
       throw s!"kernel gate: non-total toolchain `partial` declaration `{owner}` (via `{c}`) is {irCallSite irName modName transitive}"
+
+private def scanDefnBadSteps (isNonFw : Bool) : Nat → Expr → UInt8 → Nat × UInt8 × Bool
+  | 0, _, acc => (0, acc, false)
+  | fuel + 1, e, acc =>
+      if acc == 1 then (fuel, 1, true)
+      else match e with
+      | .const c _ =>
+          let acc' := if isWhileLoopConst c then 1 else if isNonFw && acc == 0 && isMutableRefConst c then 2 else acc
+          (fuel, acc', true)
+      | .app fn a =>
+          let (r, acc', ok) := scanDefnBadSteps isNonFw fuel fn acc
+          if !ok || acc' == 1 then (r, acc', ok) else scanDefnBadSteps isNonFw r a acc'
+      | .lam _ t b _ | .forallE _ t b _ =>
+          let (r, acc', ok) := scanDefnBadSteps isNonFw fuel t acc
+          if !ok || acc' == 1 then (r, acc', ok) else scanDefnBadSteps isNonFw r b acc'
+      | .letE _ t v b _ =>
+          let (r1, acc1, ok1) := scanDefnBadSteps isNonFw fuel t acc
+          if !ok1 || acc1 == 1 then (r1, acc1, ok1)
+          else
+            let (r2, acc2, ok2) := scanDefnBadSteps isNonFw r1 v acc1
+            if !ok2 || acc2 == 1 then (r2, acc2, ok2) else scanDefnBadSteps isNonFw r2 b acc2
+      | .mdata _ b | .proj _ _ b => scanDefnBadSteps isNonFw fuel b acc
+      | _ => (fuel, acc, true)
+
+private def scanDefnBad (isNonFw : Bool) (e : Expr) : UInt8 :=
+  let (_, bad, ok) := scanDefnBadSteps isNonFw 512 e 0
+  if ok || bad == 1 then bad
+  else e.foldConsts bad fun c acc =>
+    if acc == 1 || isWhileLoopConst c then 1 else if isNonFw && acc == 0 && isMutableRefConst c then 2 else acc
 
 private def isCompilerCtorIdxImpl (env : Environment) (n : Name) : Bool :=
   match n with
@@ -1791,11 +1855,13 @@ private def verifyUserDecl (env : Environment) (modName n : Name) (ci? : Option 
   if let some ci := ci? then
     let isCtorIdxImpl := isCompilerCtorIdxImpl env n
     if ci.isUnsafe && !isCtorIdxImpl then throw (gate s!"`unsafe` declaration `{n}` in `{modName}` is forbidden")
-    let isBadClass (c : Name) := forbiddenCustomClass c || (isNonFw && (c == `Qed.Server.MonadServer || c == `Qed.Server.MonadAtomic))
-    match unfoldReturnHead env isBadClass ci.type with
-    | .error err => throw (gate s!"`{n}` in `{modName}` failed return-type check ({err})")
-    | .ok (some rtHead) => if isBadClass rtHead then throw (gate s!"custom `{rtHead}` instance `{n}` in `{modName}` is forbidden")
-    | .ok none => pure ()
+    let checkRetTy := match ci with | .inductInfo _ | .ctorInfo _ | .recInfo _ => false | _ => true
+    if checkRetTy then
+      let isBadClass (c : Name) := forbiddenCustomClass c || (isNonFw && (c == `Qed.Server.MonadServer || c == `Qed.Server.MonadAtomic))
+      match unfoldReturnHead env isBadClass ci.type with
+      | .error err => throw (gate s!"`{n}` in `{modName}` failed return-type check ({err})")
+      | .ok (some rtHead) => if isBadClass rtHead then throw (gate s!"custom `{rtHead}` instance `{n}` in `{modName}` is forbidden")
+      | .ok none => pure ()
     let opaqueErr (nm : Name) := gate s!"`partial` or `opaque` declaration `{nm}` in `{modName}` is forbidden outside `Qed.Dom` and `Qed.Server.Prim`"
     match ci with
     | .opaqueInfo _ => if !isLegitOpaque env modName n then throw (opaqueErr n)
@@ -1803,8 +1869,7 @@ private def verifyUserDecl (env : Environment) (modName n : Name) (ci? : Option 
         if dv.safety != .safe && !isTotalCompilerAux env n && !isCtorIdxImpl then
           let opaqueRoot? := match n with | .str root "_unsafe_rec" => if (env.find? root).any (· matches ConstantInfo.opaqueInfo _) then some root else none | _ => none
           throw (opaqueRoot?.elim (gate s!"`partial` or non-safe definition `{n}` in `{modName}` is forbidden") opaqueErr)
-        let bad : UInt8 := dv.value.foldConsts 0 fun c acc =>
-          if acc == 1 || isWhileLoopConst c then 1 else if isNonFw && acc == 0 && isMutableRefConst c then 2 else acc
+        let bad : UInt8 := scanDefnBad isNonFw dv.value
         if bad == 1 then throw (gate s!"unbounded `while`/`repeat`/`partial_fixpoint` loop inside `{n}` in `{modName}` is forbidden")
         if bad == 2 then throw (gate s!"mutable reference primitive (Landin's knot) inside `{n}` in `{modName}` is forbidden outside framework modules")
         if isNonFw && !hasMetaReturnType env ci.type && !isServerEffectMatchSplitter env n dv.value then
@@ -1884,8 +1949,12 @@ def clientLeakReason? (env : Environment) (n : Name) : Option String :=
 def verifyNoServerLeakInClient (env : Environment) (reachable : Array Name) : Except String Unit := do
   for n in reachable do if let some err := clientLeakReason? env n then throw err
 
+structure VerifyHints where
+  cleanAxiomMods : Array Bool := #[]
+  verifiedFwMods : Array Bool := #[]
+
 private inductive DfsMode where
-  | partials (declName : Name) | mutRefs (declName : Name) | axioms (declName : Name)
+  | partials (declName : Name) | mutRefs (declName : Name) | axioms (declName : Name) (cleanMods : Array Bool)
   | kernel (csimpRepls : Std.HashMap Name (Array Name)) (checkLeak : Bool)
 
 private def envDfsAux (mode : DfsMode) (env : Environment) :
@@ -1898,27 +1967,36 @@ private def envDfsAux (mode : DfsMode) (env : Environment) :
         | 0 =>
             let pfx := match mode with
               | .partials d => s!"kernel gate: toolchain totality check for `{d}`" | .mutRefs d => s!"kernel gate: mutable-reference check for `{d}`"
-              | .axioms d => s!"kernel gate: axiom check for `{d}`" | .kernel _ lk => if lk then "client bundle leak gate: kernel expression check" else "kernel gate: reachability closure"
+              | .axioms d _ => s!"kernel gate: axiom check for `{d}`" | .kernel _ lk => if lk then "client bundle leak gate: kernel expression check" else "kernel gate: reachability closure"
             .error s!"{pfx} exceeded fuel limit while inspecting `{n}`"
         | fuel + 1 =>
             if firstCi?.isNone && visited.contains n then envDfsAux mode env fuel visited stack none strLits
-            else
-              let ci? := firstCi?.orElse fun _ => env.find? n
-              match mode with
-              | .partials d =>
-                  if isForbiddenToolchainPartial env n then .error s!"kernel gate: `{d}` depends on non-total toolchain `partial` declaration `{n}`"
-                  else let visited := visited.insert n; envDfsAux mode env fuel visited (pushValAndImplDeps env n ci? visited stack) none strLits
-              | .mutRefs d =>
-                  if isMutableRefConst n then .error s!"kernel gate: `{d}` transitively uses mutable reference primitive `{n}` (Landin's knot) outside framework modules"
-                  else let visited := visited.insert n; envDfsAux mode env fuel visited (if isFrameworkModule (definingModule env n) then stack else pushValAndImplDeps env n ci? visited stack) none strLits
-              | .axioms d =>
+            else match mode with
+              | .axioms d cleanMods =>
+                  let skipMod := firstCi?.isNone && !cleanMods.isEmpty && match env.getModuleIdxFor? n with
+                    | some idx => cleanMods.getD idx.toNat false | none => false
                   let visited := visited.insert n
-                  match ci? with
+                  if skipMod then envDfsAux mode env fuel visited stack none strLits
+                  else match firstCi?.orElse fun _ => env.find? n with
                   | some (.axiomInfo ax) =>
                       if allowedKernelAxioms.contains ax.name && !ax.isUnsafe then envDfsAux mode env fuel visited stack none strLits
                       else .error s!"kernel gate: `{d}` depends on disallowed axiom `{ax.name}` (only {allowedKernelAxioms} are permitted)"
                   | some ci => envDfsAux mode env fuel visited (pushConstDeps ci visited stack) none strLits
                   | none => envDfsAux mode env fuel visited stack none strLits
+              | .partials d =>
+                  if isForbiddenToolchainPartial env n then .error s!"kernel gate: `{d}` depends on non-total toolchain `partial` declaration `{n}`"
+                  else
+                    let ci? := firstCi?.orElse fun _ => env.find? n
+                    let visited := visited.insert n
+                    envDfsAux mode env fuel visited (pushValAndImplDeps env n ci? visited stack) none strLits
+              | .mutRefs d =>
+                  if isMutableRefConst n then .error s!"kernel gate: `{d}` transitively uses mutable reference primitive `{n}` (Landin's knot) outside framework modules"
+                  else
+                    let visited := visited.insert n
+                    if isFrameworkModule (definingModule env n) then envDfsAux mode env fuel visited stack none strLits
+                    else
+                      let ci? := firstCi?.orElse fun _ => env.find? n
+                      envDfsAux mode env fuel visited (pushValAndImplDeps env n ci? visited stack) none strLits
               | .kernel csimpRepls checkLeak =>
                   match if checkLeak then clientLeakReason? env n else none with
                   | some err => .error err
@@ -1927,6 +2005,7 @@ private def envDfsAux (mode : DfsMode) (env : Environment) :
                       let visited := if checkLeak || !isTc then visited.insert n else visited
                       if isTc then envDfsAux mode env fuel visited stack none strLits
                       else
+                        let ci? := firstCi?.orElse fun _ => env.find? n
                         let stack := (Lean.getInitFnNameFor? env n).elim stack (pushUnseen visited stack)
                         let stack := (Compiler.getImplementedBy? env n).elim stack (pushUnseen visited stack)
                         let stack := let u := Name.str n "_unsafe_rec"; if env.contains u then pushUnseen visited stack u else stack
@@ -1963,8 +2042,9 @@ private def isRuntimeDbgPrim (n : Name) : Bool := n == ``dbgTrace || n == ``dbgT
     return if !isBenignEmptyCseThunk env n && !((closedIrStrLit? env n).any exprStrLits.contains) then extraSeeds.push base else extraSeeds
   else return extraSeeds
 
-def verifyNoServerLeakInClientExprs (env : Environment) (roots : List Name) (irReachable : Array Name := #[]) : Except String Unit := do
-  let (_, csimpRepls) := collectCSimpData env
+def verifyNoServerLeakInClientExprs (env : Environment) (roots : List Name) (irReachable : Array Name := #[])
+    (csimpRepls? : Option (Std.HashMap Name (Array Name)) := none) : Except String Unit := do
+  let csimpRepls := match csimpRepls? with | some m => m | none => (collectCSimpData env).2
   let (exprVis, exprStrLits) ← walkKernelClosure env csimpRepls true roots.toArray
     (Std.HashSet.emptyWithCapacity 4096) (Std.HashSet.emptyWithCapacity 1024)
   let exprMods := exprVis.fold (init := ({} : Std.HashSet Name)) fun acc c =>
@@ -1973,39 +2053,64 @@ def verifyNoServerLeakInClientExprs (env : Environment) (roots : List Name) (irR
   discard <| walkKernelClosure env csimpRepls true extraSeeds exprVis exprStrLits
 
 private structure VerifyCache where
-  axioms   : Std.HashSet Name
-  partials : Std.HashSet Name
-  mutRefs  : Std.HashSet Name
-  irNodes  : Std.HashSet Name := {}
+  axioms         : Std.HashSet Name
+  partials       : Std.HashSet Name
+  mutRefs        : Std.HashSet Name
+  irNodes        : Std.HashSet Name := {}
+  cleanAxiomMods : Array Bool := #[]
 
 @[noinline] private def checkDeclCache (env : Environment) (n : Name) (ci? : Option ConstantInfo)
     (doAx doPart doRef : Bool) (c : VerifyCache) : Except String VerifyCache := do
-  let { axioms, partials, mutRefs, irNodes } := c
-  let axioms ← if doAx then dfsClean (.axioms n) env n axioms ci? else pure axioms
+  let { axioms, partials, mutRefs, irNodes, cleanAxiomMods } := c
+  let axioms ← if doAx then dfsClean (.axioms n cleanAxiomMods) env n axioms ci? else pure axioms
   let partials ← if doPart then dfsClean (.partials n) env n partials ci? else pure partials
   let mutRefs ← if doRef then dfsClean (.mutRefs n) env n mutRefs ci? else pure mutRefs
-  return { axioms, partials, mutRefs, irNodes }
+  return { axioms, partials, mutRefs, irNodes, cleanAxiomMods }
 
-@[noinline] private def verifyReachableEntry (env : Environment) (st : Std.HashSet Name × Array Name) (n : Name) :
-    Except String (Std.HashSet Name × Array Name) := do
+@[noinline] private def verifyReachableEntry (env : Environment) (envVerifiedAll : Bool) (cleanAxiomMods : Array Bool)
+    (st : Std.HashSet Name × Std.HashSet Name × Array Name) (n : Name) :
+    Except String (Std.HashSet Name × Std.HashSet Name × Array Name) := do
   if isRuntimeLoopConst n then throw s!"kernel gate: unbounded `while`/`repeat`/`partial_fixpoint` loop (`{n}`) is reachable at runtime"
-  let (clean, seeds) := st; let clean ← dfsClean (.axioms n) env n clean
-  let modName := definingModule env n; if !isToolchainModule modName then verifyUserDecl env modName n (env.find? n)
+  let (clean, tcOk, seeds) := st
+  let modName := definingModule env n; let isTc := isToolchainModule modName; let ci? := if isTc then none else env.find? n
+  let fwMeta := !isTc && isFrameworkModule modName && ci?.any (isCompileTimeMetaDecl env n ·)
+  let clean ← if !envVerifiedAll || isTc || fwMeta then dfsClean (.axioms n cleanAxiomMods) env n clean ci? else pure clean
+  if !isTc && (!envVerifiedAll || fwMeta) then verifyUserDecl env modName n ci?
   let owner := (owningKernelConst? env n).getD n
-  if isForbiddenToolchainPartial env owner then throw s!"kernel gate: non-total toolchain `partial` declaration `{owner}` (via `{n}`) is reachable at runtime"
-  return (clean, if !isToolchainModule (definingModule env owner) && env.contains owner then seeds.push owner else seeds)
+  let tcOk ← if tcOk.contains owner then pure tcOk
+    else if isForbiddenToolchainPartial env owner then
+      throw s!"kernel gate: non-total toolchain `partial` declaration `{owner}` (via `{n}`) is reachable at runtime"
+    else pure (tcOk.insert owner)
+  return (clean, tcOk, if !isToolchainModule (definingModule env owner) && env.contains owner then seeds.push owner else seeds)
 
-@[noinline] private def verifyReachableKernelEntry (env : Environment) (c : VerifyCache) (k : Name) : Except String VerifyCache := do
+@[noinline] private def verifyReachableKernelEntry (env : Environment) (envVerifiedAll : Bool) (c : VerifyCache) (k : Name) : Except String VerifyCache := do
   let modName := definingModule env k; if isToolchainModule modName then return c
-  let ci? := env.find? k; verifyUserDecl env modName k ci?
-  checkDeclCache env k ci? true (!(isFrameworkModule modName && ci?.any (isCompileTimeMetaDecl env k ·))) (!isFrameworkModule modName) c
+  let ci? := env.find? k; let isFw := isFrameworkModule modName
+  if envVerifiedAll then
+    if isFw then
+      let isMeta := ci?.any (isCompileTimeMetaDecl env k ·)
+      if isMeta then verifyUserDecl env modName k ci?
+      checkDeclCache env k ci? isMeta (!isMeta) false c
+    else if ci?.any (hasMetaReturnType env ·.type) then
+      checkDeclCache env k ci? false true true c
+    else return c
+  else
+    verifyUserDecl env modName k ci?
+    checkDeclCache env k ci? true (!(isFw && ci?.any (isCompileTimeMetaDecl env k ·))) (!isFw) c
 
-def verifyReachable (env : Environment) (reachable : Array Name) (roots : List Name := []) : Except String Unit := do
-  let csimpRepls ← verifyCSimpClean env
-  let (clean, kernelSeeds) ← reachable.foldlM (verifyReachableEntry env) (Std.HashSet.emptyWithCapacity 4096, roots.toArray)
+def verifyReachableWithCSimp (env : Environment) (reachable : Array Name) (roots : List Name := [])
+    (envVerifiedAll : Bool := false) (hints : VerifyHints := {}) : Except String (Std.HashMap Name (Array Name)) := do
+  let csimpRepls ← if envVerifiedAll then pure (collectCSimpData env).2 else verifyCSimpClean env
+  let cleanMods := hints.cleanAxiomMods
+  let (clean, _, kernelSeeds) ← reachable.foldlM (verifyReachableEntry env envVerifiedAll cleanMods)
+    (Std.HashSet.emptyWithCapacity (if envVerifiedAll then 64 else 1024), Std.HashSet.emptyWithCapacity 512, roots.toArray)
   let (kernelClosure, _) ← walkKernelClosure env csimpRepls false kernelSeeds (Std.HashSet.emptyWithCapacity 4096)
-  discard <| kernelClosure.foldM (verifyReachableKernelEntry env)
-    { axioms := clean, partials := Std.HashSet.emptyWithCapacity 4096, mutRefs := Std.HashSet.emptyWithCapacity 4096 }
+  discard <| kernelClosure.foldM (verifyReachableKernelEntry env envVerifiedAll)
+    { axioms := clean, partials := Std.HashSet.emptyWithCapacity 4096, mutRefs := Std.HashSet.emptyWithCapacity (if envVerifiedAll then 64 else 4096), cleanAxiomMods := cleanMods }
+  return csimpRepls
+
+def verifyReachable (env : Environment) (reachable : Array Name) (roots : List Name := []) : Except String Unit :=
+  discard <| verifyReachableWithCSimp env reachable roots false
 
 private def irSpecTarget? (env : Environment) (n : Name) : Option Name :=
   let rec parts : Name → List (Sum String Nat) → List (Sum String Nat)
@@ -2037,9 +2142,9 @@ private def checkTransitiveIr (env : Environment) (modIrMap : Std.HashMap Name L
             let c := irStack.back!; let irStack := irStack.pop
             if cache.irNodes.contains c then checkTransitiveIr env modIrMap irName modName fuel irStack cache
             else
-              let { axioms, partials, mutRefs, irNodes } := cache
-              let mut cache : VerifyCache := { axioms, partials, mutRefs, irNodes := irNodes.insert c }
-              checkIrCallee env true true irName modName true c
+              let { axioms, partials, mutRefs, irNodes, cleanAxiomMods } := cache
+              let mut cache : VerifyCache := { axioms, partials, mutRefs, irNodes := irNodes.insert c, cleanAxiomMods }
+              checkIrCallee env true true irName modName true c cache.partials
               let cOwner := (owningKernelConst? env c).getD c; let cTarget := resolveIrTarget env c
               cache ← checkNonFwPartRefs env cOwner cache
               if cTarget != cOwner then cache ← checkNonFwPartRefs env cTarget cache
@@ -2066,49 +2171,187 @@ private def checkTransitiveIr (env : Environment) (modIrMap : Std.HashMap Name L
 @[noinline] private def verifyIrDeclEntry (env : Environment) (modIrMap : Std.HashMap Name Lean.IR.FnBody)
     (modName : Name) (isNonFw : Bool) (c : VerifyCache) (d : Lean.IR.Decl) : Except String VerifyCache := do
   let .fdecl (f := irName) (body := b) .. := d | return c
-  let owner := resolveIrTarget env irName; let ownerCi? := env.find? owner
-  if !isNonFw && ownerCi?.elim (hasRegBuiltin irName) (isCompileTimeMetaDecl env owner ·) then return c
-  let checkTcPartials := isNonFw && !ownerCi?.any (hasMetaReturnType env ·.type)
   let irCallees := callees b #[]
-  for callee in irCallees do checkIrCallee env isNonFw checkTcPartials irName modName false callee
+  if !isNonFw then
+    if !irCallees.any isRuntimeLoopConst then return c
+    let owner := resolveIrTarget env irName; let ownerCi? := env.find? owner
+    if ownerCi?.elim (hasRegBuiltin irName) (isCompileTimeMetaDecl env owner ·) then return c
+    for callee in irCallees do checkIrCallee env false false irName modName false callee
+    return c
+  let owner := resolveIrTarget env irName; let ownerCi? := env.find? owner
+  let checkTcPartials := !ownerCi?.any (hasMetaReturnType env ·.type)
+  for callee in irCallees do checkIrCallee env true checkTcPartials irName modName false callee c.partials
   if checkTcPartials && !c.irNodes.contains irName then
-    let { axioms, partials, mutRefs, irNodes } := c
-    checkTransitiveIr env modIrMap irName modName 200000 irCallees { axioms, partials, mutRefs, irNodes := irNodes.insert irName }
+    let { axioms, partials, mutRefs, irNodes, cleanAxiomMods } := c
+    checkTransitiveIr env modIrMap irName modName 200000 irCallees { axioms, partials, mutRefs, irNodes := irNodes.insert irName, cleanAxiomMods }
   else return c
 
-private def verifyModuleIndices (env : Environment) (idxs : Array Nat) (initCap : Nat) : Except String Nat := do
+private structure VerifySlice where
+  modIdx  : Nat
+  cStart  : Nat
+  cEnd    : Nat
+  irStart : Nat
+  irEnd   : Nat
+  modIr   : Std.HashMap Name Lean.IR.FnBody := {}
+
+private def verifyRangeAux {α : Type} (arr : Array α) (stop : Nat) (f : VerifyCache → α → Except String VerifyCache) :
+    Nat → Nat → VerifyCache → Except String VerifyCache
+  | 0, _, c => .ok c
+  | fuel + 1, i, c => if h : i < arr.size then if i < stop then do verifyRangeAux arr stop f fuel (i + 1) (← f c arr[i]) else .ok c else .ok c
+
+private def verifySlices (env : Environment) (slices : Array VerifySlice) (initCap : Nat) (cleanAxiomMods : Array Bool) : Except String Nat := do
   let mk (_ : Unit) := Std.HashSet.emptyWithCapacity initCap
-  let mut c : VerifyCache := { axioms := mk (), partials := mk (), mutRefs := mk (), irNodes := mk () }
-  let mut checkedCount : Nat := 0
+  let c0 : VerifyCache := { axioms := mk (), partials := mk (), mutRefs := mk (), irNodes := mk (), cleanAxiomMods }
   let (modNames, modData) := (env.header.moduleNames, env.header.moduleData)
   let csimpThms := (Lean.Compiler.CSimp.ext.getState env).thmNames
-  for i in idxs do
-    let modName := modNames[i]!; let isNonFw := !isFrameworkModule modName
-    let consts := modData[i]!.constants; checkedCount := checkedCount + consts.size
-    c ← consts.foldlM (verifyConstEntry env modName isNonFw csimpThms) c
-    let irEntries := Lean.IR.declMapExt.getModuleEntries env i
-    let modIrMap := if !isNonFw then {} else irEntries.foldl (init := ({} : Std.HashMap Name Lean.IR.FnBody)) fun m d =>
-      match d with | .fdecl (f := irName) (body := b) .. => m.insert irName b | _ => m
-    c ← irEntries.foldlM (verifyIrDeclEntry env modIrMap modName isNonFw) c
+  let (_, checkedCount) ← slices.foldlM (init := (c0, 0)) fun (c, cnt) sl => do
+    let modName := modNames[sl.modIdx]!; let isNonFw := !isFrameworkModule modName
+    let c ← if sl.cStart < sl.cEnd then
+      let consts := modData[sl.modIdx]!.constants
+      verifyRangeAux consts sl.cEnd (verifyConstEntry env modName isNonFw csimpThms) (sl.cEnd - sl.cStart) sl.cStart c
+    else pure c
+    let c ← if sl.irStart < sl.irEnd then
+      let irEntries := Lean.IR.declMapExt.getModuleEntries env sl.modIdx
+      verifyRangeAux irEntries sl.irEnd (verifyIrDeclEntry env sl.modIr modName isNonFw) (sl.irEnd - sl.irStart) sl.irStart c
+    else pure c
+    return (c, cnt + (sl.cEnd - sl.cStart))
   return checkedCount
 
-def verifyProjectEnv (env : Environment) (skipFramework : Bool := false) : Except String Nat := do
-  discard <| verifyCSimpClean env
+private def pushSliceChunks (total chunkSz : Nat) (mk : Nat → Nat → VerifySlice × Nat)
+    (st : Array (VerifySlice × Nat) × Nat) : Array (VerifySlice × Nat) × Nat :=
+  let nChunks := (total + chunkSz - 1) / chunkSz
+  nChunks.fold (init := st) fun k _ (acc, tot) =>
+    let s := k * chunkSz; let item := mk s (min total (s + chunkSz)); (acc.push item, tot + item.2)
+
+private def clearOverrideTargets {α : Type} (env : Environment) (srcModIdx : Nat) (entries : Array (Name × α)) (fwOk : Array Bool) : Array Bool :=
+  entries.foldl (init := fwOk) fun acc (declName, _) =>
+    match env.getModuleIdxFor? declName with
+    | some tgt => if tgt.toNat != srcModIdx && acc.getD tgt.toNat false then acc.set! tgt.toNat false else acc
+    | none => acc
+
+private def sanitizeVerifiedFwMods (env : Environment) (verifiedFwMods : Array Bool) : Array Bool :=
+  if verifiedFwMods.isEmpty then verifiedFwMods
+  else
+    let modNames := env.header.moduleNames
+    (min modNames.size verifiedFwMods.size).fold (init := verifiedFwMods) fun i _ acc =>
+      if isToolchainModule modNames[i]! then acc
+      else
+        let acc := clearOverrideTargets env i (Lean.Compiler.implementedByAttr.ext.getModuleEntries env i) acc
+        let acc := clearOverrideTargets env i (Lean.externAttr.ext.getModuleEntries env i) acc
+        let acc := clearOverrideTargets env i (Lean.exportAttr.ext.getModuleEntries env i) acc
+        let acc := clearOverrideTargets env i (Lean.regularInitAttr.ext.getModuleEntries env i) acc
+        clearOverrideTargets env i (Lean.builtinInitAttr.ext.getModuleEntries env i) acc
+
+def isAxiomCacheTarget (m : Name) (fwVerified : Bool) : Bool :=
+  fwVerified || m.getRoot == `Init || m.getRoot == `Std
+
+private def constHitsDirty (dirty : Std.HashSet Name) (ci : ConstantInfo) : Bool :=
+  match ci with
+  | .axiomInfo ax => !(allowedKernelAxioms.contains ax.name && !ax.isUnsafe)
+  | .defnInfo v | .thmInfo v | .opaqueInfo v =>
+      !dirty.isEmpty && (exprHasConst dirty.contains ci.type || exprHasConst dirty.contains v.value)
+  | .inductInfo v => !dirty.isEmpty && (exprHasConst dirty.contains ci.type || v.ctors.any dirty.contains)
+  | .ctorInfo v   => !dirty.isEmpty && (exprHasConst dirty.contains ci.type || dirty.contains v.name)
+  | .recInfo v    => !dirty.isEmpty && (exprHasConst dirty.contains ci.type || v.all.any dirty.contains)
+  | _             => !dirty.isEmpty && exprHasConst dirty.contains ci.type
+
+private def scanModDirtyFixpoint (consts : Array ConstantInfo) :
+    Nat → Std.HashSet Name → Bool → Std.HashSet Name × Bool
+  | 0, dirty, anyDirty => (dirty, anyDirty)
+  | fuel + 1, dirty, anyDirty =>
+      let (dirty', added) := consts.foldl (init := (dirty, false)) fun (d, ch) ci =>
+        if d.contains ci.name then (d, ch)
+        else if constHitsDirty d ci then (d.insert ci.name, true)
+        else (d, ch)
+      if added then scanModDirtyFixpoint consts fuel dirty' true else (dirty', anyDirty)
+
+private def scanModNewlyDirty (consts : Array ConstantInfo) (baseDirty : Std.HashSet Name) : Bool × Array Name :=
+  let (d', anyDirty) := scanModDirtyFixpoint consts (consts.size + 1) baseDirty false
+  if !anyDirty then (false, #[])
+  else (true, consts.foldl (init := #[]) fun acc ci => if !baseDirty.contains ci.name && d'.contains ci.name then acc.push ci.name else acc)
+
+private def computeDirtyFixpoint (modData : Array ModuleData) (idxMap : Std.HashMap Name Nat) (n : Nat) :
+    Nat → Array Nat → Std.HashSet Name → Array Bool → Array Bool
+  | 0, _, _, _ => Array.replicate n true
+  | fuel + 1, cands, dirty, dirtyMod =>
+      if cands.isEmpty then dirtyMod
+      else
+        let nW := min 8 cands.size
+        let chunk := (cands.size + nW - 1) / nW
+        let tasks := nW.fold (init := #[]) fun w _ acc =>
+          let s := w * chunk; let e := min cands.size (s + chunk)
+          if s < e then acc.push (Task.spawn fun _ => (cands.extract s e).map fun i => (i, scanModNewlyDirty modData[i]!.constants dirty)) else acc
+        let (dirty', dirtyMod', newDirtyMod, grew) := tasks.foldl (init := (dirty, dirtyMod, Array.replicate n false, false)) fun st t =>
+          t.get.foldl (init := st) fun (d, dm, ndm, g) (i, (anyD, added)) =>
+            if !anyD then (d, dm, ndm, g)
+            else
+              let d' := added.foldl (init := d) fun s nm => s.insert nm
+              (d', dm.set! i true, if added.isEmpty then ndm else ndm.set! i true, g || !added.isEmpty)
+        if !grew then dirtyMod'
+        else
+          let impAffected := n.fold (init := Array.mkEmpty n) fun i _ aff =>
+            let hit := modData[i]!.imports.any fun imp =>
+              match idxMap.get? imp.module with | some j => newDirtyMod.getD j false || aff.getD j false | none => false
+            aff.push hit
+          let nextCands := cands.filter fun i => impAffected[i]!
+          computeDirtyFixpoint modData idxMap n fuel nextCands dirty' dirtyMod'
+
+def computeCleanAxiomMods (env : Environment) (initClean : Array Bool) (verifiedFw : Array Bool) : Array Bool :=
   let (modNames, modData) := (env.header.moduleNames, env.header.moduleData)
-  let (active, totalDecls) := (min modNames.size modData.size).fold (init := (#[], 0)) fun i _ (acc, tot) =>
+  let n := min modNames.size modData.size
+  let idxMap := n.fold (init := Std.HashMap.emptyWithCapacity n) fun i _ m => m.insert modNames[i]! i
+  let init := n.fold (init := Array.mkEmpty n) fun i _ acc => acc.push (initClean.getD i false)
+  let tracked := n.fold (init := Array.mkEmpty n) fun i _ tr =>
     let m := modNames[i]!
-    if !isToolchainModule m && !(skipFramework && isFrameworkModule m) then
-      let sz := modData[i]!.constants.size
-      if sz > 0 then (acc.push (i, sz), tot + sz) else (acc, tot)
-    else (acc, tot)
-  if totalDecls < 4000 || active.size < 4 then return ← verifyModuleIndices env (active.map Prod.fst) (max 4096 (totalDecls * 2))
-  let nWorkers := min 8 active.size
-  let (buckets, _) := (active.qsort (·.2 > ·.2)).foldl (init := (Array.replicate nWorkers #[], Array.replicate nWorkers 0))
-    fun (bs, ls) (idx, sz) =>
-      let bestW := nWorkers.fold (init := 0) fun w _ best => if ls[w]! < ls[best]! then w else best
-      (bs.set! bestW (bs[bestW]!.push idx), ls.set! bestW (ls[bestW]! + sz))
-  let tasks := buckets.map fun b => Task.spawn fun _ => verifyModuleIndices env b 16384
-  tasks.foldlM (init := 0) fun acc t => return acc + (← t.get)
+    let okSelf := init[i]! || isAxiomCacheTarget m (verifiedFw.getD i false)
+    let okImps := okSelf && modData[i]!.imports.all fun imp =>
+      match idxMap.get? imp.module with | some j => tr.getD j false | none => false
+    tr.push okImps
+  let (dirty0, dirtyMod0, cands0) := n.fold (init := (Std.HashSet.emptyWithCapacity 64, Array.replicate n false, Array.mkEmpty n)) fun i _ (d, dm, cs) =>
+    if init[i]! || !tracked[i]! then (d, dm, cs)
+    else if modNames[i]! == `Init.Prelude then
+      let (d', anyD) := scanModDirtyFixpoint modData[i]!.constants (modData[i]!.constants.size + 1) d false
+      (d', if anyD then dm.set! i true else dm, cs)
+    else (d, dm, cs.push i)
+  let dirtyMod := computeDirtyFixpoint modData idxMap n (n + 1) cands0 dirty0 dirtyMod0
+  n.fold (init := init) fun i _ acc => if tracked[i]! && !dirtyMod[i]! then acc.set! i true else acc
+
+def verifyProjectEnv (env : Environment) (skipFramework : Bool := false) (hints : VerifyHints := {}) : Except String Nat := do
+  discard <| verifyCSimpClean env
+  let fwOk := sanitizeVerifiedFwMods env hints.verifiedFwMods
+  let cleanMods := hints.cleanAxiomMods
+  let (modNames, modData) := (env.header.moduleNames, env.header.moduleData)
+  let (slices, totalWeight, cachedCnt) := (min modNames.size modData.size).fold (init := (#[], 0, 0)) fun i _ (sls, wTot, cCnt) =>
+    let m := modNames[i]!
+    if isToolchainModule m || (skipFramework && isFrameworkModule m) then (sls, wTot, cCnt)
+    else
+      let cSz := modData[i]!.constants.size
+      if isFrameworkModule m && fwOk.getD i false then (sls, wTot, cCnt + cSz)
+      else
+        let irEntries := Lean.IR.declMapExt.getModuleEntries env i; let irSz := irEntries.size
+        if cSz == 0 && irSz == 0 then (sls, wTot, cCnt)
+        else
+          let isNonFw := !isFrameworkModule m
+          let modIr := if !isNonFw then {} else irEntries.foldl (init := ({} : Std.HashMap Name Lean.IR.FnBody)) fun mp d =>
+            match d with | .fdecl (f := irName) (body := b) .. => mp.insert irName b | _ => mp
+          let chunkSz := 1200
+          let (sls', wTot') := if cSz <= chunkSz && irSz <= chunkSz * 2 then
+              let w := cSz * (if isNonFw then 3 else 1) + irSz / (if isNonFw then 2 else 8) + 1
+              (sls.push ({ modIdx := i, cStart := 0, cEnd := cSz, irStart := 0, irEnd := irSz, modIr }, w), wTot + w)
+            else
+              let st1 := pushSliceChunks cSz chunkSz (fun s e => ({ modIdx := i, cStart := s, cEnd := e, irStart := 0, irEnd := 0, modIr }, (e - s) * (if isNonFw then 3 else 1) + 1)) (sls, wTot)
+              pushSliceChunks irSz (chunkSz * 2) (fun s e => ({ modIdx := i, cStart := 0, cEnd := 0, irStart := s, irEnd := e, modIr }, (e - s) / (if isNonFw then 2 else 8) + 1)) st1
+          (sls', wTot', cCnt)
+  if slices.isEmpty then return cachedCnt
+  if totalWeight < 3500 || slices.size < 4 then
+    return cachedCnt + (← verifySlices env (slices.map Prod.fst) (max 2048 (totalWeight * 2)) cleanMods)
+  let nWorkers := min 8 slices.size
+  let (buckets, _) := (slices.qsort (·.2 > ·.2)).foldl (init := (Array.replicate nWorkers #[], Array.replicate nWorkers 0))
+    fun (bs, ls) (sl, w) =>
+      let bestW := nWorkers.fold (init := 0) fun wi _ best => if ls[wi]! < ls[best]! then wi else best
+      (bs.set! bestW (bs[bestW]!.push sl), ls.set! bestW (ls[bestW]! + w))
+  let tasks := buckets.map fun b => Task.spawn fun _ => verifySlices env b 8192 cleanMods
+  tasks.foldlM (init := cachedCnt) fun acc t => return acc + (← t.get)
 
 def verifyDeclsInModule (env : Environment) (modName : Name) (declNames : List Name) :
     Except String (List (Name × Except String Unit)) := do

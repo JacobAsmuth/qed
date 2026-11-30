@@ -1,17 +1,52 @@
 import Cli.Common
 import Cli.Verify
 import Cli.Build
+import Cli.DevAuth
 import Cli.Cloud
 import Cli.Deploy
 import Cli.Migrate
 import Cli.Scaffold
 
-open Qed.Cli in
+open Qed.Cli
+open System (FilePath)
+
+private def defaultBaselineCheck (q : QedjsEnv) (mod : String) (strict : Bool) : IO Bool := do
+  if !(← defaultBaselinePath.pathExists) then return true
+  checkBaselineCompat q mod defaultBaselinePath (strict := strict)
+
+private def defaultBuildHooks : BuildHooks := {
+  startVerify? := some fun mod extraLakeTargets prod => do
+    let some (q?, post) ← startVerifyPostBuild (checkExterns := false) (extraLakeTargets := extraLakeTargets) (targetMod? := some mod) (strictBaseline := prod) (baselineCheck? := some defaultBaselineCheck) | return none
+    let (vMods, skipFw) ← kernelVerifyTarget (some mod)
+    return some (q?, vMods, skipFw, post),
+  onDevReload := do if ← isInRepo then discard effectsCovered
+}
+
+private def cmdCheck : IO UInt32 := do
+  if ← verify (checkExterns := true) (strictBaseline := false) (baselineCheck? := some defaultBaselineCheck) then
+    IO.println (green "✓ verified"); return 0
+  else IO.eprintln (red "✗ verification failed"); return 1
+
+private def cmdTest : IO UInt32 := do
+  let targets := #["qedtest", "qed/QedServer:static", "qed/QedRuntime:static", "qed/libqed_server"] ++
+    (if ← isInRepo then #["+QedTests.AuthChecks:c.o",
+      "+QedTests.DbChecks:c.o", "+QedTests.WebEssentialsFixture:c.o", "+Examples.CloudBooks:c.o", "+Examples.LiveRoom:c.o"] else #[])
+  if !(← verify (extraLakeTargets := targets) (strictBaseline := false) (baselineCheck? := some defaultBaselineCheck)) then
+    IO.eprintln (red "✗ verification failed"); return 1
+  step "running tests"
+  let some lp ← lakeEnvLeanPath | return 1
+  sh (FilePath.mk ".lake" / "build" / "bin" / "qedtest").toString #[] #[("QED_SKIP_VERIFY", some "1"), ("QED_PREBUILT", some "1"), ("LEAN_PATH", some lp)]
+
+private def cmdDevAuth (args : List String) : IO UInt32 := do
+  let port := parsePort (args.getD 0 "8001") 8001
+  IO.println (green s!"qed dev-auth → http://127.0.0.1:{port}   (local ES256 OIDC IdP)")
+  DevAuth.runDevAuthServer port
+
 def main (args : List String) : IO UInt32 := do
   let unknown : IO UInt32 := do IO.eprintln s!"unknown command: {" ".intercalate args}"; discard usage; return 1
   match args with
   | [] | ["help"] | ["--help"] | ["-h"] => usage
-  | ["dev"]        => cmdDev
+  | ["dev"]        => cmdDev defaultBuildHooks
   | ["start"] | ["preview"] => cmdStart
   | ["test"]       => cmdTest
   | ["check"]      => cmdCheck
@@ -25,11 +60,11 @@ def main (args : List String) : IO UInt32 := do
         | "build" =>
             let (dev, noVerify) := (rest.contains "--dev", rest.contains "--no-verify")
             if rest.all (["--dev", "--no-verify", "--sourcemap"].contains ·) && (!noVerify || dev) then
-              cmdBuild (prod := !dev) (skipVerify := noVerify) (sourceMap := rest.contains "--sourcemap")
+              cmdBuild defaultBuildHooks (prod := !dev) (skipVerify := noVerify) (sourceMap := rest.contains "--sourcemap")
             else unknown
         | "serve"     => cmdServe rest
         | "manifest"  => cmdManifest rest
-        | "deploy"    => cmdDeploy rest
+        | "deploy"    => cmdDeploy rest fun mod outDir => cmdBuild defaultBuildHooks (prod := true) (mod? := some mod) (outDir? := some outDir)
         | "migrate"   => cmdMigrate rest
         | "dev-auth"  => cmdDevAuth rest
         | "stage-sdk" => cmdStageSdk rest

@@ -183,7 +183,7 @@ private def mergeWriteBaselineFile (path : FilePath) (rootMod : String) (updated
 /-- Compare compiled schemas against `qed_schema.json` (if present).
     Returns `true` if no baseline exists or all changes are safe/compatible;
     returns `false` on breaking/destructive drift when `strict = true` (unless `QED_ALLOW_SCHEMA_DRIFT=1`). -/
-def checkBaselineCompat (q : QedjsEnv) (mod : String) (baselinePath : FilePath := defaultBaselinePath)
+@[noinline] def checkBaselineCompat (q : QedjsEnv) (mod : String) (baselinePath : FilePath := defaultBaselinePath)
     (strict : Bool := true) (renames : List RenameSpec := []) (skipVerify : Bool := true) : IO Bool := do
   if !(← baselinePath.pathExists) then return true
   let allowDrift := match (← IO.getEnv "QED_ALLOW_SCHEMA_DRIFT").map (fun s => s.cliTrim.toLower) with
@@ -264,7 +264,7 @@ private def checkRenamesMatchAnyDb (dbs : List DbSchemaSnap) (renames : List Ren
     if !dbs.any (fun db => db.tables.any (·.name.raw == r.table)) then
       throw s!"`--rename {r.table}.{r.oldCol}={r.newCol}`: table `{r.table}` does not exist in any targeted database"
 
-private def runMigrate (args : List String) : ExceptT String IO UInt32 := do
+@[noinline] private def runMigrate (args : List String) : ExceptT String IO UInt32 := do
   let opts ← liftP (parseMigrateOpts args)
   if opts.showHelp then liftIO (IO.print migrateUsage); return 0
   liftP (validateMigrateOpts opts)

@@ -211,7 +211,7 @@ private def withCloudAuth {α : Type} (args : List String) (parse : List String 
 private def rejectLeadingDashFlags (cmdName : String) (args : List String) : Except String Unit :=
   match args.find? (·.startsWith "-") with | some f => .error s!"unknown `{cmdName}` flag: `{redactArg f}`" | none => .ok ()
 
-private def runLogin (args : List String) : ExceptT String IO UInt32 := do
+@[noinline] private def runLogin (args : List String) : ExceptT String IO UInt32 := do
   let (flagApi?, flagTok?, rest) ← liftP (parseCloudFlags args)
   if flagTok?.isSome then throw "`--token` is not valid for `qed login`"
   if let some f := rest.find? (· != "--no-open") then throw s!"unknown `qed login` flag: `{redactArg f}`"
@@ -231,7 +231,7 @@ private def runLogin (args : List String) : ExceptT String IO UInt32 := do
   let userId := poll.userId.getD "user"; let email := poll.email.getD userId
   saveCredentials { apiBase, token := tok, userId, email }; liftIO (IO.println (green s!"✓ logged in as {email} ({apiBase})")); return 0
 
-private def runLogout (args : List String) : ExceptT String IO UInt32 := do
+@[noinline] private def runLogout (args : List String) : ExceptT String IO UInt32 := do
   let (flagApi?, flagTok?, rest) ← liftP (parseCloudFlags args)
   if !rest.isEmpty then throw s!"unexpected arguments to `qed logout`: {" ".intercalate (rest.map redactArg)}"
   let validatedFlagApi? ← flagApi?.mapM fun raw => liftP (validateCloudApiBase raw)
@@ -374,7 +374,7 @@ private structure HostedDeployOpts where
   deployName : String := ""
   noWait : Bool := false
 
-private def runHostedDeploy (args : List String) : ExceptT String IO UInt32 :=
+@[noinline] private def runHostedDeploy (args : List String) : ExceptT String IO UInt32 :=
   let bad (x : String) := s!"unknown or incomplete `qed deploy` flag: `{redactArg x}`"
   withCloudAuth args (fun rest => Prod.fst <$> parseCliFlags {
     flags := [.bool ["--no-wait"] ({ · with noWait := true }), .valOk ["--app"] (fun o v => { o with appSlug? := some v }),

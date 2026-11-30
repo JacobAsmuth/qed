@@ -1,3 +1,4 @@
+import Std.Data.HashMap
 import Qed.Json.Basic
 open System (FilePath)
 
@@ -23,8 +24,21 @@ def realPath? (p : FilePath) : IO (Option FilePath) := try some <$> IO.FS.realPa
 def symlinkMetadata? (p : FilePath) : IO (Option IO.FS.Metadata) := try some <$> p.symlinkMetadata catch _ => pure none
 def symlinkType? (p : FilePath) : IO (Option IO.FS.FileType) := return (← symlinkMetadata? p).map (·.type)
 def removeIfExists (p : FilePath) : IO Unit := do if ← p.pathExists then try IO.FS.removeFile p catch _ => pure ()
-def andB [Monad m] (a : Bool) (b : m Bool) : m Bool := if a then b else pure false
-def orB [Monad m] (a : Bool) (b : m Bool) : m Bool := if a then pure true else b
+@[inline] def andB [Monad m] (a : Bool) (b : m Bool) : m Bool := if a then b else pure false
+@[inline] def orB [Monad m] (a : Bool) (b : m Bool) : m Bool := if a then pure true else b
+def waitAllOk (tasks : List (Task (Except IO.Error Bool))) : IO Bool :=
+  tasks.foldlM (init := true) fun ok t => return ((← IO.wait t).toOption.getD false) && ok
+
+private def hex64 (v : UInt64) : String :=
+  let hex : Array Char := #['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']
+  String.ofList <| (List.range 16).map fun i => hex[((v >>> UInt64.ofNat ((15 - i) * 4)) &&& 0xF).toNat]!
+
+def shortContentHash (bytes : ByteArray) : String :=
+  let h : UInt64 := bytes.data.foldl (init := 14695981039346656037) fun acc b => (acc ^^^ b.toUInt64) * 1099511628211
+  ((hex64 h).drop 4).toString
+
+def fileHash? (p : FilePath) : IO (Option String) := do
+  if !(← p.pathExists) then return none else try return some (shortContentHash (← IO.FS.readBinFile p)) catch _ => return none
 
 def writeBytesInsideDir (realOutDir : FilePath) (fileName : String) (bytes : ByteArray) : IO (Except String FilePath) := do
   let dst := realOutDir / fileName
@@ -81,14 +95,48 @@ def webRoot : IO String := do
 def jsRoot : IO String := do match ← env "QED_JS_ROOT" with | some r => return r | none => webRoot
 def readTrimmed? (p : FilePath) : IO (Option String) := do if !(← p.pathExists) then return none else return some (← IO.FS.readFile p).cliTrim
 def nonEmptyLines (s : String) : List String := (s.splitOn "\n").map String.cliTrim |>.filter (!·.isEmpty)
+def splitWords (s : String) : List String := ((s.replace "\n" " ").splitOn " ").filter (!·.isEmpty)
 def parsePort (s : String) (default : Nat := 8000) : UInt16 := (s.toNat?.getD default).toUInt16
 def takeIdentChars (s : String) : String := (s.takeWhile fun c => c.isAlphanum || c == '.' || c == '_' || c == '\'').toString
 def tokenizeCodeLine (raw : String) : List String := (((raw.splitOn "--").headD raw).replace "\t" " ").splitOn " " |>.filter (!·.isEmpty)
 
+private def importModsFromTokens (toks : List String) : Option (List String) :=
+  let dropAll : List String → List String | "all" :: r => r | r => r
+  match toks with
+  | "import" :: ds | "public" :: "import" :: ds | "private" :: "import" :: ds | "meta" :: "import" :: ds => some (dropAll ds)
+  | "public" :: "meta" :: "import" :: ds | "private" :: "meta" :: "import" :: ds => some (dropAll ds)
+  | _ => none
+
 def parseLeanImports (src : String) : Array String :=
   (src.splitOn "\n").foldl (init := #[]) fun imps raw =>
-    let ds := match tokenizeCodeLine raw with | "import" :: ds | "public" :: "import" :: ds => ds | _ => []
-    ds.foldl (init := imps) fun acc d => let m := takeIdentChars d; if m.isEmpty then acc else acc.push m
+    match importModsFromTokens (tokenizeCodeLine raw) with
+    | none => imps
+    | some ds => ds.foldl (init := imps) fun acc d => let m := takeIdentChars d; if m.isEmpty then acc else acc.push m
+
+private partial def readImportHeaderLoop (h : IO.FS.Handle) (depth : Nat) (acc : Array String) : IO (Array String) := do
+  let raw ← h.getLine
+  if raw.isEmpty then return acc
+  let opens := (raw.splitOn "/-").length - 1
+  let closes := (raw.splitOn "-/").length - 1
+  if depth > 0 then
+    readImportHeaderLoop h (depth + opens - closes) acc
+  else
+    let t := raw.cliTrim
+    if t.isEmpty || t.startsWith "--" then readImportHeaderLoop h 0 acc
+    else if t.startsWith "/-" then readImportHeaderLoop h (opens - closes) acc
+    else
+      let toks := tokenizeCodeLine raw
+      match toks with
+      | [] | ["module"] | ["prelude"] => readImportHeaderLoop h 0 acc
+      | _ => match importModsFromTokens toks with
+          | some ds =>
+              let acc' := ds.foldl (init := acc) fun a d => let m := takeIdentChars d; if m.isEmpty then a else a.push m
+              readImportHeaderLoop h 0 acc'
+          | none => return acc
+
+@[noinline] def readLeanHeaderImports (path : FilePath) : IO (Array String) := do
+  let h ← IO.FS.Handle.mk path .read
+  readImportHeaderLoop h 0 #[]
 
 inductive AppMode where | fullstack (fsName : String) | ssr (appName : String) | component (appName : String) | raw
 
@@ -125,6 +173,8 @@ def driverEntries : Array String := #[
   "Qed.qedDehydrate:qed_dehydrate", "Qed.qedEffectDone:qed_effect_done", "Qed.qedPortRecv:qed_port_recv",
   "Qed.qedWsOpen:qed_ws_open", "Qed.qedWsBytes:qed_ws_bytes", "Qed.qedWsText:qed_ws_text", "Qed.qedWsClose:qed_ws_close"]
 
+def driverEntriesNoMain : Array String := driverEntries.filter (!·.startsWith "main:")
+
 private def paint (enabled : Bool) (code s : String) : String := if enabled then s!"\x1b[{code}m{s}\x1b[0m" else s
 def bold (s : String) : String := paint true "1" s
 def green (s : String) : String := paint true "32" s
@@ -132,7 +182,7 @@ def red (s : String) : String := paint true "31" s
 def yellow (s : String) : String := paint true "33" s
 def step (s : String) : IO Unit := do IO.println (bold s!"▸ {s}"); (← IO.getStdout).flush
 def runExceptCmd (act : ExceptT String IO UInt32) : IO UInt32 := do match ← act.run with | .ok c => return c | .error e => IO.eprintln (red s!"✗ {e}"); return 1
-private def spaces (n : Nat) : String := String.ofList (List.replicate n ' ')
+def spaces (n : Nat) : String := String.ofList (List.replicate n ' ')
 
 private def parseLeanDiagLine (line : String) : Option (String × String × Nat × Nat × String) := do
   let parseLoc (sev rest : String) : Option (String × String × Nat × Nat × String) := do
@@ -161,7 +211,7 @@ initialize lastBuildErrorRef : IO.Ref String ← IO.mkRef ""
 def clearLastBuildError : IO Unit := lastBuildErrorRef.set ""
 def getLastBuildError : IO String := lastBuildErrorRef.get
 
-def formatLakeDiagnostics (raw : String) (allowColor : Bool := true) : IO String := do
+@[noinline] def formatLakeDiagnostics (raw : String) (allowColor : Bool := true) : IO String := do
   if ← andB allowColor ((· == some "1") <$> env "QED_VERBOSE") then return raw
   let color ← andB allowColor ((fun v => (v.getD "").isEmpty) <$> env "NO_COLOR")
   let (out, _, _) ← (raw.splitOn "\n").foldlM (init := ((#[] : Array String), false, false)) fun (out, skipBullets, hasPretty) line => do
@@ -200,7 +250,7 @@ def shLakeBuild (args : Array String) : IO UInt32 := shCapture true "lake" args
 def shLean (leanPath : String) (args : Array String) : IO UInt32 := shCapture true "lean" args #[("LEAN_PATH", some leanPath)]
 def onPath (cmd : String) : IO Bool := return (← shOut "bash" #["-c", s!"command -v {cmd}"]).1 == 0
 
-partial def collect (dir : FilePath) (ext : String) (skipDirs : List String := []) : IO (Array FilePath) := do
+@[noinline] partial def collect (dir : FilePath) (ext : String) (skipDirs : List String := []) : IO (Array FilePath) := do
   if !(← dir.pathExists) then return #[]
   (← try dir.readDir catch _ => pure #[]).foldlM (init := #[]) fun acc entry => do
     let p := entry.path
@@ -222,32 +272,239 @@ def writeIfChanged (path : FilePath) (content : String) : IO Bool := do
   IO.FS.writeFile path content; return true
 
 initialize leanPathCache : IO.Ref (Option String) ← IO.mkRef none
-initialize leancBinCache : IO.Ref (Option (Option String)) ← IO.mkRef none
+initialize toolchainInfoCache : IO.Ref (Option (Option (String × String))) ← IO.mkRef none
+
+private def writeFileAtomic (path : FilePath) (content : String) : IO Unit := do
+  let tmp : FilePath := path.toString ++ s!".{← IO.monoNanosNow}.tmp"
+  try IO.FS.writeFile tmp content; IO.FS.rename tmp path catch _ => removeIfExists tmp
+
+def qedCacheFile (name : String) : IO (Option FilePath) := do
+  let lb : FilePath := ".lake" / "build"
+  if ← lb.pathExists then return some (lb / name)
+  let qd : FilePath := ".qed"
+  if ← qd.pathExists then return some (qd / name)
+  return none
+
+@[noinline] private def resolveToolchainPrefixAndLibdir : IO (Option (String × String)) := do
+  if let some cached ← toolchainInfoCache.get then return cached
+  let tc? ← readTrimmed? "lean-toolchain"
+  let cachePath? ← qedCacheFile "qed_toolchain_cache.txt"
+  let res? ← do
+    if let (some tc, some cp) := (tc?, cachePath?) then
+      if let some raw ← readTrimmed? cp then
+        if let [cTc, pfx, libd] := nonEmptyLines raw then
+          if cTc == tc then
+            if ← andB (← (FilePath.mk pfx / "bin" / "leanc").pathExists) (FilePath.mk libd).pathExists then
+              return some (pfx, libd)
+    let o ← IO.Process.output { cmd := "lean", args := #["--print-prefix"] }
+    let pfx := o.stdout.cliTrim
+    if o.exitCode == 0 && !pfx.isEmpty then
+      let libd := (FilePath.mk pfx / "lib" / "lean").toString
+      let libd' ← if ← (FilePath.mk libd).pathExists then pure libd else do
+        let o2 ← IO.Process.output { cmd := "lean", args := #["--print-libdir"] }
+        pure (if o2.exitCode == 0 then o2.stdout.cliTrim else "")
+      if !libd'.isEmpty then
+        if let (some tc, some cp) := (tc?, cachePath?) then writeFileAtomic cp s!"{tc}\n{pfx}\n{libd'}\n"
+        pure (some (pfx, libd'))
+      else pure none
+    else pure none
+  toolchainInfoCache.set (some res?); return res?
 
 def resolveLeancBin : IO (Option String) := do
-  if let some cached ← leancBinCache.get then return cached
-  let o ← IO.Process.output { cmd := "lean", args := #["--print-prefix"] }
-  let bin? ← if o.exitCode == 0 && !o.stdout.cliTrim.isEmpty then
-      let p : FilePath := FilePath.mk o.stdout.cliTrim / "bin" / "leanc"
-      if ← p.pathExists then pure (some p.toString) else pure none
-    else pure none
-  leancBinCache.set (some bin?); return bin?
+  let some (pfx, _) ← resolveToolchainPrefixAndLibdir | return none
+  let p : FilePath := FilePath.mk pfx / "bin" / "leanc"
+  return if ← p.pathExists then some p.toString else none
 
-def mtimeNs (p : FilePath) : IO (Option Int) := do
+initialize serverLinkerCache : IO.Ref (Option (Option (String × Array String × Array String))) ← IO.mkRef none
+
+@[noinline] def resolveServerLinker : IO (Option (String × Array String × Array String)) := do
+  if let some cached ← serverLinkerCache.get then return cached
+  let res? ← do
+    let some leanc ← resolveLeancBin | pure none
+    let cacheKey := s!"{(← readTrimmed? "lean-toolchain").getD ""}|{leanc}|{(← env "LEAN_CC").getD ""}"; let cachePath? ← qedCacheFile "qed_linker_cache.txt"
+    if let some cp := cachePath? then
+      if let some raw ← readTrimmed? cp then
+        if let [k, cc, preS, postS] := raw.splitOn "\n" then
+          if ← andB (k == cacheKey && !cc.isEmpty) (FilePath.mk cc).pathExists then
+            return some (cc, (preS.splitOn "\t").filter (!·.isEmpty) |>.toArray, (postS.splitOn "\t").filter (!·.isEmpty) |>.toArray)
+    let o ← IO.Process.output { cmd := leanc, args := #["-v", "-###", "-x", "c", "/dev/null", "-o", "/dev/null"] }
+    let toks := (((o.stderr.splitOn "\n").headD "").splitOn " ").filter (!·.isEmpty) |>.toArray
+    match toks[0]?, toks.idxOf? "-v", toks.idxOf? "-o" with
+    | some cc, some iv, some io =>
+        if ← andB (o.exitCode == 0 && io + 2 <= toks.size && toks[io + 1]? == some "/dev/null") (FilePath.mk cc).pathExists then
+          let drop := #["-lleancpp", "-lcadical", "-lLake", "-lLeanExport"]
+          let (pre, post) := (toks.extract 1 iv, (toks.extract (io + 2) toks.size).filter (!drop.contains ·))
+          if let some cp := cachePath? then writeFileAtomic cp s!"{cacheKey}\n{cc}\n{"\t".intercalate pre.toList}\n{"\t".intercalate post.toList}"
+          pure (some (cc, pre, post))
+        else pure none
+    | _, _, _ => pure none
+  serverLinkerCache.set (some res?); return res?
+
+def pathToModule (base p : FilePath) : Option String :=
+  let (s, pref) := (p.toString, base.toString ++ "/")
+  let rel := if s.startsWith pref then (s.drop pref.length).toString else s
+  if rel.endsWith ".lean" then some ((rel.dropEnd 5).toString.replace "/" ".") else none
+
+private def fileStamp (p : FilePath) : IO (Option (Int × UInt64)) := do
   if !(← p.pathExists) then return none
-  try let m ← p.metadata; return some (m.modified.sec * 1000000000 + Int.ofNat m.modified.nsec.toNat) catch _ => return none
+  try let m ← p.metadata; return some (m.modified.sec * 1000000000 + Int.ofNat m.modified.nsec.toNat, m.byteSize) catch _ => return none
+
+def mtimeNs (p : FilePath) : IO (Option Int) := return (← fileStamp p).map (·.1)
 
 def isUpToDate (out : FilePath) (deps : Array FilePath) : IO Bool := do
   let some outT ← mtimeNs out | return false
   deps.allM fun d => return (← mtimeNs d).any (· ≤ outT)
 
-def lakeEnvLeanPath : IO (Option String) := do
+/-! ### Strictly Sound Lake Mtime & Replay Snapshot Fast-Path -/
+
+private def mixFp (h : UInt64 × UInt64) (s : String) : UInt64 × UInt64 :=
+  s.toUTF8.data.foldl (init := (h.1 ^^^ 0x9e3779b97f4a7c15, h.2 ^^^ 0xbf58476d1ce4e5b9)) fun (a, b) c =>
+    ((a ^^^ c.toUInt64) * 1099511628211, (b ^^^ (c.toUInt64 + 131)) * 6364136223846793005 + 1442695040888963407)
+
+def extractLakeLibLines (lakeSrc libName : String) : List String :=
+  ((lakeSrc.splitOn "\n").dropWhile (!·.startsWith s!"lean_lib {libName}")).takeWhile (!·.cliTrim.isEmpty)
+
+private def parseLakeLibRoots (lakeSrc libName : String) : Array String :=
+  match (" ".intercalate ((extractLakeLibLines lakeSrc libName).drop 1)).splitOn "roots := #[" with
+  | _ :: rest :: _ =>
+      (((rest.splitOn "]").headD "").splitOn ",").foldl (init := #[]) fun acc raw =>
+        let t := raw.cliTrim; let m := if t.startsWith "`" then takeIdentChars (t.drop 1).toString else takeIdentChars t
+        if m.isEmpty then acc else acc.push m
+  | _ => #[]
+
+private structure LakeScan where
+  memo : Std.HashMap String Bool := {}
+  fp   : UInt64 × UInt64 := (14695981039346656037, 0xcbf29ce484222325)
+
+private def LakeScan.mix (st : LakeScan) (s : String) : LakeScan := { st with fp := mixFp st.fp s }
+
+private def resolveModLocations (inRepo : Bool) (qedPkgDir : FilePath) (mod : String) : IO (Option (FilePath × FilePath × FilePath)) := do
+  let rel := mod.replace "." "/"; let localLean : FilePath := FilePath.mk (rel ++ ".lean")
+  if ← localLean.pathExists then
+    return some (localLean, FilePath.mk ".lake" / "build" / "lib" / "lean" / (rel ++ ".olean"), FilePath.mk ".lake" / "build" / "ir" / rel)
+  if !inRepo then
+    let pkgLean := qedPkgDir / (rel ++ ".lean")
+    if ← pkgLean.pathExists then
+      return some (pkgLean, qedPkgDir / ".lake" / "build" / "lib" / "lean" / (rel ++ ".olean"), qedPkgDir / ".lake" / "build" / "ir" / rel)
+  return none
+
+private partial def scanMod (inRepo : Bool) (qedPkgDir : FilePath) (needCObj : Bool) (mod : String) (st : LakeScan) : IO (Option LakeScan) := do
+  if let some hasCObj := st.memo.get? mod then if !needCObj || hasCObj then return some st
+  let some (leanPath, oleanPath, irBase) ← resolveModLocations inRepo qedPkgDir mod | return none
+  let some (leanMt, leanSz) ← fileStamp leanPath | return none
+  let some (oleanMt, oleanSz) ← fileStamp oleanPath | return none
+  let mut cur := st.mix s!"m|{mod}|{leanSz}|{leanMt}|{oleanSz}|{oleanMt}"
+  for dep in (← readLeanHeaderImports leanPath) do
+    if !["Init", "Std", "Lean", "Lake"].contains ((dep.splitOn ".").headD dep) then
+      let some cur' ← scanMod inRepo qedPkgDir false dep cur | return none
+      cur := cur'
+  let mut hasCObj := cur.memo.getD mod false
+  if needCObj && !hasCObj then
+    let expPath : FilePath := irBase.toString ++ ".c.o.export"
+    let oPath : FilePath := if ← expPath.pathExists then expPath else irBase.toString ++ ".c.o"
+    let some (cMt, cSz) ← fileStamp (irBase.toString ++ ".c") | return none
+    let some (oMt, oSz) ← fileStamp oPath | return none
+    cur := cur.mix s!"o|{mod}|{cSz}|{cMt}|{oSz}|{oMt}"
+    hasCObj := true
+  return some { cur with memo := cur.memo.insert mod hasCObj }
+
+private def scanRustLib (qedPkgDir : FilePath) (st : LakeScan) : IO (Option LakeScan) := do
+  let some (libMt, libSz) ← fileStamp (qedPkgDir / ".lake" / "build" / "lib" / "libqed_server.a") | return none
+  let mut cur := st.mix s!"r|{libSz}|{libMt}"
+  let crateDir := qedPkgDir / "rust" / "qed_server"
+  if ← crateDir.pathExists then
+    let rs := ((← collect (crateDir / "src") "rs") ++ (← collect (crateDir / "src") "c")).qsort (·.toString < ·.toString)
+    for f in #[crateDir / "Cargo.toml", crateDir / "Cargo.lock", crateDir / "build.rs"] ++ rs do
+      let some (mt, sz) ← fileStamp f | return none
+      cur := cur.mix s!"rf|{f}|{sz}|{mt}"
+  return some cur
+
+private def scanStaticLib (inRepo : Bool) (qedPkgDir : FilePath) (lakeSrc libName : String) (st : LakeScan) : IO (Option LakeScan) := do
+  let roots := parseLakeLibRoots lakeSrc libName; if roots.isEmpty then return none
+  let some (libMt, libSz) ← fileStamp (qedPkgDir / ".lake" / "build" / "lib" / s!"libqed_{libName}.a") | return none
+  roots.foldlM (init := some (st.mix s!"sa|{libName}|{libSz}|{libMt}")) fun acc? r => do
+    let some cur := acc? | return none
+    scanMod inRepo qedPkgDir true r cur
+
+private def scanExe (inRepo : Bool) (qedPkgDir : FilePath) (exeName rootMod : String) (needRust : Bool) (st : LakeScan) : IO (Option LakeScan) := do
+  let some (binMt, binSz) ← fileStamp (FilePath.mk ".lake" / "build" / "bin" / exeName) | return none
+  let mut cur := st.mix s!"ex|{exeName}|{binSz}|{binMt}"
+  if needRust then
+    let some cur' ← scanRustLib qedPkgDir cur | return none
+    cur := cur'
+  let some cur' ← scanMod inRepo qedPkgDir false rootMod cur | return none
+  let some (cMt, cSz) ← fileStamp ((FilePath.mk ".lake" / "build" / "ir" / (rootMod.replace "." "/")).toString ++ ".c") | return none
+  return some (cur'.mix s!"ec|{exeName}|{cSz}|{cMt}")
+
+@[noinline] private def scanLakeState (targets : Array String) : IO (Option (String × String)) := do
+  if (← env "QED_NO_FAST_LAKE") == some "1" || targets.isEmpty then return none
+  let inRepo ← isInRepo
+  let qedPkgDir : FilePath ← if inRepo then pure "."
+    else if ← (FilePath.mk ".lake" / "packages" / "qed" / "lakefile.lean").pathExists then pure (".lake" / "packages" / "qed") else return none
+  if !(← andB (← (FilePath.mk "lakefile.lean").pathExists) (FilePath.mk "lean-toolchain").pathExists) then return none
+  if !inRepo then
+    let userLake ← IO.FS.readFile "lakefile.lean"
+    if (userLake.splitOn "\n").any fun l => let t := l.cliTrim; (t.startsWith "require " && !t.startsWith "require qed ") || t.contains "globs" then return none
+  let cfgFiles : Array FilePath := #[FilePath.mk "lakefile.lean", "lakefile.toml", "lean-toolchain", "lake-manifest.json"] ++
+    (if inRepo then #[] else #[qedPkgDir / "lakefile.lean", qedPkgDir / "lean-toolchain"])
+  let mut st : LakeScan := {}
+  for f in cfgFiles do
+    match ← fileStamp f with
+    | some (mt, sz) => let bs ← IO.FS.readBinFile f; st := st.mix s!"c|{f}|{sz}|{mt}|{shortContentHash bs}"
+    | none => st := st.mix s!"c|{f}|-"
+  let some lakeSrc ← readTrimmed? (qedPkgDir / "lakefile.lean") | return none
+  for t in targets do
+    let next? : Option LakeScan ←
+      if t == "qed/libqed_server" then scanRustLib qedPkgDir st
+      else if t == "qed/QedRuntime:static" || t == "QedRuntime:static" then scanStaticLib inRepo qedPkgDir lakeSrc "QedRuntime" st
+      else if t == "qed/QedServer:static" || t == "QedServer:static" then scanStaticLib inRepo qedPkgDir lakeSrc "QedServer" st
+      else if t == "qedjs" && inRepo then scanExe inRepo qedPkgDir "qedjs" "Js.Main" false st
+      else if t == "qedtest" && inRepo then scanExe inRepo qedPkgDir "qedtest" "QedTests.Runner" true st
+      else if t.startsWith "+" && t.endsWith ":c.o" then scanMod inRepo qedPkgDir true ((t.drop 1).dropEnd 4).toString st
+      else if inRepo && (t == "Examples" || t == "QedTests" || t == "Cli") then do
+        let files := (← collect t "lean").qsort (·.toString < ·.toString)
+        if files.isEmpty then pure none else files.foldlM (init := some (st.mix s!"g|{t}|{files.size}")) fun a? f => do
+          let some cur := a? | return none
+          let some mod := pathToModule "." f | return none
+          scanMod inRepo qedPkgDir false mod cur
+      else if ["QedServer", "QedProofs", "JsProofs", "Js", "QedRuntime"].contains t then do
+        let roots := parseLakeLibRoots lakeSrc t
+        if roots.isEmpty then pure none else roots.foldlM (init := some st) fun a? r => do
+          let some cur := a? | return none
+          scanMod inRepo qedPkgDir false r cur
+      else scanMod inRepo qedPkgDir false t st
+    match next? with | some st' => st := st' | none => return none
+  return some (" ".intercalate targets.toList, hex64 st.fp.1 ++ hex64 st.fp.2)
+
+private def readLakeStampMatch (key fp : String) : IO Bool := do
+  let some sp ← qedCacheFile "qed_lake_fast.stamp" | return false
+  return (← readTrimmed? sp).any fun raw => (nonEmptyLines raw).contains s!"{key}\t{fp}"
+
+private def writeLakeStamp (targets : Array String) : IO Unit := do
+  let some (key, fp) ← scanLakeState targets | return ()
+  let some sp ← qedCacheFile "qed_lake_fast.stamp" | return ()
+  let prev := (← readTrimmed? sp).map nonEmptyLines |>.getD []
+  let next := (prev.filter (!·.startsWith (key ++ "\t"))).take 15 ++ [s!"{key}\t{fp}"]
+  writeFileAtomic sp ("\n".intercalate next ++ "\n")
+
+@[noinline] def lakeBuildUpToDate (targets : Array String) : IO Bool := do
+  let some (key, fp) ← scanLakeState targets | return false
+  readLakeStampMatch key fp
+
+@[noinline] def shLakeBuildFast (targets : Array String) : IO UInt32 := do
+  if targets.isEmpty then return 0
+  if ← lakeBuildUpToDate targets then return 0
+  let rc ← shLakeBuild (#["build"] ++ targets)
+  if rc == 0 then writeLakeStamp targets
+  return rc
+
+@[noinline] def lakeEnvLeanPath : IO (Option String) := do
   if let some lp ← leanPathCache.get then return some lp
   let cache (lp : String) : IO (Option String) := do leanPathCache.set (some lp); return some lp
   if let some lp ← nonEmptyEnv "LEAN_PATH" then return ← cache lp
   if ← andB (← isInRepo) ((!·) <$> (FilePath.mk ".lake" / "packages").pathExists) then
-    let o ← IO.Process.output { cmd := "lean", args := #["--print-libdir"] }; let sysLib := o.stdout.cliTrim
-    if o.exitCode == 0 && !sysLib.isEmpty then return ← cache s!"{(← IO.currentDir) / ".lake" / "build" / "lib" / "lean"}:{sysLib}"
+    if let some (_, sysLib) ← resolveToolchainPrefixAndLibdir then
+      return ← cache s!"{(← IO.currentDir) / ".lake" / "build" / "lib" / "lean"}:{sysLib}"
   let o ← IO.Process.output { cmd := "lake", args := #["env", "printenv", "LEAN_PATH"] }
   if o.exitCode != 0 then IO.eprint (o.stdout ++ o.stderr); return none
   cache o.stdout.cliTrim
@@ -263,7 +520,10 @@ def resolveQedjsBin (needBuild : Bool := true) : IO (Option FilePath) := do
     if ← andB inRepo (orB (!needBuild) ((· == some "1") <$> env "QED_PREBUILT")) then return some prebuilt
     if !inRepo then if let (some a, some b) := (← readTrimmed? "lean-toolchain", ← readTrimmed? (qh / "lean-toolchain")) then if a == b then return some prebuilt
   let target := if inRepo then "qedjs" else "qed/qedjs"
-  if needBuild then if (← shQuiet "lake" #["build", target]) != 0 then return none
+  if needBuild then
+    if !(← lakeBuildUpToDate #[target]) then
+      if (← shQuiet "lake" #["build", target]) != 0 then return none
+      writeLakeStamp #[target]
   if ← andB inRepo prebuilt.pathExists then return some prebuilt
   return (← lakeQueryPaths #[target]).bind (·[0]?.map FilePath.mk)
 

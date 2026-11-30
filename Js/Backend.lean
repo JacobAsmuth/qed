@@ -454,14 +454,16 @@ private def countNewlines (s : String) : Nat := s.foldl (init := 0) fun acc c =>
 private def internIdx (p : Array String × Std.HashMap String Nat) (s : String) : Nat × Array String × Std.HashMap String Nat :=
   match p.2.get? s with | some i => (i, p) | none => let i := p.1.size; (i, p.1.push s, p.2.insert s i)
 
-def collectProgramExterns (env : Environment) (roots : List Name) : Except String (Array Name × List String) := do
+def collectProgramExterns (env : Environment) (roots : List Name) (envVerifiedAll : Bool := false)
+    (hints : VerifyHints := {}) : Except String (Array Name × List String) := do
   let names ← reach env roots #[]
-  verifyReachable env names roots; verifyNoServerLeakInClient env names; verifyNoServerLeakInClientExprs env roots names
+  let csimpRepls ← verifyReachableWithCSimp env names roots envVerifiedAll hints
+  verifyNoServerLeakInClient env names; verifyNoServerLeakInClientExprs env roots names (some csimpRepls)
   let externSet ← names.foldlM (init := ({} : Std.HashSet String)) fun s n => match findEnvDecl env n with
     | some (.fdecl ..) => pure s | some (.extern ..) => pure (s.insert (mangle n)) | none => throw s!"no IR for `{n}` (not compiled?)"
   return (names, externSet.toList.mergeSort (· < ·))
 
-private def assignTopLevelNames (env : Environment) (names : Array Name) (entries : List (Name × String)) (min : Bool) : Std.HashMap Name String :=
+private def assignTopLevelNames (env : Environment) (names : Array Name) (entries : List (Name × String)) (min : Bool) (reserveMain : Bool := false) : Std.HashMap Name String :=
   let entryMap := entries.foldl (fun (m : Std.HashMap Name String) e => m.insert e.1 e.2) {}
   let (nm0, internals) := names.foldl (init := ({}, #[])) fun (nm, ints) n =>
     match findEnvDecl env n with
@@ -475,50 +477,95 @@ private def assignTopLevelNames (env : Environment) (names : Array Name) (entrie
       | some (.fdecl (body := b) ..) => (getInitFnNameFor? env n).elim ((callees b #[]).foldl inc rc) (inc ((callees b #[]).foldl inc rc))
       | _ => rc
     let sorted := (internals.mapIdx fun i n => (refCounts.getD n 0, i, n)).qsort fun a b => a.1 > b.1 || (a.1 == b.1 && a.2.1 < b.2.1)
-    let avoid0 := entries.foldl (fun s (_, n) => s.insert n) jsMinReservedSet
+    let avoid0 := entries.foldl (fun s (_, n) => s.insert n) (if reserveMain then jsMinReservedSet.insert "__main" else jsMinReservedSet)
     (sorted.foldl (init := (nm0, avoid0, 0)) fun (nm, avoid, idIdx) (_, _, n) =>
       let (s, idx') := nextShortIdent avoid idIdx; (nm.insert n s, avoid.insert s, idx')).1
 
-private structure EmitSt where
-  jsOut : String
+private def isQedAppType (env : Environment) (e : Lean.Expr) : Nat → Bool
+  | 0 => false
+  | f + 1 =>
+      let e := e.consumeMData.headBeta
+      match e.getAppFn.consumeMData with
+      | .const `Qed.App _ => true
+      | .const c _ => match env.find? c with | some (.defnInfo dv) => isQedAppType env (dv.value.beta e.getAppArgs) f | _ => false
+      | _ => false
+
+private def resolveRunApp (env : Environment) (appDecl : Name) : Except String (Name × Name × List JsExpr) := do
+  let some ci := env.find? appDecl | throw s!"--run-app: unknown declaration `{appDecl}`"
+  unless isQedAppType env ci.type 16 do throw s!"--run-app: `{appDecl}` does not have type `Qed.App`"
+  let some (.fdecl _ appXs _ _ _) := findEnvDecl env appDecl | throw s!"--run-app: missing IR for `{appDecl}`"
+  unless appXs.isEmpty do throw s!"--run-app: `{appDecl}` must take zero runtime arguments"
+  let runDecl := if (findEnvDecl env `Qed.run._redArg).isSome then `Qed.run._redArg else `Qed.run
+  let some (.fdecl _ runXs _ _ _) := findEnvDecl env runDecl | throw s!"--run-app: missing IR for `{runDecl}`"
+  unless runXs.size >= 2 do throw s!"--run-app: unexpected arity for `{runDecl}`"
+  return (appDecl, runDecl, (runXs.pop.toList.map fun p => if p.ty.isErased then .numLit 0 else .var "x2") ++ [.numLit 0])
+
+private abbrev RenderedMapItem := Nat × Option (String × Nat × Nat × String × Bool)
+
+@[noinline] private def renderChunk (env : Environment) (c : Ctx) (min wantMap : Bool) (ns : Array Name) : String × Array RenderedMapItem :=
+  ns.foldl (init := ("", if wantMap then Array.mkEmpty ns.size else #[])) fun (out, ms) n =>
+    match findEnvDecl env n with
+    | some d@(.fdecl ..) => match lowerDecl c d with
+      | none => (out, ms)
+      | some jd0 =>
+          let jd := if min then minifyDecl jd0 else jd0; let s := jd.render min
+          if s.isEmpty then (out, ms)
+          else if !wantMap then (out ++ s, ms)
+          else
+            let isMemo := match jd with | .memoInit .. | .memoThunk .. => true | _ => false
+            (out ++ s, ms.push (countNewlines s, (findDeclSourceLoc env n).map fun (sf, ol, oc, on) => (sf, ol, oc, on, isMemo)))
+    | _ => (out, ms)
+
+private structure MapSt where
   mappings : String
   srcs : Array String × Std.HashMap String Nat := (#[], {})
   nms : Array String × Std.HashMap String Nat := (#[], {})
   prev : Int × Int × Int × Int := (0, 0, 0, 0)
 
-@[noinline] private def emitOneDecl (env : Environment) (c : Ctx) (min wantMap : Bool) (st : EmitSt) (n : Name) : EmitSt :=
-  match findEnvDecl env n with
-  | some d@(.fdecl ..) => match lowerDecl c d with
-    | none => st
-    | some jd0 =>
-        let jd := if min then minifyDecl jd0 else jd0; let s := jd.render min
-        if s.isEmpty then st else if !wantMap then { st with jsOut := st.jsOut ++ s }
-        else
-          let lc := countNewlines s
-          match findDeclSourceLoc env n with
-          | some (srcFile, oLine, oCol, oName) =>
-              let (sIdx, srcs) := internIdx st.srcs srcFile; let (nIdx, nms) := internIdx st.nms oName
-              let (sI, lI, cI, nI) := (Int.ofNat sIdx, Int.ofNat oLine, Int.ofNat oCol, Int.ofNat nIdx); let (pS, pL, pC, pN) := st.prev
-              let seg := ";A" ++ encodeVlqInt (sI - pS) ++ encodeVlqInt (lI - pL) ++ encodeVlqInt (cI - pC) ++
-                encodeVlqInt (nI - pN) ++ "," ++ encodeVlqInt (match jd with | .memoInit .. | .memoThunk .. => 6 | _ => 9) ++ "AAAA"
-              { jsOut := st.jsOut ++ s, srcs, nms, prev := (sI, lI, cI, nI), mappings := st.mappings ++ seg ++ String.join (List.replicate (lc - 1) ";AAAA") }
-          | none => { st with jsOut := st.jsOut ++ s, mappings := st.mappings ++ String.ofList (List.replicate lc ';') }
-  | _ => st
+@[noinline] private def stepSourceMap (st : MapSt) (item : RenderedMapItem) : MapSt :=
+  let (lc, loc?) := item
+  match loc? with
+  | some (srcFile, oLine, oCol, oName, isMemo) =>
+      let (sIdx, srcs) := internIdx st.srcs srcFile; let (nIdx, nms) := internIdx st.nms oName
+      let (sI, lI, cI, nI) := (Int.ofNat sIdx, Int.ofNat oLine, Int.ofNat oCol, Int.ofNat nIdx); let (pS, pL, pC, pN) := st.prev
+      let seg := ";A" ++ encodeVlqInt (sI - pS) ++ encodeVlqInt (lI - pL) ++ encodeVlqInt (cI - pC) ++
+        encodeVlqInt (nI - pN) ++ "," ++ encodeVlqInt (if isMemo then 6 else 9) ++ "AAAA"
+      { srcs, nms, prev := (sI, lI, cI, nI), mappings := st.mappings ++ seg ++ String.join (List.replicate (lc - 1) ";AAAA") }
+  | none => { st with mappings := st.mappings ++ String.ofList (List.replicate lc ';') }
 
-def emitProgramWithSourceMap (env : Environment) (entries : List (Name × String)) (min : Bool := false) (fileName : String := "app.mjs") (sourceMapUrl? : Option String := none) : Except String (String × String × List String) := do
-  let (names, externNames) ← collectProgramExterns env (entries.map (·.1))
-  let c : Ctx := { env, names := assignTopLevelNames env names entries min, min }
+def emitProgramWithSourceMap (env : Environment) (entries : List (Name × String)) (min : Bool := false)
+    (fileName : String := "app.mjs") (sourceMapUrl? : Option String := none)
+    (runApp? : Option Name := none) (envVerifiedAll : Bool := false) (hints : VerifyHints := {}) :
+    Except String (String × String × List String) := do
+  let runInfo? ← runApp?.mapM (resolveRunApp env)
+  let roots := (match runInfo? with | some (a, r, _) => [a, r] | none => []) ++ entries.map (·.1)
+  let (names, externNames) ← collectProgramExterns env roots envVerifiedAll hints
+  let c : Ctx := { env, names := assignTopLevelNames env names entries min runInfo?.isSome, min }
   let hdr := (if min then "" else "// GENERATED by Js.Backend (Lean-IR → JS). Do not edit.\n") ++ "import * as $ from './qed_rt.mjs';\n"
+  let mainJs := match runInfo? with
+    | none => ""
+    | some (appDecl, runDecl, runArgs) =>
+        let raw : JsDecl := .fnPlain "__main" `main ["x1"]
+          [.letVar "x2" (.call (c.js appDecl) []), .incRef "x2" 1, .ret (.call (c.js runDecl) runArgs)]
+        (if min then minifyDecl raw else raw).render min
   let wantMap := sourceMapUrl?.isSome || !fileName.isEmpty
-  let st := names.foldl (emitOneDecl env c min wantMap) { jsOut := hdr, mappings := if wantMap then String.ofList (List.replicate (countNewlines hdr - 1) ';') else "" }
+  let (bodyJs, mapItems) := if names.size < 64 then renderChunk env c min wantMap names
+    else
+      let nW := Nat.min 8 names.size; let chunk := (names.size + nW - 1) / nW
+      let tasks := nW.fold (init := #[]) fun w _ acc =>
+        let s := w * chunk; let e := Nat.min names.size (s + chunk)
+        if s < e then acc.push (Task.spawn fun _ => renderChunk env c min wantMap (names.extract s e)) else acc
+      tasks.foldl (init := ("", #[])) fun (jsAcc, mAcc) t => let (j, m) := t.get; (jsAcc ++ j, if wantMap then mAcc ++ m else mAcc)
   let (_, _, sep, eq) := fmtTokens min
-  let exportList := entries.map fun (n, s) => let loc := c.js n; if loc == s then s else s!"{loc} as {s}"
+  let exportList := (if runInfo?.isSome then ["__main"] else []) ++ entries.map fun (n, s) => let loc := c.js n; if loc == s then s else s!"{loc} as {s}"
   let tail := (if min then s!"export\{{String.intercalate sep exportList}};\n" else s!"\nexport \{ {String.intercalate sep exportList} };\n") ++
     s!"export const __externs{eq}[{String.intercalate sep (externNames.map (s!"\"{·}\""))}];\n" ++ (sourceMapUrl?.elim "" (s!"//# sourceMappingURL={·}\n"))
   let jArr (xs : Array String) := String.intercalate "," (xs.toList.map jsStr)
   let sourceMap := if !wantMap then "" else
-    s!"\{\"version\":3,\"file\":{jsStr fileName},\"sources\":[{jArr st.srcs.1}],\"names\":[{jArr st.nms.1}],\"mappings\":{jsStr (st.mappings ++ String.ofList (List.replicate (countNewlines tail) ';'))}}\n"
-  return (st.jsOut ++ tail, sourceMap, externNames)
+    let initMap := String.ofList (List.replicate (countNewlines hdr + countNewlines mainJs - 1) ';')
+    let mst := mapItems.foldl stepSourceMap { mappings := initMap }
+    s!"\{\"version\":3,\"file\":{jsStr fileName},\"sources\":[{jArr mst.srcs.1}],\"names\":[{jArr mst.nms.1}],\"mappings\":{jsStr (mst.mappings ++ String.ofList (List.replicate (countNewlines tail) ';'))}}\n"
+  return (hdr ++ mainJs ++ bodyJs ++ tail, sourceMap, externNames)
 
 private def isJsIdentStart (c : Char) : Bool := c.isAlpha || c == '_' || c == '$'
 private def isJsIdentChar (c : Char) : Bool := isJsIdentStart c || c.isDigit

@@ -23,29 +23,245 @@ private def isStrictlyInsideDir (realDir realPath : System.FilePath) : Bool :=
   let base := realDir.toString
   realPath.toString.startsWith (if base.endsWith "/" then base else base ++ "/")
 
-private def verifyModuleProvenance (env : Environment) : IO Unit := do
-  let sysLibReal ← IO.FS.realPath ((← Lean.findSysroot) / "lib" / "lean")
-  let mut fwRoot? : Option System.FilePath := none
-  let checkOlean (modName : Name) (kind : String) (root : System.FilePath) (label : String) : IO Unit := do
-    let oleanReal ← IO.FS.realPath (← Lean.findOLean modName)
+private def findOLeanMetaIn (sp : SearchPath) (modName : Name) : IO (System.FilePath × IO.FS.Metadata) := do
+  let rel := modToFilePath "." modName "olean"
+  for dir in sp do
+    let p := dir / rel
+    if let some smd ← try some <$> p.symlinkMetadata catch _ => pure none then return (p, smd)
+  let p ← Lean.findOLean modName
+  return (p, ← p.symlinkMetadata)
+
+private def filterSpForRoot (sp : SearchPath) (root : String) : IO SearchPath := do
+  let mut out : SearchPath := []
+  for dir in sp do
+    if ← (dir / root).pathExists then out := out ++ [dir]
+    else if ← (dir / (root ++ ".olean")).pathExists then out := out ++ [dir]
+  return if out.isEmpty then sp else out
+
+private structure ModuleStamp where
+  realPath : String
+  byteSize : UInt64
+  modSec   : Int
+  modNsec  : UInt32
+
+private abbrev Hash128 := UInt64 × UInt64
+
+private def hMixU64 (h : Hash128) (v : UInt64) : Hash128 :=
+  ((h.1 ^^^ v) * 1099511628211, (h.2 ^^^ (v + 0x9e3779b97f4a7c15)) * 0xbf58476d1ce4e5b9)
+
+private def hMixStr (h : Hash128) (s : String) : Hash128 :=
+  hMixU64 (s.toUTF8.data.foldl (init := h) fun (a, b) c =>
+    let u := c.toUInt64
+    ((a ^^^ u) * 1099511628211, (b ^^^ (u + 31)) * 0x9e3779b97f4a7c15)) s.utf8ByteSize.toUInt64
+
+private def hash128Hex (h : Hash128) : String :=
+  let digits : Array Char := #['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']
+  let hex (x : UInt64) : String :=
+    String.ofList <| (List.range 16).map fun i => digits[((x >>> UInt64.ofNat ((15 - i) * 4)) &&& 0xF).toNat]!
+  hex h.1 ++ hex h.2
+
+private def parseHexU64 (s : String) : Option UInt64 :=
+  if s.length != 16 then none else
+    s.toList.foldlM (init := (0 : UInt64)) fun acc c =>
+      let d? : Option UInt64 :=
+        if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat).toUInt64
+        else if 'a' ≤ c && c ≤ 'f' then some (c.toNat - 'a'.toNat + 10).toUInt64
+        else none
+      d?.map fun d => (acc <<< 4) ||| d
+
+private def parseHash128Hex (s : String) : Option Hash128 :=
+  if s.length != 32 then none else do
+    let a ← parseHexU64 (s.take 16).toString
+    let b ← parseHexU64 (s.drop 16).toString
+    return (a, b)
+
+private def hashStamp (h : Hash128) (st : ModuleStamp) : Hash128 :=
+  hMixU64 (hMixU64 (hMixU64 (hMixStr h st.realPath) st.byteSize) (UInt64.ofInt st.modSec)) st.modNsec.toUInt64
+
+private def verifyProvenanceSlice (spByRoot : Std.HashMap Name SearchPath) (spDefault : SearchPath)
+    (sysLibReal : System.FilePath) (fwRoot? : Option System.FilePath) (mods : Array Name) : IO (Array (Option ModuleStamp)) := do
+  let checkOlean (dirCache : Std.HashMap String System.FilePath) (modName : Name) (kind : String) (root : System.FilePath) (label : String) :
+      IO (ModuleStamp × Std.HashMap String System.FilePath) := do
+    let (p, smd) ← findOLeanMetaIn (spByRoot.getD modName.getRoot spDefault) modName
+    let (oleanReal, md, dirCache) ← if smd.type == .file then
+        match p.parent, p.fileName with
+        | some parent, some fn =>
+            let pk := parent.toString
+            match dirCache.get? pk with
+            | some r => pure (r / fn, smd, dirCache)
+            | none => let r ← IO.FS.realPath parent; pure (r / fn, smd, dirCache.insert pk r)
+        | _, _ => pure (← IO.FS.realPath p, smd, dirCache)
+      else
+        let r ← IO.FS.realPath p
+        pure (r, ← r.metadata, dirCache)
     if !isStrictlyInsideDir root oleanReal then
       fail s!"module provenance gate: {kind} module `{modName}` resolved to `{oleanReal}` outside {label} `{root}`"
-  for modName in env.header.moduleNames do
-    if Js.isToolchainModule modName then checkOlean modName "toolchain" sysLibReal "Lean sysroot"
+    return ({ realPath := oleanReal.toString, byteSize := md.byteSize, modSec := md.modified.sec, modNsec := md.modified.nsec }, dirCache)
+  let mut dirCache : Std.HashMap String System.FilePath := {}
+  let mut stamps : Array (Option ModuleStamp) := Array.mkEmpty mods.size
+  for modName in mods do
+    if Js.isToolchainModule modName then
+      let (st, dc) ← checkOlean dirCache modName "toolchain" sysLibReal "Lean sysroot"
+      dirCache := dc; stamps := stamps.push (some st)
     else if Js.isFrameworkModule modName then
-      let fwRoot ← match fwRoot? with
-        | some r => pure r
-        | none =>
-            let appReal ← IO.FS.realPath (← IO.appPath)
-            let some buildDir := appReal.parent.bind (·.parent) | fail s!"module provenance gate: cannot resolve Qed build root from `{appReal}`"
-            let cand := buildDir / "lib" / "lean"
-            if !(← (cand / "Qed.olean").pathExists) then fail s!"module provenance gate: missing canonical `Qed.olean` under `{cand}`"
-            let r ← IO.FS.realPath cand; fwRoot? := some r; pure r
-      checkOlean modName "framework" fwRoot "Qed library"
+      let some fwRoot := fwRoot? | fail s!"module provenance gate: missing canonical `Qed.olean`"
+      let (st, dc) ← checkOlean dirCache modName "framework" fwRoot "Qed library"
+      dirCache := dc; stamps := stamps.push (some st)
+    else
+      stamps := stamps.push none
+  return stamps
+
+private def verifyModuleProvenance (env : Environment) : IO (Array (Option ModuleStamp)) := do
+  let sp ← Lean.searchPathRef.get
+  let sysLibReal ← IO.FS.realPath ((← Lean.findSysroot) / "lib" / "lean")
+  let mods := env.header.moduleNames
+  let needFw := mods.any Js.isFrameworkModule
+  let fwRoot? ← if !needFw then pure none else do
+    let appReal ← IO.FS.realPath (← IO.appPath)
+    let some buildDir := appReal.parent.bind (·.parent) | fail s!"module provenance gate: cannot resolve Qed build root from `{appReal}`"
+    let cand := buildDir / "lib" / "lean"
+    if !(← (cand / "Qed.olean").pathExists) then fail s!"module provenance gate: missing canonical `Qed.olean` under `{cand}`"
+    pure (some (← IO.FS.realPath cand))
+  let mut spByRoot : Std.HashMap Name SearchPath := {}
+  for r in #[`Init, `Std, `Lean, `Lake, `Qed, `Js, `Cli] do
+    spByRoot := spByRoot.insert r (← filterSpForRoot sp r.toString)
+  if mods.size < 256 then verifyProvenanceSlice spByRoot sp sysLibReal fwRoot? mods
+  else
+    let nW := 4; let chunk := (mods.size + nW - 1) / nW
+    let mut tasks : Array (Task (Except IO.Error (Array (Option ModuleStamp)))) := #[]
+    for w in [:nW] do
+      let s := w * chunk; let e := min mods.size (s + chunk)
+      if s < e then tasks := tasks.push (← IO.asTask (verifyProvenanceSlice spByRoot sp sysLibReal fwRoot? (mods.extract s e)))
+    let mut out : Array (Option ModuleStamp) := Array.mkEmpty mods.size
+    for t in tasks do out := out ++ (← IO.ofExcept (← IO.wait t))
+    return out
+
+private structure VerifyCacheCtx where
+  cachePath?      : Option System.FilePath := none
+  exeKey          : String := ""
+  merkleKeys      : Array (Option Hash128) := #[]
+  diskMap         : Std.HashMap String (Hash128 × Nat) := {}
+  testedAxiomMods : Array Bool := #[]
+  hints           : Js.VerifyHints := {}
+
+private def resolveVerifyCachePath : IO (Option System.FilePath) := do
+  if (← IO.getEnv "QED_NO_VERIFY_CACHE") == some "1" then return none
+  let lakeBuild : System.FilePath := ".lake" / "build"
+  if ← lakeBuild.pathExists then return some (lakeBuild / "qed_verify_cache.v1")
+  let qedDir : System.FilePath := ".qed"
+  if ← qedDir.pathExists then return some (qedDir / "verify_cache.v1")
+  return none
+
+private def loadVerifyCacheCtx (env : Environment) (stamps : Array (Option ModuleStamp)) : IO VerifyCacheCtx := do
+  let some cachePath ← resolveVerifyCachePath | return {}
+  let exeKey ← try
+      let appReal ← IO.FS.realPath (← IO.appPath)
+      let md ← appReal.metadata
+      let st : ModuleStamp := { realPath := appReal.toString, byteSize := md.byteSize, modSec := md.modified.sec, modNsec := md.modified.nsec }
+      pure (hash128Hex (hashStamp (hMixStr (14695981039346656037, 0x243f6a8885a308d3) "qed_verify_cache_v1") st))
+    catch _ => return {}
+  let (modNames, modData) := (env.header.moduleNames, env.header.moduleData)
+  let n := min (min modNames.size modData.size) stamps.size
+  let mut idxMap : Std.HashMap Name Nat := Std.HashMap.emptyWithCapacity n
+  for i in [:n] do idxMap := idxMap.insert modNames[i]! i
+  let mut merkleKeys : Array (Option Hash128) := Array.mkEmpty n
+  for i in [:n] do
+    match stamps[i]! with
+    | none => merkleKeys := merkleKeys.push none
+    | some st =>
+        let mut h := hashStamp (hMixStr (14695981039346656037, 0x243f6a8885a308d3) modNames[i]!.toString) st
+        let mut ok := true
+        for imp in modData[i]!.imports do
+          match idxMap.get? imp.module with
+          | some j =>
+              if j < merkleKeys.size then
+                match merkleKeys[j]! with
+                | some ih => h := hMixU64 (hMixU64 h ih.1) ih.2
+                | none => ok := false
+              else ok := false
+          | none => ok := false
+        merkleKeys := merkleKeys.push (if ok then some h else none)
+  let diskMap : Std.HashMap String (Hash128 × Nat) ← try
+      if !(← cachePath.pathExists) then pure {}
+      else
+        let lines := (← IO.FS.readFile cachePath).splitOn "\n"
+        match lines with
+        | hdr :: rest =>
+            if hdr.trimAscii.toString != exeKey then pure {}
+            else
+              let mut mp : Std.HashMap String (Hash128 × Nat) := Std.HashMap.emptyWithCapacity rest.length
+              for ln in rest do
+                match ln.splitOn "\t" with
+                | [mn, hxs, fls] =>
+                    if let (some h128, some fl) := (parseHash128Hex hxs, fls.trimAscii.toString.toNat?) then
+                      mp := mp.insert mn (h128, fl)
+                | _ => pure ()
+              pure mp
+        | [] => pure {}
+    catch _ => pure {}
+  let mut cleanAx : Array Bool := Array.mkEmpty n
+  let mut testedAx : Array Bool := Array.mkEmpty n
+  let mut verFw : Array Bool := Array.mkEmpty n
+  for i in [:n] do
+    let m := modNames[i]!
+    let (ax, tst, fw) := if m.getRoot == `Lean || m.getRoot == `Lake then (false, false, false)
+      else match merkleKeys[i]! with
+      | some h128 => match diskMap.get? m.toString with
+          | some (dh, fl) => if dh == h128 then ((fl &&& 2) != 0, (fl &&& 4) != 0, Js.isFrameworkModule m && (fl &&& 1) != 0) else (false, false, false)
+          | none => (false, false, false)
+      | none => (false, false, false)
+    cleanAx := cleanAx.push ax; testedAx := testedAx.push tst; verFw := verFw.push fw
+  return { cachePath? := some cachePath, exeKey, merkleKeys, diskMap, testedAxiomMods := testedAx, hints := { cleanAxiomMods := cleanAx, verifiedFwMods := verFw } }
+
+private def saveVerifyCacheCtx (env : Environment) (ctx : VerifyCacheCtx) (verifiedFwAll : Bool) (populateCleanAxioms : Bool := true) : IO Unit := do
+  let some cachePath := ctx.cachePath? | return
+  let modNames := env.header.moduleNames
+  let n := min modNames.size ctx.merkleKeys.size
+  let mut fwNow : Array Bool := Array.mkEmpty n
+  let mut needFwSave := false
+  let mut needAxCompute := false
+  for i in [:n] do
+    let m := modNames[i]!
+    let isFw := Js.isFrameworkModule m
+    let curFw := ctx.hints.verifiedFwMods.getD i false
+    let nowFw := isFw && (verifiedFwAll || curFw)
+    fwNow := fwNow.push nowFw
+    if ctx.merkleKeys[i]!.isSome then
+      if nowFw && !curFw then needFwSave := true
+      if populateCleanAxioms && !ctx.testedAxiomMods.getD i false && Js.isAxiomCacheTarget m nowFw then needAxCompute := true
+  if !needFwSave && !needAxCompute then return
+  let cleanAxNow := if needAxCompute then Js.computeCleanAxiomMods env ctx.hints.cleanAxiomMods fwNow else ctx.hints.cleanAxiomMods
+  let mut mp := ctx.diskMap
+  let mut changed := false
+  for i in [:n] do
+    if let some h128 := ctx.merkleKeys[i]! then
+      let m := modNames[i]!
+      let tested := ctx.testedAxiomMods.getD i false || (needAxCompute && Js.isAxiomCacheTarget m fwNow[i]!)
+      let fl := (if fwNow[i]! then 1 else 0) ||| (if cleanAxNow.getD i false then 2 else 0) ||| (if tested then 4 else 0)
+      if fl != 0 then
+        let mn := m.toString
+        if mp.get? mn != some (h128, fl) then mp := mp.insert mn (h128, fl); changed := true
+  if !changed then return
+  try
+    let mut lines : Array String := Array.mkEmpty (mp.size + 1)
+    lines := lines.push ctx.exeKey
+    for (mn, h128, fl) in mp.toList do lines := lines.push s!"{mn}\t{hash128Hex h128}\t{fl}"
+    let tmp : System.FilePath := cachePath.toString ++ s!".{← IO.monoNanosNow}.tmp"
+    IO.FS.writeFile tmp ("\n".intercalate lines.toList ++ "\n")
+    IO.FS.rename tmp cachePath
+  catch _ => pure ()
+
+private def importRaw (mods : List String) : IO Environment :=
+  importModules (mods.map fun m => ({ module := m.toName } : Import)).toArray {} (trustLevel := 1024) (leakEnv := true) (loadExts := false)
+
+private def loadEnvWithCache (mods : List String) : IO (Environment × VerifyCacheCtx) := do
+  let env ← importRaw mods
+  let stamps ← verifyModuleProvenance env
+  let ctx ← loadVerifyCacheCtx env stamps
+  return (env, ctx)
 
 private def loadEnv (mods : List String) : IO Environment := do
-  let env ← importModules (mods.map fun m => ({ module := m.toName } : Import)).toArray {} (trustLevel := 1024) (leakEnv := true) (loadExts := false)
-  verifyModuleProvenance env; return env
+  let env ← importRaw mods; discard <| verifyModuleProvenance env; return env
 
 private structure JsCliFlags where
   min : Bool := false
@@ -55,6 +271,7 @@ private structure JsCliFlags where
   rt? : Option String := none
   css? : Option (String × String) := none
   deployOut? : Option (String × String) := none
+  runApp? : Option String := none
   verifyMods : List String := []
   assetsDir? : Option String := none
   deployName? : Option String := none
@@ -67,6 +284,7 @@ private def parseJsFlags : List String → JsCliFlags → Except String (JsCliFl
   | "--skip-verify" :: r, f => parseJsFlags r { f with skipVerify := true }
   | "--skip-qed" :: r, f => parseJsFlags r { f with skipQed := true }
   | "--rt" :: p :: r, f => parseJsFlags r { f with rt? := some p }
+  | "--run-app" :: a :: r, f => parseJsFlags r { f with runApp? := some a }
   | "--assets-dir" :: d :: r, f => parseJsFlags r { f with assetsDir? := some d }
   | "--deploy" :: n :: r, f => parseJsFlags r { f with deployName? := some n }
   | "--db" :: n :: r, f => parseJsFlags r { f with dbName? := some n }
@@ -75,35 +293,40 @@ private def parseJsFlags : List String → JsCliFlags → Except String (JsCliFl
   | "--deploy-manifest" :: outJson :: rootMod :: r, f => parseJsFlags r { f with deployOut? := some (outJson, rootMod) }
   | ["--css"], _ | ["--css", _], _ => .error "missing arguments for `--css <out.css> <appDecl>`"
   | ["--deploy-manifest"], _ | ["--deploy-manifest", _], _ => .error "missing arguments for `--deploy-manifest <out.json> <rootMod>`"
-  | [a], f => if ["--rt", "--assets-dir", "--deploy", "--db", "--verify-mods"].contains a then .error s!"missing argument for `{a}`" else .ok (f, [a])
+  | [a], f => if ["--rt", "--run-app", "--assets-dir", "--deploy", "--db", "--verify-mods"].contains a then .error s!"missing argument for `{a}`" else .ok (f, [a])
   | a :: r, f => do let (f', rem) ← parseJsFlags r f; return (f', a :: rem)
 
 private def writeFileMkdir (path : System.FilePath) (content : String) : IO Unit := do
   if let some dir := path.parent then IO.FS.createDirAll dir
   IO.FS.writeFile path content
 
-private def writeJsBundle (env : Environment) (avail? : Option (Std.HashSet String))
-    (outPath : String) (entryArgs : List String) (min sourceMap : Bool) : IO Unit := do
+private def buildJsBundle (env : Environment) (avail? : Option (Std.HashSet String))
+    (outPath : String) (entryArgs : List String) (min sourceMap : Bool)
+    (runApp? : Option Name := none) (envVerifiedAll : Bool := false) (hints : Js.VerifyHints := {}) : IO (String × String × String) := do
   let entries := entryArgs.map parseEntry
-  if entries.isEmpty then fail "no entry decls given (after `--`)"
+  if entries.isEmpty && runApp?.isNone then fail "no entry decls given (after `--`)"
   let p : System.FilePath := outPath; let fileName := p.fileName.getD "app.mjs"; let mapName := fileName ++ ".map"
   let (js, smJson, externs) ← orThrow <| Js.emitProgramWithSourceMap env entries min
-    (if sourceMap then fileName else "") (if sourceMap then some mapName else none)
+    (if sourceMap then fileName else "") (if sourceMap then some mapName else none) runApp? envVerifiedAll hints
   if let some avail := avail? then orThrow (Js.checkRtExterns avail externs)
-  writeFileMkdir p js
-  let mapNote ← if sourceMap then IO.FS.writeFile (System.FilePath.mk (outPath ++ ".map")) smJson; pure s!" + {mapName} ({smJson.length} bytes)" else pure ""
-  IO.println s!"wrote {outPath} ({js.length} bytes){mapNote}"
+  return (js, smJson, mapName)
 
-private def tryImport (mods : List String) : IO (Option Environment) := (some <$> loadEnv mods) <|> pure none
+private def tryImportWithCache (mods : List String) : IO (Option (Environment × VerifyCacheCtx)) := (some <$> loadEnvWithCache mods) <|> pure none
+private def tryImportRaw (mods : List String) : IO (Option Environment) := (some <$> importRaw mods) <|> pure none
 @[noinline] private def parSum (a b : IO Nat) : IO Nat := do
   let ta ← IO.asTask a; let tb ← IO.asTask b
   return (← IO.ofExcept (← IO.wait ta)) + (← IO.ofExcept (← IO.wait tb))
 
+private def verifyLoadedEnv (env : Environment) (ctx : VerifyCacheCtx) (skipFw : Bool) : IO Nat := do
+  let cnt ← orThrow (Js.verifyProjectEnv env skipFw ctx.hints)
+  saveVerifyCacheCtx env ctx (!skipFw)
+  return cnt
+
 private partial def verifyModBatch (mods : List String) (skipFw : Bool) : IO Nat := do
   match mods with
   | [] => pure 0
-  | [m] => orThrow (Js.verifyProjectEnv (← loadEnv [m]) skipFw)
-  | _ => if let some env ← tryImport mods then orThrow (Js.verifyProjectEnv env skipFw)
+  | [m] => let (env, ctx) ← loadEnvWithCache [m]; verifyLoadedEnv env ctx skipFw
+  | _ => if let some (env, ctx) ← tryImportWithCache mods then verifyLoadedEnv env ctx skipFw
          else let mid := mods.length / 2; parSum (verifyModBatch (mods.take mid) skipFw) (verifyModBatch (mods.drop mid) skipFw)
 
 private unsafe def evalCssForAppUnsafe (env : Environment) (appName : Name) : IO (String × List String) := do
@@ -128,8 +351,8 @@ private unsafe def evalDbConfigUnsafe (env : Environment) (cfgConst : Name) : IO
 @[implemented_by evalDbConfigUnsafe]
 private opaque evalDbConfig (env : Environment) (cfgConst : Name) : IO Qed.Server.Db.DbConfig
 
-private def emitCssForApp (env : Environment) (outPath : String) (appName : Name) : IO Unit := do
-  let (cssStr, sheets) ← evalCssForApp env appName; let p : System.FilePath := outPath
+private def writeCssOutput (outPath cssStr : String) (sheets : List String) : IO Unit := do
+  let p : System.FilePath := outPath
   if !cssStr.isEmpty then writeFileMkdir p cssStr; IO.println "HAS_CSS:1"
   else
     if ← p.pathExists then try IO.FS.removeFile p catch _ => pure ()
@@ -231,14 +454,14 @@ private def buildDeployManifest (env : Environment) (rootMod : String) (deployNa
 private def prepareDeployManifest (rootMod : String) (rest : List String) :
     IO (Qed.Deploy.DeployManifest × Option Qed.Cloud.DeploySpec) := do
   let (flags, mods) ← orThrow (parseJsFlags rest {})
-  let env ← loadEnv (if mods.isEmpty then [rootMod] else mods)
-  discard <| orThrow (Js.verifyProjectEnv env (skipFramework := false))
+  let (env, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods)
+  discard <| verifyLoadedEnv env ctx (skipFw := false)
   buildDeployManifest env rootMod flags.deployName? flags.assetsDir?
 
 private def extractDbSchemaBaseline (rootMod : String) (rest : List String) : IO Qed.Server.Db.Migrate.SchemaBaseline := do
   let (flags, mods) ← orThrow (parseJsFlags rest {})
-  let env ← loadEnv (if mods.isEmpty then [rootMod] else mods)
-  if !flags.skipVerify then discard <| orThrow (Js.verifyProjectEnv env (skipFramework := false))
+  let (env, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods)
+  if !flags.skipVerify then discard <| verifyLoadedEnv env ctx (skipFw := false)
   let srvReg := readNameMapExt Qed.serverRegistry (·.serverName) env
   let dbReg := readNameMapExt Qed.Server.databaseRegistry (·.dbName) env
   let isUserConst (c : Name) : Bool := (env.getModuleIdxFor? c).elim true fun idx =>
@@ -269,7 +492,7 @@ private def extractDbSchemaBaseline (rootMod : String) (rest : List String) : IO
   return Qed.Server.Db.Migrate.SchemaBaseline.mkChecked rootMod snaps
 
 private def verifyModsAuto (mods : List String) (skipFw : Bool) : IO Nat := do
-  if let some env ← tryImport mods then orThrow (Js.verifyProjectEnv env skipFw)
+  if let some (env, ctx) ← tryImportWithCache mods then verifyLoadedEnv env ctx skipFw
   else let (fw, usr) := mods.partition (Js.isFrameworkModule ·.toName); parSum (verifyModBatch fw skipFw) (verifyModBatch usr skipFw)
 
 private def writeOrPrint (outPath rendered summary : String) : IO Unit := do
@@ -301,7 +524,8 @@ def main (args : List String) : IO Unit := do
   | "--check-externs" :: rtPath :: rest =>
     let (mods, entryArgs) := splitDashes rest
     if mods.isEmpty || entryArgs.isEmpty then fail "usage: qedjs --check-externs <rt.mjs> <module>… -- <decl>[:<export>]…"
-    let (_, externs) ← orThrow (Js.collectProgramExterns (← loadEnv mods) (entryArgs.map (parseEntry · |>.1)))
+    let (env, ctx) ← loadEnvWithCache mods
+    let (_, externs) ← orThrow (Js.collectProgramExterns env (entryArgs.map (parseEntry · |>.1)) false ctx.hints)
     orThrow (Js.checkRtExterns (Js.rtExports (← IO.FS.readFile rtPath)) externs)
   | "--check-leak-each" :: rest =>
     let (mod, decls) ← parseModDecls "usage: qedjs --check-leak-each <module> <decl1> [<decl2> ...]" rest
@@ -323,17 +547,41 @@ def main (args : List String) : IO Unit := do
     match splitDashes cleanArgs with
     | (out :: mods, rest) =>
       let extraMods := flags.verifyMods.filter (!mods.contains ·)
-      let (env, extraInEnv) ← if extraMods.isEmpty then pure (← loadEnv mods, true)
-        else if let some combined ← tryImport (mods ++ extraMods) then pure (combined, true) else pure (← loadEnv mods, false)
-      if flags.css?.isSome || flags.deployOut?.isSome || !flags.verifyMods.isEmpty then
-        discard <| orThrow (Js.verifyProjectEnv env (skipFramework := flags.skipQed))
-        if !extraInEnv then discard <| verifyModsAuto extraMods flags.skipQed
-      let writeDeploy (_ : Unit) : IO Unit := do
+      let (env, extraInEnv) ← if extraMods.isEmpty then pure (← importRaw mods, true)
+        else if let some combined ← tryImportRaw (mods ++ extraMods) then pure (combined, true) else pure (← importRaw mods, false)
+      let doVerify := flags.css?.isSome || flags.deployOut?.isSome || !flags.verifyMods.isEmpty
+      let tProv ← IO.asTask (verifyModuleProvenance env)
+      let avail? ← flags.rt?.mapM fun rtPath => Js.rtExports <$> IO.FS.readFile rtPath
+      let runApp? := flags.runApp?.map (parseEntry · |>.1)
+      let stamps ← IO.ofExcept (← IO.wait tProv)
+      let cacheCtx ← loadVerifyCacheCtx env stamps
+      let tVerify ← IO.asTask do
+        if doVerify then
+          discard <| orThrow (Js.verifyProjectEnv env (skipFramework := flags.skipQed) cacheCtx.hints)
+          if !extraInEnv then discard <| verifyModsAuto extraMods flags.skipQed
+      let tDeploy ← IO.asTask do
+        if flags.assetsDir?.isNone then
+          if let some (_, rootMod) := flags.deployOut? then
+            return some (← buildDeployManifest env rootMod flags.deployName? none).1
+        return none
+      let tBundle ← IO.asTask (buildJsBundle env avail? out rest flags.min flags.sourceMap runApp? (envVerifiedAll := doVerify && !flags.skipQed) cacheCtx.hints)
+      IO.ofExcept (← IO.wait tVerify)
+      let tCss ← IO.asTask do
+        if let some (_, appDecl) := flags.css? then
+          try return some (← evalCssForApp env (parseEntry appDecl).1) catch _ => return none
+        else return none
+      let preDeploy? ← IO.ofExcept (← IO.wait tDeploy)
+      let (js, smJson, mapName) ← IO.ofExcept (← IO.wait tBundle)
+      let cssRes? ← IO.ofExcept (← IO.wait tCss)
+      if let (some (deployOut, _), some m) := (flags.deployOut?, preDeploy?) then writeFileMkdir deployOut (m.render ++ "\n")
+      writeFileMkdir out js
+      let mapNote ← if flags.sourceMap then IO.FS.writeFile (System.FilePath.mk (out ++ ".map")) smJson; pure s!" + {mapName} ({smJson.length} bytes)" else pure ""
+      IO.println s!"wrote {out} ({js.length} bytes){mapNote}"
+      if let some (cssOut, _) := flags.css? then
+        match cssRes? with | some (cssStr, sheets) => writeCssOutput cssOut cssStr sheets | none => IO.println "HAS_CSS:0"
+      if flags.assetsDir?.isSome then
         if let some (deployOut, rootMod) := flags.deployOut? then
           let (m, _) ← buildDeployManifest env rootMod flags.deployName? flags.assetsDir?
           writeFileMkdir deployOut (m.render ++ "\n")
-      if flags.assetsDir?.isNone then writeDeploy ()
-      writeJsBundle env (← flags.rt?.mapM fun rtPath => Js.rtExports <$> IO.FS.readFile rtPath) out rest flags.min flags.sourceMap
-      if let some (cssOut, appDecl) := flags.css? then try emitCssForApp env cssOut (parseEntry appDecl).1 catch _ => IO.println "HAS_CSS:0"
-      if flags.assetsDir?.isSome then writeDeploy ()
-    | ([], _) => fail "usage: qedjs [--min] [--sourcemap] [--rt <rt.mjs>] [--css <out.css> <appDecl>] [--deploy-manifest <out.json> <rootMod>] <out.mjs> <module>… -- <decl>[:<export>]…"
+      saveVerifyCacheCtx env cacheCtx (doVerify && !flags.skipQed) (populateCleanAxioms := doVerify)
+    | ([], _) => fail "usage: qedjs [--min] [--sourcemap] [--rt <rt.mjs>] [--run-app <appDecl>] [--css <out.css> <appDecl>] [--deploy-manifest <out.json> <rootMod>] <out.mjs> <module>… -- <decl>[:<export>]…"

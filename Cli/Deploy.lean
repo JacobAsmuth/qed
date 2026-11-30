@@ -1,4 +1,3 @@
-import Cli.Build
 import Cli.Cloud
 import Qed.Cloud.Executor
 open System (FilePath)
@@ -93,7 +92,7 @@ private def emitCloudPlan (mod envStr prStr prodProject nonProdProject tenantStr
   if plan.buildHash != buildHash then throw s!"cloud plan buildHash mismatch: got `{plan.buildHash}`, expected `{buildHash}`"
   return plan
 
-private def buildAndPushContainer (plan : GcpPlan) (region : GcpRegion) (outDir : FilePath) : ExceptT String IO String := do
+@[noinline] private def buildAndPushContainer (plan : GcpPlan) (region : GcpRegion) (outDir : FilePath) : ExceptT String IO String := do
   if !(← onPath "docker") then throw "docker not found on PATH (install Docker or pass `--image <artifact-registry-uri>`)"
   let realOutDir ← canonicalizeBuildDir outDir
   if !(← (realOutDir / "server").pathExists) then throw s!"missing native server binary `{realOutDir}/server` (run `qed build` first or pass `--image`)"
@@ -108,7 +107,7 @@ private def buildAndPushContainer (plan : GcpPlan) (region : GcpRegion) (outDir 
     liftIO (step lbl); if (← sh "docker" dArgs) != 0 then throw s!"docker {errLbl} failed for {imageUri}"
   return imageUri
 
-private def runDeploy (args : List String) : ExceptT String IO UInt32 := do
+@[noinline] private def runDeploy (args : List String) (buildProd : String → FilePath → IO UInt32) : ExceptT String IO UInt32 := do
   let opts ← liftP (parseDeployOpts args)
   if opts.checkDrift && opts.teardown then throw "`--check-drift` and `--teardown` cannot be combined"
   if let some d := opts.distDir? then if d.isEmpty || d.startsWith "-" then throw s!"invalid `--dist` directory `{d}`"
@@ -126,7 +125,7 @@ private def runDeploy (args : List String) : ExceptT String IO UInt32 := do
   let (tenantStr, appStr) := ((← optOrEnv opts.tenantStr? "QED_TENANT_ID").getD "1", (← optOrEnv opts.appIdStr? "QED_APP_ID").getD "1")
   if !opts.skipBuild then
     if opts.dryRun || opts.checkDrift || opts.teardown then if (← shLakeBuild #["build", mod]) != 0 then throw s!"failed to build `{mod}`"
-    else if (← cmdBuild (prod := true) (mod? := some mod) (outDir? := some outDir)) != 0 then throw "production build failed"
+    else if (← buildProd mod outDir) != 0 then throw "production build failed"
   let plan ← emitCloudPlan mod opts.envStr opts.prStr prodProject nonProdProject tenantStr appStr (← computeBuildHash outDir mod) outDir opts.deployName? (!opts.skipBuild)
   let region := plan.regions.headD .us_central1
   let auth ← if isLocalApi then pure GcpAuthMode.none else resolveGcpAuth (allowNone := opts.dryRun && !opts.checkDrift)
@@ -167,7 +166,7 @@ private def isLocalGcpDeployInvocation (args : List String) : IO Bool := do
   let hasAny (ks : List String) : IO Bool := ks.anyM fun k => (·.isSome) <$> nonEmptyEnv k
   andB (← hasAny ["QED_GCP_PROJECT", "QED_GCP_PROD_PROJECT"]) ((!·) <$> hasAny ["QED_CLOUD_API", "QED_CREDENTIALS_FILE", "QED_CLOUD_TOKEN"])
 
-def cmdDeploy (args : List String) : IO UInt32 := do
-  if ← isLocalGcpDeployInvocation args then runExceptCmd (runDeploy (args.filter (· != "--local-gcp"))) else cmdHostedDeploy args
+def cmdDeploy (args : List String) (buildProd : String → FilePath → IO UInt32) : IO UInt32 := do
+  if ← isLocalGcpDeployInvocation args then runExceptCmd (runDeploy (args.filter (· != "--local-gcp")) buildProd) else cmdHostedDeploy args
 
 end Qed.Cli

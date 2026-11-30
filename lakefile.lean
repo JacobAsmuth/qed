@@ -68,6 +68,7 @@ lean_exe qedjs where
 
 lean_lib Examples where
   globs := #[.submodules `Examples]
+  moreLeancArgs := #["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 
 lean_lib QedTests where
   globs := #[.submodules `QedTests]
@@ -77,6 +78,7 @@ lean_lib Bench where
 
 lean_lib Cli where
   globs := #[.submodules `Cli]
+  moreLeancArgs := #["-Oz", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 
 lean_exe qed where
   root := `Cli

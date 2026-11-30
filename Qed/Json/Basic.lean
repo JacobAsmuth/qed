@@ -2,18 +2,13 @@ import Qed.Html
 
 namespace Qed
 
-structure JsonNumber where
-  mantissa : Int
-  exponent : Int := 0
-deriving Repr, BEq, DecidableEq, Inhabited
+structure JsonNumber where (mantissa : Int) (exponent : Int := 0) deriving Repr, BEq, DecidableEq, Inhabited
 
 def JsonNumber.toInt? (n : JsonNumber) : Option Int :=
   if 0 ≤ n.exponent then some (n.mantissa * (10 ^ n.exponent.toNat))
   else let d : Int := 10 ^ (-n.exponent).toNat; if n.mantissa % d == 0 then some (n.mantissa / d) else none
 
-inductive Json where
-  | null | bool (b : Bool) | num (n : JsonNumber) | str (s : String) | arr (elems : List Json) | obj (members : List (String × Json))
-deriving Inhabited
+inductive Json where | null | bool (b : Bool) | num (n : JsonNumber) | str (s : String) | arr (elems : List Json) | obj (members : List (String × Json)) deriving Inhabited
 
 namespace Json
 mutual
@@ -32,16 +27,11 @@ end Json
 def isWs (c : Char) : Bool := c == ' ' || c == '\n' || c == '\t' || c == '\r'
 def isDigit (c : Char) : Bool := '0' ≤ c && c ≤ '9'
 def skipWs : List Char → List Char | c :: cs => if isWs c then skipWs cs else c :: cs | [] => []
-def takeDigits : List Char → List Char × List Char
-  | c :: cs => if isDigit c then let (ds, r) := takeDigits cs; (c :: ds, r) else ([], c :: cs)
-  | [] => ([], [])
+def takeDigits : List Char → List Char × List Char | c :: cs => if isDigit c then let (ds, r) := takeDigits cs; (c :: ds, r) else ([], c :: cs) | [] => ([], [])
 def digitsToInt (ds : List Char) : Int := (ds.foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) 0 : Nat)
 abbrev hexVal : Char → Option Nat := unhexNat?
-def hex4 (a b c d : Char) : Option Nat := do
-  return (((← hexVal a) * 16 + (← hexVal b)) * 16 + (← hexVal c)) * 16 + (← hexVal d)
-def unescape : Char → Option Char
-  | '"' => some '"' | '\\' => some '\\' | '/' => some '/' | 'n' => some '\n'
-  | 'r' => some '\r' | 't' => some '\t' | 'b' => some (Char.ofNat 8) | 'f' => some (Char.ofNat 12) | _ => none
+def hex4 (a b c d : Char) : Option Nat := do return (((← hexVal a) * 16 + (← hexVal b)) * 16 + (← hexVal c)) * 16 + (← hexVal d)
+def unescape : Char → Option Char | '"' => some '"' | '\\' => some '\\' | '/' => some '/' | 'n' => some '\n' | 'r' => some '\r' | 't' => some '\t' | 'b' => some (Char.ofNat 8) | 'f' => some (Char.ofNat 12) | _ => none
 
 def parseStrAux (acc : List Char) : List Char → Except String (String × List Char)
   | [] => .error "unterminated string"
@@ -55,19 +45,14 @@ def parseStrAux (acc : List Char) : List Char → Except String (String × List 
 def parseStr (cs : List Char) : Except String (String × List Char) := parseStrAux [] cs
 
 @[inline] def parseSigned (allowPlus : Bool) (cs : List Char) : Int × List Char × List Char :=
-  let (sgn, cs1) : Int × List Char := match cs with
-    | c :: r => if c == '-' then (-1, r) else if allowPlus && c == '+' then (1, r) else (1, cs)
-    | [] => (1, [])
+  let (sgn, cs1) : Int × List Char := match cs with | c :: r => if c == '-' then (-1, r) else if allowPlus && c == '+' then (1, r) else (1, cs) | [] => (1, [])
   let (ds, rest) := takeDigits cs1; (sgn, ds, rest)
 def parseFrac : List Char → List Char × List Char | c :: r => if c == '.' then takeDigits r else ([], c :: r) | [] => ([], [])
-def parseExp : List Char → Int × List Char
-  | c :: r => if c == 'e' || c == 'E' then let (sgn, eds, r2) := parseSigned true r; (sgn * digitsToInt eds, r2) else (0, c :: r)
-  | [] => (0, [])
+def parseExp : List Char → Int × List Char | c :: r => if c == 'e' || c == 'E' then let (sgn, eds, r2) := parseSigned true r; (sgn * digitsToInt eds, r2) else (0, c :: r) | [] => (0, [])
 def parseNum (cs : List Char) : Except String (JsonNumber × List Char) :=
   let (sgn, intDs, cs2) := parseSigned false cs
   if intDs.isEmpty then .error "expected a number"
-  else let (fracDs, cs3) := parseFrac cs2; let (expVal, cs4) := parseExp cs3
-       .ok (⟨sgn * digitsToInt (intDs ++ fracDs), expVal - (fracDs.length : Int)⟩, cs4)
+  else let (fracDs, cs3) := parseFrac cs2; let (expVal, cs4) := parseExp cs3; .ok (⟨sgn * digitsToInt (intDs ++ fracDs), expVal - (fracDs.length : Int)⟩, cs4)
 
 def parseLit : List Char → Except String (Json × List Char)
   | 'n' :: 'u' :: 'l' :: 'l' :: r => .ok (.null, r) | 't' :: 'r' :: 'u' :: 'e' :: r => .ok (.bool true, r)
@@ -131,7 +116,7 @@ def render (j : Json) : String := String.ofList (renderL j)
 /-! ### High-Throughput Direct UTF-8 JSON Renderer (`@[csimp]`) -/
 
 @[inline] private def needsJsonEscape (c : Char) : Bool := c == '"' || c == '\\' || c.toNat < 0x20
-@[inline] private def needsJsonEscapeByte (b : UInt8) : Bool := b == 34 || b == 92 || b < 32
+@[inline] private def needsJsonEscapeByte (b : UInt8) : Bool := b ≤ 92 && (b < 32 || b == 34 || b == 92)
 @[inline] private def isStrStopChar (c : Char) : Bool := c == '"' || c == '\\'
 @[inline] private def isStrStopByte (b : UInt8) : Bool := b == 34 || b == 92
 
@@ -148,7 +133,8 @@ private def renderStrEscLoop (s : @& String) (pos : Nat) (acc : String) : String
 termination_by s.utf8ByteSize - pos
 decreasing_by have := scanByteUntil_ge s needsJsonEscapeByte pos; omega
 
-private def renderStrAcc (s acc : String) : String := (renderStrEscLoop s 0 (acc.push '"')).push '"'
+@[inline] private def renderStrAcc (s : @& String) (acc : String) : String :=
+  if s.utf8ByteSize == 0 then acc ++ "\"\"" else (renderStrEscLoop s 0 (acc.push '"')).push '"'
 private def pushNatAcc (n : Nat) (acc : String) : String :=
   if n < 10 then acc.push (Char.ofNat ('0'.toNat + n)) else (pushNatAcc (n / 10) acc).push (Char.ofNat ('0'.toNat + n % 10))
 termination_by n
@@ -180,43 +166,37 @@ private theorem flatMap_escapeCharL_of_none : ∀ cs : List Char, (∀ c ∈ cs,
 
 private theorem appendEscapedByte_spec (c : Char) (hc : c.toNat ≤ 127) (hne : needsJsonEscape c = true) (acc : String) :
     appendEscapedByte acc (UInt8.ofNat c.toNat) = acc ++ String.ofList (escapeCharL c) := by
-  unfold appendEscapedByte
-  by_cases h34 : c = '"'; · subst h34; rfl
-  by_cases h92 : c = '\\'; · subst h92; rfl
-  by_cases h10 : c = '\n'; · subst h10; rfl
-  by_cases h13 : c = '\r'; · subst h13; rfl
-  by_cases h9 : c = '\t'; · subst h9; rfl
-  have hlt : c.toNat < 32 := by simp only [needsJsonEscape, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, h34, h92, false_or] at hne; exact hne
-  have hneB (t : Char) (h : c ≠ t) (ht : t.toNat ≤ 127 := by decide) : (UInt8.ofNat c.toNat == UInt8.ofNat t.toNat) = false := by rw [asciiByte_beq_char c hc t ht, beq_eq_false_iff_ne.2 h]
-  simp only [show (34 : UInt8) = UInt8.ofNat '"'.toNat from rfl, show (92 : UInt8) = UInt8.ofNat '\\'.toNat from rfl, show (10 : UInt8) = UInt8.ofNat '\n'.toNat from rfl,
-    show (13 : UInt8) = UInt8.ofNat '\r'.toNat from rfl, show (9 : UInt8) = UInt8.ofNat '\t'.toNat from rfl,
-    hneB '"' h34, hneB '\\' h92, hneB '\n' h10, hneB '\r' h13, hneB '\t' h9, Bool.false_eq_true, ↓reduceIte, u8_ofNat_toNat_le_127 hc]
-  have hesc : escapeCharL c = hexEscapeL c.toNat := by unfold escapeCharL; split <;> first | exact absurd rfl h34 | exact absurd rfl h92 | exact absurd rfl h10 | exact absurd rfl h13 | exact absurd rfl h9 | exact ite_eq_left hlt
-  rw [hesc, hexEscapeL, show c.toNat / 4096 % 16 = 0 by omega, show c.toNat / 256 % 16 = 0 by omega, show c.toNat / 16 % 16 = c.toNat / 16 by omega,
-      str_push_eq, str_push_eq, show acc ++ "\\u00" = acc ++ String.ofList ['\\', 'u', '0', '0'] from rfl, str_append_ofList, str_append_ofList]; rfl
+  have happ (b : UInt8) : appendEscapedByte acc b = acc ++ appendEscapedByte "" b := by
+    unfold appendEscapedByte; repeat (split; · rfl)
+    rw [str_push_eq, str_push_eq, str_push_eq, str_push_eq]; simp only [String.empty_append, String.append_assoc]
+  rw [happ]; exact congrArg (acc ++ ·) (char_forall_le127 (P := fun x => needsJsonEscape x = true → appendEscapedByte "" (UInt8.ofNat x.toNat) = String.ofList (escapeCharL x)) (by decide) c hc hne)
 
 private theorem renderStrEscLoop_eq (s : String) (cs : List Char) (pos : Nat) (acc : String) (hs : SplitAt s pos cs) (h0 : pos = 0 → cs = s.toList) :
     renderStrEscLoop s pos acc = acc ++ String.ofList (cs.flatMap escapeCharL) := by
-  induction hlen : cs.length using Nat.strongRecOn generalizing cs pos acc with
-  | ind _ ih =>
-      have ⟨mid, rest, hEq, hmid, hscan, hsRest, hextr, hend⟩ := scanByteUntil_spec s needsJsonEscapeByte needsJsonEscape
-        (fun b hb => by simp only [needsJsonEscapeByte, Bool.or_eq_false_iff, decide_eq_false_iff_not, beq_eq_false_iff_ne]; refine ⟨⟨?_, ?_⟩, show ¬ b.toNat < 32 by omega⟩ <;> (rintro rfl; exact absurd hb (by decide)))
-        (fun c hc => by simp only [needsJsonEscapeByte, needsJsonEscape, show (34 : UInt8) = UInt8.ofNat '"'.toNat from rfl, show (92 : UInt8) = UInt8.ofNat '\\'.toNat from rfl,
-          asciiByte_beq_char c hc '"' (by decide), asciiByte_beq_char c hc '\\' (by decide), decide_eq_decide.2 (show (UInt8.ofNat c.toNat < 32) ↔ c.toNat < 0x20 by rw [UInt8.lt_iff_toNat_lt, u8_ofNat_toNat_le_127 hc]; rfl)])
-        (fun c hgt => by simp only [needsJsonEscape, Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not]; refine ⟨⟨?_, ?_⟩, by omega⟩ <;> (rintro rfl; exact absurd hgt (by decide))) cs pos hs
-      have hseg : (if pos < pos + utf8Len mid then acc ++ String.Pos.Raw.extract s ⟨pos⟩ ⟨pos + utf8Len mid⟩ else acc) = acc ++ String.ofList mid := by
-        cases mid with | nil => simp only [utf8Len_nil, Nat.add_zero, Nat.lt_irrefl, ↓reduceIte, String.ofList_nil, String.append_empty] | cons c _ => have := Char.utf8Size_pos c; rw [ite_eq_left (by simp only [utf8Len_cons]; omega), hextr]
-      unfold renderStrEscLoop; rw [hscan]; dsimp only
-      rcases hend with ⟨rfl, hendEq⟩ | ⟨c, tl, hlt, rfl, hcle, hqc, hb⟩
-      · rw [dite_eq_right (by omega), hEq, List.append_nil, flatMap_escapeCharL_of_none mid hmid]
-        split; · rw [show mid = s.toList by rw [← List.append_nil mid, ← hEq]; exact h0 (beq_iff_eq.1 ‹_›), String.ofList_toList]
-        exact hseg
-      · rw [dite_eq_left hlt, hseg, show s.getUTF8Byte ⟨pos + utf8Len mid⟩ hlt = UInt8.ofNat c.toNat from hb,
-            ih tl.length (by rw [← hlen, hEq, List.length_append, List.length_cons]; omega) tl (pos + utf8Len mid + 1) _ (splitAt_step_ascii_one hsRest hcle) (fun _ => by omega) rfl,
-            appendEscapedByte_spec c hcle hqc, str_append_ofList, str_append_ofList, hEq, List.flatMap_append, List.flatMap_cons, flatMap_escapeCharL_of_none mid hmid]
+  have hlo (c : Char) (hc : c.toNat ≤ 127) : needsJsonEscapeByte (UInt8.ofNat c.toNat) = needsJsonEscape c := by
+    rw [needsJsonEscapeByte, needsJsonEscape, show (34 : UInt8) = UInt8.ofNat '"'.toNat from rfl, show (92 : UInt8) = UInt8.ofNat '\\'.toNat from rfl, asciiByte_beq_char c hc '"' (by decide), asciiByte_beq_char c hc '\\' (by decide)]
+    apply Bool.eq_iff_iff.2; simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, UInt8.le_iff_toNat_le, UInt8.lt_iff_toNat_lt, u8_ofNat_toNat_le_127 hc, show (32 : UInt8).toNat = 32 from rfl, show (UInt8.ofNat '\\'.toNat).toNat = 92 from rfl]
+    exact ⟨fun ⟨_, h⟩ => by rcases h with (h | rfl) | rfl; exact .inr h; exact .inl (.inl rfl); exact .inl (.inr rfl), fun h => by rcases h with (rfl | rfl) | h; exact ⟨by decide, .inl (.inr rfl)⟩; exact ⟨by decide, .inr rfl⟩; exact ⟨by omega, .inl (.inl h)⟩⟩
+  induction hlen : cs.length using Nat.strongRecOn generalizing cs pos acc with | ind _ ih =>
+    have ⟨mid, rest, hEq, hmid, hscan, hsRest, hextr, hend⟩ := scanByteUntil_spec s needsJsonEscapeByte needsJsonEscape
+      (fun b hb => by simp only [needsJsonEscapeByte, Bool.and_eq_false_iff, decide_eq_false_iff_not]; exact .inl (show ¬ b.toNat ≤ 92 by omega)) hlo
+      (fun c hgt => by simp only [needsJsonEscape, Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not]; refine ⟨⟨?_, ?_⟩, by omega⟩ <;> (rintro rfl; exact absurd hgt (by decide))) cs pos hs
+    have hseg : (if pos < pos + utf8Len mid then acc ++ String.Pos.Raw.extract s ⟨pos⟩ ⟨pos + utf8Len mid⟩ else acc) = acc ++ String.ofList mid := by
+      cases mid with | nil => simp only [utf8Len_nil, Nat.add_zero, Nat.lt_irrefl, ↓reduceIte, String.ofList_nil, String.append_empty] | cons c _ => have := Char.utf8Size_pos c; rw [ite_eq_left (by simp only [utf8Len_cons]; omega), hextr]
+    unfold renderStrEscLoop; rw [hscan]; dsimp only
+    rcases hend with ⟨rfl, hendEq⟩ | ⟨c, tl, hlt, rfl, hcle, hqc, hb⟩
+    · rw [dite_eq_right (by omega), hEq, List.append_nil, flatMap_escapeCharL_of_none mid hmid]
+      split; · rw [show mid = s.toList by rw [← List.append_nil mid, ← hEq]; exact h0 (beq_iff_eq.1 ‹_›), String.ofList_toList]
+      exact hseg
+    · rw [dite_eq_left hlt, hseg, show s.getUTF8Byte ⟨pos + utf8Len mid⟩ hlt = UInt8.ofNat c.toNat from hb,
+          ih tl.length (by rw [← hlen, hEq, List.length_append, List.length_cons]; omega) tl (pos + utf8Len mid + 1) _ (splitAt_step_ascii_one hsRest hcle) (fun _ => by omega) rfl,
+          appendEscapedByte_spec c hcle hqc, str_append_ofList, str_append_ofList, hEq, List.flatMap_append, List.flatMap_cons, flatMap_escapeCharL_of_none mid hmid]
 
 private theorem renderStrAcc_eq (s acc : String) : renderStrAcc s acc = acc ++ String.ofList (renderStrL s) := by
-  unfold renderStrAcc renderStrL; rw [renderStrEscLoop_eq s s.toList 0 _ (splitAt_zero s) fun _ => rfl, str_wrap_ofList]
+  unfold renderStrAcc renderStrL
+  by_cases h0 : (s.utf8ByteSize == 0) = true
+  · rw [ite_eq_left h0, (splitAt_nil_iff (splitAt_zero s)).2 (beq_iff_eq.1 h0).symm]; rfl
+  · rw [ite_eq_right h0, renderStrEscLoop_eq s s.toList 0 _ (splitAt_zero s) fun _ => rfl, str_wrap_ofList]
 
 theorem natDigitsAux_append (n : Nat) : ∀ acc : List Char, natDigitsAux n acc = natDigitsAux n [] ++ acc := by
   induction n using Nat.strongRecOn with | _ n ih =>
@@ -250,20 +230,23 @@ end
 
 /-! ### High-Throughput Direct UTF-8 Byte-Cursor JSON Parser (`@[csimp]`) -/
 
-@[inline] private def isWsByte (b : UInt8) : Bool := b == 32 || b == 10 || b == 9 || b == 13
+@[inline] private def isWsByte (b : UInt8) : Bool := b ≤ 32 && (b == 32 || b == 10 || b == 9 || b == 13)
 @[inline] private def isDigitByte (b : UInt8) : Bool := 48 ≤ b && b ≤ 57
 @[inline] private def unescapeJsonByte : UInt8 → Option Char
   | 34 => some '"' | 92 => some '\\' | 47 => some '/' | 110 => some '\n'
   | 114 => some '\r' | 116 => some '\t' | 98 => some (Char.ofNat 8) | 102 => some (Char.ofNat 12) | _ => none
 
-private def skipWsFast (s : @& String) (pos : Nat) : Nat :=
-  if h : pos < s.utf8ByteSize then if isWsByte (strByteAt s pos h) then skipWsFast s (pos + 1) else pos else pos
+private def skipWsLoop (s : @& String) (pos : Nat) : Nat :=
+  if h : pos < s.utf8ByteSize then if isWsByte (strByteAt s pos h) then skipWsLoop s (pos + 1) else pos else pos
 termination_by s.utf8ByteSize - pos
 decreasing_by exact Nat.sub_succ_lt_self s.utf8ByteSize pos h
 
+@[inline] private def skipWsFast (s : @& String) (pos : Nat) : Nat :=
+  if nextByte s pos > 32 then pos else skipWsLoop s pos
+
 private def parseDigitsFast (s : @& String) (pos val cnt : Nat) : Nat × Nat × Nat :=
   if h : pos < s.utf8ByteSize then
-    let b := strByteAt s pos h; if isDigitByte b then parseDigitsFast s (pos + 1) (val * 10 + (b.toNat - 48)) (cnt + 1) else (val, cnt, pos)
+    let b := strByteAt s pos h; if isDigitByte b then parseDigitsFast s (pos + 1) (val * 10 + (b.toUInt32 - 48).toNat) (cnt + 1) else (val, cnt, pos)
   else (val, cnt, pos)
 termination_by s.utf8ByteSize - pos
 decreasing_by exact Nat.sub_succ_lt_self s.utf8ByteSize pos h
@@ -297,7 +280,7 @@ private def parseStrEscLoop (s : @& String) (pos : Nat) (acc : String) : Option 
 termination_by s.utf8ByteSize - pos
 decreasing_by all_goals (have := scanByteUntil_ge s isStrStopByte pos; omega)
 
-private def parseStrFast (s : @& String) (pos : Nat) : Option (String × Nat) :=
+@[inline] private def parseStrFast (s : @& String) (pos : Nat) : Option (String × Nat) :=
   let hit := scanByteUntil s isStrStopByte pos
   if nextByte s hit == 34 then some (String.Pos.Raw.extract s ⟨pos⟩ ⟨hit⟩, hit + 1) else if hit < s.utf8ByteSize then parseStrEscLoop s pos "" else none
 
@@ -313,7 +296,8 @@ private def parseLitFast (s : @& String) (pos : Nat) : Option (Json × Nat) :=
   | 0, _ => none
   | b' + 1, pos =>
       let p1 := skipWsFast s pos
-      if nextByte s p1 == closeB then some (empty, p1 + 1) else (pItems b' p1 []).map fun (xs, p2) => (wrap xs, p2)
+      if nextByte s p1 == closeB then some (empty, p1 + 1)
+      else match pItems b' p1 [] with | some (xs, p2) => some (wrap xs, p2) | none => none
 
 @[inline] private def parseSepTailFast {α : Type} (closeB : UInt8) (rec : Nat → List α → Option (List α × Nat))
     (s : @& String) (v : α) (acc : List α) (p1 : Nat) : Option (List α × Nat) :=
@@ -325,39 +309,28 @@ mutual
     | 0, _, _ => none
     | fuel + 1, budget, pos =>
         let p0 := skipWsFast s pos; let b := nextByte s p0
-        if b == 34 then (parseStrFast s (p0 + 1)).map fun (sv, p1) => (.str sv, p1)
+        if b == 34 then match parseStrFast s (p0 + 1) with | some (sv, p1) => some (.str sv, p1) | none => none
         else if b == 91 then parseContainerFast 93 (.arr []) .arr (parseElemsFast s fuel) s budget (p0 + 1)
         else if b == 123 then parseContainerFast 125 (.obj []) .obj (parseMembersFast s fuel) s budget (p0 + 1)
-        else if b == 45 || isDigitByte b then (parseNumFast s p0).map fun (n, p1) => (.num n, p1)
+        else if b == 45 || isDigitByte b then match parseNumFast s p0 with | some (n, p1) => some (.num n, p1) | none => none
         else parseLitFast s p0
   private def parseElemsFast (s : @& String) : Nat → Nat → Nat → List Json → Option (List Json × Nat)
     | 0, _, _, _ => none
-    | fuel + 1, budget, pos, acc => (parseValFast s fuel budget pos).bind fun (v, p1) => parseSepTailFast 93 (parseElemsFast s fuel budget) s v acc p1
+    | fuel + 1, budget, pos, acc => match parseValFast s fuel budget pos with
+        | some (v, p1) => parseSepTailFast 93 (parseElemsFast s fuel budget) s v acc p1 | none => none
   private def parseMembersFast (s : @& String) : Nat → Nat → Nat → List (String × Json) → Option (List (String × Json) × Nat)
     | 0, _, _, _ => none
     | fuel + 1, budget, pos, acc =>
         let p0 := skipWsFast s pos
-        if nextByte s p0 == 34 then
-          (parseStrFast s (p0 + 1)).bind fun (k, p1) =>
-            let p2 := skipWsFast s p1
-            if nextByte s p2 == 58 then (parseValFast s fuel budget (p2 + 1)).bind fun (v, p3) => parseSepTailFast 125 (parseMembersFast s fuel budget) s (k, v) acc p3 else none
+        if nextByte s p0 == 34 then match parseStrFast s (p0 + 1) with
+          | none => none
+          | some (k, p1) => let p2 := skipWsFast s p1; if nextByte s p2 == 58 then match parseValFast s fuel budget (p2 + 1) with | some (v, p3) => parseSepTailFast 125 (parseMembersFast s fuel budget) s (k, v) acc p3 | none => none else none
         else none
 end
 
 def parseFast (s : String) (maxDepth : Nat := 64) : Except String Json :=
-  match parseValFast s (s.utf8ByteSize + 1) maxDepth 0 with
-  | some (j, pos') => if skipWsFast s pos' == s.utf8ByteSize then .ok j else parseSlow s maxDepth
-  | none => parseSlow s maxDepth
+  match parseValFast s (s.utf8ByteSize + 1) maxDepth 0 with | some (j, pos') => if skipWsFast s pos' == s.utf8ByteSize then .ok j else parseSlow s maxDepth | none => parseSlow s maxDepth
 
-private theorem isWsByte_eq (c : Char) (hc : c.toNat ≤ 127) : isWsByte (UInt8.ofNat c.toNat) = isWs c := by
-  have h (t : Char) (ht : t.toNat ≤ 127 := by decide) := asciiByte_beq_char c hc t ht
-  simp only [isWsByte, isWs, show (32 : UInt8) = UInt8.ofNat ' '.toNat from rfl, show (10 : UInt8) = UInt8.ofNat '\n'.toNat from rfl,
-    show (9 : UInt8) = UInt8.ofNat '\t'.toNat from rfl, show (13 : UInt8) = UInt8.ofNat '\r'.toNat from rfl, h ' ', h '\n', h '\t', h '\r']
-private theorem isWsByte_hi (b : UInt8) (hb : b.toNat ≥ 128) : isWsByte b = false := by
-  simp only [isWsByte, Bool.or_eq_false_iff, beq_eq_false_iff_ne]; refine ⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩ <;> (rintro rfl; exact absurd hb (by decide))
-private theorem isDigitByte_eq (c : Char) (hc : c.toNat ≤ 127) : isDigitByte (UInt8.ofNat c.toNat) = isDigit c := by
-  apply Bool.eq_iff_iff.2; simp only [isDigitByte, isDigit, Bool.and_eq_true, decide_eq_true_eq]
-  change (48 ≤ (UInt8.ofNat c.toNat).toNat ∧ (UInt8.ofNat c.toNat).toNat ≤ 57) ↔ (48 ≤ c.toNat ∧ c.toNat ≤ 57); rw [u8_ofNat_toNat_le_127 hc]
 private theorem isDigitByte_bounds {b : UInt8} (h : isDigitByte b = true) : 48 ≤ b.toNat ∧ b.toNat ≤ 57 := by simp only [isDigitByte, Bool.and_eq_true, decide_eq_true_eq] at h; exact h
 private theorem unescapeJsonByte_spec {b : UInt8} {ch : Char} (h : unescapeJsonByte b = some ch) : 0 < b.toNat ∧ b.toNat ≤ 127 ∧ Char.ofNat b.toNat ≠ 'u' ∧ unescape (Char.ofNat b.toNat) = some ch := by
   unfold unescapeJsonByte at h; split at h <;> cases h <;> exact ⟨by decide, by decide, by decide, rfl⟩
@@ -378,30 +351,44 @@ private theorem splitAt_ascii_pred {s : String} {pos : Nat} {cs : List Char} {p 
   · have hle : (strByteAt s pos hlt).toNat ≤ 127 := by by_cases h : (strByteAt s pos hlt).toNat ≤ 127; exact h; rw [hhi _ (by omega)] at hp; cases hp
     obtain ⟨rest, hcs, hs1⟩ := splitAt_step_ascii hs hlt hle
     exact ⟨rest, hcs, hle, by rw [← hlo _ (by rw [char_ofNat_toNat_le_127 hle]; exact hle), char_ofNat_toNat_le_127 hle, UInt8.ofNat_toNat]; exact hp, hs1⟩
-  · obtain ⟨c, rest, b, _, hcs, he, hb, _⟩ := splitAt_head_byte hs hlt
-    refine ⟨c, rest, hcs, ?_⟩; by_cases hc : c.toNat ≤ 127
-    · rw [utf8EncodeChar_le_127 c hc] at he; cases he; rw [← hlo c hc, ← hb]; exact Bool.eq_false_iff.2 hmiss
-    · exact hqhi c (by omega)
+  · obtain ⟨c, rest, b, _, hcs, he, hb, _⟩ := splitAt_head_byte hs hlt; refine ⟨c, rest, hcs, ?_⟩
+    by_cases hc : c.toNat ≤ 127; · rw [utf8EncodeChar_le_127 c hc] at he; cases he; rw [← hlo c hc, ← hb]; exact Bool.eq_false_iff.2 hmiss
+    exact hqhi c (by omega)
+
+private theorem skipWsFast_eq_loop (s : String) (pos : Nat) : skipWsFast s pos = skipWsLoop s pos := by
+  unfold skipWsFast; split; rotate_left; · rfl
+  rename_i hgt; unfold skipWsLoop; split; rotate_left; · rfl
+  rename_i hlt; unfold nextByte at hgt; rw [dite_eq_left hlt] at hgt
+  rw [show isWsByte (strByteAt s pos hlt) = false by simp only [isWsByte, Bool.and_eq_false_iff, decide_eq_false_iff_not]; exact .inl (Nat.not_le.2 hgt)]; rfl
 
 private theorem skipWsFast_spec (s : String) (pos : Nat) (cs : List Char) (hs : SplitAt s pos cs) : SplitAt s (skipWsFast s pos) (skipWs cs) := by
+  rw [skipWsFast_eq_loop]
+  have hhi (b : UInt8) (hb : b.toNat ≥ 128) : isWsByte b = false := by simp only [isWsByte, Bool.and_eq_false_iff, decide_eq_false_iff_not]; exact .inl (show ¬ b.toNat ≤ 32 by omega)
+  have hlo (c : Char) (hc : c.toNat ≤ 127) : isWsByte (UInt8.ofNat c.toNat) = isWs c := by
+    rw [isWsByte, isWs, show (32 : UInt8) = UInt8.ofNat ' '.toNat from rfl, show (10 : UInt8) = UInt8.ofNat '\n'.toNat from rfl, show (9 : UInt8) = UInt8.ofNat '\t'.toNat from rfl, show (13 : UInt8) = UInt8.ofNat '\r'.toNat from rfl,
+        asciiByte_beq_char c hc ' ' (by decide), asciiByte_beq_char c hc '\n' (by decide), asciiByte_beq_char c hc '\t' (by decide), asciiByte_beq_char c hc '\r' (by decide)]
+    apply Bool.eq_iff_iff.2; simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, UInt8.le_iff_toNat_le, u8_ofNat_toNat_le_127 hc]
+    exact ⟨And.right, fun h => ⟨by rcases h with ((rfl | rfl) | rfl) | rfl <;> decide, h⟩⟩
   have hqhi (c : Char) (hgt : c.toNat > 127) : isWs c = false := by simp only [isWs, Bool.or_eq_false_iff, beq_eq_false_iff_ne]; refine ⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩ <;> (rintro rfl; exact absurd hgt (by decide))
-  fun_induction skipWsFast s pos generalizing cs with
-  | case1 pos hlt hws ih => obtain ⟨rest, rfl, _, hwsC, hs1⟩ := (splitAt_ascii_pred hs hlt isWsByte_hi isWsByte_eq hqhi).1 hws; rw [skipWs, hwsC, ite_eq_left rfl]; exact ih rest hs1
-  | case2 pos hlt hmiss => obtain ⟨c, rest, rfl, hnot⟩ := (splitAt_ascii_pred hs hlt isWsByte_hi isWsByte_eq hqhi).2 hmiss; rw [skipWs, hnot, ite_eq_right Bool.false_ne_true]; exact hs
-  | case3 pos hge => have hnil := (splitAt_nil_iff hs).2 (by have := splitAt_le hs; omega); subst hnil; exact hs
+  fun_induction skipWsLoop s pos generalizing cs with
+  | case1 pos hlt hws ih => obtain ⟨rest, rfl, _, hwsC, hs1⟩ := (splitAt_ascii_pred hs hlt hhi hlo hqhi).1 hws; rw [skipWs, hwsC, ite_eq_left rfl]; exact ih rest hs1
+  | case2 pos hlt hmiss => obtain ⟨c, rest, rfl, hnot⟩ := (splitAt_ascii_pred hs hlt hhi hlo hqhi).2 hmiss; rw [skipWs, hnot, ite_eq_right Bool.false_ne_true]; exact hs
+  | case3 pos hge => obtain rfl := (splitAt_nil_iff hs).2 (by have := splitAt_le hs; omega); exact hs
 
 private theorem parseDigitsFast_spec (s : String) (pos val cnt : Nat) (cs : List Char) (hs : SplitAt s pos cs) :
     (parseDigitsFast s pos val cnt).1 = (takeDigits cs).1.foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) val ∧
     (parseDigitsFast s pos val cnt).2.1 = cnt + (takeDigits cs).1.length ∧ SplitAt s (parseDigitsFast s pos val cnt).2.2 (takeDigits cs).2 := by
   have hhi (b : UInt8) (hb : b.toNat ≥ 128) : isDigitByte b = false := by simp only [isDigitByte, Bool.and_eq_false_iff, decide_eq_false_iff_not]; right; change ¬ b.toNat ≤ 57; omega
+  have hlo (c : Char) (hc : c.toNat ≤ 127) : isDigitByte (UInt8.ofNat c.toNat) = isDigit c := Bool.eq_iff_iff.2 <| by simp only [isDigitByte, isDigit, Bool.and_eq_true, decide_eq_true_eq, UInt8.le_iff_toNat_le, u8_ofNat_toNat_le_127 hc]; rfl
   have hqhi (c : Char) (hgt : c.toNat > 127) : isDigit c = false := by simp only [isDigit, Bool.and_eq_false_iff, decide_eq_false_iff_not]; right; change ¬ c.toNat ≤ 57; omega
   fun_induction parseDigitsFast s pos val cnt generalizing cs with
   | case1 pos val cnt hlt b hdig ih =>
-      obtain ⟨rest, rfl, hle, hdigC, hs1⟩ := (splitAt_ascii_pred hs hlt hhi isDigitByte_eq hqhi).1 hdig
-      have hrec := ih rest hs1; rw [takeDigits, hdigC, ite_eq_left rfl]; dsimp only
-      rw [List.foldl_cons, char_ofNat_toNat_le_127 hle]; exact ⟨hrec.1, by simp [hrec.2.1]; omega, hrec.2.2⟩
-  | case2 pos val cnt hlt b hmiss => obtain ⟨c, rest, rfl, hnd⟩ := (splitAt_ascii_pred hs hlt hhi isDigitByte_eq hqhi).2 hmiss; rw [takeDigits, hnd, ite_eq_right Bool.false_ne_true]; exact ⟨rfl, by simp, hs⟩
-  | case3 pos val cnt hge => have hnil := (splitAt_nil_iff hs).2 (by have := splitAt_le hs; omega); subst hnil; exact ⟨rfl, by simp [takeDigits], hs⟩
+      obtain ⟨rest, rfl, hle, hdigC, hs1⟩ := (splitAt_ascii_pred hs hlt hhi hlo hqhi).1 hdig
+      have hsub : (b.toUInt32 - 48).toNat = b.toNat - 48 := by rw [UInt32.toNat_sub_of_le _ _ (UInt32.le_iff_toNat_le.2 (by rw [UInt8.toNat_toUInt32]; exact (isDigitByte_bounds hdig).1)), UInt8.toNat_toUInt32]; rfl
+      have hrec := ih rest hs1; rw [hsub] at hrec; rw [takeDigits, hdigC, ite_eq_left rfl]; dsimp only
+      rw [List.foldl_cons, char_ofNat_toNat_le_127 hle, hsub]; exact ⟨hrec.1, by simp [hrec.2.1]; omega, hrec.2.2⟩
+  | case2 pos val cnt hlt b hmiss => obtain ⟨c, rest, rfl, hnd⟩ := (splitAt_ascii_pred hs hlt hhi hlo hqhi).2 hmiss; rw [takeDigits, hnd, ite_eq_right Bool.false_ne_true]; exact ⟨rfl, by simp, hs⟩
+  | case3 pos val cnt hge => obtain rfl := (splitAt_nil_iff hs).2 (by have := splitAt_le hs; omega); exact ⟨rfl, by simp [takeDigits], hs⟩
 
 private theorem takeDigits_len_le : ∀ cs : List Char, (takeDigits cs).1.length + (takeDigits cs).2.length = cs.length
   | [] => rfl | _ :: cs => by unfold takeDigits; split; (have := takeDigits_len_le cs; simp; omega); simp
@@ -463,9 +450,12 @@ private theorem parseStrAux_plain : ∀ (mid rest acc : List Char), (∀ c ∈ m
 private theorem parseStrAux_esc_ne_u (acc : List Char) (e : Char) (r : List Char) (hne : e ≠ 'u') :
     parseStrAux acc ('\\' :: e :: r) = (unescape e).elim (.error "invalid escape") fun ch => parseStrAux (ch :: acc) r := by
   rw [parseStrAux.eq_def]; simp only [show ('\\' == '"') = false from rfl, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]; split; exact absurd (List.cons.inj ‹_›).1 hne; cases ‹_›; rfl; cases ‹_›
-private theorem isStrStop_hi (b : UInt8) (hb : b.toNat ≥ 128) : isStrStopByte b = false := by simp only [isStrStopByte, Bool.or_eq_false_iff, beq_eq_false_iff_ne]; constructor <;> (rintro rfl; exact absurd hb (by decide))
-private theorem isStrStop_lo (c : Char) (hc : c.toNat ≤ 127) : isStrStopByte (UInt8.ofNat c.toNat) = isStrStopChar c := by simp only [isStrStopByte, isStrStopChar, show (34 : UInt8) = UInt8.ofNat '"'.toNat from rfl, show (92 : UInt8) = UInt8.ofNat '\\'.toNat from rfl, asciiByte_beq_char c hc '"' (by decide), asciiByte_beq_char c hc '\\' (by decide)]
-private theorem isStrStop_qhi (c : Char) (hgt : c.toNat > 127) : isStrStopChar c = false := by simp only [isStrStopChar, Bool.or_eq_false_iff, beq_eq_false_iff_ne]; constructor <;> (rintro rfl; exact absurd hgt (by decide))
+private theorem isStrStopByte_hi (b : UInt8) (hb : b.toNat ≥ 128) : isStrStopByte b = false := by
+  simp only [isStrStopByte, Bool.or_eq_false_iff, beq_eq_false_iff_ne]; constructor <;> (rintro rfl; exact absurd hb (by decide))
+private theorem isStrStopByte_lo (c : Char) (hc : c.toNat ≤ 127) : isStrStopByte (UInt8.ofNat c.toNat) = isStrStopChar c := by
+  simp only [isStrStopByte, isStrStopChar, show (34 : UInt8) = UInt8.ofNat '"'.toNat from rfl, show (92 : UInt8) = UInt8.ofNat '\\'.toNat from rfl, asciiByte_beq_char c hc '"' (by decide), asciiByte_beq_char c hc '\\' (by decide)]
+private theorem isStrStopChar_hi (c : Char) (hgt : c.toNat > 127) : isStrStopChar c = false := by
+  simp only [isStrStopChar, Bool.or_eq_false_iff, beq_eq_false_iff_ne]; constructor <;> (rintro rfl; exact absurd hgt (by decide))
 private theorem stepHexByte {s : String} {pos : Nat} {cs : List Char} (hs : SplitAt s pos cs) (h16 : unhexByteVal (nextByte s pos) < 16) :
     ∃ r, cs = Char.ofNat (nextByte s pos).toNat :: r ∧ SplitAt s (pos + 1) r ∧ hexVal (Char.ofNat (nextByte s pos).toNat) = some (unhexByteVal (nextByte s pos)).toNat := by
   have ⟨hle, hhex⟩ := (unhexByteVal_spec _).1 h16
@@ -475,41 +465,35 @@ private theorem stepHexByte {s : String} {pos : Nat} {cs : List Char} (hs : Spli
 private theorem parseStrEscLoop_sound (s : String) (pos : Nat) (cs accL : List Char) (res : String) (pos' : Nat)
     (hs : SplitAt s pos cs) (h : parseStrEscLoop s pos (String.ofList accL.reverse) = some (res, pos')) :
     ∃ rest, SplitAt s pos' rest ∧ rest.length + 1 ≤ cs.length ∧ parseStrAux accL cs = .ok (res, rest) := by
-  induction hlen : cs.length using Nat.strongRecOn generalizing pos cs accL with
-  | ind _ ih =>
-      unfold parseStrEscLoop at h
-      have ⟨mid, rest, hcsEq, hmidNo, hscan, hsRest, hextr, hend⟩ := scanByteUntil_spec s isStrStopByte isStrStopChar isStrStop_hi isStrStop_lo isStrStop_qhi cs pos hs
-      simp only [hscan] at h
-      rcases hend with ⟨rfl, hendEq⟩ | ⟨c, tl, hlt, rfl, hcle, hqc, hb⟩
-      · rw [dite_eq_right (by omega)] at h; cases h
-      · rw [dite_eq_left hlt, show s.getUTF8Byte ⟨pos + utf8Len mid⟩ hlt = UInt8.ofNat c.toNat from hb] at h
-        have hacc1 : (if pos < pos + utf8Len mid then String.ofList accL.reverse ++ String.Pos.Raw.extract s ⟨pos⟩ ⟨pos + utf8Len mid⟩ else String.ofList accL.reverse) = String.ofList (mid.reverse ++ accL).reverse := by
-          rw [List.reverse_append, List.reverse_reverse]; cases mid with | nil => simp only [utf8Len_nil, Nat.add_zero, Nat.lt_irrefl, ↓reduceIte, List.append_nil] | cons c0 _ => have := Char.utf8Size_pos c0; rw [ite_eq_left (by simp only [utf8Len_cons]; omega), hextr, ← String.ofList_append]
-        have hpush (xs : List Char) (ch : Char) : (String.ofList xs.reverse).push ch = String.ofList (ch :: xs).reverse := by rw [str_push_eq, ← String.ofList_append, List.reverse_cons]
-        rw [hacc1] at h; have hstep1 := splitAt_step_ascii_one hsRest hcle; have hplain := parseStrAux_plain mid (c :: tl) accL hmidNo
+  induction hlen : cs.length using Nat.strongRecOn generalizing pos cs accL with | ind _ ih =>
+    unfold parseStrEscLoop at h; have ⟨mid, rest, hcsEq, hmidNo, hscan, hsRest, hextr, hend⟩ := scanByteUntil_spec s isStrStopByte isStrStopChar isStrStopByte_hi isStrStopByte_lo isStrStopChar_hi cs pos hs; simp only [hscan] at h
+    rcases hend with ⟨rfl, hendEq⟩ | ⟨c, tl, hlt, rfl, hcle, hqc, hb⟩
+    · rw [dite_eq_right (by omega)] at h; cases h
+    · rw [dite_eq_left hlt, show s.getUTF8Byte ⟨pos + utf8Len mid⟩ hlt = UInt8.ofNat c.toNat from hb] at h
+      have hacc1 : (if pos < pos + utf8Len mid then String.ofList accL.reverse ++ String.Pos.Raw.extract s ⟨pos⟩ ⟨pos + utf8Len mid⟩ else String.ofList accL.reverse) = String.ofList (mid.reverse ++ accL).reverse := by
+        rw [List.reverse_append, List.reverse_reverse]; cases mid with | nil => simp only [utf8Len_nil, Nat.add_zero, Nat.lt_irrefl, ↓reduceIte, List.append_nil] | cons c0 _ => have := Char.utf8Size_pos c0; rw [ite_eq_left (by simp only [utf8Len_cons]; omega), hextr, ← String.ofList_append]
+      have hpush (xs : List Char) (ch : Char) : (String.ofList xs.reverse).push ch = String.ofList (ch :: xs).reverse := by rw [str_push_eq, ← String.ofList_append, List.reverse_cons]
+      rw [hacc1] at h; have hstep1 := splitAt_step_ascii_one hsRest hcle; have hplain := parseStrAux_plain mid (c :: tl) accL hmidNo
+      split at h
+      · rename_i h34; cases h; obtain rfl : c = '"' := beq_iff_eq.1 ((asciiByte_beq_char c hcle '"' (by decide)).symm.trans h34)
+        exact ⟨tl, hstep1, by rw [← hlen, hcsEq, List.length_append, List.length_cons]; omega, by rw [hcsEq, hplain, parseStrAux.eq_def]; simp⟩
+      · rename_i h34; obtain rfl : c = '\\' := by have h2 : (c == '"') = false := Bool.eq_false_iff.2 fun ht => h34 ((asciiByte_beq_char c hcle '"' (by decide)).trans ht); simp only [isStrStopChar, h2, Bool.false_or] at hqc; exact beq_iff_eq.1 hqc
         split at h
-        · rename_i h34; cases h; obtain rfl : c = '"' := beq_iff_eq.1 ((asciiByte_beq_char c hcle '"' (by decide)).symm.trans h34)
-          exact ⟨tl, hstep1, by rw [← hlen, hcsEq, List.length_append, List.length_cons]; omega, by rw [hcsEq, hplain, parseStrAux.eq_def]; simp⟩
-        · rename_i h34; obtain rfl : c = '\\' := by have h2 : (c == '"') = false := Bool.eq_false_iff.2 fun ht => h34 ((asciiByte_beq_char c hcle '"' (by decide)).trans ht); simp only [isStrStopChar, h2, Bool.false_or] at hqc; exact beq_iff_eq.1 hqc
-          split at h
-          · rename_i h117; split at h
-            · rename_i hhex; simp only [Bool.and_eq_true, decide_eq_true_eq] at hhex; obtain ⟨tl1, rfl, hs2⟩ := stepAsc 'u' hstep1 h117
-              obtain ⟨tl2, rfl, hs3, hx0⟩ := stepHexByte hs2 hhex.1.1.1; obtain ⟨tl3, rfl, hs4, hx1⟩ := stepHexByte hs3 hhex.1.1.2
-              obtain ⟨tl4, rfl, hs5, hx2⟩ := stepHexByte hs4 hhex.1.2; obtain ⟨tl5, rfl, hs6, hx3⟩ := stepHexByte hs5 hhex.2; rw [hpush] at h
-              have ⟨outRest, hsOut, hlenOut, hauxOut⟩ := ih tl5.length (by rw [← hlen, hcsEq, List.length_append]; simp only [List.length_cons]; omega) (pos + utf8Len mid + 6) tl5 _ hs6 h rfl
-              exact ⟨outRest, hsOut, by rw [← hlen, hcsEq, List.length_append]; simp only [List.length_cons]; omega, by rw [hcsEq, hplain]; change (hex4 _ _ _ _).elim _ _ = _; simp only [hex4, hx0, hx1, hx2, hx3, bind, Option.bind, pure, Option.elim]; exact hauxOut⟩
-            · cases h
-          · cases hesc : unescapeJsonByte (nextByte s (pos + utf8Len mid + 1)) with | none => rw [hesc] at h; cases h | some ch =>
-              rw [hesc] at h; dsimp only at h; have ⟨hposE, hleE, hneU, hescSpec⟩ := unescapeJsonByte_spec hesc
-              obtain ⟨tl1, rfl, hs2⟩ := splitAt_nextByte_pos hstep1 hposE hleE; rw [hpush] at h
-              have ⟨outRest, hsOut, hlenOut, hauxOut⟩ := ih tl1.length (by rw [← hlen, hcsEq, List.length_append]; simp only [List.length_cons]; omega) (pos + utf8Len mid + 2) tl1 _ hs2 h rfl
-              exact ⟨outRest, hsOut, by rw [← hlen, hcsEq, List.length_append]; simp only [List.length_cons]; omega, by rw [hcsEq, hplain, parseStrAux_esc_ne_u _ _ _ hneU, hescSpec]; exact hauxOut⟩
+        · rename_i h117; split at h; rotate_left; · cases h
+          rename_i hhex; simp only [Bool.and_eq_true, decide_eq_true_eq] at hhex; obtain ⟨tl1, rfl, hs2⟩ := stepAsc 'u' hstep1 h117
+          obtain ⟨tl2, rfl, hs3, hx0⟩ := stepHexByte hs2 hhex.1.1.1; obtain ⟨tl3, rfl, hs4, hx1⟩ := stepHexByte hs3 hhex.1.1.2
+          obtain ⟨tl4, rfl, hs5, hx2⟩ := stepHexByte hs4 hhex.1.2; obtain ⟨tl5, rfl, hs6, hx3⟩ := stepHexByte hs5 hhex.2; rw [hpush] at h
+          have ⟨outRest, hsOut, hlenOut, hauxOut⟩ := ih tl5.length (by rw [← hlen, hcsEq, List.length_append]; simp only [List.length_cons]; omega) (pos + utf8Len mid + 6) tl5 _ hs6 h rfl
+          exact ⟨outRest, hsOut, by rw [← hlen, hcsEq, List.length_append]; simp only [List.length_cons]; omega, by rw [hcsEq, hplain]; change (hex4 _ _ _ _).elim _ _ = _; simp only [hex4, hx0, hx1, hx2, hx3, bind, Option.bind, pure, Option.elim]; exact hauxOut⟩
+        · cases hesc : unescapeJsonByte (nextByte s (pos + utf8Len mid + 1)) with | none => rw [hesc] at h; cases h | some ch =>
+            rw [hesc] at h; dsimp only at h; have ⟨hposE, hleE, hneU, hescSpec⟩ := unescapeJsonByte_spec hesc
+            obtain ⟨tl1, rfl, hs2⟩ := splitAt_nextByte_pos hstep1 hposE hleE; rw [hpush] at h
+            have ⟨outRest, hsOut, hlenOut, hauxOut⟩ := ih tl1.length (by rw [← hlen, hcsEq, List.length_append]; simp only [List.length_cons]; omega) (pos + utf8Len mid + 2) tl1 _ hs2 h rfl
+            exact ⟨outRest, hsOut, by rw [← hlen, hcsEq, List.length_append]; simp only [List.length_cons]; omega, by rw [hcsEq, hplain, parseStrAux_esc_ne_u _ _ _ hneU, hescSpec]; exact hauxOut⟩
 
 private theorem parseStrFast_sound (s : String) (pos : Nat) (cs : List Char) (res : String) (pos' : Nat) (hs : SplitAt s pos cs) (h : parseStrFast s pos = some (res, pos')) :
     ∃ rest, SplitAt s pos' rest ∧ rest.length + 1 ≤ cs.length ∧ parseStr cs = .ok (res, rest) := by
-  unfold parseStrFast at h; dsimp only at h
-  have ⟨mid, rest, hcsEq, hmidNo, hscan, hsRest, hextr, _⟩ := scanByteUntil_spec s isStrStopByte isStrStopChar isStrStop_hi isStrStop_lo isStrStop_qhi cs pos hs
-  rw [hscan] at h; split at h
+  unfold parseStrFast at h; dsimp only at h; have ⟨mid, rest, hcsEq, hmidNo, hscan, hsRest, hextr, _⟩ := scanByteUntil_spec s isStrStopByte isStrStopChar isStrStopByte_hi isStrStopByte_lo isStrStopChar_hi cs pos hs; rw [hscan] at h; split at h
   · cases h; obtain ⟨tl, rfl, hs1⟩ := stepAsc '"' hsRest ‹_›
     exact ⟨tl, hs1, by rw [hcsEq, List.length_append, List.length_cons]; omega, by rw [parseStr, hcsEq, parseStrAux_plain mid ('"' :: tl) [] hmidNo, parseStrAux.eq_def, List.append_nil, List.reverse_reverse, hextr]; simp⟩
   · split at h; exact parseStrEscLoop_sound s pos cs [] res pos' hs h; cases h
@@ -546,17 +530,15 @@ private theorem parseContainerFast_sound {α : Type} (s : String) (closeC : Char
     split at h
     · cases h; obtain ⟨rest, hws1Eq, hsRest⟩ := stepAsc closeC hs2 ‹_› hClose hClose0; rw [hws1Eq, List.length_cons] at hws1Len
       exact ⟨rest, hsRest, by omega, fun f _ => by unfold parseContainer; dsimp only; rw [hws1Eq]; simp⟩
-    · rcases Option.map_eq_some_iff.1 h with ⟨⟨xs, p2⟩, hp, hmk⟩; cases hmk
-      have ⟨t, hte, rest, hsRest, hlenR, hspec⟩ := ihItems b' _ (skipWs r0) [] xs p2 hs2 hp; rw [List.reverse_nil, List.nil_append] at hte; subst hte
-      cases hws1Eq : skipWs r0 with
-      | nil => rw [hws1Eq, List.length_nil] at hlenR; omega
-      | cons c1 r1 =>
+    · cases hp : pItemsFast b' (skipWsFast s pos) [] with | none => rw [hp] at h; cases h | some xp =>
+        rcases xp with ⟨xs, p2⟩; rw [hp] at h; cases h
+        have ⟨t, hte, rest, hsRest, hlenR, hspec⟩ := ihItems b' _ (skipWs r0) [] xs pos' hs2 hp; rw [List.reverse_nil, List.nil_append] at hte; subst hte
+        cases hws1Eq : skipWs r0 with | nil => rw [hws1Eq, List.length_nil] at hlenR; omega | cons c1 r1 =>
           have hneC := stepNe closeC (hws1Eq ▸ hs2) ‹_› hClose hClose0
           exact ⟨rest, hsRest, by omega, fun f hf => by dsimp only; unfold parseContainer; dsimp only; rw [hws1Eq]; dsimp only; rw [hneC, ite_eq_right Bool.false_ne_true, ← hws1Eq, show pItems f b' (skipWs r0) = _ from hspec f (by omega)]; rfl⟩
 
 private theorem parseSepTail_sound {α : Type} (s : String) (closeC : Char) (err : String) (v : α) (acc xs : List α) (p1 pos' : Nat) (cs cs1 : List Char)
-    (stepSpec : Nat → List Char → Except String (α × List Char)) (recSpec : Nat → List Char → Except String (List α × List Char))
-    (recFast : Nat → List α → Option (List α × Nat))
+    (stepSpec : Nat → List Char → Except String (α × List Char)) (recSpec : Nat → List Char → Except String (List α × List Char)) (recFast : Nat → List α → Option (List α × Nat))
     (hstep : ∀ f' c, recSpec (f' + 1) c = parseSep closeC err (stepSpec f') (recSpec f') c) (hrecSkip : ∀ f c, recSpec f (skipWs c) = recSpec f c)
     (hs1 : SplitAt s p1 cs1) (hlen1 : cs1.length + 1 ≤ cs.length) (hvSpec : ∀ f, cs.length - cs1.length ≤ f → stepSpec f cs = .ok (v, cs1))
     (ihRec : ∀ pos cs' acc' xs' p', SplitAt s pos cs' → recFast pos acc' = some (xs', p') → AccSound s cs' acc' xs' p' recSpec)
@@ -567,23 +549,19 @@ private theorem parseSepTail_sound {α : Type} (s : String) (closeC : Char) (err
   split at h
   · obtain ⟨r2, hwsEq, hs3⟩ := stepAsc ',' hs2 ‹_›; rw [hwsEq, List.length_cons] at hwsLen
     have ⟨tailR, hxsEq, rest, hsRest, hlenR, hspecR⟩ := ihRec _ r2 (v :: acc) xs pos' hs3 h
-    refine ⟨v :: tailR, by rw [hxsEq, List.reverse_cons, List.append_assoc, List.singleton_append], rest, hsRest, by omega, fun f hf => ?_⟩
-    cases f with | zero => omega | succ f' => rw [hstep]; unfold parseSep; rw [hvSpec f' (by omega)]; dsimp only [Except.bind]; rw [hwsEq]; simp only [beq_self_eq_true, ↓reduceIte, hrecSkip, hspecR f' (by omega), Except.map]
-  · split at h
-    · cases h; obtain ⟨rest, hwsEq, hsRest⟩ := stepAsc closeC hs2 ‹_› hClose hClose0; rw [hwsEq, List.length_cons] at hwsLen
-      refine ⟨[v], by simp, rest, hsRest, by omega, fun f hf => ?_⟩
-      cases f with | zero => omega | succ f' => rw [hstep]; unfold parseSep; rw [hvSpec f' (by omega)]; dsimp only [Except.bind]; rw [hwsEq]; simp only [beq_eq_false_iff_ne.2 hneC, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]
-    · cases h
+    exact ⟨v :: tailR, by rw [hxsEq, List.reverse_cons, List.append_assoc, List.singleton_append], rest, hsRest, by omega, fun f hf => by
+      cases f with | zero => omega | succ f' => rw [hstep]; unfold parseSep; rw [hvSpec f' (by omega)]; dsimp only [Except.bind]; rw [hwsEq]; simp only [beq_self_eq_true, ↓reduceIte, hrecSkip, hspecR f' (by omega), Except.map]⟩
+  · split at h; rotate_left; · cases h
+    cases h; obtain ⟨rest, hwsEq, hsRest⟩ := stepAsc closeC hs2 ‹_› hClose hClose0; rw [hwsEq, List.length_cons] at hwsLen
+    exact ⟨[v], by simp, rest, hsRest, by omega, fun f hf => by
+      cases f with | zero => omega | succ f' => rw [hstep]; unfold parseSep; rw [hvSpec f' (by omega)]; dsimp only [Except.bind]; rw [hwsEq]; simp only [beq_eq_false_iff_ne.2 hneC, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]⟩
 
 private theorem numStart_char_props {b : UInt8} (hnum : (b == 45 || isDigitByte b) = true) :
-    0 < b.toNat ∧ b.toNat ≤ 127 ∧
-    (let c0 := Char.ofNat b.toNat; (c0 == '"') = false ∧ (c0 == '[') = false ∧ (c0 == '{') = false ∧ (c0 == '-' || isDigit c0) = true) := by
-  rcases Bool.or_eq_true_iff.1 hnum with h45 | hdg
-  · rw [beq_iff_eq.1 h45]; exact ⟨by decide, by decide, rfl, rfl, rfl, rfl⟩
-  · have ⟨h48, h57⟩ := isDigitByte_bounds hdg; have hto := char_ofNat_toNat_le_127 (n := b.toNat) (by omega)
-    have hne (t : Char) (ht : t.toNat < 48 ∨ 57 < t.toNat := by decide) : (Char.ofNat b.toNat == t) = false :=
-      beq_eq_false_iff_ne.2 fun e => by have := congrArg Char.toNat e; rw [hto] at this; omega
-    exact ⟨by omega, by omega, hne '"', hne '[', hne '{', Bool.or_eq_true_iff.2 (.inr (by simp only [isDigit, Bool.and_eq_true, decide_eq_true_eq]; change 48 ≤ (Char.ofNat _).toNat ∧ (Char.ofNat _).toNat ≤ 57; rw [hto]; exact ⟨h48, h57⟩))⟩
+    0 < b.toNat ∧ b.toNat ≤ 127 ∧ (let c0 := Char.ofNat b.toNat; (c0 == '"') = false ∧ (c0 == '[') = false ∧ (c0 == '{') = false ∧ (c0 == '-' || isDigit c0) = true) := by
+  have hr : b.toNat = 45 ∨ (48 ≤ b.toNat ∧ b.toNat ≤ 57) := (Bool.or_eq_true_iff.1 hnum).elim (fun h => .inl (by rw [beq_iff_eq.1 h]; rfl)) (fun h => .inr (isDigitByte_bounds h))
+  have hc : (Char.ofNat b.toNat).toNat = b.toNat := char_ofNat_toNat_le_127 (by omega)
+  have hne (t : Char) (ht : t.toNat ≠ 45 ∧ (t.toNat < 48 ∨ 57 < t.toNat)) : (Char.ofNat b.toNat == t) = false := beq_eq_false_iff_ne.2 fun h => by have := congrArg Char.toNat h; omega
+  refine ⟨by omega, by omega, hne '"' (by decide), hne '[' (by decide), hne '{' (by decide), Bool.or_eq_true_iff.2 (hr.elim (fun h => .inl (beq_iff_eq.2 (Char.ext (UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq (hc.trans h)))))) (fun h => .inr (by simp only [isDigit, Bool.and_eq_true, decide_eq_true_eq]; change 48 ≤ (Char.ofNat b.toNat).toNat ∧ (Char.ofNat b.toNat).toNat ≤ 57; omega)))⟩
 
 private theorem parseFast_sound_all (s : String) (fuel : Nat) :
     (∀ budget pos cs j pos', SplitAt s pos cs → parseValFast s fuel budget pos = some (j, pos') → ValSound s cs j pos' 1 (fun f => parseVal f budget)) ∧
@@ -596,9 +574,9 @@ private theorem parseFast_sound_all (s : String) (fuel : Nat) :
       · intro budget pos cs j pos' hs h; unfold parseValFast at h; dsimp only at h; have hs0 := skipWsFast_spec s pos cs hs; have hwsLen := skipWs_len_le cs
         split at h
         · obtain ⟨r0, hwsEq, hs1⟩ := stepAsc '"' hs0 ‹_›; rw [hwsEq, List.length_cons] at hwsLen
-          rcases Option.map_eq_some_iff.1 h with ⟨⟨sv, p1⟩, hp, hmk⟩; cases hmk
-          have ⟨rest, hsRest, hlenR, hspec⟩ := parseStrFast_sound s _ r0 sv p1 hs1 hp
-          exact ⟨rest, hsRest, by omega, fun f hf => by cases f with | zero => omega | succ f' => dsimp only; unfold parseVal; rw [hwsEq]; simp only [beq_self_eq_true, ↓reduceIte, hspec, Except.map]⟩
+          cases hp : parseStrFast s (skipWsFast s pos + 1) with | none => rw [hp] at h; cases h | some sp =>
+            rcases sp with ⟨sv, p1⟩; rw [hp] at h; cases h; have ⟨rest, hsRest, hlenR, hspec⟩ := parseStrFast_sound s _ r0 sv pos' hs1 hp
+            exact ⟨rest, hsRest, by omega, fun f hf => by cases f with | zero => omega | succ _ => dsimp only; unfold parseVal; rw [hwsEq]; simp only [beq_self_eq_true, ↓reduceIte, hspec, Except.map]⟩
         · split at h
           · obtain ⟨r0, hwsEq, hs1⟩ := stepAsc '[' hs0 ‹_›; rw [hwsEq, List.length_cons] at hwsLen
             have ⟨rest, hsRest, hlenR, hspec⟩ := parseContainerFast_sound s ']' (.arr []) .arr (parseElemsFast s fuel') parseElems ihE budget _ r0 j pos' hs1 h
@@ -608,28 +586,27 @@ private theorem parseFast_sound_all (s : String) (fuel : Nat) :
               have ⟨rest, hsRest, hlenR, hspec⟩ := parseContainerFast_sound s '}' (.obj []) .obj (parseMembersFast s fuel') parseMembers ihM budget _ r0 j pos' hs1 h
               exact ⟨rest, hsRest, by omega, fun f hf => by cases f with | zero => omega | succ f' => dsimp only; unfold parseVal; rw [hwsEq]; dsimp only; rw [show ('{' == '"') = false from rfl, show ('{' == '[') = false from rfl, beq_self_eq_true, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true, ite_eq_left rfl]; exact hspec f' (by omega)⟩
             · split at h
-              · rename_i hnum; rcases Option.map_eq_some_iff.1 h with ⟨⟨nv, p1⟩, hp, hmk⟩; cases hmk
-                have ⟨hposB, hleB, hc⟩ := numStart_char_props hnum; obtain ⟨r0, hwsEq, _⟩ := splitAt_nextByte_pos hs0 hposB hleB
-                have ⟨rest, hsRest, hlenR, hspec⟩ := parseNumFast_sound s (skipWsFast s pos) (skipWs cs) nv p1 hs0 hp
-                exact ⟨rest, hsRest, by omega, fun f hf => by cases f with | zero => omega | succ f' => dsimp only; unfold parseVal; rw [hwsEq]; dsimp only; rw [hc.1, hc.2.1, hc.2.2.1, hc.2.2.2, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true, ite_eq_left rfl, ← hwsEq, hspec]; rfl⟩
+              · rename_i hnum; cases hp : parseNumFast s (skipWsFast s pos) with | none => rw [hp] at h; cases h | some np =>
+                  rcases np with ⟨nv, p1⟩; rw [hp] at h; cases h; have ⟨hposB, hleB, hc⟩ := numStart_char_props hnum; obtain ⟨r0, hwsEq, _⟩ := splitAt_nextByte_pos hs0 hposB hleB
+                  have ⟨rest, hsRest, hlenR, hspec⟩ := parseNumFast_sound s (skipWsFast s pos) (skipWs cs) nv pos' hs0 hp
+                  exact ⟨rest, hsRest, by omega, fun f hf => by cases f with | zero => omega | succ _ => dsimp only; unfold parseVal; rw [hwsEq]; dsimp only; rw [hc.1, hc.2.1, hc.2.2.1, hc.2.2.2, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true, ite_eq_left rfl, ← hwsEq, hspec]; rfl⟩
               · have ⟨rest, c0, r0, hwsEq, hcLit, hsRest, hlenR, hspec⟩ := parseLitFast_sound s (skipWsFast s pos) (skipWs cs) j pos' hs0 h
-                exact ⟨rest, hsRest, by omega, fun f hf => by cases f with | zero => omega | succ f' => dsimp only; unfold parseVal; rw [hwsEq]; dsimp only; rcases hcLit with rfl | rfl | rfl <;> (rw [show (_ == '"') = false from rfl, show (_ == '[') = false from rfl, show (_ == '{') = false from rfl, show (_ == '-' || isDigit _) = false from rfl, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true, ← hwsEq]; exact hspec)⟩
-      · intro budget pos cs acc xs pos' hs h; unfold parseElemsFast at h; rcases Option.bind_eq_some_iff.1 h with ⟨⟨v, p1⟩, hv, h⟩
-        have ⟨cs1, hs1, hlen1, hvSpec⟩ := ihV budget pos cs v p1 hs hv
-        exact parseSepTail_sound s ']' "expected ',' or ']'" v acc xs p1 pos' cs cs1 (fun f => parseVal f budget) (fun f => parseElems f budget) (parseElemsFast s fuel' budget) (fun _ _ => rfl) (fun f => parseElems_skipWs f budget) hs1 hlen1 hvSpec (ihE budget) h
+                exact ⟨rest, hsRest, by omega, fun f hf => by cases f with | zero => omega | succ _ => dsimp only; unfold parseVal; rw [hwsEq]; dsimp only; rcases hcLit with rfl | rfl | rfl <;> (rw [show (_ == '"') = false from rfl, show (_ == '[') = false from rfl, show (_ == '{') = false from rfl, show (_ == '-' || isDigit _) = false from rfl, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true, ← hwsEq]; exact hspec)⟩
+      · intro budget pos cs acc xs pos' hs h; unfold parseElemsFast at h; cases hv : parseValFast s fuel' budget pos with | none => rw [hv] at h; cases h | some vp =>
+          rcases vp with ⟨v, p1⟩; rw [hv] at h; have ⟨cs1, hs1, hlen1, hvSpec⟩ := ihV budget pos cs v p1 hs hv
+          exact parseSepTail_sound s ']' "expected ',' or ']'" v acc xs p1 pos' cs cs1 (fun f => parseVal f budget) (fun f => parseElems f budget) (parseElemsFast s fuel' budget) (fun _ _ => rfl) (fun f => parseElems_skipWs f budget) hs1 hlen1 hvSpec (ihE budget) h
       · intro budget pos cs acc ms pos' hs h; unfold parseMembersFast at h; dsimp only at h; have hs0 := skipWsFast_spec s pos cs hs; have hws0Len := skipWs_len_le cs
-        split at h
-        · obtain ⟨r0, hws0Eq, hs1⟩ := stepAsc '"' hs0 ‹_›; rw [hws0Eq, List.length_cons] at hws0Len
-          rcases Option.bind_eq_some_iff.1 h with ⟨⟨k, p1⟩, hk, h⟩; dsimp only at h
-          have ⟨cs1, hs2, hlenK, hkSpec⟩ := parseStrFast_sound s _ r0 k p1 hs1 hk; have hs3 := skipWsFast_spec s p1 cs1 hs2; have hws1Len := skipWs_len_le cs1
-          split at h
-          · obtain ⟨r2, hws1Eq, hs4⟩ := stepAsc ':' hs3 ‹_›; rw [hws1Eq, List.length_cons] at hws1Len
-            rcases Option.bind_eq_some_iff.1 h with ⟨⟨v, p3⟩, hv, h⟩; have ⟨cs3, hs6, hlenV, hvSpec⟩ := ihV budget _ r2 v p3 hs4 hv
+        split at h; rotate_left; · cases h
+        obtain ⟨r0, hws0Eq, hs1⟩ := stepAsc '"' hs0 ‹_›; rw [hws0Eq, List.length_cons] at hws0Len
+        cases hk : parseStrFast s (skipWsFast s pos + 1) with | none => rw [hk] at h; cases h | some kp =>
+          rcases kp with ⟨k, p1⟩; rw [hk] at h; dsimp only at h; have ⟨cs1, hs2, hlenK, hkSpec⟩ := parseStrFast_sound s _ r0 k p1 hs1 hk; have hs3 := skipWsFast_spec s p1 cs1 hs2; have hws1Len := skipWs_len_le cs1
+          split at h; rotate_left; · cases h
+          obtain ⟨r2, hws1Eq, hs4⟩ := stepAsc ':' hs3 ‹_›; rw [hws1Eq, List.length_cons] at hws1Len
+          cases hv : parseValFast s fuel' budget (skipWsFast s p1 + 1) with | none => rw [hv] at h; cases h | some vp =>
+            rcases vp with ⟨v, p3⟩; rw [hv] at h; have ⟨cs3, hs6, hlenV, hvSpec⟩ := ihV budget _ r2 v p3 hs4 hv
             exact parseSepTail_sound s '}' "expected ',' or '}'" (k, v) acc ms p3 pos' cs cs3 (fun f => parseMember (parseVal f budget)) (fun f => parseMembers f budget) (parseMembersFast s fuel' budget)
               (fun _ _ => rfl) (fun f => parseMembers_skipWs f budget) hs6 (by omega)
               (fun f hf => by simp only [parseMember, hws0Eq, hkSpec, Except.bind, hws1Eq, parseVal_skipWs, hvSpec f (by omega), Except.map]) (ihM budget) h
-          · cases h
-        · cases h
 
 end Json
 
@@ -637,15 +614,11 @@ abbrev parseFast (s : String) (maxDepth : Nat := 64) : Except String Json := Jso
 
 @[csimp] theorem parse_eq_parseFast : @Qed.parse = @Qed.parseFast := by
   funext s maxDepth; unfold parseFast Json.parseFast
-  cases h : Json.parseValFast s (s.utf8ByteSize + 1) maxDepth 0 with
-  | none => rfl
-  | some jp =>
-      rcases jp with ⟨j, pos'⟩; dsimp only; split
-      · rename_i hend
-        have ⟨rest, hsRest, _, hspec⟩ := (Json.parseFast_sound_all s (s.utf8ByteSize + 1)).1 maxDepth 0 s.toList j pos' (splitAt_zero s) h
-        have hnil := (splitAt_nil_iff (Json.skipWsFast_spec s pos' rest hsRest)).2 (beq_iff_eq.1 hend)
-        unfold parse; dsimp only; rw [show parseVal (s.toList.length + 1) maxDepth s.toList = _ from hspec (s.toList.length + 1) (by omega)]; dsimp only [Except.bind]; rw [hnil]; rfl
-      · rfl
+  cases h : Json.parseValFast s (s.utf8ByteSize + 1) maxDepth 0 with | none => rfl | some jp =>
+    rcases jp with ⟨j, pos'⟩; dsimp only; split; rotate_left; · rfl
+    rename_i hend; have ⟨rest, hsRest, _, hspec⟩ := (Json.parseFast_sound_all s (s.utf8ByteSize + 1)).1 maxDepth 0 s.toList j pos' (splitAt_zero s) h
+    have hnil := (splitAt_nil_iff (Json.skipWsFast_spec s pos' rest hsRest)).2 (beq_iff_eq.1 hend)
+    unfold parse; dsimp only; rw [show parseVal (s.toList.length + 1) maxDepth s.toList = _ from hspec (s.toList.length + 1) (by omega)]; dsimp only [Except.bind]; rw [hnil]; rfl
 
 instance : Repr Json where reprPrec j _ := Std.Format.text j.render
 

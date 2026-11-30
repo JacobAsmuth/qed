@@ -11,37 +11,22 @@ open Qed.Auth Qed.Server Qed.Server.Net Qed.Server.Http
 
 abbrev HttpExecFn := String → String → Array (String × String) → ByteArray → Bool → IO (Except String (Nat × ByteArray × Array (String × String)))
 
-structure OidcDiscovery where
-  (issuer authorizationEndpoint tokenEndpoint jwksUri : String) (fetchedAtSec : Nat)
-deriving Inhabited
-
-structure OidcCacheState where
-  (discovery? : Option OidcDiscovery := none) (jwks : Array JwkKey := #[]) (jwksFetchedAt lastMissRefresh : Nat := 0)
-deriving Inhabited
-
-structure PreparedAuthSecrets where
-  (rawKeys tx1Keys ot1Keys : Array ByteArray := #[])
-deriving Inhabited
-
+structure OidcDiscovery where (issuer authorizationEndpoint tokenEndpoint jwksUri : String) (fetchedAtSec : Nat) deriving Inhabited
+structure OidcCacheState where (discovery? : Option OidcDiscovery := none) (jwks : Array JwkKey := #[]) (jwksFetchedAt lastMissRefresh : Nat := 0) deriving Inhabited
+structure PreparedAuthSecrets where (rawKeys tx1Keys ot1Keys : Array ByteArray := #[]) deriving Inhabited
 def PreparedAuthSecrets.isEmpty (p : PreparedAuthSecrets) : Bool := p.rawKeys.isEmpty
-
 def prepareAuthSecrets (secrets : List String) : IO PreparedAuthSecrets := do
   if secrets.isEmpty then return {}
   let rawKeys := secrets.toArray.map String.toUTF8
   return { rawKeys, tx1Keys := ← rawKeys.mapM (Prim.hmacSha256 · "qed-tx-subkey-v1".toUTF8), ot1Keys := ← rawKeys.mapM (Prim.hmacSha256 · "qed-ot-subkey-v1".toUTF8) }
 
 structure ResolvedOidcConfig where
-  (name issuer audience clientId : String) (clientSecret? : Option String := none)
-  (sessionSecrets : List String := []) (preparedSecrets : PreparedAuthSecrets := {}) (sessionTtlSec : Nat := 86400)
-  (loginPath : String := "/_qed/auth/login") (callbackPath : String := "/_qed/auth/callback")
-  (logoutPath : String := "/_qed/auth/logout") (mePath : String := "/_qed/auth/me")
-  (claimNames : List String := []) (devMode : Bool := false)
+  (name issuer audience clientId : String) (clientSecret? : Option String := none) (sessionSecrets : List String := []) (preparedSecrets : PreparedAuthSecrets := {})
+  (sessionTtlSec : Nat := 86400) (loginPath : String := "/_qed/auth/login") (callbackPath : String := "/_qed/auth/callback")
+  (logoutPath : String := "/_qed/auth/logout") (mePath : String := "/_qed/auth/me") (claimNames : List String := []) (devMode : Bool := false)
 deriving Inhabited
-
 def ResolvedOidcConfig.googleOneTapEnabled (cfg : ResolvedOidcConfig) : Bool := cfg.issuer == "https://accounts.google.com" && !cfg.clientId.isEmpty
-private def ResolvedOidcConfig.ssrfGuard (cfg : ResolvedOidcConfig) : Bool :=
-  !(cfg.devMode && ["http://127.0.0.1", "http://localhost"].any fun p => cfg.issuer == p || cfg.issuer.startsWith (p ++ ":"))
-
+private def ResolvedOidcConfig.ssrfGuard (cfg : ResolvedOidcConfig) : Bool := !(cfg.devMode && ["http://127.0.0.1", "http://localhost"].any fun p => cfg.issuer == p || cfg.issuer.startsWith (p ++ ":"))
 structure OidcRuntime where (cfg : ResolvedOidcConfig) (cache : Prim.StateBox OidcCacheState)
 
 abbrev nowSec : IO Nat := Prim.nowSec
@@ -55,10 +40,10 @@ def initOidcRuntime (spec : OidcAuthSpec) (baseSecrets : List String) (devMode :
   let clientId := ((← spec.clientIdEnv?.bindM (resolveEnvWithDefault · spec.clientIdDefault?)).orElse fun _ => spec.clientIdDefault?).getD audience
   let clientSecret? ← spec.clientSecretEnv?.bindM (resolveEnvWithDefault · none)
   let sessionSecrets ← if !baseSecrets.isEmpty then pure baseSecrets else if devMode then pure [← Prim.randomHex 32] else pure []
-  let preparedSecrets ← prepareAuthSecrets sessionSecrets
   return some {
-    cfg := { name := spec.name, issuer, audience, clientId, clientSecret?, sessionSecrets, preparedSecrets, sessionTtlSec := if spec.sessionTtlSec == 0 then 86400 else spec.sessionTtlSec,
-             loginPath := spec.loginPath, callbackPath := spec.callbackPath, logoutPath := spec.logoutPath, mePath := spec.mePath, claimNames := spec.claims.map (·.name), devMode },
+    cfg := { name := spec.name, issuer, audience, clientId, clientSecret?, sessionSecrets, preparedSecrets := ← prepareAuthSecrets sessionSecrets,
+             sessionTtlSec := if spec.sessionTtlSec == 0 then 86400 else spec.sessionTtlSec, loginPath := spec.loginPath, callbackPath := spec.callbackPath,
+             logoutPath := spec.logoutPath, mePath := spec.mePath, claimNames := spec.claims.map (·.name), devMode },
     cache := ← Prim.mkStateBox ({} : OidcCacheState) }
 
 def verifyJwkSignature (key : JwkKey) (signingInput : String) (sig : ByteArray) : IO Bool :=
@@ -71,9 +56,8 @@ def verifyJwtWithKeys (cfg : OidcValidationCfg) (keys : Array JwkKey) (token : S
   match parseCompactJwt token with | .error e => pure (.error e) | .ok p => verifyParsedJwtWithKeys cfg keys p now
 
 structure HttpJsonOpts where
-  (headers : Array (String × String) := #[("Accept", "application/json")]) (body : ByteArray := ByteArray.empty)
-  (ssrfGuard : Bool := true) (okStatus : Nat → Bool := fun st => 200 ≤ st && st < 300)
-  (allowEmptyBody : Bool := false) (requireUtf8 : Bool := true)
+  (headers : Array (String × String) := #[("Accept", "application/json")]) (body : ByteArray := ByteArray.empty) (ssrfGuard : Bool := true)
+  (okStatus : Nat → Bool := fun st => 200 ≤ st && st < 300) (allowEmptyBody : Bool := false) (requireUtf8 : Bool := true)
   (fmtTransportErr : String → String → String := fun url e => s!"HTTP error calling `{url}`: {e}")
   (fmtStatusErr : String → Nat → String → String := fun url st raw => s!"`{url}` returned HTTP {st}{if raw.isEmpty then "" else s!": {raw}"}")
   (fmtJsonErr : String → Nat → String → String := fun url _ e => s!"invalid JSON from `{url}`: {e}")
@@ -95,8 +79,7 @@ def execJsonHttp (httpExec : HttpExecFn) (method url : String) (headers : Array 
     fmtStatusErr := fun _ st raw => s!"{label} returned HTTP {st}{if raw.isEmpty then "" else s!": {if raw.utf8ByteSize <= 400 then raw else String.ofList (raw.toList.take 400)}"}",
     fmtJsonErr := fun _ _ e => s!"invalid JSON from {label}: {e}", fmtNonUtf8Err := fun _ => s!"{label} returned non-UTF-8 body" }
 
-private def cachedTtl {α : Type} (rt : OidcRuntime) (force : Bool) (readHit : OidcCacheState → Option (α × Nat))
-    (fetch : Nat → IO (Except String α)) (store : α → Nat → OidcCacheState → OidcCacheState) : IO (Except String α) := do
+private def cachedTtl {α : Type} (rt : OidcRuntime) (force : Bool) (readHit : OidcCacheState → Option (α × Nat)) (fetch : Nat → IO (Except String α)) (store : α → Nat → OidcCacheState → OidcCacheState) : IO (Except String α) := do
   let now ← nowSec
   if !force then if let some (v, ts) ← Prim.atomicRead rt.cache readHit then if now < ts + 300 then return .ok v
   match ← fetch now with | .error e => return .error e | .ok v => Prim.atomicModify rt.cache fun st => (store v now st, ()); return .ok v
@@ -117,8 +100,7 @@ def fetchJwks (httpExec : HttpExecFn) (rt : OidcRuntime) (force : Bool := false)
     match ← fetchDiscovery httpExec rt force with
     | .error e => return .error e
     | .ok disc => match ← execJsonHttp httpExec "GET" disc.jwksUri (ssrfGuard := rt.cfg.ssrfGuard) with
-        | .error e => return .error e
-        | .ok j => let keys := parseJwks j; return if keys.isEmpty then .error "oidc JWKS contained no supported RS256/ES256 signing keys" else .ok keys)
+        | .error e => return .error e | .ok j => let keys := parseJwks j; return if keys.isEmpty then .error "oidc JWKS contained no supported RS256/ES256 signing keys" else .ok keys)
     (fun keys now st => { st with jwks := keys, jwksFetchedAt := now, lastMissRefresh := if force then now else st.lastMissRefresh })
 
 def verifyOidcJwt (httpExec : HttpExecFn) (rt : OidcRuntime) (token : String) (expectedNonce? : Option String := none) : IO (Except String JwtClaims) := do
@@ -126,94 +108,191 @@ def verifyOidcJwt (httpExec : HttpExecFn) (rt : OidcRuntime) (token : String) (e
   let keys0 ← match ← fetchJwks httpExec rt false with | .ok k => pure k | .error e => return .error e
   let now ← nowSec
   let keys ← match findMatchingJwk keys0 parsed.header.alg parsed.header.kid? with
-    | some _ => pure keys0
-    | none => if now >= (← Prim.atomicRead rt.cache (·.lastMissRefresh)) + 10 then (·.toOption.getD keys0) <$> fetchJwks httpExec rt true else pure keys0
+    | some _ => pure keys0 | none => if now >= (← Prim.atomicRead rt.cache (·.lastMissRefresh)) + 10 then (·.toOption.getD keys0) <$> fetchJwks httpExec rt true else pure keys0
   (·.map (·.claims)) <$> verifyParsedJwtWithKeys { issuer := rt.cfg.issuer, audience := rt.cfg.audience, clockSkewSec := 60, expectedNonce? } keys parsed now
 
-private def anySecretVerifyBytesLoop (keys : Array ByteArray) (payload sigBytes : ByteArray) (i : Nat) : IO Bool := do
-  if h : i < keys.size then
-    if ← Prim.hmacSha256Verify keys[i] payload sigBytes then return true
-    else anySecretVerifyBytesLoop keys payload sigBytes (i + 1)
-  else return false
+@[inline] private def hmacVerifyPure (key payload sigBytes : @& ByteArray) : Bool :=
+  Qed.Crypto.constEqBytes (Qed.Crypto.hmacSha256Bytes key payload) sigBytes
+
+private def anySecretVerifyBytesLoop (keys : @& Array ByteArray) (payload sigBytes : @& ByteArray) (i : Nat) : Bool :=
+  if h : i < keys.size then if hmacVerifyPure keys[i] payload sigBytes then true else anySecretVerifyBytesLoop keys payload sigBytes (i + 1)
+  else false
 termination_by keys.size - i
 
-def anySecretVerifyBytes (keys : Array ByteArray) (payload sigBytes : ByteArray) : IO Bool :=
-  anySecretVerifyBytesLoop keys payload sigBytes 0
+def anySecretVerifyBytesPure (keys : @& Array ByteArray) (payload sigBytes : @& ByteArray) : Bool := anySecretVerifyBytesLoop keys payload sigBytes 0
+def anySecretVerifyBytes (keys : Array ByteArray) (payload sigBytes : ByteArray) : IO Bool := pure (anySecretVerifyBytesPure keys payload sigBytes)
+def anySecretVerify (secrets : List String) (payload sigBytes : ByteArray) : IO Bool := pure (secrets.any fun sec => hmacVerifyPure sec.toUTF8 payload sigBytes)
 
-def anySecretVerify (secrets : List String) (payload sigBytes : ByteArray) : IO Bool :=
-  secrets.anyM fun sec => Prim.hmacSha256Verify sec.toUTF8 payload sigBytes
+private def decodeHexSigLoop (s : @& String) (i hi : Nat) (hhi : hi ≤ s.utf8ByteSize) (out : ByteArray) : Option ByteArray :=
+  if h : i + 1 < hi then
+    let hiN := unhexByteVal (strByteAt s i (by omega)); let loN := unhexByteVal (strByteAt s (i + 1) (by omega))
+    if (hiN ||| loN) < 16 then decodeHexSigLoop s (i + 2) hi hhi (out.push ((hiN <<< 4) ||| loN)) else none
+  else some out
+termination_by hi - i
+decreasing_by omega
 
-def decodeHexSigRange (s : String) (lo hi : Nat) : Option ByteArray :=
-  if h : hi - lo = 64 ∧ hi ≤ s.utf8ByteSize ∧ lo ≤ hi then
-    let rec go (k : Nat) (out : ByteArray) : Option ByteArray :=
-      if hk : k < 32 then
-        match hexByteVal (s.getUTF8Byte ⟨lo + k * 2⟩ (show lo + k * 2 < s.utf8ByteSize by omega)),
-              hexByteVal (s.getUTF8Byte ⟨lo + k * 2 + 1⟩ (show lo + k * 2 + 1 < s.utf8ByteSize by omega)) with
-        | some hiN, some loN => go (k + 1) (out.push (UInt8.ofNat ((hiN <<< 4) ||| loN)))
-        | _, _ => none
-      else some out
-    termination_by 32 - k
-    go 0 (ByteArray.emptyWithCapacity 32)
-  else none
+def decodeHexSigRange (s : @& String) (lo hi : Nat) : Option ByteArray :=
+  if h : hi - lo = 64 ∧ hi ≤ s.utf8ByteSize ∧ lo ≤ hi then decodeHexSigLoop s lo hi h.2.1 (ByteArray.emptyWithCapacity 32) else none
+def decodeHexSig (sigHex : String) : Option ByteArray := decodeHexSigRange sigHex 0 sigHex.utf8ByteSize
 
-def decodeHexSig (sigHex : String) : Option ByteArray :=
-  decodeHexSigRange sigHex 0 sigHex.utf8ByteSize
+private def parseExpDigitsLoop (s : @& String) (i hi : Nat) (hhi : hi ≤ s.utf8ByteSize) (acc : Nat) : Nat :=
+  if h : i < hi then
+    let b := strByteAt s i (by omega)
+    if 48 ≤ b && b ≤ 57 then let d := (b.toUInt32 - 48).toNat; if acc < 1844674407370955161 || (acc == 1844674407370955161 && d ≤ 5) then parseExpDigitsLoop s (i + 1) hi hhi (acc * 10 + d) else 0
+    else 0
+  else acc
+termination_by hi - i
+decreasing_by exact Nat.sub_succ_lt_self hi i h
 
-@[inline] def checkNotExpiredRange (s : String) (lo hi nowSec : Nat) : Bool :=
-  (parseStrictU64Range s lo hi 18446744073709551615).any (nowSec < ·)
-
-def checkNotExpired (expStr : String) (nowSec : Nat) : Bool :=
-  checkNotExpiredRange expStr 0 expStr.utf8ByteSize nowSec
-
-private def envelopeTagInfo : String → Option (String × String)
-  | "tx1" => some ("qed-tx-subkey-v1", "qed-tx\x00") | "ot1" => some ("qed-ot-subkey-v1", "qed-ot\x00") | _ => none
-private def envelopeSigningKey (secret tag : String) : IO ByteArray :=
-  match envelopeTagInfo tag with | some (subkey, _) => Prim.hmacSha256 secret.toUTF8 subkey.toUTF8 | none => pure secret.toUTF8
-private def envelopeMacInputRange (tag raw : String) (bodyEnd : Nat) : ByteArray :=
+@[inline] def checkNotExpiredRange (s : @& String) (lo hi nowSec : Nat) : Bool := if h : lo < hi ∧ hi ≤ s.utf8ByteSize then nowSec < parseExpDigitsLoop s lo hi h.2 0 else false
+def checkNotExpired (expStr : String) (nowSec : Nat) : Bool := checkNotExpiredRange expStr 0 expStr.utf8ByteSize nowSec
+def envelopeTagInfo : String → Option (String × String) | "tx1" => some ("qed-tx-subkey-v1", "qed-tx\x00") | "ot1" => some ("qed-ot-subkey-v1", "qed-ot\x00") | _ => none
+private def envelopeSigningKeyPure (secret tag : String) : ByteArray := match envelopeTagInfo tag with | some (subkey, _) => Qed.Crypto.hmacSha256Bytes secret.toUTF8 subkey.toUTF8 | none => secret.toUTF8
+private def envelopeMacInputRange (tag raw : @& String) (bodyEnd : Nat) : ByteArray :=
   let src := raw.toByteArray
-  match envelopeTagInfo tag with
-  | some (_, pfx) => src.copySlice 0 (pushStr (ByteArray.emptyWithCapacity (pfx.utf8ByteSize + bodyEnd)) pfx) pfx.utf8ByteSize bodyEnd false
-  | none => src.extract 0 bodyEnd
+  match envelopeTagInfo tag with | some (_, pfx) => src.copySlice 0 (pushStr (ByteArray.emptyWithCapacity (pfx.utf8ByteSize + bodyEnd)) pfx) pfx.utf8ByteSize bodyEnd false | none => src.extract 0 bodyEnd
 private def signHmacEnvelopeWithKey (key : ByteArray) (tag : String) (expSec : Nat) (b64 : String) : IO String := do
-  let body := s!"{tag}.{expSec}.{b64}"
-  return s!"{body}.{Proto.encodeHex (← Prim.hmacSha256 key (envelopeMacInputRange tag body body.utf8ByteSize))}"
-private def signHmacEnvelope (secret tag : String) (expSec : Nat) (b64 : String) : IO String := do
-  signHmacEnvelopeWithKey (← envelopeSigningKey secret tag) tag expSec b64
+  let body := s!"{tag}.{expSec}.{b64}"; return s!"{body}.{Proto.encodeHex (Qed.Crypto.hmacSha256Bytes key (envelopeMacInputRange tag body body.utf8ByteSize))}"
+private def signHmacEnvelope (secret tag : String) (expSec : Nat) (b64 : String) : IO String := signHmacEnvelopeWithKey (envelopeSigningKeyPure secret tag) tag expSec b64
 
-private def parseEnvelopeBounds (tag raw : String) (nowSec : Nat) : Option (Nat × Nat × ByteArray) :=
-  let tLen := tag.utf8ByteSize
-  let n := raw.utf8ByteSize
-  if n < tLen + 67 || !raw.startsWith tag then none
-  else if h1 : tLen < n then
-    if raw.getUTF8Byte ⟨tLen⟩ h1 != 46 then none
-    else (findByte raw (tLen + 1) 46).bind fun d2 => (findByte raw (d2 + 1) 46).bind fun d3 =>
-      if d3 + 65 != n || !checkNotExpiredRange raw (tLen + 1) d2 nowSec then none
-      else (decodeHexSigRange raw (d3 + 1) n).map fun sigBytes => (d2 + 1, d3, sigBytes)
+@[inline] def parseEnvelopeBounds (tag raw : @& String) (nowSec : Nat) : Option (Nat × Nat × ByteArray) :=
+  let tLen := tag.utf8ByteSize; let n := raw.utf8ByteSize
+  if hlen : tLen + 67 ≤ n then
+    let d3 := n - 65
+    if strByteAt raw d3 (by omega) == 46 && strByteAt raw tLen (by omega) == 46 && strEqBytesAt raw tag 0 then
+      let d2 := scanByteUntil raw (· == 46) (tLen + 1)
+      if d2 < d3 && checkNotExpiredRange raw (tLen + 1) d2 nowSec && scanByteUntil raw (· == 46) (d2 + 1) == d3 then
+        match decodeHexSigRange raw (d3 + 1) n with | some sigBytes => some (d2 + 1, d3, sigBytes) | none => none
+      else none
+    else none
   else none
 
-private def PreparedAuthSecrets.keysForTag (p : PreparedAuthSecrets) (tag : String) : Array ByteArray :=
-  if tag == "tx1" then p.tx1Keys else if tag == "ot1" then p.ot1Keys else p.rawKeys
+private def PreparedAuthSecrets.keysForTag (p : @& PreparedAuthSecrets) (tag : @& String) : Array ByteArray := if tag == "tx1" then p.tx1Keys else if tag == "ot1" then p.ot1Keys else p.rawKeys
+@[inline] private def verifyEnvelopeWith (empty : Bool) (check : ByteArray → ByteArray → Bool) (tag raw : @& String) (nowSec : Nat) : Option String :=
+  if empty then none else match parseEnvelopeBounds tag raw nowSec with | none => none | some (b64Lo, d3, sig) => if check (envelopeMacInputRange tag raw d3) sig then some (String.Pos.Raw.extract raw ⟨b64Lo⟩ ⟨d3⟩) else none
+@[inline] private def verifySessionV2With (empty : Bool) (check : ByteArray → ByteArray → Bool) (token : @& String) (nowSec : Nat) : Option SessionPayloadV2 :=
+  if empty then none else match parseEnvelopeBounds "v2" token nowSec with | none => none | some (b64Lo, d3, sig) => if check (token.toByteArray.extract 0 d3) sig then (Base64.decodeUrlRange token b64Lo d3).bind decodeSessionPayloadV2Bytes else none
 
-private def verifyEnvelopeCore (tag raw : String) (nowSec : Nat) (verify : ByteArray → ByteArray → IO Bool) : IO (Option String) := do
-  let some (b64Lo, d3, sigBytes) := parseEnvelopeBounds tag raw nowSec | return none
-  if !(← verify (envelopeMacInputRange tag raw d3) sigBytes) then return none
-  return some (String.Pos.Raw.extract raw ⟨b64Lo⟩ ⟨d3⟩)
+def verifyHmacEnvelopePreparedPure (secrets : @& PreparedAuthSecrets) (tag raw : @& String) (nowSec : Nat) : Option String := let keys := secrets.keysForTag tag; verifyEnvelopeWith keys.isEmpty (anySecretVerifyBytesPure keys) tag raw nowSec
+def verifyHmacEnvelopePure (secrets : List String) (tag raw : @& String) (nowSec : Nat) : Option String := verifyEnvelopeWith secrets.isEmpty (fun m sig => secrets.any fun s => hmacVerifyPure (envelopeSigningKeyPure s tag) m sig) tag raw nowSec
+def verifyHmacEnvelopePrepared (secrets : PreparedAuthSecrets) (tag raw : String) (nowSec : Nat) : IO (Option String) := pure (verifyHmacEnvelopePreparedPure secrets tag raw nowSec)
+def verifyHmacEnvelope (secrets : List String) (tag raw : String) (nowSec : Nat) : IO (Option String) := pure (verifyHmacEnvelopePure secrets tag raw nowSec)
+def signSessionCookieV2 (secret : String) (payload : SessionPayloadV2) (ttlSec : Nat := 86400) : IO String := do signHmacEnvelope secret "v2" ((← nowSec) + ttlSec) (encodeSessionPayloadV2 payload)
+def verifySessionCookieV2PreparedPure (secrets : @& PreparedAuthSecrets) (token : @& String) (nowSec : Nat) : Option SessionPayloadV2 := verifySessionV2With secrets.rawKeys.isEmpty (anySecretVerifyBytesPure secrets.rawKeys) token nowSec
+def verifySessionCookieV2Pure (secrets : List String) (token : @& String) (nowSec : Nat) : Option SessionPayloadV2 := verifySessionV2With secrets.isEmpty (fun m sig => secrets.any fun s => hmacVerifyPure s.toUTF8 m sig) token nowSec
+def verifySessionCookieV2Prepared (secrets : PreparedAuthSecrets) (token : String) (nowSec : Nat) : IO (Option SessionPayloadV2) := pure (verifySessionCookieV2PreparedPure secrets token nowSec)
+def verifySessionCookieV2 (secrets : List String) (token : String) (nowSec : Nat) : IO (Option SessionPayloadV2) := pure (verifySessionCookieV2Pure secrets token nowSec)
 
-def verifyHmacEnvelopePrepared (secrets : PreparedAuthSecrets) (tag raw : String) (nowSec : Nat) : IO (Option String) := do
-  let keys := secrets.keysForTag tag
-  if keys.isEmpty then return none
-  verifyEnvelopeCore tag raw nowSec (anySecretVerifyBytes keys)
+/-! ## Kernel-Verified OIDC Envelope Security Theorems (Domain Separation & Expiry Rejection) -/
 
-def verifyHmacEnvelope (secrets : List String) (tag raw : String) (nowSec : Nat) : IO (Option String) := do
-  if secrets.isEmpty then return none
-  verifyEnvelopeCore tag raw nowSec fun macIn sigBytes => secrets.anyM fun sec => do Prim.hmacSha256Verify (← envelopeSigningKey sec tag) macIn sigBytes
+theorem envelopeTagInfo_domain_separation :
+    envelopeTagInfo "v2" = none ∧ envelopeTagInfo "tx1" = some ("qed-tx-subkey-v1", "qed-tx\x00") ∧ envelopeTagInfo "ot1" = some ("qed-ot-subkey-v1", "qed-ot\x00") ∧
+    envelopeTagInfo "v2" ≠ envelopeTagInfo "tx1" ∧ envelopeTagInfo "v2" ≠ envelopeTagInfo "ot1" ∧ envelopeTagInfo "tx1" ≠ envelopeTagInfo "ot1" := by decide
 
-def signSessionCookieV2 (secret : String) (payload : SessionPayloadV2) (ttlSec : Nat := 86400) : IO String := do
-  signHmacEnvelope secret "v2" ((← nowSec) + ttlSec) (encodeSessionPayloadV2 payload)
-def verifySessionCookieV2Prepared (secrets : PreparedAuthSecrets) (token : String) (nowSec : Nat) : IO (Option SessionPayloadV2) := do
-  return (← verifyHmacEnvelopePrepared secrets "v2" token nowSec).bind fun b64 => (decodeSessionPayloadV2 b64).toOption
-def verifySessionCookieV2 (secrets : List String) (token : String) (nowSec : Nat) : IO (Option SessionPayloadV2) := do
-  return (← verifyHmacEnvelope secrets "v2" token nowSec).bind fun b64 => (decodeSessionPayloadV2 b64).toOption
+private theorem str_no_dot_bytes {s : String} (hd : ∀ c ∈ s.toList, c ≠ '.') : ∀ b ∈ s.toByteArray.data.toList, b ≠ 46 := fun b hb => by
+  rw [string_toByteArray_data] at hb; rcases List.mem_flatMap.1 hb with ⟨c, hc, hbc⟩
+  by_cases h127 : c.toNat ≤ 127
+  · rw [utf8EncodeChar_le_127 c h127, List.mem_singleton] at hbc; subst hbc; intro heq; apply hd c hc
+    have h := congrArg UInt8.toNat heq; rw [u8_ofNat_toNat_le_127 h127] at h; exact Char.ext (UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h))
+  · have := utf8EncodeChar_gt_127 c (by omega) b hbc; rintro rfl; exact absurd this (by decide)
+
+private theorem append_bytes (a b : String) : (a ++ b).toByteArray.data.toList = a.toByteArray.data.toList ++ b.toByteArray.data.toList := by simp only [string_toByteArray_data, String.toList_append, List.flatMap_append]
+private theorem eqBytesAtLoop_get {s pat : String} {off i : Nat} {hle : off + pat.utf8ByteSize ≤ s.utf8ByteSize} (heq : eqBytesAtLoop s pat off i hle = true) :
+    ∀ j (_ : i ≤ j) (hjp : j < pat.utf8ByteSize), strByteAt s (off + j) (by omega) = strByteAt pat j hjp := by
+  fun_induction eqBytesAtLoop s pat off i hle with
+  | case1 i _ hm ih => intro j hj hjp; if hji : j = i then subst hji; exact beq_iff_eq.1 hm else exact ih heq j (by omega) hjp
+  | case2 => cases heq | case3 => intro _ _ _; omega
+
+theorem parseEnvelopeBounds_domain_separation (t1 t2 rest : String) (nowSec : Nat) (hne : t1 ≠ t2) (hd1 : ∀ c ∈ t1.toList, c ≠ '.') (hd2 : ∀ c ∈ t2.toList, c ≠ '.') :
+    parseEnvelopeBounds t2 (t1 ++ "." ++ rest) nowSec = none := by
+  generalize hrawEq : t1 ++ "." ++ rest = raw; unfold parseEnvelopeBounds; dsimp only; split; rotate_left; · rfl
+  rename_i hlen; have hrawB : raw.toByteArray.data.toList = t1.toByteArray.data.toList ++ [46] ++ rest.toByteArray.data.toList := by rw [← hrawEq]; simp only [append_bytes]; rfl
+  have hlt1 := string_bytes_len t1; have hlt2 := string_bytes_len t2
+  have hgetR (k : Nat) (hk : k < raw.utf8ByteSize) : strByteAt raw k hk = (t1.toByteArray.data.toList ++ [46] ++ rest.toByteArray.data.toList)[k]'(hrawB ▸ string_bytes_len raw ▸ hk) := by change raw.toByteArray.data.toList[k]'_ = _; simp only [hrawB]
+  have hfail : (strByteAt raw t2.utf8ByteSize (by omega) == 46 && strEqBytesAt raw t2 0) = false := Bool.eq_false_iff.2 fun hok => by
+    rcases Bool.and_eq_true_iff.1 hok with ⟨hdot, heq⟩; unfold strEqBytesAt at heq; rw [dite_eq_left (by omega)] at heq; have hget := eqBytesAtLoop_get heq
+    by_cases h1 : t2.utf8ByteSize < t1.utf8ByteSize
+    · exact str_no_dot_bytes hd1 _ (List.getElem_mem (hlt1 ▸ h1)) ((by rw [hgetR, List.getElem_append_left (by simp only [List.length_append, hlt1]; omega), List.getElem_append_left (hlt1 ▸ h1)] : strByteAt raw t2.utf8ByteSize (by omega) = _).symm.trans (beq_iff_eq.1 hdot))
+    · by_cases h2 : t1.utf8ByteSize < t2.utf8ByteSize
+      · have he1 := hget t1.utf8ByteSize (Nat.zero_le _) h2; simp only [Nat.zero_add] at he1
+        exact str_no_dot_bytes hd2 _ (List.getElem_mem (hlt2 ▸ h2)) (he1.symm.trans (by rw [hgetR, List.getElem_append_left (by simp only [List.length_append, List.length_cons, List.length_nil, hlt1]; omega), List.getElem_append_right (hlt1 ▸ Nat.le_refl _)]; simp [hlt1]))
+      · apply hne; apply String.toByteArray_inj.1; apply ByteArray.ext; apply Array.ext'
+        refine List.ext_getElem (by rw [hlt1, hlt2]; omega) fun j hj1 hj2 => ?_
+        have he1 := hget j (Nat.zero_le _) (hlt2 ▸ hj2); simp only [Nat.zero_add] at he1
+        exact (by rw [hgetR, List.getElem_append_left (by simp only [List.length_append, hlt1]; omega), List.getElem_append_left hj1] : strByteAt raw j (by omega) = _).symm.trans he1
+  cases (strByteAt raw (raw.utf8ByteSize - 65) (by omega) == 46) <;> simp only [Bool.false_and, Bool.true_and, hfail, Bool.false_eq_true, ↓reduceIte]
+
+private theorem verifyEnv_of_bounds_none {e : Bool} {c : ByteArray → ByteArray → Bool} {tag raw : String} {now : Nat} (h : parseEnvelopeBounds tag raw now = none) : verifyEnvelopeWith e c tag raw now = none := by simp only [verifyEnvelopeWith, h, ite_self]
+private theorem verifySess_of_bounds_none {e : Bool} {c : ByteArray → ByteArray → Bool} {tok : String} {now : Nat} (h : parseEnvelopeBounds "v2" tok now = none) : verifySessionV2With e c tok now = none := by simp only [verifySessionV2With, h, ite_self]
+theorem verifyHmacEnvelopePrepared_domain_separation (secrets : PreparedAuthSecrets) (t1 t2 rest : String) (nowSec : Nat) (hne : t1 ≠ t2) (hd1 : ∀ c ∈ t1.toList, c ≠ '.') (hd2 : ∀ c ∈ t2.toList, c ≠ '.') :
+    verifyHmacEnvelopePrepared secrets t2 (t1 ++ "." ++ rest) nowSec = pure none := congrArg pure (verifyEnv_of_bounds_none (parseEnvelopeBounds_domain_separation t1 t2 rest nowSec hne hd1 hd2))
+theorem verifyHmacEnvelope_domain_separation (secrets : List String) (t1 t2 rest : String) (nowSec : Nat) (hne : t1 ≠ t2) (hd1 : ∀ c ∈ t1.toList, c ≠ '.') (hd2 : ∀ c ∈ t2.toList, c ≠ '.') :
+    verifyHmacEnvelope secrets t2 (t1 ++ "." ++ rest) nowSec = pure none := congrArg pure (verifyEnv_of_bounds_none (parseEnvelopeBounds_domain_separation t1 t2 rest nowSec hne hd1 hd2))
+theorem verifySessionCookieV2Prepared_rejects_tx1_ot1 (secrets : PreparedAuthSecrets) (rest : String) (nowSec : Nat) :
+    verifySessionCookieV2Prepared secrets ("tx1." ++ rest) nowSec = pure none ∧ verifySessionCookieV2Prepared secrets ("ot1." ++ rest) nowSec = pure none :=
+  ⟨congrArg pure (verifySess_of_bounds_none (parseEnvelopeBounds_domain_separation "tx1" "v2" rest nowSec (by decide) (by decide) (by decide))),
+   congrArg pure (verifySess_of_bounds_none (parseEnvelopeBounds_domain_separation "ot1" "v2" rest nowSec (by decide) (by decide) (by decide)))⟩
+theorem verifySessionCookieV2_rejects_tx1_ot1 (secrets : List String) (rest : String) (nowSec : Nat) :
+    verifySessionCookieV2 secrets ("tx1." ++ rest) nowSec = pure none ∧ verifySessionCookieV2 secrets ("ot1." ++ rest) nowSec = pure none :=
+  ⟨congrArg pure (verifySess_of_bounds_none (parseEnvelopeBounds_domain_separation "tx1" "v2" rest nowSec (by decide) (by decide) (by decide))),
+   congrArg pure (verifySess_of_bounds_none (parseEnvelopeBounds_domain_separation "ot1" "v2" rest nowSec (by decide) (by decide) (by decide)))⟩
+
+private theorem parseExpDigitsLoop_le (s : String) : ∀ (cs : List Char) (i hi : Nat) (hhi : hi ≤ s.utf8ByteSize) (acc v : Nat),
+    Str.parseNatAux acc cs = some v → (hlen : hi = i + cs.length) → (∀ j (hj : j < cs.length), strByteAt s (i + j) (by omega) = UInt8.ofNat cs[j].toNat) → parseExpDigitsLoop s i hi hhi acc ≤ v
+  | [], i, hi, hhi, acc, _, hpn, hlen, _ => by cases hpn; rw [parseExpDigitsLoop, dite_eq_right (by simp only [List.length_nil] at hlen; omega)]; exact Nat.le_refl _
+  | c :: cs, i, hi, hhi, acc, v, hpn, hlen, hbytes => by
+      unfold Str.parseNatAux at hpn; split at hpn; rotate_left; · cases hpn
+      rename_i hdig; rcases Bool.and_eq_true_iff.1 hdig with ⟨hc1, hc2⟩; have hcr1 : 48 ≤ c.toNat := of_decide_eq_true hc1; have hcr2 : c.toNat ≤ 57 := of_decide_eq_true hc2
+      have hbn : (UInt8.ofNat c.toNat).toNat = c.toNat := u8_ofNat_toNat_le_127 (by omega)
+      have hd : ((UInt8.ofNat c.toNat).toUInt32 - 48).toNat = c.toNat - 48 := by rw [UInt32.toNat_sub_of_le _ _ (UInt32.le_iff_toNat_le.2 (by rw [UInt8.toNat_toUInt32, hbn]; exact hcr1)), UInt8.toNat_toUInt32, hbn]; rfl
+      rw [parseExpDigitsLoop, dite_eq_left (by simp only [List.length_cons] at hlen; omega)]; dsimp only
+      rw [show strByteAt s i (by simp only [List.length_cons] at hlen; omega) = UInt8.ofNat c.toNat by simpa only [Nat.add_zero, List.getElem_cons_zero] using hbytes 0 (Nat.zero_lt_succ _),
+          decide_eq_true (UInt8.le_iff_toNat_le.2 (by rw [hbn]; exact hcr1)), decide_eq_true (UInt8.le_iff_toNat_le.2 (by rw [hbn]; exact hcr2))]; simp only [Bool.and_self, ↓reduceIte, hd]
+      split; · exact parseExpDigitsLoop_le s cs (i + 1) hi hhi _ v hpn (by simp only [List.length_cons] at hlen; omega) fun j hj => by simpa only [show i + 1 + j = i + (j + 1) by omega, List.getElem_cons_succ] using hbytes (j + 1) (Nat.succ_lt_succ hj)
+      exact Nat.zero_le _
+
+private theorem checkNotExpiredRange_of_digits (s : String) (lo hi expSec nowSec : Nat) (hexp : expSec ≤ nowSec) (hhi : hi ≤ s.utf8ByteSize) (hlen : hi = lo + (toString expSec).toList.length)
+    (hbytes : ∀ j (hj : j < (toString expSec).toList.length), strByteAt s (lo + j) (by omega) = UInt8.ofNat (toString expSec).toList[j].toNat) : checkNotExpiredRange s lo hi nowSec = false := by
+  have hpn : Str.parseNatAux 0 (toString expSec).toList = some expSec := by have h := Str.parseNat?_repr expSec; unfold Str.parseNat? at h; cases htl : (Nat.repr expSec).toList with | nil => rw [htl] at h; cases h | cons _ _ => rw [htl] at h; dsimp only at h; exact htl.symm ▸ h
+  unfold checkNotExpiredRange; split; · have := parseExpDigitsLoop_le s (toString expSec).toList lo hi hhi 0 expSec hpn hlen hbytes; exact decide_eq_false (by omega)
+  rfl
+
+theorem checkNotExpired_rejects_expired (expSec nowSec : Nat) (hexp : expSec ≤ nowSec) : checkNotExpired (toString expSec) nowSec = false := by
+  have hbf : (toString expSec).toByteArray.data.toList = (toString expSec).toList.map (fun c => UInt8.ofNat c.toNat) := by rw [string_toByteArray_data, flatMap_utf8_ascii _ fun c hc => by have : c.toNat ≤ 57 := (Str.nat_toString_digits expSec c hc).2; omega]
+  have hlen : (toString expSec).utf8ByteSize = (toString expSec).toList.length := by rw [← string_bytes_len, hbf, List.length_map]
+  exact checkNotExpiredRange_of_digits _ 0 _ expSec nowSec hexp (Nat.le_refl _) (by omega) fun j hj => by change (toString expSec).toByteArray.data.toList[0 + j]'_ = _; simp only [Nat.zero_add, hbf, List.getElem_map]
+
+theorem parseEnvelopeBounds_rejects_expired (tag rest : String) (expSec nowSec : Nat) (hexp : expSec ≤ nowSec) :
+    parseEnvelopeBounds tag (tag ++ "." ++ toString expSec ++ "." ++ rest) nowSec = none := by
+  generalize hexpS : toString expSec = expS; generalize hrawEq : tag ++ "." ++ expS ++ "." ++ rest = raw
+  have hd : ∀ c ∈ expS.toList, 48 ≤ c.toNat ∧ c.toNat ≤ 57 := fun c hc => Str.nat_toString_digits expSec c (hexpS ▸ hc)
+  have hexpB : expS.toByteArray.data.toList = expS.toList.map (fun c => UInt8.ofNat c.toNat) := by rw [string_toByteArray_data, flatMap_utf8_ascii _ fun c hc => by have := (hd c hc).2; omega]
+  have hexpLen : expS.toList.length = expS.utf8ByteSize := by rw [← string_bytes_len, hexpB, List.length_map]
+  have hrawB : raw.toByteArray.data.toList = (tag.toByteArray.data.toList ++ [46]) ++ expS.toByteArray.data.toList ++ ([46] ++ rest.toByteArray.data.toList) := by rw [← hrawEq]; simp only [append_bytes, List.append_assoc]; rfl
+  have htLen : (tag.toByteArray.data.toList ++ [46]).length = tag.utf8ByteSize + 1 := by simp
+  unfold parseEnvelopeBounds; dsimp only; split; rotate_left; · rfl
+  rename_i hlen; have hexpBound : tag.utf8ByteSize + 1 + expS.utf8ByteSize < raw.utf8ByteSize := by rw [← string_bytes_len raw, hrawB]; simp only [List.length_append, List.length_cons, List.length_nil, string_bytes_len]; omega
+  have hgetExp : ∀ j (hj : j < expS.toList.length), strByteAt raw (tag.utf8ByteSize + 1 + j) (by omega) = UInt8.ofNat expS.toList[j].toNat := fun j hj => by
+    change raw.toByteArray.data.toList[tag.utf8ByteSize + 1 + j]'_ = _; simp only [hrawB]; rw [List.getElem_append_left (by simp only [List.length_append, htLen, string_bytes_len]; omega), List.getElem_append_right (by rw [htLen]; omega)]
+    simp only [htLen, show tag.utf8ByteSize + 1 + j - (tag.utf8ByteSize + 1) = j by omega, hexpB, List.getElem_map]
+  have hdotAfter : strByteAt raw (tag.utf8ByteSize + 1 + expS.utf8ByteSize) hexpBound = 46 := by
+    change raw.toByteArray.data.toList[tag.utf8ByteSize + 1 + expS.utf8ByteSize]'_ = _; simp only [hrawB]; rw [List.getElem_append_right (by simp only [List.length_append, htLen, string_bytes_len]; omega)]; simp only [List.length_append, htLen, string_bytes_len, Nat.sub_self]; rfl
+  have hd2 : scanByteUntil raw (· == 46) (tag.utf8ByteSize + 1) = tag.utf8ByteSize + 1 + expS.utf8ByteSize := by
+    rw [scanByteUntil_skip raw (· == 46) (tag.utf8ByteSize + 1) expS.utf8ByteSize (by omega)
+      (fun j hj => by rw [hgetExp j (hexpLen.symm ▸ hj)]; have := hd _ (List.getElem_mem (hexpLen.symm ▸ hj)); exact beq_eq_false_iff_ne.2 fun h => by have := congrArg UInt8.toNat h; rw [u8_ofNat_toNat_le_127 (by omega)] at this; change _ = 46 at this; omega)]
+    unfold scanByteUntil; rw [dite_eq_left hexpBound]; exact ite_eq_left (beq_iff_eq.2 hdotAfter)
+  have hchk := checkNotExpiredRange_of_digits raw (tag.utf8ByteSize + 1) (tag.utf8ByteSize + 1 + expS.utf8ByteSize) expSec nowSec hexp (by omega) (by rw [hexpS]; omega) (by simpa only [hexpS] using hgetExp)
+  split; · rw [hd2, hchk]; simp only [Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+  rfl
+
+theorem verifyHmacEnvelopePrepared_rejects_expired (secrets : PreparedAuthSecrets) (tag rest : String) (expSec nowSec : Nat) (hexp : expSec ≤ nowSec) :
+    verifyHmacEnvelopePrepared secrets tag (tag ++ "." ++ toString expSec ++ "." ++ rest) nowSec = pure none := congrArg pure (verifyEnv_of_bounds_none (parseEnvelopeBounds_rejects_expired tag rest expSec nowSec hexp))
+theorem verifyHmacEnvelope_rejects_expired (secrets : List String) (tag rest : String) (expSec nowSec : Nat) (hexp : expSec ≤ nowSec) :
+    verifyHmacEnvelope secrets tag (tag ++ "." ++ toString expSec ++ "." ++ rest) nowSec = pure none := congrArg pure (verifyEnv_of_bounds_none (parseEnvelopeBounds_rejects_expired tag rest expSec nowSec hexp))
+theorem verifySessionCookieV2Prepared_rejects_expired (secrets : PreparedAuthSecrets) (rest : String) (expSec nowSec : Nat) (hexp : expSec ≤ nowSec) :
+    verifySessionCookieV2Prepared secrets ("v2." ++ toString expSec ++ "." ++ rest) nowSec = pure none := congrArg pure (verifySess_of_bounds_none (parseEnvelopeBounds_rejects_expired "v2" rest expSec nowSec hexp))
+theorem verifySessionCookieV2_rejects_expired (secrets : List String) (rest : String) (expSec nowSec : Nat) (hexp : expSec ≤ nowSec) :
+    verifySessionCookieV2 secrets ("v2." ++ toString expSec ++ "." ++ rest) nowSec = pure none := congrArg pure (verifySess_of_bounds_none (parseEnvelopeBounds_rejects_expired "v2" rest expSec nowSec hexp))
 
 private def mkHardenedCookie (name value : String) (maxAge : Nat) (devMode : Bool) : SetCookie := { name, value, path := "/", maxAge? := some maxAge, httpOnly := true, secure := !devMode, sameSite := .lax }
 private def filterSessionClaims (claimNames : List String) (c : JwtClaims) : List (String × String) :=
@@ -240,16 +319,12 @@ private def filterSessionClaims (claimNames : List String) (c : JwtClaims) : Lis
     let sessTok ← signSessionCookieV2 signKey sessPayload cfg.sessionTtlSec
     return setCookieHeaders [SetCookie.clear clearCookie "/", mkHardenedCookie "qed_session" sessTok cfg.sessionTtlSec cfg.devMode] ++ extraHookCookies
   let signEnvCookie (signKey tag cookieName : String) (payload : ByteArray) : ExceptT (Nat × String) IO (List (String × String)) := do
-    let key? := (cfg.preparedSecrets.keysForTag tag)[0]?
-    let v ← match key? with
-      | some k => signHmacEnvelopeWithKey k tag ((← nowSec) + 600) (base64UrlEncode payload)
-      | none => signHmacEnvelope signKey tag ((← nowSec) + 600) (base64UrlEncode payload)
+    let exp := (← nowSec) + 600; let b64 := base64UrlEncode payload
+    let v ← match (cfg.preparedSecrets.keysForTag tag)[0]? with | some k => signHmacEnvelopeWithKey k tag exp b64 | none => signHmacEnvelope signKey tag exp b64
     return setCookieHeaders [mkHardenedCookie cookieName v 600 cfg.devMode]
   let readEnvCookie (tag cookieName missingMsg invalidMsg : String) : ExceptT (Nat × String) IO String := do
-    let raw ← reqOpt 400 missingMsg (cookies.lookup cookieName)
-    let res? ← if !cfg.preparedSecrets.isEmpty then verifyHmacEnvelopePrepared cfg.preparedSecrets tag raw (← nowSec)
-      else verifyHmacEnvelope cfg.sessionSecrets tag raw (← nowSec)
-    reqOpt 400 invalidMsg res?
+    let raw ← reqOpt 400 missingMsg (cookies.lookup cookieName); let now ← nowSec
+    reqOpt 400 invalidMsg (← if !cfg.preparedSecrets.isEmpty then verifyHmacEnvelopePrepared cfg.preparedSecrets tag raw now else verifyHmacEnvelope cfg.sessionSecrets tag raw now)
   if req.method == "GET" && pathOnly == cfg.loginPath then
     runRoute do
       let (signKey, disc) := (← requireSignKey, ← liftErr 502 (fetchDiscovery httpExec rt false))

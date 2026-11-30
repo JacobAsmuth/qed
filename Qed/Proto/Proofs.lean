@@ -182,7 +182,7 @@ theorem readFieldAt_eq_spec (buf : ByteArray) (pos limit : Nat) (hlim : limit �
     by_cases hf0 : (tag / 8 == 0) = true; (rw [ite_eq_left hf0, ite_eq_left hf0])
     rw [ite_eq_right hf0, ite_eq_right hf0, ← readPayloadAt_eq_spec (tag % 8) buf afterTag limit hlim]; cases readPayloadAt (tag % 8) buf afterTag limit <;> rfl
 
-private theorem readFieldAt_fast_twoByte {buf : ByteArray} {pos limit : Nat} (h2 : pos + 1 < limit ∧ limit ≤ buf.size)
+theorem readFieldAt_fast_twoByte {buf : ByteArray} {pos limit : Nat} (h2 : pos + 1 < limit ∧ limit ≤ buf.size)
     {h0 : pos < buf.size} {h1 : pos + 1 < buf.size} (hb0 : buf[pos].toNat < 128) (hb1 : buf[pos + 1].toNat < 128) (hfn : (buf[pos].toNat / 8 != 0) = true) :
     ((buf[pos].toNat % 8 == 0) = true → readFieldAt buf pos limit = .ok ((buf[pos].toNat / 8, .varint buf[pos + 1].toNat), pos + 2)) ∧
     ((buf[pos].toNat % 8 == 2) = true → readFieldAt buf pos limit = if pos + 2 + buf[pos + 1].toNat ≤ limit then .ok ((buf[pos].toNat / 8, .bytes (buf.extract (pos + 2) (pos + 2 + buf[pos + 1].toNat))), pos + 2 + buf[pos + 1].toNat) else .error "protobuf: truncated length-delimited field") := by
@@ -204,15 +204,13 @@ private theorem readFieldsLoop_eq_spec (buf : ByteArray) (fuel pos limit : Nat) 
            cases hrf : readFieldAt buf pos limit with | error _ => rfl | ok fwp => exact ih fwp.2 (fwp.1 :: acc) (cursor_strictly_advances buf pos limit hrf).2
          unfold readFieldsLoop; rw [ite_eq_right heq]; dsimp only
          (split <;> try exact hfb); rename_i h2; (split <;> try exact hfb); rename_i hcond
-         rcases Bool.and_eq_true_iff.1 hcond with ⟨hcond1, hwt02⟩
-         rcases Bool.and_eq_true_iff.1 hcond1 with ⟨h128, hfn⟩
-         rcases Bool.and_eq_true_iff.1 h128 with ⟨hb0, hb1⟩
-         have ⟨hvar, hbyt⟩ := readFieldAt_fast_twoByte h2 (of_decide_eq_true hb0) (of_decide_eq_true hb1) hfn
+         rcases Bool.and_eq_true_iff.1 hcond with ⟨h1, hwt02⟩; rcases Bool.and_eq_true_iff.1 h1 with ⟨h128, h8⟩; rcases Bool.and_eq_true_iff.1 h128 with ⟨hb0, hb1⟩
+         have h8' : 8 ≤ (buf[pos]'(by omega)).toNat := UInt8.le_iff_toNat_le.1 (of_decide_eq_true h8)
+         have hshr := u8_shr_toNat (buf[pos]'(by omega)) 3 8; have hwt := u8_and_mask_toNat (buf[pos]'(by omega)) 7 8 3
+         have ⟨hvar, hbyt⟩ := readFieldAt_fast_twoByte h2 (UInt8.lt_iff_toNat_lt.1 (of_decide_eq_true hb0)) (UInt8.lt_iff_toNat_lt.1 (of_decide_eq_true hb1)) (bne_iff_ne.2 (by omega))
          split
-         · rename_i hwt0; rw [← hfb, hvar hwt0]
-         · rename_i hnot0
-           have hwt2 : (buf[pos].toNat % 8 == 2) = true := (Bool.or_eq_true_iff.1 hwt02).resolve_left hnot0
-           rw [← hfb, hbyt hwt2]; split <;> rfl)
+         · rename_i hwt0; rw [hshr, ← hfb, hvar (beq_iff_eq.2 (by rw [← hwt, beq_iff_eq.1 hwt0]; rfl))]
+         · rename_i hnot0; rw [hshr, ← hfb, hbyt (beq_iff_eq.2 (by rw [← hwt, beq_iff_eq.1 ((Bool.or_eq_true_iff.1 hwt02).resolve_left hnot0)]; rfl))]; split <;> rfl)
 
 @[csimp] theorem decodeFieldsSpec_eq_fast : @decodeFieldsSpec = @decodeFieldsFast := by
   funext buf; unfold decodeFieldsSpec decodeFieldsFast; rw [readFieldsLoop_eq_spec buf buf.size 0 buf.size [] (Nat.zero_le _) (Nat.le_refl _), sliceList_full]
@@ -223,103 +221,71 @@ private theorem decodeHexList_encodeHexList : ∀ (xs : List UInt8), decodeHexLi
   | [] => rfl
   | b :: bs => by
       have hb : b.toNat < 256 := b.toBitVec.isLt
-      have hrec : UInt8.ofNat (b.toNat / 16 * 16 + b.toNat % 16) = b := by rw [show b.toNat / 16 * 16 + b.toNat % 16 = b.toNat by omega]; exact UInt8.ofNat_toNat
-      simp only [encodeHexList, decodeHexList, unhexByte, unhexNat?_hexDigitLower (show b.toNat / 16 < 16 by omega),
-        unhexNat?_hexDigitLower (show b.toNat % 16 < 16 by omega), Option.bind_some, Option.map_some, hrec, decodeHexList_encodeHexList bs]
+      simp only [encodeHexList, decodeHexList, unhexByte, unhexNat?_hexDigitLower (show b.toNat / 16 < 16 by omega), unhexNat?_hexDigitLower (show b.toNat % 16 < 16 by omega), Option.bind_some, Option.map_some, show UInt8.ofNat (b.toNat / 16 * 16 + b.toNat % 16) = b by rw [show b.toNat / 16 * 16 + b.toNat % 16 = b.toNat by omega]; exact UInt8.ofNat_toNat, decodeHexList_encodeHexList bs]
 
 theorem decodeHex_encodeHex (b : ByteArray) : decodeHex (encodeHex b) = .ok b := by simp [encodeHex, decodeHex, String.toList_ofList, decodeHexList_encodeHexList]
 
 theorem encodeHex_encode_injective {α : Type} {p : String} (enc : α → ByteArray) (dec : ByteArray → Except String α) (hinv : ∀ x, dec (enc x) = .ok x)
     {a b : α} (h : p ++ encodeHex (enc a) = p ++ encodeHex (enc b)) : a = b := by
   have heq : encodeHex (enc a) = encodeHex (enc b) := String.toList_injective (List.append_cancel_left (as := p.toList) (by simpa [String.toList_append] using congrArg String.toList h))
-  have hba : enc a = enc b := by simpa [decodeHex_encodeHex] using congrArg decodeHex heq
-  simpa [hinv] using congrArg dec hba
+  simpa [hinv] using congrArg dec (by simpa [decodeHex_encodeHex] using congrArg decodeHex heq : enc a = enc b)
 
-@[csimp] theorem encodeHex_eq_fast : @encodeHex = @encodeHexFast := by
-  funext b; apply String.toByteArray_inj.1; exact (encodeHexBytes_eq_toByteArray b).symm
+@[csimp] theorem encodeHex_eq_fast : @encodeHex = @encodeHexFast := by funext b; apply String.toByteArray_inj.1; exact (encodeHexBytes_eq_toByteArray b).symm
 
 private theorem unhex_gt127 {c : Char} (h : c.toNat > 127) : unhexNat? c = none := by
-  simp only [unhexNat?, show (48 ≤ c.toNat && c.toNat ≤ 57) = false by simp; omega,
-    show (97 ≤ c.toNat && c.toNat ≤ 102) = false by simp; omega,
-    show (65 ≤ c.toNat && c.toNat ≤ 70) = false by simp; omega, Bool.false_eq_true, ↓reduceIte]
+  simp only [unhexNat?, show (48 ≤ c.toNat && c.toNat ≤ 57) = false by simp; omega, show (97 ≤ c.toNat && c.toNat ≤ 102) = false by simp; omega, show (65 ≤ c.toNat && c.toNat ≤ 70) = false by simp; omega, Bool.false_eq_true, ↓reduceIte]
+private theorem unhexByte_hi_ge128 {b : UInt8} (hb : b.toNat ≥ 128) : ¬ unhexByteVal b < 16 := fun h => by have := (unhexByteVal_spec b).1 h; omega
 
-private theorem unhexByte_hi_ge128 {b : UInt8} (hb : b.toNat ≥ 128) : ¬ unhexByteVal b < 16 := fun h => by
-  have := (unhexByteVal_spec b).1 h; omega
-
-private theorem splitAt_head_byte_eq {s : String} {pos : Nat} {c : Char} {rest : List Char}
-    (hs : SplitAt s pos (c :: rest)) (hlt : pos < s.utf8ByteSize) :
-    (c.toNat ≤ 127 → s.getUTF8Byte ⟨pos⟩ hlt = UInt8.ofNat c.toNat) ∧
-    (c.toNat > 127 → (s.getUTF8Byte ⟨pos⟩ hlt).toNat ≥ 128) := by
-  obtain ⟨c', rest', b, _, hcs, he, hb, _⟩ := splitAt_head_byte hs hlt
-  cases hcs; refine ⟨fun hle => ?_, fun hgt => ?_⟩
-  · rw [utf8EncodeChar_le_127 c hle] at he; cases he; exact hb
-  · change (strByteAt s pos hlt).toNat ≥ 128; rw [hb]; exact utf8EncodeChar_gt_127 c hgt b (he ▸ List.mem_cons_self)
+private theorem splitAt_head_byte_eq {s : String} {pos : Nat} {c : Char} {rest : List Char} (hs : SplitAt s pos (c :: rest)) (hlt : pos < s.utf8ByteSize) :
+    (c.toNat ≤ 127 → s.getUTF8Byte ⟨pos⟩ hlt = UInt8.ofNat c.toNat) ∧ (c.toNat > 127 → (s.getUTF8Byte ⟨pos⟩ hlt).toNat ≥ 128) := by
+  obtain ⟨_, _, b, _, hcs, he, hb, _⟩ := splitAt_head_byte hs hlt; cases hcs
+  exact ⟨fun hle => by rw [utf8EncodeChar_le_127 c hle] at he; cases he; exact hb, fun hgt => by change (strByteAt s pos hlt).toNat ≥ 128; rw [hb]; exact utf8EncodeChar_gt_127 c hgt b (he ▸ .head _)⟩
 
 private theorem decodeHexBytesLoop_hi_fail {s : String} {c : Char} {rest : List Char} {pos : Nat} {out : ByteArray}
     (hs : SplitAt s pos (c :: rest)) (hgt : c.toNat > 127) : decodeHexBytesLoop s pos out = none := by
   have hpos : pos < s.utf8ByteSize := by have := (splitAt_step_char hs).1; have := Char.utf8Size_pos c; omega
   unfold decodeHexBytesLoop; by_cases h2 : pos + 1 < s.utf8ByteSize
-  · rw [dite_eq_left h2]; dsimp only
-    simp only [decide_eq_false (unhexByte_hi_ge128 ((splitAt_head_byte_eq hs hpos).2 hgt)), Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+  · rw [dite_eq_left h2]; dsimp only; simp only [decide_eq_false (unhexByte_hi_ge128 ((splitAt_head_byte_eq hs hpos).2 hgt)), Bool.false_and, Bool.false_eq_true, ↓reduceIte]
   · rw [dite_eq_right h2, ite_eq_right (by simp only [beq_iff_eq]; omega)]
 
 private theorem decodeHexBytesLoop_eq (s : String) : ∀ (cs : List Char) (pos : Nat) (out : ByteArray),
     SplitAt s pos cs → decodeHexBytesLoop s pos out = (decodeHexList cs).map fun ys => ⟨out.data ++ ys.toArray⟩
-  | [], pos, out, hs => by
-      have heq := (splitAt_nil_iff hs).1 rfl; unfold decodeHexBytesLoop
-      rw [dite_eq_right (by omega), ite_eq_left (beq_iff_eq.2 heq)]; cases out; simp [decodeHexList]
+  | [], pos, out, hs => by have heq := (splitAt_nil_iff hs).1 rfl; unfold decodeHexBytesLoop; rw [dite_eq_right (by omega), ite_eq_left (beq_iff_eq.2 heq)]; cases out; simp [decodeHexList]
   | [c], pos, out, hs => by
       simp only [decodeHexList, Option.map_none]
       by_cases hle : c.toNat ≤ 127
-      · have hnil := (splitAt_nil_iff (splitAt_step_ascii_one hs hle)).1 rfl
-        unfold decodeHexBytesLoop; rw [dite_eq_right (by omega), ite_eq_right (by simp only [beq_iff_eq]; omega)]
+      · have hnil := (splitAt_nil_iff (splitAt_step_ascii_one hs hle)).1 rfl; unfold decodeHexBytesLoop; rw [dite_eq_right (by omega), ite_eq_right (by simp only [beq_iff_eq]; omega)]
       · exact decodeHexBytesLoop_hi_fail hs (by omega)
   | hi :: lo :: rest, pos, out, hs => by
-      by_cases hhi : hi.toNat ≤ 127
-      · have hs1 := splitAt_step_ascii_one hs hhi
-        by_cases hlo : lo.toNat ≤ 127
-        · have hs2 := splitAt_step_ascii_one hs1 hlo; have h2 : pos + 1 < s.utf8ByteSize := by have := splitAt_le hs2; omega
-          unfold decodeHexBytesLoop; rw [dite_eq_left h2]; dsimp only
-          rw [(splitAt_head_byte_eq hs (by omega)).1 hhi, (splitAt_head_byte_eq hs1 h2).1 hlo]
-          have hhiU : (UInt8.ofNat hi.toNat).toNat ≤ 127 := (u8_ofNat_toNat_le_127 hhi).symm ▸ hhi
-          have hloU : (UInt8.ofNat lo.toNat).toNat ≤ 127 := (u8_ofNat_toNat_le_127 hlo).symm ▸ hlo
-          by_cases h1 : unhexByteVal (UInt8.ofNat hi.toNat) < 16
-          · by_cases h2' : unhexByteVal (UInt8.ofNat lo.toNat) < 16
-            · have hv1 := ((unhexByteVal_spec _).1 h1).2; have hv2 := ((unhexByteVal_spec _).1 h2').2
-              rw [char_ofNat_u8_toNat hhi] at hv1; rw [char_ofNat_u8_toNat hlo] at hv2
-              have hlor : (unhexByteVal (UInt8.ofNat hi.toNat) <<< 4) ||| unhexByteVal (UInt8.ofNat lo.toNat) =
-                  UInt8.ofNat ((unhexByteVal (UInt8.ofNat hi.toNat)).toNat * 16 + (unhexByteVal (UInt8.ofNat lo.toNat)).toNat) := by
-                rw [u8_shl_lor_eq _ _ 4 16 16 h2', Nat.mod_eq_of_lt (show (unhexByteVal _).toNat < 16 from h1)]
-              simp only [h1, h2', decide_true, Bool.and_self, ↓reduceIte, hlor, decodeHexBytesLoop_eq s rest (pos + 2) _ hs2,
-                decodeHexList, unhexByte, hv1, hv2, Option.bind_some, Option.map_some]
-              cases decodeHexList rest with | none => rfl | some ys => simp [ByteArray.push]
-            · have hv2 := (unhexByteVal_spec _).2 hloU (Nat.le_of_not_lt h2'); rw [char_ofNat_u8_toNat hlo] at hv2; simp [h2', decodeHexList, unhexByte, hv2]
-          · have hv1 := (unhexByteVal_spec _).2 hhiU (Nat.le_of_not_lt h1); rw [char_ofNat_u8_toNat hhi] at hv1; simp [h1, decodeHexList, unhexByte, hv1]
-        · have hne := unhex_gt127 (c := lo) (by omega); have hpos1 : pos + 1 < s.utf8ByteSize := by have := (splitAt_step_char hs1).1; have := Char.utf8Size_pos lo; omega
-          unfold decodeHexBytesLoop; rw [dite_eq_left hpos1]; dsimp only
-          simp only [decide_eq_false (unhexByte_hi_ge128 ((splitAt_head_byte_eq hs1 hpos1).2 (by omega))), Bool.and_false, Bool.false_eq_true, ↓reduceIte, decodeHexList, unhexByte, hne]
-          cases unhexNat? hi <;> rfl
-      · simp only [decodeHexBytesLoop_hi_fail hs (by omega), decodeHexList, unhexByte, unhex_gt127 (c := hi) (by omega), Option.bind_none, Option.map_none]
+      by_cases hhi : hi.toNat ≤ 127; rotate_left; · simp only [decodeHexBytesLoop_hi_fail hs (by omega), decodeHexList, unhexByte, unhex_gt127 (c := hi) (by omega), Option.bind_none, Option.map_none]
+      have hs1 := splitAt_step_ascii_one hs hhi
+      by_cases hlo : lo.toNat ≤ 127; rotate_left
+      · have hpos1 : pos + 1 < s.utf8ByteSize := by have := (splitAt_step_char hs1).1; have := Char.utf8Size_pos lo; omega
+        unfold decodeHexBytesLoop; rw [dite_eq_left hpos1]; dsimp only; simp only [decide_eq_false (unhexByte_hi_ge128 ((splitAt_head_byte_eq hs1 hpos1).2 (by omega))), Bool.and_false, Bool.false_eq_true, ↓reduceIte, decodeHexList, unhexByte, unhex_gt127 (c := lo) (by omega)]
+        cases unhexNat? hi <;> rfl
+      have hs2 := splitAt_step_ascii_one hs1 hlo; have h2 : pos + 1 < s.utf8ByteSize := by have := splitAt_le hs2; omega
+      unfold decodeHexBytesLoop; rw [dite_eq_left h2]; dsimp only; rw [(splitAt_head_byte_eq hs (by omega)).1 hhi, (splitAt_head_byte_eq hs1 h2).1 hlo]
+      by_cases h1 : unhexByteVal (UInt8.ofNat hi.toNat) < 16; rotate_left
+      · have hv1 := (unhexByteVal_spec _).2 ((u8_ofNat_toNat_le_127 hhi).symm ▸ hhi) (Nat.le_of_not_lt h1); rw [char_ofNat_u8_toNat hhi] at hv1; simp [h1, decodeHexList, unhexByte, hv1]
+      by_cases h2' : unhexByteVal (UInt8.ofNat lo.toNat) < 16; rotate_left
+      · have hv2 := (unhexByteVal_spec _).2 ((u8_ofNat_toNat_le_127 hlo).symm ▸ hlo) (Nat.le_of_not_lt h2'); rw [char_ofNat_u8_toNat hlo] at hv2; simp [h2', decodeHexList, unhexByte, hv2]
+      have hv1 := ((unhexByteVal_spec _).1 h1).2; have hv2 := ((unhexByteVal_spec _).1 h2').2; rw [char_ofNat_u8_toNat hhi] at hv1; rw [char_ofNat_u8_toNat hlo] at hv2
+      have hlor : (unhexByteVal (UInt8.ofNat hi.toNat) <<< 4) ||| unhexByteVal (UInt8.ofNat lo.toNat) = UInt8.ofNat ((unhexByteVal (UInt8.ofNat hi.toNat)).toNat * 16 + (unhexByteVal (UInt8.ofNat lo.toNat)).toNat) := by rw [u8_shl_lor_eq _ _ 4 16 16 h2', Nat.mod_eq_of_lt (show (unhexByteVal _).toNat < 16 from h1)]
+      simp only [h1, h2', decide_true, Bool.and_self, ↓reduceIte, hlor, decodeHexBytesLoop_eq s rest (pos + 2) _ hs2, decodeHexList, unhexByte, hv1, hv2, Option.bind_some, Option.map_some]
+      cases decodeHexList rest with | none => rfl | some ys => simp [ByteArray.push]
 
 private theorem decodeHexBytesLoop_even (s : String) (i : Nat) (out res : ByteArray) (h : decodeHexBytesLoop s i out = some res) : (s.utf8ByteSize - i) % 2 = 0 := by
   fun_induction decodeHexBytesLoop s i out generalizing res with
-  | case1 i out h2 hi lo hok ih => have := ih res h; omega
-  | case2 => cases h
-  | case3 i out _ heq => have := beq_iff_eq.1 heq; omega
-  | case4 => cases h
+  | case1 _ _ _ _ _ _ ih => have := ih res h; omega | case3 _ _ _ heq => have := beq_iff_eq.1 heq; omega | case2 | case4 => cases h
 
 @[csimp] theorem decodeHex_eq_fast : @decodeHex = @decodeHexFast := by
   funext s; unfold decodeHex decodeHexFast; dsimp only
   have hloop := decodeHexBytesLoop_eq s s.toList 0 (ByteArray.emptyWithCapacity (s.utf8ByteSize >>> 1)) (splitAt_zero s)
-  have hempty : (ByteArray.emptyWithCapacity (s.utf8ByteSize >>> 1)).data = #[] := rfl
-  simp only [hempty, Array.empty_append] at hloop
+  simp only [show (ByteArray.emptyWithCapacity (s.utf8ByteSize >>> 1)).data = #[] from rfl, Array.empty_append] at hloop
   split
   · rw [hloop]; cases decodeHexList s.toList <;> rfl
-  · rename_i hodd
-    cases h : decodeHexList s.toList with
-    | none => rfl
-    | some xs =>
-        have hev := decodeHexBytesLoop_even s 0 _ ⟨xs.toArray⟩ (by rw [hloop, h]; rfl)
-        exact absurd (beq_iff_eq.2 (by rw [show (1 : Nat) = 2 ^ 1 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; omega)) hodd
+  · rename_i hodd; cases h : decodeHexList s.toList with | none => rfl | some xs =>
+      have hev := decodeHexBytesLoop_even s 0 _ ⟨xs.toArray⟩ (by rw [hloop, h]; rfl)
+      exact absurd (beq_iff_eq.2 (by rw [show (1 : Nat) = 2 ^ 1 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; omega)) hodd
 
 end Qed.Proto

@@ -3,9 +3,7 @@ import Qed.Runtime.AppCore
 namespace Qed
 
 private def findLocalCell : List (Attr m) → Option (String × Option String × String)
-  | [] => none
-  | .localCell _ comp init p _ :: _ => some (comp, init, p)
-  | _ :: rest => findLocalCell rest
+  | [] => none | .localCell _ comp init p _ :: _ => some (comp, init, p) | _ :: rest => findLocalCell rest
 
 @[specialize 1] private def foldHtmlAcc {m : Type} (f : String → Html m → String) (acc : String) : List (Html m) → String
   | [] => acc | c :: cs => foldHtmlAcc f (f acc c) cs
@@ -18,23 +16,17 @@ private def renderWithLocalsAcc {m : Type} (locals : List LocalDef) : Nat → St
       match findLocalCell attrs with
       | some (comp, init?, p) =>
           let acc2 := match locals.find? (·.id == comp) with
-            | some ldef => renderWithLocalsAcc locals fuel (acc1.push '>') (ldef.viewForProps p (init?.getD ldef.init))
-            | none => acc1.push '>'
+            | some ldef => renderWithLocalsAcc locals fuel (acc1.push '>') (ldef.viewForProps p (init?.getD ldef.init)) | none => acc1.push '>'
           ((acc2 ++ "</") ++ tag).push '>'
       | none =>
-          if tag == "style" || tag == "script" then
-            ((((acc1.push '>') ++ escapeRawText (String.join (children.map fun | .text s => s | _ => ""))) ++ "</") ++ tag).push '>'
+          if tag == "style" || tag == "script" then ((((acc1.push '>') ++ escapeRawText (String.join (children.map fun | .text s => s | _ => ""))) ++ "</") ++ tag).push '>'
           else if isVoidTag tag then acc1.push '>'
           else if tag == "textarea" then
             let childStr := foldHtmlAcc (renderWithLocalsAcc locals fuel) "" children
-            let acc2 := if childStr.front? == some '\n' then (acc1.push '>').push '\n' else acc1.push '>'
-            (((acc2 ++ childStr) ++ "</") ++ tag).push '>'
-          else
-            let acc2 := foldHtmlAcc (renderWithLocalsAcc locals fuel) (acc1.push '>') children
-            ((acc2 ++ "</") ++ tag).push '>'
+            ((((if childStr.front? == some '\n' then (acc1.push '>').push '\n' else acc1.push '>') ++ childStr) ++ "</") ++ tag).push '>'
+          else ((foldHtmlAcc (renderWithLocalsAcc locals fuel) (acc1.push '>') children ++ "</") ++ tag).push '>'
 
-def renderWithLocals {m : Type} (locals : List LocalDef) (fuel : Nat) (h : Html m) : String :=
-  renderWithLocalsAcc locals fuel "" h
+def renderWithLocals {m : Type} (locals : List LocalDef) (fuel : Nat) (h : Html m) : String := renderWithLocalsAcc locals fuel "" h
 
 def Html.renderWith (locals : List LocalDef) (h : Html msg) (fuel : Nat := 64) : String := renderWithLocals locals fuel h
 def App.renderModel (app : App Model Msg) (m : Model) : String := if app.locals.isEmpty then Html.render (app.view m) else Html.renderWith app.locals (app.view m)
@@ -79,50 +71,35 @@ def renderDocument (title : String) (appHtml : String) (script : String := "/qed
     styleTag ++ "</head>\n<body><div id=\"app\">" ++ appHtml ++ "</div>\n" ++
     (if state.isEmpty then "" else "<script id=\"qed-state\" type=\"application/json\">" ++ escapeRawText state ++ "</script>\n") ++ docScriptTag script
 
-private structure SsrNeed where
-  method : String
-  url    : String
-  body   : String
-  bin    : Bool
-
+private structure SsrNeed where (method url body : String) (bin : Bool)
 @[reducible] def ssrSlotText (slot : Bool × Bool × String) : Except String String := if slot.1 then .ok slot.2.2 else .error slot.2.2
-@[reducible] def ssrSlotBytes (slot : Bool × Bool × String) : Except String ByteArray :=
-  if slot.1 then if slot.2.1 then Proto.decodeHex slot.2.2 else .ok slot.2.2.toUTF8 else .error slot.2.2
+@[reducible] def ssrSlotBytes (slot : Bool × Bool × String) : Except String ByteArray := if slot.1 then if slot.2.1 then Proto.decodeHex slot.2.2 else .ok slot.2.2.toUTF8 else .error slot.2.2
 
-private def ssrDrainStep (onHit : Model → List (Cmd Msg) → Nat → Model × Array SsrNeed)
-    (app : App Model Msg) (results : Array (Bool × Bool × String)) (m : Model) (rest : List (Cmd Msg)) (i : Nat) (needs : Array SsrNeed)
-    (mkMsg : Bool × Bool × String → Msg) (mkNeed : Unit → SsrNeed) (cont : Array SsrNeed → Model × Array SsrNeed) : Model × Array SsrNeed :=
-  if h : needs.isEmpty ∧ i < results.size then
-    let (m', c') := app.update m (mkMsg results[i]); onHit m' (rest ++ Cmd.flatten c') (i + 1)
-  else cont (needs.push (mkNeed ()))
+private def ssrDrainStep (onHit : Model → List (Cmd Msg) → Nat → Model × Array SsrNeed) (app : App Model Msg) (results : Array (Bool × Bool × String))
+    (m : Model) (rest : List (Cmd Msg)) (i : Nat) (needs : Array SsrNeed) (mkMsg : Bool × Bool × String → Msg) (mkNeed : Unit → SsrNeed) (cont : Array SsrNeed → Model × Array SsrNeed) : Model × Array SsrNeed :=
+  if h : needs.isEmpty ∧ i < results.size then let (m', c') := app.update m (mkMsg results[i]); onHit m' (rest ++ Cmd.flatten c') (i + 1) else cont (needs.push (mkNeed ()))
 
-private def ssrDrainWith (onHit : Model → List (Cmd Msg) → Nat → Model × Array SsrNeed)
-    (app : App Model Msg) (results : Array (Bool × Bool × String)) :
+private def ssrDrainWith (onHit : Model → List (Cmd Msg) → Nat → Model × Array SsrNeed) (app : App Model Msg) (results : Array (Bool × Bool × String)) :
     Model → List (Cmd Msg) → Nat → Array SsrNeed → Model × Array SsrNeed
   | m, [], _, needs => (m, needs)
-  | m, c :: rest, i, needs => match c with
-    | .request method url body onResult => ssrDrainStep onHit app results m rest i needs (onResult ∘ ssrSlotText) (fun _ => ⟨method, url, body, false⟩) (ssrDrainWith onHit app results m rest i)
-    | .requestBytes method url body onResult => ssrDrainStep onHit app results m rest i needs (onResult ∘ ssrSlotBytes) (fun _ => ⟨method, url, Proto.encodeHex body, true⟩) (ssrDrainWith onHit app results m rest i)
-    | _ => ssrDrainWith onHit app results m rest i needs
+  | m, .request method url body onResult :: rest, i, needs => ssrDrainStep onHit app results m rest i needs (onResult ∘ ssrSlotText) (fun _ => ⟨method, url, body, false⟩) (ssrDrainWith onHit app results m rest i)
+  | m, .requestBytes method url body onResult :: rest, i, needs => ssrDrainStep onHit app results m rest i needs (onResult ∘ ssrSlotBytes) (fun _ => ⟨method, url, Proto.encodeHex body, true⟩) (ssrDrainWith onHit app results m rest i)
+  | m, _ :: rest, i, needs => ssrDrainWith onHit app results m rest i needs
 
-private def ssrDrainFuel (app : App Model Msg) (results : Array (Bool × Bool × String)) :
-    Nat → Model → List (Cmd Msg) → Nat → Array SsrNeed → Model × Array SsrNeed
+private def ssrDrainFuel (app : App Model Msg) (results : Array (Bool × Bool × String)) : Nat → Model → List (Cmd Msg) → Nat → Array SsrNeed → Model × Array SsrNeed
   | 0, m, q, i, needs => ssrDrainWith (fun m' _ _ => (m', #[])) app results m q i needs
   | rem + 1, m, q, i, needs => ssrDrainWith (fun m' q' i' => ssrDrainFuel app results rem m' q' i' #[]) app results m q i needs
 
-private def ssrDrain (app : App Model Msg) (results : Array (Bool × Bool × String))
-    (m : Model) (q : List (Cmd Msg)) (i : Nat) (needs : Array SsrNeed) : Model × Array SsrNeed :=
+private def ssrDrain (app : App Model Msg) (results : Array (Bool × Bool × String)) (m : Model) (q : List (Cmd Msg)) (i : Nat) (needs : Array SsrNeed) : Model × Array SsrNeed :=
   ssrDrainFuel app results (results.size - i) m q i needs
 
 private def ssrResults (resultsJson : String) : Array (Bool × Bool × String) :=
   match Json.parse resultsJson with
-  | .ok (.arr es) => es.foldl (fun acc e => match e.strAt? "body" with
-      | some b => acc.push ((e.boolAt? "ok").getD false, (e.boolAt? "bin").getD false, b) | none => acc) #[]
+  | .ok (.arr es) => es.foldl (fun acc e => match e.strAt? "body" with | some b => acc.push ((e.boolAt? "ok").getD false, (e.boolAt? "bin").getD false, b) | none => acc) #[]
   | _ => #[]
 
 private def App.ssrInitQueue (app : App Model Msg) (path : String) (sessionUser : Option String := none) : Model × List (Cmd Msg) :=
-  let (mSess, cSessList) := match app.onSession, sessionUser with
-    | some fs, some uid => let (m', c') := app.update app.init.1 (fs (some uid)); (m', Cmd.flatten c') | _, _ => (app.init.1, [])
+  let (mSess, cSessList) := match app.onSession, sessionUser with | some fs, some uid => let (m', c') := app.update app.init.1 (fs (some uid)); (m', Cmd.flatten c') | _, _ => (app.init.1, [])
   let (m1, cRoute) := match app.onUrlChange with | some f => app.update mSess (f path) | none => (mSess, .none)
   (m1, cSessList ++ Cmd.flatten cRoute ++ Cmd.flatten app.init.2)
 
@@ -130,61 +107,65 @@ private def App.renderDocFor (app : App Model Msg) (title script : String) (m : 
   renderDocument title (app.renderModel m) script (state := app.dehydrate m) (css := renderStyleSheet app.styles) (stylesheets := app.stylesheets) (headMeta := app.headFor m)
 
 def App.ssrStep (app : App Model Msg) (path title script resultsJson : String) : String :=
-  let (m1, queue) := app.ssrInitQueue path
-  let (m, needs) := ssrDrain app (ssrResults resultsJson) m1 queue 0 #[]
+  let (m1, queue) := app.ssrInitQueue path; let (m, needs) := ssrDrain app (ssrResults resultsJson) m1 queue 0 #[]
   if needs.isEmpty then Json.render (.obj [("html", .str (app.renderDocFor title script m))])
-  else Json.render (.obj [("need", .arr (needs.toList.map fun n =>
-    let base := [("method", .str n.method), ("url", .str n.url), ("body", .str n.body)]
-    .obj (if n.bin then base ++ [("bin", .bool true)] else base)))])
+  else Json.render (.obj [("need", .arr (needs.toList.map fun n => let base := [("method", .str n.method), ("url", .str n.url), ("body", .str n.body)]; .obj (if n.bin then base ++ [("bin", .bool true)] else base)))])
 
 /-! ## Zero-Hop Native In-Memory SSR & Full-Stack Equivalence Proofs -/
 
 @[specialize] def ssrDrainQueueM {Model Msg : Type} {m : Type → Type} [Monad m] (app : App Model Msg)
-    (dispatchBytes : String → String → ByteArray → m (Except String ByteArray))
-    (dispatchText  : String → String → String → m (Except String String)) : Nat → Model → List (Cmd Msg) → m Model
+    (dispatchBytes : String → String → ByteArray → m (Except String ByteArray)) (dispatchText : String → String → String → m (Except String String)) : Nat → Model → List (Cmd Msg) → m Model
   | 0, mdl, _ | _ + 1, mdl, [] => pure mdl
-  | fuel + 1, mdl, c :: rest => match c with
-      | .request method url body onResult => do
-          let (mdl', c') := app.update mdl (onResult (← dispatchText method url body))
-          ssrDrainQueueM app dispatchBytes dispatchText fuel mdl' (rest ++ Cmd.flatten c')
-      | .requestBytes method url body onResult => do
-          let (mdl', c') := app.update mdl (onResult (← dispatchBytes method url body))
-          ssrDrainQueueM app dispatchBytes dispatchText fuel mdl' (rest ++ Cmd.flatten c')
-      | _ => ssrDrainQueueM app dispatchBytes dispatchText fuel mdl rest
+  | fuel + 1, mdl, .request method url body onResult :: rest => do let (mdl', c') := app.update mdl (onResult (← dispatchText method url body)); ssrDrainQueueM app dispatchBytes dispatchText fuel mdl' (rest ++ Cmd.flatten c')
+  | fuel + 1, mdl, .requestBytes method url body onResult :: rest => do let (mdl', c') := app.update mdl (onResult (← dispatchBytes method url body)); ssrDrainQueueM app dispatchBytes dispatchText fuel mdl' (rest ++ Cmd.flatten c')
+  | fuel + 1, mdl, _ :: rest => ssrDrainQueueM app dispatchBytes dispatchText fuel mdl rest
 
 @[specialize] def App.ssrBootM {Model Msg : Type} {m : Type → Type} [Monad m] (app : App Model Msg) (path : String)
-    (dispatchBytes : String → String → ByteArray → m (Except String ByteArray))
-    (dispatchText  : String → String → String → m (Except String String)) (fuel : Nat := 32) (sessionUser : Option String := none) : m Model :=
-  let (m1, queue) := app.ssrInitQueue path sessionUser
-  ssrDrainQueueM app dispatchBytes dispatchText fuel m1 queue
+    (dispatchBytes : String → String → ByteArray → m (Except String ByteArray)) (dispatchText : String → String → String → m (Except String String)) (fuel : Nat := 32) (sessionUser : Option String := none) : m Model :=
+  let (m1, queue) := app.ssrInitQueue path sessionUser; ssrDrainQueueM app dispatchBytes dispatchText fuel m1 queue
+
+private def bmhInitTable (val : UInt8) (i : Nat) (acc : ByteArray) : ByteArray := if i < 256 then bmhInitTable val (i + 1) (acc.push val) else acc
+termination_by 256 - i
+private def bmhFillTable (needle : @& ByteArray) (last i : Nat) (hlast : last < needle.size) (tbl : ByteArray) : ByteArray :=
+  if h : i < last then let b := needle[i]'(by omega); bmhFillTable needle last (i + 1) hlast (if h2 : b.toNat < tbl.size then tbl.set b.toNat (UInt8.ofNat (min 255 (last - i))) h2 else tbl) else tbl
+termination_by last - i
+private def mkBmhSkip (needle : @& ByteArray) : ByteArray :=
+  if h : 0 < needle.size then bmhFillTable needle (needle.size - 1) 0 (by omega) (bmhInitTable (UInt8.ofNat (min 255 needle.size)) 0 (ByteArray.emptyWithCapacity 256)) else ByteArray.empty
+private def bmhMatchBack (hay : @& String) (needle : @& ByteArray) (off : Nat) : (j : Nat) → off + needle.size ≤ hay.utf8ByteSize → j ≤ needle.size → Bool
+  | 0, _, _ => true | j' + 1, hoff, hj => strByteAt hay (off + j') (by omega) == needle[j']'(by omega) && bmhMatchBack hay needle off j' hoff (by omega)
+private def bmhContains (hay : @& String) (needle skip : @& ByteArray) (off : Nat) : Bool :=
+  let m := needle.size
+  if h : 0 < m ∧ off + m ≤ hay.utf8ByteSize then
+    if bmhMatchBack hay needle off m h.2 (Nat.le_refl _) then true
+    else let b := strByteAt hay (off + m - 1) (by omega); bmhContains hay needle skip (off + max 1 (if h2 : b.toNat < skip.size then skip[b.toNat].toNat else 1))
+  else false
+termination_by hay.utf8ByteSize - off
+decreasing_by omega
 
 structure PrebuiltDocShell where mk ::
-  (css : String) (stylesheetsHtml : String) (styleTag : String)
-  (headWithCssBytes headNoCssBytes afterAppBytes afterStateBytes noStateTailBytes : ByteArray)
+  (css stylesheetsHtml styleTag : String)
+  (headWithCssBytes headNoCssBytes afterAppBytes afterStateBytes noStateTailBytes cssBytes cssSkip : ByteArray)
 
 def mkPrebuiltDocShell (title : String) (script : String := "/qed_host.mjs") (css : String := "") (stylesheets : List String := []) : PrebuiltDocShell :=
-  let stylesheetsHtml := renderStylesheetLinks stylesheets
-  let styleTag := docStyleTag css
-  let baseHead := docHeadPrefix title stylesheetsHtml; let scriptTag := docScriptTag script
-  { css, stylesheetsHtml, styleTag
+  let stylesheetsHtml := renderStylesheetLinks stylesheets; let styleTag := docStyleTag css
+  let baseHead := docHeadPrefix title stylesheetsHtml; let scriptTag := docScriptTag script; let cssBytes := css.toUTF8
+  { css, stylesheetsHtml, styleTag, cssBytes, cssSkip := if cssBytes.isEmpty then ByteArray.empty else mkBmhSkip cssBytes
     headWithCssBytes := (baseHead ++ styleTag ++ "</head>\n<body><div id=\"app\">").toUTF8
     headNoCssBytes := (baseHead ++ "</head>\n<body><div id=\"app\">").toUTF8
     afterAppBytes := "</div>\n<script id=\"qed-state\" type=\"application/json\">".toUTF8
     afterStateBytes := ("</script>\n" ++ scriptTag).toUTF8, noStateTailBytes := ("</div>\n" ++ scriptTag).toUTF8 }
 
 @[inline] private def appendSlice (dst src : ByteArray) : ByteArray := src.copySlice 0 dst dst.size src.size false
+@[inline] private def PrebuiltDocShell.hasCss (sh : PrebuiltDocShell) (s : @& String) : Bool :=
+  sh.cssBytes.isEmpty || (sh.cssBytes.size ≤ s.utf8ByteSize && bmhContains s sh.cssBytes sh.cssSkip 0)
 
 @[inline] private def PrebuiltDocShell.renderWithHeadBytes (sh : PrebuiltDocShell) (headB : ByteArray) (appHtml state : String) : ByteArray :=
   let appB := appHtml.toUTF8
-  if state.isEmpty then
-    appendSlice (appendSlice (appendSlice (ByteArray.emptyWithCapacity (headB.size + appB.size + sh.noStateTailBytes.size)) headB) appB) sh.noStateTailBytes
-  else
-    let cap := headB.size + appB.size + sh.afterAppBytes.size + state.utf8ByteSize + sh.afterStateBytes.size + 16
-    appendSlice (escapeRawTextBytesInto (appendSlice (appendSlice (appendSlice (ByteArray.emptyWithCapacity cap) headB) appB) sh.afterAppBytes) state) sh.afterStateBytes
+  if state.isEmpty then appendSlice (appendSlice (appendSlice (ByteArray.emptyWithCapacity (headB.size + appB.size + sh.noStateTailBytes.size)) headB) appB) sh.noStateTailBytes
+  else appendSlice (escapeRawTextBytesInto (appendSlice (appendSlice (appendSlice (ByteArray.emptyWithCapacity (headB.size + appB.size + sh.afterAppBytes.size + state.utf8ByteSize + sh.afterStateBytes.size + 16)) headB) appB) sh.afterAppBytes) state) sh.afterStateBytes
 
 def PrebuiltDocShell.renderBytes (sh : PrebuiltDocShell) (appHtml state : String) : ByteArray :=
-  let headB := if sh.css.isEmpty || Str.containsBytes appHtml sh.css then sh.headNoCssBytes else sh.headWithCssBytes
-  sh.renderWithHeadBytes headB appHtml state
+  sh.renderWithHeadBytes (if sh.hasCss appHtml then sh.headNoCssBytes else sh.headWithCssBytes) appHtml state
 
 @[specialize] def App.ssrRenderNativeWithStatus {Model Msg : Type} {m : Type → Type} [Monad m]
     (app : App Model Msg) (sh : PrebuiltDocShell) (defaultTitle _script path : String)
@@ -196,10 +177,7 @@ def PrebuiltDocShell.renderBytes (sh : PrebuiltDocShell) (appHtml state : String
   let status := if 100 ≤ rawStatus && rawStatus ≤ 599 then rawStatus else 200
   let appHtml := app.renderModel mdl; let state := app.dehydrate mdl
   let htmlBytes := if hm == {} then sh.renderBytes appHtml state
-    else
-      let styleTag := if sh.css.isEmpty || Str.containsBytes appHtml sh.css then "" else sh.styleTag
-      let headB := (docHeadPrefix (hm.title.getD defaultTitle) (renderHeadMeta hm ++ sh.stylesheetsHtml) ++ styleTag ++ "</head>\n<body><div id=\"app\">").toUTF8
-      sh.renderWithHeadBytes headB appHtml state
+    else sh.renderWithHeadBytes (docHeadPrefix (hm.title.getD defaultTitle) (renderHeadMeta hm ++ sh.stylesheetsHtml) ++ (if sh.hasCss appHtml then "" else sh.styleTag) ++ "</head>\n<body><div id=\"app\">").toUTF8 appHtml state
   return (status, hm, htmlBytes)
 
 @[specialize] def App.ssrRenderNativeBytes {Model Msg : Type} {m : Type → Type} [Monad m]
@@ -211,45 +189,36 @@ def PrebuiltDocShell.renderBytes (sh : PrebuiltDocShell) (appHtml state : String
 
 /-! ## JS SSR (`ssrStep`) ↔ Native In-Memory SSR (`ssrRenderNativeBytes`) Equivalence -/
 
-inductive SsrResultsMatch {Model Msg : Type} (app : App Model Msg) (results : Array (Bool × Bool × String))
-    (dispatchBytes : String → String → ByteArray → Except String ByteArray)
-    (dispatchText  : String → String → String → Except String String) : Nat → Model → List (Cmd Msg) → Nat → Model → Prop where
-  | nil (fuel : Nat) (m : Model) (i : Nat) : SsrResultsMatch app results dispatchBytes dispatchText i m [] fuel m
-  | reqHit {i : Nat} (hi : i < results.size) (method url body : String) (onResult : Except String String → Msg)
-      (m : Model) (rest : List (Cmd Msg)) (fuel : Nat) (mFinal : Model) (hdisp : dispatchText method url body = ssrSlotText results[i]) :
-      SsrResultsMatch app results dispatchBytes dispatchText (i + 1)
-        (app.update m (onResult (ssrSlotText results[i]))).1 (rest ++ Cmd.flatten (app.update m (onResult (ssrSlotText results[i]))).2) fuel mFinal →
-      SsrResultsMatch app results dispatchBytes dispatchText i m (.request method url body onResult :: rest) (fuel + 1) mFinal
-  | reqBytesHit {i : Nat} (hi : i < results.size) (method url : String) (body : ByteArray) (onResult : Except String ByteArray → Msg)
-      (m : Model) (rest : List (Cmd Msg)) (fuel : Nat) (mFinal : Model) (hdisp : dispatchBytes method url body = ssrSlotBytes results[i]) :
-      SsrResultsMatch app results dispatchBytes dispatchText (i + 1)
-        (app.update m (onResult (ssrSlotBytes results[i]))).1 (rest ++ Cmd.flatten (app.update m (onResult (ssrSlotBytes results[i]))).2) fuel mFinal →
-      SsrResultsMatch app results dispatchBytes dispatchText i m (.requestBytes method url body onResult :: rest) (fuel + 1) mFinal
-  | skip {i : Nat} (c : Cmd Msg) (hnot : (∀ m u b cb, c ≠ .request m u b cb) ∧ (∀ m u b cb, c ≠ .requestBytes m u b cb))
-      (m : Model) (rest : List (Cmd Msg)) (fuel : Nat) (mFinal : Model) :
-      SsrResultsMatch app results dispatchBytes dispatchText i m rest fuel mFinal →
-      SsrResultsMatch app results dispatchBytes dispatchText i m (c :: rest) (fuel + 1) mFinal
+section SsrEquiv
+variable {Model Msg : Type} (app : App Model Msg) (results : Array (Bool × Bool × String))
+  (dispatchBytes : String → String → ByteArray → Except String ByteArray) (dispatchText : String → String → String → Except String String)
+inductive SsrResultsMatch : Nat → Model → List (Cmd Msg) → Nat → Model → Prop where
+  | nil (fuel : Nat) (m : Model) (i : Nat) : SsrResultsMatch i m [] fuel m
+  | reqHit {i : Nat} (hi : i < results.size) (method url body : String) (onResult : Except String String → Msg) (m : Model) (rest : List (Cmd Msg)) (fuel : Nat) (mFinal : Model)
+      (hdisp : dispatchText method url body = ssrSlotText results[i]) :
+      SsrResultsMatch (i + 1) (app.update m (onResult (ssrSlotText results[i]))).1 (rest ++ Cmd.flatten (app.update m (onResult (ssrSlotText results[i]))).2) fuel mFinal →
+      SsrResultsMatch i m (.request method url body onResult :: rest) (fuel + 1) mFinal
+  | reqBytesHit {i : Nat} (hi : i < results.size) (method url : String) (body : ByteArray) (onResult : Except String ByteArray → Msg) (m : Model) (rest : List (Cmd Msg)) (fuel : Nat) (mFinal : Model)
+      (hdisp : dispatchBytes method url body = ssrSlotBytes results[i]) :
+      SsrResultsMatch (i + 1) (app.update m (onResult (ssrSlotBytes results[i]))).1 (rest ++ Cmd.flatten (app.update m (onResult (ssrSlotBytes results[i]))).2) fuel mFinal →
+      SsrResultsMatch i m (.requestBytes method url body onResult :: rest) (fuel + 1) mFinal
+  | skip {i : Nat} (c : Cmd Msg) (hnot : (∀ m u b cb, c ≠ .request m u b cb) ∧ (∀ m u b cb, c ≠ .requestBytes m u b cb)) (m : Model) (rest : List (Cmd Msg)) (fuel : Nat) (mFinal : Model) :
+      SsrResultsMatch i m rest fuel mFinal → SsrResultsMatch i m (c :: rest) (fuel + 1) mFinal
 
-private theorem ssrDrain_eq_ssrDrainQueueM {Model Msg : Type} (app : App Model Msg) (results : Array (Bool × Bool × String))
-    (dispatchBytes : String → String → ByteArray → Except String ByteArray) (dispatchText : String → String → String → Except String String)
-    {i : Nat} {m mFinal : Model} {q : List (Cmd Msg)} {fuel : Nat}
+private theorem ssrDrain_eq_ssrDrainQueueM {i : Nat} {m mFinal : Model} {q : List (Cmd Msg)} {fuel : Nat}
     (hmatch : SsrResultsMatch app results dispatchBytes dispatchText i m q fuel mFinal) :
     ssrDrain app results m q i #[] = (mFinal, #[]) ∧ ssrDrainQueueM (m := Id) app dispatchBytes dispatchText fuel m q = mFinal := by
   induction hmatch with
   | nil fuel _ i => cases fuel <;> (unfold ssrDrain; cases results.size - i <;> simp [ssrDrainFuel, ssrDrainWith, ssrDrainQueueM, pure])
   | @reqHit i hi _ _ _ _ _ _ _ _ hdisp _ ih | @reqBytesHit i hi _ _ _ _ _ _ _ _ hdisp _ ih =>
-      unfold ssrDrain
-      rw [show results.size - i = (results.size - (i + 1)) + 1 by omega]
-      simp only [ssrDrainFuel, ssrDrainWith, ssrDrainStep, Function.comp_apply, Array.isEmpty_empty, hi, and_self, ↓reduceDIte, ssrDrainQueueM, hdisp, bind]
-      exact ih
+      unfold ssrDrain; rw [show results.size - i = (results.size - (i + 1)) + 1 by omega]
+      simp only [ssrDrainFuel, ssrDrainWith, ssrDrainStep, Function.comp_apply, Array.isEmpty_empty, hi, and_self, ↓reduceDIte, ssrDrainQueueM, hdisp, bind]; exact ih
   | @skip i c hnot _ _ _ _ _ ih =>
       cases c with
       | request m' u b cb => exact absurd rfl (hnot.1 m' u b cb)
       | requestBytes m' u b cb => exact absurd rfl (hnot.2 m' u b cb)
-      | _ =>
-          unfold ssrDrain
-          cases hrem : results.size - i <;> simp only [ssrDrainFuel, ssrDrainWith, ssrDrainQueueM] <;>
-            simpa only [ssrDrain, hrem, ssrDrainFuel] using ih
+      | _ => unfold ssrDrain; cases hrem : results.size - i <;> simp only [ssrDrainFuel, ssrDrainWith, ssrDrainQueueM] <;> simpa only [ssrDrain, hrem, ssrDrainFuel] using ih
+end SsrEquiv
 
 theorem App.ssrStep_equiv_ssrRenderNativeBytes {Model Msg : Type} (app : App Model Msg) (path title script resultsJson : String)
     (dispatchBytes : String → String → ByteArray → Except String ByteArray) (dispatchText : String → String → String → Except String String)

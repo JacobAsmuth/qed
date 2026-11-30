@@ -118,14 +118,11 @@ def readFieldsLoop (fuel : Nat) (buf : @& ByteArray) (pos limit : Nat) (acc : Li
     | 0 => .error "protobuf: field budget exhausted"
     | fuel' + 1 =>
         if h2 : pos + 1 < limit ∧ limit ≤ buf.size then
-          let tagB := buf[pos]'(by omega); let b1 := buf[pos + 1]'(by omega)
-          if tagB.toNat < 128 && b1.toNat < 128 && tagB.toNat / 8 != 0 && (tagB.toNat % 8 == 0 || tagB.toNat % 8 == 2) then
-            let fn := tagB.toNat / 8
-            if tagB.toNat % 8 == 0 then readFieldsLoop fuel' buf (pos + 2) limit ((fn, .varint b1.toNat) :: acc)
-            else
-              let endPos := pos + 2 + b1.toNat
-              if endPos ≤ limit then readFieldsLoop fuel' buf endPos limit ((fn, .bytes (buf.extract (pos + 2) endPos)) :: acc)
-              else .error "protobuf: truncated length-delimited field"
+          let tagB := buf[pos]'(by omega); let b1 := buf[pos + 1]'(by omega); let wt := tagB &&& 7
+          if tagB < 128 && b1 < 128 && 8 ≤ tagB && (wt == 0 || wt == 2) then
+            let fn := (tagB >>> 3).toNat
+            if wt == 0 then readFieldsLoop fuel' buf (pos + 2) limit ((fn, .varint b1.toNat) :: acc)
+            else let endPos := pos + 2 + b1.toNat; if endPos ≤ limit then readFieldsLoop fuel' buf endPos limit ((fn, .bytes (buf.extract (pos + 2) endPos)) :: acc) else .error "protobuf: truncated length-delimited field"
           else match readFieldAt buf pos limit with | .error e => .error e | .ok (fw, pos') => readFieldsLoop fuel' buf pos' limit (fw :: acc)
         else match readFieldAt buf pos limit with | .error e => .error e | .ok (fw, pos') => readFieldsLoop fuel' buf pos' limit (fw :: acc)
 
@@ -153,59 +150,44 @@ abbrev hexByteLower : UInt8 → UInt8 := Qed.hexByteLower
 abbrev unhexByteVal : UInt8 → UInt8 := Qed.unhexByteVal
 
 def encodeHexBytesLoop (b : @& ByteArray) (i : Nat) (acc : ByteArray) : ByteArray :=
-  if h : i < b.size then
-    let v := b[i]
-    encodeHexBytesLoop b (i + 1) ((acc.push (hexByteLower (v >>> 4))).push (hexByteLower (v &&& 15)))
-  else acc
+  if h : i < b.size then let v := b[i]; encodeHexBytesLoop b (i + 1) ((acc.push (hexByteLower (v >>> 4))).push (hexByteLower (v &&& 15))) else acc
 termination_by b.size - i
 decreasing_by exact Nat.sub_succ_lt_self b.size i h
 
 private theorem hexByteLower_utf8 (n : UInt8) :
-    String.utf8EncodeChar (hexDigitLower (n.toNat / 16)) = [hexByteLower (n >>> 4)] ∧
-    String.utf8EncodeChar (hexDigitLower (n.toNat % 16)) = [hexByteLower (n &&& 15)] := by
+    String.utf8EncodeChar (hexDigitLower (n.toNat / 16)) = [hexByteLower (n >>> 4)] ∧ String.utf8EncodeChar (hexDigitLower (n.toNat % 16)) = [hexByteLower (n &&& 15)] := by
   have := n.toNat_lt
   exact ⟨by rw [hexByteLower_utf8_digit (n.toNat / 16) (by omega), ← u8_shr_toNat n 4 16, UInt8.ofNat_toNat],
          by rw [hexByteLower_utf8_digit (n.toNat % 16) (by omega), ← u8_and_mask_toNat n 15 16 4, UInt8.ofNat_toNat]⟩
 
 theorem encodeHexBytesLoop_data (b : ByteArray) (i : Nat) (acc : ByteArray) :
     (encodeHexBytesLoop b i acc).data.toList = acc.data.toList ++ (encodeHexList (b.data.toList.drop i)).flatMap String.utf8EncodeChar := by
-  induction hrem : b.size - i using Nat.strongRecOn generalizing i acc with
-  | ind _ ih =>
-      unfold encodeHexBytesLoop
-      by_cases hi : i < b.size
-      · rw [dite_eq_left hi]; dsimp only
-        have hdrop : b.data.toList.drop i = b[i] :: b.data.toList.drop (i + 1) := by
-          rw [List.drop_eq_getElem_cons (by simpa using hi)]; rfl
-        have hhex := hexByteLower_utf8 b[i]
-        rw [ih (b.size - (i + 1)) (by omega) (i + 1) _ rfl, hdrop, encodeHexList]
-        simp only [ByteArray.push, Array.toList_push, List.flatMap_cons, hhex.1, hhex.2, List.append_assoc, List.cons_append, List.nil_append]
-      · rw [dite_eq_right hi, List.drop_eq_nil_of_le (by simpa using (by omega : b.size ≤ i)), encodeHexList, List.flatMap_nil, List.append_nil]
+  induction hrem : b.size - i using Nat.strongRecOn generalizing i acc with | ind _ ih =>
+    unfold encodeHexBytesLoop; by_cases hi : i < b.size
+    · rw [dite_eq_left hi]; dsimp only
+      have hdrop : b.data.toList.drop i = b[i] :: b.data.toList.drop (i + 1) := by rw [List.drop_eq_getElem_cons (by simpa using hi)]; rfl
+      have hhex := hexByteLower_utf8 b[i]; rw [ih (b.size - (i + 1)) (by omega) (i + 1) _ rfl, hdrop, encodeHexList]
+      simp only [ByteArray.push, Array.toList_push, List.flatMap_cons, hhex.1, hhex.2, List.append_assoc, List.cons_append, List.nil_append]
+    · rw [dite_eq_right hi, List.drop_eq_nil_of_le (by simpa using (by omega : b.size ≤ i)), encodeHexList, List.flatMap_nil, List.append_nil]
 
-theorem encodeHexBytes_eq_toByteArray (b : ByteArray) :
-    encodeHexBytesLoop b 0 (ByteArray.emptyWithCapacity (b.size * 2)) = (encodeHex b).toByteArray := by
+theorem encodeHexBytes_eq_toByteArray (b : ByteArray) : encodeHexBytesLoop b 0 (ByteArray.emptyWithCapacity (b.size * 2)) = (encodeHex b).toByteArray := by
   apply ByteArray.ext; apply Array.ext'
-  rw [encodeHexBytesLoop_data, show (ByteArray.emptyWithCapacity (b.size * 2)).data.toList = [] from rfl, List.nil_append, List.drop_zero,
-      encodeHex, String.toByteArray_ofList, List.utf8Encode, List.data_toByteArray, List.toList_toArray]
+  rw [encodeHexBytesLoop_data, show (ByteArray.emptyWithCapacity (b.size * 2)).data.toList = [] from rfl, List.nil_append, List.drop_zero, encodeHex, String.toByteArray_ofList, List.utf8Encode, List.data_toByteArray, List.toList_toArray]
 
 def encodeHexFast (b : ByteArray) : String :=
-  String.fromUTF8 (encodeHexBytesLoop b 0 (ByteArray.emptyWithCapacity (b.size * 2)))
-    (by rw [encodeHexBytes_eq_toByteArray]; exact (encodeHex b).isValidUTF8)
+  String.fromUTF8 (encodeHexBytesLoop b 0 (ByteArray.emptyWithCapacity (b.size * 2))) (by rw [encodeHexBytes_eq_toByteArray]; exact (encodeHex b).isValidUTF8)
 
 def decodeHexBytesLoop (s : @& String) (i : Nat) (out : ByteArray) : Option ByteArray :=
   if h : i + 1 < s.utf8ByteSize then
-    let hi := unhexByteVal (s.getUTF8Byte ⟨i⟩ (show i < s.utf8ByteSize by omega))
-    let lo := unhexByteVal (s.getUTF8Byte ⟨i + 1⟩ h)
-    if hi < 16 && lo < 16 then decodeHexBytesLoop s (i + 2) (out.push ((hi <<< 4) ||| lo))
-    else none
+    let hi := unhexByteVal (s.getUTF8Byte ⟨i⟩ (show i < s.utf8ByteSize by omega)); let lo := unhexByteVal (s.getUTF8Byte ⟨i + 1⟩ h)
+    if hi < 16 && lo < 16 then decodeHexBytesLoop s (i + 2) (out.push ((hi <<< 4) ||| lo)) else none
   else if i == s.utf8ByteSize then some out else none
 termination_by s.utf8ByteSize - i
 decreasing_by omega
 
 def decodeHexFast (s : String) : Except String ByteArray :=
   let n := s.utf8ByteSize
-  if n &&& 1 == 0 then
-    (decodeHexBytesLoop s 0 (ByteArray.emptyWithCapacity (n >>> 1))).elim (.error "invalid hex byte string") .ok
-  else .error "invalid hex byte string"
+  if n &&& 1 == 0 then (decodeHexBytesLoop s 0 (ByteArray.emptyWithCapacity (n >>> 1))).elim (.error "invalid hex byte string") .ok else .error "invalid hex byte string"
 
 end Proto
 end Qed

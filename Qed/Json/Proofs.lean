@@ -15,8 +15,7 @@ private theorem parseContainer_depth {α : Type} {close : Char} {empty : Json} {
 
 private theorem parseSep_depth {α : Type} {P : α → Prop} {close : Char} {err : String} {step : List Char → Except String (α × List Char)} {rec : List Char → Except String (List α × List Char)} {cs : List Char} {xs : List α} {r : List Char}
     (hs : ∀ cs v r', step cs = .ok (v, r') → P v) (hr : ∀ cs ys r', rec cs = .ok (ys, r') → ∀ y ∈ ys, P y) (h : parseSep close err step rec cs = .ok (xs, r)) : ∀ x ∈ xs, P x := by
-  obtain ⟨⟨v, r1⟩, hv, h⟩ := bind_ok h; dsimp only at h
-  cases hws : skipWs r1 with | nil => rw [hws] at h; cases h | cons c r' =>
+  obtain ⟨⟨v, r1⟩, hv, h⟩ := bind_ok h; dsimp only at h; cases hws : skipWs r1 with | nil => rw [hws] at h; cases h | cons c r' =>
     rw [hws] at h; dsimp only at h; split at h
     · obtain ⟨⟨vs, _⟩, hvs, heq⟩ := map_ok h; cases heq; exact fun x hm => (List.mem_cons.1 hm).elim (· ▸ hs _ _ _ hv) (hr _ _ _ hvs x)
     · split at h <;> cases h; exact fun x hm => List.mem_singleton.1 hm ▸ hs _ _ _ hv
@@ -56,7 +55,7 @@ private theorem natDigits_spec (n : Nat) :
       fun c hc => (List.mem_append.1 hc).elim (fun h => if h10 : n < 10 then by rw [ite_eq_left h10] at h; cases h else (ih (n / 10) (by omega)).2.1 c (by rw [ite_eq_right h10] at h; exact h)) (fun h => List.mem_singleton.1 h ▸ hd.2), ?_⟩
     rw [List.foldl_append]; by_cases h : n < 10
     · simp only [ite_eq_left h, List.foldl_nil, List.foldl_cons, hd.1]; omega
-    · simp only [ite_eq_right h, List.foldl_cons, List.foldl_nil, (ih (n / 10) (by omega)).2.2, hd.1]; omega
+    · simp only [ite_eq_right h, List.foldl_nil, List.foldl_cons, hd.1]; rw [(ih (n / 10) (by omega)).2.2]; omega
 
 private theorem takeDigits_stop {cs : List Char} (h : numDelim cs = true) : takeDigits cs = ([], cs) := by
   cases cs with | nil => rfl | cons c t => simp only [numDelim, Bool.not_eq_true', Bool.or_eq_false_iff] at h; simp only [takeDigits, h.1.1.1, Bool.false_eq_true, ↓reduceIte]

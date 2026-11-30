@@ -149,13 +149,8 @@ def decodeHexList : List Char → Option (List UInt8)
 def encodeHex (b : ByteArray) : String := String.ofList (encodeHexList (bytesToList b))
 def decodeHex (s : String) : Except String ByteArray := (decodeHexList s.toList).elim (.error "invalid hex byte string") (.ok ∘ bytesOfList)
 
-@[inline] def hexByteLower (n : UInt8) : UInt8 := let k := n.toNat; if k < 10 then UInt8.ofNat (48 + k) else UInt8.ofNat (87 + k)
-@[inline] def unhexByteVal (b : UInt8) : UInt8 :=
-  let k := b.toNat
-  if 48 ≤ k && k ≤ 57 then UInt8.ofNat (k - 48)
-  else if 97 ≤ k && k ≤ 102 then UInt8.ofNat (k - 87)
-  else if 65 ≤ k && k ≤ 70 then UInt8.ofNat (k - 55)
-  else 255
+abbrev hexByteLower : UInt8 → UInt8 := Qed.hexByteLower
+abbrev unhexByteVal : UInt8 → UInt8 := Qed.unhexByteVal
 
 def encodeHexBytesLoop (b : @& ByteArray) (i : Nat) (acc : ByteArray) : ByteArray :=
   if h : i < b.size then
@@ -165,9 +160,12 @@ def encodeHexBytesLoop (b : @& ByteArray) (i : Nat) (acc : ByteArray) : ByteArra
 termination_by b.size - i
 decreasing_by exact Nat.sub_succ_lt_self b.size i h
 
-private theorem hexByteLower_utf8 : ∀ n : UInt8,
+private theorem hexByteLower_utf8 (n : UInt8) :
     String.utf8EncodeChar (hexDigitLower (n.toNat / 16)) = [hexByteLower (n >>> 4)] ∧
-    String.utf8EncodeChar (hexDigitLower (n.toNat % 16)) = [hexByteLower (n &&& 15)] := by decide
+    String.utf8EncodeChar (hexDigitLower (n.toNat % 16)) = [hexByteLower (n &&& 15)] := by
+  have := n.toNat_lt
+  exact ⟨by rw [hexByteLower_utf8_digit (n.toNat / 16) (by omega), ← u8_shr_toNat n 4 16, UInt8.ofNat_toNat],
+         by rw [hexByteLower_utf8_digit (n.toNat % 16) (by omega), ← u8_and_mask_toNat n 15 16 4, UInt8.ofNat_toNat]⟩
 
 theorem encodeHexBytesLoop_data (b : ByteArray) (i : Nat) (acc : ByteArray) :
     (encodeHexBytesLoop b i acc).data.toList = acc.data.toList ++ (encodeHexList (b.data.toList.drop i)).flatMap String.utf8EncodeChar := by

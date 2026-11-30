@@ -14,23 +14,19 @@ def escapeHtml (s : String) : String := let cs := s.toList; if !cs.any isHtmlSpe
 
 @[inline] private def isHtmlSpecialByte (b : UInt8) : Bool := b <= 62 && (b == 38 || b == 60 || b == 62 || b == 34 || b == 39)
 
-private def escapeHtmlSliceLoop (s : String) (sz : Nat) (hsz : sz = s.utf8ByteSize) (segStart i : Nat) (acc : String) : String :=
-  if h : i < sz then
-    let b := strByteAt s i (hsz ▸ h)
-    if isHtmlSpecialByte b then
-      let acc1 := if segStart < i then acc ++ String.Pos.Raw.extract s ⟨segStart⟩ ⟨i⟩ else acc
-      let ent := if b == 38 then "&amp;" else if b == 60 then "&lt;" else if b == 62 then "&gt;" else if b == 34 then "&quot;" else "&#39;"
-      escapeHtmlSliceLoop s sz hsz (i + 1) (i + 1) (acc1 ++ ent)
-    else escapeHtmlSliceLoop s sz hsz segStart (i + 1) acc
-  else if segStart == 0 then acc ++ s
-  else if segStart < sz then acc ++ String.Pos.Raw.extract s ⟨segStart⟩ ⟨sz⟩
-  else acc
-termination_by sz - i
-decreasing_by all_goals exact Nat.sub_succ_lt_self sz i h
+private def escapeHtmlLoop (s : @& String) (pos : Nat) (acc : String) : String :=
+  let hit := scanByteUntil s isHtmlSpecialByte pos
+  if h : hit < s.utf8ByteSize then
+    let acc1 := if pos < hit then acc ++ String.Pos.Raw.extract s ⟨pos⟩ ⟨hit⟩ else acc
+    let b := s.getUTF8Byte ⟨hit⟩ h
+    let ent := if b == 38 then "&amp;" else if b == 60 then "&lt;" else if b == 62 then "&gt;" else if b == 34 then "&quot;" else "&#39;"
+    escapeHtmlLoop s (hit + 1) (acc1 ++ ent)
+  else if pos == 0 then acc ++ s
+  else if pos < hit then acc ++ String.Pos.Raw.extract s ⟨pos⟩ ⟨hit⟩ else acc
+termination_by s.utf8ByteSize - pos
+decreasing_by have := scanByteUntil_ge s isHtmlSpecialByte pos; omega
 
-def escapeHtmlAcc (acc s : String) : String :=
-  if s.utf8ByteSize == 0 then acc else escapeHtmlSliceLoop s s.utf8ByteSize rfl 0 0 acc
-
+def escapeHtmlAcc (acc s : String) : String := if s.utf8ByteSize == 0 then acc else escapeHtmlLoop s 0 acc
 def escapeHtmlFast (s : String) : String := escapeHtmlAcc "" s
 
 private theorem push_eq_append_r (a : String) (c : Char) : a.push c = a ++ String.singleton c := by ext; simp
@@ -43,11 +39,19 @@ private theorem foldl_escapeHtmlStep_append : ∀ (cs : List Char) (a b : String
   | [], _, _ => rfl
   | c :: cs, a, b => by simp only [List.foldl_cons, escapeHtmlStep_append]; exact foldl_escapeHtmlStep_append cs a (escapeHtmlStep b c)
 
-private theorem isHtmlSpecialByte_hi (b : UInt8) (h : b.toNat ≥ 128) : isHtmlSpecialByte b = false :=
-  (by decide : ∀ x : BitVec 8, x.toNat ≥ 128 → isHtmlSpecialByte ⟨x⟩ = false) b.toBitVec h
+private theorem isHtmlSpecialByte_hi (b : UInt8) (h : b.toNat ≥ 128) : isHtmlSpecialByte b = false := by
+  simp only [isHtmlSpecialByte, Bool.and_eq_false_iff, decide_eq_false_iff_not]; exact .inl (show ¬ b.toNat ≤ 62 by omega)
 
 private theorem isHtmlSpecialByte_lo (c : Char) (hc : c.toNat ≤ 127) : isHtmlSpecialByte (UInt8.ofNat c.toNat) = isHtmlSpecial c := by
-  simpa [Char.ofNat_toNat] using (by decide : ∀ n : Fin 128, isHtmlSpecialByte (UInt8.ofNat n.val) = isHtmlSpecial (Char.ofNat n.val)) ⟨c.toNat, by omega⟩
+  have heq (t : Char) (ht : t.toNat ≤ 127 := by decide) := asciiByte_beq_char c hc t ht
+  have hmod := u8_ofNat_toNat_le_127 hc
+  simp only [isHtmlSpecialByte, isHtmlSpecial, isMarkupOrQuote,
+    show (38 : UInt8) = UInt8.ofNat '&'.toNat from rfl, show (60 : UInt8) = UInt8.ofNat '<'.toNat from rfl, show (62 : UInt8) = UInt8.ofNat '>'.toNat from rfl,
+    show (34 : UInt8) = UInt8.ofNat '"'.toNat from rfl, show (39 : UInt8) = UInt8.ofNat '\''.toNat from rfl, heq '&', heq '<', heq '>', heq '"', heq '\'']
+  by_cases hle : c.toNat ≤ 62
+  · rw [show decide (UInt8.ofNat c.toNat ≤ UInt8.ofNat '>'.toNat) = true from decide_eq_true (show (UInt8.ofNat c.toNat).toNat ≤ 62 by omega), Bool.true_and]; simp only [Bool.or_assoc]
+  · have hne (t : Char) (ht : t.toNat ≤ 62 := by decide) : (c == t) = false := beq_eq_false_iff_ne.2 fun h => by subst h; omega
+    rw [show decide (UInt8.ofNat c.toNat ≤ UInt8.ofNat '>'.toNat) = false from decide_eq_false (show ¬ (UInt8.ofNat c.toNat).toNat ≤ 62 by omega), Bool.false_and, hne '&', hne '<', hne '>', hne '"', hne '\'']; rfl
 
 private theorem isHtmlSpecial_hi (c : Char) (hgt : c.toNat > 127) : isHtmlSpecial c = false := by
   simp only [isHtmlSpecial, isMarkupOrQuote, Bool.or_eq_false_iff, beq_eq_false_iff_ne]
@@ -57,117 +61,44 @@ private theorem escapeHtmlStep_clean (acc : String) (c : Char) (h : isHtmlSpecia
   simp only [isHtmlSpecial, isMarkupOrQuote, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at h
   unfold escapeHtmlStep; split <;> first | rfl | exact absurd rfl h.1 | exact absurd rfl h.2.1.1.1 | exact absurd rfl h.2.1.1.2 | exact absurd rfl h.2.1.2 | exact absurd rfl h.2.2
 
-private theorem foldl_escapeHtmlStep_clean : ∀ (cs : List Char) (acc : String), (∀ c ∈ cs, isHtmlSpecial c = false) →
-    cs.foldl escapeHtmlStep acc = acc ++ String.ofList cs
-  | [], acc, _ => by simp
-  | c :: cs, acc, h => by
-      simp only [List.foldl_cons, escapeHtmlStep_clean acc c (h c List.mem_cons_self)]
-      rw [foldl_escapeHtmlStep_clean cs (acc.push c) (fun x hx => h x (List.mem_cons_of_mem _ hx)), push_eq_append_r, String.append_assoc]
-      congr 1; ext; simp
+private theorem foldl_escapeHtmlStep_clean : ∀ (cs : List Char) (acc : String), (∀ c ∈ cs, isHtmlSpecial c = false) → cs.foldl escapeHtmlStep acc = acc ++ String.ofList cs
+  | [], acc, _ => String.append_empty.symm
+  | c :: cs, acc, h => by simp only [List.foldl_cons, escapeHtmlStep_clean acc c (h c List.mem_cons_self), foldl_escapeHtmlStep_clean cs (acc.push c) (fun x hx => h x (List.mem_cons_of_mem _ hx)), str_push_ofList]
 
-private theorem escapeHtmlSliceLoop_skip (s : String) (segStart i : Nat) (acc : String) :
-    ∀ (k : Nat) (hle : i + k ≤ s.utf8ByteSize), (∀ j (hj : j < k), isHtmlSpecialByte (strByteAt s (i + j) (by omega)) = false) →
-      escapeHtmlSliceLoop s s.utf8ByteSize rfl segStart i acc = escapeHtmlSliceLoop s s.utf8ByteSize rfl segStart (i + k) acc
-  | 0, _, _ => rfl
-  | k + 1, hle, hne => by
-      have hi : i < s.utf8ByteSize := by omega
-      have h0 : isHtmlSpecialByte (strByteAt s i hi) = false := hne 0 (Nat.zero_lt_succ k)
-      conv => lhs; unfold escapeHtmlSliceLoop
-      rw [dite_eq_left hi]; dsimp only; rw [h0]; simp only [Bool.false_eq_true, ↓reduceIte]
-      have hrec := escapeHtmlSliceLoop_skip s segStart (i + 1) acc k (by omega) fun j hj => by
-        have hstep := hne (j + 1) (Nat.succ_lt_succ hj)
-        have heq : i + 1 + j = i + (j + 1) := by omega
-        simpa only [heq] using hstep
-      simpa only [show i + 1 + k = i + (k + 1) by omega] using hrec
-
-private theorem escapeHtmlStep_special_byte (acc : String) (c : Char) (hc : c.toNat ≤ 127) (hsp : isHtmlSpecial c = true) :
+private theorem escapeHtmlStep_special_byte (acc : String) (c : Char) (hsp : isHtmlSpecial c = true) :
     let b := UInt8.ofNat c.toNat
     acc ++ (if b == 38 then "&amp;" else if b == 60 then "&lt;" else if b == 62 then "&gt;" else if b == 34 then "&quot;" else "&#39;") = escapeHtmlStep acc c := by
-  simp only [isHtmlSpecial, isMarkupOrQuote, Bool.or_eq_true, beq_iff_eq] at hsp
-  rcases hsp with rfl | (((rfl | rfl) | rfl) | rfl) <;> rfl
+  simp only [isHtmlSpecial, isMarkupOrQuote, Bool.or_eq_true, beq_iff_eq] at hsp; rcases hsp with rfl | (((rfl | rfl) | rfl) | rfl) <;> rfl
 
-private theorem escapeHtmlSliceLoop_eq (s : String) :
-    ∀ (rem pre cur : List Char) (acc : String),
-      s.toList = pre ++ cur ++ rem → (∀ c ∈ cur, isHtmlSpecial c = false) →
-      escapeHtmlSliceLoop s s.utf8ByteSize rfl (utf8Len pre) (utf8Len pre + utf8Len cur) acc =
-        (cur ++ rem).foldl escapeHtmlStep acc
-  | [], pre, cur, acc, hsl, hclean => by
-      have hsz : utf8Len pre + utf8Len cur = s.utf8ByteSize := by rw [← utf8Len_toList, hsl, List.append_nil, utf8Len_append]
-      unfold escapeHtmlSliceLoop; rw [dite_eq_right (by omega), List.append_nil, foldl_escapeHtmlStep_clean cur acc hclean]
-      by_cases h0 : (utf8Len pre == 0) = true
-      · rw [ite_eq_left h0]
-        have hpreNil : pre = [] := by
-          have hp0 : utf8Len pre = 0 := beq_iff_eq.1 h0
-          cases pre with | nil => rfl | cons c _ => simp only [utf8Len_cons] at hp0; have := Char.utf8Size_pos c; omega
-        subst hpreNil; simp only [List.nil_append, List.append_nil] at hsl; rw [← hsl, String.ofList_toList]
-      · rw [ite_eq_right h0]
-        by_cases hlt : utf8Len pre < s.utf8ByteSize
-        · rw [ite_eq_left hlt, ← hsz, extract_slice_eq hsl]
-        · rw [ite_eq_right hlt]
-          have hcurNil : cur = [] := by
-            cases cur with | nil => rfl | cons c _ => simp only [utf8Len_cons] at hsz; have := Char.utf8Size_pos c; omega
-          subst hcurNil; simp
-  | c :: rem, pre, cur, acc, hsl, hclean => by
-      have hsplit : s.toList = (pre ++ cur) ++ c :: rem := by simpa only [List.append_assoc] using hsl
-      have hadv (hsp : isHtmlSpecial c = false) :
-          escapeHtmlSliceLoop s s.utf8ByteSize rfl (utf8Len pre) (utf8Len pre + utf8Len cur + c.utf8Size) acc = (cur ++ c :: rem).foldl escapeHtmlStep acc := by
-        have hcur' : utf8Len pre + utf8Len (cur ++ [c]) = utf8Len pre + utf8Len cur + c.utf8Size := by simp only [utf8Len_append, utf8Len_cons, utf8Len_nil]; omega
-        have hsl' : s.toList = pre ++ (cur ++ [c]) ++ rem := by simpa only [List.append_assoc, List.cons_append, List.nil_append] using hsl
-        have hclean' : ∀ x ∈ cur ++ [c], isHtmlSpecial x = false := fun x hx => (List.mem_append.1 hx).elim (hclean x) fun hm => by simp only [List.mem_singleton] at hm; exact hm ▸ hsp
-        rw [← hcur', escapeHtmlSliceLoop_eq s rem pre (cur ++ [c]) acc hsl' hclean']; simp only [List.append_assoc, List.cons_append, List.nil_append]
-      by_cases hc : c.toNat ≤ 127
-      · have hce := utf8EncodeChar_le_127 c hc
-        have hcsz : c.utf8Size = 1 := by rw [← char_utf8Size_eq, hce]; rfl
-        have hlt : utf8Len pre + utf8Len cur < s.utf8ByteSize := by
-          rw [← utf8Len_toList, hsl, utf8Len_append, utf8Len_append, utf8Len_cons, hcsz]; omega
-        have hb : strByteAt s (utf8Len pre + utf8Len cur) hlt = UInt8.ofNat c.toNat := by
-          simpa only [utf8Len_append, Nat.add_zero, hce, List.getElem_cons_zero] using strByteAt_of_toList hsplit 0 (by rw [hce]; exact Nat.zero_lt_succ 0)
-        conv => lhs; unfold escapeHtmlSliceLoop
-        rw [dite_eq_left hlt]; dsimp only; rw [hb, isHtmlSpecialByte_lo c hc]
-        cases hsp : isHtmlSpecial c
-        · simp only [Bool.false_eq_true, ↓reduceIte]; rw [← hcsz]; exact hadv hsp
-        · simp only [↓reduceIte]
-          have hacc1 : (if utf8Len pre < utf8Len pre + utf8Len cur then acc ++ String.Pos.Raw.extract s ⟨utf8Len pre⟩ ⟨utf8Len pre + utf8Len cur⟩ else acc) = cur.foldl escapeHtmlStep acc := by
-            rw [foldl_escapeHtmlStep_clean cur acc hclean]
-            cases cur with
-            | nil => simp
-            | cons c0 _ => rw [ite_eq_left (by simp only [utf8Len_cons]; have := Char.utf8Size_pos c0; omega), extract_slice_eq hsl]
-          rw [hacc1, escapeHtmlStep_special_byte _ c hc hsp]
-          have hpre' : utf8Len (pre ++ cur ++ [c]) = utf8Len pre + utf8Len cur + 1 := by simp only [utf8Len_append, utf8Len_cons, utf8Len_nil, hcsz]
-          have hih := escapeHtmlSliceLoop_eq s rem (pre ++ cur ++ [c]) [] (escapeHtmlStep (cur.foldl escapeHtmlStep acc) c)
-            (by simpa only [List.append_nil, List.append_assoc, List.cons_append, List.nil_append] using hsl) (fun _ h => nomatch h)
-          simp only [utf8Len_nil, Nat.add_zero, hpre', List.nil_append] at hih
-          rw [hih]; simp only [List.foldl_append, List.foldl_cons]
-      · have hgt : c.toNat > 127 := by omega
-        have hlen : utf8Len pre + utf8Len cur + c.utf8Size ≤ s.utf8ByteSize := by
-          rw [← utf8Len_toList, hsl, utf8Len_append, utf8Len_append, utf8Len_cons]; omega
-        rw [escapeHtmlSliceLoop_skip s (utf8Len pre) (utf8Len pre + utf8Len cur) acc c.utf8Size hlen fun j hj => by
-          have hj' : j < (String.utf8EncodeChar c).length := char_utf8Size_eq c ▸ hj
-          have hget' : strByteAt s (utf8Len pre + utf8Len cur + j) (by omega) = (String.utf8EncodeChar c)[j] := by simpa only [utf8Len_append] using strByteAt_of_toList hsplit j hj'
-          rw [hget']; exact isHtmlSpecialByte_hi _ (utf8EncodeChar_gt_127 c hgt _ (List.getElem_mem hj'))]
-        exact hadv (isHtmlSpecial_hi c hgt)
+private theorem escapeHtmlLoop_eq (s : String) (cs : List Char) (pos : Nat) (acc : String) (hs : SplitAt s pos cs) (h0 : pos = 0 → cs = s.toList) :
+    escapeHtmlLoop s pos acc = cs.foldl escapeHtmlStep acc := by
+  induction hlen : cs.length using Nat.strongRecOn generalizing cs pos acc with
+  | ind _ ih =>
+      have ⟨mid, rest, hEq, hmid, hscan, hsRest, hextr, hend⟩ := scanByteUntil_spec s isHtmlSpecialByte isHtmlSpecial isHtmlSpecialByte_hi isHtmlSpecialByte_lo isHtmlSpecial_hi cs pos hs
+      have hseg : (if pos < pos + utf8Len mid then acc ++ String.Pos.Raw.extract s ⟨pos⟩ ⟨pos + utf8Len mid⟩ else acc) = acc ++ String.ofList mid := by
+        cases mid with | nil => simp only [utf8Len_nil, Nat.add_zero, Nat.lt_irrefl, ↓reduceIte, String.ofList_nil, String.append_empty] | cons c _ => have := Char.utf8Size_pos c; rw [ite_eq_left (by simp only [utf8Len_cons]; omega), hextr]
+      unfold escapeHtmlLoop; rw [hscan]; dsimp only
+      rcases hend with ⟨rfl, hendEq⟩ | ⟨c, tl, hlt, rfl, hcle, hqc, hb⟩
+      · rw [dite_eq_right (by omega), hEq, List.append_nil, foldl_escapeHtmlStep_clean mid acc hmid]
+        split; · rw [show mid = s.toList by rw [← List.append_nil mid, ← hEq]; exact h0 (beq_iff_eq.1 ‹_›), String.ofList_toList]
+        exact hseg
+      · rw [dite_eq_left hlt, hseg, show s.getUTF8Byte ⟨pos + utf8Len mid⟩ hlt = UInt8.ofNat c.toNat from hb, ← foldl_escapeHtmlStep_clean mid acc hmid, escapeHtmlStep_special_byte _ c hqc,
+            ih tl.length (by rw [← hlen, hEq, List.length_append, List.length_cons]; omega) tl (pos + utf8Len mid + 1) _ (splitAt_step_ascii_one hsRest hcle) (fun _ => by omega) rfl, hEq, List.foldl_append, List.foldl_cons]
 
 private theorem escapeHtml_eq_foldl (s : String) : escapeHtml s = s.toList.foldl escapeHtmlStep "" := by
-  unfold escapeHtml; dsimp only
-  cases h : s.toList.any isHtmlSpecial
-  · simp only [Bool.not_false, ↓reduceIte]
-    rw [foldl_escapeHtmlStep_clean s.toList "" fun c hc => Bool.eq_false_iff.2 (List.any_eq_false.1 h c hc)]
-    simp
+  unfold escapeHtml; dsimp only; cases h : s.toList.any isHtmlSpecial
+  · simp only [Bool.not_false, ↓reduceIte, foldl_escapeHtmlStep_clean s.toList "" fun c hc => Bool.eq_false_iff.2 (List.any_eq_false.1 h c hc), String.empty_append, String.ofList_toList]
   · simp
 
 theorem escapeHtmlAcc_eq (acc s : String) : escapeHtmlAcc acc s = acc ++ escapeHtml s := by
   unfold escapeHtmlAcc
   by_cases h0 : (s.utf8ByteSize == 0) = true
   · rw [ite_eq_left h0]
-    have hsz0 : s.utf8ByteSize = 0 := beq_iff_eq.1 h0
-    have hnil : s.toList = [] := by
-      cases hsl : s.toList with | nil => rfl | cons c _ => have := utf8Len_toList s; rw [hsl, utf8Len_cons, hsz0] at this; have := Char.utf8Size_pos c; omega
+    have hnil : s.toList = [] := (splitAt_nil_iff (splitAt_zero s)).2 (beq_iff_eq.1 h0).symm
     have hs : s = "" := String.ext hnil
     subst hs; simp [escapeHtml]
-  · rw [ite_eq_right h0]
-    have h := escapeHtmlSliceLoop_eq s s.toList [] [] acc (by simp) (fun _ hm => nomatch hm)
-    simp only [utf8Len_nil, Nat.add_zero, List.nil_append] at h
-    rw [h, escapeHtml_eq_foldl]; simpa using foldl_escapeHtmlStep_append s.toList acc ""
+  · rw [ite_eq_right h0, escapeHtmlLoop_eq s s.toList 0 acc (splitAt_zero s) (fun _ => rfl), escapeHtml_eq_foldl]
+    simpa using foldl_escapeHtmlStep_append s.toList acc ""
 
 @[csimp] theorem escapeHtml_eq_escapeHtmlFast : @escapeHtml = @escapeHtmlFast := by funext s; simpa [escapeHtmlFast] using (escapeHtmlAcc_eq "" s).symm
 
@@ -316,6 +247,8 @@ private theorem renderAttrsWith_str_eq (hs : Array msg) (acc : String) (as : Lis
 
 @[inline] private def Attr.isKey : Attr msg → Bool | .key _ => true | _ => false
 @[inline] private def Attr.cls? : Attr msg → Option String | .cls c => some c | _ => none
+@[inline] private def stepCls {msg σ : Type} (step : σ → String → Attr msg → String × σ) (st : σ) (acc c : String) : String × σ :=
+  if c == "" then (acc, st) else step st acc (.cls c)
 
 @[specialize 1] private def renderElemAttrsWith {msg σ : Type} (step : σ → String → Attr msg → String × σ)
     (st : σ) (acc : String) : List (Attr msg) → String × σ
@@ -323,23 +256,14 @@ private theorem renderAttrsWith_str_eq (hs : Array msg) (acc : String) (as : Lis
   | a :: rest =>
       if a.isKey then renderElemAttrsWith step st acc rest
       else match rest with
-      | [] => match a.cls? with
-          | some c => if c == "" then (acc, st) else step st acc (.cls c)
-          | none => step st acc a
+      | [] => match a.cls? with | some c => stepCls step st acc c | none => step st acc a
       | [b] => match a.cls?, b.cls? with
           | some c1, some c2 =>
-              if c1 == "" then (if c2 == "" then (acc, st) else step st acc (.cls c2))
-              else if c2 == "" then step st acc (.cls c1)
-              else step st acc (.cls (c1 ++ " " ++ c2))
-          | some c, none =>
-              let (acc1, st1) := if c == "" then (acc, st) else step st acc (.cls c)
-              step st1 acc1 b
-          | none, some c =>
-              let (acc1, st1) := if c == "" then (acc, st) else step st acc (.cls c)
-              step st1 acc1 a
+              if c1 == "" then stepCls step st acc c2 else if c2 == "" then step st acc (.cls c1) else step st acc (.cls (c1 ++ " " ++ c2))
+          | some c, none => let (acc1, st1) := stepCls step st acc c; step st1 acc1 b
+          | none, some c => let (acc1, st1) := stepCls step st acc c; step st1 acc1 a
           | none, none =>
-              let skipA := match a.key?, b.key? with | some ka, some kb => ka == kb | _, _ => false
-              if skipA then step st acc b
+              if (match a.key?, b.key? with | some ka, some kb => ka == kb | _, _ => false) then step st acc b
               else let (acc1, st1) := step st acc a; step st1 acc1 b
       | _ :: _ :: _ => renderAttrsWith step st acc (normalizeAttrs (a :: rest))
 
@@ -348,60 +272,24 @@ def renderElemAttrsStrAcc (n : Nat) (acc : String) (attrs : List (Attr msg)) : S
 
 private theorem renderAttrs_append (hs : Array msg) (xs ys : List (Attr msg)) :
     renderAttrs hs (xs ++ ys) = ((renderAttrs hs xs).1 ++ (renderAttrs (renderAttrs hs xs).2 ys).1, (renderAttrs (renderAttrs hs xs).2 ys).2) := by
-  induction xs generalizing hs with
-  | nil => simp [renderAttrs]
-  | cons a xs ih => simp only [List.cons_append, renderAttrs, ih, String.append_assoc]
+  induction xs generalizing hs with | nil => simp [renderAttrs] | cons _ _ ih => simp only [List.cons_append, renderAttrs, ih, String.append_assoc]
 
 private theorem renderAttrs_key_cons (hs : Array msg) (a : Attr msg) (hk : a.isKey = true) (rest : List (Attr msg)) :
     renderAttrs hs (normalizeAttrs (a :: rest)) = renderAttrs hs (normalizeAttrs rest) := by
   cases a with
-  | key k =>
-      unfold normalizeAttrs; simp only [List.filterMap_cons, List.filter_cons, ↓reduceIte]
-      rw [renderAttrs_append, renderAttrs_append]
-      simp only [dedupAttrs, Attr.key?, renderAttrs, renderAttr, String.empty_append]
-      rfl
+  | key _ => unfold normalizeAttrs; simp only [List.filterMap_cons, List.filter_cons, ↓reduceIte, renderAttrs_append, dedupAttrs, Attr.key?, renderAttrs, renderAttr, String.empty_append]; rfl
   | _ => cases hk
 
-private theorem Attr.cls?_eq_some {a : Attr msg} {c : String} (h : a.cls? = some c) : a = .cls c := by
-  cases a <;> simp [Attr.cls?] at h; subst h; rfl
-
-private theorem Attr.cls?_eq_none {a : Attr msg} :
-    a.cls? = none →
-    (match a with | .cls c => some c | _ => none) = none ∧
-    (match a with | .cls _ => false | _ => true) = true := by
+private theorem Attr.cls?_some {a : Attr msg} {c : String} (h : a.cls? = some c) : a = .cls c := by cases a <;> simp [Attr.cls?] at h; subst h; rfl
+private theorem Attr.cls?_none {a : Attr msg} : a.cls? = none →
+    (match a with | .cls c => some c | _ => none) = none ∧ (match a with | .cls _ => false | _ => true) = true := by
   intro h; cases a with | cls _ => cases h | _ => exact ⟨rfl, rfl⟩
 
-private theorem normalizeAttrs_noncls_singleton {a : Attr msg} (h : a.cls? = none) : normalizeAttrs [a] = [a] := by
-  have ⟨h1, h2⟩ := Attr.cls?_eq_none h
-  unfold normalizeAttrs; simp only [List.filterMap_cons, List.filterMap_nil, h1, List.filter_nil, List.isEmpty_nil, ↓reduceIte, List.nil_append, List.filter_cons, h2, dedupAttrs]
-  cases a.key? <;> simp
+private theorem stepCls_str {msg : Type} (hs : Array msg) (acc c : String) :
+    stepCls (msg := msg) renderAttrStrAcc hs.size acc c = ((stepCls renderAttrAcc hs acc c).1, (stepCls renderAttrAcc hs acc c).2.size) := by
+  unfold stepCls; split <;> simp only [renderAttrStrAcc_eq]
 
-private theorem normalizeAttrs_cls_noncls (c : String) {b : Attr msg} (hb : b.cls? = none) :
-    normalizeAttrs [.cls c, b] = (if c == "" then [] else [.cls c]) ++ [b] := by
-  have ⟨h1, h2⟩ := Attr.cls?_eq_none hb
-  unfold normalizeAttrs; simp only [List.filterMap_cons, List.filterMap_nil, h1, List.filter_cons, List.filter_nil, h2, ↓reduceIte]
-  cases hce : (c == "") <;> cases hkb : b.key? <;> simp [dedupAttrs, hce, hkb, bne]
-
-private theorem normalizeAttrs_noncls_cls {a : Attr msg} (ha : a.cls? = none) (c : String) :
-    normalizeAttrs [a, .cls c] = (if c == "" then [] else [.cls c]) ++ [a] := by
-  have ⟨h1, h2⟩ := Attr.cls?_eq_none ha
-  unfold normalizeAttrs; simp only [List.filterMap_cons, List.filterMap_nil, h1, List.filter_cons, List.filter_nil, h2, ↓reduceIte]
-  cases hce : (c == "") <;> cases hka : a.key? <;> simp [dedupAttrs, hce, hka, bne]
-
-private theorem normalizeAttrs_noncls_pair {a b : Attr msg} (ha : a.cls? = none) (hb : b.cls? = none) :
-    normalizeAttrs [a, b] = if (match a.key?, b.key? with | some ka, some kb => ka == kb | _, _ => false) then [b] else [a, b] := by
-  have ⟨h1a, h2a⟩ := Attr.cls?_eq_none ha; have ⟨h1b, h2b⟩ := Attr.cls?_eq_none hb
-  unfold normalizeAttrs; simp only [List.filterMap_cons, List.filterMap_nil, h1a, h1b, List.filter_cons, List.filter_nil, h2a, h2b, List.isEmpty_nil, ↓reduceIte, List.nil_append]
-  cases hka : a.key? with
-  | none => cases hkb : b.key? <;> simp [dedupAttrs, hka, hkb]
-  | some ka =>
-      cases hkb : b.key? with
-      | none => simp [dedupAttrs, hka, hkb]
-      | some kb =>
-          simp only [dedupAttrs, hka, hkb, List.any_cons, List.any_nil, Bool.or_false, Option.some_beq_some, Bool.false_eq_true, ↓reduceIte]
-          by_cases h : ka = kb
-          · subst h; simp
-          · simp [h, Ne.symm h]
+private theorem dedupAttrs_singleton (a : Attr msg) : dedupAttrs [a] = [a] := by unfold dedupAttrs; cases a.key? <;> rfl
 
 private theorem renderElemAttrsAcc_eq (hs : Array msg) (acc : String) (attrs : List (Attr msg)) :
     renderElemAttrsAcc hs acc attrs = (acc ++ (renderAttrs hs (normalizeAttrs attrs)).1, (renderAttrs hs (normalizeAttrs attrs)).2) := by
@@ -412,39 +300,30 @@ private theorem renderElemAttrsAcc_eq (hs : Array msg) (acc : String) (attrs : L
       cases hk : a.isKey
       · simp only [Bool.false_eq_true, ↓reduceIte]
         cases rest with
-        | nil =>
-            cases hca : a.cls? with
-            | some c =>
-                obtain rfl := Attr.cls?_eq_some hca
-                unfold normalizeAttrs; simp only [List.filterMap_cons, List.filterMap_nil, List.filter_cons, List.filter_nil]
-                cases hce : (c == "") <;> simp [hce, bne, renderAttrAcc_eq, renderAttrs, dedupAttrs]
-            | none =>
-                rw [normalizeAttrs_noncls_singleton hca]; simp [renderAttrAcc_eq, renderAttrs]
-        | cons b rest2 =>
-            cases rest2 with
+        | nil => cases hca : a.cls? with
+            | some c => obtain rfl := Attr.cls?_some hca; unfold normalizeAttrs stepCls
+                        cases hce : (c == "") <;> simp [hce, bne, renderAttrAcc_eq, renderAttrs, dedupAttrs]
+            | none => have ⟨h1, h2⟩ := Attr.cls?_none hca; unfold normalizeAttrs
+                      simp [h1, h2, dedupAttrs_singleton, renderAttrAcc_eq, renderAttrs]
+        | cons b rest2 => cases rest2 with
             | cons _ _ => exact renderAttrsAcc_eq hs acc (normalizeAttrs _)
-            | nil =>
-                cases hca : a.cls? with
-                | some c1 =>
-                    cases hcb : b.cls? with
-                    | some c2 =>
-                        simp only [hcb]; obtain rfl := Attr.cls?_eq_some hca; obtain rfl := Attr.cls?_eq_some hcb
-                        unfold normalizeAttrs; simp only [List.filterMap_cons, List.filterMap_nil, List.filter_cons, List.filter_nil]
-                        cases h1 : (c1 == "") <;> cases h2 : (c2 == "") <;> simp [h1, h2, bne, renderAttrAcc_eq, renderAttrs, dedupAttrs]
-                    | none =>
-                        simp only [hcb]; obtain rfl := Attr.cls?_eq_some hca
-                        rw [normalizeAttrs_cls_noncls c1 hcb]
-                        cases (c1 == "") <;> simp [renderAttrAcc_eq, renderAttrs, String.append_assoc]
-                | none =>
-                    cases hcb : b.cls? with
-                    | some c2 =>
-                        simp only [hcb]; obtain rfl := Attr.cls?_eq_some hcb
-                        rw [normalizeAttrs_noncls_cls hca c2]
-                        cases (c2 == "") <;> simp [renderAttrAcc_eq, renderAttrs, String.append_assoc]
-                    | none =>
-                        simp only [hcb]; rw [normalizeAttrs_noncls_pair hca hcb]
-                        cases (match a.key?, b.key? with | some ka, some kb => ka == kb | _, _ => false) <;>
-                          simp [renderAttrAcc_eq, renderAttrs, String.append_assoc]
+            | nil => cases hca : a.cls? with
+                | some c1 => cases hcb : b.cls? with
+                    | some c2 => simp only [hcb]; obtain rfl := Attr.cls?_some hca; obtain rfl := Attr.cls?_some hcb
+                                 unfold normalizeAttrs stepCls; cases h1 : (c1 == "") <;> cases h2 : (c2 == "") <;> simp [h1, h2, bne, renderAttrAcc_eq, renderAttrs, dedupAttrs]
+                    | none => simp only [hcb]; obtain rfl := Attr.cls?_some hca; have ⟨h1, h2⟩ := Attr.cls?_none hcb
+                              unfold normalizeAttrs stepCls; cases hce : (c1 == "") <;> simp [h1, h2, hce, bne, dedupAttrs_singleton, renderAttrAcc_eq, renderAttrs, String.append_assoc]
+                | none => cases hcb : b.cls? with
+                    | some c2 => simp only [hcb]; obtain rfl := Attr.cls?_some hcb; have ⟨h1, h2⟩ := Attr.cls?_none hca
+                                 unfold normalizeAttrs stepCls; cases hce : (c2 == "") <;> simp [h1, h2, hce, bne, dedupAttrs_singleton, renderAttrAcc_eq, renderAttrs, String.append_assoc]
+                    | none => simp only [hcb]; have ⟨h1a, h2a⟩ := Attr.cls?_none hca; have ⟨h1b, h2b⟩ := Attr.cls?_none hcb; unfold normalizeAttrs
+                              cases hka : a.key? <;> cases hkb : b.key?
+                              · simp [h1a, h2a, h1b, h2b, dedupAttrs, hka, hkb, renderAttrAcc_eq, renderAttrs, String.append_assoc]
+                              · simp [h1a, h2a, h1b, h2b, dedupAttrs, hka, hkb, renderAttrAcc_eq, renderAttrs, String.append_assoc]
+                              · simp [h1a, h2a, h1b, h2b, dedupAttrs, hka, hkb, renderAttrAcc_eq, renderAttrs, String.append_assoc]
+                              · rename_i ka kb; by_cases heq : ka = kb
+                                · subst heq; simp [h1a, h2a, h1b, h2b, dedupAttrs, hka, hkb, renderAttrAcc_eq, renderAttrs]
+                                · simp [h1a, h2a, h1b, h2b, dedupAttrs, hka, hkb, heq, Ne.symm heq, renderAttrAcc_eq, renderAttrs, String.append_assoc]
       · simp only [↓reduceIte, renderAttrs_key_cons hs a hk rest]; exact ih hs acc
 
 private theorem renderElemAttrsWith_str_eq (hs : Array msg) (acc : String) (attrs : List (Attr msg)) :
@@ -453,21 +332,17 @@ private theorem renderElemAttrsWith_str_eq (hs : Array msg) (acc : String) (attr
   induction attrs generalizing hs acc with
   | nil => rfl
   | cons a rest ih =>
-      unfold renderElemAttrsWith
-      cases a.isKey
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        cases rest with
-        | nil => cases a.cls? with
-            | some c => cases hce : (c == "") <;> simp only [hce, ↓reduceIte, Bool.false_eq_true, renderAttrStrAcc_eq]
-            | none => exact renderAttrStrAcc_eq hs acc a
+      unfold renderElemAttrsWith; cases a.isKey
+      · simp only [Bool.false_eq_true, ↓reduceIte]; cases rest with
+        | nil => cases a.cls? with | some c => exact stepCls_str hs acc c | none => exact renderAttrStrAcc_eq hs acc a
         | cons b rest2 => cases rest2 with
             | cons _ _ => exact renderAttrsWith_str_eq hs acc (normalizeAttrs _)
             | nil => cases a.cls? with
                 | some c1 => cases hcb : b.cls? with
-                    | some c2 => simp only [hcb]; cases (c1 == "") <;> cases (c2 == "") <;> simp only [↓reduceIte, Bool.false_eq_true, renderAttrStrAcc_eq]
-                    | none => simp only [hcb]; cases (c1 == "") <;> simp only [Bool.false_eq_true, ↓reduceIte, renderAttrStrAcc_eq]
+                    | some c2 => simp only [hcb]; split; exact stepCls_str ..; split <;> exact renderAttrStrAcc_eq ..
+                    | none => simp only [hcb, stepCls_str, renderAttrStrAcc_eq]
                 | none => cases hcb : b.cls? with
-                    | some c2 => simp only [hcb]; cases (c2 == "") <;> simp only [Bool.false_eq_true, ↓reduceIte, renderAttrStrAcc_eq]
+                    | some c2 => simp only [hcb, stepCls_str, renderAttrStrAcc_eq]
                     | none => simp only [hcb]; cases (match a.key?, b.key? with | some ka, some kb => ka == kb | _, _ => false) <;> simp only [Bool.false_eq_true, ↓reduceIte, renderAttrStrAcc_eq]
       · simp only [↓reduceIte]; exact ih hs acc
 

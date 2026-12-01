@@ -37,7 +37,7 @@ private def ParsedSrvContracts.allStx (cs : ParsedSrvContracts) : Array Lean.Syn
 
 private structure SrvExCtx where
   (c : SrvElabCtx) (isService : Bool) (serviceMethods : Array ServiceMethodInfo)
-  (rpcWireMap : Std.HashMap String (Lean.Term × Lean.Term)) (jobMap : Std.HashMap String (Bool × Nat)) (stateTy : Lean.Term) (exNm : Lean.Name)
+  (rpcWireMap : Std.HashMap String (Lean.Term × Lean.Term × Option Lean.Ident)) (jobMap : Std.HashMap String (Bool × Nat)) (stateTy : Lean.Term) (exNm : Lean.Name)
 
 section ServerFullElab
 open Lean Elab Command
@@ -416,22 +416,20 @@ private def isUnitRet (rt : LoweredQedType) : Bool := (rt.mods.filter (· != .fa
 @[noinline] private def elabOneServerJob (existingMethods : Array ServerMethodInfo) (errTyTerm : Term)
     (acc : Array String × Std.HashMap String (Bool × Nat) × Array Term × Array Term) (jc : Syntax) :
     SrvElabM (Option (Array String × Std.HashMap String (Bool × Nat) × Array Term × Array Term)) := do
-  let (jobNames, jobMap, rtJobs, vJobs) := acc; let c ← read; let jobIdent : Ident := ⟨jc.getArg 3⟩; let jobStr := jobIdent.getId.toString
+  let (jobNames, jobMap, rtJobs, vJobs) := acc; let c ← read; let durStx := jc.getArg 1; let jobIdent : Ident := ⟨jc.getArg 2⟩; let jobStr := jobIdent.getId.toString
   if existingMethods.any (·.name == jobStr) || jobNames.contains jobStr then srvErrAt jobIdent s!"duplicate job or method name `{jobStr}` in `server {c.srvName}`"
-  let (n, unitStr) := ((⟨jc.getArg 1⟩ : TSyntax `num).getNat, (jc.getArg 2).getId.eraseMacroScopes.toString)
-  let some unit := #[("ms", DurationUnit.ms), ("s", .s), ("m", .m), ("h", .h)].findSome? fun (k, u) => if k == unitStr then some u else none
-    | srvErrAt (jc.getArg 2) s!"unknown duration unit `{unitStr}` in `every {n}{unitStr} {jobStr}`; supported units are `ms`, `s`, `m`, `h`"
-  let intervalMs := durationToMs n unit
-  if intervalMs == 0 then srvErrAt (jc.getArg 1) s!"background job `{jobStr}` interval must be positive (got `{n}{unitStr}`)"
-  let returnsBool ← if (jc.getArg 4).getNumArgs == 2 then do
-      let rt ← liftSrvMacro (lowerSrvType ((jc.getArg 4).getArg 1) true s!"return type of job `{jobStr}`")
-      unless (rt.mods.filter (· != .fallible)).isEmpty && (rt.baseName == `Bool || rt.baseName == `Unit) do srvErrAt ((jc.getArg 4).getArg 1) s!"`every` job `{jobStr}` return type must be `Bool` (or omitted for `Unit`)"
+  let (n, unitStr, intervalMs) ← match parseDurationLitMs? durStx with
+    | .ok r => pure r | .error e => srvErrAt durStx s!"{e} in `every ... {jobStr}`"
+  if intervalMs == 0 then srvErrAt durStx s!"background job `{jobStr}` interval must be positive (got `{n}{unitStr}`)"
+  let returnsBool ← if (jc.getArg 3).getNumArgs == 2 then do
+      let rt ← liftSrvMacro (lowerSrvType ((jc.getArg 3).getArg 1) true s!"return type of job `{jobStr}`")
+      unless (rt.mods.filter (· != .fallible)).isEmpty && (rt.baseName == `Bool || rt.baseName == `Unit) do srvErrAt ((jc.getArg 3).getArg 1) s!"`every` job `{jobStr}` return type must be `Bool` (or omitted for `Unit`)"
       pure (rt.baseName == `Bool)
     else pure false
-  let contracts ← liftM <| collectSrvContracts s!"job `{jobStr}`" #[] (jc.getArg 6).getArgs {}
+  let contracts ← liftM <| collectSrvContracts s!"job `{jobStr}`" #[] (jc.getArg 5).getArgs {}
   unless contracts.requires.isEmpty do srvErrAt jobIdent s!"`requires` is not supported on background job `{jobStr}`"
   unless contracts.blinds.isEmpty do srvErrAt jobIdent s!"`blindTo` is not supported on background job `{jobStr}`"
-  let (rawBodyStmts, payloadTerm) := (suiteStmts (jc.getArg 7), (mkCIdent (if returnsBool then ``Bool else ``Unit) : Term))
+  let (rawBodyStmts, payloadTerm) := (suiteStmts (jc.getArg 6), (mkCIdent (if returnsBool then ``Bool else ``Unit) : Term))
   let some ensRes? ← elabEnsuresAbbrev jobIdent s!"job `{jobStr}`" `result #[] #[] #[] payloadTerm contracts.topEnsures | return none
   let isAsyncJob ← if !c.hasState || blockHasAtomic rawBodyStmts then pure true else blockHasMonadicEffectM rawBodyStmts
   let (hJobPrinId, hJobPrinTy) := (mkIdent `_hJobPrincipal, ← runSrvPQ do `(($(c.ctxId)).principal = $(← mkAppC ``Qed.Server.Principal.system #[Syntax.mkStrLit s!"{c.srvName}.{jobStr}"])))
@@ -599,7 +597,7 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
   return some ((← runSrvPQ (wrapWithEnvDeclsPure usedEnvs hRes.runExpr)).1, hRes.hasAsyncIo, hRes.hasCookieOp)
 
 @[noinline] private def elabServerFnClause (existingMethods : Array ServerMethodInfo) (rawFc : Syntax) (beforeInfo? : Option (Term × Bool × Bool) := none) :
-    SrvElabM (Option (ServerMethodInfo × (Term × Term) × TSyntax ``Lean.Parser.Term.matchAltExpr)) := do
+    SrvElabM (Option (ServerMethodInfo × (Term × Term × Option Ident) × TSyntax ``Lean.Parser.Term.matchAltExpr)) := do
   let ((doc?, fc), c) := (unwrapDocClause rawFc, ← read); let (declaredReadOnly, fnIdent) := ((fc.getArg 0).getNumArgs == 1, (⟨fc.getArg 2⟩ : Ident))
   let fnStr := fnIdent.getId.toString
   if existingMethods.any (·.name == fnStr) || c.helpers.any (·.name == fnStr) then srvErrAt fnIdent s!"duplicate function `{fnStr}` in `server {c.srvName}`"
@@ -632,7 +630,7 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
     hasClientReq := reqs.clientReqId?.isSome, requiresAuth := reqs.requiresAuth, hasCookieOp := hRes.hasCookieOp || beforeInfo?.any (·.2.2),
     clientReqConst := reqs.clientReqConst?, clientReqLabel := reqs.clientReqLabel, hasEnsures := ensSpec?.isSome, ensPredConst := ensRes?.map (·.2.1),
     domainErrTags := domainTagIdents.map (·.getId.toString), rawRpcConst := c.fullSrvName ++ Name.mkSimple s!"_rpc_{fnStr}",
-    outcomeConst := c.fullSrvName ++ fnIdent.getId.appendAfter "_Outcome", paramTypeConsts }, (reqTupleTy, wireRespTy), arm)
+    outcomeConst := c.fullSrvName ++ fnIdent.getId.appendAfter "_Outcome", paramTypeConsts }, (reqTupleTy, wireRespTy, errTypeId?), arm)
 
 @[noinline] private def elabServerHttpRouteClause (routeIdx : Nat) (existingRoutes : Array (String × String × Bool)) (hc : Syntax) (beforeInfo? : Option (Term × Bool × Bool) := none) :
     SrvElabM (Option ((String × String × Bool) × TSyntax ``Lean.Parser.Term.matchAltExpr × Bool × Bool × Bool)) := do
@@ -687,7 +685,16 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
 private def termMentionsRoot (v : String) (t : Term) : Bool :=
   stxAny (fun s => s.isIdent && match s.getId.eraseMacroScopes.components with | root :: _ => root.toString == v | [] => false) t.raw
 
-private inductive SrvExCheck where | ok (rk : Nat) (val? : Option Term) | err (code? : Option (TSyntax `num)) | status (val : Term) | prop (p : Term)
+private inductive SrvExResKind where
+  | apiFallible | httpRoute | pureVal | domainRpc (errTy : Ident)
+private inductive SrvExCheck where
+  | ok (rk : SrvExResKind) (val? : Option Term)
+  | errAny (rk : SrvExResKind)
+  | errCode (code : TSyntax `num)
+  | errTag (errTy : Ident) (tag : Ident) (msg? : Option Term)
+  | errMsg (rk : SrvExResKind) (msg : Term)
+  | status (val : Term)
+  | prop (p : Term)
 private inductive SrvExStep where
   | withEq (kw : Name) (val : Term) | withStrEq (kw : Name) (key : String) (val : Term)
   | withHttp (isOk : Bool) (method url : String) (code : TSyntax `num) (payload? : Option Term)
@@ -698,22 +705,52 @@ private inductive SrvExStep where
   | callJob (jobsId : Ident) (idx : Nat) (returnsBool : Bool)
   | reqHttp (dispId : Ident) (methodStr pathStr : String) | check (chk : SrvExCheck)
 
-@[noinline] private def parseOneSrvExStep (ctx : SrvExCtx) (acc : Array SrvExStep × Nat) (it : Syntax) : CommandElabM (Array SrvExStep × Nat) := do
-  let (steps, rk) := acc; let c := ctx.c; let push (s : SrvExStep) (nk : Nat := rk) := pure (steps.push s, nk)
-  let optVal (n : Nat) := if (it.getArg n).getNumArgs == 1 then some <$> lowerSrvExVal ((it.getArg n).getArg 0) else pure none
+@[noinline] private def parseSrvExOutcome (ctx : SrvExCtx) (rk : SrvExResKind) (out : Syntax) : CommandElabM SrvExCheck := do
+  let forbidPure : CommandElabM Unit := do
+    if rk matches .pureVal then errAt out s!"`expect error` cannot be used after a pure (non-fallible) call in `example {ctx.exNm}`"
+  match out.getKind with
+  | `Qed.Server.srvExOutcomeOk =>
+      let val? ← if (out.getArg 1).getNumArgs == 3 then some <$> lowerSrvExVal ((out.getArg 1).getArg 1) else pure none
+      return .ok rk val?
+  | `Qed.Server.srvExOutcomeErrAny => forbidPure; return .errAny rk
+  | `Qed.Server.srvExOutcomeErrNum => forbidPure; return .errCode ⟨out.getArg 2⟩
+  | `Qed.Server.srvExOutcomeErrTag =>
+      let .domainRpc errTy := rk
+        | errAt out s!"`expect error(.tag)` in `example {ctx.exNm}` requires the preceding `call` to be an `rpc` with typed domain `fail(.tag)` errors"
+      let msg? ← if (out.getArg 4).getNumArgs == 2 then some <$> lowerSrvExVal ((out.getArg 4).getArg 1) else pure none
+      return .errTag errTy ⟨out.getArg 3⟩ msg?
+  | `Qed.Server.srvExOutcomeErrMsg => forbidPure; return .errMsg rk (← lowerSrvExVal (out.getArg 2))
+  | `Qed.Server.srvExOutcomeStatus => return .status (← lowerSrvExVal (out.getArg 2))
+  | `Qed.Server.srvExOutcomeExpr   => return .prop (← lowerSrvExProp (out.getArg 0))
+  | _ => errAt out s!"unexpected `expect` clause in `example {ctx.exNm}`"
+
+@[noinline] private def parseOneSrvExStep (ctx : SrvExCtx) (acc : Array SrvExStep × SrvExResKind) (it : Syntax) : CommandElabM (Array SrvExStep × SrvExResKind) := do
+  let (steps, rk) := acc; let c := ctx.c; let push (s : SrvExStep) (nk : SrvExResKind := rk) := pure (steps.push s, nk)
   match it.getKind with
-  | `Qed.Server.srvExWithEq => push (.withEq (it.getArg 1).getId.eraseMacroScopes (← lowerSrvExVal (it.getArg 3)))
+  | `Qed.Server.srvExWithEq =>
+      let (kw, vStx) := ((it.getArg 1).getId.eraseMacroScopes, it.getArg 3)
+      if kw == `user then
+        let uu := unwrapParens1 vStx
+        let isSomeCall := uu.getKind == ``qedCall && (uu.getArg 0).getKind == ``qedIdent && ((uu.getArg 0).getArg 0).getId.eraseMacroScopes == `some
+        let uTerm ← if uu.getKind == ``qedIdent && (uu.getArg 0).getId.eraseMacroScopes == `none then runPQ (mkOptTermPure none)
+          else if isSomeCall then lowerSrvExVal vStx
+          else do let v ← lowerSrvExVal vStx; runPQ (mkOptTermPure (some v))
+        push (.withEq `user uTerm)
+      else push (.withEq kw (← lowerSrvExVal vStx))
   | `Qed.Server.srvExWithStrEq => push (.withStrEq (it.getArg 1).getId.eraseMacroScopes (⟨it.getArg 2⟩ : TSyntax `str).getString (← lowerSrvExVal (it.getArg 4)))
-  | `Qed.Server.srvExWithExpr =>
-      let (kw, vStx) := ((it.getArg 1).getId.eraseMacroScopes, it.getArg 2)
-      if kw == `role then push (.withEq `role (← lowerSrvExVal vStx))
-      else let uu := unwrapParens1 vStx; let u? ← if uu.getKind == ``qedIdent && (uu.getArg 0).getId.eraseMacroScopes == `none then pure none else some <$> lowerSrvExVal vStx
-           push (.withEq `user (← runPQ (mkOptTermPure u?)))
-  | `Qed.Server.srvExWithHttp => push (.withHttp ((it.getArg 1).getId.eraseMacroScopes == `http) (it.getArg 2).getId.eraseMacroScopes.toString.toUpper (⟨it.getArg 3⟩ : TSyntax `str).getString ⟨it.getArg 5⟩ (← optVal 6))
+  | `Qed.Server.srvExWithHttp =>
+      let (meth, url, rhs) := ((it.getArg 2).getId.eraseMacroScopes.toString.toUpper, (⟨it.getArg 3⟩ : TSyntax `str).getString, it.getArg 5)
+      if rhs.getKind == `Qed.Server.srvExHttpErr then
+        let msg? ← if (rhs.getArg 3).getNumArgs == 2 then some <$> lowerSrvExVal ((rhs.getArg 3).getArg 1) else pure none
+        push (.withHttp false meth url ⟨rhs.getArg 2⟩ msg?)
+      else
+        let body? ← if (rhs.getArg 1).getNumArgs == 1 then some <$> lowerSrvExVal ((rhs.getArg 1).getArg 0) else pure none
+        push (.withHttp true meth url ⟨rhs.getArg 0⟩ body?)
   | `Qed.Server.srvExWithProc =>
       let pollsOpt := it.getArg 3
       let polls? : Option (TSyntax `num) := if pollsOpt.getNumArgs == 2 then some ⟨pollsOpt.getArg 1⟩ else none
-      push (.withProc (⟨it.getArg 2⟩ : TSyntax `str).getString polls? ⟨it.getArg 5⟩ (← optVal 6))
+      let out? ← if (it.getArg 6).getNumArgs == 1 then some <$> lowerSrvExVal ((it.getArg 6).getArg 0) else pure none
+      push (.withProc (⟨it.getArg 2⟩ : TSyntax `str).getString polls? ⟨it.getArg 5⟩ out?)
   | `Qed.Server.srvExDb =>
       let ((tblRowId, tblStr), rawRows) := (← resolveSrvExDbTable c ⟨it.getArg 2⟩, it.getArg 4)
       push (.seedDb tblRowId tblStr (← if rawRows.getKind == ``qedArrLit then Sum.inl <$> mapCmd (rawRows.getArg 1).getSepArgs lowerSrvExVal else Sum.inr <$> lowerSrvExVal rawRows))
@@ -721,23 +758,19 @@ private inductive SrvExStep where
       let fnId : Ident := ⟨it.getArg 1⟩; let fnStr := fnId.getId.eraseMacroScopes.toString; let args ← mapCmd (it.getArg 3).getSepArgs lowerSrvExVal
       if ctx.isService then
         let some mi := ctx.serviceMethods.find? (·.name == fnStr) | errAt fnId s!"unknown service function `{fnStr}` in `example {ctx.exNm}`"
-        push (.callHelper (c.subId (Name.mkSimple fnStr) fnId) #[] mi.takesCtx mi.isMonadic mi.isFallible args) (if mi.isMonadic || mi.isFallible then 0 else 2)
-      else if let some (reqTy, respTy) := ctx.rpcWireMap[fnStr]? then push (.callRpc (c.subId `dispatchM fnId) fnStr reqTy respTy args) 0
+        push (.callHelper (c.subId (Name.mkSimple fnStr) fnId) #[] mi.takesCtx mi.isMonadic mi.isFallible args) (if mi.isMonadic || mi.isFallible then .apiFallible else .pureVal)
+      else if let some (reqTy, respTy, errTy?) := ctx.rpcWireMap[fnStr]? then
+        push (.callRpc (c.subId `dispatchM fnId) fnStr reqTy respTy args) (match errTy? with | some et => .domainRpc et | none => .apiFallible)
       else if let some hs := c.helpers.find? (·.name == fnStr) then
-        push (.callHelper hs.defId hs.usedEnvs hs.takesCtx hs.isMonadic hs.isFallible args) (if hs.isMonadic || !hs.usedEnvs.isEmpty || hs.isFallible then 0 else 2)
+        push (.callHelper hs.defId hs.usedEnvs hs.takesCtx hs.isMonadic hs.isFallible args) (if hs.isMonadic || !hs.usedEnvs.isEmpty || hs.isFallible then .apiFallible else .pureVal)
       else if let some (retBool, jIdx) := ctx.jobMap[fnStr]? then
         if !args.isEmpty then errAt fnId s!"background job `{fnStr}` takes no arguments in `example {ctx.exNm}`"
-        push (.callJob (c.subId `jobs fnId) jIdx retBool) 0
+        push (.callJob (c.subId `jobs fnId) jIdx retBool) .apiFallible
       else errAt fnId s!"unknown RPC, helper `fn`, or `every` job `{fnStr}` in `example {ctx.exNm}`"
   | `Qed.Server.srvExReq =>
       if ctx.isService then errAt it s!"HTTP requests are only available in `server` examples, not `service {c.srvName}`"
-      push (.reqHttp (c.subId `httpDispatchM ⟨it.getArg 0⟩) (it.getArg 0).getId.eraseMacroScopes.toString.toUpper (⟨it.getArg 1⟩ : TSyntax `str).getString) 1
-  | `Qed.Server.srvExExpectOk => push (.check (.ok rk (← if (it.getArg 2).getNumArgs == 3 then some <$> lowerSrvExVal ((it.getArg 2).getArg 1) else pure none)))
-  | `Qed.Server.srvExExpectErr =>
-      if rk == 2 then errAt it s!"`expect error` cannot be used after a pure (non-fallible) call in `example {ctx.exNm}`"
-      push (.check (.err (if (it.getArg 2).getNumArgs == 3 then some ⟨(it.getArg 2).getArg 1⟩ else none)))
-  | `Qed.Server.srvExExpectStatus => push (.check (.status (← lowerSrvExVal (it.getArg 3))))
-  | `Qed.Server.srvExExpectExpr => push (.check (.prop (← lowerSrvExProp (it.getArg 1))))
+      push (.reqHttp (c.subId `httpDispatchM ⟨it.getArg 0⟩) (it.getArg 0).getId.eraseMacroScopes.toString.toUpper (⟨it.getArg 1⟩ : TSyntax `str).getString) .httpRoute
+  | `Qed.Server.srvExExpect => push (.check (← parseSrvExOutcome ctx rk (it.getArg 1)))
   | _ => errAt it s!"unexpected item in `example {ctx.exNm}`"
 
 private def srvExTraceSpecs : Array (Name × List Name) := #[
@@ -798,19 +831,30 @@ private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
         mkLetBindTerm resId.raw none evVal (← mkLetBindTerm statusId.raw (some (mkCIdent ``Nat)) (← mkAppC ``Qed.Server.Eval.httpStatus #[resId])
           (← mkLetBindTerm bodyId.raw (some (mkCIdent ``String)) (← mkAppC ``Qed.Server.Eval.httpBody #[resId]) rest))
   | .check chk =>
-      let eqP (fn : Name) (arg? : Option Term) := do mkPropEqTrue (← mkAppC fn (arg?.elim #[resId] fun a => #[a, resId]))
+      let eqP (fn : Name) (args : Array Term := #[]) := do mkPropEqTrue (← mkAppC fn (args.push resId))
       let chkT ← match chk with
-        | .ok 2 (some vT) => `($resId:ident = $vT) | .ok 2 none => pure (mkCIdent ``True)
-        | .ok 1 v? => eqP (if v?.isSome then ``Qed.Server.Eval.isHttpOkEq else ``Qed.Server.Eval.isHttpOk) v?
-        | .ok _ v? => eqP (if v?.isSome then ``Qed.Server.Eval.isOkEq else ``Qed.Server.Eval.isOk) v?
-        | .err c?  => eqP (if c?.isSome then ``Qed.Server.Eval.isErrCode else ``Qed.Server.Eval.isErr) (c?.map (⟨·.raw⟩))
+        | .ok .pureVal (some vT) => `($resId:ident = $vT)
+        | .ok .pureVal none      => pure (mkCIdent ``True)
+        | .ok .httpRoute v?      => eqP (if v?.isSome then ``Qed.Server.Eval.isHttpOkEq else ``Qed.Server.Eval.isHttpOk) (v?.elim #[] (#[·]))
+        | .ok (.domainRpc _) v?  => eqP (if v?.isSome then ``Qed.Server.Eval.isDomainOkEq else ``Qed.Server.Eval.isDomainOk) (v?.elim #[] (#[·]))
+        | .ok .apiFallible v?    => eqP (if v?.isSome then ``Qed.Server.Eval.isOkEq else ``Qed.Server.Eval.isOk) (v?.elim #[] (#[·]))
+        | .errAny (.domainRpc _) => eqP ``Qed.Server.Eval.isDomainErr
+        | .errAny _              => eqP ``Qed.Server.Eval.isErr
+        | .errCode cNum          => eqP ``Qed.Server.Eval.isErrCode #[⟨cNum.raw⟩]
+        | .errTag errTy tagId msg? =>
+            let tagDot : Term := ⟨Syntax.node (.fromRef tagId) ``Lean.Parser.Term.dotIdent #[Syntax.atom (.fromRef tagId) ".", tagId.raw]⟩
+            let tagT ← mkAscribePure tagDot ⟨errTy.raw⟩
+            let msgOptT ← mkOptTermPure msg?
+            eqP ``Qed.Server.Eval.isDomainErrTag #[tagT, msgOptT]
+        | .errMsg (.domainRpc _) mT => eqP ``Qed.Server.Eval.isDomainErrMsg #[mT]
+        | .errMsg _ mT              => eqP ``Qed.Server.Eval.isErrMsg #[mT]
         | .status vT => `($statusId = $vT) | .prop p => pure p
       foldrPQ srvExTraceSpecs (← `(($chkT) ∧ ($rest))) fun (nm, path) body => do
         if !termMentionsRoot nm.toString chkT then return body
         mkLetBindTerm (mkIdent nm).raw none (← foldProjTerms stId.raw ⟨stId.raw⟩ path) body
 
 @[noinline] private def elabSrvExamples (isService : Bool) (exampleClauses : Array Syntax)
-    (serviceMethods : Array ServiceMethodInfo := #[]) (rpcWireMap : Std.HashMap String (Term × Term) := {})
+    (serviceMethods : Array ServiceMethodInfo := #[]) (rpcWireMap : Std.HashMap String (Term × Term × Option Ident) := {})
     (jobMap : Std.HashMap String (Bool × Nat) := {}) : SrvElabM Unit := do
   if exampleClauses.isEmpty then return
   let c ← read
@@ -822,7 +866,11 @@ private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
     let (doc?, exStx) := unwrapDocClause rawExStx; let exId : Ident := ⟨exStx.getArg 1⟩; let exNm := exId.getId.eraseMacroScopes
     if seen.contains exNm then srvErrAt exId s!"duplicate `example {exNm}` in `{c.srvName}`"
     let exCtx : SrvExCtx := { c, isService, serviceMethods, rpcWireMap, jobMap, stateTy, exNm }
-    let (steps, _) ← liftM <| foldlCmd (exStx.getArg 3).getArgs (#[], 0) (parseOneSrvExStep exCtx)
+    let body := exStx.getArg 3
+    let rawItems := if body.getKind == `Qed.Server.srvExInline then
+        #[body.getArg 0, Syntax.node (.fromRef body) `Qed.Server.srvExExpect #[Syntax.atom (.fromRef body) "expect", body.getArg 2]]
+      else (body.getArg 0).getArgs
+    let (steps, _) ← liftM <| foldlCmd rawItems (#[], .apiFallible) (parseOneSrvExStep exCtx)
     let thmId := c.subId (Name.mkSimple s!"example_{exNm}") exId
     let (fullProp, cmdFast) ← runSrvPQ do
       let bodyProp ← foldrPQ steps (← `(True)) (compileOneSrvExStepPure exCtx envId stId ctxId)

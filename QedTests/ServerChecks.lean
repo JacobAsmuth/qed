@@ -355,7 +355,7 @@ service BatchSyncSvc:
     expect http[0].method == "POST"
     expect http[0].url == "https://items.example.com/v1/sync/a"
   example upstreamErrorPropagates:
-    with http_error POST "https://items.example.com/v1/sync/bad" => 502 "upstream down"
+    with http POST "https://items.example.com/v1/sync/bad" => error(502, "upstream down")
     call syncAll(["bad"])
     expect error(502)
     expect http_calls == 1
@@ -363,9 +363,8 @@ service BatchSyncSvc:
     with env "SYNC_REGION" = "eu-central1"
     call rejectEmpty("alpha")
     expect ok("eu-central1:alpha")
-  example emptyNameFails:
-    call rejectEmpty("")
-    expect error(400)
+  example emptyNameFails: call rejectEmpty("") -> error(400)
+  example emptyNameMsg: call rejectEmpty("") -> error("empty name")
 server VaultExApi:
   use db : ExVaultDb
   use syncer : BatchSyncSvc
@@ -396,7 +395,7 @@ server VaultExApi:
     let hdr = if let some(h) = ctx.header("x-tag"): h else: "none"
     return text(f"{hdr}:{ctx.query}:{ctx.body}")
   example seedAndListMeta:
-    with user "alice"
+    with user = "alice"
     with db vault_items = [{ id = "v1", ownerId = "alice", label = "prod-db", payload = "sec1" }, { id = "v2", ownerId = "bob", label = "other", payload = "sec2" }]
     call listMeta()
     expect ok([{ id = "v1", ownerId = "alice", label = "prod-db" }])
@@ -404,32 +403,28 @@ server VaultExApi:
     expect http_calls == 0
   example insertEncryptsAndPersists:
     with env "VAULT_KEY" = "test-vault-key"
-    with user "alice"
+    with user = "alice"
     call saveItem("v9", "api-key", "secret-val")
     expect ok
     expect encrypt_calls == 1
     expect db_count("vault_items") == 1
   example insertMissingKeyFails:
-    with user "alice"
+    with user = "alice"
     call saveItem("v9", "api-key", "secret-val")
     expect error(500)
-  example unauthBlocked:
-    call listMeta()
-    expect error(401)
+  example unauthBlocked: call listMeta() -> error(401)
   example statefulBumpSetsCookie:
-    with user "alice"
-    with role "admin"
+    with user = "alice"
+    with role = "admin"
     with now = 1700000000000
     with state = { counter = 4 }
     call bumpAndStamp()
     expect ok(5)
     expect state.counter == 5
     expect cookies.size == 1
-  example httpHealthRoute:
-    get "/health"
-    expect status == 200
+  example httpHealthRoute: get "/health" -> status == 200
   example httpEchoRoute:
-    with user "alice"
+    with user = some("alice")
     with header "x-tag" = "v1"
     with query = "q=1"
     with body = "hi"
@@ -457,6 +452,9 @@ bad_svc "proved that the proposition" BadSrvExampleSvc : fn inc(n: Nat) -> Nat!:
   example wrongResult:
     call inc(1)
     expect ok(99)
+bad_srv "requires the preceding `call` to be an `rpc` with typed domain `fail(.tag)` errors" BadSrvErrTagOnNonDomain :
+  rpc ping() -> Nat!: return 1 ||
+  example wrongTag: call ping() -> error(.nope)
 
 /-! ## Multi-Origin External, Async Loops/Retry, and Verified `every` Jobs -/
 enum CloudRegion:
@@ -491,17 +489,15 @@ service RetryLoopSvc:
       total += x
     return total
   example retrySucceedsSecond:
-    with http_error GET "https://us-east1-run.googleapis.com/v2/services/app1" => 503 "busy"
+    with http GET "https://us-east1-run.googleapis.com/v2/services/app1" => error(503, "busy")
     with http GET "https://us-east1-run.googleapis.com/v2/services/app1" => 200 "ready"
     call fetchWithRetry(.usEast, "app1")
     expect ok("ready")
   example retryExhaustsAll:
-    with http_error GET "https://us-east1-run.googleapis.com/v2/services/app1" => 503 "down"
+    with http GET "https://us-east1-run.googleapis.com/v2/services/app1" => error(503, "down")
     call fetchWithRetry(.usEast, "app1")
     expect error(503)
-  example loopSkipsAndBreaks:
-    call collectFiltered([0, 4, 6, 99, 10])
-    expect ok(10)
+  example loopSkipsAndBreaks: call collectFiltered([0, 4, 6, 99, 10]) -> ok(10)
 server WorkerLoopSrv:
   state processed : Nat = 0
   state pending   : Nat = 3
@@ -636,7 +632,7 @@ server ErgoStatefulSrv:
       total += delta
     return .ok(bonus)
 
-/-! ## Issue #22 Items 3 & 4: Unified Metadata `invariant`s, `Time.sleepMs`, OIDC `Http`, & `Proc`/`Fs` Effects -/
+/-! ## Issue #22 Items 3 & 4: Unified Metadata `invariant`s, `Time.sleep`, OIDC `Http`, & `Proc`/`Fs` Effects -/
 
 external MetaStatusExt:
   base "https://status.example.com"
@@ -670,7 +666,7 @@ server stateless MetaGuardedApi:
     no_http, no_db_write, no_proc, no_fs
     return uid
   every 5s pollWorkerJob -> Bool:
-    await Time.sleepMs(10)
+    await Time.sleep(10ms)
     return true
   invariant noSecrets: secrets == []
   invariant allReadOnly: all r in rpcs: r.isReadOnly
@@ -681,7 +677,7 @@ service EffectfulWorkerSvc:
   fn pollHealthWithBackoff(url: WebhookUrl) -> (UInt32, String, Nat)!:
     no_proc, no_fs, no_db_write
     let t0 = Time.nowMs()
-    await Time.sleepMs(250)
+    await Time.sleep(250ms)
     let resp = await Http.getOidc(url)?
     let t1 = Time.nowMs()
     return (resp.status, (String.fromUTF8?(resp.body)).getD(""), t1 - t0)
@@ -771,7 +767,7 @@ server HeartbeatWorkerSrv:
   fn runWithLease(cmd: String, maxTicks: Nat) -> String!:
     let child = await Proc.spawn(cmd, ["build"])?
     for _ in range(0, maxTicks):
-      let out? = await Proc.wait(child, 1000)?
+      let out? = await Proc.wait(child, 1s)?
       if let some(out) = out?:
         return f"exited:{out.stdout}"
       atomic:
@@ -1095,20 +1091,23 @@ server ErgoUnifiedSrv:
     call catchEnumFallback("hello")
     expect ok(5)
   example catchApiArmsWorks:
-    with http_error GET "https://compact.example.com/item/a" => 404 "not found"
+    with http GET "https://compact.example.com/item/a" => error(404, "not found")
     call catchApiArms("a")
     expect ok("missing")
-    with http_error GET "https://compact.example.com/item/b" => 502 "down"
+    with http GET "https://compact.example.com/item/b" => error(502, "down")
     call catchApiArms("b")
     expect error(502)
   example bareAndExplicitAuthWork:
     call authOnlyGuard()
     expect error(401)
-    with user "alice"
+    with user = "alice"
     call authOnlyGuard()
     expect ok(true)
     call authExplicitGuard()
     expect ok("alice")
+    with user = none
+    call authOnlyGuard()
+    expect error(401)
 
 example : ErgoUnifiedSrv.secrets == #["ERGO_SECRET_KEY", "COMPACT_API_KEY"] := by decide
 
@@ -1131,4 +1130,56 @@ bad_srv "`uid` is not in scope: bare `requires auth` only enforces authenticatio
   rpc me() -> String!:
     requires auth, 1 <= uid.length <= 64
     return "ok"
+
+server stateless DurationApiSrv:
+  let stripeSec = secret("DUR_STRIPE_SECRET")
+  post "/webhooks/stripe":
+    requires system("stripe", stripe = stripeSec, tolerance = 5m)
+    return text("ok")
+  rpc issueCookie() -> Bool:
+    let ttl = 2h
+    setCookie("sid", "tok", maxAge = ttl)
+    return true
+  stream "/events":
+    send("ping", retry = 5s)
+  every 1d dailyCleanup:
+    await Time.sleep(25ms)
+  example cookieMaxAgeWorks:
+    call issueCookie()
+    expect ok(true)
+    expect cookies.size == 1 and cookies[0].maxAge? == some(7200)
+
+bad_srv "`setCookie` `maxAge` requires whole seconds (got `500ms`)" BadCookieSubSec :
+  rpc f() -> Unit: setCookie("sid", "v", maxAge = 500ms)
+expect_err "`tolerance` in `requires system(\"stripe\", ...)` requires whole seconds (got `500ms`)" in
+server BadTolSubSec:
+  let s = secret("S")
+  post "/w":
+    requires system("stripe", stripe = s, tolerance = 500ms)
+    return text("ok")
+
+external ProtoRichApi:
+  base "https://proto.example.com"
+  post "/batch"  submit(items: Proto(String[])) -> Proto(String[])
+  get  "/latest/:id" latest(id: String) -> Proto(Duration?)
+  post "/raw"    upload(blob: Proto(Bytes)) -> Proto(Timestamp)
+  invariant httpsOrigins: all o in origins: o.startsWith("https://")
+
+expect_err "cannot mutate server `state` field inside a synchronous `for` loop; accumulate into a `let mut` local and assign to the state field after the loop" in
+server BadSyncForStateMut:
+  state total : Nat = 0
+  rpc addAll(xs: Nat[]) -> Nat:
+    for x in xs:
+      total += x
+    return total
+
+expect_err "cannot mutate server `state` field inside a `for` loop inside `atomic:`; accumulate into a `let mut` local and assign to the state field after the loop" in
+server BadAtomicForStateMut:
+  state total : Nat = 0
+  rpc addAll(xs: Nat[]) -> Nat!:
+    await Time.sleep(1ms)?
+    atomic:
+      for x in xs:
+        total += x
+      return total
 end ServerChecks

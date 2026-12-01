@@ -313,6 +313,63 @@ private def civilFromDays (days : Int) : Int × Nat × Nat :=
   let yr := if m ≤ 2 then y + 1 else y
   (yr, m, d)
 
+/-- Non-negative time duration with millisecond precision (`500ms`, `30s`, `5m`, `2h`, `7d`). -/
+structure Duration where
+  ms : Nat
+deriving Inhabited, DecidableEq, BEq, Repr
+
+namespace Duration
+@[inline] def ofMs  (n : Nat) : Duration := ⟨n⟩
+@[inline] def ofSec (n : Nat) : Duration := ⟨n * 1000⟩
+@[inline] def ofMin (n : Nat) : Duration := ⟨n * 60000⟩
+@[inline] def ofHr  (n : Nat) : Duration := ⟨n * 3600000⟩
+@[inline] def ofDay (n : Nat) : Duration := ⟨n * 86400000⟩
+@[inline] def sec   (d : Duration) : Nat := d.ms / 1000
+@[inline] def min   (d : Duration) : Nat := d.ms / 60000
+@[inline] def hr    (d : Duration) : Nat := d.ms / 3600000
+@[inline] def day   (d : Duration) : Nat := d.ms / 86400000
+
+def toString (d : Duration) : String :=
+  if d.ms == 0 then "0ms"
+  else if d.ms % 86400000 == 0 then s!"{d.ms / 86400000}d"
+  else if d.ms % 3600000 == 0  then s!"{d.ms / 3600000}h"
+  else if d.ms % 60000 == 0    then s!"{d.ms / 60000}m"
+  else if d.ms % 1000 == 0     then s!"{d.ms / 1000}s"
+  else s!"{d.ms}ms"
+
+instance : ToString Duration := ⟨Duration.toString⟩
+instance : Ord Duration := ⟨fun a b => compare a.ms b.ms⟩
+instance : LT Duration := ⟨fun a b => a.ms < b.ms⟩
+instance : LE Duration := ⟨fun a b => a.ms ≤ b.ms⟩
+instance (a b : Duration) : Decidable (a < b) := inferInstanceAs (Decidable (a.ms < b.ms))
+instance (a b : Duration) : Decidable (a ≤ b) := inferInstanceAs (Decidable (a.ms ≤ b.ms))
+instance : Add Duration := ⟨fun a b => ⟨a.ms + b.ms⟩⟩
+instance : Sub Duration := ⟨fun a b => ⟨a.ms - b.ms⟩⟩
+instance : HMul Nat Duration Duration := ⟨fun k d => ⟨k * d.ms⟩⟩
+instance : HMul Duration Nat Duration := ⟨fun d k => ⟨d.ms * k⟩⟩
+instance : HDiv Duration Nat Duration := ⟨fun d k => ⟨d.ms / k⟩⟩
+instance : OfNat Duration 0 := ⟨⟨0⟩⟩
+instance : ToJson Duration := .ofEquiv Duration.ms
+instance : FromJson Duration := .ofRetract (fun (n : Nat) => Except.ok ⟨n⟩)
+instance : LawfulJson Duration := .ofRetract Duration.ms (fun n => .ok ⟨n⟩) (fun ⟨_⟩ => rfl)
+instance : NonNullJson Duration := ⟨fun d => NonNullJson.toJson_ne_null d.ms⟩
+
+@[ext] theorem ext {a b : Duration} (h : a.ms = b.ms) : a = b := by cases a; cases b; cases h; rfl
+@[simp] theorem ofMs_ms (n : Nat) : (ofMs n).ms = n := rfl
+@[simp] theorem ofSec_ms (n : Nat) : (ofSec n).ms = n * 1000 := rfl
+@[simp] theorem ofMin_ms (n : Nat) : (ofMin n).ms = n * 60000 := rfl
+@[simp] theorem ofHr_ms (n : Nat) : (ofHr n).ms = n * 3600000 := rfl
+@[simp] theorem ofDay_ms (n : Nat) : (ofDay n).ms = n * 86400000 := rfl
+@[simp] theorem add_def (a b : Duration) : a + b = ⟨a.ms + b.ms⟩ := rfl
+@[simp] theorem sub_def (a b : Duration) : a - b = ⟨a.ms - b.ms⟩ := rfl
+@[simp] theorem mul_left_def (k : Nat) (d : Duration) : k * d = ⟨k * d.ms⟩ := rfl
+@[simp] theorem mul_right_def (d : Duration) (k : Nat) : d * k = ⟨d.ms * k⟩ := rfl
+@[simp] theorem div_def (d : Duration) (k : Nat) : d / k = ⟨d.ms / k⟩ := rfl
+@[simp] theorem le_iff (a b : Duration) : a ≤ b ↔ a.ms ≤ b.ms := Iff.rfl
+@[simp] theorem lt_iff (a b : Duration) : a < b ↔ a.ms < b.ms := Iff.rfl
+@[simp] theorem sec_ofSec (n : Nat) : (ofSec n).sec = n := Nat.mul_div_cancel n (by decide)
+end Duration
+
 /-- UTC timestamp with microsecond precision (maps to PostgreSQL `TIMESTAMPTZ`). -/
 structure Timestamp where
   epochMicros : Int
@@ -326,6 +383,8 @@ def toEpochSeconds (t : Timestamp) : Int := Int.ediv t.epochMicros 1000000
 def toEpochMillis (t : Timestamp) : Int := Int.ediv t.epochMicros 1000
 def addSeconds (t : Timestamp) (secs : Int) : Timestamp := ⟨t.epochMicros + secs * 1000000⟩
 def addMillis (t : Timestamp) (ms : Int) : Timestamp := ⟨t.epochMicros + ms * 1000⟩
+def add (t : Timestamp) (d : Duration) : Timestamp := ⟨t.epochMicros + Int.ofNat (d.ms * 1000)⟩
+def sub (t : Timestamp) (d : Duration) : Timestamp := ⟨t.epochMicros - Int.ofNat (d.ms * 1000)⟩
 def diffSeconds (a b : Timestamp) : Int := Int.tdiv (a.epochMicros - b.epochMicros) 1000000
 
 def toIsoString (t : Timestamp) : String :=

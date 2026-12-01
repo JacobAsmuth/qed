@@ -491,5 +491,14 @@ def isHttpOk {ε α : Type} : Except ε (Option α) → Bool | .ok (some _) => t
 def isHttpOkEq {ε α : Type} [DecidableEq α] (v : α) : Except ε (Option α) → Bool | .ok (some x) => decide (x = v) | _ => false
 def isErr {ε α : Type} : Except ε α → Bool | .error _ => true | .ok _ => false
 def isErrCode {α : Type} (code : Nat) : Except ApiError α → Bool | .error e => e.code == code | .ok _ => false
+def isErrMsg {α : Type} (msg : String) : Except ApiError α → Bool | .error e => e.message == msg | .ok _ => false
+def isDomainOk {ε α : Type} : Except ApiError (Except (RpcDomainError ε) α) → Bool | .ok (.ok _) => true | _ => false
+def isDomainOkEq {ε α : Type} [DecidableEq α] (v : α) : Except ApiError (Except (RpcDomainError ε) α) → Bool | .ok (.ok x) => decide (x = v) | _ => false
+def isDomainErr {ε α : Type} : Except ApiError (Except (RpcDomainError ε) α) → Bool | .error _ | .ok (.error _) => true | .ok (.ok _) => false
+def isDomainErrTag {ε α : Type} [DecidableEq ε] (tag : ε) (msg? : Option String) : Except ApiError (Except (RpcDomainError ε) α) → Bool
+  | .ok (.error e) => decide (e.tag = tag) && (match msg? with | none => true | some m => e.message == m)
+  | _ => false
+def isDomainErrMsg {ε α : Type} (msg : String) : Except ApiError (Except (RpcDomainError ε) α) → Bool
+  | .error e => e.message == msg | .ok (.error e) => e.message == msg | .ok (.ok _) => false
 
 end Qed.Server.Eval

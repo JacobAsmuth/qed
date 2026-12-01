@@ -192,14 +192,14 @@ private def lowerCompExRecOrExpr (node : Syntax) (validFields : Array Name) (kin
   Lang.runPQ `(Qed.TraceStep.rpcReply $urlLit (Except.ok (Qed.Proto.encode (Except.error ({ tag := $(⟨tagDot⟩), message := $msgT } : Qed.RpcDomainError $eTy) : Except (Qed.RpcDomainError $eTy) $payTy))))
 
 @[noinline] private def mkCompExampleCmdPure (spec : ComponentSpec) (thmId : Ident) (parsedParams : Array (Ident × Term))
-    (whereTerms : Array (Syntax × Term)) (propsTerm? : Option Term) (initTerm goalTerm : Term) (emitsRaw? : Option Term)
+    (whereTerms : Array (Syntax × Term)) (propsTerm? : Option Term) (initTerm goalTerm : Term) (emitsRaw : Array Term)
     (hasRpcReplies : Bool) (stepTerms : Array Term) (lbl : StrLit) (manualTac? : Option (TSyntax `Lean.Parser.Tactic.tacticSeq)) : PureQuotM CmdStx := do
   let paramNames := parsedParams.map (·.1.getId.eraseMacroScopes)
   let paramBinders ← Lang.mapPQ parsedParams fun (pId, pTy) => `(bracketedBinder| ($pId:ident : $pTy:term))
   let whereBinders ← Lang.mapIdxPQ whereTerms fun (wStx, wT) idx => `(bracketedBinder| ($(mkIdentFrom wStx (Name.mkSimple s!"_hWhere{idx}")):ident : $wT:term))
   let predBody0 ← bindMentionedFieldsPure spec (fun nm => !paramNames.contains nm && mentionsIdent goalTerm.raw nm) goalTerm
   let pred ← `(fun (s : $(spec.stateId)) => $(← match propsTerm? with | some pt => `(let p : $(spec.propsId) := $pt; $predBody0) | none => pure predBody0))
-  let emitsTerm? ← emitsRaw?.mapM fun evVal => do
+  let emitsTerms ← Lang.mapPQ emitsRaw fun evVal => do
     let ev0 ← bindMentionedFieldsPure spec (fun nm => !paramNames.contains nm && !spec.fieldNames.contains nm && mentionsIdent evVal.raw nm) evVal
     let evBound ← Lang.foldrPQ spec.binds ev0 fun bd acc =>
       let sn := bindSetName bd.id.getId
@@ -211,16 +211,16 @@ private def lowerCompExRecOrExpr (node : Syntax) (validFields : Array Name) (kin
   let pf ← match manualTac? with
     | some tacSeq => `(by qedWithFreshHeartbeats $tacSeq)
     | none        => `(by qedDischargeReachable $updTerm $initTerm $thmId $lbl)
+  let mkEmitsConj : PureQuotM Term := do
+    Qed.mkConjBody (← Lang.mapPQ emitsTerms fun evT => `($evT ∈ _tr.2)) (ascribeProp := false)
   let (propT, proofT) ← if hasRpcReplies then
       let stepsTerm ← `(([$[$stepTerms:term],*] : List (Qed.TraceStep $(spec.msgId))))
-      match emitsTerm? with
-      | some evT => pure (← `(Qed.optSat (Qed.runTraceAsyncEmits $updTerm $initTerm $stepsTerm) (fun _tr => ($pred) _tr.1 ∧ ($evT ∈ _tr.2))), pf)
-      | none     => pure (← `(Qed.optSat (Qed.runTraceAsync $updTerm $initTerm $stepsTerm) ($pred)), pf)
+      if emitsTerms.isEmpty then pure (← `(Qed.optSat (Qed.runTraceAsync $updTerm $initTerm $stepsTerm) ($pred)), pf)
+      else pure (← `(Qed.optSat (Qed.runTraceAsyncEmits $updTerm $initTerm $stepsTerm) (fun _tr => ($pred) _tr.1 ∧ $(← mkEmitsConj))), pf)
     else
       let traceTerm ← `(([$[$stepTerms:term],*] : List $(spec.msgId)))
-      match emitsTerm? with
-      | some evT => pure (← `(let _tr := Qed.runTraceEmits $updTerm $initTerm $traceTerm; ($pred) _tr.1 ∧ ($evT ∈ _tr.2)), pf)
-      | none     => pure (← `(Qed.Reachable $updTerm $initTerm ($pred)), ← `(Qed.reachable_of_trace $updTerm $initTerm ($pred) $traceTerm $pf))
+      if emitsTerms.isEmpty then pure (← `(Qed.Reachable $updTerm $initTerm ($pred)), ← `(Qed.reachable_of_trace $updTerm $initTerm ($pred) $traceTerm $pf))
+      else pure (← `(let _tr := Qed.runTraceEmits $updTerm $initTerm $traceTerm; ($pred) _tr.1 ∧ $(← mkEmitsConj)), pf)
   `(command| set_option linter.unusedVariables false in theorem $thmId:ident $[$allBinders:bracketedBinder]* : $propT := $proofT)
 
 @[noinline] private def elabCompExampleClause (spec : ComponentSpec) (cl : Syntax) : CommandElabM Unit := do
@@ -229,35 +229,57 @@ private def lowerCompExRecOrExpr (node : Syntax) (validFields : Array Name) (kin
   Lang.foldlCmd parsedParams () fun _ (pId, _) => do
     let pName := pId.getId.eraseMacroScopes
     if spec.allNames.contains pName then throwErrorAt pId s!"`example` parameter `{pName}` shadows a field of `{spec.t.getId}`; rename the parameter"
-  let optProps := cl.getArg 3
-  let propsTerm? : Option Term ← if optProps.getNumArgs == 1 then
-      unless spec.hasProps do throwErrorAt optProps s!"`with props` cannot be used on component `{spec.t.getId}` which has no `prop` or `bind` fields"
-      let wp := optProps.getArg 0; let pNode := if wp.getNumArgs == 3 && (wp.getArg 2).getKind == `Qed.compExRecord then wp.getArg 2 else wp.getArg 3
-      some <$> lowerCompExRecOrExpr pNode (spec.props.map (·.id.getId.eraseMacroScopes)) "prop" spec.t.getId spec.propsId
-    else if spec.hasProps then
-      let reqProps := spec.props.filter (·.def?.isNone)
-      if reqProps.isEmpty then some <$> Lang.runPQ `(({} : $(spec.propsId)))
-      else throwErrorAt cl s!"`example {nameIdent.getId}` on prop-bearing component `{spec.t.getId}` requires `with props \{ ... }` for required prop(s): {String.intercalate ", " (reqProps.toList.map (·.id.getId.toString))}"
-    else pure none
-  let optFrom := cl.getArg 4
-  let initTerm : Term ← if optFrom.getNumArgs == 1 then
-      lowerCompExRecOrExpr ((optFrom.getArg 0).getArg 1) (spec.states.map (·.id.getId.eraseMacroScopes)) "state field" spec.t.getId spec.stateId (if spec.mountable then some spec.initId else none)
+  let whereTerms ← if (cl.getArg 3).getNumArgs == 2 then Lang.mapCmd ((cl.getArg 3).getArg 1).getSepArgs fun w => return (w, ← lowerCompExpr .propInv w) else pure #[]
+  let body := cl.getArg 5
+  let (propsNode?, stateNode?, rawSteps, rawGoals, rawEmits) ←
+    if body.getKind == `Qed.compExInline then
+      let optEmits := body.getArg 3
+      let ems := if optEmits.getNumArgs == 1 then #[((optEmits.getArg 0).getArg 1)] else #[]
+      pure (none, none, (body.getArg 0).getSepArgs, #[body.getArg 2], ems)
     else
-      unless spec.mountable do throwErrorAt cl s!"`example {nameIdent.getId}` on non-mountable component `{spec.t.getId}` requires `from \{ ... }` to specify initial state"
-      pure spec.initId
-  let whereTerms ← if (cl.getArg 5).getNumArgs == 2 then Lang.mapCmd ((cl.getArg 5).getArg 1).getSepArgs fun w => return (w, ← lowerCompExpr .propInv w) else pure #[]
-  let rawSteps := (cl.getArg 7).getSepArgs; let hasRpcReplies := rawSteps.any (·.getKind == `Qed.compExOnReply)
+      let setWith (lbl : String) (steps : Array Syntax) (slot? : Option Syntax) (it : Syntax) : CommandElabM (Option Syntax) := do
+        if !steps.isEmpty then throwErrorAt it s!"`{lbl} = ...` must appear before action steps in `example {nameIdent.getId}`"
+        if slot?.isSome then throwErrorAt it s!"duplicate `{lbl}` in `example {nameIdent.getId}`"
+        return some (it.getArg 3)
+      Lang.foldlCmd (body.getArg 0).getArgs ((none : Option Syntax), (none : Option Syntax), #[], #[], #[]) fun (p?, s?, steps, goals, ems) it => do
+        match it.getKind with
+        | `Qed.compExWithProps   => return (← setWith "with props" steps p? it, s?, steps, goals, ems)
+        | `Qed.compExWithState   => return (p?, ← setWith "with state" steps s? it, steps, goals, ems)
+        | `Qed.compExExpectEmits => return (p?, s?, steps, goals, ems.push (it.getArg 2))
+        | `Qed.compExExpect      => return (p?, s?, steps, goals.push (it.getArg 1), ems)
+        | `Qed.compExStepItem    => return (p?, s?, steps ++ (it.getArg 0).getSepArgs, goals, ems)
+        | _ => throwErrorAt it s!"unexpected item in `example {nameIdent.getId}`"
+  if rawSteps.isEmpty then throwErrorAt cl s!"`example {nameIdent.getId}` must include at least one action step"
+  if rawGoals.isEmpty && rawEmits.isEmpty then throwErrorAt cl s!"`example {nameIdent.getId}` must include at least one `expect` assertion"
+  let propsTerm? : Option Term ← match propsNode? with
+    | some pNode =>
+        unless spec.hasProps do throwErrorAt pNode s!"`with props` cannot be used on component `{spec.t.getId}` which has no `prop` or `bind` fields"
+        some <$> lowerCompExRecOrExpr pNode (spec.props.map (·.id.getId.eraseMacroScopes)) "prop" spec.t.getId spec.propsId
+    | none =>
+        if spec.hasProps then
+          let reqProps := spec.props.filter (·.def?.isNone)
+          if reqProps.isEmpty then some <$> Lang.runPQ `(({} : $(spec.propsId)))
+          else throwErrorAt cl s!"`example {nameIdent.getId}` on prop-bearing component `{spec.t.getId}` requires `with props = \{ ... }` for required prop(s): {String.intercalate ", " (reqProps.toList.map (·.id.getId.toString))}"
+        else pure none
+  let initTerm : Term ← match stateNode? with
+    | some sNode =>
+        lowerCompExRecOrExpr sNode (spec.states.map (·.id.getId.eraseMacroScopes)) "state field" spec.t.getId spec.stateId (if spec.mountable then some spec.initId else none)
+    | none =>
+        unless spec.mountable do throwErrorAt cl s!"`example {nameIdent.getId}` on non-mountable component `{spec.t.getId}` requires `with state = \{ ... }` to specify initial state"
+        pure spec.initId
+  let hasRpcReplies := rawSteps.any (·.getKind == `Qed.compExOnReply)
   if hasRpcReplies && !spec.hasEffects then throwErrorAt cl s!"`on ... => ...` in `example {nameIdent.getId}` requires component `{spec.t.getId}` to have `await` / async effects"
   let stepTerms ← if hasRpcReplies then Lang.mapCmd rawSteps (lowerExampleRpcStep spec) else lowerCompExprs .val rawSteps
-  let rawGoal := cl.getArg 9; let goalTerm ← lowerCompExpr .propInv rawGoal
-  let optEmits := cl.getArg 10
-  let emitsRaw? ← if optEmits.getNumArgs == 1 then
-      unless spec.outTy?.isSome do throwErrorAt optEmits s!"`emits` requires component `{spec.t.getId}` to declare at least one `event` or `bind`"
-      some <$> lowerCompExpr .val ((optEmits.getArg 0).getArg 1)
-    else pure none
-  let lbl := Syntax.mkStrLit (let s := stxSnippet rawGoal; if s.isEmpty then "target" else s)
-  let manualTac? := parseOptTacSeq (cl.getArg 11)
-  elabIsolatedTheorem (← Lang.runPQ (mkCompExampleCmdPure spec thmId parsedParams whereTerms propsTerm? initTerm goalTerm emitsRaw? hasRpcReplies stepTerms lbl manualTac?))
+  let goalTerm : Term ← if rawGoals.isEmpty then pure (mkCIdent ``True) else do
+    let gs ← Lang.mapCmd rawGoals (lowerCompExpr .propInv)
+    Lang.runPQ (Qed.mkConjBody gs (ascribeProp := false))
+  if !rawEmits.isEmpty && spec.outTy?.isNone then
+    throwErrorAt rawEmits[0]! s!"`emits` requires component `{spec.t.getId}` to declare at least one `event` or `bind`"
+  let emitsRaw ← Lang.mapCmd rawEmits (lowerCompExpr .val)
+  let lblStr := String.intercalate " and " (rawGoals.toList.map stxSnippet |>.filter (!·.isEmpty))
+  let lbl := Syntax.mkStrLit (if lblStr.isEmpty then "target" else lblStr)
+  let manualTac? := parseOptTacSeq (cl.getArg 6)
+  elabIsolatedTheorem (← Lang.runPQ (mkCompExampleCmdPure spec thmId parsedParams whereTerms propsTerm? initTerm goalTerm emitsRaw hasRpcReplies stepTerms lbl manualTac?))
 
 @[noinline] def elabCompReachableAndWitnesses (spec : ComponentSpec) : CommandElabM Unit :=
   Lang.foldlCmd spec.invariants () fun _ cl => if cl.getKind == ``compExampleClause then elabCompExampleClause spec cl else pure ()

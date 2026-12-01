@@ -211,7 +211,7 @@ def qedAttrWrapperMap : Std.HashMap Name (Name × String × Name) :=
           (``Qed.alt, "alt"), (``Qed.title, "title"), (``Qed.style, "style"), (``Qed.type', "type")]
      |> add ``on_safe safeAttrMap #[(``Qed.onClick, "click"), (``Qed.onSubmit, "submit"), (``Qed.onBlur, "blur"), (``Qed.onFocus, "focus"),
           (``Qed.onDoubleClick, "dblclick"), (``Qed.onMouseDown, "mousedown"), (``Qed.onMouseUp, "mouseup")]
-     |> add ``onValue_safe safeAttrMap #[(``Qed.onInput, "input"), (``Qed.onChange, "input"), (``Qed.onKeydown, "keydown"), (``Qed.onKeyup, "keyup")]
+     |> add ``onValue_safe safeAttrMap #[(``Qed.onInput, "input"), (``Qed.onChange, "input"), (``Qed.onKeyDown, "keydown"), (``Qed.onKeyUp, "keyup")]
      |> add ``flag_safe safeAttrMap #[(``Qed.disabled, "disabled"), (``Qed.required, "required"), (``Qed.checked, "checked"), (``Qed.readOnly, "readonly")]
 
 private def fastAttrCtorMap : Std.HashMap Name (Nat × Nat × Bool × Name) :=

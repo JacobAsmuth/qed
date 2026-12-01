@@ -295,6 +295,7 @@ private def parseUrlWire (pfx s : String) : Except String Url := (Url.parse? s).
 private theorem parseUrlWire_raw (pfx : String) (u : Url) : parseUrlWire pfx u.raw = .ok u := by simp [parseUrlWire, Url.parse?, u.safe]
 qed_equiv_codec% jsonR [] (Url, Url.raw, parseUrlWire "", parseUrlWire_raw "")
 qed_equiv_codec% protoR [] (Url, Url.raw, parseUrlWire "protobuf: ", parseUrlWire_raw "protobuf: ")
+qed_equiv_codec% proto [] (Duration, Duration.ms, Duration.mk, fun ⟨_⟩ => rfl)
 qed_equiv_codec% proto [] (Timestamp, Timestamp.epochMicros, Timestamp.mk, fun ⟨_⟩ => rfl)
 private def parseUuidProto (s : String) : Except String Uuid := (Uuid.parse? s).elim (.error s!"protobuf: invalid UUID `{s}`") .ok
 qed_equiv_codec% protoR [] (Uuid, Uuid.raw, parseUuidProto, fun u => by simp [parseUuidProto, Uuid.parse?_raw])

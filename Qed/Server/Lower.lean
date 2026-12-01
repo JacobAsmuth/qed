@@ -131,7 +131,7 @@ private def classifyTxUnsafeBuiltin? (chain : List String) : Option (String × S
   let d := String.intercalate "." chain
   match stripQedPrefix chain with
   | "Webhook" :: _ | "Server" :: "Webhook" :: _ | "Http" :: _ => some (s!"performs outbound HTTP (`{d}`)", s!"cannot perform outbound HTTP call `{d}`")
-  | ["Time", "sleepMs"] | ["Time", "sleepSec"] => some (s!"sleeps (`{d}`)", s!"cannot sleep (`{d}`)")
+  | ["Time", "sleep"] => some (s!"sleeps (`{d}`)", s!"cannot sleep (`{d}`)")
   | "Proc" :: _ => some (s!"spawns a subprocess (`{d}`)", s!"cannot spawn subprocess `{d}`")
   | "Fs" :: _ => some (s!"performs filesystem I/O (`{d}`)", s!"cannot perform filesystem I/O `{d}`")
   | ["Db", "postgres"] => some ("queries an external PostgreSQL database", "cannot query external PostgreSQL via `Db.postgres`")
@@ -951,7 +951,10 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
       let (pos, named) ← splitCallArgs "send" rawArgs (some ["data", "event", "id", "retry"]) (errRef := stmt)
       let some dataStx := pos[0]? |>.orElse (fun _ => findNamedArg? named "data") | lowerErr stmt "`send(data[, event = ..., id = ..., retry = ...])` requires an event data string"
       if pos.size > 1 then lowerErr stmt "`send(...)` takes one positional `data` argument; pass `event = ...`, `id = ...`, or `retry = ...` as named arguments"
-      return qctx.runPure (Db.mkAppC `Qed.Server.SseEvent.mk #[← ev dataStx, ← optArg named "event" noneT (some ``String), ← optArg named "id" noneT (some ``String), ← optArg named "retry" noneT (some ``Nat)])
+      let retryT : Term ← match findNamedArg? named "retry" with
+        | none => pure noneT
+        | some s => do let v ← ev s; pure <| qctx.runPure do Db.mkOptTerm (some (← `(($v : Qed.Duration).ms)))
+      return qctx.runPure (Db.mkAppC `Qed.Server.SseEvent.mk #[← ev dataStx, ← optArg named "event" noneT (some ``String), ← optArg named "id" noneT (some ``String), retryT])
     modify fun s => { s with hasSseOp := true }; return (`Qed.Server.MonadServer.sendSse, argT, steps)
   let (argT, steps) ← withCollectedHoists do
     let (pos, named) ← splitCallArgs fn rawArgs (if isClear then none else some ["name", "value", "path", "httpOnly", "secure", "sameSite", "maxAge", "domain"]) (errRef := stmt)
@@ -959,8 +962,14 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
     let nT ← ev nameStx
     if isClear then return qctx.runPure (Db.mkAppC `Qed.Server.SetCookie.clear #[nT, ← match (findNamedArg? named "path").orElse (fun _ => pos[1]?) with | some s => ev s | none => pure (Syntax.mkStrLit "/")])
     let some valStx := pos[1]? |>.orElse (fun _ => findNamedArg? named "value") | lowerErr stmt "`setCookie(name, value, ...)` requires a cookie value"
-    let (vT, pT, hoT, ssT, secT, maT, domT) := (← ev valStx, ← optArg named "path" (Syntax.mkStrLit "/"), ← optArg named "httpOnly" (mkCIdent ``Bool.true),
-      ← optArg named "sameSite" (mkCIdent `Qed.Server.SameSite.lax), ← optArg named "secure" (mkCIdent ``Bool.false), ← optArg named "maxAge" noneT (some ``Nat), ← optArg named "domain" noneT (some ``String))
+    let maT : Term ← match findNamedArg? named "maxAge" with
+      | none => pure noneT
+      | some s => do
+          match parseDurationExprSec? s "`setCookie` `maxAge`" with
+          | .error e => lowerErr s e
+          | .ok _ => let v ← ev s; pure <| qctx.runPure do Db.mkOptTerm (some (← `(($v : Qed.Duration).sec)))
+    let (vT, pT, hoT, ssT, secT, domT) := (← ev valStx, ← optArg named "path" (Syntax.mkStrLit "/"), ← optArg named "httpOnly" (mkCIdent ``Bool.true),
+      ← optArg named "sameSite" (mkCIdent `Qed.Server.SameSite.lax), ← optArg named "secure" (mkCIdent ``Bool.false), ← optArg named "domain" noneT (some ``String))
     return qctx.runPure do Db.mkAppC `Qed.Server.SetCookie.mk #[nT, vT, pT, hoT, ← `(($ssT : Qed.Server.SameSite)), secT, maT, domT]
   modify fun s => { s with hasCookieOp := true }; return (`Qed.Server.MonadServer.setCookie, argT, steps)
 
@@ -1038,8 +1047,10 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
       return ← wrapHoists qctx mode bCtx steps (qctx.runPure `($(mkCIdent effNm) $argT >>= fun _ => $cont))
     let targetStx? := if stmt.getKind == ``qedStmtAssign then some (stmt.getArg 0) else ((matchPushCall? (stmt.getArg 0)).orElse fun _ => matchRemoveCall? (stmt.getArg 0)).map Prod.fst
     if let some targetStx := targetStx? then match mode with
-      | .pure _ _ sCur =>
-          if bCtx.loopMuts?.isSome then lowerErr stmt "cannot mutate server `state` field inside a synchronous `for` loop; mutate a `let mut` local or wrap server mutations in `atomic:`"
+      | .pure inAtomic _ sCur =>
+          if bCtx.loopMuts?.isSome then
+            let whereDesc := if inAtomic then "a `for` loop inside `atomic:`" else "a synchronous `for` loop"
+            lowerErr stmt s!"cannot mutate server `state` field inside {whereDesc}; accumulate into a `let mut` local and assign to the state field after the loop"
           return ← lowerPureMutationStmt qctx mode bCtx sCur stmt rest recSame
       | _ => rejectSrvAssignPredict stmt; let _ ← parseLValPath qctx bCtx targetStx; lowerErr stmt s!"cannot mutate server state outside an `atomic:` block in `{bCtx.fnName}` because `{bCtx.fnName}` uses `await`"
   let eStx := stmt.getArg 0; let (eTerm, steps) ← lowerValHoist qctx bCtx eStx

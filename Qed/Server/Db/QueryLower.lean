@@ -281,7 +281,7 @@ private def mkQedParen (info : SourceInfo) (inner : Syntax) : Syntax :=
   Syntax.node info ``qedParen #[Syntax.atom info "(", Syntax.node info `null #[inner], Syntax.atom info ")"]
 private def maybeQedParen (stx : Syntax) : Syntax :=
   let k := stx.getKind
-  if k == ``qedIdent || k == ``qedProj || k == ``qedLitNum || k == ``qedLitStr || k == ``qedDotIdent || k == ``qedParen then stx else mkQedParen (SourceInfo.fromRef stx) stx
+  if k == ``qedIdent || k == ``qedProj || k == ``qedLitNum || k == ``qedLitDur || k == ``qedLitStr || k == ``qedDotIdent || k == ``qedParen then stx else mkQedParen (SourceInfo.fromRef stx) stx
 
 private def substDbFnBodyAux : Nat → Std.HashMap String Syntax → Std.HashMap String String → Nat → Syntax → Syntax × Nat
   | 0, _, _, counter, stx => (stx, counter)

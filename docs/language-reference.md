@@ -89,7 +89,7 @@ qedType := qedTypeAtom ("[]" | "?" | "!")* (" -> " qedType)?
 ```
 
 - **Primitives:** `Nat`, `Int`, `Float`, `Bool`, `String`, `Char`, `Unit`, `UInt8`, `UInt32`, `UInt64`, `Int64`.
-- **Built-in aliases:** `Bytes` for `ByteArray`, `Json`, `Secret`, `Timestamp`, `Uuid`, `WebhookUrl`, `ProcOutput`, `OutboundResp`, `SqlIdent`, `SqlVal`, `DbRow`, `PgHandle`, `PgTableInfo`, `PgColumnInfo`, `PgIndexInfo`, `PgConstraintInfo`, `PgTableStat`.
+- **Built-in aliases:** `Bytes` for `ByteArray`, `Json`, `Secret`, `Timestamp`, `Duration`, `Uuid`, `WebhookUrl`, `ProcOutput`, `ProcHandle`, `ProcRunResult`, `OutboundResp`, `SqlIdent`, `SqlVal`, `DbRow`, `PgHandle`, `PgTableInfo`, `PgColumnInfo`, `PgIndexInfo`, `PgConstraintInfo`, `PgTableStat`.
 - **Type constructors:**
   - `T[]`: `Array T`. Always write `T[]`; the compiler rejects `Array T`.
   - `T?`: `Option T`. Always write `T?`; the compiler rejects `Option T`.
@@ -109,6 +109,7 @@ Listed from highest precedence to lowest:
 | Precedence | Form | Meaning and Notes |
 |---|---|---|
 | Atom | `123`, `3.14`, `"str"`, `'a'`, `true`, `false`, `none`, `()` | Standard literals |
+| Atom | `500ms`, `30s`, `5m`, `2h`, `7d` | First-class `Duration` literals (`ms`, `s`/`sec`, `m`/`min`, `h`/`hr`, `d`/`day`) supporting `+`, `-`, `*`/`/` with `Nat`, `<`/`<=`/`==`, `.ms`, `.sec`, `.min`, `.hr`, `.day`, `Timestamp.add`/`sub`, JSON/Proto codecs, and PostgreSQL `BIGINT` storage |
 | Atom | `f"hello {name}, {n + 1}"` | String interpolation calling `toString` on each `{expr}`. Use `{{` and `}}` for literal braces. |
 | Atom | `sql!"table_name"` | Compile-time validated `SqlIdent` |
 | Atom | `url("/path")`, `url("https://...")` | Compile-time validated `Url` |
@@ -226,18 +227,19 @@ enum [private] Name:
 schema [private] Name[(ctx: T, ...)]:
   fieldName : FieldSpec [= defaultExpr] [where pred1, pred2]
   invariant invName: pred1, pred2
-  example exName: f1 = v1, f2 = v2
-  rejects rejName: f1 = v1, f2 = v2
+  example exName [from base]: f1 = v1, f2 = v2
+  rejects rejName [from base]: f1 = v1, f2 = v2
 ```
 
-`FieldSpec` can be any `qedType`, `jsonOnly(T)`, `json(T)`, or a form widget codec:
+`FieldSpec` can be any `qedType`, `hidden(T)`, or a form widget codec:
 
 - **Auto-inferred form widgets:** `String` maps to `text`, `Nat` to `nat`, `Int` to `int`, `Bool` to `checkbox`, and `Date` to `date`.
+- **Non-form wire types:** Arrays (`Book[]`), nested structs, `Option`, `Dict`, `Duration`, `Bytes`, and `Json` work directly as plain types without any wrapper (serialized in JSON and Protobuf, omitted from `<Name.Form>`).
 - **Explicit widget codecs:**
   - `textarea` for `String`.
   - `select([("val", "Label"), ...])` for `String` or a unit `enum`.
   - `radios("groupName", [("val", "Label"), ...])`.
-  - `jsonOnly(T)` and `json(T)` for non-form wire fields such as arrays, nested structs, or `Json`.
+  - `hidden(T)` to omit a form-eligible primitive (such as a server-assigned `id : hidden(String)`) from `<Name.Form>` while keeping the form submittable.
 
 **Generated API:**
 
@@ -327,16 +329,16 @@ component Name:
   bind       b : T                              -- two-way bound prop via bind:b={parentField}
   collection rows : ChildComp                   -- array of child component models owned by the parent
   key        idField                            -- key field for collection children; disallows event and bind
-  event      evName[(a: T, b: U)]               -- child-to-parent callback via onEvName={...} or evName={...}
+  event      evName[(a: T, b: U)]               -- child-to-parent callback via evName={...}
   start      CmdExpr                            -- initial Cmd run on mount
-  route [field] : RouteType = init [:           -- URL-synced route field; defaults to name route
+  route [field] [: RouteType] = init [:         -- URL-synced route field; defaults to name route; infers RouteType from init
     case .post(id): ...                         -- optional on-route-change action statements
   ]
   port outName : ArgType                        -- outbound JS port invoked via outName.send(val)
   port inName(arg: ArgType): suite              -- inbound JS port handler
   query q [: T] = Srv.method(args...) [if cond | if let pat = e[, guards]]
   subscribe s = Srv.chan(args...) [if cond | if let pat = e[, guards]]:
-    reconnect Reconnect.backoff(500, 30000, none)
+    reconnect backoff(500ms, 30s, none)
     on_join[(snap)]: suite
     on_message(ev): suite
     on_status(st): suite
@@ -355,7 +357,12 @@ component Name:
   action actName[(p: T, ...)]: suite
   invariant invName: pred1, pred2 [holds_in view [assuming p]] [using [l1]] [prove: ...]
   invariant rowInv: pred for_each rows [holds_in view] [using lem] [prove: ...]
-  example exName[(p: T)] [with props {...}] [from {...}] [where ...]: step1, step2 -> goal [emits e] [prove: ...]
+  example exName[(p: T)] [where ...]: step1, step2 -> goal [emits e] [prove: ...]
+  example exName[(p: T)] [where ...]:                   -- or indented Arrange / Act / Assert block:
+    with props = { ... }                                -- optional prop overrides
+    with state = { ... }                                -- optional initial state overrides
+    .step1                                              -- action step or `on Srv.fn => ok(v) | error(...)`
+    expect goal                                         -- state assertion or `expect emits .ev(v)`
   view:
     <main>...</main>
 ```
@@ -391,8 +398,8 @@ Lowercase tags such as `<div>` and `<button>` are verified against `Html.valid` 
   - Style splices: `{myStyle}`, `{activeStyle if active else idleStyle}`, or `{btnBase} {btnActive if active}`.
   - Dynamic inline CSS: `{inlineStyle([width(px(w)), opacity(0.5)])}` or `{styleVars([AppTheme.primary.set(hex("#2563eb"))])}`.
 - **Events and two-way binding:**
-  - Event attributes: `onClick`, `onDoubleClick`, `onMouseDown`, `onMouseUp`, `onFocus`, `onBlur`, and `onSubmit` dispatch actions with no payload; `onInput`, `onChange`, `onKeydown`, and `onKeyup` pass a `String`; `onCheck` passes a `Bool`. Note the lowercase `d` and `u` in `onKeydown` and `onKeyup`.
-  - Action dispatch: `onClick={.increment}`, `onClick={.delete(item.id)}`, `onInput={.setDraft}`, `onCheck={.setDone}`, `onKeydown={.handleKey}`, `onSubmit={.save}`.
+  - Event attributes: `onClick`, `onDoubleClick`, `onMouseDown`, `onMouseUp`, `onFocus`, `onBlur`, and `onSubmit` dispatch actions with no payload; `onInput`, `onChange`, `onKeyDown`, and `onKeyUp` pass a `String`; `onCheck` passes a `Bool`.
+  - Action dispatch: `onClick={.increment}`, `onClick={.delete(item.id)}`, `onInput={.setDraft}`, `onCheck={.setDone}`, `onKeyDown={.handleKey}`, `onSubmit={.save}`.
   - Inline mutations desugar automatically into synthetic actions:
     - `onClick={count += 1; draft = ""}`
     - `onInput={draft = _}`, or shorthand `bind={draft}` on `<input>`, `<textarea>`, and `<select>`. On `<input type="checkbox"/>`, `bind={flag}` binds `checked` and `onCheck`.
@@ -401,7 +408,7 @@ Lowercase tags such as `<div>` and `<button>` are verified against `Html.valid` 
   - Parent-to-child two-way bind: `<Child bind:value={parentField}/>`.
 - **Built-in JSX elements:**
   - `<SchemaName.Form [bind={draftField}] [reset[=cond]] [ctxProp={...}] onSubmit={.handleValid}/>` renders a validated form whose submit button stays disabled until `SchemaName.canSubmit` holds.
-  - `<Await of={resOrQuery} as={v} [err={e}] [loading={...}] [failed={...}] [idle={...}]>{...}</Await>` renders `Resource α` or `Cached α` exhaustively.
+  - `<Await of={resOrQuery} as={v} [err={e}] [loading={...}] [failed={...}] [idle={...}]>{...}</Await>` renders `Resource α` or `Cached α` exhaustively. Accepts a single child element, multiple sibling children (with `as={v}`), `{for ...}` loops, or a `{v => ...}` lambda.
 
 ### 4.3 Component Composition Modes
 
@@ -428,7 +435,7 @@ query details = BooksApi.get(id) if let some(id) = selectedId, user.isSome
 
 ```lean
 subscribe room = ChatSrv.messages(roomId) if user.isSome:
-  reconnect Reconnect.backoff(500, 30000, none)
+  reconnect backoff(500ms, 30s, none)
   on_join(snapshot): msgs = snapshot
   on_message(ev): msgs.push(ev)
   on_status(st): connStatus = st
@@ -480,7 +487,7 @@ There are three ways to call an RPC from a client `action` or `fn`:
 
 ### 4.5 Client `Cmd`, `Resource`, and `Cached` APIs
 
-- **`Cmd`:** `Cmd.none`, `Cmd.batch([...])`, `Cmd.navigate(target)`, `Cmd.pushUrl(target)`, `Cmd.replaceUrl(target)`, `Cmd.openExternal(url)`, `Cmd.back`, `Cmd.forward`, `Cmd.storageSet(k, v)`, `Cmd.storageRemove(k)`, `Cmd.storageClear`, `Cmd.storageGet(k, v => .got(v))`, `Cmd.copy(text)`, `Cmd.paste(t => .pasted(t))`, `Cmd.focus(id)`, `Cmd.blur(id)`, `Cmd.select(id)`, `Cmd.scrollIntoView(id)`, `Cmd.after(ms, .tick)`, `Cmd.afterKeyed(k, ms, .tick)`, `Cmd.cancel(k)`, `Cmd.setTitle(t)`, `Cmd.randomInt(lo, hi, n => .got(n))`, `Cmd.download(file, mime, content)`, `Cmd.pickFile(accept, r => .picked(r))`, `Cmd.pickFileBytes(accept, maxBytes, r => .picked(r))`.
+- **`Cmd`:** `Cmd.none`, `Cmd.batch([...])`, `Cmd.navigate(target)`, `Cmd.pushUrl(target)`, `Cmd.replaceUrl(target)`, `Cmd.openExternal(url)`, `Cmd.back`, `Cmd.forward`, `Cmd.storageSet(k, v)`, `Cmd.storageRemove(k)`, `Cmd.storageClear`, `Cmd.storageGet(k, v => .got(v))`, `Cmd.copy(text)`, `Cmd.paste(t => .pasted(t))`, `Cmd.focus(id)`, `Cmd.blur(id)`, `Cmd.select(id)`, `Cmd.scrollIntoView(id)`, `Cmd.after(d, .tick)`, `Cmd.afterKeyed(k, d, .tick)`, `Cmd.cancel(k)`, `Cmd.setTitle(t)`, `Cmd.randomInt(lo, hi, n => .got(n))`, `Cmd.download(file, mime, content)`, `Cmd.pickFile(accept, r => .picked(r))`, `Cmd.pickFileBytes(accept, maxBytes, r => .picked(r))`.
 - **`Resource α`:** Constructors `.idle`, `.loading`, `.ok(v)`, and `.failed(err)`. Methods: `.isIdle`, `.isLoading`, `.isOk`, `.isFailed`, `.toOption`, `.error?`, `.map(f)`, `.all(p)`, and `r ?? fallback`.
 - **`Cached α`:** Fields `state : Resource α`, `data : α?`, and `refreshing : Bool`. Methods: `.isLoading`, `.isRefreshing`, `.error`, `.all(p)`, and `c ?? fallback`.
 
@@ -620,13 +627,16 @@ component Counter:
   state count = 0
   action inc: count += 1
   action reset: count = 0
-  example canReachTwo: inc, inc -> count == 2
-  example withAsync(q: Nat) from { count = 1 } where 1 <= q <= 5:
-    buy(q), on Store.placeOrder => ok(9) -> count == 9
+  example canReachTwo: .inc, .inc -> count == 2
+  example withAsync(q: Nat) where 1 <= q <= 5:
+    with state = { count = 1 }
+    .buy(q)
+    on Store.placeOrder => ok(9)
+    expect count == 9
   view: <span>{count}</span>
 ```
 
-Async steps use reply stubs: `on Srv.fn => ok(val)`, `on Srv.fn => error(.tag[, "msg"])`, or `on Srv.fn => error("msg")`. Traces also accept optional `with props { p = v }`, `from { f = v }`, `where cond`, and `emits .ev(v)`.
+Short examples can use the one-line form `step1, step2 -> goal [emits .ev(v)] [prove: ...]`. Multi-step or setup-bearing examples use an indented block with `with props = { p = v }`, `with state = { f = v }`, action steps, async reply stubs (`on Srv.fn => ok(val)`, `on Srv.fn => error(.tag[, "msg"])`, or `on Srv.fn => error("msg")`), `expect <pred>`, and `expect emits .ev(v)`.
 
 ### 6.4 Collection Lifts, Failed Proofs, and When to Skip Invariants
 
@@ -650,7 +660,7 @@ external StripeApi:
   put  "/v1/files/{path*}" upload(path: String, body: Bytes) -> Unit
   ws   "/v1/stream/:room"  live(room: String) -> StreamEv:
     requires room.length >= 1
-    reconnect Reconnect.backoff(500, 30000, none)
+    reconnect backoff(500ms, 30s, none)
     send(msg: OutMsg):
       requires msg.text.length >= 1
   invariant httpsOnly: all o in origins: o.startsWith("https://")
@@ -667,12 +677,12 @@ external StripeApi:
 -- Option A: Managed auth with automatic dev IdP, preview IdP, and prod managed OIDC
 auth AppAuth:
   managed [google, github, email]
-  session ttl = 7200
+  session ttl 2h
   claims:
     email : String = ""
     role  : String = "member"
     orgId : String?
-  invariant shortSession: session_ttl <= 86400
+  invariant shortSession: session_ttl <= 24h
   invariant hasGoogle: "google" in providers
 
 -- Option B: Explicit OIDC; cannot mix with managed
@@ -682,7 +692,7 @@ auth CustomAuth:
   clientId     env("OIDC_CLIENT_ID", "my-app")
   clientSecret secret("OIDC_CLIENT_SECRET")             -- optional for public PKCE clients
   providers    [google, github]
-  session ttl  = 3600
+  session ttl  1h
   claims:
     email : String = ""
 ```
@@ -746,8 +756,8 @@ database AppDb:
     rejects badTitle from draftNote: title = ""
     example transition publish: draftNote -> status = "published", version = 1
     rejects transition rewind: { draftNote with status = "archived" } -> status = "draft"
-    example read memberCanRead: user = "u1", row = draftNote, snap memberships = [{ orgId = 10, userId = "u1" }]
-    rejects read outsiderBlocked: user = "u2", row = draftNote, snap memberships = [{ orgId = 10, userId = "u1" }]
+    example read memberCanRead: user = "u1", row = draftNote, db memberships = [{ orgId = 10, userId = "u1" }]
+    rejects read outsiderBlocked: user = "u2", row = draftNote, db memberships = [{ orgId = 10, userId = "u1" }]
 
   invariant allTablesHaveRead: all t in tables: t.hasReadPolicy
 ```
@@ -868,7 +878,7 @@ service BillingSvc:                                     -- reusable stateless ba
     return await db.orgs.where(r => r.id == orgId).sum("cents")?
   invariant noSecretsLeaked: "STRIPE_KEY" in secrets
   example balanceCheck:
-    with user "u1"
+    with user = "u1"
     with db db.orgs = [...]
     call getBalance(1)
     expect ok(0)
@@ -921,25 +931,25 @@ server [stateless] AppServer:                           -- stateless forbids in-
 
   -- Custom HTTP routes: get, post, put, patch, delete
   post "/webhooks/stripe":
-    requires system("stripe", stripe = webhookSec, header = "stripe-signature", tolerance = 300)
+    requires system("stripe", stripe = webhookSec, header = "stripe-signature", tolerance = 5m)
     -- Other system authenticators:
     --   hmac_sha256 = sec, header = "x-hub-signature-256", prefix = "sha256="
     --   secret = sec, header = "x-cron-key"
     --   bearer = sec
-    setCookie("sid", "val", maxAge = 3600, secure = true, httpOnly = true, sameSite = "Lax")
+    setCookie("sid", "val", maxAge = 1h, secure = true, httpOnly = true, sameSite = "Lax")
     clearCookie("old_sid")
     return json({ ok = true }, status = 200)            -- helpers: text, json, html, redirect, bytes
 
   -- Server-Sent Events route
   stream "/events":
     requires auth
-    send("hello", event = "greeting", id = "1", retry = 3000)
+    send("hello", event = "greeting", id = "1", retry = 3s)
 
   -- WebSocket channel
   channel room(code: String) -> PublicEv:
     requires auth, 1 <= code.length <= 32
     ensures event.code == code
-    reconnect Reconnect.backoff(500, 30000, none)
+    reconnect backoff(500ms, 30s, none)
     project(raw: RawEv):                                -- optional per-subscriber projection running per viewer
       if ctx.userId.getD("") in raw.hiddenFrom:
         ensures result.secret == none
@@ -957,20 +967,21 @@ server [stateless] AppServer:                           -- stateless forbids in-
   every 60 s cleanup -> Bool:                           -- returning true runs next batch immediately; false sleeps
     return false
 
-  -- Kernel-verified server tests
+  -- Kernel-verified server tests (one-liner or indented Arrange / Act / Assert block)
+  example healthOk: get "/health" -> status == 200
   example stripeWebhook:
     with now = 1700000000000
     with env "WEBHOOK_SECRET" = "whsec_test"
-    with user "u1"                                      -- also: with user none, with role "admin", with principal = .system "cron", with session = true
+    with user = "u1"                                    -- also: with user = none, with role = "admin", with principal = .system "cron", with session = true
     with header "x-custom" = "1"
     with query = "a=1"
     with body = "{\"ok\":true}"
-    with http POST "https://api.example.com/charge" => 200 "{\"id\":\"ch_1\"}"  -- or with http_error ... => 500 "err"
+    with http POST "https://api.example.com/charge" => 200 "{\"id\":\"ch_1\"}"  -- or => error(500, "err")
     with proc "git" => 0 "abc123"
     with file "/tmp/a.txt" = "hi"
     with db db.notes = [AppDb.notes.draftNote]
     call createNote("Hi", "Body")                       -- or post "/webhooks/stripe" / get "/..."
-    expect ok                                           -- or expect ok(val), expect error, expect error(401), expect status == 200
+    expect ok                                           -- or expect ok(val), expect error, expect error(401), expect error(.tag[, "msg"]), expect error("msg"), expect status == 200
     expect http_calls == 0 and db_queries >= 1 and db_count("notes") == 2 and state.reqCount == 1
 ```
 
@@ -1011,13 +1022,13 @@ deploy ProdDeploy:
     protection team_only                                -- team_only or public; managed auth forbids public
     ttl        7d
   invariant euOnly: all r in regions: r.inEu
-  invariant safePreview: preview.protection == team_only and preview.ttl_sec <= 7 * 86400
+  invariant safePreview: preview.protection == team_only and preview.ttl <= 7d
 ```
 
 - **Valid `regions`:** `us_central1`, `us_east1`, `us_east4`, `us_west1`, `europe_west1`, `europe_west4`, `asia_east1`, and `asia_northeast1`. `r.inEu` is true for `europe_west1` and `europe_west4`.
 - **Compute tiers:** `standard` gives 2 GB and 1 vCPU, `performance` gives 4 GB and 2 vCPU, `large` gives 8 GB and 4 vCPU, and `xlarge` gives 16 GB and 8 vCPU.
-- **Compile-time safety gates:** Stateful servers without `stateless` are restricted to one region. WebSocket channels require `timeout >= 60s`. Loopback defaults in `env` are rejected. Ephemeral `local` Postgres is rejected in `prod` and `staging`. Managed auth forbids `preview.protection == public`.
-- **Invariant scope:** `regions`, `domain`, `compute`, `preview.protection`, `preview.subdomain`, `preview.host`, `preview.ttl_sec`, plus region, tier, and protection enum names.
+- **Compile-time safety gates:** Stateful servers without `stateless` are restricted to one region. WebSocket channels require `timeout >= 60s`. Loopback defaults in `env` are rejected. Ephemeral `local` Postgres is rejected in `prod` and `staging`. Managed auth forbids `preview` `protection public` (checked in invariants as `preview.protection == .pub`).
+- **Invariant scope:** `regions`, `domain`, `compute`, `timeout`, `preview.protection`, `preview.subdomain`, `preview.host`, `preview.ttl`, plus region, tier, and `team_only` (or `.pub`).
 
 ---
 
@@ -1044,9 +1055,9 @@ Never write `await` on pure crypto or fast local builtins; awaiting them is a co
 |---|---|---|
 | **Pure crypto** | No, compile error if awaited | `Crypto.sha256`, `Crypto.sha256Hex`, `Crypto.hmacSha256`, `Crypto.hmacSha256Hex`, `Crypto.constEq`, `hashBearerToken`. Accepts `String`, `Bytes`, or `Secret`. |
 | **Fast local effects** | No, auto-hoisted; compile error if awaited | `Time.nowMs()`, `Time.nowSec()`, `Timestamp.now()`, `Random.hex(n)`, `Random.bytes(n)`, `Random.uuid()`, `Uuid.v4()`, `Uuid.v7()`, `newId([pfx, bytes])?`, `mintBearerToken(uid[, ttlSec, secEnv])?` |
-| **Sleep** | Yes | `Time.sleepMs(ms)`, `Time.sleepSec(sec)` |
+| **Sleep** | Yes | `Time.sleep(d)` (takes a `Duration`, e.g. `Time.sleep(250ms)`, `Time.sleep(2s)`) |
 | **Filesystem `Fs`** | Yes | `Fs.readBytes(p)?`, `Fs.readText(p)?`, `Fs.writeBytes(p, bs)?`, `Fs.writeText(p, s)?`, `Fs.mkdirAll(p)?`, `Fs.removeAll(p)?`, `Fs.pathExists(p)`, `Fs.mktempDir([pfx])?` |
-| **Subprocess `Proc`** | Yes | `Proc.exec(cmd, args[, cwd?, env])? -> ProcOutput`, `Proc.execOk(...) -> String`, `Proc.spawn(...) -> ProcHandle`, `Proc.wait(h[, timeoutMs])? -> ProcOutput?`, `Proc.kill(h)? -> ProcOutput`, and `Proc.execWithHeartbeat(...) -> ProcRunResult` without shell interpolation |
+| **Subprocess `Proc`** | Yes | `Proc.exec(cmd, args[, cwd?, env])? -> ProcOutput`, `Proc.execOk(...) -> String`, `Proc.spawn(...) -> ProcHandle`, `Proc.wait(h[, timeout])? -> ProcOutput?`, `Proc.kill(h)? -> ProcOutput`, and `Proc.execWithHeartbeat(...) -> ProcRunResult` without shell interpolation |
 | **Webhooks `Webhook`** | Yes | `Webhook.postJson(url, payload)?`, `Webhook.postBytes(url, mime, bs)?`, `Webhook.postRaw(url, hdrs, bs)?`. Takes an SSRF-guarded `WebhookUrl` from `WebhookUrl.parse?`. |
 | **GCP OIDC HTTP `Http`** | Yes | `Http.getOidc(url[, hdrs, aud?])?`, `Http.getOidcString(...)`, `Http.getOidcJson(...)`, `Http.postOidcJson(url, body[, aud?])?` |
 | **Dynamic Postgres `Db.postgres`** | Yes, on query methods | `let pg = Db.postgres(url[, ssrf_guard = true][, name = "dynamic_pg"])`. Read-only methods: `pg.listSchemas()`, `pg.listTables(schema)`, `pg.listColumns(sql!"t")`, `pg.listIndexes(...)`, `pg.listKeyColumns(...)`, `pg.listTableStats(...)`, `pg.countRows(sql!"t")`, `pg.selectRows(sql!"t", limit, offset)`, `pg.selectCols(...)`. |
@@ -1063,7 +1074,7 @@ open Qed
 
 auth AppAuth:
   managed [google, github]
-  session ttl = 7200
+  session ttl 2h
   claims:
     email : String = ""
 
@@ -1191,4 +1202,4 @@ deploy Prod:
 16. **Expecting bare `requires auth` to bind `user` or `uid`:** Bare `requires auth` only enforces authentication (`ctx.userId != none`) without injecting a variable. Write `requires auth(user)` (or `requires auth(uid)`) when you want the authenticated user/id bound in scope.
 17. **Passing a fallback to `secret(...)` or omitting the default on `env(...)`:** `secret("KEY")` takes strictly one argument (no hardcoded defaults); `env("KEY", "default")` takes strictly two arguments and is always an infallible `String`.
 18. **Mixing a single element and a `<>...</>` fragment in `if`/`else` JSX:** Both branches of `{if c: a else: b}` must have the same type, either both single `Html` elements or both `<>...</>` fragments.
-19. **Using `onKeyDown` or `role` incorrectly in JSX:** Keyboard handlers are spelled `onKeydown` and `onKeyup` with lowercase `d` and `u`. `role="x"` sets `data-role="x"` for Qed view invariants; use `ariaRole="dialog"` for WAI-ARIA `role`.
+19. **Confusing `role` and `ariaRole` in JSX:** `role="x"` sets `data-role="x"` for Qed view invariants; use `ariaRole="dialog"` for WAI-ARIA `role`.

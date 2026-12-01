@@ -9,13 +9,13 @@ auth CloudAuth:
   audience  env("QED_AUTH_AUDIENCE", "qed-cloud-test")
   clientId  env("QED_AUTH_CLIENT_ID", "qed-cloud-test")
   providers [email, google, github]
-  session   ttl = 7200
+  session   ttl 2h
   claims:
     email    : String = ""
     role     : String = "member"
     orgId    : String?
     verified : Bool   = false
-  invariant shortSession: session_ttl <= 86400
+  invariant shortSession: session_ttl <= 24h
   invariant hasGoogle: "google" in providers
   invariant notManaged: not is_managed
 external BillingApi:
@@ -83,8 +83,12 @@ check_decls [CloudAuth.shortSession, CloudAuth.hasGoogle, CloudAuth.notManaged]
 expect_err "Invariant `BadAuthInv.tooShort` failed" in
   auth BadAuthInv:
     managed [google]
-    session ttl = 3600
-    invariant tooShort: session_ttl <= 60
+    session ttl 1h
+    invariant tooShort: session_ttl <= 1m
+expect_err "requires whole seconds (got `500ms`)" in
+  auth BadAuthSubSec:
+    managed [google]
+    session ttl 500ms
 example : Qed.LawfulJson CloudAuth.User × Qed.LawfulProto CloudAuth.User := (inferInstance, inferInstance)
 example : Qed.Auth.parseJwtAlg "none" = none ∧ Qed.Auth.parseJwtAlg "HS256" = none ∧ Qed.Auth.isSafeReturnTo "//evil.com" = false ∧ Qed.Auth.isSafeReturnTo "javascript:alert(1)" = false ∧
     (CloudAuth.loginUrl "//evil.com").raw = (CloudAuth.loginUrl "/").raw ∧ (CloudAuth.logoutUrl "//evil.com").raw = (CloudAuth.logoutUrl "/").raw ∧ (CloudAuth.loginUrl).raw = (CloudAuth.loginUrl "/").raw :=

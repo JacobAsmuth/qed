@@ -9,7 +9,7 @@ router R:
   newBook = "/new"
 
 schema Book:
-  id      : jsonOnly(String)
+  id      : hidden(String)
   title   : String where title.length >= 1
   author  : String where author.length >= 1
   year    : Nat    where 1 <= year <= 2026

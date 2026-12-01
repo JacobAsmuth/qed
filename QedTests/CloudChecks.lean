@@ -7,7 +7,7 @@ open Qed Qed.Cloud
 namespace CloudChecks
 auth ManagedAuth:
   managed [google, github, email]
-  session ttl = 7200
+  session ttl 2h
   claims:
     email : String = ""
     role  : String = "member"
@@ -57,11 +57,12 @@ deploy NotesDeploy:
     subdomain  "preview"
     protection team_only
     ttl        7d
-  invariant privatePreview:  preview.protection == team_only
+  invariant privatePreview:  preview.protection == team_only and preview.protection != .pub
   invariant hasProdDomain:   domain.isSome and preview.subdomain.isSome
   invariant includesCentral: us_central1 in regions
   invariant perfTier:        compute == performance
-  invariant ttlAtMostWeek:   preview.ttl_sec <= 7 * 86400
+  invariant timeoutFiveMin:  timeout == some(5m)
+  invariant ttlAtMostWeek:   preview.ttl <= 7d
     prove:
       decide
 deploy MinimalDeploy:
@@ -126,7 +127,8 @@ bad_db_raw "cannot override `prod` inside `managed postgres:` in `database BadMa
   || table t:
       id : Nat primary_key
 bad_deploy "Invariant `BadInv.wrongTier` failed" BadInv NotesApp : compute standard || invariant wrongTier: compute == xlarge
-bad_deploy "Unknown identifier `timeout`" BadInvField NotesApp : invariant badField: timeout == none
+bad_deploy "Unknown identifier `bogus_field`" BadInvField NotesApp : invariant badField: bogus_field == none
+bad_deploy "`timeout` requires whole seconds (got `500ms`)" BadSubSecTimeout NotesApp : timeout 500ms
 schema CloudLogBundle:
   metaJson: Json
   logs: Qed.Cloud.Protocol.RuntimeLogView[]

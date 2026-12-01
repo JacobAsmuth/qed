@@ -243,4 +243,27 @@ style badVerifyBtn:
 invariant badVerifyBtnReport:
   (findStylesContrastViolations(450, [], none, [goodContrastBtn, badVerifyBtn])).map(v => formatContrastX100(v.ratioX100)) == ["2.84:1"]
 expect_err "Invariant `badVerifyContrast` failed" in invariant badVerifyContrast: checkStylesContrast(450, [], none, [goodContrastBtn, badVerifyBtn])
+
+style blockCommentedCard:
+  /* leading full-line comment */
+  color: #111827 /* trailing comment */
+  /* multi-line
+     block comment */
+  background-color: #ffffff
+  grid-column: 1/-1
+  &:hover: /* header comment */
+    /* nested comment */
+    background-color: #f3f4f6
+  /* trailing comment at end of block */
+
+component BlockCommentStyleComp:
+  style box:
+    /* inside component style */
+    padding: 8px /* inline note */
+  view: <div {box}>ok</div>
+
+invariant blockCommentedCardOk:
+  Qed.Str.contains(blockCommentedCard.raw, "1/-1"),
+  Qed.Str.contains(blockCommentedCard.raw, "#111827"),
+  not Qed.Str.contains(blockCommentedCard.raw, "comment")
 end CssChecks

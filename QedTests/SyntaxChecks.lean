@@ -117,7 +117,7 @@ router RepoRoute:
   edit  = "/orgs/:org/repos/:repo/edit"
   issues(page: Nat) = "/orgs/:org/issues/:page"
 schema Ticket:
-  id       : jsonOnly(String)
+  id       : hidden(String)
   title    : String where title.length >= 3
   priority : Nat    where 1 <= priority <= 5
   urgent   : Bool
@@ -261,7 +261,7 @@ example : MultiParamAndAutoDefaults.update MultiParamAndAutoDefaults.init (.push
     MultiParamAndAutoDefaults.init.xs = #[] ∧ MultiParamAndAutoDefaults.init.x = none := ⟨rfl, rfl, rfl⟩
 bad_comp_view "use `Nat[]` instead of `Array Nat`" BadArrayType xs : Array Nat = [] || <span>{xs.size}</span>
 bad_schema "use `Nat?` instead of `Option Nat`" BadOptType : val : Option Nat
-bad_schema "use `jsonOnly(String)` with parentheses instead of `jsonOnly String`" BadJsonOnly : id : jsonOnly String
+bad_schema "use `hidden(String)` with parentheses instead of `hidden String`" BadHiddenNoParen : id : hidden String
 
 -- Python-esque ergonomics checks
 component PythonicShowcase:
@@ -487,7 +487,7 @@ component SubRoomChild:
   prop code : String
   state ticks : Nat = 0
   state latest : String = ""
-  start Cmd.after(10, .tick)
+  start Cmd.after(10ms, .tick)
   subscribe ws = SubHostSrv.feed(code):
     on_message(msg): latest = msg
   action tick: ticks += 1
@@ -1730,7 +1730,10 @@ component GuardLetElseComp:
     let some(_) = selected else return
     selected = none
   example guardMiss: .addSelected(5,) -> total == 0
-  example guardHit from { selected = some(7,), total = 1, }: .addSelected(3,) -> total == 11
+  example guardHit:
+    with state = { selected = some(7,), total = 1, }
+    .addSelected(3,)
+    expect total == 11
   view: <div><span>{total}</span></div>
 
 check_decls [recordCompoundUpdate_ensures, recordCompoundUpdate_example_updOk,
@@ -1992,5 +1995,188 @@ component BadCompLoopInv:
 bad_comp "`let mut n` shadows component field `n`" BadCompLetMutShadow : state n : Nat = 0 || action go: let mut n = 1; n += 1 || view: <span>{n}</span>
 bad_comp "cannot perform side effects, emit events, or call `mut fn` inside a `for` loop" BadCompEmitInFor : state n : Nat = 0 || event ping() || action go: for i in range(0, 2): ping.emit() || view: <span>{n}</span>
 
-check_decls [PureUnitFnComp.view, LoopAndCatchComp.app_view_eq]
+const defaultCacheTtl : Duration = 15m
+
+fn doubleDuration(d: Duration) -> Duration:
+  ensures result == 2 * d
+  match d:
+    case 0ms: return 0ms
+    case _: return d + d
+
+schema CachePolicySchema:
+  id     : hidden(String)
+  hidden : Bool
+  ttl    : Duration where 1s <= ttl, ttl <= 24h
+  example shortCache: id = "c1", hidden = false, ttl = 5m
+  rejects tooLong from shortCache: ttl = 7d
+
+database DurationColDb:
+  local "dur_col_test"
+  table timers:
+    id  : Nat      primary_key
+    ttl : Duration where 1s <= ttl, ttl <= 7d
+    policy read, write requires true
+    example t1: id = 1, ttl = 5m
+    rejects tBad from t1: ttl = 8d
+
+invariant durationArithmeticOk:
+  1m + 30s == 90s,
+  2 * 5m == 10m,
+  1h - 15m == 45m,
+  (500ms).ms == 500,
+  (7d).day == 7,
+  (2h).sec == 7200,
+  toString(500ms) == "500ms",
+  toString(7d) == "7d",
+  defaultCacheTtl == 15m,
+  doubleDuration(30s) == 1m,
+  Timestamp.fromEpochSeconds(100).add(5s) == Timestamp.fromEpochSeconds(105),
+  Timestamp.fromEpochSeconds(100).sub(10s) == Timestamp.fromEpochSeconds(90)
+
+example : Qed.LawfulJson Qed.Duration × Qed.LawfulProto Qed.Duration := (inferInstance, inferInstance)
+
+bad_schema "`json(T)` is not a schema codec" BadSchemaJsonArr : tags : json(String[])
+bad_schema "`json(T)` is not a schema codec" BadSchemaJsonStr : id : json(String)
+
+/-! ## Smaller Rough-Edge Regression Suite -/
+
+-- 1. Named arguments on user `fn` calls (all-named, mixed positional + named, default params, struct literals, Prop contracts)
+fn namedCalc(a: Nat, b: Nat = 10, c: Nat = 100) -> Nat:
+  return a + b * 2 + c * 3
+
+fn namedPred(x: Nat, floor: Nat = 5) -> Bool:
+  return x >= floor
+
+fn namedCalcCaller(x: Nat) -> Nat:
+  ensures namedPred(x = result, floor = 50)
+  let r1 = namedCalc(1, c = 2)
+  let r2 = namedCalc(a = x, c = 1)
+  return r1 + r2
+
+-- 2. Multiline `return\n  expr` + bare `return` followed by statement
+fn multilineReturnFn(x: Nat) -> Nat:
+  if x == 0:
+    return
+      10 + 20
+  return
+    x + 1
+
+fn bareReturnUnitFn(flag: Bool) -> Unit:
+  if flag:
+    return
+  let _ = 1
+  return
+
+-- 3. Pure `fn` `let-else` termination checks
+fn pureLetElseLoop(xs: Nat?[]) -> Nat:
+  let mut total = 0
+  for x in xs:
+    let some(v) = x else continue
+    total += v
+  return total
+
+expect_err "guard `let ... = ... else` branch must `return`, `break`, or `continue` on all paths" in
+  fn badPureLetElseInFor(xs: Nat?[]) -> Nat:
+    let mut total = 0
+    for x in xs:
+      let some(v) = x else:
+        total += 1
+      total += v
+    return total
+
+expect_err "guard `let ... = ... else` branch must `return` on all paths" in
+  fn badPureLetElseUnit(x: Nat?) -> Unit:
+    let some(v) = x else:
+      let _ = 1
+    let _ = v
+
+-- 4. `router` preserves explicit param order, rejects duplicate params & out-of-order partial annotations
+router ReorderedRoute:
+  * home = "/"
+  post(slug: String, id: Nat) = "/posts/:id/:slug"
+  pair(second: String, first: String) = "/:first/:second"
+
+expect_err "duplicate parameter `id` on route `dup`" in
+  router BadDupRouteParam:
+    dup(id: Nat, id: String) = "/:id"
+
+expect_err "lists partial parameter types out of URL path order" in
+  router BadPartialOrderRoute:
+    view(b: Nat, a: String) = "/:a/:mid/:b"
+
+-- 5. `component`: `route` type inference, `head:` top-level check, `key` preserving container defaults, `onKeyDown`/`onKeyUp`, multi-child `<Await>`
+component InferredRouteComp:
+  route = ReorderedRoute.home
+  state lastKey : String = ""
+  state items   : Resource String[] = .ok(["a", "b"])
+  action onDown(k: String): lastKey = k
+  action onUp(k: String): lastKey = k
+  view:
+    <div>
+      <input onKeyDown={.onDown} onKeyUp={.onUp}/>
+      <Await of={items} as={xs}>
+        <h2>Items</h2>
+        <ul>{for x in xs: <li key={x}>{x}</li>}</ul>
+      </Await>
+      <Await of={items} as={xs}> <span>{xs.size}</span> </Await>
+      <ul><Await of={items} as={xs} loading={<li>Loading</li>} failed={<li>Failed</li>}>{for x in xs: <li key={x}>{x}</li>}</Await></ul>
+    </div>
+
+component NamedInferredRouteComp:
+  route page = ReorderedRoute.post("hi", 7)
+  view: <span>{page.toPath}</span>
+
+component KeyedWithAutoDefaults:
+  state id   : Nat
+  state tags : String[]
+  state note : String?
+  key id
+  view: <div><span>{id}</span><span>{tags.size}</span></div>
+
+expect_err "could not infer `route` type from initializer" in
+  component BadAmbiguousRouteComp:
+    route = .home
+    view: <div/>
+
+expect_err "`head:` is only supported on top-level mountable components" in
+  component BadNonTopHeadComp:
+    prop title : String
+    head:
+      title title
+    view: <h1>{title}</h1>
+
+expect_err "<Await> with multiple children requires `as={val}`" in
+  def badAwaitMultiNoAs (_r : Resource Nat) : List (Html Unit) :=
+    <Await of={_r}><span>a</span><span>b</span></Await>
+
+expect_err "<Await> requires at least one child element" in
+  def badAwaitEmpty (_r : Resource Nat) : Html Unit :=
+    <Await of={_r} as={x}></Await>
+
+invariant roughEdgesOk:
+  namedCalc(1, c = 2) == 27,
+  namedCalc(a = 3, c = 1) == 26,
+  namedCalc(c = 1, a = 3, b = 2) == 10,
+  namedCalcCaller(5) == 55,
+  multilineReturnFn(0) == 30,
+  multilineReturnFn(4) == 5,
+  pureLetElseLoop([some(2), none, some(5)]) == 7,
+  ReorderedRoute.post("hello", 42).toPath == "/posts/42/hello",
+  ReorderedRoute.fromPath("/posts/42/hello") == some(ReorderedRoute.post("hello", 42)),
+  ReorderedRoute.pair("two", "one").toPath == "/one/two",
+  ReorderedRoute.fromPath("/one/two") == some(ReorderedRoute.pair("two", "one")),
+  NamedInferredRouteComp.init.page == ReorderedRoute.post("hi", 7),
+  ({ id = 9 } : KeyedWithAutoDefaults.State).tags == [] and ({ id = 9 } : KeyedWithAutoDefaults.State).note == none
+
+example : (match InferredRouteComp.view InferredRouteComp.init with
+    | .element "div" _ [
+        .element "input" [_, _] [],
+        .element "h2" [] [.text "Items"],
+        .element "ul" [] [.element "li" _ [.text "a"], .element "li" _ [.text "b"]],
+        .element "span" [] [.text "2"],
+        .element "ul" [] [.element "li" _ [.text "a"], .element "li" _ [.text "b"]]] => true
+    | _ => false) = true := rfl
+
+check_decls [PureUnitFnComp.view, LoopAndCatchComp.app_view_eq, CachePolicySchema.shortCache, DurationColDb.timers.t1, durationArithmeticOk,
+  namedCalcCaller_ensures, InferredRouteComp.app_view_eq, NamedInferredRouteComp.app_view_eq, roughEdgesOk]
 end SyntaxChecks

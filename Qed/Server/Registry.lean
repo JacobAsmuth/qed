@@ -79,7 +79,11 @@ section ReconnectParser
 open Lean Qed.Lang
 
 @[noinline] def parseReconnectExpr (exprStx : Syntax) : MacroM Reconnect := do
-  let parseNat (stx : Syntax) : MacroM Nat := let u := unwrapParens1 stx; if u.getKind == ``qedLitNum then pure (⟨u.getArg 0⟩ : TSyntax `num).getNat else Macro.throwErrorAt stx "expected a non-negative integer millisecond/retry literal in `reconnect` policy"
+  let parseDurMs (stx : Syntax) : MacroM Nat :=
+    match parseDurationExprMs? stx with
+    | some (_, _, ms) => pure ms
+    | none => Macro.throwErrorAt stx "expected a duration literal in `reconnect` policy (e.g. `500ms`, `30s`)"
+  let parseNat (stx : Syntax) : MacroM Nat := let u := unwrapParens1 stx; if u.getKind == ``qedLitNum then pure (⟨u.getArg 0⟩ : TSyntax `num).getNat else Macro.throwErrorAt stx "expected a non-negative integer retry count in `reconnect` policy"
   let parseOptNat (stx : Syntax) : MacroM (Option Nat) :=
     let u := unwrapParens1 stx
     if u.getKind == ``qedIdent && (u.getArg 0).getId == `none then pure none
@@ -89,7 +93,7 @@ open Lean Qed.Lang
   let u := unwrapParens1 exprStx
   if u.getKind == ``qedIdent then match (u.getArg 0).getId.eraseMacroScopes with
     | `off | `none => return .off | `default | `backoff => return .defaultPolicy
-    | nm => Macro.throwErrorAt u s!"unknown `reconnect` policy `{nm}`; use `off`, `fixed(ms[, max])`, or `backoff(initMs, maxMs[, max])`"
+    | nm => Macro.throwErrorAt u s!"unknown `reconnect` policy `{nm}`; use `off`, `fixed(delay[, max])`, or `backoff(initDelay, maxDelay[, max])`"
   else if u.getKind == ``qedCall && (u.getArg 0).getKind == ``qedIdent then
     let fn := ((u.getArg 0).getArg 0).getId.eraseMacroScopes
     let (pos, named) ← match splitCallArgsPure "reconnect" (u.getArg 2).getSepArgs (some ["maxRetries", "max"]) with | .ok r => pure r | .error (r, mg) => Macro.throwErrorAt r mg
@@ -97,16 +101,16 @@ open Lean Qed.Lang
     let getMax (i : Nat) := if pos.size == i + 1 then parseOptNat pos[i]! else pure (maxRet?.getD none)
     match fn with
     | `fixed =>
-        if pos.size == 1 || (pos.size == 2 && maxRet?.isNone) then return .fixed (← parseNat pos[0]!) (← getMax 1)
-        else Macro.throwErrorAt u "`reconnect fixed(...)` expects 1 or 2 arguments: `fixed(delayMs)` or `fixed(delayMs, maxRetries)`"
+        if pos.size == 1 || (pos.size == 2 && maxRet?.isNone) then return .fixed (← parseDurMs pos[0]!) (← getMax 1)
+        else Macro.throwErrorAt u "`reconnect fixed(...)` expects 1 or 2 arguments: `fixed(500ms)` or `fixed(500ms, 3)`"
     | `backoff =>
         if pos.size == 0 then return .backoff 250 30000 (maxRet?.getD none)
         else if pos.size == 2 || (pos.size == 3 && maxRet?.isNone) then
-          let (initMs, maxMs) := (← parseNat pos[0]!, ← parseNat pos[1]!)
-          if maxMs < initMs then Macro.throwErrorAt u s!"`reconnect backoff({initMs}, {maxMs})` requires `initialMs <= maxMs`" else return .backoff initMs maxMs (← getMax 2)
-        else Macro.throwErrorAt u "`reconnect backoff(...)` expects `backoff(initialMs, maxMs)` or `backoff(initialMs, maxMs, maxRetries)`"
+          let (initMs, maxMs) := (← parseDurMs pos[0]!, ← parseDurMs pos[1]!)
+          if maxMs < initMs then Macro.throwErrorAt u s!"`reconnect backoff(...)` requires initial delay ({initMs}ms) <= max delay ({maxMs}ms)" else return .backoff initMs maxMs (← getMax 2)
+        else Macro.throwErrorAt u "`reconnect backoff(...)` expects `backoff(500ms, 30s)` or `backoff(500ms, 30s, maxRetries)`"
     | _ => Macro.throwErrorAt u s!"unknown `reconnect` policy `{fn}`; use `off`, `fixed(...)`, or `backoff(...)`"
-  else Macro.throwErrorAt u "expected `reconnect` policy: `off`, `fixed(ms[, max])`, or `backoff(initMs, maxMs[, max])`"
+  else Macro.throwErrorAt u "expected `reconnect` policy: `off`, `fixed(delay[, max])`, or `backoff(initDelay, maxDelay[, max])`"
 
 @[noinline] def Reconnect.toSyntaxTerm : Reconnect → MacroM Term
   | .off => `(Qed.Reconnect.off) | .fixed d m? => `(Qed.Reconnect.fixed $(quote d) $(quote m?))

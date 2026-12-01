@@ -61,19 +61,25 @@ def compInvariantClause : Parser := pNode `Qed.compInvariantClause (
   optional (kw "using" >> "[" >> sepBy termParser "," >> "]") >>
   optional compInvProveClause)
 private def compExRecord : Parser := node `Qed.compExRecord ("{" >> commaSep (node `Qed.compExAssign (ident >> "=" >> pExpr)) >> "}")
+private def compExStep : Parser :=
+  node `Qed.compExOnReply (atomic (identEq `on >> ident >> "=>") >> (
+    node `Qed.compExReplyOk (atomic (identEq `ok) >> checkNoWsBefore "" >> "(" >> pExpr >> ")") <|>
+    node `Qed.compExReplyDomain (atomic (identEq `error >> checkNoWsBefore "" >> "(" >> "." >> checkNoWsBefore "") >> ident >> optional ("," >> pExpr) >> ")") <|>
+    node `Qed.compExReplyErr (atomic (identEq `error) >> checkNoWsBefore "" >> "(" >> pExpr >> ")"))) <|>
+  pExpr 55
+private def compExBlockItem : Parser :=
+  pNode `Qed.compExWithProps   (atomic (symbol "with" >> identEq `props >> "=") >> (atomic compExRecord <|> pExpr)) <|>
+  pNode `Qed.compExWithState   (atomic (symbol "with" >> identEq `state >> "=") >> (atomic compExRecord <|> pExpr)) <|>
+  pNode `Qed.compExExpectEmits (atomic (identEq `expect >> identEq `emits) >> pExpr) <|>
+  pNode `Qed.compExExpect      (atomic (identEq `expect >> notFollowedBy (identEq `emits) "emits") >> pExpr) <|>
+  pNode `Qed.compExStepItem    (notFollowedBy (symbol "with" <|> identEq `expect <|> identEq `prove) "step" >> sepBy1 compExStep ",")
 def compExampleClause : Parser := pNode `Qed.compExampleClause (
   atomic (symbol "example" >> ident) >>
   optional (checkNoWsBefore "" >> "(" >> commaSep1 compParam >> ")") >>
-  optional (node `Qed.compExWithProps (atomic (symbol "with" >> identEq `props) >> (compExRecord <|> ("=" >> pExpr)))) >>
-  optional (node `Qed.compExFrom (atomic (symbol "from") >> (compExRecord <|> pExpr))) >>
-  optional (symbol "where" >> sepBy1 pExpr ",") >>
-  ":" >> sepBy1 (
-    node `Qed.compExOnReply (atomic (identEq `on >> ident >> "=>") >> (
-      node `Qed.compExReplyOk (atomic (identEq `ok) >> checkNoWsBefore "" >> "(" >> pExpr >> ")") <|>
-      node `Qed.compExReplyDomain (atomic (identEq `error >> checkNoWsBefore "" >> "(" >> "." >> checkNoWsBefore "") >> ident >> optional ("," >> pExpr) >> ")") <|>
-      node `Qed.compExReplyErr (atomic (identEq `error) >> checkNoWsBefore "" >> "(" >> pExpr >> ")"))) <|>
-    pExpr 55) "," >> "->" >> pExpr >>
-  optional (node `Qed.compExEmits (atomic (identEq `emits) >> pExpr)) >>
+  optional (symbol "where" >> sepBy1 pExpr ",") >> ":" >>
+  (node `Qed.compExInline (checkLineEq >> sepBy1 compExStep "," >> "->" >> pExpr >>
+     optional (node `Qed.compExEmits (atomic (identEq `emits) >> pExpr))) <|>
+   node `Qed.compExBlock (checkColGt "expected indented `example` steps" >> many1Indent compExBlockItem)) >>
   qedOptProof)
 
 private def compHeadDirective : Parser :=
@@ -91,7 +97,7 @@ def compClause : Parser :=
   kwNode `Qed.compKeyClause `key ident <|>
   kwNode `Qed.compEventClause `event (ident >> compParamsOpt) <|>
   kwNode `Qed.compStartClause `start ((checkLineEq <|> checkColGt) >> pExpr) <|>
-  kwNode `Qed.compRouteClause `route (optional ident >> ":" >> pType >> "=" >> pExpr >> optional (":" >> many1 (checkColGt >> qedStmtCase))) <|>
+  kwNode `Qed.compRouteClause `route (optional ident >> optional (":" >> pType) >> "=" >> pExpr >> optional (":" >> many1 (checkColGt >> qedStmtCase))) <|>
   pNode `Qed.compPortOutClause (atomic (identEq `port >> ident >> ":") >> pType) <|>
   pNode `Qed.compPortInClause (atomic (identEq `port >> ident >> "(") >> ident >> ":" >> pType >> ")" >> ":" >> qedSuite) <|>
   pNode `Qed.compRpcQueryClause (atomic (identEq `query >> ident >> optional (":" >> pType) >> "=") >> ident >> "(" >> commaSep pExpr >> ")" >> optional compIfCond) <|>
@@ -103,7 +109,7 @@ def compClause : Parser :=
       kwNode `Qed.compSubOnMsg `on_message ("(" >> qedBinder >> ")" >> ":" >> qedSuite) <|>
       kwNode `Qed.compSubOnStatus `on_status ("(" >> qedBinder >> ")" >> ":" >> qedSuite)))) <|>
   pNode `Qed.compStyleClause (
-    atomic (identEq `style >> ident) >> optional Qed.StyleDsl.styleExtendsClause >> ":" >> many1 (checkColGt >> categoryParser `cssBlockItem 0)) <|>
+    atomic (identEq `style >> ident) >> optional Qed.StyleDsl.styleExtendsClause >> ":" >> Qed.StyleDsl.cssBlockItems) <|>
   kwNode `Qed.compStylesheetClause `stylesheet strLit <|>
   pNode `Qed.compHeadClause (
     atomic (identEq `head >> ":") >> checkColGt "expected indented `head` directives" >>

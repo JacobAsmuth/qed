@@ -34,6 +34,10 @@ private structure RouteAltInfo where mk ::
   let explicitBs ← Lang.mapCmd rawBs fun b => do
     let ty ← if (b.getArg 1).getNumArgs == 2 then do pure (← liftMacroM (lowerQedType ((b.getArg 1).getArg 1) false)).1 else pure strTy
     pure ((⟨b.getArg 0⟩ : Ident), ty)
+  let _ ← Lang.foldlCmd explicitBs (#[] : Array String) fun seen (b, _) => do
+    let nm := toString b.getId
+    if seen.contains nm then err b s!"duplicate parameter `{nm}` on route `{c.getId}`"
+    return seen.push nm
   let rawSegs := seg.elim #[toString c.getId] fun s => ((s.getString.splitOn "/").filter (· ≠ "")).toArray
   let pathDesc := seg.elim s!"`/{c.getId}`" fun s => s!"`{s.getString}`"
   if !rawSegs.any (·.startsWith ":") then return .mk c explicitBs (rawSegs.map Sum.inl ++ explicitBs.map (Sum.inr ·.1)) marked
@@ -48,7 +52,13 @@ private structure RouteAltInfo where mk ::
       params := params.push bt; segs := segs.push (.inr bt.1); seen := seen.push pname
   for (b, _) in explicitBs do
     unless seen.contains (toString b.getId) do err b s!"parameter `{b.getId}` on route `{c.getId}` is not referenced as `:{b.getId}` in path {pathDesc}"
-  return .mk c params segs marked
+  let finalParams ← if explicitBs.size == seen.size then pure explicitBs
+    else do
+      let explicitOrder := explicitBs.map (toString ·.1.getId)
+      if explicitOrder != seen.filter explicitOrder.contains then
+        err alt s!"route `{c.getId}` lists partial parameter types out of URL path order; either declare all parameters in `(...)` or match path order"
+      pure params
+  return .mk c finalParams segs marked
 
 @[noinline] private def mkRouterRowPure (tName : Name) (a : RouteAltInfo) : PureQuotM (Term × Term × Term × Term) := do
   let bs := a.params.map (·.1); let ctorId := mkIdent (tName ++ a.ctor.getId)

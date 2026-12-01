@@ -1,4 +1,5 @@
 import Qed.Cloud.Env
+import Qed.Date
 
 /-! ## Formal GCP Cloud Run & IAM Model (`Qed.Cloud.Gcp`) -/
 
@@ -67,7 +68,7 @@ deriving Inhabited, DecidableEq
 
 abbrev PreviewSpec.subdomain (p : PreviewSpec) : Option String := p.subdomain?
 abbrev PreviewSpec.host (p : PreviewSpec) : Option HostPattern := p.host?
-abbrev PreviewSpec.ttl_sec (p : PreviewSpec) : Nat := p.ttlSec
+abbrev PreviewSpec.ttl (p : PreviewSpec) : Qed.Duration := Qed.Duration.ofSec p.ttlSec
 
 def PreviewSpec.resolvedHost? (p : PreviewSpec) (prodDomain? : Option String) : Option HostPattern :=
   p.host?.orElse fun _ => match prodDomain?, p.subdomain? with | some prod, some sub => some (derivePreviewHost prod sub) | _, _ => none
@@ -76,6 +77,8 @@ structure DeploySpec where
   (name appName : String) (regions : List GcpRegion := [.us_central1]) (domain? : Option String := none)
   (compute : ComputeTier := .standard) (timeoutSec? : Option Nat := none) (preview : PreviewSpec := {})
 deriving Inhabited, DecidableEq
+
+abbrev DeploySpec.timeout (d : DeploySpec) : Option Qed.Duration := d.timeoutSec?.map Qed.Duration.ofSec
 
 inductive DeploySection where | regions | timeout | domain | preview
 deriving Inhabited, DecidableEq

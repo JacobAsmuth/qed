@@ -329,6 +329,7 @@ private def withOpenNs {α : Type} (ns : Name) (k : CommandElabM α) : CommandEl
     if acc.hoisted.isEmpty && acc.formDrafts.isEmpty && acc.resetForms.isEmpty then elabPureComponent rawSpec body'; return
   let rw ← collectSitesAndRewriteStateful rawSpec; let acc := rw.accum
   if let some rs0 := acc.specResolves[0]? then checkTopLevelMountable rawSpec rs0.callRef "speculative `predict`"
+  if let some hc := rawSpec.headClause? then checkTopLevelMountable rawSpec hc "`head:`"
   let allUsedRpcs := acc.hoisted.foldl (fun a h => h.info.usedRpcs.foldl pushUnique a) acc.usedRpcs
   let ownChans := rawSpec.subscriptions.foldl (init := #[]) fun a sub => match sub.chInfo.kind with | .fullstack _ srvShort _ => pushUnique a (srvShort, sub.chInfo.channelName) | _ => a
   let allUsedChannels := acc.hoisted.foldl (fun a h => h.info.usedChannels.foldl pushUnique a) ownChans

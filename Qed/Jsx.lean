@@ -61,7 +61,7 @@ private def normalizeText (lead raw : String) : String :=
   String.ofList (go (lead ++ raw).toList [] [] true)
 
 private def helperAttrs : List String :=
-  "value placeholder name href src action alt title style key role ariaRole onClick onInput onChange onCheck onKeydown onKeyup onSubmit onBlur onFocus onDoubleClick onMouseDown onMouseUp disabled required checked readOnly".splitOn " "
+  "value placeholder name href src action alt title style key role ariaRole onClick onInput onChange onCheck onKeyDown onKeyUp onSubmit onBlur onFocus onDoubleClick onMouseDown onMouseUp disabled required checked readOnly".splitOn " "
 private def flagAttrs : List String := ["disabled", "required", "checked", "readOnly"]
 private def attrHelper? : String → Option Name
   | "class" => some `Qed.cls | "type" => some `Qed.type'
@@ -96,7 +96,7 @@ private def validateHtmlTag (ref : Syntax) (tag : String) (parentCtx? : Option (
       | some nextCtx => pure nextCtx
       | none => Macro.throwErrorAt ref s!"invalid HTML5 nesting: <{tag}> is not allowed inside <{parentTag}> (browsers rewrite this tree during HTML parsing, causing hydration mismatch)"
 
-private inductive KidPart where | single (t : Term) | many (t : Term) deriving Nonempty
+private inductive KidPart where | single (t : Term) | many (t : Term) deriving Inhabited
 
 private def isCheckboxAttrs (attrStxs : Array Syntax) : Bool := attrStxs.any fun a =>
   a.getKind == ``attrNamed && tokenVal (a.getArg 0) == "type" && (a.getArg 1).getNumArgs == 2 &&
@@ -113,25 +113,51 @@ private def isCheckboxAttrs (attrStxs : Array Syntax) : Bool := attrStxs.any fun
   let lists ← if cur.isEmpty then pure lists else do pure (lists.push (← `([$cur,*])))
   if lists.isEmpty then `([]) else Lang.foldlPQ (lists.extract 1 lists.size) lists[0]! fun acc x => `($acc ++ $x)
 
-@[noinline] private def mkAwaitCallPure (ofT singleKid : Term) (asId? errId? : Option Ident) (attrs : Std.HashMap String Term) : PureQuotM Term := do
-  let readyT ← match asId? with | some b => `(fun $b:ident => $singleKid) | none => pure singleKid
+@[noinline] private def mkAwaitCallPure (methName : Name) (ofT readyBody : Term) (asId? errId? : Option Ident) (attrs : Std.HashMap String Term) : PureQuotM Term := do
+  let readyT ← match asId? with | some b => `(fun $b:ident => $readyBody) | none => pure readyBody
   let failT ← match attrs["failed"]?, errId? with
     | none, _ => `((fun (e : String) => Qed.Html.text e))
     | some f, some b => `(fun ($b:ident : String) => $f)
     | some f, none =>
-        let isEl := f.raw.getKind == ``qedCompTerm || (f.raw.getKind == ``Lean.Parser.Term.app && ((f.raw.getArg 0).getId == ``Qed.el || (f.raw.getArg 0).getKind == ``qedCompTerm))
+        let isEl := f.raw.getKind == ``qedCompTerm || (f.raw.getKind == ``Lean.Parser.Term.app && ((f.raw.getArg 0).getId.eraseMacroScopes == ``Qed.el || (f.raw.getArg 0).getKind == ``qedCompTerm))
         if isEl then `((fun (_ : String) => $f)) else pure f
-  `($(mkIdent `Qed.Resource.awaitView) $ofT $readyT $(← attrs["loading"]?.getDM `(Qed.Html.text "Loading…")) $failT $(← attrs["idle"]?.getDM `(Qed.Html.empty)))
+  `(($(mkIdent `Qed.ToResource.toResource) $ofT).$(mkIdent methName):ident $readyT $(← attrs["loading"]?.getDM `(Qed.Html.text "Loading…")) $failT $(← attrs["idle"]?.getDM `(Qed.Html.empty)))
 
 private def isMapCall (stx : Syntax) : Bool :=
   let s := if stx.getKind == ``Lean.Parser.Term.paren && stx.getNumArgs == 3 then stx.getArg 1 else stx
   s.getKind == ``Lean.Parser.Term.app && s.getNumArgs == 2 && (s.getArg 1).getNumArgs == 1 &&
   match s.getArg 0 with | .ident _ _ n _ => (match n.eraseMacroScopes with | .str _ "map" => true | _ => false) | _ => false
 
+private def isAwaitListCall (stx : Syntax) : Bool :=
+  let s := if stx.getKind == ``Lean.Parser.Term.paren && stx.getNumArgs == 3 then stx.getArg 1 else stx
+  s.getKind == ``Lean.Parser.Term.app && s.getNumArgs == 2 &&
+  (s.getArg 0).getKind == ``Lean.Parser.Term.proj && ((s.getArg 0).getArg 2).isIdent &&
+  ((s.getArg 0).getArg 2).getId.eraseMacroScopes == `viewList
+
+private def isListLowered (stx : Syntax) : Bool := isMapCall stx || isAwaitListCall stx
+
+private def isWsStrPart : KidPart → Bool
+  | .single t => (t.raw.isStrLit?.map (·.all Char.isWhitespace)).getD false
+  | .many _ => false
+
+private def trimWsParts (parts : Array KidPart) : Array KidPart :=
+  let lo := (Array.range parts.size).find? (!isWsStrPart parts[·]!) |>.getD parts.size
+  let hi := ((Array.range parts.size).reverse.find? (!isWsStrPart parts[·]!)).map (· + 1) |>.getD lo
+  if lo >= hi then #[] else parts.extract lo hi
+
+mutual
+private partial def isMultiChildAwait (el : Syntax) : Bool :=
+  if el.getKind == ``withChildren && tokenVal (el.getArg 1) == "Await" then
+    let kids := (el.getArg 4).getArgs.filter fun k => !(isJsxTextKid k && (tokenVal (k.getArg 0)).all Char.isWhitespace)
+    kids.size > 1 || (kids.size == 1 && (
+      let inner := kids[0]!.getArg 0
+      inner.getKind == ``jsxFragment || (!isJsxTextKid kids[0]! && !isJsxElementKid kids[0]! && isListJsxExpr (inner.getArg 1))))
+  else false
+
 private partial def isListJsxExpr (stx : Syntax) : Bool :=
   match stx.getKind with
-  | ``qedExprJsx => (stx.getArg 0).getKind == ``jsxFragment
-  | ``Qed.Lang.qedRawTerm => isMapCall (stx.getArg 1)
+  | ``qedExprJsx => let el := stx.getArg 0; el.getKind == ``jsxFragment || isMultiChildAwait el
+  | ``Qed.Lang.qedRawTerm => isListLowered (stx.getArg 1)
   | ``Qed.Lang.qedParen => (stx.getArg 1).getSepArgs.size == 1 && isListJsxExpr (stx.getArg 1).getSepArgs[0]!
   | ``Qed.Lang.qedIdent => (stx.getArg 0).getId.eraseMacroScopes == `children
   | ``Qed.Lang.qedTernary => isListJsxExpr (stx.getArg 0) || (extractOptElseExpr? (stx.getArg 3)).any isListJsxExpr
@@ -142,6 +168,7 @@ private partial def isListJsxExpr (stx : Syntax) : Bool :=
   | ``Qed.Lang.qedCall => (stx.getArg 0).getKind == ``Qed.Lang.qedProj && ((stx.getArg 0).getArg 2).isIdent && ((stx.getArg 0).getArg 2).getId.eraseMacroScopes == `map
   | ``Qed.Lang.qedExprFor => true
   | _ => false
+end
 
 mutual
 @[noinline] partial def expandJsxExpr (pPath : String) (parentCtx? : Option (String × HtmlCtx)) (fallback : MacroM Term) (stx : Syntax) : MacroM (Term × Bool) := do
@@ -150,10 +177,10 @@ mutual
       if j.getKind == ``qedExprJsx then elementToTerm pPath parentCtx? (j.getArg 0)
       else let sn := stxSnippet j; Macro.throwErrorAt j s!"unsupported JSX expression{if sn.isEmpty then s!"({j.getKind})" else s!" `{sn}`"}"
     lowerType := fun s => return (← lowerQedType s false).1, lowerPat := lowerQedPat, allowOptElse := true
-    optElseFallback := fun thenStx thenT => if isListJsxExpr thenStx || isMapCall thenT.raw then `([]) else fallback
-    wrapForMap := fun bodyStx bodyT mapT => if isListJsxExpr bodyStx || isMapCall bodyT.raw then `(($mapT).flatten) else pure mapT }
+    optElseFallback := fun thenStx thenT => if isListJsxExpr thenStx || isListLowered thenT.raw then `([]) else fallback
+    wrapForMap := fun bodyStx bodyT mapT => if isListJsxExpr bodyStx || isListLowered bodyT.raw then `(($mapT).flatten) else pure mapT }
   let exp ← lowerQedExpr hooks .val stx
-  return (exp, isListJsxExpr stx || isMapCall exp.raw)
+  return (exp, isListJsxExpr stx || isListLowered exp.raw)
 
 @[noinline] partial def expandAttrVal (valNode : Syntax) (fallback : MacroM Term) : MacroM Term := do
   let inner := valNode.getArg 1
@@ -212,7 +239,9 @@ private partial def expandKidExpr (pPath : String) (parentCtx? : Option (String 
       if isJsxElementKid k then
         let el := k.getArg 0
         if el.getKind == ``jsxFragment then parts := parts ++ (← collectKidParts pPath parentCtx? (el.getArg 1) (el.getArg 2).getArgs)
-        else parts := parts.push (.single (← elementToTerm pPath parentCtx? el))
+        else
+          let t ← elementToTerm pPath parentCtx? el
+          parts := parts.push (if isAwaitListCall t.raw then .many t else .single t)
       else parts := parts.push (← expandKidExpr pPath parentCtx? ((k.getArg 0).getArg 1))
     prev := k
   return parts
@@ -237,8 +266,13 @@ private partial def expandKidExpr (pPath : String) (parentCtx? : Option (String 
   let some ofT := attrs["of"]? | Macro.throwErrorAt stx "<Await> requires `of={resource}`"
   let (asId?, errId?) := (← attrs["as"]?.mapM (parseVar "as"), ← attrs["err"]?.mapM (parseVar "err"))
   if errId?.isSome && !attrs.contains "failed" then Macro.throwErrorAt stx "<Await>: `err={…}` requires a `failed={…}` view"
-  let #[.single singleKid] ← collectKidParts pPath parentCtx? opener kids | Macro.throwErrorAt stx "<Await> expects a single child element (with `as={val}`) or a lambda `{val => ...}`"
-  runPQMacro (mkAwaitCallPure ofT singleKid asId? errId? attrs)
+  let parts := trimWsParts (← collectKidParts pPath parentCtx? opener kids)
+  match parts with
+  | #[] => Macro.throwErrorAt stx "<Await> requires at least one child element (with `as={val}`) or a lambda `{val => ...}`"
+  | #[.single singleKid] => runPQMacro (mkAwaitCallPure `view ofT singleKid asId? errId? attrs)
+  | _ =>
+      if asId?.isNone then Macro.throwErrorAt stx "<Await> with multiple children requires `as={val}` (or pass a single lambda `{val => ...}`)"
+      runPQMacro do mkAwaitCallPure `viewList ofT (← mkKidListsPure parts) asId? errId? attrs
 
 @[noinline] partial def componentToTerm (pPath : String) (parentCtx? : Option (String × HtmlCtx)) (stx opener : Syntax) (tag : String) (attrStxs kids : Array Syntax) : MacroM Term := withRef stx do
   if tag == "Await" then return ← expandAwaitTag pPath parentCtx? stx opener attrStxs kids

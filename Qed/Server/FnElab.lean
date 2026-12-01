@@ -489,8 +489,11 @@ where
         let s := (⟨v.getArg 0⟩ : TSyntax `str).getString; if k == "header" && s.isEmpty then srvErrAt v s!"`header` in {sysDesc} must be non-empty"
         if k == "header" then return (m?, ← setOpt h? "`header` option" s, p?, t?) else return (m?, h?, ← setOpt p? "`prefix` option" s, t?)
     | "tolerance" =>
-        unless v.getKind == ``qedLitNum do srvErrAt v s!"`tolerance` in {sysDesc} must be a natural number (seconds)"
-        return (m?, h?, p?, ← setOpt t? "`tolerance` option" (⟨v.getArg 0⟩ : TSyntax `num).getNat)
+        let sec ← match parseDurationExprSec? v s!"`tolerance` in {sysDesc}" with
+          | .ok (some s) => pure s
+          | .ok none => srvErrAt v s!"`tolerance` in {sysDesc} must be a duration literal (e.g. `5m`, `300s`)"
+          | .error e => srvErrAt v e
+        return (m?, h?, p?, ← setOpt t? "`tolerance` option" sec)
     | _ => srvErrAt arg s!"unknown option `{k}` in {sysDesc}; expected `stripe`, `hmac_sha256`, `secret`, `bearer`, `header`, `prefix`, or `tolerance`"
   let some (mode, secId) := mode? | srvErrAt rExpr s!"{sysDesc} must specify one of `stripe = ...`, `hmac_sha256 = ...`, `secret = ...`, or `bearer = ...`"
   let reqHdr := match hdr? with | some hs => pure hs | none => srvErrAt rExpr s!"`{mode} = ...` in {sysDesc} requires `header = \"...\"`"

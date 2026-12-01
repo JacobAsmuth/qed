@@ -9,14 +9,14 @@ open Lean Parser Qed.Lang
 private abbrev pType : Parser := withPosition (categoryParser `qedType 0)
 private abbrev pExpr : Parser := categoryParser `qedExpr 0
 private def schemaCtxOpt : Parser := optional (checkLineEq >> "(" >> commaSep1 schemaCtxParamP >> ")")
-private def schemaFieldJsonOnly : Parser := node `Qed.schemaFieldJsonOnly (atomic (identEq `jsonOnly >> checkNoWsBefore "" >> "(") >> pType >> ")")
-private def schemaFieldCall     : Parser := node `Qed.schemaFieldCall (atomic (ident >> checkNoWsBefore "" >> "(") >> sepBy (categoryParser `qedCallArg 0) "," >> ")")
-private def schemaFieldSpec     : Parser := schemaFieldJsonOnly <|> schemaFieldCall <|> pType
+private def schemaFieldHidden : Parser := node `Qed.schemaFieldHidden (atomic ((identEq `hidden <|> identEq `json) >> checkNoWsBefore "" >> "(") >> pType >> ")")
+private def schemaFieldCall   : Parser := node `Qed.schemaFieldCall (atomic (ident >> checkNoWsBefore "" >> "(") >> sepBy (categoryParser `qedCallArg 0) "," >> ")")
+private def schemaFieldSpec   : Parser := schemaFieldHidden <|> schemaFieldCall <|> pType
 private def schemaFieldP        : Parser := node `Qed.schemaField (withPosition (
   ident >> ":" >> schemaFieldSpec >> optional (checkLineEq >> "=" >> pExpr) >> optional (checkColGt >> symbol "where" >> sepBy1 pExpr ",")))
-private def schemaExampleFieldP : Parser := node `Qed.schemaExampleField (checkColGt >> ident >> "=" >> pExpr)
-private def schemaExampleP      : Parser := node `Qed.schemaExample (withPosition (atomic (symbol "example" >> ident >> ":") >> sepBy1 schemaExampleFieldP ","))
-private def schemaRejectsP      : Parser := node `Qed.schemaRejects (withPosition (atomic (identEq `rejects >> ident >> ":") >> sepBy1 schemaExampleFieldP ","))
+private def schemaExampleFieldP : Parser := node `Qed.schemaExampleField (ident >> "=" >> pExpr)
+private def schemaExampleP      : Parser := node `Qed.schemaExample (withPosition (atomic (symbol "example" >> ident) >> optional (symbol "from" >> ident) >> ":" >> qedInlineOrIndent "expected `schema` example fields" schemaExampleFieldP))
+private def schemaRejectsP      : Parser := node `Qed.schemaRejects (withPosition (atomic (identEq `rejects >> ident) >> optional (symbol "from" >> ident) >> ":" >> qedInlineOrIndent "expected `schema` rejects fields" schemaExampleFieldP))
 private def schemaInvP          : Parser := node `Qed.schemaInv (withPosition (atomic (identEq `invariant >> ident >> ":") >> sepBy1 pExpr ","))
 def schemaItemP                 : Parser := schemaExampleP <|> schemaRejectsP <|> schemaInvP <|> schemaFieldP
 @[command_parser] def schemaCmd : Parser := opaqueP (node `Qed.schemaCmd (
@@ -44,9 +44,12 @@ section SchemaElab
 open Lean Elab Command Term Meta Qed.Lang
 
 @[noinline] private def lowerSchemaFieldSpec (stx : Syntax) : MacroM Term := match stx.getKind with
-  | `Qed.schemaFieldJsonOnly => do let t := (← lowerQedType (stx.getArg 2) false).1; runPQMacro `(jsonOnly $t)
-  | `Qed.schemaFieldCall     => do let args ← (stx.getArg 2).getSepArgs.mapM fun a => lowerSimpleQedExpr .val (a.getArg 0); runPQMacro (mkAppTermsPure ⟨stx.getArg 0⟩ args)
-  | _                        => do return (← lowerQedType stx false).1
+  | `Qed.schemaFieldHidden => do
+      if (stx.getArg 0).getId.eraseMacroScopes == `json then
+        Macro.throwErrorAt stx "`json(T)` is not a schema codec; write the type `T` directly (for example `Book[]`), or use `hidden(T)` to omit a form field such as `String` or `Nat` from `<Schema.Form>`"
+      let t := (← lowerQedType (stx.getArg 2) false).1; runPQMacro `(hidden $t)
+  | `Qed.schemaFieldCall   => do let args ← (stx.getArg 2).getSepArgs.mapM fun a => lowerSimpleQedExpr .val (a.getArg 0); runPQMacro (mkAppTermsPure ⟨stx.getArg 0⟩ args)
+  | _                      => do return (← lowerQedType stx false).1
 
 private def primSchemaTypes : Array (Name × Name) :=
   #[(``String, ``Qed.Codec.text), (``Nat, ``Qed.Codec.nat), (``Int, ``Qed.Codec.int), (``Bool, ``Qed.Codec.checkbox), (``Qed.Date, ``Qed.Codec.date)]
@@ -56,10 +59,10 @@ private def primSchemaTypes : Array (Name × Name) :=
   | 0 => return none
   | fuel + 1 =>
   if let `($fn:ident $arg:term) := rawSpec then
-    if fn.getId.eraseMacroScopes == `jsonOnly then
+    if fn.getId.eraseMacroScopes == `hidden then
       let some (base, ty?) ← resolveCodecBase? qctx fieldName arg fuel
-        | throwErrorAt rawSpec m!"schema field `{fieldName}` uses `jsonOnly(...)` on `{arg}`, which has no default `Codec` or JSON (`ToJson`/`FromJson`) instances."
-      return some (qctx.runPure `(Qed.Codec.jsonOnly $base), ty?)
+        | throwErrorAt rawSpec m!"schema field `{fieldName}` uses `hidden(...)` on `{arg}`, which has no default `Codec` or JSON (`ToJson`/`FromJson`) instances."
+      return some (qctx.runPure `(Qed.Codec.hidden $base), ty?)
   let scopedSpec := qctx.runPure `(open Qed.Codec in $rawSpec)
   let e ← elabTermAndSynthesize scopedSpec none; let ety ← whnf (← instantiateMVars (← inferType e))
   if ety.isAppOfArity ``Qed.Codec 1 then return some (scopedSpec, none)
@@ -68,7 +71,7 @@ private def primSchemaTypes : Array (Name × Name) :=
     if let some (_, codecNm) := primSchemaTypes.find? (eWhnf.isConstOf ·.1) then return some (mkCIdent codecNm, some rawSpec)
     if (← trySynthInstance (← mkAppM ``Qed.DefaultCodec #[e])) matches .some _ then return some (qctx.runPure `((Qed.DefaultCodec.codec : Qed.Codec $rawSpec)), some rawSpec)
     return none
-  throwErrorAt rawSpec m!"schema field `{fieldName}` must be a type (`String`, `Nat`, `Int`, `Bool`, `Date`, ...) or a `Codec` (e.g. `select([...])`, `textarea`, `jsonOnly(String)`), but this has type{indentExpr ety}"
+  throwErrorAt rawSpec m!"schema field `{fieldName}` must be a type (`String`, `Nat`, `Int`, `Bool`, `Date`, ...) or a `Codec` (e.g. `select([...])`, `textarea`, `hidden(String)`), but this has type{indentExpr ety}"
 
 private structure ResolvedField where mk ::
   (input valTy predTerm : Term) (isRefined hasCodec isJson isLawful isProto isLawfulP isBEq isLawfulBEq : Bool)
@@ -207,8 +210,8 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
   Qed.Diag.probeTermElabOk do discard <| elabTermEnsuringType (← `(by $tacStx:tactic)) (← elabType goalTerm); synthesizeSyntheticMVarsNoPostponing; return true
 
 @[noinline] private def mkSchemaRefinementTacsPure : PureQuotM (TSyntax `tactic × TSyntax `tactic) := do
-  let simpTac ← `(tactic| simp only [Qed.Codec.valid, Qed.Codec.refine, Qed.Codec.jsonOnly, Qed.Codec.text, Qed.Codec.textarea,
-      Qed.Codec.nat, Qed.Codec.int, Qed.Codec.checkbox, Qed.Codec.date, Qed.Codec.select, Qed.Codec.radios, Qed.Codec.json, Qed.Lang.QedVal.val_id])
+  let simpTac ← `(tactic| simp only [Qed.Codec.valid, Qed.Codec.refine, Qed.Codec.hidden, Qed.Codec.text, Qed.Codec.textarea,
+      Qed.Codec.nat, Qed.Codec.int, Qed.Codec.checkbox, Qed.Codec.date, Qed.Codec.select, Qed.Codec.radios, Qed.Lang.QedVal.val_id])
   return (simpTac, ← `(tactic| ((try $simpTac:tactic) <;> first | qedCloseGround | rfl | decide | omega | trivial | (simp_all; try qedCloseGround; try rfl; try decide; try omega))))
 
 @[noinline] private def mkRejectsNegTacPure (simpTac : TSyntax `tactic) : PureQuotM (TSyntax `tactic) :=
@@ -275,16 +278,23 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
   if seen.contains nm.getId then throwErrorAt nm s!"duplicate {label} `{nm.getId}` in `{blockDesc}`"
   return (seen.insert nm.getId, arr.push item)
 
-@[noinline] private def parseSchemaFieldAssigns (sc : SchemaCtx) (clauseKind : String) (stx : Syntax) : CommandElabM (Ident × Array (Syntax × Term)) := do
+@[noinline] private def parseSchemaFieldAssigns (sc : SchemaCtx) (priorExamples : Std.HashMap Name (Array (Syntax × Term)))
+    (clauseKind : String) (stx : Syntax) : CommandElabM (Ident × Array (Syntax × Term)) := do
   let (tId, fs, nameId) := (sc.t.getId, sc.fs, (⟨stx.getArg 1⟩ : Ident)); let (nm, validNames) := (nameId.getId, fs.toList.map (·.getId.toString))
-  let provided ← Lang.foldlCmd (stx.getArg 3).getSepArgs ({} : Std.HashMap String Syntax) fun acc entry => do
+  let baseVals? ← if (stx.getArg 2).getNumArgs == 2 then
+      let baseId : Ident := ⟨(stx.getArg 2).getArg 1⟩; let bn := baseId.getId.eraseMacroScopes
+      let some bv := priorExamples[bn]? | throwErrorAt baseId s!"Schema `{tId}` {clauseKind} `{nm}`: unknown base example `{bn}` (declare `example {bn}: ...` before referencing it)"
+      pure (some bv)
+    else pure none
+  let provided ← Lang.foldlCmd (extractInlineOrIndent (stx.getArg 4)) ({} : Std.HashMap String Syntax) fun acc entry => do
     let fid : Ident := ⟨entry.getArg 0⟩; let fName := fid.getId.toString
     unless validNames.contains fName do throwErrorAt fid s!"Schema `{tId}` {clauseKind} `{nm}`: unknown field `{fName}`{Qed.Diag.didYouMean fName validNames} (expected: {String.intercalate ", " validNames})"
     if acc.contains fName then throwErrorAt fid s!"Schema `{tId}` {clauseKind} `{nm}`: duplicate field `{fName}`"
     return acc.insert fName (entry.getArg 2)
-  let vals ← Lang.mapCmd fs fun f => do
-    let some valStx := provided[f.getId.toString]? | throwErrorAt stx s!"Schema `{tId}` {clauseKind} `{nm}`: missing required field `{f.getId.toString}`"
-    return (valStx, ← liftMacroCmd (lowerSimpleQedExpr .val valStx))
+  let vals ← Lang.mapCmd fs.zipIdx fun (f, i) => do
+    if let some valStx := provided[f.getId.toString]? then return (valStx, ← liftMacroCmd (lowerSimpleQedExpr .val valStx))
+    else if let some bv := baseVals? then return bv[i]!
+    else throwErrorAt stx s!"Schema `{tId}` {clauseKind} `{nm}`: missing required field `{f.getId.toString}`"
   return (nameId, vals)
 
 @[noinline] private def emitNamedSample (isPrivate : Bool) (t sampleName : Ident) (cbns : Array Ident) (cbts : Array Term) (tApp rhs : Term) (ref : Syntax) (emitSat : Bool) : CommandElabM Unit := do
@@ -298,9 +308,9 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
 @[noinline] private def checkSchemaSatAndExamples (sc : SchemaCtx) (resolved : Array ResolvedField)
     (finalDefs : Array (Option Term)) (whereRawExprs : Array (Array Syntax)) (exampleStxs rejectStxs : Array Syntax) : CommandElabM Unit := do
   let (simpTac, pfTac) ← Lang.runPQ mkSchemaRefinementTacsPure; let (tId, cbns, cbts, fs) := (sc.t.getId, sc.cbns, sc.cbts, sc.fs)
-  if !exampleStxs.isEmpty then
-    Lang.foldlCmd exampleStxs.zipIdx () fun _ (exStx, idx) => do
-      let (exName, rawVals) ← parseSchemaFieldAssigns sc "example" exStx; let exId := exName.getId
+  let priorExamples ← if !exampleStxs.isEmpty then
+    Lang.foldlCmd exampleStxs.zipIdx ({} : Std.HashMap Name (Array (Syntax × Term))) fun prior (exStx, idx) => do
+      let (exName, rawVals) ← parseSchemaFieldAssigns sc prior "example" exStx; let exId := exName.getId
       let fieldTerms ← Lang.mapCmd (fs.zip rawVals).zipIdx fun ((f, (valStx, valTerm)), i) =>
         mkCheckedFieldVal sc.refined[i]! cbns.isEmpty sc.preds[i]! valTerm valStx pfTac fun s =>
           m!"Schema `{tId}` example `{exId}` failed `where` constraint on field `{f.getId}`:\n  • value `{if s.isEmpty then "<value>" else s}` does not satisfy `{sc.whereLabels[i]!}`\n\nHint: Update `{f.getId}` in example `{exId}` so it satisfies `{sc.whereLabels[i]!}`, or weaken the `where` rule."
@@ -310,29 +320,32 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
           throwErrorAt exStx m!"Schema `{tId}` example `{exId}` failed `invariant`:\n  • values do not satisfy `{info.invLabel}`\n\nHint: Update example `{exId}` so it satisfies `{info.invLabel}`, or weaken the `invariant`."
       let rhs ← Lang.runPQ do match sc.invInfo? with | none => `({ $[$fs:ident := $fieldTerms:term],* }) | some info => `({ $[$fs:ident := $fieldTerms:term],*, _inv := by $(← mkInvTacPure pfTac info):tactic })
       emitNamedSample sc.isPrivate sc.t exName cbns cbts sc.tApp rhs exStx (idx == 0)
-  else if cbns.isEmpty then
-    Lang.foldlCmd resolved.zipIdx () fun _ (rf, i) => if rf.isRefined then
-      checkFieldUnsat fs[i]! rf.valTy rf.predTerm simpTac m!"Schema `{tId}` is unsatisfiable: field `{fs[i]!.getId}` has contradictory `where` constraints (`{sc.whereLabels[i]!}`) -- no value can ever satisfy it.\n\nHint: Fix or remove the conflicting `where` conditions on `{fs[i]!.getId}`."
-    else pure ()
-    if let some info := sc.invInfo? then checkSchemaInvUnsat sc info simpTac
-    if let some synthTerms ← Lang.foldlCmd resolved.zipIdx (some #[]) fun acc? (rf, i) => do
-        let some arr := acc? | return none
-        if let some d := finalDefs[i]! then return some (arr.push d)
-        return (← synthesizeFieldWitness? pfTac rf whereRawExprs[i]!).map arr.push then
-      let witId := mkIdentFrom sc.t (tId ++ `_witness)
-      match sc.invInfo? with
-      | none =>
-          Lang.elabPureCmd `(command| private def $witId : $(sc.t) := { $[$fs:ident := $synthTerms:term],* })
-          emitSatisfiableCmdsRaw sc.isPrivate sc.t cbns cbts sc.tApp sc.t witId
-      | some info =>
-          let (rawArgs, invTac) ← Lang.runPQ do
-            let args ← Lang.mapPQ (synthTerms.zip sc.refined) fun (tm, r) => if r then `(($tm).val) else pure tm
-            return (args, ← mkInvTacPure pfTac info)
-          if ← tryCheckPropWithTactic (← Lang.runPQ (mkAppTermsPure ⟨info.invId.raw⟩ rawArgs)) invTac then
-            Lang.elabPureCmd `(command| private def $witId : $(sc.t) := { $[$fs:ident := $synthTerms:term],*, _inv := by $invTac:tactic })
+      return prior.insert exId.eraseMacroScopes rawVals
+  else do
+    if cbns.isEmpty then
+      Lang.foldlCmd resolved.zipIdx () fun _ (rf, i) => if rf.isRefined then
+        checkFieldUnsat fs[i]! rf.valTy rf.predTerm simpTac m!"Schema `{tId}` is unsatisfiable: field `{fs[i]!.getId}` has contradictory `where` constraints (`{sc.whereLabels[i]!}`) -- no value can ever satisfy it.\n\nHint: Fix or remove the conflicting `where` conditions on `{fs[i]!.getId}`."
+      else pure ()
+      if let some info := sc.invInfo? then checkSchemaInvUnsat sc info simpTac
+      if let some synthTerms ← Lang.foldlCmd resolved.zipIdx (some #[]) fun acc? (rf, i) => do
+          let some arr := acc? | return none
+          if let some d := finalDefs[i]! then return some (arr.push d)
+          return (← synthesizeFieldWitness? pfTac rf whereRawExprs[i]!).map arr.push then
+        let witId := mkIdentFrom sc.t (tId ++ `_witness)
+        match sc.invInfo? with
+        | none =>
+            Lang.elabPureCmd `(command| private def $witId : $(sc.t) := { $[$fs:ident := $synthTerms:term],* })
             emitSatisfiableCmdsRaw sc.isPrivate sc.t cbns cbts sc.tApp sc.t witId
+        | some info =>
+            let (rawArgs, invTac) ← Lang.runPQ do
+              let args ← Lang.mapPQ (synthTerms.zip sc.refined) fun (tm, r) => if r then `(($tm).val) else pure tm
+              return (args, ← mkInvTacPure pfTac info)
+            if ← tryCheckPropWithTactic (← Lang.runPQ (mkAppTermsPure ⟨info.invId.raw⟩ rawArgs)) invTac then
+              Lang.elabPureCmd `(command| private def $witId : $(sc.t) := { $[$fs:ident := $synthTerms:term],*, _inv := by $invTac:tactic })
+              emitSatisfiableCmdsRaw sc.isPrivate sc.t cbns cbts sc.tApp sc.t witId
+    pure {}
   Lang.foldlCmd rejectStxs () fun _ rejStx => do
-    let (rejName, rawVals) ← parseSchemaFieldAssigns sc "rejects" rejStx; let rejId := rejName.getId
+    let (rejName, rawVals) ← parseSchemaFieldAssigns sc priorExamples "rejects" rejStx; let rejId := rejName.getId
     let (negGoal, negTac, hasChecks) ← Lang.runPQ do
       let mut checks ← Lang.foldlPQ (Array.range fs.size) (#[] : Array Term) fun acc i => if sc.refined[i]! then do return acc.push (← `($(sc.preds[i]!) $(rawVals[i]!.2))) else pure acc
       if let some info := sc.invInfo? then checks := checks.push (← mkAppTermsPure ⟨info.invId.raw⟩ (cbns.map (⟨·.raw⟩) ++ rawVals.map (·.2)))

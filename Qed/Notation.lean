@@ -32,8 +32,8 @@ def onMouseUp {msg : Type} (m : msg) : Attr msg := .on "mouseup" m
 
 def onInput {msg : Type} (handler : String → msg) : Attr msg := .onValue "input" handler
 def onChange {msg : Type} (handler : String → msg) : Attr msg := .onValue "input" handler
-def onKeydown {msg : Type} (handler : String → msg) : Attr msg := .onValue "keydown" handler
-def onKeyup {msg : Type} (handler : String → msg) : Attr msg := .onValue "keyup" handler
+def onKeyDown {msg : Type} (handler : String → msg) : Attr msg := .onValue "keydown" handler
+def onKeyUp {msg : Type} (handler : String → msg) : Attr msg := .onValue "keyup" handler
 
 def placeholder {msg : Type} (v : String) : Attr msg := .attr "placeholder" v
 def name {msg : Type} (v : String) : Attr msg := .attr "name" v

@@ -30,6 +30,7 @@ private def scanCssLine (input : String) : Nat → String.Pos.Raw → Bool → C
       if ch == '\n' || ch == '\r' then pos
       else if inStr then scanCssLine input fuel nxt (esc || ch == '\\' || ch != q) q (!esc && ch == '\\')
       else if ch == '"' || ch == '\'' then scanCssLine input fuel nxt true ch false
+      else if ch == '/' && !nxt.atEnd input && nxt.get input == '*' then pos
       else if ch == '-' && !nxt.atEnd input && nxt.get input == '-' then
         let a2 := nxt.next input; if a2.atEnd input || (a2.get input).isWhitespace then pos else scanCssLine input fuel a2 false q false
       else scanCssLine input fuel nxt false q false
@@ -37,23 +38,57 @@ private def scanCssLine (input : String) : Nat → String.Pos.Raw → Bool → C
 private def skipToEol (input : String) : Nat → String.Pos.Raw → String.Pos.Raw
   | 0, pos => pos | fuel + 1, pos => if pos.atEnd input || pos.get input == '\n' || pos.get input == '\r' then pos else skipToEol input fuel (pos.next input)
 
+private def skipCssBlockComment (input : String) : Nat → String.Pos.Raw → Option String.Pos.Raw
+  | 0, _ => none
+  | fuel + 1, pos =>
+      if pos.atEnd input then none
+      else
+        let ch := pos.get input; let nxt := pos.next input
+        if ch == '*' && !nxt.atEnd input && nxt.get input == '/' then some (nxt.next input)
+        else skipCssBlockComment input fuel nxt
+
+private def skipCssWsAndCommentsAux : Nat → ParserFn
+  | 0, _, s => s
+  | fuel + 1, c, s =>
+      let s := whitespace c s
+      if s.hasError then s else
+      let input := c.inputString; let pos := s.pos
+      if !pos.atEnd input && pos.get input == '/' then
+        let nxt := pos.next input
+        if !nxt.atEnd input && nxt.get input == '*' then
+          match skipCssBlockComment input (input.utf8ByteSize - nxt.byteIdx + 1) (nxt.next input) with
+          | some after => skipCssWsAndCommentsAux fuel c (s.setPos after)
+          | none => s.mkUnexpectedError "unclosed CSS block comment `/* ... */`"
+        else s
+      else s
+
+def skipCssWsAndComments : Parser := { fn := fun c s => skipCssWsAndCommentsAux (c.inputString.utf8ByteSize - s.pos.byteIdx + 1) c s }
+@[combinator_parenthesizer skipCssWsAndComments] def skipCssWsAndComments.parenthesizer : PrettyPrinter.Parenthesizer := pure ()
+@[combinator_formatter skipCssWsAndComments] def skipCssWsAndComments.formatter : PrettyPrinter.Formatter := pure ()
+
 private def takeRestOfLineFn (kind : Name) (mustColon : Bool) : ParserFn := fun c s =>
   let input := c.inputString; let startPos := s.pos
   let endPos := scanCssLine input (input.utf8ByteSize - startPos.byteIdx + 1) startPos false '"' false
   let trimmed := (String.Pos.Raw.extract input startPos endPos).trimmed
   if trimmed.isEmpty then s.mkError "CSS declaration or nested block"
   else if trimmed.endsWith ":" != mustColon then s.mkError (if mustColon then "CSS block header ending with ':'" else "CSS declaration")
-  else whitespace c ((mkNodeToken kind startPos true c (s.setPos endPos)).setPos (skipToEol input (input.utf8ByteSize - endPos.byteIdx + 1) endPos))
+  else
+    let afterPos := if !endPos.atEnd input && endPos.get input == '/' then endPos else skipToEol input (input.utf8ByteSize - endPos.byteIdx + 1) endPos
+    skipCssWsAndCommentsAux (input.utf8ByteSize - afterPos.byteIdx + 1) c
+      ((mkNodeToken kind startPos true c (s.setPos endPos)).setPos afterPos)
 
 def cssBlockHeader : Parser := { fn := takeRestOfLineFn `Qed.StyleDsl.cssBlockHeader true }
 def cssDeclLine : Parser := { fn := takeRestOfLineFn `Qed.StyleDsl.cssDeclLine false }
 
 declare_syntax_cat cssBlockItem
-@[cssBlockItem_parser] def cssNestedBlock : Parser := opaqueP (leadingNode `Qed.StyleDsl.cssNestedBlock maxPrec (withPosition (cssBlockHeader >> many1 (checkColGt >> categoryParser `cssBlockItem 0))))
+def cssBlockItems : Parser := skipCssWsAndComments >> many1 (checkColGt >> categoryParser `cssBlockItem 0)
+@[combinator_parenthesizer cssBlockItems] def cssBlockItems.parenthesizer : PrettyPrinter.Parenthesizer := pure ()
+@[combinator_formatter cssBlockItems] def cssBlockItems.formatter : PrettyPrinter.Formatter := pure ()
+@[cssBlockItem_parser] def cssNestedBlock : Parser := opaqueP (leadingNode `Qed.StyleDsl.cssNestedBlock maxPrec (withPosition (cssBlockHeader >> cssBlockItems)))
 @[cssBlockItem_parser] def cssSimpleDecl  : Parser := opaqueP (leadingNode `Qed.StyleDsl.cssSimpleDecl maxPrec cssDeclLine)
 @[run_parser_attribute_hooks] def styleExtendsClause : Parser := opaqueP (group (atomic (symbol "extends") >> sepBy1 Parser.ident ","))
 @[command_parser] def styleCmd : Parser := opaqueP (leadingNode `Qed.StyleDsl.styleCmd maxPrec
-  (optional Command.docComment >> withPosition (atomic (identEq `style >> Parser.ident) >> optional styleExtendsClause >> ":" >> many1 (checkColGt >> categoryParser `cssBlockItem 0))))
+  (optional Command.docComment >> withPosition (atomic (identEq `style >> Parser.ident) >> optional styleExtendsClause >> ":" >> cssBlockItems)))
 
 private inductive CssPropKind where | color | len | border | num | time | any | enum (vals : List String)
 private def ws (s : String) : List String := s.splitOn " "

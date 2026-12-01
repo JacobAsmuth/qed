@@ -85,8 +85,8 @@ def Cmd.focus (elementId : String) : Cmd msg := fx1 "dom.focus" elementId
 def Cmd.blur (elementId : String) : Cmd msg := fx1 "dom.blur" elementId
 def Cmd.select (elementId : String) : Cmd msg := fx1 "dom.select" elementId
 def Cmd.scrollIntoView (elementId : String) : Cmd msg := fx1 "dom.scrollIntoView" elementId
-def Cmd.after (ms : Nat) (onTick : msg) : Cmd msg := .fxResult "timer.after" (toString ms) "" fun _ => onTick
-def Cmd.afterKeyed (key : String) (ms : Nat) (onTick : msg) : Cmd msg := .fxResult "timer.afterKeyed" key (toString ms) fun _ => onTick
+def Cmd.after (d : Duration) (onTick : msg) : Cmd msg := .fxResult "timer.after" (toString d.ms) "" fun _ => onTick
+def Cmd.afterKeyed (key : String) (d : Duration) (onTick : msg) : Cmd msg := .fxResult "timer.afterKeyed" key (toString d.ms) fun _ => onTick
 def Cmd.cancel (key : String) : Cmd msg := fx1 "timer.cancel" key
 def Cmd.setTitle (title : String) : Cmd msg := fx1 "document.title" title
 def Cmd.randomInt (lo hi : Int) (onInt : Int → msg) : Cmd msg := .fxResult "random.int" (toString lo) (toString hi) fun s => onInt ((s.toInt?).getD lo)

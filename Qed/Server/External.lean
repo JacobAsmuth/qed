@@ -440,7 +440,7 @@ private def extCodecMeta : Qed.ExtWsCodec → Option String × String
   let m1 ← foldlCmd epClauses #[] (elabExternalEndpoint svcName (Syntax.mkStrLit svcNameStr) baseId baseSpec resolveBaseId? authTerm ssrfGuard)
   let methods ← foldlCmd wsClauses m1 (elabExternalWsChannel svcName fullSvcName svcNameStr baseId)
   if let some vc := validCmd? then elabCommand vc
-  let invAliases : Array (String × Term) := #[("secrets", secretsId), ("allowedBaseOrigins", allowedId)]
+  let invAliases : Array (String × Term) := #[("secrets", secretsId), ("allowedBaseOrigins", allowedId), ("origins", allowedId)]
   let invUnfolds : Array Name := #[fullSvcName ++ `secrets, fullSvcName ++ `allowedBaseOrigins]
   foldlCmd invClauses () fun _ (invId, exprs) =>
     Qed.Verify.Core.elabStaticMetaInv svcNameStr (fullSvcName ++ invId.getId.eraseMacroScopes) invAliases invUnfolds invId exprs

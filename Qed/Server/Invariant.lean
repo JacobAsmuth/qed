@@ -158,7 +158,7 @@ private def isTinyProofExpr (e : Expr) : Bool :=
   let mut p := predFn.consumeMData
   if p.isAppOfArity `Qed.Codec.valid 2 then
     let mut c := (p.getArg! 1).consumeMData
-    while c.isAppOfArity `Qed.Codec.jsonOnly 2 do c := (c.getArg! 1).consumeMData
+    while c.isAppOfArity `Qed.Codec.hidden 2 do c := (c.getArg! 1).consumeMData
     if c.isAppOfArity `Qed.Codec.refine 4 then p := c.getArg! 2
   throwErrorAt stx m!"Schema field rule `{← Qed.Diag.ppQedExpr ((Expr.app p valExpr).headBeta)}` failed for `{← Qed.Diag.ppQedExpr valExpr}`.\n\n\
     Hint: Guard this value with `if ...:` or a `requires` precondition so it satisfies the schema's `where` rule."
@@ -515,7 +515,7 @@ elab_rules : tactic
 
 private def effWrapperUnfoldNames : Array Name :=
   splitNms `Qed.Server "newId mintBearerToken flushWsEmits" ++
-  splitNms `Qed.Time "nowMs nowSec sleepMs sleepSec" ++
+  splitNms `Qed.Time "nowMs nowSec sleep" ++
   splitNms `Qed.Timestamp "now" ++
   splitNms `Qed.Uuid "v4 v7" ++
   splitNms `Qed.Random "hex bytes uuid" ++

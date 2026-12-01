@@ -834,9 +834,6 @@ end MultiCore
 
 /-! ## Verified Scheduled / Background Server Jobs -/
 
-inductive DurationUnit where | ms | s | m | h deriving Inhabited
-def durationToMs (n : Nat) : DurationUnit → Nat | .ms => n | .s => n * 1000 | .m => n * 60000 | .h => n * 3600000
-
 structure JobMeta where (name : String) (intervalMs : Nat) (intervalPos : 0 < intervalMs)
 abbrev JobSysFn (σ α : Type) (srvName jobName : String) :=
   {m : Type → Type} → [Monad m] → [MonadServer m] → [MonadAtomic σ m] → (ctx : RequestCtx) → ctx.principal = .system (srvName ++ "." ++ jobName) → m (Except ApiError α)
@@ -1088,8 +1085,7 @@ variable {σ : Type} {m : Type → Type}
 namespace Time
 def nowMs [Monad m] [MonadServer m] : m Nat := MonadServer.nowMs >>= fun ms => Pure.pure ms.toNat
 def nowSec [Monad m] [MonadServer m] : m Nat := MonadServer.nowMs >>= fun ms => Pure.pure (ms.toNat / 1000)
-@[reducible] def sleepMs [MonadServer m] (ms : Nat) : m Unit := MonadServer.sleep ms
-@[reducible] def sleepSec [MonadServer m] (sec : Nat) : m Unit := MonadServer.sleep (sec * 1000)
+@[reducible] def sleep [MonadServer m] (d : Duration) : m Unit := MonadServer.sleep d.ms
 instance : SafeIO (nowMs (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
 instance : SafeIO (nowSec (m := ThreadProg σ)) := ⟨noAtomic_exec_map _ _⟩
 end Time
@@ -1099,7 +1095,7 @@ def execOk [Monad m] [MonadServer m] (cmd : String) (args : Array String := #[])
   MonadServer.procExec cmd args cwd? env >>= fun r => Pure.pure <| r.bind fun out => if out.exitCode == 0 then .ok out.stdout else .error (ApiError.internal s!"`{cmd}` exited with status {out.exitCode}: {out.stderr}")
 instance (cmd : String) (args : Array String) (cwd? : Option String) (env : List (String × Option String)) : SafeIO (execOk (m := ThreadProg σ) cmd args cwd? env) := ⟨noAtomic_exec_map _ _⟩
 @[reducible] def spawn [MonadServer m] (cmd : String) (args : Array String := #[]) (cwd? : Option String := none) (env : List (String × Option String) := []) : m (Except ApiError ProcHandle) := MonadServer.procSpawn cmd args cwd? env
-@[reducible] def wait [MonadServer m] (handle : ProcHandle) (timeoutMs : Nat := 0) : m (Except ApiError (Option ProcOutput)) := MonadServer.procWait handle timeoutMs
+@[reducible] def wait [MonadServer m] (handle : ProcHandle) (timeout : Duration := 0) : m (Except ApiError (Option ProcOutput)) := MonadServer.procWait handle timeout.ms
 @[reducible] def kill [MonadServer m] (handle : ProcHandle) : m (Except ApiError ProcOutput) := MonadServer.procKill handle
 
 private def execWithHeartbeatLoop [Monad m] [MonadServer m] (h : ProcHandle) (intervalMs : Nat)
@@ -1115,18 +1111,18 @@ private def execWithHeartbeatLoop [Monad m] [MonadServer m] (h : ProcHandle) (in
               | .ok false => MonadServer.procKill h >>= fun r => Pure.pure (r.map .cancelled)
               | .ok true => execWithHeartbeatLoop h intervalMs onTick rem
 
-/-- Spawn a direct subprocess and poll it every `intervalMs` for up to `maxTicks` ticks, running
+/-- Spawn a direct subprocess and poll it every `interval` for up to `maxTicks` ticks, running
     `onTick` while it is still running. Returning `.ok false` from `onTick` kills and reaps the
     child (`.cancelled`), returning `.error e` kills the child and propagates `e`, and exhausting
     `maxTicks` kills and reaps the child (`.timedOut`). -/
 def execWithHeartbeat [Monad m] [MonadServer m] (cmd : String) (args : Array String := #[])
-    (intervalMs : Nat := 5000) (maxTicks : Nat := 120)
+    (interval : Duration := Duration.ofSec 5) (maxTicks : Nat := 120)
     (onTick : m (Except ApiError Bool) := Pure.pure (.ok true))
     (cwd? : Option String := none) (env : List (String × Option String) := []) :
     m (Except ApiError ProcRunResult) :=
   MonadServer.procSpawn cmd args cwd? env >>= fun
     | .error e => Pure.pure (.error e)
-    | .ok h => execWithHeartbeatLoop h intervalMs onTick maxTicks
+    | .ok h => execWithHeartbeatLoop h interval.ms onTick maxTicks
 
 private theorem progEffSpec_execWithHeartbeatLoop {Inv : σ → Prop} {A : Prop} {Step : σ → σ → Prop}
     {EffOk : ServerEffect → Prop} {h : ProcHandle} {intervalMs : Nat}
@@ -1144,12 +1140,12 @@ private theorem progEffSpec_execWithHeartbeatLoop {Inv : σ → Prop} {A : Prop}
 
 theorem progEffSpec_execWithHeartbeat {Inv : σ → Prop} {A : Prop} {Step : σ → σ → Prop}
     {EffOk : ServerEffect → Prop} {Post : Except ApiError ProcRunResult → Prop}
-    {cmd : String} {args : Array String} {intervalMs maxTicks : Nat}
+    {cmd : String} {args : Array String} {interval : Duration} {maxTicks : Nat}
     {onTick : ThreadProg σ (Except ApiError Bool)} {cwd? : Option String} {env : List (String × Option String)}
     (hSpawn : EffOk (.procSpawn cmd args cwd? env))
-    (hWait : ∀ h, EffOk (.procWait h intervalMs)) (hKill : ∀ h, EffOk (.procKill h))
+    (hWait : ∀ h, EffOk (.procWait h interval.ms)) (hKill : ∀ h, EffOk (.procKill h))
     (hTick : ProgEffSpec Inv A Step EffOk (fun _ => True) onTick) (hPost : ∀ r, Post r) :
-    ProgEffSpec Inv A Step EffOk Post (execWithHeartbeat (m := ThreadProg σ) cmd args intervalMs maxTicks onTick cwd? env) :=
+    ProgEffSpec Inv A Step EffOk Post (execWithHeartbeat (m := ThreadProg σ) cmd args interval maxTicks onTick cwd? env) :=
   ProgEffSpec.mono
     (ProgEffSpec.exec_bind (.procSpawn cmd args cwd? env) hSpawn fun
       | .error _ => .pure _ trivial
@@ -1158,20 +1154,20 @@ theorem progEffSpec_execWithHeartbeat {Inv : σ → Prop} {A : Prop} {Step : σ 
 
 theorem progEffSpec_execWithHeartbeat_bind {Inv : σ → Prop} {A : Prop} {Step : σ → σ → Prop}
     {EffOk : ServerEffect → Prop} {β : Type} {Post : β → Prop}
-    {cmd : String} {args : Array String} {intervalMs maxTicks : Nat}
+    {cmd : String} {args : Array String} {interval : Duration} {maxTicks : Nat}
     {onTick : ThreadProg σ (Except ApiError Bool)} {cwd? : Option String} {env : List (String × Option String)}
     {k : Except ApiError ProcRunResult → ThreadProg σ β}
     (hSpawn : EffOk (.procSpawn cmd args cwd? env))
-    (hWait : ∀ h, EffOk (.procWait h intervalMs)) (hKill : ∀ h, EffOk (.procKill h))
+    (hWait : ∀ h, EffOk (.procWait h interval.ms)) (hKill : ∀ h, EffOk (.procKill h))
     (hTick : ProgEffSpec Inv A Step EffOk (fun _ => True) onTick)
     (hk : ∀ r, ProgEffSpec Inv A Step EffOk Post (k r)) :
-    ProgEffSpec Inv A Step EffOk Post (execWithHeartbeat (m := ThreadProg σ) cmd args intervalMs maxTicks onTick cwd? env >>= k) :=
+    ProgEffSpec Inv A Step EffOk Post (execWithHeartbeat (m := ThreadProg σ) cmd args interval maxTicks onTick cwd? env >>= k) :=
   (progEffSpec_execWithHeartbeat hSpawn hWait hKill hTick fun _ => trivial).bind fun r _ => hk r
 
-instance (cmd : String) (args : Array String) (intervalMs maxTicks : Nat)
+instance (cmd : String) (args : Array String) (interval : Duration) (maxTicks : Nat)
     (onTick : ThreadProg σ (Except ApiError Bool)) [ht : SafeIO onTick]
     (cwd? : Option String) (env : List (String × Option String)) :
-    SafeIO (execWithHeartbeat (m := ThreadProg σ) cmd args intervalMs maxTicks onTick cwd? env) :=
+    SafeIO (execWithHeartbeat (m := ThreadProg σ) cmd args interval maxTicks onTick cwd? env) :=
   ⟨progEffSpec_execWithHeartbeat trivial (fun _ => trivial) (fun _ => trivial) ht.noAtomic (fun _ => trivial)⟩
 end Proc
 namespace Fs

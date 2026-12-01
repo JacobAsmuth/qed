@@ -273,7 +273,7 @@ def run : IO Bool := do
     let st2 ← Prim.atomicRead box2 id; c.check "background job ticked before stopFlag" (st2.ticks ≥ 1 && st2.ticks < 50)
     letI : MonadServer IO := srvInst
     do
-      Qed.Time.sleepMs 5
+      Qed.Time.sleep (Duration.ofMs 5)
       c.expectOk "Fs.mktempDir ok" (← Qed.Fs.mktempDir "qed-native-test-") fun dir => do
         let fpath := s!"{dir}/hello.txt"
         c.check "Fs.writeText ok" (← Qed.Fs.writeText fpath "qed-fs-ok").isOk
@@ -283,17 +283,17 @@ def run : IO Bool := do
           c.checkEq "Proc.execOk stdout" out.trimmed "qed-proc-ok"
         -- Issue #23 Item 4: verified heartbeat & cancellable subprocess primitives (`Proc.spawn`/`wait`/`kill`/`execWithHeartbeat`)
         c.expectOk "Proc.spawn echo ok" (← Qed.Proc.spawn "echo" #["qed-spawn-ok"]) fun h => do
-          c.expectOk "Proc.wait echo exited" (← Qed.Proc.wait h 2000) fun out? =>
+          c.expectOk "Proc.wait echo exited" (← Qed.Proc.wait h (Duration.ofMs 2000)) fun out? =>
             c.checkEq "Proc.wait echo stdout" (out?.map (·.stdout.trimmed)) (some "qed-spawn-ok")
           c.checkErrContains "Proc.wait rejects reaped handle" (← Qed.Proc.wait h 0) "unknown or already finished"
         c.expectOk "Proc.spawn slow sh ok" (← Qed.Proc.spawn "sh" #["-c", "sleep 0.12; echo proc-hb-done"]) fun hSlow => do
-          c.expectOk "Proc.wait returns none while running" (← Qed.Proc.wait hSlow 15) fun r0 =>
+          c.expectOk "Proc.wait returns none while running" (← Qed.Proc.wait hSlow (Duration.ofMs 15)) fun r0 =>
             c.check "first short Proc.wait returns none" r0.isNone
-          c.expectOk "Proc.wait finishes slow sh" (← Qed.Proc.wait hSlow 2000) fun r1 =>
+          c.expectOk "Proc.wait finishes slow sh" (← Qed.Proc.wait hSlow (Duration.ofMs 2000)) fun r1 =>
             c.checkEq "slow sh stdout" (r1.map (·.stdout.trimmed)) (some "proc-hb-done")
         let hbTicksRef ← IO.mkRef 0
         c.expectOk "Proc.execWithHeartbeat exits after ticks"
-          (← Qed.Proc.execWithHeartbeat "sh" #["-c", "sleep 0.08; echo hb-ok"] (intervalMs := 20) (maxTicks := 50)
+          (← Qed.Proc.execWithHeartbeat "sh" #["-c", "sleep 0.08; echo hb-ok"] (interval := Duration.ofMs 20) (maxTicks := 50)
             (onTick := do hbTicksRef.modify (· + 1); return .ok true)) fun res => do
           let ticks ← hbTicksRef.get
           c.check "execWithHeartbeat ran >= 1 heartbeat tick" (ticks ≥ 1)
@@ -301,7 +301,7 @@ def run : IO Bool := do
         let cancelTicksRef ← IO.mkRef 0
         let tCancel0 ← IO.monoMsNow
         c.expectOk "Proc.execWithHeartbeat cancels sleep 30"
-          (← Qed.Proc.execWithHeartbeat "sleep" #["30"] (intervalMs := 20) (maxTicks := 100)
+          (← Qed.Proc.execWithHeartbeat "sleep" #["30"] (interval := Duration.ofMs 20) (maxTicks := 100)
             (onTick := do let n ← cancelTicksRef.modifyGet fun k => (k + 1, k + 1); return .ok (n < 2))) fun res => do
           let elapsed := (← IO.monoMsNow) - tCancel0
           c.check "execWithHeartbeat cancelled on tick 2" (res matches .cancelled _)
@@ -310,7 +310,7 @@ def run : IO Bool := do
         let toTicksRef ← IO.mkRef 0
         let tTo0 ← IO.monoMsNow
         c.expectOk "Proc.execWithHeartbeat times out sleep 30"
-          (← Qed.Proc.execWithHeartbeat "sleep" #["30"] (intervalMs := 20) (maxTicks := 2)
+          (← Qed.Proc.execWithHeartbeat "sleep" #["30"] (interval := Duration.ofMs 20) (maxTicks := 2)
             (onTick := do toTicksRef.modify (· + 1); return .ok true)) fun res => do
           let elapsed := (← IO.monoMsNow) - tTo0
           c.check "execWithHeartbeat timedOut after maxTicks" (res matches .timedOut _)
@@ -318,7 +318,7 @@ def run : IO Bool := do
           c.check "timedOut sleep 30 quickly (< 2000ms)" (elapsed < 2000)
         let tErr0 ← IO.monoMsNow
         c.checkErrContains "Proc.execWithHeartbeat propagates onTick error and kills child"
-          (← Qed.Proc.execWithHeartbeat "sleep" #["30"] (intervalMs := 20) (maxTicks := 50)
+          (← Qed.Proc.execWithHeartbeat "sleep" #["30"] (interval := Duration.ofMs 20) (maxTicks := 50)
             (onTick := pure (.error (ApiError.internal "db lease lost")))) "db lease lost"
         c.check "errored heartbeat killed sleep 30 quickly (< 2000ms)" ((← IO.monoMsNow) - tErr0 < 2000)
         c.check "Fs.removeAll ok" (← Qed.Fs.removeAll dir).isOk

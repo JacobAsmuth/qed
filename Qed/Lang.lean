@@ -13,6 +13,7 @@ syntax (name := qedAutoFieldStx) "qedAutoField(" term ")" : term
 syntax (name := qedRecUpdStx) "qedRecUpd(" term " with " "[" ident,* "]" "[" term,* "]" ")" : term
 syntax (name := qedGetAtStx) "qedGetAt(" term ", " term ")" : term
 syntax (name := qedSetAtStx) "qedSetAt(" term ", " term ", " term ")" : term
+syntax (name := qedNamedCallStx) "qedNamedCall(" term "," "[" ident,* "]" "," "[" term,* "]" ")" : term
 
 open Lean Meta Elab Term in
 @[term_elab qedAsPropStx] def elabQedAsProp : TermElab := fun stx _ => do
@@ -45,6 +46,27 @@ open Lean Meta Elab Term in
     catch _ => Core.setMessageLog savedMsgs; pure none
   if let some e := eqTry? then return e
   elabTerm (← `(($aStx == $bStx) = true)) (some (mkSort Level.zero))
+
+open Lean Meta Elab Term in
+@[noinline, term_elab qedNamedCallStx] def elabQedNamedCall : TermElab := fun stx expectedType? => do
+  let `(qedNamedCall($calleeStx, [$[$fIds:ident],*], [$[$fVals:term],*])) := stx | throwUnsupportedSyntax
+  let isStruct ← do
+    let saved ← saveState; let savedLog ← Core.getMessageLog; Core.resetMessageLog
+    let res ← try
+      let ce ← Term.withoutErrToSorry <| elabTerm calleeStx none
+      let ceTy ← whnf (← inferType ce)
+      let ceVal ← whnf ce
+      let env ← getEnv
+      pure (ceTy.isSort && match ceVal.getAppFn.constName? with | some nm => isStructure env nm | none => false)
+    catch _ => pure false
+    restoreState saved; Core.setMessageLog savedLog
+    pure res
+  if isStruct then
+    elabTerm (← `(({ $[$fIds:ident := $fVals:term],* } : $calleeStx))) expectedType?
+  else
+    let namedArgs ← (fIds.zip fVals).mapM fun (fid, fv) => `(Lean.Parser.Term.namedArgument| ($fid:ident := $fv))
+    let info := SourceInfo.fromRef stx
+    elabTerm (Syntax.node info ``Lean.Parser.Term.app #[calleeStx.raw, Syntax.node info nullKind (namedArgs.map (·.raw))]) expectedType?
 
 /-! ## Shared Opaque Parser Wrapper & Unified Python-esque Grammar -/
 
@@ -105,7 +127,7 @@ def qedEnvRef : Parser := opaqueP (group ((identEq `secret <|> identEq `env) >> 
 private def pTypeMods : Parser := many (node `Qed.Lang.qedTypeModArr (atomic ("[" >> "]")) <|> node `Qed.Lang.qedTypeModOpt (symbol "?") <|> node `Qed.Lang.qedTypeModErr (symbol "!"))
 def qedTypeAtom : Parser := leadP `Qed.Lang.qedTypeAtom (ident >> pTypeMods)
 @[qedType_parser] def qedTypeLeadP : Parser := opaqueP (
-  leadP `Qed.Lang.qedTypeProto  (atomic (kw "Proto" >> "(") >> ident >> ")" >> pTypeMods) <|>
+  leadP `Qed.Lang.qedTypeProto  (atomic (kw "Proto" >> "(") >> pType >> ")" >> pTypeMods) <|>
   leadP `Qed.Lang.qedTypeForm   (atomic (identEq `Form >> "(") >> pType >> ")" >> pTypeMods) <|>
   leadP `Qed.Lang.qedTypeVector (atomic (identEq `Vector >> checkNoWsBefore "" >> "(") >> numLit >> ")" >> pTypeMods) <|>
   leadP `Qed.Lang.qedTypeDict   (atomic ("{" >> pType >> ":") >> pType >> "}" >> pTypeMods) <|>
@@ -114,6 +136,15 @@ def qedTypeAtom : Parser := leadP `Qed.Lang.qedTypeAtom (ident >> pTypeMods)
 @[qedType_parser 90] def qedTypeApp   : TrailingParser := opaqueP (trailP `Qed.Lang.qedTypeApp   90 (checkLineEq >> notFollowedBy (atomic (identEq `ok >> "[")) "ok" >> pType 91))
 @[qedType_parser 25] def qedTypeArrow : TrailingParser := opaqueP (trailP `Qed.Lang.qedTypeArrow 25 (symbol "->" >> pType 25))
 
+def qedDurUnit : Parser :=
+  identEq `ms <|> identEq `s <|> identEq `sec <|> identEq `m <|> identEq `min <|>
+  identEq `h <|> identEq `hr <|> identEq `d <|> identEq `day
+@[combinator_parenthesizer qedDurUnit] def qedDurUnit.parenthesizer : Parenthesizer := pure ()
+@[combinator_formatter qedDurUnit] def qedDurUnit.formatter : Formatter := pure ()
+def qedDurationLit : Parser := node `Qed.Lang.qedDurationLit (numLit >> checkLineEq >> ident)
+@[combinator_parenthesizer qedDurationLit] def qedDurationLit.parenthesizer : Parenthesizer := pure ()
+@[combinator_formatter qedDurationLit] def qedDurationLit.formatter : Formatter := pure ()
+
 private abbrev pPatArgsOpt : Parser := optional (checkNoWsBefore "" >> "(" >> commaSep pPat >> ")")
 def qedPatWild  : Parser := leadP `Qed.Lang.qedPatWild  (symbol "_")
 def qedPatParen : Parser := leadP `Qed.Lang.qedPatParen ("(" >> commaSep pPat >> ")")
@@ -121,7 +152,8 @@ def qedPatList  : Parser := leadP `Qed.Lang.qedPatList  ("[" >> commaSep pPat >>
 def qedPatDot   : Parser := leadP `Qed.Lang.qedPatDot   (atomic ("." >> checkNoWsBefore "") >> ident >> pPatArgsOpt)
 def qedPatIdent : Parser := leadP `Qed.Lang.qedPatIdent (ident >> pPatArgsOpt)
 @[qedPat_parser] def qedPatLeadP : Parser := opaqueP (
-  qedPatWild <|> leadP `Qed.Lang.qedPatNum numLit <|> leadP `Qed.Lang.qedPatStr strLit <|> leadP `Qed.Lang.qedPatChar charLit <|>
+  qedPatWild <|> leadP `Qed.Lang.qedPatDur (atomic (numLit >> checkNoWsBefore "" >> qedDurUnit)) <|>
+  leadP `Qed.Lang.qedPatNum numLit <|> leadP `Qed.Lang.qedPatStr strLit <|> leadP `Qed.Lang.qedPatChar charLit <|>
   qedPatParen <|> qedPatList <|> qedPatDot <|> qedPatIdent)
 @[qedPat_parser 67] def qedPatCons : TrailingParser := opaqueP (trailP `Qed.Lang.qedPatCons 67 (symbol "::" >> pPat 67))
 
@@ -139,6 +171,7 @@ private def notReservedExprKw : Parser := notFollowedBy (
 
 def qedRawTerm     : Parser := leadP `Qed.Lang.qedRawTerm     ("qedRaw%(" >> termParser >> ")")
 def qedSqlIdentLit : Parser := leadP `Qed.Lang.qedSqlIdentLit (atomic (symbol "sql!" >> checkNoWsBefore "") >> strLit)
+def qedLitDur      : Parser := leadP `Qed.Lang.qedLitDur      (atomic (numLit >> checkNoWsBefore "" >> qedDurUnit))
 def qedLitNum      : Parser := leadP `Qed.Lang.qedLitNum      numLit
 def qedLitStr      : Parser := leadP `Qed.Lang.qedLitStr      strLit
 @[qedExpr_parser] def qedFStr        : Parser := leading_parser:maxPrec atomic (kw "f" >> checkNoWsBefore "") >> interpolatedStr (categoryParser `qedExpr 0)
@@ -150,7 +183,7 @@ def qedPlaceholder : Parser := leadP `Qed.Lang.qedPlaceholder (symbol "_")
 def qedDotIdent    : Parser := leadP `Qed.Lang.qedDotIdent    (atomic ("." >> checkNoWsBefore "") >> ident)
 def qedIdent       : Parser := leadP `Qed.Lang.qedIdent       (notReservedExprKw >> ident)
 @[qedExpr_parser] def qedExprAtomP : Parser := opaqueP (
-  qedRawTerm <|> qedSqlIdentLit <|> leadP `Qed.Lang.qedLitSci scientificLit <|> qedLitNum <|> qedLitStr <|> leadP `Qed.Lang.qedLitChar charLit <|> qedArrLit <|>
+  qedRawTerm <|> qedSqlIdentLit <|> leadP `Qed.Lang.qedLitSci scientificLit <|> qedLitDur <|> qedLitNum <|> qedLitStr <|> leadP `Qed.Lang.qedLitChar charLit <|> qedArrLit <|>
   leadP `Qed.Lang.qedDictLit (atomic ("{" >> pExpr >> ":") >> pExpr >> many ("," >> node `Qed.Lang.dictEntry (pExpr >> ":" >> pExpr)) >> optional "," >> "}") <|>
   qedRecLit <|> qedFieldSetter <|> leadP `Qed.Lang.qedTypeAscr (atomic ("(" >> pExpr >> ":" >> pType >> ")")) <|> qedParen <|> qedPlaceholder <|> qedDotIdent <|> qedIdent)
 
@@ -221,6 +254,33 @@ def qedOptProof : Parser := optional (
 @[combinator_parenthesizer qedOptProof] def qedOptProof.parenthesizer : Parenthesizer := pure ()
 @[combinator_formatter qedOptProof] def qedOptProof.formatter : Formatter := pure ()
 
+def qedInlineOrIndent (msg : String) (itemP : Parser) : Parser :=
+  node `Qed.Lang.inlineItems (checkLineEq >> sepBy1 itemP ",") <|>
+  node `Qed.Lang.indentItems (checkColGt msg >> many1Indent (node `Qed.Lang.indentRow (sepBy1 itemP ",")))
+@[combinator_parenthesizer qedInlineOrIndent] def qedInlineOrIndent.parenthesizer (_ : String) (_ : Parenthesizer) : Parenthesizer := pure ()
+@[combinator_formatter qedInlineOrIndent] def qedInlineOrIndent.formatter (_ : String) (_ : Formatter) : Formatter := pure ()
+
+def extractInlineOrIndent (body : Syntax) : Array Syntax :=
+  if body.getKind == `Qed.Lang.inlineItems then (body.getArg 0).getSepArgs
+  else if body.getKind == `Qed.Lang.indentItems then (body.getArg 0).getArgs.flatMap fun r => (r.getArg 0).getSepArgs
+  else #[]
+
+def durationUnitMs? (u : String) : Option Nat :=
+  match u.toLower with
+  | "ms" => some 1 | "s" | "sec" => some 1000 | "m" | "min" => some 60000
+  | "h" | "hr" => some 3600000 | "d" | "day" => some 86400000 | _ => none
+
+def parseDurationLitMs? (stx : Syntax) : Except String (Nat × String × Nat) :=
+  let (n, u) := ((⟨stx.getArg 0⟩ : TSyntax `num).getNat, (stx.getArg 1).getId.eraseMacroScopes.toString)
+  match durationUnitMs? u with
+  | some mult => .ok (n, u, n * mult)
+  | none => .error s!"unknown duration unit `{u}` in `{n}{u}` (expected `ms`, `s`, `m`, `h`, or `d`, e.g. `500ms`, `30s`, `5m`, `2h`, `7d`)"
+
+def parseDurationLitSec? (stx : Syntax) (label : String) : Except String (Nat × String × Nat) := do
+  let (n, u, ms) ← parseDurationLitMs? stx
+  if ms % 1000 != 0 then .error s!"{label} requires whole seconds (got `{n}{u}`)"
+  else .ok (n, u, ms / 1000)
+
 def qedSuite : Parser := node `Qed.Lang.suite (
   (checkLineEq >> sepBy1 (categoryParser `qedStmt 0) ";") <|>
   (checkColGt "expected indented block" >> withPosition (many1 (checkColEq "expected aligned statement" >> categoryParser `qedStmt 0))))
@@ -254,7 +314,7 @@ private def qedStmtElif : Parser :=
 def qedStmtPass     : Parser := stmtP `Qed.Lang.qedStmtPass     (atomic (kw "pass"))
 def qedStmtBreak    : Parser := stmtP `Qed.Lang.qedStmtBreak    (atomic (kw "break"))
 def qedStmtContinue : Parser := stmtP `Qed.Lang.qedStmtContinue (atomic (kw "continue"))
-def qedStmtReturn   : Parser := stmtP `Qed.Lang.qedStmtReturn   (symbol "return" >> optional (checkLineEq >> pExpr))
+def qedStmtReturn   : Parser := stmtP `Qed.Lang.qedStmtReturn   (symbol "return" >> optional ((checkLineEq <|> checkColGt) >> pExpr))
 def qedStmtAtomic   : Parser := stmtP `Qed.Lang.qedStmtAtomic   (atomic (kw "atomic" >> ":") >> qedSuite)
 def qedStmtLetMut   : Parser := stmtP `Qed.Lang.qedStmtLetMut   (atomic (symbol "let" >> kw "mut" >> ident) >> optional (":" >> pType) >> "=" >> pExpr)
 def qedStmtLetElse  : Parser := stmtP `Qed.Lang.qedStmtLetElse  (atomic (symbol "let" >> pPat >> "=" >> pExpr >> checkColGe >> symbol "else") >> (node `Qed.Lang.letElseBlock (":" >> qedSuite) <|> node `Qed.Lang.letElseInline (checkLineEq >> categoryParser `qedStmt 0)))
@@ -402,6 +462,12 @@ def parseOptTacSeq (optNode : Syntax) : Option (TSyntax ``Lean.Parser.Tactic.tac
   else none
 partial def unwrapParens1 (stx : Syntax) : Syntax :=
   if stx.getKind == ``qedParen && (stx.getArg 1).getSepArgs.size == 1 then unwrapParens1 (stx.getArg 1).getSepArgs[0]! else stx
+def parseDurationExprMs? (stx : Syntax) : Option (Nat × String × Nat) :=
+  let u := unwrapParens1 stx
+  if u.getKind == ``qedLitDur then (parseDurationLitMs? u).toOption else none
+def parseDurationExprSec? (stx : Syntax) (label : String) : Except String (Option Nat) :=
+  let u := unwrapParens1 stx
+  if u.getKind == ``qedLitDur then (parseDurationLitSec? u label).map (some ·.2.2) else .ok none
 partial def extractDottedChain? (stx : Syntax) : Option (List String) :=
   let u := unwrapParens1 stx
   if u.getKind == ``qedIdent then some ((u.getArg 0).getId.eraseMacroScopes.components.map (·.toString))
@@ -509,7 +575,7 @@ private def parseTypeModNode (m : Syntax) : Except (Syntax × String) TypeMod :=
 
 private def resolveBaseTypeTerm (baseId : Ident) : Term := match baseId.getId with
   | `Bytes => mkIdentFrom baseId `Qed.Bytes | `Json => mkIdentFrom baseId `Qed.Json | `Secret => mkIdentFrom baseId `Qed.Secret
-  | `Timestamp => mkIdentFrom baseId `Qed.Timestamp | `Uuid => mkIdentFrom baseId `Qed.Uuid
+  | `Timestamp => mkIdentFrom baseId `Qed.Timestamp | `Duration => mkIdentFrom baseId `Qed.Duration | `Uuid => mkIdentFrom baseId `Qed.Uuid
   | `WebhookUrl => mkIdentFrom baseId `Qed.Server.WebhookUrl | `ProcOutput => mkIdentFrom baseId `Qed.Server.ProcOutput | `ProcHandle => mkIdentFrom baseId `Qed.Server.ProcHandle | `ProcRunResult => mkIdentFrom baseId `Qed.Server.ProcRunResult | `OutboundResp => mkIdentFrom baseId `Qed.Server.OutboundResp
   | `SqlIdent => mkIdentFrom baseId `Qed.Server.Db.SqlIdent | `SqlVal => mkIdentFrom baseId `Qed.Server.Db.SqlVal | `DbRow => mkIdentFrom baseId `Qed.Server.Db.DbRow
   | `PgHandle => mkIdentFrom baseId `Qed.Server.Db.PgHandle | `PgTableInfo => mkIdentFrom baseId `Qed.Server.Db.PgTableInfo
@@ -569,8 +635,8 @@ deriving Inhabited
     | .option => .ok (qctx.runPure `(Option $acc), isFallible, some acc)
     | .fallible =>
         if !allowFallible then .error (ref, nestedErr?.getD <| match ctxDesc? with
-          | some d => s!"fallible `!` modifier is not allowed on {d}; only server `def` return types may use `T!`"
-          | none   => "fallible `!` modifier is only allowed on server `def` return types")
+          | some d => s!"fallible `!` modifier is not allowed on {d}; only server `rpc`, `fn`, or `every` return types may use `T!`"
+          | none   => "fallible `!` modifier is only allowed on server `rpc`, `fn`, or `every` return types")
         else if i + 1 < mods.size then .error (ref, "place `!` last on fallible return types (for example `Book[]!` instead of `Book![]`)")
         else .ok (acc, true, innerOpt?)
 
@@ -585,15 +651,13 @@ deriving Inhabited
       return .mk term isFallible isProto isForm innerOpt?.isSome innerOpt? baseName mods none
     let parseMods (n : Syntax) := mapExcept n.getArgs parseTypeModNode
     let k := s.getKind
-    if k == `Qed.Lang.qedTypeProto then
-      let (baseId, initMods) ← splitIdentMods ⟨s.getArg 2⟩
-      finishMods ⟨baseId.raw⟩ (initMods ++ (← parseMods (s.getArg 4))) baseId.getId.eraseMacroScopes (isProto := true)
-    else if k == `Qed.Lang.qedTypeForm then
-      let inner ← go (s.getArg 2) false (some "fallible `!` modifier cannot appear inside `Form(...)`")
+    if k == `Qed.Lang.qedTypeProto || k == `Qed.Lang.qedTypeForm then
+      let isProtoNode := k == `Qed.Lang.qedTypeProto
+      let inner ← go (s.getArg 2) false (some s!"fallible `!` modifier cannot appear inside `{if isProtoNode then "Proto" else "Form"}(...)`")
       let extraMods ← parseMods (s.getArg 4)
       let (term, isFallible, innerOpt?) ← applyTypeModsInfoPure qctx inner.term extraMods allowFall s ctxDesc? nestedErr?
       let opt? := innerOpt? <|> (if extraMods.isEmpty then inner.innerOpt? else none)
-      return .mk term isFallible inner.isProto true opt?.isSome opt? inner.baseName (inner.mods ++ extraMods) inner.vectorDim?
+      return .mk term isFallible (inner.isProto || isProtoNode) (inner.isForm || !isProtoNode) opt?.isSome opt? inner.baseName (inner.mods ++ extraMods) inner.vectorDim?
     else if k == `Qed.Lang.qedTypeVector then
       let dimLit : TSyntax `num := ⟨s.getArg 2⟩
       let dim := dimLit.getNat
@@ -617,7 +681,7 @@ deriving Inhabited
       if k == ``qedTypeApp && (s.getArg 0).getKind == ``qedTypeAtom && ((s.getArg 0).getArg 1).getArgs.isEmpty then
         let fnName := ((s.getArg 0).getArg 0).getId.eraseMacroScopes; let argStr := let sn := stxSnippet (s.getArg 1); if sn.isEmpty then "T" else sn
         if fnName == `Array || fnName == `Option then return ← .error (s, s!"use `{argStr}{if fnName == `Array then "[]" else "?"}` instead of `{fnName} {argStr}`")
-        if allowHigherOrder && fnName == `jsonOnly then return ← .error (s, s!"use `jsonOnly({argStr})` with parentheses instead of `jsonOnly {argStr}`")
+        if allowHigherOrder && fnName == `hidden then return ← .error (s, s!"use `hidden({argStr})` with parentheses instead of `hidden {argStr}`")
       if k == ``qedTypeArrow && !allowHigherOrder then return ← mkInvalidErr s
       let (l, r) := ((← go (s.getArg 0) false none).term, (← go (s.getArg (if k == ``qedTypeApp then 1 else 2)) false none).term)
       return { term := qctx.runPure (if k == ``qedTypeApp then `($l $r) else `($l → $r)) }
@@ -652,6 +716,10 @@ def inferQedTypeDefault? (stx : Syntax) : MacroM (Option Term) := runPureErrMacr
 @[noinline] partial def lowerQedPatPure (qctx : PureQuotCtx) (stx : Syntax) : Except (Syntax × String) Term := do
   let k := stx.getKind
   if k == ``qedPatWild then return qctx.runPure `(_)
+  else if k == `Qed.Lang.qedPatDur then
+    match parseDurationLitMs? stx with
+    | .ok (_, _, ms) => return qctx.runPure `($(mkCIdent `Qed.Duration.mk) $(Syntax.mkNumLit (toString ms)))
+    | .error e => .error (stx, e)
   else if k == `Qed.Lang.qedPatNum || k == `Qed.Lang.qedPatStr || k == `Qed.Lang.qedPatChar then return ⟨stx.getArg 0⟩
   else if k == ``qedPatParen then return qctx.runPure (buildTupleValPure (← mapExcept (stx.getArg 1).getSepArgs (lowerQedPatPure qctx)))
   else if k == ``qedPatList then let ps ← mapExcept (stx.getArg 1).getSepArgs (lowerQedPatPure qctx); return qctx.runPure `([$[$ps:term],*])
@@ -676,7 +744,7 @@ private def exprHasIndex (stx : Syntax) : Bool := stxAny (fun s => s.getKind == 
 
 private def isPlainLiteralOrCtor (stx : Syntax) : Bool :=
   let u := unwrapParens1 stx; let k := u.getKind; let plainFields := ["size", "length", "isSome", "isNone", "isEmpty", "val"]
-  if [``qedLitNum, `Qed.Lang.qedLitSci, ``qedLitStr, `Qed.Lang.qedLitChar, ``qedFStr, ``qedArrLit, `Qed.Lang.qedDictLit, ``qedRecLit, ``qedDotIdent, ``qedNeg, ``qedMul, ``qedDiv, ``qedMod, ``qedAdd, ``qedSub, ``qedCat, ``qedCons].contains k then true
+  if [``qedLitDur, ``qedLitNum, `Qed.Lang.qedLitSci, ``qedLitStr, `Qed.Lang.qedLitChar, ``qedFStr, ``qedArrLit, `Qed.Lang.qedDictLit, ``qedRecLit, ``qedDotIdent, ``qedNeg, ``qedMul, ``qedDiv, ``qedMod, ``qedAdd, ``qedSub, ``qedCat, ``qedCons].contains k then true
   else if k == ``qedIdent then
     let nm := (u.getArg 0).getId; let s := nm.toString
     ["true", "false", "none"].contains s || (nm.isStr && nm.getPrefix != .anonymous && plainFields.contains (match nm with | .str _ f => f | _ => s))
@@ -983,12 +1051,19 @@ private def builtinQualCall? : Name → Option (Name × Nat)
     | some t => return finish t
     | none => return ← hooks.throwErr stx "`range(...)` expects 1, 2, or 3 arguments: `range(stop)`, `range(start, stop)`, or `range(start, stop, step)`"
   if rawArgs.any (·.getKind == ``qedCallArgNamed) then
-    unless rawArgs.all (·.getKind == ``qedCallArgNamed) do
-      let cs := stxSnippet calleeStx; return ← hooks.throwErr stx s!"cannot mix named (`field=val`) and positional arguments in {if cs.isEmpty then "the same call" else s!"call `{cs}(...)`"}"
-    let fIds : Array Ident := rawArgs.map (⟨·[0]⟩)
-    let fVals ← mapArrM rawArgs fun a => do hooks.wrapNamedField (← go .val (a.getArg 2))
     let calleeT ← go .val calleeStx
-    return qctx.runPure `(({ $[$fIds:ident := $fVals:term],* } : $calleeT))
+    if rawArgs.all (·.getKind == ``qedCallArgNamed) then
+      let fIds : Array Ident := rawArgs.map (⟨·[0]⟩)
+      let fVals ← mapArrM rawArgs fun a => do hooks.wrapNamedField (← go .val (a.getArg 2))
+      return finish (qctx.runPure `(qedNamedCall($calleeT, [$[$fIds:ident],*], [$[$fVals:term],*])))
+    let argNodes ← mapArrM rawArgs fun a => do
+      if a.getKind == ``qedCallArgNamed then
+        let fid : Ident := ⟨a.getArg 0⟩
+        let fv ← hooks.wrapNamedField (← go .val (a.getArg 2))
+        return (qctx.runPure `(Lean.Parser.Term.namedArgument| ($fid:ident := $fv))).raw
+      else return (← go .val (a.getArg 0)).raw
+    let info := SourceInfo.fromRef stx
+    return finish ⟨Syntax.node info ``Lean.Parser.Term.app #[calleeT.raw, Syntax.node info nullKind argNodes]⟩
   let calleeTerm ← go .val calleeStx
   let isPropAll := mode == .propInv && ((calleeStx.getKind == ``qedProj && (calleeStx.getArg 2).isIdent && [`all, `any].contains (calleeStx.getArg 2).getId) ||
     (calleeStx.getKind == ``qedIdent && match (calleeStx.getArg 0).getId with | .str _ "all" | .str _ "any" => true | _ => false))
@@ -1053,6 +1128,10 @@ private def builtinQualCall? : Name → Option (Name × Nat)
     match k with
     | "qedRawTerm" => return ⟨stx.getArg 1⟩
     | "qedSqlIdentLit" => return qctx.runPure `($(mkCIdent `Qed.Server.Db.SqlIdent.mk) $(⟨stx.getArg 1⟩) rfl)
+    | "qedLitDur" =>
+      match parseDurationLitMs? stx with
+      | .ok (_, _, ms) => return qctx.runPure `($(mkCIdent `Qed.Duration.mk) $(Syntax.mkNumLit (toString ms)))
+      | .error e => hooks.throwErr stx e
     | "qedLitNum" | "qedLitSci" | "qedLitStr" | "qedLitChar" => return ⟨stx.getArg 0⟩
     | "qedFStr" => lowerFStrExpr qctx go (stx.getArg 1).getArgs
     | "qedArrLit" =>
@@ -1645,6 +1724,25 @@ private def stripIdentTrailingQ (id : Ident) (base : String) : Ident :=
     let restTerm ← go { e with depth := e.depth + 1 } rest
     return qctx.runPure (mkPureForTerm e.depth bStx iterStx usedMuts e.loopMuts? iterTerm bodyInner restTerm invBody?)
 
+mutual
+  partial def qedStmtAlwaysTerminates (allowLoopExit : Bool) (st : Syntax) : Bool :=
+    match st.getKind with
+    | ``qedStmtReturn => true
+    | ``qedStmtBreak | ``qedStmtContinue => allowLoopExit
+    | ``qedStmtIf =>
+        qedBlockAlwaysTerminates allowLoopExit (suiteStmts (st.getArg 3)) &&
+        ((desugarElifs (st.getArg 4).getArgs (st.getArg 5)).any (qedBlockAlwaysTerminates allowLoopExit))
+    | ``qedStmtIfLet =>
+        qedBlockAlwaysTerminates allowLoopExit (suiteStmts (st.getArg 6)) &&
+        ((desugarElifs (st.getArg 7).getArgs (st.getArg 8)).any (qedBlockAlwaysTerminates allowLoopExit))
+    | ``qedStmtMatch =>
+        let cs := (st.getArg 3).getArgs
+        !cs.isEmpty && cs.all fun c => qedBlockAlwaysTerminates allowLoopExit (suiteStmts (c.getArg 3))
+    | _ => false
+  partial def qedBlockAlwaysTerminates (allowLoopExit : Bool) (stmts : Array Syntax) : Bool :=
+    stmts.any (qedStmtAlwaysTerminates allowLoopExit)
+end
+
 private def extendPureFnEnv (e : PureFnEnv) (names : Array Name) : PureFnEnv :=
   { e with locals := e.locals ++ names.map (·.toString), muts := e.muts.filter fun m => !names.contains m.getId.eraseMacroScopes }
 
@@ -1679,9 +1777,12 @@ private def extendPureFnEnv (e : PureFnEnv) (names : Array Name) : PureFnEnv :=
       return qctx.runPure (mkLetBindTerm lId.raw ty? rhsT cont)
   | ``qedStmtFor => some <$> lowerPureFnForStmt qctx e s rest withVal lowerInv onLoopInv? go
   | ``qedStmtLetElse =>
+    let elseStmts := extractLetElseStmts s
+    unless qedBlockAlwaysTerminates e.loopMuts?.isSome elseStmts do
+      throwErrorAt s (if e.loopMuts?.isSome then "guard `let ... = ... else` branch must `return`, `break`, or `continue` on all paths" else "guard `let ... = ... else` branch must `return` on all paths")
     let pat ← liftPureErr (lowerQedPatPure qctx (s.getArg 1))
     some <$> withVal e (s.getArg 3) fun scrut => do
-      let elseT ← go e (extractLetElseStmts s).toList; let thenT ← go (extendPureFnEnv e (collectQedPatIds (s.getArg 1))) rest
+      let elseT ← go e elseStmts.toList; let thenT ← go (extendPureFnEnv e (collectQedPatIds (s.getArg 1))) rest
       return qctx.runPure `(match $(mkIdent `_qedLetElse):ident : $scrut:term with | $pat:term => $thenT | _ => $elseT)
   | ``qedStmtAssign =>
     if let some act := tryMatchLocalMut? e.muts s then

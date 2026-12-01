@@ -12,19 +12,18 @@ declare_syntax_cat deployPreviewClause
 section DeployParsers
 open Lean Parser Qed.Lang
 private def clauseP (k kw : Name) (p : Parser) : Parser := node k (withPosition (atomic (identEq kw) >> p))
-def deployUnitLit : Parser := node `Qed.Cloud.unitLit (numLit >> checkLineEq >> ident)
 def deployPreviewOnPrClause : Parser := clauseP `Qed.Cloud.deployPreviewOnPrClause `on_pr (identEq `true <|> identEq `false)
 def deployPreviewSubdomainClause : Parser := clauseP `Qed.Cloud.deployPreviewSubdomainClause `subdomain strLit
 def deployPreviewDomainClause : Parser := clauseP `Qed.Cloud.deployPreviewDomainClause `domain strLit
 def deployPreviewProtectionClause : Parser := clauseP `Qed.Cloud.deployPreviewProtectionClause `protection (identEq `team_only <|> symbol "public")
-def deployPreviewTtlClause : Parser := clauseP `Qed.Cloud.deployPreviewTtlClause `ttl deployUnitLit
+def deployPreviewTtlClause : Parser := clauseP `Qed.Cloud.deployPreviewTtlClause `ttl qedDurationLit
 @[deployPreviewClause_parser] def deployPreviewClauseP : Parser := opaqueP (
   deployPreviewOnPrClause <|> deployPreviewSubdomainClause <|> deployPreviewDomainClause <|> deployPreviewProtectionClause <|> deployPreviewTtlClause)
 def deployAppClause : Parser := clauseP `Qed.Cloud.deployAppClause `app ident
 def deployRegionsClause : Parser := clauseP `Qed.Cloud.deployRegionsClause `regions ("[" >> commaSep1 ident >> "]")
 def deployDomainClause : Parser := clauseP `Qed.Cloud.deployDomainClause `domain strLit
 def deployComputeClause : Parser := clauseP `Qed.Cloud.deployComputeClause `compute ident
-def deployTimeoutClause : Parser := clauseP `Qed.Cloud.deployTimeoutClause `timeout deployUnitLit
+def deployTimeoutClause : Parser := clauseP `Qed.Cloud.deployTimeoutClause `timeout qedDurationLit
 def deployPreviewBlockClause : Parser := clauseP `Qed.Cloud.deployPreviewBlockClause `preview (":" >> checkColGt "expected indented `preview:` clauses" >> many1Indent (categoryParser `deployPreviewClause 0))
 def deployInvClause : Parser := node `Qed.Cloud.deployInvClause (withPosition (atomic (identEq `invariant >> ident >> ":") >> sepBy1 (categoryParser `qedExpr 0) "," >> qedOptProof))
 @[deployClause_parser] def deployClauseP : Parser := opaqueP (
@@ -42,11 +41,10 @@ deriving Inhabited
 initialize deployRegistry : Lean.SimplePersistentEnvExtension DeployInfo (Lean.NameMap DeployInfo) ←
   Qed.Diag.mkNameMapExt (·.deployName)
 
-@[noinline] private def parseDurationUnit (stx : Syntax) : CommandElabM Nat := do
-  let (n, unit) := ((⟨stx.getArg 0⟩ : TSyntax `num).getNat, (stx.getArg 1).getId.eraseMacroScopes.toString.toLower)
-  match unit with
-  | "s" | "sec" => return n | "m" | "min" => return n * 60 | "h" | "hr" => return n * 3600 | "d" | "day" => return n * 86400
-  | _ => throwErrorAt stx s!"invalid duration unit `{n}{unit}` (expected `s`, `m`, `h`, or `d`, e.g. `60s`, `5m`, `7d`)"
+@[noinline] private def parseDurationUnit (label : String) (stx : Syntax) : CommandElabM Nat :=
+  match parseDurationLitSec? stx label with
+  | .ok (_, _, sec) => return sec
+  | .error e => throwErrorAt stx e
 
 private def regionTerm (r : GcpRegion) : Term := mkIdent (`Qed.Cloud.GcpRegion ++ Name.mkSimple (r.toString.replace "-" "_"))
 private def computeTerm (t : ComputeTier) : Term := mkIdent (`Qed.Cloud.ComputeTier ++ Name.mkSimple t.toString)
@@ -97,7 +95,7 @@ private structure ParsedDeploy where
       else return (preview, seen, some (pc.getArg 1, s))
     | ``deployPreviewProtectionClause =>
       return ({ preview with protection := if (pc.getArg 1).getAtomVal == "public" then .pub else .team_only }, seen, rawDom?)
-    | ``deployPreviewTtlClause => return ({ preview with ttlSec := ← parseDurationUnit (pc.getArg 1) }, seen, rawDom?)
+    | ``deployPreviewTtlClause => return ({ preview with ttlSec := ← parseDurationUnit "preview `ttl`" (pc.getArg 1) }, seen, rawDom?)
     | _ => throwErrorAt pc "unexpected clause in `preview:`"
   if let some (dRef, rawDom) := rawPreviewDomain? then
     let hp? := HostPattern.parse? rawDom
@@ -126,7 +124,7 @@ def elabDeployCmd : CommandElab := fun stx => do
       return { p with regions? := some regs.toList, regionsRef? := some c }
     | ``deployDomainClause => return { p with domain? := some (⟨c.getArg 1⟩ : TSyntax `str).getString, domainRef? := some (c.getArg 1) }
     | ``deployComputeClause => return { p with compute? := some (← parseNamedEnum (c.getArg 1) "`compute` tier" ComputeTier.parse? ComputeTier.allNames) }
-    | ``deployTimeoutClause => return { p with timeoutSec? := some (← parseDurationUnit (c.getArg 1)), timeoutRef? := some (c.getArg 1) }
+    | ``deployTimeoutClause => return { p with timeoutSec? := some (← parseDurationUnit "`timeout`" (c.getArg 1)), timeoutRef? := some (c.getArg 1) }
     | ``deployPreviewBlockClause => return { p with preview := ← parsePreviewBlock depShort c, previewRef? := some c }
     | ``deployInvClause =>
       let invId : Ident := ⟨c.getArg 1⟩; let leaf := invId.getId.eraseMacroScopes
@@ -173,9 +171,9 @@ def elabDeployCmd : CommandElab := fun stx => do
   if !p.invs.isEmpty then
     let specCId : Term := mkCIdent (fullDepName ++ `spec)
     let (compT, toT, regT, domT, prevT) ← Lang.runPQ do
-      return (← `(($specCId).compute), ← `(($specCId).timeoutSec?), ← `(($specCId).regions), ← `(($specCId).domain?), ← `(($specCId).preview))
+      return (← `(($specCId).compute), ← `(($specCId).timeout), ← `(($specCId).regions), ← `(($specCId).domain?), ← `(($specCId).preview))
     let aliases : Array (String × Term) :=
-      #[("spec", specCId), ("compute", compT), ("timeout_sec", toT), ("regions", regT), ("domain", domT), ("preview", prevT),
+      #[("spec", specCId), ("compute", compT), ("timeout", toT), ("regions", regT), ("domain", domT), ("preview", prevT),
         ("team_only", mkCIdent `Qed.Cloud.PreviewProtection.team_only)] ++
       ComputeTier.all.toArray.map (fun t => (t.toString, computeTerm t)) ++
       GcpRegion.all.toArray.map (fun r => (r.toString.replace "-" "_", regionTerm r))

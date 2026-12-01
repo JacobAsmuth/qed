@@ -60,7 +60,7 @@ private def isUnfoldableUserDef (env : Environment) (viewOnly : Bool) (n : Name)
 
 def qedHtmlHelperNames : Array Name := #[
   ``Qed.text, ``Qed.lazy, ``Qed.el, ``Qed.link, ``Qed.linkTo, ``Qed.cls, ``Qed.attr, ``Qed.role,
-  ``Qed.on, ``Qed.onValue, ``Qed.onClick, ``Qed.onInput, ``Qed.onChange, ``Qed.onCheck, ``Qed.onKeydown, ``Qed.onKeyup,
+  ``Qed.on, ``Qed.onValue, ``Qed.onClick, ``Qed.onInput, ``Qed.onChange, ``Qed.onCheck, ``Qed.onKeyDown, ``Qed.onKeyUp,
   ``Qed.onSubmit, ``Qed.onBlur, ``Qed.onFocus, ``Qed.onDoubleClick, ``Qed.onMouseDown, ``Qed.onMouseUp,
   ``Qed.key, ``Qed.value, ``Qed.placeholder, ``Qed.name, ``Qed.href, ``Qed.src, ``Qed.action, ``Qed.alt, ``Qed.title,
   ``Qed.style, ``Qed.inlineStyle, ``Qed.styleVars, ``Qed.type', ``Qed.disabled, ``Qed.required, ``Qed.checked, ``Qed.readOnly]
@@ -403,6 +403,11 @@ mutual
             if cs.isAppOfArity ``View.renderEach 4 then return ← proveNodeList fuel env (.view a[0]! a[3]!) ctxV ctxE a[1]! a[2]!
             if fn? == some `Qed.Codec.formFieldRow && a.size == 7 && env.contains `Qed.Codec.formFieldRow_validListIn && ctxV.mode == .normal && !ctxV.inP && !ctxV.interactive then
               return mkAppNode `Qed.Codec.formFieldRow_validListIn #[msgTy, toExpr ctxV.inForm, a[1]!, a[2]!, a[3]!, a[4]!, a[5]!, a[6]!, ← proveNode fuel env .html ctxV ctxE msgTy a[6]!]
+            if fn? == some `Qed.Resource.viewList && a.size == 7 && env.contains `Qed.Resource.validListIn_viewList_intro then
+              let recH := proveNode fuel env .html ctxV ctxE msgTy; let recL := proveNodeList fuel env .html ctxV ctxE msgTy
+              return mkAppNode `Qed.Resource.validListIn_viewList_intro
+                #[a[0]!, msgTy, ctxE, a[2]!, a[3]!, a[4]!, a[5]!, a[6]!,
+                  ← recH a[6]!, ← recH a[4]!, ← withHypLam a[0]! (recL <| mkApp a[3]! ·), ← withHypLam (mkConst ``String) (recH <| mkApp a[5]! ·)]
             if let some pf ← proveCtrlFlow? env { iteLem? := some ``Qed.Html.validListIn_ite_intro, diteLem? := some ``ValidLemmas.validListIn_dite_intro, prefixArgs := #[msgTy, ctxE] } cs (proveNodeList fuel env .html ctxV ctxE msgTy) (proveSplitSubgoal fuel env goalTy) then return pf
             emitValidMVar goalTy
         | .view sigmaTy sExpr =>

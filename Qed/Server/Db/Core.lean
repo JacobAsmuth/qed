@@ -87,6 +87,8 @@ instance : FromSql Qed.Date := ⟨fromSqlText (s!"invalid Date '{·}' (expected 
 @[inline] instance : FromSql Float := ⟨fun
   | .float b => .ok (Float.ofBits b) | .int i => .ok (if i < 0 then -(Float.ofNat i.natAbs) else Float.ofNat i.toNat)
   | .text s => (Qed.Str.parseFloat? s).elim (.error s!"invalid FLOAT: {s}") .ok | v => fromSqlErr "FLOAT" v⟩
+instance : ToSql Qed.Duration := ⟨fun d => .int (Int.ofNat d.ms)⟩
+instance : FromSql Qed.Duration := ⟨fun v => (FromSql.fromSql (α := Nat) v).map Qed.Duration.mk⟩
 instance : ToSql Qed.Timestamp := ⟨fun t => .text t.toIsoString⟩
 instance : FromSql Qed.Timestamp := ⟨fromSqlText (s!"invalid Timestamp '{·}'") Qed.Timestamp.parse?⟩
 instance : ToSql Qed.Uuid := ⟨fun u => .text u.raw⟩

@@ -617,17 +617,15 @@ database MultiTenantDb:
       some(row.ownerId) == ctx.userId or
       (any m in app_members: m.appId == row.appId and some(m.userId) == ctx.userId and m.status == "accepted" and m.role in ["owner", "admin"])
     example dep1: id = "d1", appId = "app1", ownerId = "alice", label = "v1", active = true
-    example insert ownerCanInsertDep:
-      user = "alice"
-      row = dep1
+    example insert ownerCanInsertDep: user = "alice", row = dep1
     example insert adminCanInsertDep:
       user = "charlie"
       row = dep1
-      snap app_members = [MultiTenantDb.app_members.mk("m1", "app1", "charlie", "admin", "accepted")]
+      db app_members = [{ id = "m1", appId = "app1", userId = "charlie", role = "admin", status = "accepted" }]
     rejects insert viewerCannotInsertDep:
       user = "dave"
       row = dep1
-      snap app_members = [MultiTenantDb.app_members.mk("m2", "app1", "dave", "viewer", "accepted")]
+      db app_members = [MultiTenantDb.app_members.mk("m2", "app1", "dave", "viewer", "accepted")]
   table app_secrets:
     id      : String primary_key immutable where 1 <= id.length <= 64
     appId   : String immutable references apps(id) on_delete cascade
@@ -721,35 +719,35 @@ server MultiTenantApi:
         (any m in app_members: m.appId == r.appId and some(m.userId) == ctx.userId and m.status == "accepted" and m.role in ["owner", "admin"])))
       .orderBy("id").select()?
   example adminCanDeployAndViewerRejected:
-    with user "charlie"
+    with user = "charlie"
     with db db.apps = [{ id = "app1", ownerId = "alice", orgId = none, name = "Alpha" }]
     with db db.app_members = [{ id = "m1", appId = "app1", userId = "charlie", role = "admin", status = "accepted" }]
     call deployAsAdmin("d1", "app1", "alice", "v1")
     expect ok
     expect db_count("deployments") == 1
   example viewerDeployRejectedAtRuntime:
-    with user "dave"
+    with user = "dave"
     with db db.apps = [{ id = "app1", ownerId = "alice", orgId = none, name = "Alpha" }]
     with db db.app_members = [{ id = "m2", appId = "app1", userId = "dave", role = "viewer", status = "accepted" }]
     call deployAsAdmin("d1", "app1", "alice", "v1")
     expect error(403)
     expect db_count("deployments") == 0
   example orgMemberCanDeployNested:
-    with user "frank"
+    with user = "frank"
     with db db.apps = [{ id = "app2", ownerId = "alice", orgId = some("org1"), name = "Beta" }]
     with db db.org_members = [{ id = "om1", orgId = "org1", userId = "frank" }]
     call deployAsOrgMember("d2", "app2", "alice", "org-rel")
     expect ok
     expect db_count("deployments") == 1
   example outsiderOrgDeployRejected:
-    with user "mallory"
+    with user = "mallory"
     with db db.apps = [{ id = "app2", ownerId = "alice", orgId = some("org1"), name = "Beta" }]
     with db db.org_members = [{ id = "om1", orgId = "org1", userId = "frank" }]
     call deployAsOrgMember("d2", "app2", "alice", "org-rel")
     expect error(403)
     expect db_count("deployments") == 0
   example unauthorizedInsertOrIgnoreReturnsNone:
-    with user "dave"
+    with user = "dave"
     with db db.apps = [{ id = "app1", ownerId = "alice", orgId = none, name = "Alpha" }]
     with db db.app_members = [{ id = "m2", appId = "app1", userId = "dave", role = "viewer", status = "accepted" }]
     call deployIdempotentAsAdmin("d1", "app1", "alice", "v1")
@@ -793,20 +791,13 @@ database VerifiedExamplesDb:
     example transition draftToCancelled: draftOrder -> status = "cancelled"
     rejects transition paidBackToDraft: paidOrder -> status = "draft"
     rejects transition draftSkipToShipped: draftOrder -> status = "shipped"
-    example read ownerCanRead:
-      user = "u1"
-      row = draftOrder
+    example read ownerCanRead: user = "u1", row = draftOrder
     example read adminCanRead:
       user = "u2"
       role = "admin"
       row = draftOrder
-    example read sharedCanRead:
-      user = "u3"
-      row = draftOrder
-      snap shares = [VerifiedExamplesDb.shares.mk("s1", "ord-1", "u3")]
-    rejects read strangerDenied:
-      user = "u9"
-      row = draftOrder
+    example read sharedCanRead: user = "u3", row = draftOrder, db shares = [{ id = "s1", orderId = "ord-1", userId = "u3" }]
+    rejects read strangerDenied: user = "u9", row = draftOrder
     rejects write nonOwnerDenied:
       user = "u2"
       role = "admin"
@@ -882,19 +873,19 @@ server stateless TxLeaseSrv:
     requires auth(uid)
     return await db.leases.where(r => r.ownerId == uid).groupBy("status").orderBy("status").max("retries")?
   example ownerCanCount:
-    with user "alice"
+    with user = "alice"
     with db db.leases = [{ id = "l1", ownerId = "alice", status = "open", retries = 0 }, { id = "l2", ownerId = "alice", status = "done", retries = 1 }, { id = "l3", ownerId = "bob", status = "open", retries = 0 }]
     call countMyLeases(true)
     expect ok(1)
   example ownerCanGroupByInEval:
-    with user "alice"
+    with user = "alice"
     with db db.leases = [{ id = "l1", ownerId = "alice", status = "open", retries = 2 }, { id = "l2", ownerId = "alice", status = "open", retries = 5 }, { id = "l3", ownerId = "alice", status = "done", retries = 1 }, { id = "l4", ownerId = "bob", status = "open", retries = 9 }]
     call countLeasesByStatus()
     expect ok([("open", 2), ("done", 1)])
     call maxRetriesByStatus()
     expect ok([("done", 1), ("open", 5)])
   example ownerConditionalSelect:
-    with user "alice"
+    with user = "alice"
     with db db.leases = [{ id = "l1", ownerId = "alice", status = "open", retries = 0 }, { id = "l2", ownerId = "alice", status = "done", retries = 1 }]
     call listMyLeases(true, none)
     expect ok([{ id = "l1", ownerId = "alice", status = "open", retries = 0 }])
@@ -1091,18 +1082,18 @@ database CloudPolicyDb:
       user = "alice"
       old = app1
       row = app1ForBob
-      snap accounts = [CloudPolicyDb.accounts.mk("bob", "bob@qed.dev", 5000)]
+      db accounts = [{ id = "bob", email = "bob@qed.dev", spendCap = 5000 }]
     rejects update adminCannotHijackOwner:
       user = "charlie"
       old = app1
       row = app1ForCharlie
-      snap app_members = [CloudPolicyDb.app_members.mk("m1", "a1", "charlie", "admin", "accepted")]
-      snap accounts = [CloudPolicyDb.accounts.mk("charlie", "c@qed.dev", 0)]
+      db app_members = [{ id = "m1", appId = "a1", userId = "charlie", role = "admin", status = "accepted" }]
+      db accounts = [{ id = "charlie", email = "c@qed.dev", spendCap = 0 }]
     example update operatorCanSuspend:
       user = "op1"
       old = app1
       row = app1
-      snap operators = [CloudPolicyDb.operators.mk("op1")]
+      db operators = [{ userId = "op1" }]
   table app_members:
     id     : String primary_key immutable where 1 <= id.length <= 64
     appId  : String immutable references apps(id) on_delete cascade
@@ -1124,13 +1115,13 @@ database CloudPolicyDb:
     example count collabCanCountOwnersOtherAppDb:
       user = "dave"
       row = db2
-      snap apps = [CloudPolicyDb.apps.mk("a1", "alice", "Alpha", false)]
-      snap app_members = [CloudPolicyDb.app_members.mk("m2", "a1", "dave", "viewer", "accepted")]
+      db apps = [{ id = "a1", ownerId = "alice", name = "Alpha", suspended = false }]
+      db app_members = [{ id = "m2", appId = "a1", userId = "dave", role = "viewer", status = "accepted" }]
     rejects read collabCannotReadOwnersOtherAppDb:
       user = "dave"
       row = db2
-      snap apps = [CloudPolicyDb.apps.mk("a1", "alice", "Alpha", false)]
-      snap app_members = [CloudPolicyDb.app_members.mk("m2", "a1", "dave", "viewer", "accepted")]
+      db apps = [CloudPolicyDb.apps.mk("a1", "alice", "Alpha", false)]
+      db app_members = [CloudPolicyDb.app_members.mk("m2", "a1", "dave", "viewer", "accepted")]
   table app_secrets:
     id      : String primary_key immutable where 1 <= id.length <= 64
     appId   : String immutable references apps(id) on_delete cascade
@@ -1140,15 +1131,20 @@ database CloudPolicyDb:
     policy read requires canAdminApp(row.appId, row.ownerId)
     policy read_meta requires canReadApp(row.appId, row.ownerId)
     policy insert, update, delete requires canAdminApp(row.appId, row.ownerId)
-    example sec1: id = "s1", appId = "a1", ownerId = "alice", label = "API_KEY", secret = "shh"
+    example sec1:
+      id = "s1"
+      appId = "a1"
+      ownerId = "alice"
+      label = "API_KEY"
+      secret = "shh"
     example read_meta viewerCanReadSecretMeta:
       user = "dave"
       row = sec1
-      snap app_members = [CloudPolicyDb.app_members.mk("m2", "a1", "dave", "viewer", "accepted")]
+      db app_members = [{ id = "m2", appId = "a1", userId = "dave", role = "viewer", status = "accepted" }]
     rejects read viewerCannotReadSecretValue:
       user = "dave"
       row = sec1
-      snap app_members = [CloudPolicyDb.app_members.mk("m2", "a1", "dave", "viewer", "accepted")]
+      db app_members = [{ id = "m2", appId = "a1", userId = "dave", role = "viewer", status = "accepted" }]
 
 server stateless CloudPolicyApi:
   use db : CloudPolicyDb
@@ -1219,20 +1215,20 @@ server stateless CloudPolicyApi:
       .where(r => r.id == ownerId and (any a in apps: a.ownerId == r.id and db.canReadApp(a.id, a.ownerId)))
       .groupBy("id").sum("spendCap")?
   example ownerTransfersAppToExistingAccount:
-    with user "alice"
+    with user = "alice"
     with db db.accounts = [{ id = "alice", email = "a@qed.dev", spendCap = 1000 }, { id = "bob", email = "b@qed.dev", spendCap = 2000 }]
     with db db.apps = [{ id = "a1", ownerId = "alice", name = "Alpha", suspended = false }]
     call transferApp("a1", "bob")
     expect ok
     expect result.map(o => o.map(a => a.ownerId)) == .ok(some("bob"))
   example transferToNonexistentAccountNoOps:
-    with user "alice"
+    with user = "alice"
     with db db.accounts = [{ id = "alice", email = "a@qed.dev", spendCap = 1000 }]
     with db db.apps = [{ id = "a1", ownerId = "alice", name = "Alpha", suspended = false }]
     call transferApp("a1", "ghost")
     expect ok(none)
   example lookupEmailAndCollabSpendCapAndCount:
-    with user "dave"
+    with user = "dave"
     with db db.accounts = [{ id = "alice", email = "alice@qed.dev", spendCap = 9900 }, { id = "dave", email = "dave@qed.dev", spendCap = 0 }]
     with db db.apps = [{ id = "a1", ownerId = "alice", name = "Alpha", suspended = false }, { id = "a2", ownerId = "alice", name = "Beta", suspended = false }]
     with db db.app_members = [{ id = "m1", appId = "a1", userId = "dave", role = "viewer", status = "accepted" }]
@@ -1327,7 +1323,7 @@ service PrincipalOps:
     expect ok
     expect db_count("billing_events") == 1
   example userRejected403:
-    with user "alice"
+    with user = "alice"
     call recordStripeEvent("evt_1", "paid")
     expect error(403)
     expect db_count("billing_events") == 0
@@ -1731,7 +1727,7 @@ server stateless SqlExtApi:
       return await db.orders.where(r => r.ownerId == uid and r.id == orderId).forUpdate(nowait = true).findOne()?
 
   example sqlExtInMemEval:
-    with user "alice"
+    with user = "alice"
     with db db.orgs = [{ id = "org1", ownerId = "alice", name = "Acme" }, { id = "org2", ownerId = "alice", name = "Beta" }]
     with db db.coupons = [{ id = "c1", ownerId = "alice", code = "SAVE10", pctOff = 10 }]
     with db db.orders = [
@@ -1838,7 +1834,7 @@ server stateless CompositeIdxApi:
     return await db.memberships.where(r => r.ownerId == uid and r.orgId == orgId and r.deletedAt == none).orderBy("userId").select()?
 
   example compositeKeyInMemEval:
-    with user "alice"
+    with user = "alice"
     call upsertMember("org1", "u1", "alice@ex.com", "alice", "owner")
     expect ok({ orgId = "org1", userId = "u1", ownerId = "alice", email = "alice@ex.com", slug = "alice", role = "owner", deletedAt = none })
     call upsertMember("org1", "u2", "bob@ex.com", "bob", "member")
@@ -2267,7 +2263,7 @@ server TxSafetyApi:
     return (aid, dig)
 
   example cleanTxCommitsWithLocalOps:
-    with user "alice"
+    with user = "alice"
     with now = 1700000000000
     call createCleanTx("a1", "Ada")
     expect ok
@@ -2283,8 +2279,8 @@ bad_srv "cannot perform outbound HTTP call `Qed.Server.Webhook.postJson` inside 
 bad_srv "cannot perform outbound HTTP call `Http.getOidcString` inside `db.transaction:`" BadTxOidcHttp :
   use db : ShopDb || rpc f(u: WebhookUrl) -> String!: db.transaction: return await Http.getOidcString(u)?
 
-bad_srv "cannot sleep (`Time.sleepMs`) inside `db.transaction:`" BadTxSleep :
-  use db : ShopDb || rpc f() -> Unit!: db.transaction: await Time.sleepMs(10); return ()
+bad_srv "cannot sleep (`Time.sleep`) inside `db.transaction:`" BadTxSleep :
+  use db : ShopDb || rpc f() -> Unit!: db.transaction: await Time.sleep(10ms); return ()
 
 bad_srv "cannot spawn subprocess `Proc.execOk` inside `db.transaction:`" BadTxProc :
   use db : ShopDb || rpc f() -> String!: db.transaction: return await Proc.execOk("echo", ["hi"])?
@@ -2411,7 +2407,7 @@ server stateless TwoRoleCloudApi:
     return await db.secret_docs.where(r => db.canManageDoc(r.ownerId, 2) and db.isSecretAdmin()).orderBy("id").select()?
 
   example twoRoleEvalSelfRefAndSnap:
-    with user "op1"
+    with user = "op1"
     with db db.accounts = [{ id = "alice", isOp = false }, { id = "op1", isOp = true }]
     with db db.secret_roles = [{ userId = "op1", level = 3 }]
     with db db.secret_docs = [{ id = "d1", ownerId = "alice", title = "Secret Plan" }]
@@ -2436,5 +2432,25 @@ bad_db_def "cannot compile `database` `fn badOp` to PostgreSQL `SECURITY DEFINER
   table accounts:
     id : String primary_key where 1 <= id.length <= 64
     policy read requires badOp(row.id)
+
+-- Parameterized `field` types in `database` columns and `database` `fn`
+field DbBoundedStr(maxLen: Nat) : String where s => 1 <= s.length <= maxLen
+field DbBoundedNat(maxVal: Nat) : Nat    where n => n <= maxVal
+
+database ParamFieldDb:
+  local "param_field_test"
+  fn titleMatches(t: DbBoundedStr 64, lim: DbBoundedNat 100) -> Bool:
+    t.val.length <= lim.val
+  table notes:
+    id     : DbBoundedStr 32 primary_key immutable
+    title  : DbBoundedStr 64 unique where title.val.length >= 2
+    score  : DbBoundedNat 100
+    optTag : (DbBoundedStr 16)?
+    scores : (DbBoundedNat 100)[]
+    policy read, write requires titleMatches(row.title, row.score)
+
+example :
+    ParamFieldDb.notes.schema.columns.map (fun c => (c.name.raw, c.colType)) =
+      [("id", .text), ("title", .text), ("score", .int), ("optTag", .text), ("scores", .array .int)] := rfl
 
 end DbChecks

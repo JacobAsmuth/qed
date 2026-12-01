@@ -25,7 +25,7 @@ def dictSimpNames : Array Name := #[`Qed.Dict.emptyCollection_eq_empty, `Qed.Dic
   `Qed.Dict.size_empty, `Qed.Dict.isEmpty_empty, `Qed.Dict.get_set, `Qed.Dict.get_set_self, `Qed.Dict.contains_set,
   `Qed.Dict.contains_set_self, `Qed.Dict.get_remove, `Qed.Dict.get_remove_self, `Qed.Dict.contains_remove,
   `Qed.Dict.contains_remove_self, `Qed.Dict.size_set, `Qed.Dict.isEmpty_iff_size]
-def optCodecSimpNames : Array Name := #[`Qed.Codec.valid, `Qed.Codec.refine, `Qed.Codec.jsonOnly, `Qed.Codec.text,
+def optCodecSimpNames : Array Name := #[`Qed.Codec.valid, `Qed.Codec.refine, `Qed.Codec.hidden, `Qed.Codec.text,
   `Qed.Codec.textarea, `Qed.Codec.nat, `Qed.Codec.int, `Qed.Codec.checkbox, `Qed.Codec.date]
 def valUnwrapBaseNames : Array Name := #[`Qed.QedVal.val_field, `Qed.QedVal.val_ensured, ``Qed.Lang.QedVal.val_id]
 def appPassThroughWrappers : Array Name := #[`Qed.Internal.App.withQueries, `Qed.Internal.App.withSubscriptions,

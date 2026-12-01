@@ -14,7 +14,7 @@ private def authClaimLineP : Parser := node `Qed.Auth.authClaimLine (withPositio
 private def authClauseP : Parser :=
   node `Qed.Auth.authEnvClause (withPosition (atomic (identEq `issuer <|> identEq `audience <|> identEq `clientId <|> identEq `clientSecret) >> qedEnvRef)) <|>
   kwNode `Qed.Auth.authManagedClause `managed ("[" >> commaSep1 ident >> "]") <|> kwNode `Qed.Auth.authProvidersClause `providers ("[" >> commaSep ident >> "]") <|>
-  kwNode `Qed.Auth.authSessionClause `session (identEq `ttl >> "=" >> numLit) <|>
+  kwNode `Qed.Auth.authSessionClause `session (identEq `ttl >> qedDurationLit) <|>
   kwNode `Qed.Auth.authClaimsClause `claims (":" >> checkColGt "expected indented `claims:` fields" >> many1Indent authClaimLineP) <|>
   node `Qed.Auth.authInvClause (withPosition (atomic (identEq `invariant >> ident >> ":") >> sepBy1 (categoryParser `qedExpr 0) ","))
 @[command_parser] def authCmd : Parser := opaqueP (node `Qed.Auth.authCmd (optional Command.docComment >> withPosition (atomic (identEq `auth >> ident >> ":") >> checkColGt "expected indented `auth` clauses" >> many1Indent authClauseP)))
@@ -106,7 +106,10 @@ private structure AuthParseAcc where
       let r ← parseQedEnvRef "`auth`" (c.getArg 1)
       return { acc with hasExplicitOidc := true, envRefs := acc.envRefs.push (seenKey, r.envKey, r.default?), secrets := if r.isSecret then Lang.pushUnique acc.secrets r.envKey else acc.secrets }
   | `Qed.Auth.authSessionClause =>
-      let ttl := (⟨c.getArg 3⟩ : TSyntax `num).getNat; if ttl == 0 then errAt (c.getArg 3) s!"`auth {authShort}` session `ttl` must be positive"
+      let durStx := c.getArg 2
+      let (_, _, ttl) ← match parseDurationLitSec? durStx s!"`auth {authShort}` session `ttl`" with
+        | .ok r => pure r | .error e => errAt durStx e
+      if ttl == 0 then errAt durStx s!"`auth {authShort}` session `ttl` must be positive"
       return { acc with sessionTtlSec := ttl }
   | `Qed.Auth.authClaimsClause =>
       return { acc with claims := ← foldlCmd (c.getArg 2).getArgs acc.claims fun cs cl => do
@@ -135,7 +138,7 @@ private structure AuthParseAcc where
   elabPureCmds (mkAuthCmdsPure doc? authIdent authName acc.claims acc.secrets spec)
   if !acc.invs.isEmpty then
     let (cfgId, secId) : Term × Term := (mkCIdent (fullAuthName ++ `config), mkCIdent (fullAuthName ++ `secrets))
-    let (provT, ttlT, mgdT, clmT) ← runPQ do return (← `(($cfgId).providers), ← `(($cfgId).sessionTtlSec), ← `(($cfgId).isManaged), ← `(($cfgId).claims))
+    let (provT, ttlT, mgdT, clmT) ← runPQ do return (← `(($cfgId).providers), ← `(($cfgId).sessionTtl), ← `(($cfgId).isManaged), ← `(($cfgId).claims))
     foldlCmd acc.invs () fun () (invId, exprs) => Qed.Verify.Core.elabStaticMetaInv authShort (fullAuthName ++ invId.getId.eraseMacroScopes)
       #[("secrets", secId), ("config", cfgId), ("providers", provT), ("session_ttl", ttlT), ("is_managed", mgdT), ("claims", clmT)] #[fullAuthName ++ `secrets, fullAuthName ++ `config] invId exprs
   modifyEnv fun env => authRegistry.addEntry env { authName := fullAuthName, shortName := authShort, configConst := fullAuthName ++ `config, secrets := acc.secrets, spec }

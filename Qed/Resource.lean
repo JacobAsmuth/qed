@@ -151,6 +151,9 @@ instance (priority := low) {α : Type} {p : α → Prop} {msg : Type} : RpcCallb
 class ToResource (ρ : Type) (α : outParam Type) where toResource : ρ → Resource α
 @[reducible] instance {α : Type} : ToResource (Resource α) α := ⟨id⟩
 @[reducible] instance {α : Type} : ToResource (Cached α) α := ⟨Cached.state⟩
+@[reducible] def Resource.viewList {α msg : Type} (r : Resource α) (ready : α → List (Html msg))
+    (loading : Html msg) (failed : String → Html msg) (idle : Html msg) : List (Html msg) :=
+  match r with | .idle => [idle] | .loading => [loading] | .ok a => ready a | .failed e => [failed e]
 @[reducible] def Resource.awaitView {ρ α msg : Type} [ToResource ρ α] (src : ρ) (ready : α → Html msg)
     (loading : Html msg) (failed : String → Html msg) (idle : Html msg) : Html msg :=
   (ToResource.toResource src).view ready loading failed idle
@@ -159,6 +162,15 @@ theorem Resource.validIn_view_intro {α msg : Type} (ctx : HtmlCtx) (r : Resourc
     (hload : Html.validIn ctx loading = true) (hready : ∀ a, Html.validIn ctx (ready a) = true)
     (hfail : ∀ e, Html.validIn ctx (failed e) = true) : Html.validIn ctx (r.view ready loading failed idle) = true := by
   cases r with | idle => exact hidle | loading => exact hload | ok a => exact hready a | failed e => exact hfail e
+theorem Resource.validListIn_viewList_intro {α msg : Type} (ctx : HtmlCtx) (r : Resource α) (ready : α → List (Html msg))
+    (loading : Html msg) (failed : String → Html msg) (idle : Html msg) (hidle : Html.validIn ctx idle = true)
+    (hload : Html.validIn ctx loading = true) (hready : ∀ a, Html.validListIn ctx (ready a) = true)
+    (hfail : ∀ e, Html.validIn ctx (failed e) = true) : Html.validListIn ctx (r.viewList ready loading failed idle) = true := by
+  cases r with
+  | idle => simp only [Html.validListIn, hidle, Bool.and_true]
+  | loading => simp only [Html.validListIn, hload, Bool.and_true]
+  | ok a => exact hready a
+  | failed e => simp only [Html.validListIn, hfail, Bool.and_true]
 theorem Resource.validIn_awaitView_intro {ρ α msg : Type} [ToResource ρ α] (ctx : HtmlCtx) (src : ρ) (ready : α → Html msg)
     (loading : Html msg) (failed : String → Html msg) (idle : Html msg) (hidle : Html.validIn ctx idle = true)
     (hload : Html.validIn ctx loading = true) (hready : ∀ a, Html.validIn ctx (ready a) = true)

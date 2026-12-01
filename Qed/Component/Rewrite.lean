@@ -166,24 +166,9 @@ def packSuite (refStx : Syntax) (stmts : Array Syntax) : Syntax :=
       return some (mkF bL, bC?.map mkF)
   | _ => return none
 
-mutual
-  partial def compStmtAlwaysTerminates (allowLoopExit : Bool) (st : Syntax) : Bool :=
-    match st.getKind with
-    | ``qedStmtReturn => true
-    | ``qedStmtBreak | ``qedStmtContinue => allowLoopExit
-    | ``qedStmtIf =>
-        compBlockAlwaysTerminates allowLoopExit (suiteStmts (st.getArg 3)) &&
-        ((desugarElifs (st.getArg 4).getArgs (st.getArg 5)).any (compBlockAlwaysTerminates allowLoopExit))
-    | ``qedStmtIfLet =>
-        compBlockAlwaysTerminates allowLoopExit (suiteStmts (st.getArg 6)) &&
-        ((desugarElifs (st.getArg 7).getArgs (st.getArg 8)).any (compBlockAlwaysTerminates allowLoopExit))
-    | ``qedStmtMatch =>
-        let cs := (st.getArg 3).getArgs
-        !cs.isEmpty && cs.all fun c => compBlockAlwaysTerminates allowLoopExit (suiteStmts (c.getArg 3))
-    | _ => false
-  partial def compBlockAlwaysTerminates (allowLoopExit : Bool) (stmts : Array Syntax) : Bool := stmts.any (compStmtAlwaysTerminates allowLoopExit)
-end
-abbrev compBlockAlwaysReturns := compBlockAlwaysTerminates false
+abbrev compStmtAlwaysTerminates  := Qed.qedStmtAlwaysTerminates
+abbrev compBlockAlwaysTerminates := Qed.qedBlockAlwaysTerminates
+abbrev compBlockAlwaysReturns    := Qed.qedBlockAlwaysTerminates false
 
 def forEachControlSubSuite (st : Syntax) (f : Array Syntax → CommandElabM Unit) : CommandElabM Unit :=
   discard <| mapControlSubSuites st false fun _ ss => do f ss; pure (ss, none)
@@ -416,7 +401,7 @@ def noEmitsErr (ref : Syntax) : CommandElabM Unit :=
   throwErrorAt ref "`.emit(...)` bubbles an output, but this component declares no output event; add `event name` between the `state` fields and the `view`"
 
 private def unitEvents : List String := ["onClick", "onSubmit", "onBlur", "onFocus", "onDoubleClick", "onMouseDown", "onMouseUp"]
-private def strEvents  : List String := ["onInput", "onChange", "onKeydown", "onKeyup"]
+private def strEvents  : List String := ["onInput", "onChange", "onKeyDown", "onKeyUp"]
 
 @[noinline] private def wrapEventAttrs (pairs : Array (Bool × Syntax)) (msgTy : Ident) (wrapMsg? : Option Ident)
     (lookupArgTys : String → Option (Array Name)) : CommandElabM (Array Syntax) :=
@@ -783,8 +768,18 @@ private def parseCallArgsAndCond (argsStx condStx : Syntax) : CommandElabM (Arra
   | `Qed.compRouteClause =>
       rejectDup cl acc.route?.isSome "duplicate `route` clause in component"
       let rField : Ident := if (cl.getArg 1).getNumArgs == 1 then ⟨(cl.getArg 1).getArg 0⟩ else mkIdentFrom cl `route
-      let (rTy, rInit) := (← lowerTypeStx (cl.getArg 3), ← lowerCompExpr .val (cl.getArg 5))
-      let rAlts := if (cl.getArg 6).getNumArgs == 2 then ((cl.getArg 6).getArg 1).getArgs else #[]
+      let rInit ← lowerCompExpr .val (cl.getArg 4)
+      let rTy ← match ← lowerOptType (cl.getArg 2) with
+        | some ty => pure ty
+        | none =>
+            try liftTermElabM do
+              let e ← Term.withoutErrToSorry <| Term.elabTerm rInit none
+              Term.synthesizeSyntheticMVarsNoPostponing
+              let ty ← instantiateMVars (← Meta.inferType e)
+              if ty.hasMVar then throwError "mvar"
+              PrettyPrinter.delab ty
+            catch _ => throwErrorAt (cl.getArg 4) "could not infer `route` type from initializer; add an explicit `: RouteType` (for example `route : MyRoute = .home`)"
+      let rAlts := if (cl.getArg 5).getNumArgs == 2 then ((cl.getArg 5).getArg 1).getArgs else #[]
       return { acc with route? := some (.mk rField rTy rInit rAlts), states := acc.states.push { id := rField, ty? := some rTy, def? := some rInit } }
   | `Qed.compPortOutClause | `Qed.compPortInClause =>
       let pId : Ident := ⟨cl.getArg 1⟩
@@ -829,8 +824,11 @@ def checkTopLevelMountable (spec : ComponentSpec) (ref : Syntax) (featureDesc : 
   let doc? := if (stx.getArg 0).getNumArgs == 1 then some ⟨(stx.getArg 0).getArg 0⟩ else none
   let (t, bodyStx) := ((⟨stx.getArg 2⟩ : Ident), stx.getArg 7)
   let acc ← Lang.foldlCmd (stx.getArg 4).getArgs { doc?, t, body := bodyStx } parseCompClause
-  let resolvedStates ← if acc.keyF?.isSome then pure acc.states else Lang.mapCmd acc.states fun f => do
-    let def? ← match f.def?, f.rawTy? with | none, some rty => liftMacroM (inferQedTypeDefault? rty) | d, _ => pure d
+  let keyName? := acc.keyF?.map (·.getId.eraseMacroScopes)
+  let resolvedStates ← Lang.mapCmd acc.states fun f => do
+    let def? ← match f.def?, f.rawTy? with
+      | none, some rty => if keyName? == some f.id.getId.eraseMacroScopes then pure none else liftMacroM (inferQedTypeDefault? rty)
+      | d, _ => pure d
     return { f with def? }
   let fieldNames := resolvedStates.map (·.id.getId)
   let allDeclNames := fieldNames ++ acc.props.map (·.id.getId) ++ acc.binds.map (·.id.getId) ++

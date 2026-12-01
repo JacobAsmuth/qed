@@ -15,7 +15,7 @@ class DefaultCodec (α : Type) where codec : Codec α
 namespace Codec
 
 def refine (c : Codec α) (p : α → Prop) [DecidablePred p] : Codec α := { c with valid := p, dec := inferInstance }
-def jsonOnly (c : Codec α) : Codec α := { c with inForm := false }
+def hidden (c : Codec α) : Codec α := { c with inForm := false }
 def run (c : Codec α) (raw : String) : Option (Field c.valid) :=
   haveI := c.dec; match c.parse raw with | some a => if h : c.valid a then some ⟨a, h⟩ else none | none => none
 theorem run_field_of_parse {α : Type} (c : Codec α) (raw : String) (f : Field c.valid) (h : c.parse raw = some f.val) : c.run raw = some f := by
@@ -97,9 +97,6 @@ def radios (group : String) (options : List (String × String)) : Codec String :
         simp only [Html.validListIn, Bool.and_true, Bool.and_eq_true]
         exact ⟨validIn_el (step_input inForm) (.inr rfl) (av_cons (av_kv "type" _) (av_cons (av_kv "name" _) (av_cons (av_kv "value" _) (av_cons rfl (av_cons rfl))))), rfl⟩))) (wrapLabel := false)
 
-def json (α : Type) [ToJson α] [FromJson α] : Codec α :=
-  mkSimpleCodec (fun _ => none) (fun _ _ => el "span" [] []) (fun inForm _ _ => validIn_nf inForm rfl) (inForm := false)
-
 @[simp] theorem render_valid_simp {α msg : Type} (c : Codec α) (inForm : Bool) (raw : String) (set : String → msg) :
     Html.validIn ⟨.normal, false, false, inForm⟩ (c.render raw set) = true := c.render_valid inForm raw set
 
@@ -143,7 +140,10 @@ end Codec
 @[reducible] instance : DefaultCodec Bool   := ⟨Codec.checkbox⟩
 @[reducible] instance : DefaultCodec Date   := ⟨Codec.date⟩
 @[reducible] instance {α : Type} {p : α → Prop} [DefaultCodec α] [DecidablePred p] : DefaultCodec (Field p) := ⟨Codec.ofField DefaultCodec.codec p⟩
-@[reducible] instance (priority := low) {α : Type} [ToJson α] [FromJson α] : DefaultCodec α := ⟨Codec.json α⟩
+@[reducible] instance (priority := low) {α : Type} [ToJson α] [FromJson α] : DefaultCodec α :=
+  ⟨{ parse := fun _ => none, render := fun _ _ => el "span" [] [], valid := fun _ => True,
+     dec := fun _ => inferInstance, inForm := false, wrapLabel := true,
+     render_valid := fun inForm _ _ => Codec.validIn_nf inForm rfl }⟩
 
 /-! ## Pure Codec Bundles (`UnitEnumCodec`, `StructBeqCodec`) -/
 

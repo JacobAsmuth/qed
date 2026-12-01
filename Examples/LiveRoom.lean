@@ -39,12 +39,12 @@ external TickerWs:
   ws "/ticks/:symbol"
     ticks(symbol: String) -> PriceTick:
       requires 1 <= symbol.length <= 16
-      reconnect fixed(120, 3)
+      reconnect fixed(120ms, 3)
       send(cmd: PricePing)
 
   ws "/proto/:topic"
     proto(topic: String) -> Proto(PriceTick):
-      reconnect fixed(70, 2)
+      reconnect fixed(70ms, 2)
       send(cmd: Proto(PricePing))
 
 server Hub:
@@ -75,7 +75,7 @@ server Hub:
     requires ctx.userId != none
     requires id <= 100
     ensures event.roomId == id
-    reconnect backoff(100, 2000)
+    reconnect backoff(100ms, 2s)
 
     on_join -> RoomSnapshot:
       online += 1
@@ -133,7 +133,7 @@ component LiveApp:
   invariant allMsgsValidRoom: all m in messages: m.roomId <= 100
 
   subscribe chat = Hub.room(id) if let .room(id) = route, id <= 100, user.isSome:
-    reconnect backoff(80, 1000)
+    reconnect backoff(80ms, 1s)
     on_join(snap):
       onlineCount = snap.online
       messages = snap.history

@@ -9,18 +9,26 @@ schema OrderWithExample:
   quantity    : Nat    where 1 <= quantity, quantity <= 10
   acceptTerms : Bool   where acceptTerms == true
   example validOrder: name = "Alice", quantity = 3, acceptTerms = true
-  example maxOrder: name = "Bob", quantity = 10, acceptTerms = true
+  example maxOrder from validOrder: name = "Bob", quantity = 10
+  example multilineOrder from validOrder:
+    name = "Carol"
+    quantity = 5
+  rejects tooMany from validOrder: quantity = 99
+  rejects badTerms from validOrder: acceptTerms = false
 schema BoundedQty:
   quantity : Nat where 10 <= quantity, quantity <= 20
 example : (∃ _x : OrderWithExample, True) ∧ (∃ _x : BoundedQty, True) ∧ Nonempty OrderWithExample ∧ Nonempty BoundedQty ∧
-    OrderWithExample.validOrder.quantity.val = 3 ∧ OrderWithExample.maxOrder.quantity.val = 10 :=
-  ⟨OrderWithExample.satisfiable, BoundedQty.satisfiable, inferInstance, inferInstance, rfl, rfl⟩
+    OrderWithExample.validOrder.quantity.val = 3 ∧ OrderWithExample.maxOrder.quantity.val = 10 ∧
+    OrderWithExample.multilineOrder.quantity.val = 5 ∧ OrderWithExample.multilineOrder.name.val = "Carol" :=
+  ⟨OrderWithExample.satisfiable, BoundedQty.satisfiable, inferInstance, inferInstance, rfl, rfl, rfl, rfl⟩
 bad_schema "Schema `UnsatRange` is unsatisfiable: field `quantity` has contradictory `where` constraints" UnsatRange : quantity : Nat where 10 <= quantity, quantity <= 5
 bad_schema "Schema `UnsatBool` is unsatisfiable: field `flag` has contradictory `where` constraints" UnsatBool : flag : Bool where flag == true, flag == false
 bad_schema "Schema `BadExampleVal` example `tooMany` failed `where` constraint on field `quantity`:\n  • value `99` does not satisfy `1 <= quantity, quantity <= 10`" BadExampleVal :
   name : String where 1 <= name.length || quantity : Nat where 1 <= quantity, quantity <= 10 || example tooMany: name = "Alice", quantity = 99
 bad_schema "Schema `MissingExampleField` example `incomplete`: missing required field `quantity`" MissingExampleField :
   name : String where 1 <= name.length || quantity : Nat where 1 <= quantity || example incomplete: name = "Alice"
+bad_schema "Schema `BadFromBase` rejects `bad`: unknown base example `nonexistent`" BadFromBase :
+  name : String where 1 <= name.length || rejects bad from nonexistent: name = ""
 
 /-! ## 1B. Unified Component `example` (Concrete & Parametric Proofs) -/
 component ReachCounter:
@@ -101,7 +109,7 @@ example (s : ScheduledWorker.State) : Qed.Server.MultiCoreStep ScheduledWorker.S
     ⟨s, [(ScheduledWorker.verifiedJobs[0]'(by decide)).runM (m := Qed.Server.ThreadProg ScheduledWorker.State)]⟩ :=
   Qed.Server.verifiedJob_spawn_step (ScheduledWorker.verifiedJobs[0]'(by decide)) s []
 bad_srv "background job `badZero` interval must be positive (got `0s`)" BadZeroJob : state n : Nat = 0 || every 0s badZero: n += 1
-bad_srv "unknown duration unit `d` in `every 2d badUnit`" BadUnitJob : state n : Nat = 0 || every 2d badUnit: n += 1
+bad_srv "unknown duration unit `w` in `2w`" BadUnitJob : state n : Nat = 0 || every 2w badUnit: n += 1
 bad_srv "Server invariant `bounded` failed in `overflow`:\n  • must satisfy:  count + 1 <= 10" BadInvJob : state count : Nat = 0 || invariant bounded: count <= 10 || every 1s overflow: count += 1
 bad_srv "Server invariant `mono` failed in `shrink`:\n  • must satisfy:  s.total - 1 >= s.total" BadMonoJob : state total : Nat = 5 || invariant mono: total >= old(total) || every 10s shrink: atomic: total -= 1
 bad_srv "cannot access server state `count` outside an `atomic` block in `racySync`" BadRacyJob : state count : Nat = 0 || every 30s racySync: let _ = await HealthPing.ping()?; count += 1
@@ -197,7 +205,7 @@ component HoistedEmitter:
   action hide: showPane = false
   view: <div>{<HoistedPane key="p" title="P"/> if showPane else <span/>}</div>
 
-/-! ## 7. Upgraded Component `example` Blocks (`with props`, `from`, `emits`, Async `on Server.rpc => ...`) -/
+/-! ## 7. Unified Component & Server `example` Blocks (`with props = ...`, `with state = ...`, `expect`, Async `on Server.rpc => ...`, Domain Error Tags) -/
 component PropsAndEmitsCard:
   prop step : Nat = 1
   prop maxVal : Nat = 10
@@ -207,8 +215,18 @@ component PropsAndEmitsCard:
   action inc: if count + step <= maxVal: count += step; changed.emit(count)
   action reset: count = 0; changed.emit(0)
   example defaultProps: .inc, .inc -> count == 2
-  example customPropsAndEmits with props { step = 3, maxVal = 10 } from { count = 1 }: .inc, .inc -> count == 7 emits .changed(7)
-  example parametricProp(s: Nat, m: Nat) with props { step = s, maxVal = m }: .reset -> count == 0 emits .changed(0)
+  example customPropsAndEmits:
+    with props = { step = 3, maxVal = 10 }
+    with state = { count = 1 }
+    .inc
+    .inc
+    expect count == 7
+    expect emits .changed(7)
+  example parametricProp(s: Nat, m: Nat):
+    with props = { step = s, maxVal = m }
+    .reset
+    expect count == 0
+    expect emits .changed(0)
   view: <button onClick={.inc}>{count}</button>
 server stateless LaunchRpcSrv:
   rpc trigger(appId: String) -> String!:
@@ -216,6 +234,22 @@ server stateless LaunchRpcSrv:
     if appId == "full": return fail(.quota, "limit reached")
     if appId == "deny": return fail(.forbidden)
     return f"rel-{appId}"
+  example unauthBlocked: call trigger("web") -> error(401)
+  example triggerOk:
+    with user = "alice"
+    call trigger("web")
+    expect ok("rel-web")
+  example triggerQuotaTag:
+    with user = "alice"
+    call trigger("full")
+    expect error(.quota)
+    expect error(.quota, "limit reached")
+    expect error("limit reached")
+    expect error
+  example triggerForbiddenTag:
+    with user = "alice"
+    call trigger("deny")
+    expect error(.forbidden)
 component AsyncLaunchPanel:
   prop appId : String
   session user
@@ -244,20 +278,96 @@ component AsyncLaunchPanel:
     busy = false
     lastRel = rel
     launched.emit(rel)
-  example guardedUnauth with props { appId = "web" }: .startGuarded -> not busy and lastRel == ""
-  example guardedHappy with props { appId = "web" } from { user = some("alice") }: .startGuarded, on LaunchRpcSrv.trigger => ok("rel-g") -> not busy and lastRel == "rel-g" emits .launched("rel-g")
-  example happyPath with props { appId = "web" } from { user = some("alice") }: .start, on LaunchRpcSrv.trigger => ok("rel-web") -> not busy and lastRel == "rel-web" and errMsg == "" emits .launched("rel-web")
-  example quotaDomainError with props { appId = "full" } from { user = some("alice") }: .start, on LaunchRpcSrv.trigger => error(.quota, "limit reached") -> not busy and errMsg == "quota:limit reached"
-  example networkError with props { appId = "web" } from { user = some("alice") }: .start, on LaunchRpcSrv.trigger => error("timeout") -> not busy and errMsg == "timeout"
-  example unauthNoOp with props { appId = "web" }: .start -> not busy and lastRel == ""
+  example guardedUnauth:
+    with props = { appId = "web" }
+    .startGuarded
+    expect not busy
+    expect lastRel == ""
+  example guardedHappy:
+    with props = { appId = "web" }
+    with state = { user = some("alice") }
+    .startGuarded
+    on LaunchRpcSrv.trigger => ok("rel-g")
+    expect not busy
+    expect lastRel == "rel-g"
+    expect emits .launched("rel-g")
+  example happyPath:
+    with props = { appId = "web" }
+    with state = { user = some("alice") }
+    .start
+    on LaunchRpcSrv.trigger => ok("rel-web")
+    expect not busy
+    expect lastRel == "rel-web"
+    expect errMsg == ""
+    expect emits .launched("rel-web")
+  example quotaDomainError:
+    with props = { appId = "full" }
+    with state = { user = some("alice") }
+    .start
+    on LaunchRpcSrv.trigger => error(.quota, "limit reached")
+    expect not busy
+    expect errMsg == "quota:limit reached"
+  example networkError:
+    with props = { appId = "web" }
+    with state = { user = some("alice") }
+    .start
+    on LaunchRpcSrv.trigger => error("timeout")
+    expect not busy
+    expect errMsg == "timeout"
+  example unauthNoOp:
+    with props = { appId = "web" }
+    .start
+    expect not busy and lastRel == ""
   view: <section><button onClick={.start}>Launch</button><span>{lastRel}</span><span>{errMsg}</span></section>
-bad_comp "Example `BadCompExEmits.badEmits` failed" BadCompExEmits : prop step : Nat = 1 || event changed(next: Nat) || state count : Nat = 0 || action inc: count += step; changed.emit(count) || example badEmits with props { step = 2 }: .inc -> count == 2 emits .changed(99) || view: <span>{count}</span>
-bad_comp "`on ... => ...` in `example danglingReply` requires component `BadCompExNoAsync` to have `await` / async effects" BadCompExNoAsync : prop appId : String || session user || state busy : Bool = false || action noop: pass || example danglingReply with props { appId = "web" }: .noop, on LaunchRpcSrv.trigger => ok("rel-web") -> not busy || view: <span>{appId}</span>
-bad_comp "Example `BadCompExUnmatchedRpc.danglingReply` failed" BadCompExUnmatchedRpc : prop appId : String || session user || state busy : Bool = false || action noop: pass ||
+expect_err "Example `BadCompExEmits.badEmits` failed" in
+component BadCompExEmits:
+  prop step : Nat = 1
+  event changed(next: Nat)
+  state count : Nat = 0
+  action inc: count += step; changed.emit(count)
+  example badEmits:
+    with props = { step = 2 }
+    .inc
+    expect count == 2
+    expect emits .changed(99)
+  view: <span>{count}</span>
+expect_err "`on ... => ...` in `example danglingReply` requires component `BadCompExNoAsync` to have `await` / async effects" in
+component BadCompExNoAsync:
+  prop appId : String
+  session user
+  state busy : Bool = false
+  action noop: pass
+  example danglingReply:
+    with props = { appId = "web" }
+    .noop
+    on LaunchRpcSrv.trigger => ok("rel-web")
+    expect not busy
+  view: <span>{appId}</span>
+expect_err "Example `BadCompExUnmatchedRpc.danglingReply` failed" in
+component BadCompExUnmatchedRpc:
+  prop appId : String
+  session user
+  state busy : Bool = false
+  action noop: pass
   action start:
     if user != none:
       let _ = await LaunchRpcSrv.trigger(appId) catch:
         case _: pass
       busy = false
-  || example danglingReply with props { appId = "web" }: .noop, on LaunchRpcSrv.trigger => ok("rel-web") -> not busy || view: <span>{appId}</span>
+  example danglingReply:
+    with props = { appId = "web" }
+    .noop
+    on LaunchRpcSrv.trigger => ok("rel-web")
+    expect not busy
+  view: <span>{appId}</span>
+expect_err "`with props = ...` must appear before action steps" in
+component BadCompExWithAfterStep:
+  prop step : Nat = 1
+  state count : Nat = 0
+  action inc: count += step
+  example badOrder:
+    .inc
+    with props = { step = 2 }
+    expect count == 2
+  view: <span>{count}</span>
 end VerificationChecks

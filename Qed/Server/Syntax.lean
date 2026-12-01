@@ -104,22 +104,32 @@ def srvHelperFnClause : Parser := withP `Qed.Server.srvHelperFnClause
     srvContractSuite "expected indented helper function body" srvContractLine)
 def srvBeforeClause : Parser := withP `Qed.Server.srvBeforeClause (atomic (identEq `before >> ":") >> qedSuite)
 def srvJobClause : Parser := withP `Qed.Server.srvJobClause
-  (atomic (identEq `every) >> numLit >> ident >> ident >> optional ("->" >> qType) >> ":" >> srvContractSuite "expected indented `every` job body" srvContractLine)
+  (atomic (identEq `every) >> qedDurationLit >> ident >> optional ("->" >> qType) >> ":" >> srvContractSuite "expected indented `every` job body" srvContractLine)
 def srvExMethod : Parser := extHttpMethod <|> identEq `GET <|> identEq `POST <|> identEq `PUT <|> identEq `PATCH <|> identEq `DELETE
+private def srvExCallP : Parser := withP `Qed.Server.srvExCall (atomic (identEq `call) >> ident >> checkNoWsBefore "" >> "(" >> commaSep qExpr >> ")")
+private def srvExReqP  : Parser := withP `Qed.Server.srvExReq  (atomic (extHttpMethod >> strLit))
+private def srvExOutcomeP : Parser :=
+  node `Qed.Server.srvExOutcomeOk     (atomic (identEq `ok) >> optional (checkNoWsBefore "" >> "(" >> qExpr >> ")")) <|>
+  node `Qed.Server.srvExOutcomeErrTag (atomic (identEq `error >> checkNoWsBefore "" >> "(" >> "." >> checkNoWsBefore "") >> ident >> optional ("," >> qExpr) >> ")") <|>
+  node `Qed.Server.srvExOutcomeErrNum (atomic (identEq `error >> checkNoWsBefore "" >> "(" >> numLit >> ")")) <|>
+  node `Qed.Server.srvExOutcomeErrMsg (atomic (identEq `error >> checkNoWsBefore "" >> "(") >> qExpr >> ")") <|>
+  node `Qed.Server.srvExOutcomeErrAny (atomic (identEq `error)) <|>
+  node `Qed.Server.srvExOutcomeStatus (atomic (identEq `status >> "==") >> qExpr) <|>
+  node `Qed.Server.srvExOutcomeExpr   (notFollowedBy (identEq `ok <|> identEq `error <|> (identEq `status >> "==")) "expect expr" >> qExpr)
 private def srvExItemP : Parser :=
-  withP `Qed.Server.srvExWithEq    (atomic (symbol "with" >> (identEq `now <|> identEq `session <|> identEq `query <|> identEq `body <|> identEq `principal <|> identEq `ctx <|> identEq `state) >> "=") >> qExpr) <|>
+  withP `Qed.Server.srvExWithEq    (atomic (symbol "with" >> (identEq `now <|> identEq `session <|> identEq `query <|> identEq `body <|> identEq `principal <|> identEq `ctx <|> identEq `state <|> identEq `user <|> identEq `role) >> "=") >> qExpr) <|>
   withP `Qed.Server.srvExWithStrEq (atomic (symbol "with" >> (identEq `env <|> identEq `header <|> identEq `file)) >> strLit >> "=" >> qExpr) <|>
-  withP `Qed.Server.srvExWithExpr  (atomic (symbol "with" >> (identEq `user <|> identEq `role)) >> qExpr) <|>
-  withP `Qed.Server.srvExWithHttp  (atomic (symbol "with" >> (identEq `http <|> identEq `http_error)) >> srvExMethod >> strLit >> "=>" >> numLit >> optional (checkLineEq >> qExpr)) <|>
+  withP `Qed.Server.srvExWithHttp  (atomic (symbol "with" >> identEq `http) >> srvExMethod >> strLit >> "=>" >> (
+    node `Qed.Server.srvExHttpErr (atomic (identEq `error >> checkNoWsBefore "" >> "(") >> numLit >> optional ("," >> qExpr) >> ")") <|>
+    node `Qed.Server.srvExHttpOk  (numLit >> optional (checkLineEq >> qExpr)))) <|>
   withP `Qed.Server.srvExWithProc  (atomic (symbol "with" >> identEq `proc) >> strLit >> optional (checkLineEq >> identEq `after >> numLit) >> "=>" >> numLit >> optional (checkLineEq >> qExpr)) <|>
   withP `Qed.Server.srvExDb        (atomic (symbol "with" >> identEq `db) >> ident >> "=" >> qExpr) <|>
-  withP `Qed.Server.srvExCall      (atomic (identEq `call) >> ident >> checkNoWsBefore "" >> "(" >> commaSep qExpr >> ")") <|>
-  withP `Qed.Server.srvExReq       (atomic (extHttpMethod >> strLit)) <|>
-  withP `Qed.Server.srvExExpectOk     (atomic (identEq `expect >> identEq `ok) >> optional (checkNoWsBefore "" >> "(" >> qExpr >> ")")) <|>
-  withP `Qed.Server.srvExExpectErr    (atomic (identEq `expect >> identEq `error) >> optional (checkNoWsBefore "" >> "(" >> numLit >> ")")) <|>
-  withP `Qed.Server.srvExExpectStatus (atomic (identEq `expect >> identEq `status >> "==") >> qExpr) <|>
-  withP `Qed.Server.srvExExpectExpr   (atomic (identEq `expect >> notFollowedBy (identEq `ok <|> identEq `error <|> (identEq `status >> "==")) "expect expr") >> qExpr)
-def srvExampleClause : Parser := withP `Qed.Server.srvExampleClause (atomic (symbol "example" >> ident >> ":") >> checkColGt "expected indented `example` steps" >> many1Indent srvExItemP)
+  srvExCallP <|> srvExReqP <|>
+  withP `Qed.Server.srvExExpect    (atomic (identEq `expect) >> srvExOutcomeP)
+def srvExampleClause : Parser := withP `Qed.Server.srvExampleClause (
+  atomic (symbol "example" >> ident >> ":") >> (
+    node `Qed.Server.srvExInline (checkLineEq >> (srvExCallP <|> srvExReqP) >> "->" >> srvExOutcomeP) <|>
+    node `Qed.Server.srvExBlock  (checkColGt "expected indented `example` steps" >> many1Indent srvExItemP)))
 def srvOnCreateAccountClause : Parser := authHook `Qed.Server.srvOnCreateAccountClause `onCreateAccount
 def srvOnSignInClause : Parser := authHook `Qed.Server.srvOnSignInClause `onSignIn
 def srvDocClause : Parser := withP `Qed.Server.srvDocClause (Command.docComment >> checkColEq >> categoryParser `srvClause 0)

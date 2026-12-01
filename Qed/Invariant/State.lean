@@ -1972,7 +1972,10 @@ private def fnSimplePrimRetTypes : Array Name :=
         pure (false, ← Qed.Lang.runPQ (mkTypedBinder pid pty))
     return (seen', ids.push pid, tys.push pty, bs.push b)
   let optRet := stx.getArg 7
-  let (isUnitRet, retTy) ← if optRet.getNumArgs == 2 then do pure (false, ← lowerTypeOnly (optRet.getArg 1)) else do pure (true, ← Qed.Lang.runPQ `(Unit))
+  let (isUnitRet, retTy) ← if optRet.getNumArgs == 2 then do
+      let rt ← lowerTypeOnly (optRet.getArg 1)
+      pure (rt.raw.isIdent && rt.raw.getId.eraseMacroScopes == `Unit, rt)
+    else do pure (true, ← Qed.Lang.runPQ `(Unit))
   let (unwrapMode, isFieldRet) ← if isUnitRet then pure (.none, false) else inspectFnRetTy paramIds paramTys retTy
   let hasLoopInvRef ← IO.mkRef false
   let loopTacsRef ← IO.mkRef (#[] : Array (TSyntax ``Lean.Parser.Tactic.tacticSeq))

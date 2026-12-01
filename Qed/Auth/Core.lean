@@ -1,4 +1,5 @@
 import Qed.Base64
+import Qed.Date
 import Qed.Json.Lawful
 import Qed.Router.Basic
 
@@ -158,6 +159,8 @@ structure OidcAuthSpec where
   (loginPath : String := "/_qed/auth/login") (callbackPath : String := "/_qed/auth/callback")
   (logoutPath : String := "/_qed/auth/logout") (mePath : String := "/_qed/auth/me") (claims : List AuthClaimSpec := [])
 deriving Inhabited
+
+abbrev OidcAuthSpec.sessionTtl (s : OidcAuthSpec) : Qed.Duration := Qed.Duration.ofSec s.sessionTtlSec
 
 def parseBoolClaim (raw? : Option String) (defaultVal : Bool := false) : Bool := match raw? with | some "true" | some "1" => true | some "false" | some "0" => false | _ => defaultVal
 def parseNatClaim (raw? : Option String) (defaultVal : Nat := 0) : Nat := (raw?.bind String.toNat?).getD defaultVal

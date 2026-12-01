@@ -122,7 +122,7 @@ macro "bad_db1 " msg:str dbNm:ident fn:ident "(" p:ident ":" pt:qedType ")" " ->
 syntax "bad_db_auth " str ident (" [" ident "]")? ident "(" sepBy(ident " : " qedType, ",") ")" " -> " qedType (" || " sepBy1(qedExpr, ","))? " : " sepBy1(qedStmt, " || ") : command
 macro_rules
   | `(bad_db_auth $msg:str $dbNm:ident $[[$ro:ident]]? $fn:ident($[$ps:ident : $ts:qedType],*) -> $ret:qedType $[|| $[$reqs:qedExpr],*]? : $[$ss:qedStmt]||*) => do
-      let (s0, allReqs) := (ss[0]!, #[← `(qedExpr| $(Lean.mkIdent `auth):ident)] ++ reqs.getD #[])
+      let (s0, allReqs) := (ss[0]!, #[← `(qedExpr| $(Lean.mkIdent `auth):ident($(Lean.mkIdent `uid):ident))] ++ reqs.getD #[])
       let base ← if ro.any (·.getId == `ro) then `(command|
         server $(Lean.mkIdent `BadDbSrv):ident:
           use $(Lean.mkIdent `db):ident : $dbNm:ident

@@ -44,7 +44,7 @@ private def ensPostSimpNames : Array Name := splitNms `Qed.Server "srvEnsPost_ok
 
 private def isSrvEqDecl (decl : LocalDecl) : Bool := !decl.userName.hasMacroScopes && let u := decl.userName.toString; u.startsWith "_srvEq" || u.startsWith "_hLet"
 @[noinline] def collectProofFacts (extraExprs : Array Expr) : TermElabM (Array Expr) :=
-  liftMetaM <| collectFacts { scanLCtx := true, scanLCtxValues := true, includeMacroPropHyps := true, includeFin := true, skipDecl := fun d _ => isSrvEqDecl d } extraExprs
+  liftMetaM <| collectFacts { scanLCtx := true, scanLCtxValues := true, includeMacroPropHyps := true, includeFin := true, rounds := 2, skipDecl := fun d _ => isSrvEqDecl d } extraExprs
 
 private def unsteppedCtrlSet : NameSet := mkNameSet (splitNms `Qed.Server "srvLetEq srvFinish srvFinishEmit srvSeq srvEmitSeq srvAtomicCommit srvAtomicCommitEmit srvEnsPost srvEnsPostOpt srvEnsFails srvEnsFailsCode" ++ #[``ite, ``dite])
 private def hasUnsteppedCtrlFlow (e : Expr) : Bool := hasAnyConst e unsteppedCtrlSet.contains

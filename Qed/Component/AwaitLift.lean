@@ -126,7 +126,7 @@ private partial def checkPureSpecStmts (ctx : RewriteCtx) (isPredict : Bool) (st
         else forEachControlSubSuite st (checkPureSpecStmts ctx false)
     | true, _ => forEachControlSubSuite st (checkPureSpecStmts ctx true)
 
-private def stmtHasStateMutation (st : Syntax) : Bool := [``qedStmtAssign, ``qedStmtExpr, ``qedStmtIf, ``qedStmtIfLet, ``qedStmtMatch].contains st.getKind
+private def stmtHasStateMutation (st : Syntax) : Bool := [``qedStmtAssign, ``qedStmtExpr, ``qedStmtIf, ``qedStmtIfLet, ``qedStmtMatch, ``qedStmtFor].contains st.getKind
 private def shadowOuter (outer : Array (Ident × Term)) (id : Ident) (ty? : Option Term) : Array (Ident × Term) :=
   let f := outer.filter (·.1.getId.eraseMacroScopes != id.getId.eraseMacroScopes)
   match ty? with | some ty => f.push (id, ty) | none => f
@@ -307,15 +307,25 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
   let optTy? ← lowerOptType (st.getArg 2)
   let (rpcId, rawArgs, srvInfo, mInfo) ← resolveAwaitRpc ctx st (unwrapParens1 (st.getArg 4))
   let clauses ← parseLetClauses (st.getArg 5)
-  let catchCases : Array Syntax ← match clauses.catch? with
-    | some (_, cNode) => if cNode.getKind == `Qed.Lang.catchArms then pure (cNode.getArg 1).getArgs else throwErrorAt cNode "in client components, use `catch:` with `case .tag: ...` arms"
-    | none => pure #[]
-  let parsedCatch ← Lang.foldlCmd catchCases #[] fun acc c => return acc ++ (← classifyCatchCase mInfo.domainErrTags mInfo.isOption c)
+  let (catchForCapture, parsedCatch) : Array Syntax × Array (CatchPatKind × Array Syntax) ← match clauses.catch? with
+    | none => pure (#[], #[])
+    | some (_, cNode) =>
+        if cNode.getKind == `Qed.Lang.catchArms then
+          let cases := (cNode.getArg 1).getArgs
+          pure (cases, ← Lang.foldlCmd cases #[] fun acc c => return acc ++ (← classifyCatchCase mInfo.domainErrTags mInfo.isOption c))
+        else
+          if !mInfo.domainErrTags.isEmpty || mInfo.isOption then
+            let tags := mInfo.domainErrTags.toList.map (s!".{·}") ++ (if mInfo.isOption then [".none"] else []) ++ [".failed"]
+            throwErrorAt cNode s!"`await {rpcId.getId}(...)` has multiple error/empty outcomes ({String.intercalate ", " tags}); use `catch:` with explicit `case` arms (e.g. `catch:\n  case {tags.head!}: ...`)"
+          let binderStx := cNode.getArg 0
+          let bPat := if binderStx.isIdent then mkPatIdent (SourceInfo.fromRef binderStx) binderStx.getId.eraseMacroScopes else mkPatWild (SourceInfo.fromRef binderStx)
+          let cStmts := suiteStmts (cNode.getArg 2)
+          pure (cStmts, #[(.dotTag "failed" (some bPat), cStmts)])
   let ac : AwaitCallCtx := .mk st xId optTy? rpcId rawArgs srvInfo mInfo parsedCatch outerParams localNames
   let rest' := if isTuple then Syntax.node info ``qedStmtLet #[Syntax.atom info "let", bStx, Syntax.node info nullKind #[], Syntax.atom info "=", Syntax.node info ``qedIdent #[xId.raw], Syntax.node info nullKind #[]] :: rest else rest
   if let some (_, predBody) := clauses.predict? then
-    return ← liftPredictedAwait ctx actionParams liftRec ac predBody clauses.onConfirm? clauses.rollback? catchCases preStmts #[] rest'
-  let restArr := rest'.toArray; let prep ← prepareAwaitCall ctx ac (restArr ++ catchCases)
+    return ← liftPredictedAwait ctx actionParams liftRec ac predBody clauses.onConfirm? clauses.rollback? catchForCapture preStmts #[] rest'
+  let restArr := rest'.toArray; let prep ← prepareAwaitCall ctx ac (restArr ++ catchForCapture)
   let (nextOuter, nextLocals) := (shadowOuter outerParams xId prep.xBinderTy?, if prep.xBinderTy?.isSome then localNames else localNames.push xId.getId.eraseMacroScopes)
   return (prep.preLetStmts.push (← registerAwaitContSite ctx liftRec ac prep (liftRec · nextOuter nextLocals restArr)), none)
 
@@ -345,6 +355,17 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
               let bIds := collectLetBinderIds bStx
               pure (bIds.foldl (init := outerParams) fun acc nm => acc.filter (·.1.getId.eraseMacroScopes != nm), localNames ++ bIds)
             pushAndGo outer' locals'
+      | ``qedStmtLetMut =>
+          if (unwrapParens1 (st.getArg 5)).getKind == ``qedAwait then
+            throwErrorAt st "cannot use `await` directly in `let mut`; bind `let v = await ...` first, then `let mut x = v`"
+          let lId : Ident := ⟨st.getArg 2⟩; let optTy? ← lowerOptType (st.getArg 3)
+          let outer' := shadowOuter outerParams lId optTy?
+          let locals' := if optTy?.isSome then localNames else localNames.push lId.getId.eraseMacroScopes
+          pushAndGo outer' locals'
+      | ``qedStmtFor =>
+          if stmtContainsAwait st then
+            throwErrorAt st "`await` inside a `for` loop is not supported in client components"
+          pushAndGo outerParams localNames
       | ``qedStmtReturn => return (#[st], none)
       | ``qedStmtLetElse =>
           let patStx := st.getArg 1; let elseStmts := extractLetElseStmts st
@@ -384,7 +405,7 @@ private partial def collectDirectMutFnCalls (mutNames : Array Name) (stx : Synta
 
 private partial def checkAsyncFnCycles (fnMap : Std.HashMap Name CompFnDecl) (edges : Std.HashMap Name (Array Name))
     (visiting visited : Std.HashSet Name) (cur : Name) : CommandElabM (Std.HashSet Name) := do
-  if visiting.contains cur then throwErrorAt ((fnMap[cur]?.map (·.id.raw)).getD Syntax.missing) s!"recursive `await` call cycle in component `fn {cur}`"
+  if visiting.contains cur then throwErrorAt ((fnMap[cur]?.map (·.id.raw)).getD Syntax.missing) s!"recursive `await` call cycle in component `mut fn {cur}`"
   if visited.contains cur then return visited
   let vis ← Lang.foldlCmd (edges[cur]?.getD #[]) visited fun v nxt => checkAsyncFnCycles fnMap edges (visiting.insert cur) v nxt
   return vis.insert cur
@@ -399,11 +420,11 @@ private partial def checkAsyncFnCycles (fnMap : Std.HashMap Name CompFnDecl) (ed
       if u.getKind == ``qedCall && (u.getArg 0).getKind == ``qedIdent then
         let cn := ((u.getArg 0).getArg 0).getId.eraseMacroScopes
         if let some mfn := asyncMap[cn]? then
-          if fuel == 0 then throwErrorAt st s!"`fn {cn}` expansion exceeded depth limit"
+          if fuel == 0 then throwErrorAt st s!"`mut fn {cn}` expansion exceeded depth limit"
           let rawArgs := (u.getArg 2).getSepArgs
           if rawArgs.size != mfn.params.size then throwErrorAt st s!"`{cn}(...)` expects {mfn.params.size} argument(s), got {rawArgs.size}"
           Lang.foldlCmd rawArgs () fun _ ra => unless ra.getKind == ``qedCallArgPos do throwErrorAt ra s!"named arguments are not supported in `{cn}(...)`"
-          if i + 1 < stmts.size && mfn.stmts.any hasReturnStmt then throwErrorAt st s!"cannot have trailing statements after calling async `fn {cn}` which uses `return`"
+          if i + 1 < stmts.size && mfn.stmts.any hasReturnStmt then throwErrorAt st s!"cannot have trailing statements after calling async `mut fn {cn}` which uses `return`"
           let callIdx ← cntRef.modifyGet fun n => (n, n + 1)
           let argTmps := (Array.range rawArgs.size).map fun j => mkIdentFrom st (Name.mkSimple s!"_fnArg_{callIdx}_{j}")
           let tmpLets := rawArgs.zipIdx.map fun (ra, j) => mkTypedLetStmt info argTmps[j]! mfn.rawParamTys[j]? (ra.getArg 0)
@@ -438,15 +459,43 @@ private def checkCompParams (spec : ComponentSpec) (kindLabel : String) (ownerNa
     if spec.allNames.contains pn then throwErrorAt pId s!"parameter `{pn}` in {kindLabel} `{ownerName}` shadows a component field; rename the parameter"
     pure (seen.push pn)
 
+private partial def checkPureCompFnStmts (fnId : Ident) (stateAndBindNames evNames mutFnNames mutLocals : Array Name)
+    (stmts : Array Syntax) : CommandElabM Unit := do
+  let checkMutTarget (ml : Array Name) (st tgt : Syntax) : CommandElabM Unit := do
+    if let some (rootId, _) := parseLValStx? tgt then
+      let rNm := rootId.getId.eraseMacroScopes
+      if !ml.contains rNm && stateAndBindNames.contains rNm then
+        throwErrorAt st s!"cannot mutate component field `{rNm}` inside pure `fn {fnId.getId}`; declare it `mut fn {fnId.getId}(...):`"
+  discard <| Lang.foldlCmd stmts mutLocals fun ml st => do
+    match st.getKind with
+    | ``qedStmtLetMut => return ml.push (st.getArg 2).getId.eraseMacroScopes
+    | ``qedStmtLet => let bs := collectLetBinderIds (st.getArg 1); return ml.filter (!bs.contains ·)
+    | ``qedStmtAssign => checkMutTarget ml st (st.getArg 0); return ml
+    | ``qedStmtExpr =>
+        let e := st.getArg 0
+        if let some (tgt, _) := matchPushCall? e <|> matchRemoveCall? e then checkMutTarget ml st tgt
+        if let some (id, "emit", _) := matchIdentMethodCall? e then
+          let eNm := id.getId.eraseMacroScopes
+          if evNames.contains eNm then throwErrorAt st s!"cannot emit event `{eNm}` inside pure `fn {fnId.getId}`; declare it `mut fn {fnId.getId}(...):`"
+        let u := unwrapParens1 e
+        if u.getKind == ``qedCall && (u.getArg 0).getKind == ``qedIdent then
+          let cn := ((u.getArg 0).getArg 0).getId.eraseMacroScopes
+          if mutFnNames.contains cn then throwErrorAt st s!"cannot call `mut fn {cn}` inside pure `fn {fnId.getId}`; declare it `mut fn {fnId.getId}(...):`"
+        return ml
+    | _ => forEachControlSubSuite st (checkPureCompFnStmts fnId stateAndBindNames evNames mutFnNames ml); return ml
+
 @[noinline] def collectSitesAndRewriteStateful (spec : ComponentSpec) : CommandElabM RewriteResult := do
   let baseCtx ← mkRewriteCtx spec false
+  let mutFnNames := (spec.fns.filter CompFnDecl.isMut).map (·.id.getId.eraseMacroScopes)
+  let (stateAndBindNames, evNames) := (spec.fieldNames ++ spec.bindNames, spec.events.map (·.id.getId.eraseMacroScopes))
   let allRwFns ← Lang.mapCmd spec.fns fun f => do
     checkCompParams spec "fn" f.id.getId f.params
     let stmts' ← Lang.mapCmd f.stmts (rewriteIn baseCtx false)
-    if f.isPure && stmts'.any stmtContainsAwait then
-      throwErrorAt f.id s!"cannot use `await` inside pure component `fn {f.id.getId}`; remove `-> ReturnType` for an async mutating helper, or perform `await` in the calling `action`"
+    if f.isPure then
+      if stmts'.any stmtContainsAwait then
+        throwErrorAt f.id s!"cannot use `await` inside pure component `fn {f.id.getId}`; declare it `mut fn {f.id.getId}(...):` for an async mutating helper, or perform `await` in the calling `action`"
+      checkPureCompFnStmts f.id stateAndBindNames evNames mutFnNames #[] stmts'
     return { f with stmts := stmts' }
-  let mutFnNames := (allRwFns.filter CompFnDecl.isMut).map (·.id.getId.eraseMacroScopes)
   let (fnMap, edges, asyncMap0) := allRwFns.foldl (init := ({}, {}, {})) fun (fm, ed, am) f =>
     if !f.isMut then (fm, ed, am) else
     let nm := f.id.getId.eraseMacroScopes
@@ -483,7 +532,7 @@ private def checkCompParams (spec : ComponentSpec) (kindLabel : String) (ownerNa
     pure { rd with alts := altPairs.map (·.1) }
   let rwSubBranch (ss : Array Syntax) : CommandElabM (Array Syntax) := do
     let ss' ← Lang.mapCmd ss (rewriteIn baseCtx false)
-    Lang.foldlCmd ss' () fun _ s => if let some bad := (collectDirectMutFnCalls mutFnNames s).find? asyncMap.contains then throwErrorAt s s!"cannot call async `fn {bad}` inside a `subscribe` handler" else pure ()
+    Lang.foldlCmd ss' () fun _ s => if let some bad := (collectDirectMutFnCalls mutFnNames s).find? asyncMap.contains then throwErrorAt s s!"cannot call async `mut fn {bad}` inside a `subscribe` handler" else pure ()
     return ss'
   let rwSubs ← Lang.mapCmd spec.subscriptions fun sub => return { sub with
     onJoin? := ← sub.onJoin?.mapM fun (b?, ss) => return (b?, ← rwSubBranch ss)

@@ -108,7 +108,7 @@ def compClause : Parser :=
   pNode `Qed.compHeadClause (
     atomic (identEq `head >> ":") >> checkColGt "expected indented `head` directives" >>
     many1Indent (pNode `Qed.compHeadCase (atomic (kw "case") >> qedCasePats >> ":" >> checkColGt "expected indented `head` directives" >> many1Indent compHeadDirective) <|> compHeadDirective)) <|>
-  kwNode `Qed.compFnClause `fn (ident >> compParamsOpt >> optional (" -> " >> pType) >> ":" >> qedSuite) <|>
+  pNode `Qed.compFnClause (atomic (optional (kw "mut") >> identEq `fn) >> ident >> compParamsOpt >> optional ("->" >> pType) >> ":" >> qedSuite) <|>
   kwNode `Qed.compActionClause `action (ident >> compParamsOpt >> ":" >> qedSuite) <|>
   compInvAny
 

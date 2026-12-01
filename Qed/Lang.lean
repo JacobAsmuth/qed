@@ -9,6 +9,10 @@ namespace Qed.Lang
 syntax (name := qedEqPropStx) "qedEqProp(" term ", " term ")" : term
 syntax (name := qedAsPropStx) "qedAsProp(" term ")" : term
 syntax (name := qedSeqLitStx) "qedSeqLit%[" term,* "]" : term
+syntax (name := qedAutoFieldStx) "qedAutoField(" term ")" : term
+syntax (name := qedRecUpdStx) "qedRecUpd(" term " with " "[" ident,* "]" "[" term,* "]" ")" : term
+syntax (name := qedGetAtStx) "qedGetAt(" term ", " term ")" : term
+syntax (name := qedSetAtStx) "qedSetAt(" term ", " term ", " term ")" : term
 
 open Lean Meta Elab Term in
 @[term_elab qedAsPropStx] def elabQedAsProp : TermElab := fun stx _ => do
@@ -96,7 +100,7 @@ def qedLetBinder : Parser := ident <|> symbol "_" <|> qedLetPatTuple
 @[combinator_parenthesizer qedLetBinder] def qedLetBinder.parenthesizer : Parenthesizer := pure ()
 @[combinator_formatter qedLetBinder] def qedLetBinder.formatter : Formatter := pure ()
 @[run_parser_attribute_hooks]
-def qedEnvRef : Parser := opaqueP (group ((identEq `secret <|> identEq `env) >> "(" >> strLit >> ")" >> optional (" ?? " >> strLit)))
+def qedEnvRef : Parser := opaqueP (group ((identEq `secret <|> identEq `env) >> "(" >> strLit >> optional ("," >> strLit) >> ")"))
 
 private def pTypeMods : Parser := many (node `Qed.Lang.qedTypeModArr (atomic ("[" >> "]")) <|> node `Qed.Lang.qedTypeModOpt (symbol "?") <|> node `Qed.Lang.qedTypeModErr (symbol "!"))
 def qedTypeAtom : Parser := leadP `Qed.Lang.qedTypeAtom (ident >> pTypeMods)
@@ -189,8 +193,8 @@ private def checkTailHasNewline : Parser := { fn := fun _ s =>
 @[qedExpr_parser 25] def qedImp : TrailingParser := opaqueP (binOpP `Qed.Lang.qedImp 25 25 "->")
 @[qedExpr_parser 20] def qedTernary : TrailingParser := opaqueP (trailP `Qed.Lang.qedTernary 20 (atomic (checkColGt >> symbol "if") >> pExpr 21 >> optional (atomic (checkColGt >> symbol "else") >> pExpr 20)))
 
-def qedLam1 : Parser := leadP `Qed.Lang.qedLam1 (atomic (qedBinder >> " => ") >> pExpr 10) 18
-def qedLamN : Parser := leadP `Qed.Lang.qedLamN (atomic ("(" >> commaSep (node `Qed.Lang.lamParam (qedLetBinder >> optional (":" >> pType))) >> ")" >> " => ") >> pExpr 10) 18
+def qedLam1 : Parser := leadP `Qed.Lang.qedLam1 (atomic (qedBinder >> "=>") >> pExpr 10) 18
+def qedLamN : Parser := leadP `Qed.Lang.qedLamN (atomic ("(" >> commaSep (node `Qed.Lang.lamParam (qedLetBinder >> optional (":" >> pType))) >> ")" >> "=>") >> pExpr 10) 18
 @[qedExpr_parser 18] def qedExprLamP : Parser := opaqueP (qedLam1 <|> qedLamN)
 
 private def qedQuantVarList : Parser :=
@@ -375,10 +379,16 @@ def splitCallArgsPure (callName : String) (rawArgs : Array Syntax) (validKeys : 
 structure ParsedEnvRef where mk :: (isSecret : Bool) (envKey : String) (default? : Option String) deriving Inhabited, Repr
 
 @[noinline, nospecialize] def parseQedEnvRef {m : Type → Type} [Monad m] [MonadError m] (ctxDesc : String) (stx : Syntax) : m ParsedEnvRef := do
+  let isSecret := (stx.getArg 0).getId.eraseMacroScopes == `secret
   let envKey := (⟨stx.getArg 2⟩ : TSyntax `str).getString
   if envKey.isEmpty then throwErrorAt stx s!"environment variable name in {ctxDesc} must not be empty"
-  let defOpt := stx.getArg 4
-  return .mk ((stx.getArg 0).getId.eraseMacroScopes == `secret) envKey (if defOpt.getNumArgs == 2 then some (⟨defOpt.getArg 1⟩ : TSyntax `str).getString else none)
+  let defOpt := stx.getArg 3
+  let def? := if defOpt.getNumArgs == 2 then some (⟨defOpt.getArg 1⟩ : TSyntax `str).getString else none
+  if isSecret && def?.isSome then
+    throwErrorAt stx s!"`secret(\"{envKey}\")` in {ctxDesc} takes strictly one argument; fallback defaults are forbidden on secrets (use `env(\"{envKey}\", \"...\")` for non-secret config with a default)"
+  if !isSecret && def?.isNone then
+    throwErrorAt stx s!"`env(\"{envKey}\", ...)` in {ctxDesc} requires a default value as its second argument; use `secret(\"{envKey}\")` for required credentials or `env(\"{envKey}\", \"default\")` for config"
+  return .mk isSecret envKey def?
 
 partial def suiteStmts (stx : Syntax) : Array Syntax :=
   if stx.getKind == `Qed.Lang.forSuite then
@@ -687,9 +697,16 @@ structure LowerHooks (m : Type → Type) where mk ::
   (optElseFallback : Syntax → Term → m Term) (wrapForMap : Syntax → Term → Term → m Term)
   (freshIdent : String → m Ident) (throwErr : Syntax → String → m Term)
 
-inductive LocalMutAction where | assign (id : Ident) (op : String) (rhsStx : Syntax) | push (id : Ident) (elemStx : Syntax) | remove (id : Ident) (keyStx : Syntax)
-def LocalMutAction.targetIdent : LocalMutAction → Ident | .assign id _ _ | .push id _ | .remove id _ => id
-def LocalMutAction.rhsSyntax : LocalMutAction → Syntax | .assign _ _ s | .push _ s | .remove _ s => s
+inductive LValPathStep where | field (id : Ident) | index (idxStx : Syntax)
+inductive LValTermStep where | field (id : Ident) | index (idxTerm : Term)
+
+inductive LocalMutAction where
+  | assign (root : Ident) (path : Array LValPathStep) (op : String) (rhsStx : Syntax)
+  | push   (root : Ident) (path : Array LValPathStep) (elemStx : Syntax)
+  | remove (root : Ident) (path : Array LValPathStep) (keyStx : Syntax)
+def LocalMutAction.targetIdent : LocalMutAction → Ident | .assign id _ _ _ | .push id _ _ | .remove id _ _ => id
+def LocalMutAction.path : LocalMutAction → Array LValPathStep | .assign _ p _ _ | .push _ p _ | .remove _ p _ => p
+def LocalMutAction.rhsSyntax : LocalMutAction → Syntax | .assign _ _ _ s | .push _ _ s | .remove _ _ s => s
 
 @[noinline] def finishTermModePure (mode : ExprMode) (t : Term) : PureQuotM Term := if mode.isProp then `(qedAsProp($t)) else return t
 @[noinline, nospecialize] def finishTermMode {m : Type → Type} [Monad m] [MonadQuotation m] (mode : ExprMode) (t : Term) : m Term := runPureQuot (finishTermModePure mode t)
@@ -712,10 +729,10 @@ def LocalMutAction.rhsSyntax : LocalMutAction → Syntax | .assign _ _ s | .push
   lowerIndex := fun _ arr idx mode => runPureQuot (mkDefaultIndexPure false arr idx mode)
   lowerIndexOpt := fun _ arr idx mode => runPureQuot (mkDefaultIndexPure true arr idx mode)
   lowerCall  := fun _ _ _ _ _ => pure none
-  lowerUnwrap := fun ref _ _ => throwErr ref "operator `?` is only supported inside `server` functions with a fallible (`T!`) or optional (`T?`) return type"
+  lowerUnwrap := fun ref _ _ => throwErr ref "operator `?` is only supported in functions returning `T?`, `T!`, or `Except`"
   lowerAwait  := fun ref _ _ => throwErr ref "`await` is only supported in statements (`let x = await ...` or `field = await ...`)"
   lowerJsx    := fun ref _ => throwErr ref (defaultJsxErrMsg ref)
-  lowerArrElem := pure, wrapNamedField := pure
+  lowerArrElem := pure, wrapNamedField := fun t => runPureQuot `(qedAutoField($t))
   lowerType := fun ref => throwErr ref "type annotations are not supported here"
   lowerPat  := fun ref => throwErr ref "patterns are not supported here"
   withLocals := fun _ k => k, optElseFallback := fun _ _ => runPureQuot (buildTupleValPure #[])
@@ -936,7 +953,9 @@ private def collOrdSpec? (nm : Name) (isProp : Bool) : Option CollOrdSpec :=
   return none
 
 @[noinline] private def mkRecLitPure (base? : Option Term) (fIds : Array Ident) (fVals : Array Term) : PureQuotM Term :=
-  match base? with | some b => `({ $b with $[$fIds:ident := $fVals:term],* }) | none => if fIds.isEmpty then `({}) else `({ $[$fIds:ident := $fVals:term],* })
+  match base? with
+  | some b => if fIds.isEmpty then pure b else `(qedRecUpd($b with [$[$fIds:ident],*][$[$fVals:term],*]))
+  | none => if fIds.isEmpty then `({}) else `({ $[$fIds:ident := $fVals:term],* })
 
 private def builtinQualCall? : Name → Option (Name × Nat)
   | `Db.sqlIdent? | `SqlIdent.ofString? => some (`Qed.Server.Db.SqlIdent.ofString?, 1)
@@ -1154,7 +1173,7 @@ private def builtinQualCall? : Name → Option (Name × Nat)
   lowerQedExprGo (← getPureQuotCtx) hooks mode stx
 
 @[noinline] def lowerSimpleQedExpr (mode : ExprMode) (stx : Syntax) (allowOptElse := false) (optElseFallback : MacroM Term := `(()))
-    (lowerJsx? : Option (Syntax → ExprMode → MacroM Term) := none) (wrapNamedField : Term → MacroM Term := pure)
+    (lowerJsx? : Option (Syntax → ExprMode → MacroM Term) := none) (wrapNamedField : Term → MacroM Term := fun t => runPureQuot `(qedAutoField($t)))
     (lowerIndex? : Option (Syntax → Term → Term → ExprMode → MacroM Term) := none) : MacroM Term :=
   let base := LowerHooks.mkDefault Macro.throwErrorAt
   lowerQedExpr { base with
@@ -1186,29 +1205,88 @@ def isRangeCallExpr (stx : Syntax) : Bool :=
   let u := unwrapParens1 stx
   u.getKind == ``qedCall && (u.getArg 0).getKind == ``qedIdent && ((u.getArg 0).getArg 0).getId.eraseMacroScopes == `range
 
+partial def parseLValStx? (stx : Syntax) : Option (Ident × Array LValPathStep) :=
+  let u := unwrapParens1 stx
+  match u.getKind with
+  | ``qedIdent =>
+      let idStx := u.getArg 0
+      match idStx.getId.eraseMacroScopes.components with
+      | [] => none
+      | [_] => some (⟨idStx⟩, #[])
+      | root :: rest =>
+          some (mkIdentFrom idStx root (canonical := true), rest.toArray.map fun f => .field (mkIdentFrom idStx f (canonical := true)))
+  | ``qedProj =>
+      if (u.getArg 2).isIdent then
+        (parseLValStx? (u.getArg 0)).map fun (r, ps) => (r, ps.push (.field ⟨u.getArg 2⟩))
+      else none
+  | ``qedIndex =>
+      if (u.getArg 4).getNumArgs == 0 then
+        (parseLValStx? (u.getArg 0)).map fun (r, ps) => (r, ps.push (.index (u.getArg 2)))
+      else none
+  | _ => none
+
 def tryMatchLocalMut? (muts : Array Ident) (stmt : Syntax) : Option LocalMutAction :=
-  let asPlainMutId (e : Syntax) : Option Ident :=
-    let u := unwrapParens1 e
-    if u.getKind == ``qedIdent then
-      let id : Ident := ⟨u.getArg 0⟩; let nm := id.getId.eraseMacroScopes
-      if nm.isAtomic && muts.any (·.getId.eraseMacroScopes == nm) then some id else none
-    else none
+  let asMutPath (e : Syntax) : Option (Ident × Array LValPathStep) :=
+    match parseLValStx? e with
+    | some (rootId, path) =>
+        let nm := rootId.getId.eraseMacroScopes
+        if muts.any (·.getId.eraseMacroScopes == nm) then some (rootId, path) else none
+    | none => none
   match stmt.getKind with
-  | ``qedStmtAssign => (asPlainMutId (stmt.getArg 0)).map (.assign · (((stmt.getArg 1).reprint.getD "=").trimAscii.toString) (stmt.getArg 2))
+  | ``qedStmtAssign => (asMutPath (stmt.getArg 0)).map fun (id, p) => .assign id p (((stmt.getArg 1).reprint.getD "=").trimAscii.toString) (stmt.getArg 2)
   | ``qedStmtExpr =>
       let e := stmt.getArg 0
       match matchPushCall? e with
-      | some (tgt, arg) => (asPlainMutId tgt).map (.push · arg)
-      | none => (matchRemoveCall? e).bind fun (tgt, arg) => (asPlainMutId tgt).map (.remove · arg)
+      | some (tgt, arg) => (asMutPath tgt).map fun (id, p) => .push id p arg
+      | none => (matchRemoveCall? e).bind fun (tgt, arg) => (asMutPath tgt).map fun (id, p) => .remove id p arg
   | _ => none
 
-@[noinline] def applyLocalMutRhsPure (qctx : PureQuotCtx) (act : LocalMutAction) (rhsTerm : Term) : Except (Syntax × String) Term :=
-  match act with
-  | .assign id op _ => applyAssignOpPure qctx id op ⟨id.raw⟩ rhsTerm
-  | .push id _   => .ok (qctx.runPure `(($id).push $rhsTerm))
-  | .remove id _ => .ok (qctx.runPure `(($id).remove $rhsTerm))
+@[noinline] partial def buildLValUpdatePure (cur : Term) (steps : Array LValTermStep) (mkLeaf : Term → PureQuotM Term)
+    (needsCurLeaf : Bool := true)
+    (wrapField : Term → PureQuotM Term := fun t => `(qedAutoField($t)))
+    (mkGetElem : Term → Term → PureQuotM Term := fun arr idx => `(qedGetAt($arr, $idx)))
+    (mkSetElem : Term → Term → Term → PureQuotM Term := fun arr idx val => `(qedSetAt($arr, $idx, $val)))
+    (idx : Nat := 0) : PureQuotM Term := do
+  if h : idx < steps.size then
+    match steps[idx] with
+    | .field fid =>
+        let inner ← buildLValUpdatePure (← `(($cur).$fid:ident)) steps mkLeaf needsCurLeaf wrapField mkGetElem mkSetElem (idx + 1)
+        let wrapped ← wrapField inner
+        `(qedRecUpd($cur with [$fid:ident][$wrapped]))
+    | .index idxT =>
+        if idx + 1 == steps.size then
+          let curElem ← if needsCurLeaf then mkGetElem cur idxT else `(_)
+          let leaf ← mkLeaf curElem
+          mkSetElem cur idxT leaf
+        else
+          let elemId := mkIdent (Name.mkSimple s!"_qedElem_{idx}")
+          let inner ← buildLValUpdatePure ⟨elemId.raw⟩ steps mkLeaf needsCurLeaf wrapField mkGetElem mkSetElem (idx + 1)
+          let getE ← mkGetElem cur idxT
+          let setE ← mkSetElem cur idxT inner
+          `(let $elemId:ident := $getE; $setE)
+  else mkLeaf cur
 
-def applyLocalMutRhs (act : LocalMutAction) (rhsTerm : Term) : MacroM Term := runPureErrMacro (applyLocalMutRhsPure · act rhsTerm)
+@[noinline] def applyLocalMutTermPathPure (qctx : PureQuotCtx) (act : LocalMutAction) (steps : Array LValTermStep) (rhsTerm : Term)
+    (wrapField : Term → PureQuotM Term := fun t => `(qedAutoField($t)))
+    (mkGetElem : Term → Term → PureQuotM Term := fun arr idx => `(qedGetAt($arr, $idx)))
+    (mkSetElem : Term → Term → Term → PureQuotM Term := fun arr idx val => `(qedSetAt($arr, $idx, $val))) :
+    Except (Syntax × String) Term := do
+  let rootId := act.targetIdent
+  let opErr? : Option (Syntax × String) := match act with
+    | .assign _ _ op _ => if op == "=" || (assignOpToBinKind? op).isSome then none else some (rootId, s!"unsupported assignment operator `{op}`")
+    | _ => none
+  if let some e := opErr? then return ← .error e
+  let needsCurLeaf : Bool := match act with | .assign _ _ op _ => op != "=" | _ => true
+  .ok <| qctx.runPure <| buildLValUpdatePure ⟨rootId.raw⟩ steps (needsCurLeaf := needsCurLeaf)
+    (wrapField := wrapField) (mkGetElem := mkGetElem) (mkSetElem := mkSetElem) fun curLeaf => do
+      match act with
+      | .assign _ _ op _ =>
+          if op == "=" then pure rhsTerm
+          else match assignOpToBinKind? op with
+            | some k => mkBinOpPure k curLeaf rhsTerm
+            | none => pure rhsTerm
+      | .push _ _ _ => `(($curLeaf).push $(← wrapField rhsTerm))
+      | .remove _ _ _ => `(($curLeaf).remove $rhsTerm)
 
 @[noinline] def mkForLoopLamPure (elemPfx : String) (stParam : Ident) (bStx : Syntax) (bodyWithUnpack : Term) : PureQuotM Term := do
   if bStx.isIdent then `(fun $stParam:ident $(⟨bStx⟩):ident => $bodyWithUnpack)
@@ -1227,8 +1305,9 @@ where
     if h : i < stmts.size then
       let st := stmts[i]
       let recordTarget (tgt : Syntax) (a : Std.HashSet Name) : Std.HashSet Name :=
-        let u := unwrapParens1 tgt
-        if u.getKind == ``qedIdent then let nm := (u.getArg 0).getId.eraseMacroScopes; if nm.isAtomic && !shadowed.contains nm then a.insert nm else a else a
+        match parseLValStx? tgt with
+        | some (rootId, _) => let nm := rootId.getId.eraseMacroScopes; if !shadowed.contains nm then a.insert nm else a
+        | none => a
       match st.getKind with
       | ``qedStmtLet     => collectMutatedInStmts (addNames shadowed (collectLetBinderIds (st.getArg 1))) stmts (i + 1) (collectMutatedInNode shadowed (st.getArg 5) acc)
       | ``qedStmtLetMut  => collectMutatedInStmts (shadowed.insert (st.getArg 2).getId.eraseMacroScopes) stmts (i + 1) acc
@@ -1372,7 +1451,7 @@ def fnContractIf     : Parser := leadingNode `Qed.fnContractIf     maxPrec (with
   optional Command.docComment >>
   withPosition (atomic (optional (symbol "private") >> identEq `fn >> ident >> "(") >>
     commaSep (node `Qed.fnParam (ident >> ":" >> fType >> optional ("=" >> fExpr))) >> ")" >>
-    optional (" -> " >> fType) >> ":" >>
+    optional ("->" >> fType) >> ":" >>
     ((checkLineEq >> pushNone >> sepBy1 (categoryParser `qedStmt 0) ";") <|>
      (checkColGt "expected indented `fn` body" >>
       withPosition (many (atomic (checkColEq "contract" >> fContract)) >> many1 (checkColEq "statement" >> categoryParser `qedStmt 0)))))))
@@ -1457,7 +1536,7 @@ private structure PureFnEnv where
   loopMuts? : Option (Array Ident) := none
   depth     : Nat := 0
 
-@[noinline] private def mkPureForTerm (depth : Nat) (bStx iterStx : Syntax) (usedMuts : Array Ident)
+@[noinline] def mkPureForTerm (depth : Nat) (bStx iterStx : Syntax) (usedMuts : Array Ident)
     (outerMuts? : Option (Array Ident)) (iterTerm bodyInner restTerm : Term) (invBody? : Option Term := none) : PureQuotM Term := do
   let initSt ← mkMutPack usedMuts.toList
   let stParam := if usedMuts.size == 1 then usedMuts[0]! else mkIdent (Name.mkSimple s!"_qedSt{depth}")
@@ -1479,11 +1558,69 @@ private structure PureFnEnv where
   let afterLoop ← wrapMutUnpack resSt usedMuts.toList (← `(match $resRet:ident with | Option.some $retValId:ident => $someArm | Option.none => $restTerm))
   `(let ($resSt:ident, $resRet:ident) := $loopCall; $afterLoop)
 
-@[noinline] private def mkLoopStepPure (ctor : Name) (lm : Array Ident) (retVal? : Option Term := none) : PureQuotM Term := do
+inductive PureUnwrapMode where
+  | none
+  | option
+  | except (errTy : Term)
+
+@[noinline] def mkLoopStepPure (ctor : Name) (lm : Array Ident) (retVal? : Option Term := none) : PureQuotM Term := do
   let st ← mkMutPack lm.toList; match retVal? with | some v => `($(mkCIdent ctor) $st $v) | none => `($(mkCIdent ctor) $st)
 
+@[noinline] private def wrapPureUnwrapsPure (mode : PureUnwrapMode) (lm? : Option (Array Ident))
+    (hs : Array (Ident × Term)) (body : Term) : PureQuotM Term :=
+  Lang.foldrPQ hs body fun (tmp, inner) acc => match mode with
+    | .option => do
+        let noneArm ← match lm? with
+          | none => `(Option.none)
+          | some lm => mkLoopStepPure `Qed.QedLoopStep.ret lm (some (← `(Option.none)))
+        let scrut ← mkAppTermsPure (mkCIdent `Qed.Lang.qedUnwrapOpt) #[inner]
+        `(match $scrut:term with | Option.none => $noneArm | Option.some $tmp:ident => $acc)
+    | .except errTy => do
+        let errId := mkIdent `_qedUnwErr
+        let errArm ← match lm? with
+          | none => `(Except.error $errId)
+          | some lm => mkLoopStepPure `Qed.QedLoopStep.ret lm (some (← `(Except.error $errId)))
+        let scrut ← mkAppTermsPure (mkCIdent `Qed.Lang.qedUnwrapExc) #[errTy, inner]
+        `(match $scrut:term with | Except.error $errId:ident => $errArm | Except.ok $tmp:ident => $acc)
+    | .none => pure acc
+
+private abbrev PureUnwrapM := ReaderT (Array String × Bool) CommandElabM
+
+private def stripIdentTrailingQ (id : Ident) (base : String) : Ident :=
+  let (info, rawVal) := match id.raw with
+    | .ident (.original l p t e) rv _ _ =>
+        (.original l p t ⟨e.byteIdx - 1⟩, ⟨rv.str, rv.startPos, ⟨rv.stopPos.byteIdx - 1⟩⟩)
+    | _ => (id.raw.getHeadInfo, ⟨base, ⟨0⟩, ⟨base.utf8ByteSize⟩⟩)
+  ⟨.ident info rawVal (Name.mkSimple base) []⟩
+
+@[noinline] private partial def lowerPureExprUnwrap (qctx : PureQuotCtx) (hoistRef : IO.Ref (Nat × Array (Ident × Term)))
+    (mode : ExprMode) (stx : Syntax) : PureUnwrapM Term :=
+  let freshId (pfx : String) : PureUnwrapM Ident := liftM (m := CommandElabM) do
+    let (n, hs) ← hoistRef.get; hoistRef.set (n + 1, hs); return mkIdent (Name.mkSimple s!"{pfx}{n}")
+  let hoistUnw (ref : Syntax) (innerT : Term) (m' : ExprMode) : PureUnwrapM Term := do
+    unless (← read).2 do throwErrorAt ref "operator `?` cannot be used inside a lambda, quantifier, or nested expression branch"
+    let tmp ← freshId "_qedUnw"
+    liftM (m := CommandElabM) <| hoistRef.modify fun (n, hs) => (n, hs.push (tmp, innerT))
+    return qctx.runPure (finishTermMode m' ⟨tmp.raw⟩)
+  let hooks : LowerHooks PureUnwrapM := { LowerHooks.mkDefault (fun ref msg => throwErrorAt ref msg) with
+    lowerIdent := fun ref id m' => do
+      let (locs, allowU) ← read
+      let sId := id.getId.eraseMacroScopes.toString
+      if allowU && sId.endsWith "?" && !locs.contains sId then
+        let base := (sId.dropEnd 1).toString
+        if locs.contains base then return ← hoistUnw ref (stripIdentTrailingQ id base) m'
+      return qctx.runPure (finishTermMode m' ⟨id.raw⟩)
+    lowerUnwrap := fun ref innerRaw m' => do
+      unless (← read).2 do throwErrorAt ref "operator `?` cannot be used inside a lambda, quantifier, or nested expression branch"
+      hoistUnw ref (← lowerPureExprUnwrap qctx hoistRef .val innerRaw) m'
+    lowerType := fun t => liftM (m := CommandElabM) <| liftPureErr (return (← lowerQedTypePure qctx t false).1)
+    lowerPat := fun p => liftM (m := CommandElabM) <| liftPureErr (lowerQedPatPure qctx p)
+    withLocals := fun names k => withReader (fun (ls, _) => (ls ++ names, false)) k
+    freshIdent := freshId }
+  lowerQedExpr hooks mode stx
+
 @[noinline] private def lowerPureFnForStmt (qctx : PureQuotCtx) (e : PureFnEnv) (s : Syntax) (rest : List Syntax)
-    (lowerVal : Array String → Syntax → CommandElabM Term)
+    (withVal : PureFnEnv → Syntax → (Term → CommandElabM Term) → CommandElabM Term)
     (lowerInv : Array String → Syntax → CommandElabM Term)
     (onLoopInv? : Option (Option (TSyntax ``Lean.Parser.Tactic.tacticSeq) → CommandElabM Unit))
     (go : PureFnEnv → List Syntax → CommandElabM Term) : CommandElabM Term := do
@@ -1493,33 +1630,40 @@ private structure PureFnEnv where
   for bNm in bNames do
     if e.muts.any (·.getId.eraseMacroScopes == bNm) then
       throwErrorAt bStx s!"`for` loop variable `{bNm}` shadows mutable variable `{bNm}`; use a different loop variable name"
-  let iterTerm ← lowerVal e.locals iterStx
-  let mutated := collectMutatedIds bodyStmts
-  let usedMuts := e.muts.filter fun m => mutated.contains m.getId.eraseMacroScopes
-  let invBody? ← if invStxs.isEmpty then pure none else do
-    let invLocs := e.locals.push "seen"
-    let preds ← Lang.foldlCmd invStxs (#[] : Array Term) fun acc iv => do
-      if let some cb := onLoopInv? then cb (parseOptTacSeq (iv.getArg 2))
-      let ps ← Lang.mapCmd (iv.getArg 1).getSepArgs (lowerInv invLocs)
-      return acc ++ ps
-    some <$> mkConjBody preds
-  let bodyLocs := e.locals ++ bNames.map (·.toString)
-  let bodyInner ← go { e with locals := bodyLocs, loopMuts? := some usedMuts, depth := e.depth + 1 } bodyStmts.toList
-  let restTerm ← go { e with depth := e.depth + 1 } rest
-  return qctx.runPure (mkPureForTerm e.depth bStx iterStx usedMuts e.loopMuts? iterTerm bodyInner restTerm invBody?)
+  withVal e iterStx fun iterTerm => do
+    let mutated := collectMutatedIds bodyStmts
+    let usedMuts := e.muts.filter fun m => mutated.contains m.getId.eraseMacroScopes
+    let invBody? ← if invStxs.isEmpty then pure none else do
+      let invLocs := e.locals.push "seen"
+      let preds ← Lang.foldlCmd invStxs (#[] : Array Term) fun acc iv => do
+        if let some cb := onLoopInv? then cb (parseOptTacSeq (iv.getArg 2))
+        let ps ← Lang.mapCmd (iv.getArg 1).getSepArgs (lowerInv invLocs)
+        return acc ++ ps
+      some <$> mkConjBody preds
+    let bodyLocs := e.locals ++ bNames.map (·.toString)
+    let bodyInner ← go { e with locals := bodyLocs, loopMuts? := some usedMuts, depth := e.depth + 1 } bodyStmts.toList
+    let restTerm ← go { e with depth := e.depth + 1 } rest
+    return qctx.runPure (mkPureForTerm e.depth bStx iterStx usedMuts e.loopMuts? iterTerm bodyInner restTerm invBody?)
 
 private def extendPureFnEnv (e : PureFnEnv) (names : Array Name) : PureFnEnv :=
   { e with locals := e.locals ++ names.map (·.toString), muts := e.muts.filter fun m => !names.contains m.getId.eraseMacroScopes }
 
 @[noinline] private def lowerPureFnCustomStmt (fnDesc : String) (qctx : PureQuotCtx)
-    (lowerVal : Array String → Syntax → CommandElabM Term)
+    (withVal : PureFnEnv → Syntax → (Term → CommandElabM Term) → CommandElabM Term)
     (lowerInv : Array String → Syntax → CommandElabM Term)
     (onLoopInv? : Option (Option (TSyntax ``Lean.Parser.Tactic.tacticSeq) → CommandElabM Unit))
     (e : PureFnEnv) (s : Syntax) (rest : List Syntax) (go : PureFnEnv → List Syntax → CommandElabM Term) : CommandElabM (Option Term) := do
-  let lowerMutAct (act : LocalMutAction) : CommandElabM (Option Term) := do
-    let newVal ← liftPureErr (applyLocalMutRhsPure qctx act (← lowerVal e.locals act.rhsSyntax))
-    let cont ← go e rest
-    return some (qctx.runPure (mkLetBindTerm act.targetIdent.raw none newVal cont))
+  let lowerMutAct (act : LocalMutAction) : CommandElabM (Option Term) :=
+    let rec lowerSteps (steps : List LValPathStep) (acc : Array LValTermStep) : CommandElabM Term := do
+      match steps with
+      | [] =>
+          withVal e act.rhsSyntax fun rhsT => do
+            let newVal ← liftPureErr (applyLocalMutTermPathPure qctx act acc rhsT)
+            let cont ← go e rest
+            return qctx.runPure (mkLetBindTerm act.targetIdent.raw none newVal cont)
+      | .field fid :: tl => lowerSteps tl (acc.push (.field fid))
+      | .index idxStx :: tl => withVal e idxStx fun idxT => lowerSteps tl (acc.push (.index idxT))
+    some <$> lowerSteps act.path.toList #[]
   match s.getKind with
   | ``qedStmtBreak | ``qedStmtContinue =>
     let isBrk := s.getKind == ``qedStmtBreak
@@ -1529,61 +1673,91 @@ private def extendPureFnEnv (e : PureFnEnv) (names : Array Name) : PureFnEnv :=
     let lId : Ident := ⟨s.getArg 2⟩; let nm := lId.getId.eraseMacroScopes
     if e.muts.any (·.getId.eraseMacroScopes == nm) then
       throwErrorAt lId s!"mutable variable `{nm}` is already declared in this scope; update it with `{nm} = ...`"
-    let rhsT ← lowerVal e.locals (s.getArg 5)
-    let cont ← go { e with locals := e.locals.push nm.toString, muts := e.muts.push lId } rest
     let ty? ← if (s.getArg 3).getNumArgs == 2 then some <$> (return (← liftPureErr (lowerQedTypePure qctx ((s.getArg 3).getArg 1) false)).1) else pure none
-    return some (qctx.runPure (mkLetBindTerm lId.raw ty? rhsT cont))
-  | ``qedStmtFor => some <$> lowerPureFnForStmt qctx e s rest lowerVal lowerInv onLoopInv? go
+    some <$> withVal e (s.getArg 5) fun rhsT => do
+      let cont ← go { e with locals := e.locals.push nm.toString, muts := e.muts.push lId } rest
+      return qctx.runPure (mkLetBindTerm lId.raw ty? rhsT cont)
+  | ``qedStmtFor => some <$> lowerPureFnForStmt qctx e s rest withVal lowerInv onLoopInv? go
   | ``qedStmtLetElse =>
-    let pat ← liftPureErr (lowerQedPatPure qctx (s.getArg 1)); let scrut ← lowerVal e.locals (s.getArg 3)
-    let elseT ← go e (extractLetElseStmts s).toList; let thenT ← go (extendPureFnEnv e (collectQedPatIds (s.getArg 1))) rest
-    return some (qctx.runPure `(match $(mkIdent `_qedLetElse):ident : $scrut:term with | $pat:term => $thenT | _ => $elseT))
+    let pat ← liftPureErr (lowerQedPatPure qctx (s.getArg 1))
+    some <$> withVal e (s.getArg 3) fun scrut => do
+      let elseT ← go e (extractLetElseStmts s).toList; let thenT ← go (extendPureFnEnv e (collectQedPatIds (s.getArg 1))) rest
+      return qctx.runPure `(match $(mkIdent `_qedLetElse):ident : $scrut:term with | $pat:term => $thenT | _ => $elseT)
   | ``qedStmtAssign =>
     if let some act := tryMatchLocalMut? e.muts s then
       if s.getNumArgs > 3 && (s.getArg 3).getNumArgs > 0 then throwErrorAt ((s.getArg 3).getArg 0) s!"`predict` is not supported in pure `{fnDesc}`"
       lowerMutAct act
-    else let lhsStr := stxSnippet (s.getArg 0); throwErrorAt s s!"cannot assign to `{lhsStr}` in pure `{fnDesc}`; declare local variables with `let mut {lhsStr} = ...` to mutate them"
+    else
+      let lhs := s.getArg 0; let lhsStr := stxSnippet lhs
+      match parseLValStx? lhs with
+      | some (rootId, path) =>
+          let rootNm := rootId.getId.eraseMacroScopes
+          if path.isEmpty then throwErrorAt s s!"cannot assign to `{lhsStr}` in pure `{fnDesc}`; declare local variables with `let mut {rootNm} = ...` to mutate them"
+          else throwErrorAt s s!"cannot mutate `{lhsStr}` in pure `{fnDesc}`; `{rootNm}` is immutable (declare it with `let mut {rootNm} = ...` to mutate its fields or elements)"
+      | none => throwErrorAt s s!"cannot assign to `{lhsStr}` in pure `{fnDesc}`; expected a `let mut` variable, field path, or index expression"
   | ``qedStmtExpr => if let some act := tryMatchLocalMut? e.muts s then lowerMutAct act else pure none
   | _ => pure none
 
 @[noinline] private def lowerPureFnStmtsAux (fnDesc : String)
-    (lowerVal : Array String → Syntax → CommandElabM Term) (lowerGuard : Array String → Syntax → CommandElabM Term)
+    (withVal : PureFnEnv → Syntax → (Term → CommandElabM Term) → CommandElabM Term)
+    (withGuard : PureFnEnv → Syntax → (Term → CommandElabM Term) → CommandElabM Term)
     (lowerInv : Array String → Syntax → CommandElabM Term)
     (onLoopInv? : Option (Option (TSyntax ``Lean.Parser.Tactic.tacticSeq) → CommandElabM Unit))
-    (allowImplicitUnit : Bool)
+    (allowImplicitUnit autoFieldReturn : Bool) (initLocals : Array String)
     (stmts : List Syntax) : CommandElabM Term := do
   let qctx ← getPureQuotCtxCmd
+  let wrapRet (v : Term) : Term := if autoFieldReturn then qctx.runPure `(qedAutoField($v)) else v
   let hooks : PureStmtHooks CommandElabM PureFnEnv := {
-    withVal := fun e s k => do k (← lowerVal e.locals s), withGuard := fun e s k => do k (← lowerGuard e.locals s), extendLocals := extendPureFnEnv
+    withVal, withGuard, extendLocals := extendPureFnEnv
     onEmpty := fun e => match e.loopMuts? with
       | none => if allowImplicitUnit then pure (qctx.runPure `(())) else throwError s!"missing `return` on fallthrough path of `{fnDesc}`"
       | some lm => pure (qctx.runPure (mkLoopStepPure `Qed.QedLoopStep.next lm))
     onReturn := fun e s _ => do
-      let v ← if (s.getArg 1).getNumArgs == 1 then lowerVal e.locals ((s.getArg 1).getArg 0)
-        else if allowImplicitUnit then pure (qctx.runPure `(()))
-        else throwErrorAt s s!"`return` inside `{fnDesc}` must return a value"
-      match e.loopMuts? with | none => pure v | some lm => pure (qctx.runPure (mkLoopStepPure `Qed.QedLoopStep.ret lm (some v)))
+      let finishRet (v : Term) : CommandElabM Term :=
+        let v' := wrapRet v
+        match e.loopMuts? with | none => pure v' | some lm => pure (qctx.runPure (mkLoopStepPure `Qed.QedLoopStep.ret lm (some v')))
+      if (s.getArg 1).getNumArgs == 1 then withVal e ((s.getArg 1).getArg 0) finishRet
+      else if allowImplicitUnit then finishRet (qctx.runPure `(()))
+      else throwErrorAt s s!"`return` inside `{fnDesc}` must return a value"
     onExpr := fun e s rest => do
-      if rest.isEmpty && e.loopMuts?.isNone then lowerVal e.locals (s.getArg 0)
+      if rest.isEmpty && e.loopMuts?.isNone then withVal e (s.getArg 0) fun v => pure (wrapRet v)
       else throwErrorAt s s!"unexpected bare expression statement in pure `{fnDesc}`; bind it with `let _ = ...` or return it"
     onMissingElse := fun _ _ => if allowImplicitUnit then pure (qctx.runPure `(())) else throwError s!"missing `return` on fallthrough path of `{fnDesc}`"
     onUnsupported := fun s => let sn := stxSnippet s; throwErrorAt s s!"unsupported statement{if sn.isEmpty then "" else s!" `{sn}`"} in pure `{fnDesc}`"
     letClauseErr := s!"`predict`/`catch` clauses are not supported in pure `{fnDesc}`"
-    onCustom? := some (lowerPureFnCustomStmt fnDesc qctx lowerVal lowerInv onLoopInv?)
+    onCustom? := some (lowerPureFnCustomStmt fnDesc qctx withVal lowerInv onLoopInv?)
   }
-  lowerPureStmtsGo qctx hooks {} stmts
+  lowerPureStmtsGo qctx hooks { locals := initLocals } stmts
 
 @[noinline] def lowerPureFnStmts (fnDesc : String) (stmts : List Syntax)
     (lowerVal : Syntax → CommandElabM Term := fun s => liftMacroM (lowerSimpleQedExpr .val s))
     (lowerGuard : Syntax → CommandElabM Term := fun s => liftMacroM (lowerSimpleQedExpr .propGuard s))
     (lowerWithLocals? : Option (Array String → ExprMode → Syntax → CommandElabM Term) := none)
     (onLoopInv? : Option (Option (TSyntax ``Lean.Parser.Tactic.tacticSeq) → CommandElabM Unit) := none)
-    (allowImplicitUnit : Bool := false) : CommandElabM Term :=
+    (allowImplicitUnit : Bool := false)
+    (unwrapMode : PureUnwrapMode := .none)
+    (autoFieldReturn : Bool := false)
+    (initLocals : Array String := #[]) : CommandElabM Term := do
   let defaultInv (_ : Array String) (s : Syntax) : CommandElabM Term :=
     liftMacroM (lowerSimpleQedExpr .propInv s (allowOptElse := true) (optElseFallback := `(True)))
-  match lowerWithLocals? with
-  | some f => lowerPureFnStmtsAux fnDesc (fun ls s => f ls .val s) (fun ls s => f ls .propGuard s) (fun ls s => f ls .propInv s) onLoopInv? allowImplicitUnit stmts
-  | none   => lowerPureFnStmtsAux fnDesc (fun _ s => lowerVal s) (fun _ s => lowerGuard s) defaultInv onLoopInv? allowImplicitUnit stmts
+  match unwrapMode, lowerWithLocals? with
+  | .none, some f =>
+      lowerPureFnStmtsAux fnDesc (fun e s k => do k (← f e.locals .val s)) (fun e s k => do k (← f e.locals .propGuard s))
+        (fun ls s => f ls .propInv s) onLoopInv? allowImplicitUnit autoFieldReturn initLocals stmts
+  | .none, none =>
+      lowerPureFnStmtsAux fnDesc (fun _ s k => do k (← lowerVal s)) (fun _ s k => do k (← lowerGuard s))
+        defaultInv onLoopInv? allowImplicitUnit autoFieldReturn initLocals stmts
+  | uMode, _ =>
+      let qctx ← getPureQuotCtxCmd
+      let hoistRef ← IO.mkRef ((0 : Nat), (#[] : Array (Ident × Term)))
+      let withHoist (mode : ExprMode) (e : PureFnEnv) (s : Syntax) (k : Term → CommandElabM Term) : CommandElabM Term := do
+        let (n0, saved) ← hoistRef.get; hoistRef.set (n0, #[])
+        let t ← (lowerPureExprUnwrap qctx hoistRef mode s).run (e.locals, true)
+        let (n1, hs) ← hoistRef.get; hoistRef.set (n1, saved)
+        let body ← k t
+        if hs.isEmpty then pure body else pure (qctx.runPure (wrapPureUnwrapsPure uMode e.loopMuts? hs body))
+      lowerPureFnStmtsAux fnDesc (withHoist .val) (withHoist .propGuard)
+        defaultInv onLoopInv? allowImplicitUnit autoFieldReturn initLocals stmts
 
 end PureStmtLower
 

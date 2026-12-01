@@ -20,7 +20,8 @@ def subKeyFnName      (tId : Name) (sub : SubDecl) : Name := tId ++ Name.mkSimpl
     let capPairs ← Lang.mapCmd f.capturedFields fun cn => do
       let some (_, ty) := fieldTys.find? (·.1 == cn) | throwErrorAt f.id s!"internal: missing resolved type for field `{cn}` in `fn {f.id.getId}`"
       return (mkIdent cn, ty)
-    let bodyT ← lowerPureFnStmts s!"fn {spec.t.getId}.{f.id.getId}" f.stmts.toList (lowerCompExpr .val) (lowerCompExpr .propGuard)
+    let isUnitRet := retTy.raw.isIdent && retTy.raw.getId.eraseMacroScopes == `Unit
+    let bodyT ← lowerPureFnStmts s!"fn {spec.t.getId}.{f.id.getId}" f.stmts.toList (lowerCompExpr .val) (lowerCompExpr .propGuard) (allowImplicitUnit := isUnitRet)
     return cmds.push (← Lang.runPQ do
       let mkB := fun (id, ty) => `(bracketedBinder| ($id:ident : $ty))
       let (capBinders, pBinders) := (← Lang.mapPQ capPairs mkB, ← Lang.mapPQ f.params mkB)
@@ -253,42 +254,100 @@ private def queryMethTable : List (String × Nat × Name × Bool) :=
             Lang.foldrPQ qTargets tail fun (qId, _) acc => `(let $qId:ident := $invAllId $qId:ident; $acc)
       fallbackCmd
 
-@[noinline] private partial def compileStmts (spec : ComponentSpec) (sBase : Term)
+private structure CompCompileEnv where
+  (mutLocals : Array Ident := #[]) (loopMuts? : Option (Array Ident) := none) (loopDepth : Nat := 0)
+
+private def CompCompileEnv.shadowLocals (env : CompCompileEnv) (names : Array Name) : CompCompileEnv :=
+  if names.isEmpty then env else { env with mutLocals := env.mutLocals.filter fun m => !names.contains m.getId.eraseMacroScopes }
+
+@[noinline] private partial def compileStmts (spec : ComponentSpec) (env : CompCompileEnv) (sBase : Term)
     (mutated : Array Name) (out? : Option Term) (cmds : Array Term) (stmts : List Syntax) : CommandElabM Term := do
   match stmts with
-  | [] => Lang.runPQ do mkUpdateRetPure spec (← flushMutatedPure sBase mutated) out? cmds
+  | [] =>
+      if let some lm := env.loopMuts? then Lang.runPQ (mkLoopStepPure `Qed.QedLoopStep.next lm)
+      else Lang.runPQ do mkUpdateRetPure spec (← flushMutatedPure sBase mutated) out? cmds
   | s :: rest => withRef s do
       match s.getKind with
-      | ``qedStmtPass   => compileStmts spec sBase mutated out? cmds rest
-      | ``qedStmtReturn => Lang.runPQ do mkUpdateRetPure spec (← flushMutatedPure sBase mutated) out? cmds
-      | ``qedStmtLet    => lowerLetStmt s (lowerCompExpr .val) (← compileStmts spec sBase mutated out? cmds rest)
+      | ``qedStmtPass   => compileStmts spec env sBase mutated out? cmds rest
+      | ``qedStmtBreak | ``qedStmtContinue =>
+          let isBrk := s.getKind == ``qedStmtBreak
+          let some lm := env.loopMuts? | throwErrorAt s s!"`{if isBrk then "break" else "continue"}` can only be used inside a `for` loop"
+          Lang.runPQ (mkLoopStepPure (if isBrk then `Qed.QedLoopStep.breakLoop else `Qed.QedLoopStep.next) lm)
+      | ``qedStmtReturn =>
+          let retT ← Lang.runPQ do mkUpdateRetPure spec (← flushMutatedPure sBase mutated) out? cmds
+          match env.loopMuts? with
+          | none => pure retT
+          | some lm => Lang.runPQ (mkLoopStepPure `Qed.QedLoopStep.ret lm (some retT))
+      | ``qedStmtLetMut =>
+          let lId : Ident := ⟨s.getArg 2⟩; let nm := lId.getId.eraseMacroScopes
+          if env.mutLocals.any (·.getId.eraseMacroScopes == nm) then
+            throwErrorAt lId s!"mutable variable `{nm}` is already declared in this scope; update it with `{nm} = ...`"
+          if spec.allNames.contains nm then
+            throwErrorAt lId s!"`let mut {nm}` shadows component field `{nm}`; use a different variable name"
+          let (rhsT, ty?) := (← lowerCompExpr .val (s.getArg 5), ← lowerOptType (s.getArg 3))
+          let cont ← compileStmts spec { env with mutLocals := env.mutLocals.push lId } sBase mutated out? cmds rest
+          Lang.runPQ (mkLetBindTerm lId.raw ty? rhsT cont)
+      | ``qedStmtLet    =>
+          let bIds := collectLetBinderIds (s.getArg 1)
+          lowerLetStmt s (lowerCompExpr .val) (← compileStmts spec (env.shadowLocals bIds) sBase mutated out? cmds rest)
       | ``qedStmtLetElse =>
           let elseStmts := extractLetElseStmts s
-          unless compBlockAlwaysReturns elseStmts do
-            throwErrorAt s "guard `let ... = ... else` branch in component action must `return` on all paths"
+          unless compBlockAlwaysTerminates env.loopMuts?.isSome elseStmts do
+            throwErrorAt s (if env.loopMuts?.isSome then "guard `let ... = ... else` branch inside `for` must `return`, `break`, or `continue` on all paths" else "guard `let ... = ... else` branch in component action must `return` on all paths")
           let (patT, scrutT) := (← liftMacroM (lowerQedPat (s.getArg 1)), ← lowerCompExpr .val (s.getArg 3))
+          let patIds := collectQedPatIds (s.getArg 1)
           let sFlushed ← Lang.runPQ (flushMutatedPure sBase mutated)
-          let thenT ← compileStmts spec sFlushed #[] out? cmds rest
-          let elseT ← compileStmts spec sFlushed #[] out? cmds elseStmts.toList
+          let thenT ← compileStmts spec (env.shadowLocals patIds) sFlushed #[] out? cmds rest
+          let elseT ← compileStmts spec env sFlushed #[] out? cmds elseStmts.toList
           Lang.runPQ `(match $(mkIdent `_qedLetElse):ident : $scrutT:term with | $patT:term => $thenT | _ => $elseT)
+      | ``qedStmtFor =>
+          let (bStx, iterStx, bodyStmts) := (s.getArg 1, s.getArg 3, suiteStmts (s.getArg 5))
+          if let some badInv := (forSuiteInvs (s.getArg 5))[0]? then
+            throwErrorAt badInv "loop `invariant` clauses are only supported in pure `fn` functions"
+          let bNames := collectLetBinderIds bStx
+          for bNm in bNames do
+            if env.mutLocals.any (·.getId.eraseMacroScopes == bNm) then
+              throwErrorAt bStx s!"`for` loop variable `{bNm}` shadows mutable variable `{bNm}`; use a different loop variable name"
+            if spec.allNames.contains bNm then
+              throwErrorAt bStx s!"`for` loop variable `{bNm}` shadows component field `{bNm}`; use a different loop variable name"
+          let iterTerm ← lowerCompExpr .val iterStx
+          let mutatedSet := collectMutatedIds bodyStmts
+          let usedStateIds := spec.fieldNames.filter (mutatedSet.contains ·) |>.map mkIdent
+          let usedLocalIds := env.mutLocals.filter fun m => mutatedSet.contains m.getId.eraseMacroScopes
+          let usedMuts := usedStateIds ++ usedLocalIds
+          let usedStateNames := usedStateIds.map (·.getId.eraseMacroScopes)
+          let sFlushed ← Lang.runPQ (flushMutatedPure sBase mutated)
+          let loopEnv : CompCompileEnv := { mutLocals := env.mutLocals, loopMuts? := some usedMuts, loopDepth := env.loopDepth + 1 }
+          let bodyInner ← compileStmts spec loopEnv sFlushed usedStateNames out? cmds bodyStmts.toList
+          let restTerm ← compileStmts spec { env with loopDepth := env.loopDepth + 1 } sFlushed usedStateNames out? cmds rest
+          Lang.runPQ (mkPureForTerm env.loopDepth bStx iterStx usedMuts env.loopMuts? iterTerm bodyInner restTerm none)
       | ``qedStmtIf | ``qedStmtIfLet | ``qedStmtMatch =>
-          let passTail := !rest.isEmpty && hasReturnStmt s; let sFlushed ← Lang.runPQ (flushMutatedPure sBase mutated)
-          let branchTerm ← lowerControlFlowStmt s (lowerCompExpr .val) fun seq => compileStmts spec sFlushed #[] out? cmds (seq.toList ++ if passTail then rest else [])
+          let passTail := !rest.isEmpty && (hasReturnStmt s || env.loopMuts?.isSome || !env.mutLocals.isEmpty)
+          let sFlushed ← Lang.runPQ (flushMutatedPure sBase mutated)
+          let branchTerm ← lowerControlFlowStmt s (lowerCompExpr .val) fun patIds seq =>
+            compileStmts spec (env.shadowLocals patIds) sFlushed #[] out? cmds (seq.toList ++ if passTail then rest else [])
           if passTail || rest.isEmpty then return branchTerm
-          continueFromSubWith spec (compileStmts spec) (mkIdent `_qedBr) branchTerm none #[] rest
+          continueFromSubWith spec (compileStmts spec env) (mkIdent `_qedBr) branchTerm none #[] rest
       | sk =>
-          if let some (_, fname, path) := (if sk == ``qedStmtAssign then parseCompLVal? (s.getArg 0) else none).filter (fun (_, fn, _) => spec.bindNames.contains fn) then
+          if let some act := tryMatchLocalMut? env.mutLocals s then
+            let newVal ← lowerCompMutAct act (← lowerCompExpr .val act.rhsSyntax)
+            let cont ← compileStmts spec env sBase mutated out? cmds rest
+            Lang.runPQ (mkLetBindTerm act.targetIdent.raw none newVal cont)
+          else if let some (_, fname, path) := (if sk == ``qedStmtAssign then parseCompLVal? (s.getArg 0) else none).filter (fun (_, fn, _) => spec.bindNames.contains fn) then
+            if env.loopMuts?.isSome then throwErrorAt s s!"cannot assign `bind` field `{fname}` inside a `for` loop in a component action"
             let op := atomStr (s.getArg 1)
             let leafT ← if op == "=" && isPlaceholder (s.getArg 2) then Lang.runPQ `(v) else do desugarAssignPath fname path op (← lowerCompExpr .val (s.getArg 2))
             if out?.isSome then throwErrorAt s s!"cannot assign `bind` field `{fname}` here: this action already emits an output event (an action emits at most one output)"
             let outE ← Lang.runPQ do
               let valTerm ← if path.isEmpty then pure leafT else buildRecordUpdateFromPure ⟨(mkIdent fname).raw⟩ path (fun _ => pure leafT)
               `($(spec.outCtor (bindSetName fname)) $valTerm)
-            compileStmts spec sBase mutated (some outE) cmds rest
+            compileStmts spec env sBase mutated (some outE) cmds rest
           else if let some (fname, wrap) ← lowerMutStmt? spec s true then
-            wrap (← compileStmts spec sBase (mutated.push fname) out? cmds rest)
+            wrap (← compileStmts spec env sBase (mutated.push fname) out? cmds rest)
           else if sk == ``qedStmtExpr then
-            compileExprStmt spec (compileStmts spec) sBase mutated out? cmds s rest
+            if env.loopMuts?.isSome then
+              throwErrorAt s "cannot perform side effects, emit events, or call `mut fn` inside a `for` loop in a component action"
+            compileExprStmt spec (compileStmts spec env) sBase mutated out? cmds s rest
           else let sn := stxSnippet s; throwErrorAt s s!"unsupported statement{if sn.isEmpty then "" else s!" `{sn}`"} in component action"
 
 @[noinline] private def mkGuardedBranchesPure (spec : ComponentSpec) (pfx : String) (paramTypeConsts : Array Name)
@@ -341,9 +400,9 @@ def mkSubBranchesPure (spec : ComponentSpec) (sub : SubDecl) (elseTerm : Term) (
 @[noinline] private def mkSiteUpdateArm (spec : ComponentSpec) (site : SetSite) : CommandElabM MatchAltStx := do
   let rhs0 ← match site.stmts? with
     | some stmts =>
-        if stmts.all fun st => ![``qedStmtAssign, ``qedStmtExpr, ``qedStmtIf, ``qedStmtIfLet, ``qedStmtLetElse, ``qedStmtMatch, ``qedStmtPass].contains st.getKind then
+        if stmts.all fun st => ![``qedStmtAssign, ``qedStmtExpr, ``qedStmtIf, ``qedStmtIfLet, ``qedStmtLetElse, ``qedStmtMatch, ``qedStmtFor, ``qedStmtBreak, ``qedStmtContinue, ``qedStmtPass].contains st.getKind then
           throwErrorAt stmts[0]! s!"action `{site.ctor}` has no state update or effect; add a state assignment, effect, or `pass`"
-        compileStmts spec (← Lang.runPQ `(s)) #[] none #[] stmts.toList
+        compileStmts spec {} (← Lang.runPQ `(s)) #[] none #[] stmts.toList
     | none => Lang.runPQ do mkUpdateRetPure spec (← flushAssignsPure (← `(s)) site.assigns) site.send?
   Lang.runPQ do
     let (cFull, rhs) := (spec.msgCtor site.ctor, ← bindMentionedFieldsPure spec (mentionsIdent rhs0.raw) rhs0)
@@ -359,7 +418,7 @@ def mkSubBranchesPure (spec : ComponentSpec) (sub : SubDecl) (elseTerm : Term) (
     match b? with | some bStx => if bStx.isIdent then `(let $(⟨bStx⟩):ident := $valExpr; $b) else pure b | none => pure b
   let mkArm (ctorName : Name) (valId : Ident) (sB fallback : Term) (handler? : Option (Option Syntax × Array Syntax))
       (wrapBody : Option Syntax → Term → PureQuotM Term) (skipField? : Option Name := none) : CommandElabM MatchAltStx := do
-    let compiled? ← handler?.mapM fun (b?, stmts) => return (b?, ← compileStmts spec sB #[] none #[] stmts.toList)
+    let compiled? ← handler?.mapM fun (b?, stmts) => return (b?, ← compileStmts spec {} sB #[] none #[] stmts.toList)
     Lang.runPQ do
       let body ← match compiled? with
         | some (b?, b) => wrapBody b? (← bindMentionedFieldsPure spec (fun g => skipField? != some g && mentionsIdent b.raw g) b)
@@ -378,7 +437,7 @@ def mkSubBranchesPure (spec : ComponentSpec) (sub : SubDecl) (elseTerm : Term) (
     | none => pure arms0
     | some rd => do
         let rVal := mkIdent `_r; let sWithR ← Lang.runPQ `({ s with $(rd.field):ident := $rVal:ident })
-        let compiledAlts ← Lang.mapCmd rd.alts fun alt => return (← liftMacroM (lowerCasePatAlts (alt.getArg 1)), ← compileStmts spec sWithR #[] none #[] (suiteStmts (alt.getArg 3)).toList)
+        let compiledAlts ← Lang.mapCmd rd.alts fun alt => return (← liftMacroM (lowerCasePatAlts (alt.getArg 1)), ← compileStmts spec {} sWithR #[] none #[] (suiteStmts (alt.getArg 3)).toList)
         pure (arms0.push (← Lang.runPQ do
           let rhs0 ← if compiledAlts.isEmpty then mkUpdateRetPure spec sWithR else do
             let alts ← Lang.mapPQ compiledAlts fun (ps, b) => mkMatchAltFromAlts ps b
@@ -531,7 +590,7 @@ private def mkHoistedGuardedPure (spec : ComponentSpec) (h : HoistedSub) (stateV
     return (pBinders, retTy, ← mkUpdateRetPure spec (← `(s)), c2)
   let sIdT ← Lang.runPQ `(s)
   let mutFnCmds ← Lang.mapCmd spec.mutFns fun f => do
-    let rawBody ← compileStmts spec sIdT #[] none #[] f.stmts.toList
+    let rawBody ← compileStmts spec {} sIdT #[] none #[] f.stmts.toList
     Lang.runPQ do
       let fnBinders ← Lang.mapPQ f.params fun (pid, pty) => `(bracketedBinder| ($pid:ident : $pty))
       `(command| set_option linter.unusedVariables false in def $(spec.id f.id.getId) $[$pBinders:bracketedBinder]* (s : $(spec.stateId)) $[$fnBinders:bracketedBinder]* : $retTy := $(← bindMentionedFieldsPure spec (mentionsIdent rawBody.raw) rawBody))

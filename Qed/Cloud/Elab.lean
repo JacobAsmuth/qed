@@ -12,7 +12,7 @@ declare_syntax_cat deployPreviewClause
 section DeployParsers
 open Lean Parser Qed.Lang
 private def clauseP (k kw : Name) (p : Parser) : Parser := node k (withPosition (atomic (identEq kw) >> p))
-def deployUnitLit : Parser := node `Qed.Cloud.unitLit (numLit >> checkNoWsBefore "expected unit suffix without space" >> ident)
+def deployUnitLit : Parser := node `Qed.Cloud.unitLit (numLit >> checkLineEq >> ident)
 def deployPreviewOnPrClause : Parser := clauseP `Qed.Cloud.deployPreviewOnPrClause `on_pr (identEq `true <|> identEq `false)
 def deployPreviewSubdomainClause : Parser := clauseP `Qed.Cloud.deployPreviewSubdomainClause `subdomain strLit
 def deployPreviewDomainClause : Parser := clauseP `Qed.Cloud.deployPreviewDomainClause `domain strLit
@@ -168,7 +168,7 @@ def elabDeployCmd : CommandElab := fun stx => do
       failIf (p.previewRef?.getD depIdent) (ai.spec.isManaged && spec.preview.enabled && spec.preview.protection == .pub)
         s!"`auth {ai.shortName}` uses `managed` auth (which enables the persona-switcher Preview IdP on previews), so `preview:` cannot set `protection public`.\n\nHint: Set `protection team_only` inside `preview:`."
       if let some issDef := ai.spec.issuerDefault? then
-        failIf depIdent (isLocalhostUrl issDef) s!"`auth {ai.shortName}` has a loopback `issuer` default (`{issDef}`), which must not ship to production.\n\nHint: Switch to `managed [...]` or remove the `?? \"{issDef}\"` fallback for production deployments."
+        failIf depIdent (isLocalhostUrl issDef) s!"`auth {ai.shortName}` has a loopback `issuer` default (`{issDef}`), which must not ship to production.\n\nHint: Switch to `managed [...]` or use `secret(...)` instead of a loopback `env(..., \"{issDef}\")` default for production deployments."
   Lang.elabPureCmds (mkDeployHeaderCmdsPure doc? depIdent depName spec)
   if !p.invs.isEmpty then
     let specCId : Term := mkCIdent (fullDepName ++ `spec)

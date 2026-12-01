@@ -63,7 +63,7 @@ fn fixtureProject(room: FixtureSecret, viewerId: String) -> FixtureRedacted:
 component FixtureCompFn:
   state active : Bool = false
   state label  : String = ""
-  fn clear():
+  mut fn clear():
     active = false
     label = ""
   action reset:

@@ -13,7 +13,7 @@ private def schemaFieldJsonOnly : Parser := node `Qed.schemaFieldJsonOnly (atomi
 private def schemaFieldCall     : Parser := node `Qed.schemaFieldCall (atomic (ident >> checkNoWsBefore "" >> "(") >> sepBy (categoryParser `qedCallArg 0) "," >> ")")
 private def schemaFieldSpec     : Parser := schemaFieldJsonOnly <|> schemaFieldCall <|> pType
 private def schemaFieldP        : Parser := node `Qed.schemaField (withPosition (
-  ident >> ":" >> schemaFieldSpec >> optional (checkLineEq >> "=" >> pExpr) >> optional (checkColGt >> " where " >> sepBy1 pExpr ",")))
+  ident >> ":" >> schemaFieldSpec >> optional (checkLineEq >> "=" >> pExpr) >> optional (checkColGt >> symbol "where" >> sepBy1 pExpr ",")))
 private def schemaExampleFieldP : Parser := node `Qed.schemaExampleField (checkColGt >> ident >> "=" >> pExpr)
 private def schemaExampleP      : Parser := node `Qed.schemaExample (withPosition (atomic (symbol "example" >> ident >> ":") >> sepBy1 schemaExampleFieldP ","))
 private def schemaRejectsP      : Parser := node `Qed.schemaRejects (withPosition (atomic (identEq `rejects >> ident >> ":") >> sepBy1 schemaExampleFieldP ","))
@@ -38,8 +38,6 @@ private def fieldRejectsP : Parser := node `Qed.fieldRejects (withPosition (atom
     atomic (optional (symbol "private") >> identEq `field) >> ident >> schemaCtxOpt >>
     ":" >> pType >> checkColGt >> symbol "where" >> ident >> "=>" >> sepBy1 pExpr "," >>
     many (checkColGt >> (fieldExampleP <|> fieldRejectsP)))))
-macro "qedProveField " id:ident : tactic =>
-  `(tactic| (try dsimp only [$id:ident]) <;> first | rfl | decide | omega | (simp_all; try rfl; try decide; try omega))
 end SchemaParsers
 
 section SchemaElab
@@ -77,7 +75,7 @@ private structure ResolvedField where mk ::
   (tyName : Name) (hasInhab hasRepr : Bool)
 deriving Inhabited
 
-private structure SchemaInvInfo where mk :: (invId : Ident) (invAppInFs : Term) (invLabel : String)
+private structure SchemaInvInfo where mk :: (invId invCId : Ident) (invAppInFs : Term) (invLabel : String)
 private structure SchemaCtx where mk ::
   (t : Ident) (cbns : Array Ident) (cbts : Array Term) (tApp : Term)
   (fs : Array Ident) (inputs valTys preds : Array Term) (refined : Array Bool) (whereLabels : Array String)
@@ -163,12 +161,15 @@ termination_by cbns.size - i
     ← `(command| instance $(mkIdent (tId ++ `instLawfulBEq)):ident $[($cbns:ident : $cbts:term)]* : LawfulBEq $tApp := ($bcApp).instLawfulBEq),
     ← `(command| instance (priority := low) $(mkIdent (tId ++ `instDecidableEq)):ident $[($cbns:ident : $cbts:term)]* : DecidableEq $tApp := ($bcApp).instDecidableEq)]
 
-@[noinline] private def mkAutoDeriveCmdsPure (sc : SchemaCtx) (resolved : Array ResolvedField) (defaultMasks : Array Bool) : PureQuotM (Array (TSyntax `command)) := do
+@[noinline] private def mkAutoDeriveCmdsPure (sc : SchemaCtx) (resolved : Array ResolvedField) (defaultMasks : Array Bool) (allDefsSatInv : Bool := false) : PureQuotM (Array (TSyntax `command)) := do
   let mut out : Array (TSyntax `command) ← if sc.cbns.isEmpty && resolved.all (·.hasRepr) then pure #[← `(command| deriving instance Repr for $(sc.t))] else pure #[]
-  if sc.cbns.isEmpty && sc.invInfo?.isNone && (resolved.zip defaultMasks).all fun (rf, hasDef) => hasDef || (!rf.isRefined && rf.hasInhab) then
-    let inits ← Lang.foldlPQ ((sc.fs.zip resolved).zip defaultMasks) (#[] : Array (TSyntax ``Lean.Parser.Term.structInstField)) fun acc ((f, rf), hasDef) =>
-      if hasDef then pure acc else do return acc.push (← `(Lean.Parser.Term.structInstField| $f:ident := (default : $(rf.valTy))))
-    out := out.push (← `(command| instance (priority := low) $(mkIdent (sc.t.getId ++ `instInhabited)):ident : Inhabited $(sc.t) := ⟨{ $[$inits:structInstField],* }⟩))
+  if sc.cbns.isEmpty then
+    if sc.invInfo?.isNone && (resolved.zip defaultMasks).all fun (rf, hasDef) => hasDef || (!rf.isRefined && rf.hasInhab) then
+      let inits ← Lang.foldlPQ ((sc.fs.zip resolved).zip defaultMasks) (#[] : Array (TSyntax ``Lean.Parser.Term.structInstField)) fun acc ((f, rf), hasDef) =>
+        if hasDef then pure acc else do return acc.push (← `(Lean.Parser.Term.structInstField| $f:ident := (default : $(rf.valTy))))
+      out := out.push (← `(command| instance (priority := low) $(mkIdent (sc.t.getId ++ `instInhabited)):ident : Inhabited $(sc.t) := ⟨{ $[$inits:structInstField],* }⟩))
+    else if sc.invInfo?.isSome && allDefsSatInv then
+      out := out.push (← `(command| instance (priority := low) $(mkIdent (sc.t.getId ++ `instInhabited)):ident : Inhabited $(sc.t) := ⟨{}⟩))
   return out
 
 @[noinline] private def mkSchemaFormCmdsPure (sc : SchemaCtx) (draftId : Ident) : PureQuotM (Array (TSyntax `command)) := do
@@ -244,6 +245,20 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
   let (goalT, tac) ← Lang.runPQ do return (← `(∀ _qed_x : $valTy, ¬ $predTerm _qed_x), ← `(tactic| (intro _qed_x; (try $simpTac:tactic) <;> first | omega | decide | (cases _qed_x <;> decide))))
   if ← tryCheckPropWithTactic goalT tac then throwErrorAt ref errMsg
 
+@[noinline] private def checkSchemaInvUnsat (sc : SchemaCtx) (info : SchemaInvInfo) (simpTac : TSyntax `tactic) : CommandElabM Unit := do
+  let (fs, valTys) := (sc.fs, sc.valTys)
+  let (goalT, tac) ← Lang.runPQ do
+    let mut checks ← Lang.foldlPQ (Array.range fs.size) (#[] : Array Term) fun acc i =>
+      if sc.refined[i]! then do return acc.push (← `($(sc.preds[i]!) $(fs[i]!))) else pure acc
+    checks := checks.push (← mkAppTermsPure ⟨info.invId.raw⟩ (fs.map (⟨·.raw⟩)))
+    let binders ← Lang.mapPQ (fs.zip valTys) fun (f, ty) => `(bracketedBinder| ($f:ident : $ty))
+    let body ← `(¬ ($(← mkConjBody checks (ascribeProp := false))))
+    let invId := info.invId
+    return (← `(∀ $[$binders:bracketedBinder]*, $body),
+      ← `(tactic| (intro $[$fs:ident]*; (try simp only [$invId:ident]); (try $simpTac:tactic) <;> first | omega | decide | (intro _h; simp_all; try omega; try decide))))
+  if ← tryCheckPropWithTactic goalT tac then
+    throwErrorAt sc.t m!"Schema `{sc.t.getId}` is unsatisfiable: contradictory `where` / `invariant` constraints (`{info.invLabel}`): no values can ever satisfy it.\n\nHint: Fix or remove the conflicting `where` or `invariant` conditions on `{sc.t.getId}`."
+
 @[noinline] private def mkCheckedFieldVal (isRefined checkNow : Bool) (predTerm valTerm : Term) (valStx : Syntax) (pfTac : TSyntax `tactic) (errMsg : String → MessageData) : CommandElabM Term := do
   if !isRefined then return valTerm
   if checkNow then unless ← tryCheckPropWithTactic (← Lang.runPQ `($predTerm $valTerm)) pfTac do throwErrorAt valStx (errMsg (stxSnippet valStx))
@@ -277,6 +292,9 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
   elabCmdWithVis isPrivate (← Lang.runPQ `(command| def $sampleId $[($cbns:ident : $cbts:term)]* : $tApp := $rhs))
   if emitSat then emitSatisfiableCmdsRaw isPrivate t cbns cbts tApp ref (← Lang.runPQ (mkAppTermsPure ⟨sampleId.raw⟩ (cbns.map (⟨·.raw⟩))))
 
+@[noinline] private def mkInvTacPure (pfTac : TSyntax `tactic) (info : SchemaInvInfo) : PureQuotM (TSyntax `tactic) :=
+  `(tactic| first | $pfTac:tactic | qedProveField $(info.invCId))
+
 @[noinline] private def checkSchemaSatAndExamples (sc : SchemaCtx) (resolved : Array ResolvedField)
     (finalDefs : Array (Option Term)) (whereRawExprs : Array (Array Syntax)) (exampleStxs rejectStxs : Array Syntax) : CommandElabM Unit := do
   let (simpTac, pfTac) ← Lang.runPQ mkSchemaRefinementTacsPure; let (tId, cbns, cbts, fs) := (sc.t.getId, sc.cbns, sc.cbts, sc.fs)
@@ -287,21 +305,32 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
         mkCheckedFieldVal sc.refined[i]! cbns.isEmpty sc.preds[i]! valTerm valStx pfTac fun s =>
           m!"Schema `{tId}` example `{exId}` failed `where` constraint on field `{f.getId}`:\n  • value `{if s.isEmpty then "<value>" else s}` does not satisfy `{sc.whereLabels[i]!}`\n\nHint: Update `{f.getId}` in example `{exId}` so it satisfies `{sc.whereLabels[i]!}`, or weaken the `where` rule."
       if let some info := sc.invInfo? then if cbns.isEmpty then
-        unless ← tryCheckPropWithTactic (← Lang.runPQ (mkAppTermsPure ⟨info.invId.raw⟩ (cbns.map (⟨·.raw⟩) ++ rawVals.map (·.2)))) pfTac do
+        let invTac ← Lang.runPQ (mkInvTacPure pfTac info)
+        unless ← tryCheckPropWithTactic (← Lang.runPQ (mkAppTermsPure ⟨info.invId.raw⟩ (cbns.map (⟨·.raw⟩) ++ rawVals.map (·.2)))) invTac do
           throwErrorAt exStx m!"Schema `{tId}` example `{exId}` failed `invariant`:\n  • values do not satisfy `{info.invLabel}`\n\nHint: Update example `{exId}` so it satisfies `{info.invLabel}`, or weaken the `invariant`."
-      let rhs ← Lang.runPQ do match sc.invInfo? with | none => `({ $[$fs:ident := $fieldTerms:term],* }) | some _ => `({ $[$fs:ident := $fieldTerms:term],*, _inv := by $pfTac:tactic })
+      let rhs ← Lang.runPQ do match sc.invInfo? with | none => `({ $[$fs:ident := $fieldTerms:term],* }) | some info => `({ $[$fs:ident := $fieldTerms:term],*, _inv := by $(← mkInvTacPure pfTac info):tactic })
       emitNamedSample sc.isPrivate sc.t exName cbns cbts sc.tApp rhs exStx (idx == 0)
-  else if cbns.isEmpty && sc.invInfo?.isNone then
+  else if cbns.isEmpty then
     Lang.foldlCmd resolved.zipIdx () fun _ (rf, i) => if rf.isRefined then
       checkFieldUnsat fs[i]! rf.valTy rf.predTerm simpTac m!"Schema `{tId}` is unsatisfiable: field `{fs[i]!.getId}` has contradictory `where` constraints (`{sc.whereLabels[i]!}`) -- no value can ever satisfy it.\n\nHint: Fix or remove the conflicting `where` conditions on `{fs[i]!.getId}`."
     else pure ()
+    if let some info := sc.invInfo? then checkSchemaInvUnsat sc info simpTac
     if let some synthTerms ← Lang.foldlCmd resolved.zipIdx (some #[]) fun acc? (rf, i) => do
         let some arr := acc? | return none
         if let some d := finalDefs[i]! then return some (arr.push d)
         return (← synthesizeFieldWitness? pfTac rf whereRawExprs[i]!).map arr.push then
       let witId := mkIdentFrom sc.t (tId ++ `_witness)
-      Lang.elabPureCmd `(command| private def $witId : $(sc.t) := { $[$fs:ident := $synthTerms:term],* })
-      emitSatisfiableCmdsRaw sc.isPrivate sc.t cbns cbts sc.tApp sc.t witId
+      match sc.invInfo? with
+      | none =>
+          Lang.elabPureCmd `(command| private def $witId : $(sc.t) := { $[$fs:ident := $synthTerms:term],* })
+          emitSatisfiableCmdsRaw sc.isPrivate sc.t cbns cbts sc.tApp sc.t witId
+      | some info =>
+          let (rawArgs, invTac) ← Lang.runPQ do
+            let args ← Lang.mapPQ (synthTerms.zip sc.refined) fun (tm, r) => if r then `(($tm).val) else pure tm
+            return (args, ← mkInvTacPure pfTac info)
+          if ← tryCheckPropWithTactic (← Lang.runPQ (mkAppTermsPure ⟨info.invId.raw⟩ rawArgs)) invTac then
+            Lang.elabPureCmd `(command| private def $witId : $(sc.t) := { $[$fs:ident := $synthTerms:term],*, _inv := by $invTac:tactic })
+            emitSatisfiableCmdsRaw sc.isPrivate sc.t cbns cbts sc.tApp sc.t witId
   Lang.foldlCmd rejectStxs () fun _ rejStx => do
     let (rejName, rawVals) ← parseSchemaFieldAssigns sc "rejects" rejStx; let rejId := rejName.getId
     let (negGoal, negTac, hasChecks) ← Lang.runPQ do
@@ -329,12 +358,14 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
   if hdr.invStxs.isEmpty then return none
   let rawPreds := hdr.invStxs.foldl (init := #[]) fun acc ist => acc ++ (ist.getArg 3).getSepArgs
   let lowered ← Lang.mapCmd rawPreds fun w => liftMacroCmd (lowerSimpleQedExpr .propInv w); let invId := mkIdentFrom t (t.getId ++ `Inv)
+  let (env, invBase) := (← getEnv, (← getCurrNamespace) ++ t.getId ++ `Inv)
+  let invCId := mkCIdent (if isPrivate then mkPrivateName env invBase else invBase)
   let (cmd, invAppInFs) ← Lang.runPQ do
     let (cbns, cbts, fs, valTys) := (hdr.cbns, hdr.cbts, hdr.fs, resolved.map (·.valTy))
     let fieldArgs ← Lang.mapPQ (fs.zip resolved) fun (f, rf) => if rf.isRefined then `(($f:ident).val) else `($f:ident)
     return (← `(command| set_option linter.unusedVariables false in @[simp] abbrev $invId $[($cbns:ident : $cbts:term)]* $[($fs:ident : $valTys:term)]* : Prop := $(← mkConjBody lowered (ascribeProp := false))),
             ← mkAppTermsPure ⟨invId.raw⟩ (cbns.map (⟨·.raw⟩) ++ fieldArgs))
-  elabCmdWithVis isPrivate cmd; return some { invId, invAppInFs, invLabel := fmtWhereLabel rawPreds "invariant" }
+  elabCmdWithVis isPrivate cmd; return some { invId, invCId, invAppInFs, invLabel := fmtWhereLabel rawPreds "invariant" }
 
 @[noinline, command_elab schemaCmd] def elabSchemaCmd : CommandElab := fun stx => do
   let (doc?, isPrivate, t, ctxStx, itemsStx) := (extractOptDoc (stx.getArg 0), (stx.getArg 1).getNumArgs == 1, (⟨stx.getArg 3⟩ : Ident), stx.getArg 4, stx.getArg 6)
@@ -353,7 +384,16 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
         let defT ← liftMacroCmd (lowerSimpleQedExpr .val dStx)
         let checked ← mkCheckedFieldVal rf.isRefined hdr.cbns.isEmpty rf.predTerm defT dStx pfTac fun s => m!"Schema `{tId}` default for field `{f.getId}` failed `where` constraint:\n  • value `{if s.isEmpty then "<default>" else s}` does not satisfy `{hdr.whereLabels[i]!}`"
         return (dts.push (some defT), fds.push (some checked))
-  let invHasDefault ← match sc.invInfo? with | some info => let allDefs := defTerms.filterMap id; if allDefs.size == hdr.fs.size && hdr.cbns.isEmpty then tryCheckPropWithTactic (qctx.runPure (mkAppTermsPure ⟨info.invId.raw⟩ allDefs)) pfTac else pure false | none => pure false
+  let allDefsSatInv ← match sc.invInfo? with
+    | none => pure false
+    | some info =>
+        let allDefs := defTerms.filterMap id
+        if allDefs.size == hdr.fs.size && hdr.cbns.isEmpty then
+          let invDefTac := qctx.runPure (mkInvTacPure pfTac info)
+          unless ← tryCheckPropWithTactic (qctx.runPure (mkAppTermsPure ⟨info.invId.raw⟩ allDefs)) invDefTac do
+            throwErrorAt t m!"Schema `{tId}` default values failed `invariant`:\n  • defaults do not satisfy `{info.invLabel}`\n\nHint: Update the default field values so they satisfy `{info.invLabel}`, or weaken the `invariant`."
+          pure true
+        else pure false
   let hasForm := resolved.all (·.hasCodec)
   elabCmdsVis isPrivate (qctx.runPure do
     let (binders, fieldSpecs) ← Lang.foldlPQ (Array.range hdr.fs.size) ((#[] : Array (TSyntax ``Lean.Parser.Command.structExplicitBinder)), (#[] : Array StructFieldSpec)) fun (bs, sps) i => do
@@ -362,10 +402,10 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
       return (bs.push b, sps.push (if rf.hasCodec then { ident := f, wireKey := f.getId.toString, valTy := rf.valTy, codecTerm? := if rf.isRefined then some rf.input else none } else { ident := f, wireKey := f.getId.toString, valTy := fieldTy }))
     let binders ← match sc.invInfo? with
       | none => pure binders
-      | some info => pure (binders.push (← if invHasDefault then `(Lean.Parser.Command.structExplicitBinder| (_inv : $(info.invAppInFs) := by $pfTac:tactic)) else `(Lean.Parser.Command.structExplicitBinder| (_inv : $(info.invAppInFs)))))
+      | some info => pure (binders.push (← `(Lean.Parser.Command.structExplicitBinder| (_inv : $(info.invAppInFs) := by qedProveField $(info.invCId)))))
     let (cbns, cbts, ctxBinders, invCheck?) := (hdr.cbns, hdr.cbts, sc.cbns.zip sc.cbts, sc.invInfo?.map fun info => (info.invAppInFs, s!"{tId}: failed invariant ({info.invLabel})"))
     let mut cmds := #[← `(command| $[$doc?:docComment]? structure $t $[($cbns:ident : $cbts:term)]* where $[$binders:structExplicitBinder]*)] ++
-      (← if hasForm then mkSchemaFormCmdsPure sc (mkIdent (tId ++ `Draft)) else pure #[]) ++ (← mkAutoDeriveCmdsPure sc resolved (rawDefStxs.map Option.isSome))
+      (← if hasForm then mkSchemaFormCmdsPure sc (mkIdent (tId ++ `Draft)) else pure #[]) ++ (← mkAutoDeriveCmdsPure sc resolved (rawDefStxs.map Option.isSome) allDefsSatInv)
     if resolved.all (·.isBEq) then cmds := cmds ++ (← mkSchemaBeqCmdsPure sc (resolved.all (·.isLawfulBEq)))
     if resolved.all (·.isJson) then cmds := cmds ++ (← mkStructJsonCmdsPure sc.t fieldSpecs { ctxBinders, emitStringCodec := true, emitLawful := resolved.all (·.isLawful), invCheck? })
     if resolved.all (·.isProto) then cmds := cmds ++ (← mkStructProtoCmdsPure sc.t fieldSpecs { ctxBinders, emitBytesCodec := true, emitLawful := resolved.all (·.isLawfulP), invCheck? })

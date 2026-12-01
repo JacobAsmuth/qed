@@ -21,7 +21,7 @@ private def elabCmds (cs : Array CmdStx) : CommandElabM Unit :=
 
 @[noinline] private def elabPureComponent (spec : ComponentSpec) (body' : Term) : CommandElabM Unit := do
   Lang.foldlCmd spec.mutFns () fun _ f =>
-    throwErrorAt f.id s!"`fn {f.id.getId}` has no `-> ReturnType` and mutates component state, but `{spec.t.getId}` has no `state`/`event`/`bind`; add `-> Type` for a pure helper or declare `state`"
+    throwErrorAt f.id s!"`mut fn {f.id.getId}` mutates component state, but `{spec.t.getId}` has no `state`/`event`/`bind`; remove `mut` for a pure helper or declare `state`"
   let msgV := mkIdent `msg
   let baseBinders ← Lang.mapCmd spec.props mkStructBinder
   let propFieldTys ← Lang.mapCmd spec.props fun pr => do

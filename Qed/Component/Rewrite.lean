@@ -20,10 +20,10 @@ structure EventDecl where mk :: (id : Ident) (params : Array (Ident × Term))
 structure SlotDecl  where mk :: (id : Ident) (def? : Option Term)
 structure RouteDecl where mk :: (field : Ident) (ty init : Term) (alts : Array Syntax)
 structure CompFnDecl where mk ::
-  (id : Ident) (params : Array (Ident × Term)) (retTy? : Option Term := none)
+  (id : Ident) (params : Array (Ident × Term)) (retTy? : Option Term := none) (isMutFlag : Bool := false)
   (stmts : Array Syntax := #[]) (capturedFields : Array Name := #[]) (rawParamTys : Array Syntax := #[])
-def CompFnDecl.isPure (f : CompFnDecl) : Bool := f.retTy?.isSome
-def CompFnDecl.isMut  (f : CompFnDecl) : Bool := f.retTy?.isNone
+def CompFnDecl.isPure (f : CompFnDecl) : Bool := !f.isMutFlag
+def CompFnDecl.isMut  (f : CompFnDecl) : Bool := f.isMutFlag
 
 inductive ViewGuard where
   | ifCond (cond : Syntax) (isThen : Bool)
@@ -157,24 +157,33 @@ def packSuite (refStx : Syntax) (stmts : Array Syntax) : Syntax :=
       let (eL, eC?) ← f #[] (extractLetElseStmts st)
       let mkLE (es : Array Syntax) := setStxArg st 5 (Syntax.node info `Qed.Lang.letElseBlock #[Syntax.atom info ":", packSuite st es])
       return some (mkLE eL, eC?.map mkLE)
+  | ``qedStmtFor =>
+      let (bL, bC?) ← f (collectLetBinderIds (st.getArg 1)) (suiteStmts (st.getArg 5))
+      let mkF (bs : Array Syntax) :=
+        let fs := st.getArg 5
+        let packed := if fs.getKind == `Qed.Lang.forSuite && fs.getNumArgs == 2 then setStxArg fs 1 (Syntax.node info nullKind bs) else packSuite st bs
+        setStxArg st 5 packed
+      return some (mkF bL, bC?.map mkF)
   | _ => return none
 
 mutual
-  partial def compStmtAlwaysReturns (st : Syntax) : Bool :=
+  partial def compStmtAlwaysTerminates (allowLoopExit : Bool) (st : Syntax) : Bool :=
     match st.getKind with
     | ``qedStmtReturn => true
+    | ``qedStmtBreak | ``qedStmtContinue => allowLoopExit
     | ``qedStmtIf =>
-        compBlockAlwaysReturns (suiteStmts (st.getArg 3)) &&
-        ((desugarElifs (st.getArg 4).getArgs (st.getArg 5)).any compBlockAlwaysReturns)
+        compBlockAlwaysTerminates allowLoopExit (suiteStmts (st.getArg 3)) &&
+        ((desugarElifs (st.getArg 4).getArgs (st.getArg 5)).any (compBlockAlwaysTerminates allowLoopExit))
     | ``qedStmtIfLet =>
-        compBlockAlwaysReturns (suiteStmts (st.getArg 6)) &&
-        ((desugarElifs (st.getArg 7).getArgs (st.getArg 8)).any compBlockAlwaysReturns)
+        compBlockAlwaysTerminates allowLoopExit (suiteStmts (st.getArg 6)) &&
+        ((desugarElifs (st.getArg 7).getArgs (st.getArg 8)).any (compBlockAlwaysTerminates allowLoopExit))
     | ``qedStmtMatch =>
         let cs := (st.getArg 3).getArgs
-        !cs.isEmpty && cs.all fun c => compBlockAlwaysReturns (suiteStmts (c.getArg 3))
+        !cs.isEmpty && cs.all fun c => compBlockAlwaysTerminates allowLoopExit (suiteStmts (c.getArg 3))
     | _ => false
-  partial def compBlockAlwaysReturns (stmts : Array Syntax) : Bool := stmts.any compStmtAlwaysReturns
+  partial def compBlockAlwaysTerminates (allowLoopExit : Bool) (stmts : Array Syntax) : Bool := stmts.any (compStmtAlwaysTerminates allowLoopExit)
 end
+abbrev compBlockAlwaysReturns := compBlockAlwaysTerminates false
 
 def forEachControlSubSuite (st : Syntax) (f : Array Syntax → CommandElabM Unit) : CommandElabM Unit :=
   discard <| mapControlSubSuites st false fun _ ss => do f ss; pure (ss, none)
@@ -253,7 +262,7 @@ partial def parseCompLVal? (stx : Syntax) : Option (Syntax × Name × Array Name
   if h : idx < path.size then
     let fId := mkIdent path[idx]
     let inner ← buildRecordUpdateFromPure (← `(($cur).$fId:ident)) path mkLeaf (idx + 1)
-    `({ $cur with $fId:ident := $inner })
+    `(qedRecUpd($cur with [$fId:ident][qedAutoField($inner)]))
   else mkLeaf cur
 
 @[noinline] def desugarAssignPath (fname : Name) (path : Array Name) (op : String) (rhs : Term) : CommandElabM Term := do
@@ -311,30 +320,20 @@ def lowerLetStmt (st : Syntax) (lowerVal : Syntax → CommandElabM Term) (cont :
   let (rhsT, ty?) := (← lowerVal (st.getArg 4), ← lowerOptType (st.getArg 2))
   Lang.runPQ (mkLetBindTerm (st.getArg 1) ty? rhsT cont)
 
-syntax (name := qedCompSetAtStx) "qedCompSetAt(" ident ", " term ", " term ")" : term
-
-open Lean Meta Elab Term in
-@[term_elab qedCompSetAtStx] def elabQedCompSetAt : TermElab := fun stx expectedType? => do
-  let (fId, idxStx, valStx) : Ident × Term × Term := (⟨stx.getArg 1⟩, ⟨stx.getArg 3⟩, ⟨stx.getArg 5⟩)
-  let arrExpr ← elabTerm fId none; synthesizeSyntheticMVarsNoPostponing
-  let isDict := (← whnf (← instantiateMVars (← inferType arrExpr))).isAppOfArity `Qed.Dict 2
-  let t ← runPureQuot do
-    if isDict then `($(mkIdentFrom stx `Qed.Dict.set) $fId $idxStx $valStx)
-    else `(($fId).set $idxStx $valStx (by first | get_elem_tactic | (simp (config := { zetaDelta := false }) only [$fId:ident, Array.size_set, Array.size_push] <;> omega) | (simp (config := { zetaDelta := true }) only [Array.size_set, Array.size_push] <;> omega)))
-  elabTerm t expectedType?
-
 @[noinline] def lowerControlFlowStmt (st : Syntax) (lowerVal : Syntax → CommandElabM Term)
-    (lowerBranch : Array Syntax → CommandElabM Term) : CommandElabM Term := do
+    (lowerBranch : Array Name → Array Syntax → CommandElabM Term) : CommandElabM Term := do
   match st.getKind with
   | ``qedStmtIf =>
-      let (cond, tT, eT) := (← lowerCompExpr .propGuard (st.getArg 1), ← lowerBranch (suiteStmts (st.getArg 3)), ← lowerBranch ((desugarElifs (st.getArg 4).getArgs (st.getArg 5)).getD #[]))
+      let (cond, tT, eT) := (← lowerCompExpr .propGuard (st.getArg 1), ← lowerBranch #[] (suiteStmts (st.getArg 3)), ← lowerBranch #[] ((desugarElifs (st.getArg 4).getArgs (st.getArg 5)).getD #[]))
       Lang.runPQ `(if $(mkIdent `_qedIf):ident : $cond then $tT else $eT)
   | ``qedStmtIfLet =>
-      let (pat, scrut, tT, eT) := (← liftMacroM (lowerQedPat (st.getArg 2)), ← lowerVal (st.getArg 4), ← lowerBranch (suiteStmts (st.getArg 6)), ← lowerBranch ((desugarElifs (st.getArg 7).getArgs (st.getArg 8)).getD #[]))
+      let patStx := st.getArg 2
+      let (pat, scrut, tT, eT) := (← liftMacroM (lowerQedPat patStx), ← lowerVal (st.getArg 4), ← lowerBranch (collectQedPatIds patStx) (suiteStmts (st.getArg 6)), ← lowerBranch #[] ((desugarElifs (st.getArg 7).getArgs (st.getArg 8)).getD #[]))
       Lang.runPQ `(match $(mkIdent `_qedIfLet):ident : $scrut:term with | $pat:term => $tT | _ => $eT)
   | _ =>
       let scruts ← Lang.mapCmd (st.getArg 1).getSepArgs lowerVal
-      let altPairs ← Lang.mapCmd (st.getArg 3).getArgs fun alt => return (← liftMacroM (lowerCasePatAlts (alt.getArg 1)), ← lowerBranch (suiteStmts (alt.getArg 3)))
+      let altPairs ← Lang.mapCmd (st.getArg 3).getArgs fun alt =>
+        return (← liftMacroM (lowerCasePatAlts (alt.getArg 1)), ← lowerBranch (collectCasePatIds (extractCasePatAlts (alt.getArg 1))) (suiteStmts (alt.getArg 3)))
       Lang.runPQ do let alts ← Lang.mapPQ altPairs fun (ps, b) => mkMatchAltFromAlts ps b; `(match $[$scruts:term],* with $[$alts:matchAlt]*)
 
 @[noinline] private def wrapEnsuredMsgTyPure (valTy : Term) (ensConst? : Option Name) (paramCount : Nat)
@@ -802,10 +801,16 @@ private def parseCallArgsAndCond (argsStx condStx : Syntax) : CommandElabM (Arra
       return { acc with stylesheets := acc.stylesheets.push normPath }
   | `Qed.compHeadClause  => rejectDup cl acc.headClause?.isSome "duplicate `head:` clause in component"; return { acc with headClause? := some cl }
   | `Qed.compFnClause =>
-      let (fnId, params) := ((⟨cl.getArg 1⟩ : Ident), ← parseParamList (cl.getArg 2))
-      let rawParamTys := if (cl.getArg 2).getNumArgs == 3 then ((cl.getArg 2).getArg 1).getSepArgs.map (·.getArg 2) else #[]
-      let retTy? ← if (cl.getArg 3).getNumArgs == 2 then some <$> lowerTypeStx ((cl.getArg 3).getArg 1) else pure none
-      return { acc with fns := acc.fns.push (.mk fnId params retTy? (suiteStmts (cl.getArg 5)) #[] rawParamTys) }
+      let isMut := (cl.getArg 0).getNumArgs == 1
+      let (fnId, params) := ((⟨cl.getArg 2⟩ : Ident), ← parseParamList (cl.getArg 3))
+      let rawParamTys := if (cl.getArg 3).getNumArgs == 3 then ((cl.getArg 3).getArg 1).getSepArgs.map (·.getArg 2) else #[]
+      let rawRetTy? ← if (cl.getArg 4).getNumArgs == 2 then some <$> lowerTypeStx ((cl.getArg 4).getArg 1) else pure none
+      if isMut && rawRetTy?.isSome then
+        throwErrorAt (cl.getArg 4) s!"`mut fn {fnId.getId}` mutates component state and cannot declare `-> ReturnType`; remove `mut` for a pure value-returning helper, or omit `-> ReturnType`"
+      let retTy? ← if isMut then pure none else match rawRetTy? with
+        | some rt => pure (some rt)
+        | none => some <$> Lang.runPQ `(Unit)
+      return { acc with fns := acc.fns.push (.mk fnId params retTy? isMut (suiteStmts (cl.getArg 6)) #[] rawParamTys) }
   | `Qed.compActionClause => return { acc with actions := acc.actions.push cl }
   | `Qed.compInvariantClause | `Qed.compForEachInvClause | `Qed.compExampleClause => return { acc with invariants := acc.invariants.push cl }
   | _ => return acc
@@ -870,6 +875,14 @@ def checkTopLevelMountable (spec : ComponentSpec) (ref : Syntax) (featureDesc : 
 @[noinline] def bindMentionedFields (spec : ComponentSpec) (shouldBind : Name → Bool) (body : Term) : CommandElabM Term :=
   Lang.runPQ (bindMentionedFieldsPure spec shouldBind body)
 
+@[noinline] def lowerCompMutAct (act : LocalMutAction) (rhsT : Term) : CommandElabM Term := do
+  let termSteps ← Lang.mapCmd act.path fun
+    | .field fid => pure (LValTermStep.field fid)
+    | .index idxStx => LValTermStep.index <$> lowerCompExpr .val idxStx
+  let qctx ← Lang.getPureQuotCtxCmd
+  match applyLocalMutTermPathPure qctx act termSteps rhsT with
+  | .ok t => pure t | .error (ref, msg) => throwErrorAt ref msg
+
 @[noinline] def lowerMutStmt? (spec : ComponentSpec) (s : Syntax) (strict : Bool) : CommandElabM (Option (Name × (Term → CommandElabM Term))) := do
   let checkField (ref : Syntax) (fname : Name) : CommandElabM Name := do
     if strict && !spec.fieldNames.contains fname then throwNotMutableStateField ref s!"`{fname}`" fname spec.fieldNames spec.propNames
@@ -879,17 +892,10 @@ def checkTopLevelMountable (spec : ComponentSpec) (ref : Syntax) (featureDesc : 
   match s.getKind with
   | ``qedStmtAssign =>
       let (lhs, op, rhsRaw) := (s.getArg 0, atomStr (s.getArg 1), s.getArg 2)
-      if let some (ref, fname, path) := parseCompLVal? lhs then
-        let fname ← checkField ref fname
-        let leafValT ← if strict && op == "=" && isPlaceholder rhsRaw then Lang.runPQ `(v) else do desugarAssignPath fname path op (← lowerCompExpr .val rhsRaw)
-        let fullValT ← if path.isEmpty then pure leafValT else Lang.runPQ (buildRecordUpdateFromPure ⟨(mkIdent fname).raw⟩ path (fun _ => pure leafValT))
-        return mkBind fname fullValT
-      else if let (true, some (ref, fname, path)) := (lhs.getKind == ``qedIndex && (lhs.getArg 4).getNumArgs == 0 && op == "=", parseCompLVal? (lhs.getArg 0)) then
-        let fname ← checkField ref fname; let idxT ← lowerCompExpr .val (lhs.getArg 2); let rhsT ← lowerCompExpr .val rhsRaw
-        let fullValT ← Lang.runPQ do
-          if path.isEmpty then `(qedCompSetAt($(mkIdent fname), $idxT, $rhsT))
-          else buildRecordUpdateFromPure ⟨(mkIdent fname).raw⟩ path fun curArr => do let tmpArr := mkIdent `_qedArr; `(let $tmpArr:ident := $curArr; qedCompSetAt($tmpArr, $idxT, $rhsT))
-        return mkBind fname fullValT
+      if let some (rootId, path) := parseLValStx? lhs then
+        let fname ← checkField rootId rootId.getId.eraseMacroScopes
+        let rhsT ← if strict && op == "=" && isPlaceholder rhsRaw then Lang.runPQ `(v) else lowerCompExpr .val rhsRaw
+        return mkBind fname (← lowerCompMutAct (.assign (mkIdentFrom rootId fname) path op rhsRaw) rhsT)
       else if strict then
         let lhsStr := stxSnippet lhs
         throwErrorAt s s!"unsupported assignment{if lhsStr.isEmpty then "" else s!" `{lhsStr} {op} ...`"} in component action; expected `field = val`, `field.sub = val`, compound assignment (`+=`, `-=`, `*=`, ...), or `arr[i] = val`"
@@ -899,13 +905,14 @@ def checkTopLevelMountable (spec : ComponentSpec) (ref : Syntax) (featureDesc : 
       let mutCall? := (matchPushCall? e).map (fun (t, a) => (t, a, true, "push", "array", "items.push(x)")) <|>
                       (matchRemoveCall? e).map (fun (t, a) => (t, a, false, "remove", "dictionary", "scores.remove(k)"))
       let some (targetStx, argStx, isPush, meth, kindLabel, exStr) := mutCall? | return none
-      let some (ref, fname, path) := parseCompLVal? targetStx | do
+      let some (rootId, path) := parseLValStx? targetStx | do
         if strict then
           let tgtStr := stxSnippet targetStx
           throwErrorAt targetStx s!"{kindLabel} `.{meth}(...)` in component actions requires a `state` field path (e.g. `{exStr}`){if tgtStr.isEmpty then "" else s!", got `{tgtStr}.{meth}(...)`"}"
         return none
-      let fname ← checkField ref fname; let argT ← lowerCompExpr .val argStx
-      return mkBind fname (← Lang.runPQ (buildRecordUpdateFromPure ⟨(mkIdent fname).raw⟩ path fun cur => if isPush then `(($cur).push $argT) else `(($cur).remove $argT)))
+      let fname ← checkField rootId rootId.getId.eraseMacroScopes
+      let act := if isPush then LocalMutAction.push (mkIdentFrom rootId fname) path argStx else LocalMutAction.remove (mkIdentFrom rootId fname) path argStx
+      return mkBind fname (← lowerCompMutAct act (← lowerCompExpr .val argStx))
   | _ => return none
 
 end CompElab

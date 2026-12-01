@@ -44,6 +44,24 @@ def dbBaseSimpNames : Array Name := boolSimpNames ++ valUnwrapBaseNames ++ optCo
   `Qed.Server.RequestCtx.isAuthenticated,
   ``true_and, ``and_true, ``false_or, ``or_false, ``true_or, ``or_true, ``id_eq, ``ne_eq]
 
+def codecAndFieldSimpNames : Array Name :=
+  boolSimpNames ++ boolConstSimpNames ++ valUnwrapBaseNames ++ #[
+    `Qed.Codec.run_refine_text, `Qed.Codec.run_refine_textarea,
+    `Qed.Field.ext_iff, `Qed.Field.parse_val, `Qed.Field.parse?_val,
+    `Qed.Field.toUTF8, `Qed.Field.length, `Qed.Field.utf8ByteSize, `Qed.Field.size,
+    `Qed.Base64.encode_length, `Qed.Base64.encodeUrl_length,
+    `Qed.Base64.encodedLength, `Qed.Base64.encodedUrlLength, `Qed.Base64.decode_encode,
+    `Qed.Proto.decode_encode, `Qed.Proto.decodeHex_encodeHex, `Qed.Proto.encode_field, `Qed.Proto.encode_ensured,
+    `Qed.toUTF8_size, `Qed.fromUTF8?_toUTF8,
+    `Qed.Str.toLower_length, `Qed.Str.toUpper_length, `Qed.Str.truncate_length, `Qed.Str.take_length, `Qed.Str.drop_length,
+    ``Qed.Lang.qedUnwrapOpt_some, ``Qed.Lang.qedUnwrapOpt_none,
+    ``Qed.Lang.qedUnwrapOpt_ok, ``Qed.Lang.qedUnwrapOpt_error,
+    ``Qed.Lang.qedUnwrapExc_ok, ``Qed.Lang.qedUnwrapExc_error,
+    ``Qed.Lang.qedUnwrapExc_some, ``Qed.Lang.qedUnwrapExc_none,
+    ``Bind.bind, ``Except.bind, ``Option.bind, ``Pure.pure, ``Except.pure,
+    ``dite_eq_left, ``Option.some.injEq, ``Except.ok.injEq, ``Except.error.injEq, ``reduceCtorEq,
+    ``id_eq, ``ne_eq, ``and_self, ``true_and, ``and_true, ``false_or, ``or_false, ``true_or, ``or_true]
+
 @[noinline] def foldlMeta {α β : Type} (xs : Array α) (init : β) (f : β → α → MetaM β) : MetaM β :=
   let rec go : Nat → β → MetaM β | 0, acc => pure acc | r + 1, acc => do let i := xs.size - (r + 1); if h : i < xs.size then go r (← f acc xs[i]) else pure acc
   go xs.size init
@@ -309,6 +327,9 @@ private def tryEmitApp (env : Environment) (c : Name) (args : Array Expr) (addFa
 private def tryEmitFieldOrFin (env : Environment) (includeFin : Bool) (sub ty : Expr) (addFact : Expr → MetaM Unit) : MetaM Bool := do
   if ty.isAppOfArity `Qed.Field 2 || ty.isAppOfArity `Qed.Ensured 2 then tryEmitApp env `Qed.Field.ok #[sub] addFact; return true
   if includeFin && ty.isAppOfArity ``Fin 1 then tryEmitApp env ``Fin.isLt #[sub] addFact; return true
+  if let .const c _ := ty.getAppFn then
+    let invProj := c ++ `_inv
+    if env.contains invProj && isStructure env c then tryEmitApp env invProj #[sub] addFact; return true
   return false
 
 private def strLenFactRules : Array (Name × Nat × Name) := #[
@@ -747,24 +768,292 @@ private def staticInvNormNames : Array Name := #[
               | _ => pure ⟨id.raw⟩ }
   (Qed.Lang.lowerQedExpr hooks .propInv stx).run #[]
 
-@[noinline] private def closeStaticInvSubgoal (unfolds : Array Name) (g : MVarId) : MetaM Bool := do
+@[noinline] def qedIsUserDefOrParse (env : Environment) (n : Name) : MetaM Bool := do
+  if Qed.Diag.isToolchainRoot (Qed.Diag.modRootOf env n n) (includeQed := true) then return false
+  let some (.defnInfo d) := env.find? n | return false
+  if d.type.isConstOf `Qed.Style then return false
+  if (← getProjectionFnInfo? n).isSome then return false
+  let userN := privateToUserName n
+  if !Qed.qedLooksGenerated userN then return true
+  match userN with
+  | .str _ "parse" | .str _ "parse?" => return true
+  | _ => return false
+
+@[noinline] private def collectUserUnfolds (g : MVarId) (extraUnfolds : Array Name) (allowUserUnfold : Bool) : MetaM (Array Name) := do
+  if !allowUserUnfold then return extraUnfolds
+  let env ← getEnv
+  let cs ← collectGoalConsts g true
+  cs.foldM (init := extraUnfolds) fun acc n => do
+    if acc.contains n then return acc
+    if ← qedIsUserDefOrParse env n then return acc.push n else return acc
+
+@[noinline] private def dsimpUnfolds (g : MVarId) (names : Array Name) : MetaM (Option MVarId) := do
+  let dCtx ← mkDynamicSimpCtx (names ++ #[``Qed.Lang.QedVal.val, ``id]) (some ("propCodecDsimp", optCodecSimpNames)) { zetaDelta := false } (dsimpOnly := true)
+  simpGoalAllHyps g dCtx #[] true
+
+@[noinline] private def closeLeafWithCtx (simpCtx : Simp.Context) (g : MVarId) : MetaM Bool :=
+  tryRestoreMeta false id do
+    if ← tryCloseAutoAtom g then return true
+    closeAllGoals (fun sg => do
+      if ← tryCloseAutoAtom sg then return true
+      match ← trySimpAll sg simpCtx with
+      | none => return true
+      | some sg' => tryCloseAutoAtom sg') (← splitGoalAnds g)
+
+@[noinline] private def simpRoundWithUnfolds (g : MVarId) (uNames : Array Name) : MetaM (Option (MVarId × Simp.Context)) := do
+  let some gD ← dsimpUnfolds g uNames | return none
+  let ctx ← mkDynamicSimpCtx uNames (some ("codecField", codecAndFieldSimpNames)) { zetaDelta := false }
+  let some gSimp ← simpGoalAllHyps gD ctx | return none
+  let some gSimp ← dsimpUnfolds gSimp uNames | return none
+  let (gSimp, _) ← splitAndHypsGoal gSimp
+  return some (gSimp, ctx)
+
+/-- Shared pure-`MetaM` proof engine for `Field.make`, auto-`Field` returns, `fn` codec round-trips,
+    and top-level `invariant`s. Unfolds user helpers + `*.parse`/`*.parse?`, harvests `Field.ok` facts,
+    rewrites with `codecAndFieldSimpNames`, and splits `if`/`dite`/`match` branches. -/
+@[noinline] def closePropGoalCore (g0 : MVarId) (extraUnfolds : Array Name := #[]) (allowUserUnfold : Bool := true) : MetaM (List MVarId) := do
+  let (_, g1) ← g0.intros
+  if ← tryCloseAutoAtom g1 then return []
+  let factCfg : FactScanConfig := { scanLCtx := true, scanLCtxValues := true, includeFin := true, rounds := 2 }
+  let (gInit, _) ← collectAndAssertFacts g1 "_qedFact" factCfg
+  let some gInit ← dsimpUnfolds gInit extraUnfolds | return []
+  let (gInit, _) ← splitAndHypsGoal gInit
+  if ← tryCloseAutoAtom gInit then return []
+  let mut cur := gInit
+  let mut allUnfolds := extraUnfolds
+  let mut curCtx? : Option Simp.Context := none
+  for _ in [:4] do
+    let uNames ← collectUserUnfolds cur allUnfolds allowUserUnfold
+    let some (gSimp, ctx) ← simpRoundWithUnfolds cur uNames | return []
+    curCtx? := some ctx
+    if ← tryCloseAutoAtom gSimp then return []
+    let prevTgt ← cur.withContext do instantiateMVars (← cur.getType)
+    let nextTgt ← gSimp.withContext do instantiateMVars (← gSimp.getType)
+    let grew := uNames.size > allUnfolds.size
+    allUnfolds := uNames; cur := gSimp
+    if !grew && prevTgt == nextTgt then break
+  let cs ← collectGoalConsts cur true
+  if cs.contains `Qed.Field.parse || cs.contains `Qed.Field.parse? then
+    allUnfolds := allUnfolds ++ (#[`Qed.Field.parse, `Qed.Field.parse?]).filter cs.contains
+    let some (gP, ctx) ← simpRoundWithUnfolds cur allUnfolds | return []
+    curCtx? := some ctx
+    if ← tryCloseAutoAtom gP then return []
+    cur := gP
+  let curCtx ← match curCtx? with
+    | some c => pure c
+    | none => mkDynamicSimpCtx allUnfolds (some ("codecField", codecAndFieldSimpNames)) { zetaDelta := false }
+  if ← closeLeafWithCtx curCtx cur then return []
+  let splitGs ← splitGoalsWith trySplitTarget (fun sg => do
+    let (sg1, _) ← splitAndHypsGoal sg
+    simpGoalAllHyps sg1 curCtx) 16 [cur]
+  filterUnsolvedM (fun sg => do
+    if ← closeLeafWithCtx curCtx sg then return true
+    tryRestoreMeta false id do
+      let uNames ← collectUserUnfolds sg allUnfolds allowUserUnfold
+      let (sgF, _) ← collectAndAssertFacts sg "_qedFact" factCfg
+      match ← simpRoundWithUnfolds sgF uNames with
+      | none => return true
+      | some (sg2, branchCtx) => closeLeafWithCtx branchCtx sg2) splitGs
+
+@[noinline] def closePropGoalTactic (g0 : MVarId) (extraUnfolds : Array Name := #[]) (allowUserUnfold : Bool := true) : TacticM (List MVarId) := do
+  let rem ← closePropGoalCore g0 extraUnfolds allowUserUnfold
+  if rem.isEmpty then return []
+  rem.filterM fun sg => return !(← tryGrindGoal sg)
+
+@[noinline] private def closePropGoalTerm (g0 : MVarId) (extraUnfolds : Array Name := #[]) (allowUserUnfold : Bool := true) : TermElabM Bool := do
+  let saved ← saveState
+  let rem ← closePropGoalCore g0 extraUnfolds allowUserUnfold
+  if rem.isEmpty then return true
+  for sg in rem do
+    let ok ← try
+      let left ← Tactic.run sg do
+        let g :: _ ← getGoals | return
+        if ← tryGrindGoal g then replaceMainGoal []
+      pure left.isEmpty
+    catch _ => pure false
+    unless ok do restoreState saved; return false
+  return true
+
+syntax (name := qedProveFieldTac) "qedProveField" (ident)? : tactic
+
+@[noinline, tactic qedProveFieldTac] def elabQedProveField : Tactic := fun stx => do
+  let extra ← if (stx.getArg 1).getNumArgs == 1 then
+      let validId : Ident := ⟨(stx.getArg 1).getArg 0⟩
+      try pure #[← resolveGlobalConstNoOverload validId] catch _ => pure #[]
+    else pure #[]
+  let g :: rest ← getGoals | return
+  let saved ← saveState
+  let rem ← closePropGoalTactic g extra (allowUserUnfold := true)
+  if rem.isEmpty then setGoals rest else restoreState saved
+
+@[noinline, term_elab Qed.Lang.qedAutoFieldStx] def elabQedAutoField : Term.TermElab := fun stx expectedType? => do
+  let valStx : Term := ⟨stx.getArg 1⟩
+  let some expTy0 := expectedType? | return ← Term.elabTerm valStx none
+  let expTy ← instantiateMVars expTy0
+  Term.tryPostponeIfMVar expTy
+  let expTy ← instantiateMVars expTy
+  if expTy.getAppFn.isMVar then return ← Term.elabTermEnsuringType valStx (some expTy)
+  let expWhnf ← whnf expTy
+  unless expWhnf.isAppOfArity `Qed.Field 2 do return ← Term.elabTermEnsuringType valStx (some expTy)
+  let saved ← saveState; let preMsgs := (← Core.getMessageLog).toList.length
+  let direct? ← try
+    let e ← Term.withoutErrToSorry <| Term.elabTermEnsuringType valStx (some expTy)
+    Term.synthesizeSyntheticMVarsNoPostponing
+    let e ← instantiateMVars e
+    pure (if (← Core.getMessageLog).toList.length == preMsgs && !e.hasMVar then some e else none)
+  catch _ => pure none
+  if let some direct := direct? then return direct
+  restoreState saved
+  let (innerTy, predFn) := (expWhnf.getAppArgs[0]!, expWhnf.getAppArgs[1]!)
+  let valExpr ← Term.elabTermEnsuringType valStx (some innerTy)
+  Term.synthesizeSyntheticMVarsNoPostponing
+  let valExpr ← instantiateMVars valExpr
+  let goalProp := (mkApp predFn valExpr).headBeta
+  let predHead := match predFn.getAppFn.constName? with | some c => #[c] | none => #[]
+  let mvar ← Meta.mkFreshExprMVar goalProp
+  let savedPf ← saveState; let savedLog ← Core.getMessageLog; Core.resetMessageLog
+  let ok ← try closePropGoalTerm mvar.mvarId! predHead true catch _ => pure false
+  let hasErr := (← Core.getMessageLog).hasErrors
+  Core.setMessageLog savedLog
+  if ok && !hasErr then
+    let prf ← instantiateMVars mvar
+    if !prf.hasMVar then
+      return ← mkAppOptM `Qed.Field.mk #[some innerTy, some predFn, some valExpr, some prf]
+  restoreState savedPf
+  let dispProp ← match predFn.getAppFn.constName? with
+    | some (.str _ "Valid") => pure ((← unfoldDefinition? goalProp).getD goalProp)
+    | _ => pure goalProp
+  let fieldNm := match expTy.getAppFn.constName? with | some c => c.toString | none => "Field"
+  throwErrorAt stx m!"Field constraint `{← Qed.Diag.ppQedExpr dispProp}` failed for `{← Qed.Diag.ppQedExpr valExpr}`.\n\n\
+    Hint: Guard this value with `if ...:`, refine the input with a `field`, or supply an explicit proof via `{fieldNm}.make(val, qedRaw%(by ...))`."
+
+private def isSimplePathTerm (stx : Syntax) (fuel : Nat := 32) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel + 1 =>
+      if stx.isIdent then true
+      else match stx.getKind with
+        | ``Lean.Parser.Term.proj => stx.getNumArgs ≥ 1 && isSimplePathTerm (stx.getArg 0) fuel
+        | ``Lean.Parser.Term.paren => stx.getNumArgs ≥ 2 && isSimplePathTerm (stx.getArg 1) fuel
+        | _ => false
+
+@[noinline, term_elab Qed.Lang.qedRecUpdStx] def elabQedRecUpd : Term.TermElab := fun stx expectedType? => do
+  let `(qedRecUpd($baseStx with [$[$fIds:ident],*][$[$fVals:term],*])) := stx | throwUnsupportedSyntax
+  let fallback : Term.TermElabM Expr := do
+    let updStx ← `({ $baseStx with $[$fIds:ident := $fVals:term],* })
+    Term.elabTerm updStx expectedType?
+  let structTy? : Option Expr ← do
+    if let some expTy0 := expectedType? then
+      let expTy ← instantiateMVars expTy0
+      if !expTy.getAppFn.isMVar then pure (some expTy) else pure none
+    else pure none
+  let structTy? ← match structTy? with
+    | some ty => pure (some ty)
+    | none =>
+        let saved ← saveState
+        let ty? ← try
+          let baseE ← Term.withoutErrToSorry <| Term.elabTerm baseStx none
+          let ty ← instantiateMVars (← Meta.inferType baseE)
+          pure (if ty.hasMVar then none else some ty)
+        catch _ => pure none
+        restoreState saved
+        pure ty?
+  let some structTy := structTy? | return ← fallback
+  let env ← getEnv
+  let structWhnf ← whnf structTy
+  let .const structNm _ := structWhnf.getAppFn | return ← fallback
+  unless isStructure env structNm && env.contains (structNm ++ `_inv) do return ← fallback
+  let allFields := getStructureFields env structNm
+  let updMap : Std.HashMap Name Term := (fIds.zip fVals).foldl (init := {}) fun m (fid, fv) => m.insert fid.getId.eraseMacroScopes fv
+  unless fIds.all fun fid => allFields.contains fid.getId.eraseMacroScopes do return ← fallback
+  let buildRec (baseRef : Term) : Term.TermElabM Term := do
+    let inits ← allFields.foldlM (init := (#[] : Array (TSyntax ``Lean.Parser.Term.structInstField))) fun acc fnm => do
+      if fnm == `_inv then
+        match updMap[fnm]? with
+        | some fv => return acc.push (← `(Lean.Parser.Term.structInstField| $(mkIdent fnm):ident := $fv))
+        | none => return acc
+      else
+        let fid := mkIdent fnm
+        let rhs ← match updMap[fnm]? with
+          | some fv => pure fv
+          | none => `(($baseRef).$fid:ident)
+        return acc.push (← `(Lean.Parser.Term.structInstField| $fid:ident := $rhs))
+    `({ $[$inits:structInstField],* })
+  let termStx ← if isSimplePathTerm baseStx.raw then buildRec baseStx else MonadQuotation.withFreshMacroScope do
+    let baseId := mkIdent `_qedBase
+    let recStx ← buildRec baseId
+    `(let $baseId:ident := $baseStx; $recStx)
+  Term.elabTermEnsuringType termStx (some structTy)
+
+@[noinline] private def elabQedArrOrDictAt (stx : Syntax) (arrStx idxStx : Term) (valStx? : Option Term) (expectedType? : Option Expr) : Term.TermElabM Expr := do
+  let arrExpr ← Term.elabTerm arrStx none; Term.synthesizeSyntheticMVarsNoPostponing
+  let arrExpr ← instantiateMVars arrExpr; let arrTy ← whnf (← inferType arrExpr)
+  let finish (res : Expr) : Term.TermElabM Expr := match expectedType? with | some exp => Term.ensureHasType exp res | none => pure res
+  if arrTy.isAppOfArity `Qed.Dict 2 then
+    let keyExpr ← Term.elabTermEnsuringType idxStx (some arrTy.getAppArgs[0]!)
+    match valStx? with
+    | none => return ← finish (← mkAppM `Qed.Dict.get #[arrExpr, keyExpr])
+    | some v =>
+        let valExpr ← Term.elabTermEnsuringType (← `(qedAutoField($v))) (some arrTy.getAppArgs[1]!)
+        return ← finish (← mkAppM `Qed.Dict.set #[arrExpr, keyExpr, valExpr])
+  unless arrTy.isAppOfArity ``Array 1 do
+    throwErrorAt arrStx m!"expected an array (`T[]`) or dictionary (`\{K: V}`) for {if valStx?.isSome then "indexed assignment" else "indexing"}, got `{← ppExpr arrTy}`"
+  let elemTy := arrTy.getAppArgs[0]!
+  let idxExpr ← Term.elabTermEnsuringType idxStx (some (mkConst ``Nat))
+  let valExpr? ← valStx?.mapM fun v => do Term.elabTermEnsuringType (← `(qedAutoField($v))) (some elemTy)
+  Term.synthesizeSyntheticMVarsNoPostponing
+  let (arrExpr, idxExpr, valExpr?) := (← instantiateMVars arrExpr, ← instantiateMVars idxExpr, ← valExpr?.mapM instantiateMVars)
+  let goalProp ← mkAppM ``LT.lt #[idxExpr, ← mkAppM ``Array.size #[arrExpr]]
+  let mvar ← Meta.mkFreshExprMVar goalProp
+  let savedPf ← saveState; let savedLog ← Core.getMessageLog; Core.resetMessageLog
+  let fastOk ← try
+    let left ← Tactic.run mvar.mvarId! do
+      evalTactic (← `(tactic| first | get_elem_tactic | (simp (config := { zetaDelta := true }) only [Array.size_set, Array.size_push, Array.size_mk, List.length_cons, List.length_nil] <;> omega)))
+    pure (left.isEmpty && !(← Core.getMessageLog).hasErrors)
+  catch _ => pure false
+  let ok ← if fastOk then pure true else do
+    restoreState savedPf; Core.resetMessageLog
+    let ok2 ← try closePropGoalTerm mvar.mvarId! #[``Array.size_set, ``Array.size_push] true catch _ => pure false
+    pure (ok2 && !(← Core.getMessageLog).hasErrors)
+  Core.setMessageLog savedLog
+  let prf ← if ok then
+      let p ← instantiateMVars mvar
+      if !p.hasMVar then pure p else do restoreState savedPf; throwErrorAt stx m!"Array index `{← Qed.Diag.ppQedExpr idxExpr}` could be out of bounds for `{← Qed.Diag.ppQedExpr arrExpr}`"
+    else
+      restoreState savedPf
+      let (pArr, pIdx) := (← Qed.Diag.ppQedExpr arrExpr, ← Qed.Diag.ppQedExpr idxExpr)
+      throwErrorAt stx m!"Array index `{pIdx}` could be out of bounds for `{pArr}`:\n  • must satisfy:  {pIdx} < {pArr}.size\n\nHint: Guard this access with `if {pIdx} < {pArr}.size:`."
+  match valExpr? with
+  | none => finish (← mkAppOptM ``Array.getInternal #[some elemTy, some arrExpr, some idxExpr, some prf])
+  | some v => finish (← mkAppOptM ``Array.set #[some elemTy, some arrExpr, some idxExpr, some v, some prf])
+
+@[noinline, term_elab Qed.Lang.qedGetAtStx] def elabQedGetAt : Term.TermElab := fun stx => elabQedArrOrDictAt stx ⟨stx.getArg 1⟩ ⟨stx.getArg 3⟩ none
+@[noinline, term_elab Qed.Lang.qedSetAtStx] def elabQedSetAt : Term.TermElab := fun stx => elabQedArrOrDictAt stx ⟨stx.getArg 1⟩ ⟨stx.getArg 3⟩ (some ⟨stx.getArg 5⟩)
+
+@[noinline] private def closeStaticInvSubgoal (unfolds : Array Name) (allowUserUnfold : Bool) (g : MVarId) : TermElabM Bool := do
   if ← tryCloseGroundKernel g (check := true) then return true
   if ← tryCloseBasic g then return true
   let (_, g1) ← g.intros
   if ← tryCloseGroundKernel g1 (check := true) then return true
   if ← tryCloseBasic g1 then return true
+  let saved ← saveState
   let ctx ← mkDynamicSimpCtx (staticInvNormNames ++ unfolds) none { zetaDelta := false } (withEqns := false)
-  match ← simpGoalOnly g1 ctx with
-  | none => return true
-  | some g2 =>
-      closeAllGoals (fun sg => do
-        if ← tryCloseGroundKernel sg (check := true) then return true
-        tryCloseBasic sg) (← splitGoalAnds g2)
+  let fastOk ← match ← simpGoalOnly g1 ctx with
+    | none => pure true
+    | some g2 =>
+        closeAllGoals (fun sg => do
+          if ← tryCloseGroundKernel sg (check := true) then return true
+          tryCloseBasic sg) (← splitGoalAnds g2)
+  if fastOk then return true
+  restoreState saved
+  if !allowUserUnfold then return false
+  closePropGoalTerm g1 unfolds true
 
 /-- Elaborate and verify a compile-time `invariant <name>: <qedExpr>,+` over static metadata or top-level propositions. -/
 @[noinline] def elabStaticMetaInv (scopeLabel : String) (fullDeclName : Name) (aliases : Array (String × Term))
     (unfolds : Array Name) (invId : Ident) (exprs : Array Syntax) (pf? : Option Term := none)
-    (doc? : Option (TSyntax ``Lean.Parser.Command.docComment) := none) (isPrivate : Bool := false) : Elab.Command.CommandElabM Unit := do
+    (doc? : Option (TSyntax ``Lean.Parser.Command.docComment) := none) (isPrivate : Bool := false)
+    (allowUserUnfold : Bool := false) : Elab.Command.CommandElabM Unit := do
   let lowered ← Qed.Lang.mapCmd exprs (lowerStaticInvExpr aliases)
   let combined ← Elab.liftMacroM <| Qed.mkConjBody lowered (ascribeProp := false)
   let invLeaf := invId.getId.eraseMacroScopes
@@ -776,12 +1065,21 @@ private def staticInvNormNames : Array Name := #[
   let res ← Elab.Command.liftTermElabM do
     let propExpr ← instantiateMVars (← Term.elabTermEnsuringType combined (some (mkSort Level.zero)))
     Term.synthesizeSyntheticMVarsNoPostponing
-    let propExpr ← instantiateMVars propExpr
+    let propExpr0 ← instantiateMVars propExpr
+    let propExpr ← if allowUserUnfold then do
+      let (dCtx, _) ← mkCachedSimpCtx "invPropValDsimp" #[``Qed.Lang.QedVal.val, ``id] { zetaDelta := false } #[] true
+      pure (← Meta.dsimp propExpr0 dCtx).1
+    else pure propExpr0
     let savedMsgs ← Core.getMessageLog; Core.resetMessageLog
     let mvar ← Meta.mkFreshExprSyntheticOpaqueMVar propExpr
     let ok ← try
-      let rem ← filterUnsolvedM (closeStaticInvSubgoal unfolds) (← splitGoalAnds mvar.mvarId!)
-      pure (rem.isEmpty && !(← Core.getMessageLog).hasErrors)
+      let mut allOk := true
+      for sg in (← splitGoalAnds mvar.mvarId!) do
+        if allOk then
+          unless ← closeStaticInvSubgoal unfolds allowUserUnfold sg do allOk := false
+      if !allOk then pure false
+      else if (← Core.getMessageLog).hasErrors then pure false
+      else pure !(← instantiateMVars mvar).hasMVar
     catch _ => pure false
     Core.setMessageLog savedMsgs
     if ok then return Except.ok (propExpr, ← instantiateMVars mvar)

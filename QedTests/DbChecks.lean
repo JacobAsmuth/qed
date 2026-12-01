@@ -28,7 +28,7 @@ server VaultApi:
   use db : VaultDb
   rpc listBooks() -> VaultDb.books[]!: return await db.books.orderBy("id").select()?
   rpc listMyNotes() -> VaultDb.notes[]!:
-    requires auth
+    requires auth(uid)
     return await db.notes.where(r => r.ownerId == uid).orderBy("-version").limit(50).select()?
   -- Keep one explicit legacy `ctx.userId != none` RPC to verify backwards compatibility.
   rpc getNote(noteId: Nat) -> VaultDb.notes?!:
@@ -37,26 +37,26 @@ server VaultApi:
     if let some(uid) = ctx.userId: return await db.notes.where(r => r.id == noteId).where(r => r.ownerId == uid).findOne()?
     return none
   rpc countMyNotes() -> Nat!:
-    requires auth
+    requires auth(uid)
     return await db.notes.where(r => r.ownerId == uid).count()?
   rpc createNote(noteId: Nat, body: String) -> VaultDb.notes!:
-    requires auth, 1 <= body.length <= 2000
+    requires auth(uid), 1 <= body.length <= 2000
     ensures result.id == noteId, result.body == body, 1 <= result.body.length <= 2000
     if not (1 <= uid.length <= 64): return fail(.invalidUser)
     return await db.notes.insert(id = noteId, ownerId = uid, body = body, version = 0, status = "draft")?
   rpc editNote(noteId: Nat, body: String) -> VaultDb.notes?!:
-    requires auth, 1 <= body.length <= 2000
+    requires auth(uid), 1 <= body.length <= 2000
     ensures result.id == noteId, result.body == body
     return await db.notes.where(r => r.id == noteId and r.ownerId == uid).updateOne(r => { body = body, version = r.version + 1 })?
   rpc publishNote(noteId: Nat) -> VaultDb.notes?!:
-    requires auth
+    requires auth(uid)
     ensures result.id == noteId, result.status == "published"
     return await db.notes
       .where(r => r.id == noteId and r.ownerId == uid)
       .where(r => r.status == "draft")
       .updateOne(r => { status = "published", version = r.version + 1 })?
   rpc deleteNote(noteId: Nat) -> Nat!:
-    requires auth
+    requires auth(uid)
     return await db.notes.where(r => r.id == noteId and r.ownerId == uid).delete()?
   rpc seedBook(bookId: String, title: String, stock: Nat) -> VaultDb.books!:
     requires auth, 1 <= bookId.length <= 64, 1 <= title.length <= 200, stock <= 10000
@@ -146,58 +146,58 @@ server ShopApi:
   state txOps : Nat = 0
   invariant txOpsNonNeg: txOps >= 0
   rpc searchItems(pfx: String, sub: String, pageOffset: Nat) -> ShopDb.items[]!:
-    requires auth
+    requires auth(uid)
     return await db.items
       .where(r => r.ownerId == uid and r.title.startsWith(pfx) and r.title.contains(sub))
       .orderBy("-price").limit(20).offset(pageOffset)
       .select()?
   rpc filterByIds(ids: String[]) -> ShopDb.items[]!:
-    requires auth
+    requires auth(uid)
     return await db.items.where(r => r.ownerId == uid and ids.contains(r.id)).orderBy("id").limit(50).offset(0).select()?
   rpc totalInventoryValue() -> Nat!:
-    requires auth
+    requires auth(uid)
     return await db.items.where(r => r.ownerId == uid).sum("price")?
   rpc cheapestPrice() -> Nat?!:
-    requires auth
+    requires auth(uid)
     return await db.items.where(r => r.ownerId == uid).min("price")?
   rpc highestPrice() -> Nat?!:
-    requires auth
+    requires auth(uid)
     return await db.items.where(r => r.ownerId == uid).max("price")?
   rpc itemsWithAuthors() -> (ShopDb.items, ShopDb.authors)[]!:
-    requires auth
+    requires auth(uid)
     return await db.items.where(r => r.ownerId == uid).join(authors).orderBy("-price").limit(25).offset(0).select()?
   rpc topItemWithAuthor() -> (ShopDb.items, ShopDb.authors)?!:
-    requires auth
+    requires auth(uid)
     return await db.items.where(r => r.ownerId == uid).join(authors).orderBy("-price").findOne()?
   rpc countItemsByAuthor() -> (String, Nat)[]!:
-    requires auth
+    requires auth(uid)
     return await db.items.where(r => r.ownerId == uid).groupBy("authorId").orderBy("-count").limit(10).count()?
   rpc sumPriceByAuthor() -> (String, Nat)[]!:
-    requires auth
+    requires auth(uid)
     return await db.items.where(r => r.ownerId == uid).groupBy("authorId").orderBy("-sum").sum("price")?
   rpc minPriceByAuthor() -> (String, Nat)[]!:
-    requires auth
+    requires auth(uid)
     return await db.items.where(r => r.ownerId == uid).groupBy("authorId").orderBy("authorId").min("price")?
   rpc maxPriceByAuthor() -> (String, Nat)[]!:
-    requires auth
+    requires auth(uid)
     return await db.items.where(r => r.ownerId == uid).groupBy("authorId").orderBy("authorId").max("price")?
   rpc countByOwnerAndAuthor() -> (String, String, Nat)[]!:
-    requires auth
+    requires auth(uid)
     return await db.items.where(r => r.ownerId == uid).groupBy(["ownerId", "authorId"]).orderBy("authorId").count()?
   rpc logsWithProfiles() -> (ShopDb.secretLogs, ShopDb.privateProfiles)[]!:
-    requires auth
+    requires auth(uid)
     return await db.secretLogs.where(r => r.ownerId == uid).join(privateProfiles, p => p.ownerId == uid).select()?
   rpc addItem(iid: String, aid: String, title: String, price: Nat) -> ShopDb.items!:
-    requires auth, 1 <= iid.length <= 64, 1 <= aid.length <= 64, 1 <= title.length <= 200, price <= 100000
+    requires auth(uid), 1 <= iid.length <= 64, 1 <= aid.length <= 64, 1 <= title.length <= 200, price <= 100000
     if not (1 <= uid.length <= 64): return fail(.badUser)
     return await db.items.insert(id = iid, authorId = aid, ownerId = uid, title = title, price = price)?
   rpc createAuthorAndItem(aid: String, aname: String, iid: String, title: String, price: Nat) -> ShopDb.items!:
-    requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120, 1 <= iid.length <= 64, 1 <= title.length <= 200, price <= 100000
+    requires auth(uid), 1 <= aid.length <= 64, 1 <= aname.length <= 120, 1 <= iid.length <= 64, 1 <= title.length <= 200, price <= 100000
     ensures result.id == iid, result.price == price
     if not (1 <= uid.length <= 64): return fail(.badUser)
     db.transaction: let _a = await db.authors.insert(id = aid, name = aname)?; let created = await db.items.insert(id = iid, authorId = aid, ownerId = uid, title = title, price = price)?; atomic: txOps += 1; return created
   rpc createPairDotSyntax(aid: String, aname: String, iid: String, title: String, price: Nat) -> ShopDb.items!:
-    requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120, 1 <= iid.length <= 64, 1 <= title.length <= 200, price <= 100000
+    requires auth(uid), 1 <= aid.length <= 64, 1 <= aname.length <= 120, 1 <= iid.length <= 64, 1 <= title.length <= 200, price <= 100000
     ensures result.id == iid
     if not (1 <= uid.length <= 64): return fail(.badUser)
     db.transaction:
@@ -222,7 +222,7 @@ bad_db "Database read policy `ShopDb.items.read` failed in `leakSum → ShopDb.i
 bad_db_auth "Database read policy `ShopDb.privateProfiles.read` (joined table) failed in `leakProfileJoin → ShopDb.secretLogs.select`:\n  • must prove: some ownerId = ctx.userId" ShopDb leakProfileJoin() -> (ShopDb.secretLogs, ShopDb.privateProfiles)[]! : return await db.secretLogs.where(r => r.ownerId == uid).join(privateProfiles).select()?
 bad_db_auth "Database insert policy `ShopDb.items.insert` failed in `badTxInsert → ShopDb.items.insert`:\n  • must prove: some \"victim\" = ctx.userId" ShopDb badTxInsert(aid: String, iid: String) -> ShopDb.items! || 1 <= aid.length <= 64, 1 <= iid.length <= 64 : db.transaction: return await db.items.insert(id = iid, authorId = aid, ownerId = "victim", title = "oops", price = 10)?
 
-/-! ## Verified Bidirectional Mappings & `Field`/`Ensured` DB Fact Harvesting -/
+/-! ## Verified Pure Codecs (`field` + `fn` + `invariant`) & `Field`/`Ensured` DB Fact Harvesting -/
 schema SecretNoteInput:
   body : String where 1 <= body.utf8ByteSize <= 200
 schema PlainNoteInput:
@@ -236,94 +236,124 @@ database CipherDb:
     ciphertext : String           where 40 <= ciphertext.length <= 304
     policy read, write requires some(row.ownerId) == ctx.userId
 
-mapping Base64BoundsMap:
-  from bs : Bytes  where 29 <= bs.size <= 228
-  to   s  : String where 40 <= s.length <= 304
-  encode(bs): return Qed.Base64.encode(bs)
-  decode(s):  return Qed.Base64.decode(s)?
+field SealedBytes  : Bytes  where bs => 29 <= bs.size <= 228
+field SealedCipher : String where s  => 40 <= s.length <= 304
+field WiderCipher  : String where s  => 40 <= s.length <= 368
+field SmallCipher  : String where s  => 40 <= s.length <= 100
 
-def sealPrefixBytes : Mapping (fun _ : SecretNoteInput => True) (fun bs : ByteArray => 29 ≤ bs.size ∧ bs.size ≤ 228) where
-  toTarget input := ByteArray.mk (Array.replicate 28 0 ++ input.body.val.toUTF8.data)
-  toSource ct := do
-    if ct.size < 28 then .error "short"
-    let pt := ByteArray.mk (ct.data.extract 28 ct.data.size)
-    let s ← match String.fromUTF8? pt with | some s => .ok s | none => .error "utf8"
-    if h : 1 ≤ s.utf8ByteSize ∧ s.utf8ByteSize ≤ 200 then .ok { body := ⟨s, h⟩ } else .error "bounds"
-  encode_ok input _ := by
-    have hpt : 1 ≤ input.body.val.utf8ByteSize ∧ input.body.val.utf8ByteSize ≤ 200 := input.body.ok; have hsz := Qed.toUTF8_size input.body.val
-    show 29 ≤ (Array.replicate 28 (0 : UInt8) ++ input.body.val.toUTF8.data).size ∧ (Array.replicate 28 (0 : UInt8) ++ input.body.val.toUTF8.data).size ≤ 228
-    rw [Array.size_append, Array.size_replicate]; simp only [ByteArray.size] at hsz; omega
-  decode_ok _ _ _ := trivial
-  roundtrip input _ := by
-    have hlt : ¬ (Array.replicate 28 (0 : UInt8) ++ input.body.val.toUTF8.data).size < 28 := by rw [Array.size_append, Array.size_replicate]; omega
+fn encodeBase64Bounds(bs: SealedBytes) -> SealedCipher:
+  return Qed.Base64.encode(bs)
+
+fn decodeBase64Bounds(s: String) -> Except String SealedBytes:
+  example roundtrip(bs: SealedBytes): decodeBase64Bounds(encodeBase64Bounds(bs)) == .ok(bs)
+  return SealedBytes.parse(Qed.Base64.decode(s)?)
+
+invariant base64BoundsRoundtrip:
+  all bs : SealedBytes: decodeBase64Bounds(encodeBase64Bounds(bs)) == .ok(bs)
+
+fn sealPrefixBytes(input: SecretNoteInput) -> SealedBytes:
+  return SealedBytes.make(ByteArray.mk(Array.replicate(28, 0) ++ input.body.toUTF8.data), qedRaw%(by
     have hpt : 1 ≤ input.body.val.utf8ByteSize ∧ input.body.val.utf8ByteSize ≤ 200 := input.body.ok
-    have hExt : ByteArray.mk ((Array.replicate 28 (0 : UInt8) ++ input.body.val.toUTF8.data).extract 28 (Array.replicate 28 (0 : UInt8) ++ input.body.val.toUTF8.data).size) = input.body.val.toUTF8 := by
+    have hsz := Qed.toUTF8_size input.body.val
+    show 29 ≤ (Array.replicate 28 (0 : UInt8) ++ input.body.val.toUTF8.data).size ∧ (Array.replicate 28 (0 : UInt8) ++ input.body.val.toUTF8.data).size ≤ 228
+    rw [Array.size_append, Array.size_replicate]; simp only [ByteArray.size] at hsz; omega))
+
+fn unsealPrefixBytes(ct: ByteArray) -> Except String SecretNoteInput:
+  if ct.size < 28: return .error("short")
+  let pt = ByteArray.mk(ct.data.extract(28, ct.data.size))
+  let s = String.fromUTF8?(pt)?
+  let body = SecretNoteInput.parse({ body = s })?
+  return .ok(body)
+
+fn encodeSealedNote(input: SecretNoteInput) -> SealedCipher:
+  return encodeBase64Bounds(sealPrefixBytes(input))
+
+fn decodeSealedNote(ct: String) -> Except String SecretNoteInput:
+  let raw = decodeBase64Bounds(ct)?
+  return unsealPrefixBytes(raw)
+
+fn encodeWiderCipher(input: SecretNoteInput) -> WiderCipher:
+  return encodeSealedNote(input).val
+
+invariant sealedNoteRoundtrip:
+  all input : SecretNoteInput: decodeSealedNote(encodeSealedNote(input)) == .ok(input)
+  prove:
+    intro input
+    simp only [decodeSealedNote, encodeSealedNote, base64BoundsRoundtrip, Qed.Lang.qedUnwrapExc_ok,
+      unsealPrefixBytes, sealPrefixBytes, Qed.Field.toUTF8]
+    have hlt : ¬ (Array.replicate 28 (0 : UInt8) ++ input.body.val.toUTF8.data).size < 28 := by
+      rw [Array.size_append, Array.size_replicate]; omega
+    have hExt : ByteArray.mk ((Array.replicate 28 (0 : UInt8) ++ input.body.val.toUTF8.data).extract 28
+        (Array.replicate 28 (0 : UInt8) ++ input.body.val.toUTF8.data).size) = input.body.val.toUTF8 := by
       cases input.body.val.toUTF8 with | mk data =>
       congr 1; apply Array.ext
       · simp [Array.size_append, Array.size_replicate]
       · intro i _ _; rw [Array.getElem_extract, Array.getElem_append_right]
         · simp [Array.size_replicate]
         · rw [Array.size_replicate]; omega
-    simp only [ByteArray.size, hlt, ↓reduceIte, bind, Except.bind, hExt, Qed.fromUTF8?_toUTF8, dite_eq_left hpt]
-
-def sealedNoteMap := Base64BoundsMap.mapping.comp sealPrefixBytes
-example (input : SecretNoteInput) :
-    sealedNoteMap.decode (sealedNoteMap.encode input).val = .ok ⟨input, trivial⟩ ∧
-    (Base64BoundsMap.mapping.encodeField (sealPrefixBytes.encode input)).val = (sealedNoteMap.encode input).val :=
-  ⟨sealedNoteMap.decode_encode input trivial, rfl⟩
-def widerCipherMap : Mapping (fun _ : SecretNoteInput => True) (fun s : String => 40 ≤ s.length ∧ s.length ≤ 368) :=
-  { toTarget := sealedNoteMap.toTarget, toSource := sealedNoteMap.toSource
-    encode_ok := fun d hd => have h := sealedNoteMap.encode_ok d hd; by omega
-    decode_ok := sealedNoteMap.decode_ok, roundtrip := sealedNoteMap.roundtrip }
+    simp only [ByteArray.size, Qed.Lang.QedVal.val_id, hlt, hExt, Qed.fromUTF8?_toUTF8,
+      Qed.Lang.qedUnwrapExc_some, SecretNoteInput.parse, Qed.Codec.run_refine_text]
+    cases input; rfl
 
 server CipherApi:
   use db : CipherDb
   use vdb : VaultDb
   rpc saveSealed(noteId: Nat, input: SecretNoteInput) -> CipherDb.sealedNotes!:
-    requires auth
+    requires auth(uid)
     if not (1 <= uid.length <= 64): return fail(.invalidUser)
-    return await db.sealedNotes.insert(id = noteId, ownerId = uid, ciphertext = sealedNoteMap.encode(input))?
+    return await db.sealedNotes.insert(id = noteId, ownerId = uid, ciphertext = encodeSealedNote(input))?
   rpc editSealed(noteId: Nat, input: SecretNoteInput) -> CipherDb.sealedNotes?!:
-    requires auth
-    return await db.sealedNotes.where(r => r.id == noteId and r.ownerId == uid).updateOne(r => { ciphertext = sealedNoteMap.encode(input) })?
+    requires auth(uid)
+    return await db.sealedNotes.where(r => r.id == noteId and r.ownerId == uid).updateOne(r => { ciphertext = encodeSealedNote(input) })?
   rpc savePlainFromSchema(noteId: Nat, input: PlainNoteInput) -> VaultDb.notes!:
-    requires auth
+    requires auth(uid)
     if not (1 <= uid.length <= 64): return fail(.invalidUser)
     return await vdb.notes.insert(id = noteId, ownerId = uid, body = input.body, version = 0, status = "draft")?
 
-bad_db_auth "Database table constraint `CipherDb.sealedNotes.RowInv` failed in `driftInsert → CipherDb.sealedNotes.insert`" CipherDb driftInsert(noteId: Nat, input: SecretNoteInput) -> CipherDb.sealedNotes! : if not (1 <= uid.length <= 64): return fail(.invalidUser) || return await db.sealedNotes.insert(id = noteId, ownerId = uid, ciphertext = widerCipherMap.encode(input))?
+bad_db_auth "Database table constraint `CipherDb.sealedNotes.RowInv` failed in `driftInsert → CipherDb.sealedNotes.insert`" CipherDb driftInsert(noteId: Nat, input: SecretNoteInput) -> CipherDb.sealedNotes! : if not (1 <= uid.length <= 64): return fail(.invalidUser) || return await db.sealedNotes.insert(id = noteId, ownerId = uid, ciphertext = encodeWiderCipher(input))?
 
-/-! ## Surface `mapping` DSL, Built-in `encrypted(...)` DB Columns & `{field}` View Rendering -/
-mapping DollarsToCentsMap:
-  from dollars : Nat where dollars <= 10000
-  to   cents   : Nat where cents <= 1000000
-  encode(d): return d * 100
-  decode(c):
-    if c % 100 == 0: return c / 100
-    fail("must be whole dollars")
+/-! ## Pure `field`/`fn` Codecs, Built-in `encrypted(...)` DB Columns & `{field}` View Rendering -/
+field BoundedDollars : Nat where dollars => dollars <= 10000
+field BoundedCents   : Nat where cents   => cents <= 1000000
+
+fn dollarsToCents(d: BoundedDollars) -> BoundedCents:
+  return d * 100
+
+fn centsToDollars(c: Nat) -> Except String BoundedDollars:
+  example roundtrip(d: BoundedDollars): centsToDollars(dollarsToCents(d)) == .ok(d)
+  if c % 100 == 0: return BoundedDollars.parse(c / 100)
+  return .error("must be whole dollars")
+
+invariant dollarsCentsRoundtrip:
+  all d : BoundedDollars: centsToDollars(dollarsToCents(d)) == .ok(d)
 
 structure TestAeadSpec where
-  sealBytes   : ByteArray → ByteArray
+  sealBytes   : (pt : ByteArray) → Ensured ByteArray (fun ct => ct.size = pt.size + 28)
   unsealBytes : ByteArray → Except String ByteArray
-  seal_size   : ∀ pt, (sealBytes pt).size = pt.size + 28
-  roundtrip   : ∀ pt, unsealBytes (sealBytes pt) = .ok pt
+  roundtrip   : ∀ pt, unsealBytes (sealBytes pt).val = .ok pt
 
-mapping NoteCipherMap(cipher: TestAeadSpec):
-  from SecretNoteInput
-  to   ct : String where 40 <= ct.length <= 304
-  using [cipher.seal_size, cipher.roundtrip]
-  encode(input): return Qed.Base64.encode(cipher.sealBytes(input.body.toUTF8))
-  decode(ct):
-    let raw = Qed.Base64.decode(ct)?
-    let pt  = cipher.unsealBytes(raw)?
-    return SecretNoteInput.parse({ body = String.fromUTF8?(pt)? })?
+fn sealNoteWith(cipher: TestAeadSpec, input: SecretNoteInput) -> SealedCipher:
+  return Qed.Base64.encode(cipher.sealBytes(input.body.toUTF8))
 
-expect_err "Mapping `DriftMap` failed target constraint `40 <= s.length <= 100`" in
-mapping DriftMap:
-  from bs : Bytes  where 29 <= bs.size <= 228
-  to   s  : String where 40 <= s.length <= 100
-  encode(bs): return Qed.Base64.encode(bs)
-  decode(s):  return Qed.Base64.decode(s)?
+fn unsealNoteWith(cipher: TestAeadSpec, ct: String) -> Except String SecretNoteInput:
+  let raw = Qed.Base64.decode(ct)?
+  let pt  = cipher.unsealBytes(raw)?
+  return .ok(SecretNoteInput.parse({ body = String.fromUTF8?(pt)? })?)
+
+invariant noteCipherRoundtrip:
+  all cipher : TestAeadSpec, input : SecretNoteInput:
+    unsealNoteWith(cipher, sealNoteWith(cipher, input)) == .ok(input)
+  prove:
+    intro cipher input
+    simp only [unsealNoteWith, sealNoteWith, Qed.Base64.decode_encode, Qed.Lang.qedUnwrapExc_ok,
+      cipher.roundtrip, Qed.Field.toUTF8, Qed.fromUTF8?_toUTF8, Qed.Lang.qedUnwrapExc_some,
+      SecretNoteInput.parse, Qed.Codec.run_refine_text]
+    cases input; rfl
+
+set_option linter.unusedVariables false in
+expect_err "Field constraint `40 <= (Base64.encode bs).length and (Base64.encode bs).length <= 100` failed" in
+fn driftBase64Encode(bs: SealedBytes) -> SmallCipher:
+  return Qed.Base64.encode(bs)
 
 database EncVaultDb:
   url secret("QED_TEST_ENC_VAULT_URL")
@@ -331,34 +361,34 @@ database EncVaultDb:
   table entries:
     id      : Nat    primary_key
     ownerId : String immutable where 1 <= ownerId.length <= 64
-    body    : encrypted(String, key = secret("QED_TEST_ENC_KEY") ?? "qed-test-enc-key") where 1 <= body.utf8ByteSize <= 200
-    note    : encrypted(String, key = secret("QED_TEST_ENC_KEY") ?? "qed-test-enc-key") where 1 <= note.length <= 200
-    raw     : encrypted(Bytes,  key = secret("QED_TEST_ENC_KEY") ?? "qed-test-enc-key")?
+    body    : encrypted(String, key = env("QED_TEST_ENC_KEY", "qed-test-enc-key")) where 1 <= body.utf8ByteSize <= 200
+    note    : encrypted(String, key = env("QED_TEST_ENC_KEY", "qed-test-enc-key")) where 1 <= note.length <= 200
+    raw     : encrypted(Bytes,  key = env("QED_TEST_ENC_KEY", "qed-test-enc-key"))?
     policy read, write requires some(row.ownerId) == ctx.userId
 
 server EncVaultApi:
   use db : EncVaultDb
   rpc save(noteId: Nat, input: SecretNoteInput, rawOpt: Bytes?) -> EncVaultDb.entries!:
-    requires auth
+    requires auth(uid)
     ensures result.id == noteId
     if not (1 <= uid.length <= 64): return fail(.invalidUser)
     return await db.entries.insert(id = noteId, ownerId = uid, body = input.body, note = "ok", raw = rawOpt)?
   rpc edit(noteId: Nat, input: SecretNoteInput) -> EncVaultDb.entries?!:
-    requires auth
+    requires auth(uid)
     ensures result.id == noteId
     return await db.entries.where(r => r.id == noteId and r.ownerId == uid).updateOne(r => { body = input.body })?
   rpc scaleId(noteId: Nat) -> EncVaultDb.entries?!:
-    requires auth
+    requires auth(uid)
     return await db.entries.where(r => r.id == noteId and r.ownerId == uid).updateOne({ note = "scaled", })?
   rpc get(noteId: Nat) -> EncVaultDb.entries?!:
-    requires auth
+    requires auth(uid)
     ensures result.id == noteId
     return await db.entries.where(r => r.id == noteId and r.ownerId == uid).findOne()?
   rpc list() -> EncVaultDb.entries[]!:
-    requires auth
+    requires auth(uid)
     return await db.entries.where(r => r.ownerId == uid).orderBy("id").select()?
   rpc listFiltered(exactId: Nat?, minId: Nat?) -> EncVaultDb.entries[]!:
-    requires auth
+    requires auth(uid)
     return await db.entries.where(r => r.ownerId == uid and (if let some(id) = exactId: r.id == id elif let some(lo) = minId: r.id >= lo else: true)).orderBy("id").select()?
 
 component FieldRenderCheck:
@@ -428,14 +458,14 @@ database RoadmapDb:
 server RoadmapApi:
   use db : RoadmapDb
   rpc createAndUpsert(orgId: String, projId: String, stg: DeployStage) -> RoadmapDb.projects!:
-    requires auth, 1 <= orgId.length <= 64, 1 <= projId.length <= 64, stg == .queued
+    requires auth(uid), 1 <= orgId.length <= 64, 1 <= projId.length <= 64, stg == .queued
     let _o = await db.orgs.upsert(on = "id", id = orgId, name = "Acme")?
     return await db.projects.where(r => r.ownerId == uid and r.stage == .queued).upsert(on = ["id"], id = projId, orgId = orgId, ownerId = uid, stage = .queued, note = some("ok"))?
   rpc listLive() -> RoadmapDb.projects[]!:
-    requires auth
+    requires auth(uid)
     return await db.projects.where(r => r.ownerId == uid and r.stage == .live).select()?
   rpc advanceToBuilding(projId: String) -> RoadmapDb.projects?!:
-    requires auth
+    requires auth(uid)
     return await db.projects.where(r => r.id == projId and r.ownerId == uid and r.stage == .queued).updateOne({ stage = .building })?
   rpc registerService(rawSlug: String, rawPort: Nat) -> RoadmapDb.services!:
     let s = ServiceSlug.parse(rawSlug)?
@@ -457,22 +487,22 @@ server RoadmapApi:
       let _ = await db.orgs.insert(id = orgId, name = name)?
       return fail(.aborted)
   rpc insertProject(projId: String, orgId: String) -> RoadmapDb.projects!:
-    requires auth, 1 <= projId.length <= 64, 1 <= orgId.length <= 64, 1 <= uid.length <= 128
+    requires auth(uid), 1 <= projId.length <= 64, 1 <= orgId.length <= 64, 1 <= uid.length <= 128
     return await db.projects.insert(id = projId, orgId = orgId, ownerId = uid, stage = .queued, note = none)?
   rpc getProject(projId: String) -> RoadmapDb.projects?!:
-    requires auth
+    requires auth(uid)
     return await db.projects.where(r => r.id == projId and r.ownerId == uid).findOne()?
   rpc upsertBuilding(projId: String, orgId: String, note: String?) -> RoadmapDb.projects!:
-    requires auth, 1 <= projId.length <= 64, 1 <= orgId.length <= 64, 1 <= uid.length <= 128
+    requires auth(uid), 1 <= projId.length <= 64, 1 <= orgId.length <= 64, 1 <= uid.length <= 128
     return await db.projects.where(r => r.ownerId == uid and r.stage == .queued).upsert(on = ["id"], id = projId, orgId = orgId, ownerId = uid, stage = .building, note = note)?
   rpc promoteToLive(projId: String) -> RoadmapDb.projects?!:
-    requires auth
+    requires auth(uid)
     return await db.projects.where(r => r.id == projId and r.ownerId == uid and r.stage == .building).updateOne({ stage = .live })?
   rpc countLive() -> Nat!:
-    requires auth
+    requires auth(uid)
     return await db.projects.where(r => r.ownerId == uid and r.stage == .live).count()?
   rpc deleteProject(projId: String) -> Nat!:
-    requires auth
+    requires auth(uid)
     return await db.projects.where(r => r.id == projId and r.ownerId == uid).delete()?
   rpc insertScaling(id: String, minI: Nat, maxI: Nat) -> RoadmapDb.scaling!:
     requires 1 <= id.length <= 64, minI <= maxI
@@ -486,10 +516,10 @@ server RoadmapApi:
     if some(clean) != ctx.userId: return fail(.forbidden)
     return await db.projects.where(r => r.ownerId == clean).select()?
   fn allocSlot(rawId: String, rawLabel: String, rawTag: String, rawCode: String) -> RoadmapDb.slots!:
-    requires auth, 1 <= uid.length <= 64, 1 <= rawId.length, 1 <= rawLabel.length, rawCode.length <= 32
+    requires auth(uid), 1 <= uid.length <= 64, 1 <= rawId.length, 1 <= rawLabel.length, rawCode.length <= 32
     return await db.slots.insert(id = Qed.Str.truncate(rawId, 64), ownerId = uid, label = Qed.Str.truncate(rawLabel, 64), tag = Qed.Str.take(rawTag, 16), code = Qed.Str.toLower(Qed.Str.trim(rawCode)))?
   fn relabelSlot(slotId: String, rawLabel: String, rawTag: String) -> RoadmapDb.slots?!:
-    requires auth, 1 <= rawLabel.length
+    requires auth(uid), 1 <= rawLabel.length
     return await db.slots.where(r => r.id == slotId and r.ownerId == uid).updateOne({ label = Qed.Str.truncate(rawLabel, 64), tag = Qed.Str.take(rawTag, 16) })?
 
 bad_db "Database table constraint `RoadmapDb.scaling.RowInv` failed in `badFreeWarm → RoadmapDb.scaling.insert`" RoadmapDb :
@@ -517,25 +547,25 @@ database RotatingVaultDb:
 server RotatingVaultApi:
   use db : RotatingVaultDb
   rpc save(id: Nat, label: String, secret: String) -> RotatingVaultDb.entries!:
-    requires auth, 1 <= uid.length <= 128, 1 <= label.length <= 120, 1 <= secret.length <= 512
+    requires auth(uid), 1 <= uid.length <= 128, 1 <= label.length <= 120, 1 <= secret.length <= 512
     return await db.entries.insert(id = id, ownerId = uid, label = label, secret = secret)?
   rpc get(id: Nat) -> RotatingVaultDb.entries?!:
-    requires auth
+    requires auth(uid)
     return await db.entries.where(r => r.id == id and r.ownerId == uid).findOne()?
   rpc rotateValue(id: Nat, secret: String) -> RotatingVaultDb.entries?!:
-    requires auth, 1 <= secret.length <= 512
+    requires auth(uid), 1 <= secret.length <= 512
     return await db.entries.where(r => r.id == id and r.ownerId == uid).updateOne({ secret = secret })?
   rpc listMeta() -> RotatingVaultDb.entries.Meta[]!:
-    requires auth
+    requires auth(uid)
     return await db.entries.where(r => r.ownerId == uid).orderBy("id").selectMeta()?
   rpc getMeta(id: Nat) -> RotatingVaultDb.entries.Meta?!:
-    requires auth
+    requires auth(uid)
     return await db.entries.where(r => r.id == id and r.ownerId == uid).findOneMeta()?
   rpc listLabels() -> (Nat, String)[]!:
-    requires auth
+    requires auth(uid)
     return await db.entries.where(r => r.ownerId == uid).orderBy("id").columns(["id", "label"]).select()?
   rpc getLabel(id: Nat) -> String?!:
-    requires auth
+    requires auth(uid)
     return await db.entries.where(r => r.id == id and r.ownerId == uid).columns("label").findOne()?
 bad_db_auth "read policy `RotatingVaultDb.entries.read`" RotatingVaultDb leakMeta() -> RotatingVaultDb.entries.Meta[]! : return await db.entries.selectMeta()?
 bad_db_auth "unknown column `nope` on table `entries`" RotatingVaultDb badProjCol() -> String[]! : return await db.entries.where(r => r.ownerId == uid).columns(["nope"]).select()?
@@ -602,7 +632,7 @@ database MultiTenantDb:
     id      : String primary_key immutable where 1 <= id.length <= 64
     appId   : String immutable references apps(id) on_delete cascade
     ownerId : String immutable where 1 <= ownerId.length <= 128
-    secret  : encrypted(String, key = secret("MT_SECRET_KEY") ?? "mt-dev-secret-key-32") where 1 <= secret.length <= 200
+    secret  : encrypted(String, key = env("MT_SECRET_KEY", "mt-dev-secret-key-32")) where 1 <= secret.length <= 200
     policy read, insert, update, delete requires
       some(row.ownerId) == ctx.userId or
       (any m in app_members: m.appId == row.appId and some(m.userId) == ctx.userId and m.status == "accepted" and m.role in ["owner", "admin"])
@@ -610,7 +640,7 @@ database MultiTenantDb:
 server MultiTenantApi:
   use db : MultiTenantDb
   rpc createApp(id: String, name: String, orgId: String?) -> MultiTenantDb.apps!:
-    requires auth, 1 <= id.length <= 64, 1 <= name.length <= 120, 1 <= uid.length <= 128
+    requires auth(uid), 1 <= id.length <= 64, 1 <= name.length <= 120, 1 <= uid.length <= 128
     return await db.apps.insert(id = id, ownerId = uid, orgId = orgId, name = name)?
   rpc addMember(id: String, appId: String, userId: String, role: String, status: String) -> MultiTenantDb.app_members!:
     requires auth, 1 <= id.length <= 64, 1 <= userId.length <= 128, 1 <= role.length <= 32, 1 <= status.length <= 32
@@ -619,7 +649,7 @@ server MultiTenantApi:
     requires auth, 1 <= id.length <= 64, 1 <= orgId.length <= 64, 1 <= userId.length <= 128
     return await db.org_members.insert(id = id, orgId = orgId, userId = userId)?
   rpc listOwnedApps() -> MultiTenantDb.apps[]!:
-    requires auth
+    requires auth(uid)
     return await db.apps.where(r => r.ownerId == uid).orderBy("id").select()?
   rpc listAccessibleApps() -> MultiTenantDb.apps[]!:
     requires auth
@@ -643,7 +673,7 @@ server MultiTenantApi:
       .where(r => r.id == appId and (any m in app_members: m.appId == r.id and some(m.userId) == ctx.userId and m.status == "accepted" and m.role == "admin"))
       .updateOne(r => { name = newName })?
   rpc deployAsOwner(depId: String, appId: String, label: String) -> MultiTenantDb.deployments!:
-    requires auth, 1 <= depId.length <= 64, 1 <= label.length <= 120, 1 <= uid.length <= 128
+    requires auth(uid), 1 <= depId.length <= 64, 1 <= label.length <= 120, 1 <= uid.length <= 128
     return await db.deployments.insert(id = depId, appId = appId, ownerId = uid, label = label, active = true)?
   rpc deployAsAdmin(depId: String, appId: String, appOwnerId: String, label: String) -> MultiTenantDb.deployments!:
     requires auth, 1 <= depId.length <= 64, 1 <= appOwnerId.length <= 128, 1 <= label.length <= 120
@@ -831,25 +861,25 @@ server stateless TxLeaseSrv:
     requires some(uid) == ctx.userId
     return await tx.leases.where(r => r.id == leaseId and r.ownerId == uid and r.status == "open" and r.retries < 10).updateOne(r => { status = "claimed", retries = r.retries + 1 })?
   rpc claimMyLease(leaseId: String) -> TxLeaseDb.leases?!:
-    requires auth
+    requires auth(uid)
     db.transaction as tx:
       return await claimInsideTx(tx, leaseId, uid)?
   rpc bulkClaimMyOpen(onlyId: String?) -> TxLeaseDb.leases[]!:
-    requires auth
+    requires auth(uid)
     return await db.leases
       .where(r => if let some(lid) = onlyId: r.id == lid and r.ownerId == uid and r.status == "open" and r.retries < 10 else: r.ownerId == uid and r.status == "open" and r.retries < 10)
       .update(r => { status = "claimed", retries = r.retries + 1 })?
   read_only rpc listMyLeases(onlyOpen: Bool, filterId: String?) -> TxLeaseDb.leases[]!:
-    requires auth
+    requires auth(uid)
     return await db.leases.where(r => if onlyOpen: (r.id == filterId.getD("") if filterId != none else true) and r.ownerId == uid and r.status == "open" else: r.ownerId == uid).select()?
   read_only fn countMyLeases(onlyOpen: Bool) -> Nat!:
-    requires auth
+    requires auth(uid)
     return await db.leases.where(r => r.ownerId == uid and (r.status == "open" if onlyOpen else true)).count()?
   read_only fn countLeasesByStatus() -> (String, Nat)[]!:
-    requires auth
+    requires auth(uid)
     return await db.leases.where(r => r.ownerId == uid).groupBy("status").orderBy("-count").count()?
   read_only fn maxRetriesByStatus() -> (String, Nat)[]!:
-    requires auth
+    requires auth(uid)
     return await db.leases.where(r => r.ownerId == uid).groupBy("status").orderBy("status").max("retries")?
   example ownerCanCount:
     with user "alice"
@@ -874,7 +904,7 @@ bad_db_auth "Database read policy `TxLeaseDb.leases.read` failed in `leakySelect
 bad_svc "Database update policy `TxLeaseDb.leases.update` failed in `badTxUpdate → TxLeaseDb.leases.updateOne`" BadTxPolicyHelper : use db : TxLeaseDb || fn badTxUpdate(tx: db.Tx, leaseId: String) -> TxLeaseDb.leases?!: return await tx.leases.where(r => r.id == leaseId and r.status == "open" and r.retries < 10).updateOne(r => { status = "claimed" })?
 bad_svc "Database transition/monotonicity invariant `TxLeaseDb.leases.TransInv` failed in `invalidReopen → TxLeaseDb.leases.updateOne`" BadTxTransInv : use db : TxLeaseDb ||
   fn invalidReopen(leaseId: String) -> TxLeaseDb.leases?!:
-    requires auth
+    requires auth(uid)
     return await db.leases.where(r => r.id == leaseId and r.ownerId == uid and r.status == "done").updateOne(r => { status = "open" })?
 
 /-! ## Issue #22 Item 2: `SqlIdent.ofString?`, `sql!"..."`, Dynamic Read-Only `Db.postgres`, & `pg_catalog` Introspection -/
@@ -1106,7 +1136,7 @@ database CloudPolicyDb:
     appId   : String immutable references apps(id) on_delete cascade
     ownerId : String where 1 <= ownerId.length <= 64
     label   : String where 1 <= label.length <= 64
-    secret  : encrypted(String, key = secret("CP_SEC_KEY") ?? "cp-dev-secret-key-32") where 1 <= secret.length <= 200
+    secret  : encrypted(String, key = env("CP_SEC_KEY", "cp-dev-secret-key-32")) where 1 <= secret.length <= 200
     policy read requires canAdminApp(row.appId, row.ownerId)
     policy read_meta requires canReadApp(row.appId, row.ownerId)
     policy insert, update, delete requires canAdminApp(row.appId, row.ownerId)
@@ -1131,7 +1161,7 @@ server stateless CloudPolicyApi:
       .where(r => some(r.id) == ctx.userId or db.isOperator())
       .insert(id = id, email = email, spendCap = spendCap)?
   rpc createApp(id: String, name: String) -> CloudPolicyDb.apps!:
-    requires auth, 1 <= id.length <= 64, 1 <= name.length <= 120, 1 <= uid.length <= 64
+    requires auth(uid), 1 <= id.length <= 64, 1 <= name.length <= 120, 1 <= uid.length <= 64
     return await db.apps.insert(id = id, ownerId = uid, name = name, suspended = false)?
   rpc addMember(id: String, appId: String, userId: String, role: String, status: String) -> CloudPolicyDb.app_members!:
     requires auth, 1 <= id.length <= 64, 1 <= userId.length <= 64, role in ["admin", "viewer"], status in ["accepted", "pending"]
@@ -1168,7 +1198,7 @@ server stateless CloudPolicyApi:
       .columns(["id", "spendCap"]).findOne()?
   -- Full-row read disjunct still works when selecting a column subset
   read_only rpc getSelfAccountId() -> String?!:
-    requires auth
+    requires auth(uid)
     return await db.accounts.where(r => r.id == uid).columns("id").findOne()?
   -- Operator reads all accounts via `db.isOperator()`
   read_only rpc listAllAccountsAsOp() -> CloudPolicyDb.accounts[]!:
@@ -1312,10 +1342,10 @@ private def testMockHmacHex (key msg : String) : String :=
 server stateless PrincipalApi:
   use db : PrincipalDb
   use ops : PrincipalOps
-  env stripeSecret = "TEST_STRIPE_WH_SECRET" ?? ""
-  env githubSecret = "TEST_GITHUB_WH_SECRET" ?? ""
-  env cronSecret   = "TEST_CRON_SECRET" ?? ""
-  env bearerSecret = "TEST_BEARER_SECRET" ?? ""
+  let stripeSecret = env("TEST_STRIPE_WH_SECRET", "")
+  let githubSecret = env("TEST_GITHUB_WH_SECRET", "")
+  let cronSecret   = env("TEST_CRON_SECRET", "")
+  let bearerSecret = env("TEST_BEARER_SECRET", "")
 
   post "/webhooks/stripe":
     requires system("stripe", stripe = stripeSecret)
@@ -1417,7 +1447,7 @@ server stateless BuildJobSrv:
 
 -- Negative compile-time tests for Phase 2 principals & route guards
 bad_srv "`requires system(...)` is only supported on HTTP routes" [stateless] BadSystemOnRpc :
-  use db : PrincipalDb || env s = "S" ?? "" ||
+  use db : PrincipalDb || let s = env("S", "") ||
   rpc bad() -> Bool!:
     requires system("stripe", stripe = s)
     return true
@@ -1436,12 +1466,12 @@ bad_srv "unknown `secret` or `env` variable `missingSec`" [stateless] BadUnknown
     requires system("stripe", stripe = missingSec)
     return text("ok")
 bad_srv "cannot combine `requires auth` with `requires system(...)`" [stateless] BadMixedAuthSystem :
-  use db : PrincipalDb || env s = "S" ?? "" ||
+  use db : PrincipalDb || let s = env("S", "") ||
   post "/hook":
     requires auth, system("stripe", stripe = s)
     return text("ok")
 bad_srv "Database insert policy `PrincipalDb.billing_events.insert` failed" [stateless] BadGithubWritesBilling :
-  use db : PrincipalDb || env s = "S" ?? "" ||
+  use db : PrincipalDb || let s = env("S", "") ||
   post "/webhooks/github":
     requires system("github", hmac_sha256 = s, header = "x-hub-signature-256", prefix = "sha256=")
     let _ = await db.billing_events.insert(id = "e1", status = "paid")?
@@ -1472,7 +1502,7 @@ database DefaultDenyDb:
   table narrow:
     id      : String primary_key where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 64
-    secret  : encrypted(String, key = secret("DD_KEY") ?? "dd-dev-key-material-32bytes!") where 1 <= secret.length <= 128
+    secret  : encrypted(String, key = env("DD_KEY", "dd-dev-key-material-32bytes!")) where 1 <= secret.length <= 128
     policy count requires some(row.ownerId) == ctx.userId
     policy read_meta requires some(row.ownerId) == ctx.userId
     policy read(id) by id requires ctx.userId != none
@@ -1480,10 +1510,10 @@ database DefaultDenyDb:
 server stateless DefaultDenyPartialApi:
   use db : DefaultDenyDb
   rpc countOwn() -> Nat!:
-    requires auth
+    requires auth(uid)
     return await db.narrow.where(r => r.ownerId == uid).count()?
   rpc listMeta() -> DefaultDenyDb.narrow.Meta[]!:
-    requires auth
+    requires auth(uid)
     return await db.narrow.where(r => r.ownerId == uid).selectMeta()?
   rpc lookupId(targetId: String) -> String?!:
     requires auth
@@ -1624,71 +1654,71 @@ server stateless SqlExtApi:
   use db : SqlExtDb
 
   rpc insertOrgsBatch(rows: SqlExtDb.orgs[]) -> SqlExtDb.orgs[]!:
-    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
+    requires auth(uid), all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
     return await db.orgs.insertMany(rows)?
 
   rpc insertCouponsOrIgnore(rows: SqlExtDb.coupons[]) -> SqlExtDb.coupons[]!:
-    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.code.length <= 64 and r.pctOff <= 100 and r.ownerId == uid
+    requires auth(uid), all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.code.length <= 64 and r.pctOff <= 100 and r.ownerId == uid
     return await db.coupons.insertManyOrIgnore(rows, on = "id")?
 
   rpc insertOrdersGuarded(rows: SqlExtDb.orders[]) -> SqlExtDb.orders[]!:
-    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.title.length <= 120 and r.status in ["open", "claimed", "done"] and r.ownerId == uid
+    requires auth(uid), all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.title.length <= 120 and r.status in ["open", "claimed", "done"] and r.ownerId == uid
     return await db.orders.where(r => any o in orgs: o.id == r.orgId and o.ownerId == uid).insertMany(rows)?
 
   rpc insertOrdersGuardedOrIgnore(rows: SqlExtDb.orders[]) -> SqlExtDb.orders[]!:
-    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.title.length <= 120 and r.status in ["open", "claimed", "done"] and r.ownerId == uid
+    requires auth(uid), all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.title.length <= 120 and r.status in ["open", "claimed", "done"] and r.ownerId == uid
     return await db.orders.where(r => any o in orgs: o.id == r.orgId and o.ownerId == uid).insertManyOrIgnore(rows, on = "id")?
 
   read_only rpc listMultiOrder() -> SqlExtDb.orders[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).orderBy(["-price", "title"]).select()?
 
   read_only rpc searchLowerEq(q: String) -> SqlExtDb.orders[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid and r.title.toLower() == q.toLower()).orderBy("id").select()?
 
   read_only rpc searchUpperContains(q: String) -> SqlExtDb.orders[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid and r.title.toUpper().contains(q.toUpper())).orderBy("id").select()?
 
   read_only rpc searchIlike(pat: String) -> SqlExtDb.orders[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid and r.title.ilike(pat)).orderBy("id").select()?
 
   read_only rpc distinctOrgs() -> String[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).columns("orgId").distinct().orderBy("orgId").select()?
 
   read_only rpc countDistinctOrgStatus() -> Nat!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).columns(["orgId", "status"]).distinct().count()?
 
   read_only rpc countDistinctCoupons() -> Nat!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).columns("couponId").distinct().count()?
 
   read_only rpc activeOrgsHavingCount(minN: Nat) -> (String, Nat)[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).groupBy("orgId").having(g => g.count >= minN).orderBy(["-count", "orgId"]).count()?
 
   read_only rpc topOrgsHavingSum(minSum: Nat) -> (String, Nat)[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).groupBy("orgId").having(g => g.sum >= minSum and g.orgId != "").orderBy(["-sum", "orgId"]).sum("price")?
 
   read_only rpc ordersLeftJoinCoupons() -> (SqlExtDb.orders, SqlExtDb.coupons?)[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).leftJoin(coupons, c => c.ownerId == uid).orderBy("id").select()?
 
   read_only rpc ordersThreeTableJoin() -> (SqlExtDb.orders, SqlExtDb.orgs, SqlExtDb.coupons?)[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).join(orgs, o => o.ownerId == uid).leftJoin(coupons, c => c.ownerId == uid, from = "orders").orderBy("id").select()?
 
   read_only rpc topOrderThreeTable() -> (SqlExtDb.orders, SqlExtDb.orgs, SqlExtDb.coupons?)?!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).join(orgs, o => o.ownerId == uid).leftJoin(coupons, c => c.ownerId == uid, from = "orders").orderBy(["-price", "id"]).findOne()?
 
   rpc claimNextOpenOrder() -> SqlExtDb.orders?!:
-    requires auth
+    requires auth(uid)
     db.transaction:
       let next? = await db.orders.where(r => r.ownerId == uid and r.status == "open").orderBy("id").forUpdate(skipLocked = true).findOne()?
       if let some(ord) = next?:
@@ -1696,7 +1726,7 @@ server stateless SqlExtApi:
       return none
 
   rpc lockOrderNowait(orderId: String) -> SqlExtDb.orders?!:
-    requires auth
+    requires auth(uid)
     db.transaction:
       return await db.orders.where(r => r.ownerId == uid and r.id == orderId).forUpdate(nowait = true).findOne()?
 
@@ -1752,7 +1782,7 @@ bad_db_auth "insert policy `SqlExtDb.orgs.insert` failed" SqlExtDb badInsertMany
 /-! ## Phase 1: Composite Primary Keys & Rich Indexes (Unique, Partial, Expression, Search) -/
 
 database CompositeIdxDb:
-  url env("QED_TEST_DB_URL")
+  url secret("QED_TEST_DB_URL")
 
   table memberships:
     orgId     : String immutable where 1 <= orgId.length <= 64
@@ -1786,25 +1816,25 @@ server stateless CompositeIdxApi:
   use db : CompositeIdxDb
 
   rpc upsertMember(orgId: String, userId: String, email: String, slug: String, role: String) -> CompositeIdxDb.memberships!:
-    requires auth, 1 <= orgId.length <= 64, 1 <= userId.length <= 64, 1 <= email.length <= 120, 1 <= slug.length <= 64, role in ["owner", "admin", "member"]
+    requires auth(uid), 1 <= orgId.length <= 64, 1 <= userId.length <= 64, 1 <= email.length <= 120, 1 <= slug.length <= 64, role in ["owner", "admin", "member"]
     return await db.memberships.where(r => r.ownerId == uid).upsert(
       orgId = orgId, userId = userId, ownerId = uid, email = email, slug = slug, role = role, deletedAt = none)?
 
   rpc insertMemberOrIgnoreSlug(orgId: String, userId: String, email: String, slug: String, role: String) -> CompositeIdxDb.memberships?!:
-    requires auth, 1 <= orgId.length <= 64, 1 <= userId.length <= 64, 1 <= email.length <= 120, 1 <= slug.length <= 64, role in ["owner", "admin", "member"]
+    requires auth(uid), 1 <= orgId.length <= 64, 1 <= userId.length <= 64, 1 <= email.length <= 120, 1 <= slug.length <= 64, role in ["owner", "admin", "member"]
     return await db.memberships.insertOrIgnore(
       on = ["orgId", "slug"], orgId = orgId, userId = userId, ownerId = uid, email = email, slug = slug, role = role, deletedAt = none)?
 
   rpc insertMembersBatchOrIgnore(rows: CompositeIdxDb.memberships[]) -> CompositeIdxDb.memberships[]!:
-    requires auth, all r in rows: 1 <= r.orgId.length <= 64 and 1 <= r.userId.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.email.length <= 120 and 1 <= r.slug.length <= 64 and r.role in ["owner", "admin", "member"] and r.ownerId == uid
+    requires auth(uid), all r in rows: 1 <= r.orgId.length <= 64 and 1 <= r.userId.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.email.length <= 120 and 1 <= r.slug.length <= 64 and r.role in ["owner", "admin", "member"] and r.ownerId == uid
     return await db.memberships.insertManyOrIgnore(rows, on = ["orgId", "userId"])?
 
   rpc softDeleteMember(orgId: String, userId: String, ts: String) -> CompositeIdxDb.memberships?!:
-    requires auth
+    requires auth(uid)
     return await db.memberships.where(r => r.ownerId == uid and r.orgId == orgId and r.userId == userId).updateOne({ deletedAt = some(ts) })?
 
   read_only rpc listActiveMembers(orgId: String) -> CompositeIdxDb.memberships[]!:
-    requires auth
+    requires auth(uid)
     return await db.memberships.where(r => r.ownerId == uid and r.orgId == orgId and r.deletedAt == none).orderBy("userId").select()?
 
   example compositeKeyInMemEval:
@@ -1828,13 +1858,13 @@ bad_db_auth "must match `primary_key` or a `unique` constraint" CompositeIdxDb b
 
 bad_db_tbl "cannot combine column-level `primary_key` with table-level `primary_key (...)`" BadCompositePkMix t : a : String primary_key || b : String || primary_key (a, b)
 bad_db_tbl "nullable column `t.b` cannot be part of `primary_key (...)`" BadNullablePk t : a : String || b : String? || primary_key (a, b)
-bad_db_tbl "cannot index encrypted column `t.secretEmail`" BadEncExprIdx t : id : String primary_key || secretEmail : encrypted(String, key = env("K")) || index (secretEmail.toLower())
+bad_db_tbl "cannot index encrypted column `t.secretEmail`" BadEncExprIdx t : id : String primary_key || secretEmail : encrypted(String, key = secret("K")) || index (secretEmail.toLower())
 bad_db_tbl "`search` index column `t.n` must be a text (`String`) column" BadSearchIdxNonText t : id : String primary_key || n : Nat || index (n) search
 
 /-! ## Phase 2: Native PostgreSQL Types (`Timestamp`, `Uuid`, `Float`, `Json`, `T[]`, `Vector(N)`), FTS, Trigrams & `.withScore` -/
 
 database RichTypesDb:
-  url env("QED_TEST_DB_URL")
+  url secret("QED_TEST_DB_URL")
 
   table docs:
     id          : Uuid primary_key immutable
@@ -1864,7 +1894,7 @@ server stateless RichTypesApi:
   use db : RichTypesDb
 
   rpc createDoc(title: String, body: String, tags: String[], scores: Int[], rating: Float, secretScore: Float, props: Json, embedding: Vector(3), useV7: Bool) -> RichTypesDb.docs!:
-    requires auth, 1 <= uid.length <= 64, 1 <= title.length <= 200, 1 <= body.length <= 4000
+    requires auth(uid), 1 <= uid.length <= 64, 1 <= title.length <= 200, 1 <= body.length <= 4000
     let docId = Uuid.v7() if useV7 else Uuid.v4()
     let now = Timestamp.now()
     return await db.docs.insert(
@@ -1873,19 +1903,19 @@ server stateless RichTypesApi:
       createdAt = now, deletedAt = none)?
 
   rpc markDeleted(docId: Uuid) -> RichTypesDb.docs?!:
-    requires auth
+    requires auth(uid)
     let now = Timestamp.now()
     return await db.docs.where(r => r.ownerId == uid and r.id == docId).updateOne({ deletedAt = some(now) })?
 
   read_only rpc findByTagAndJson(tag: String, reqTags: String[], anyTags: String[], minTagCount: Int, kind: String, subProps: Json) -> RichTypesDb.docs[]!:
-    requires auth
+    requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid and tag in r.tags and r.tags.containsAll(reqTags) and r.tags.overlaps(anyTags) and r.tags.size >= minTagCount and r.props.getText("kind") == some(kind) and r.props.hasKey("kind") and r.props.contains(subProps))
       .orderBy("title")
       .select()?
 
   read_only rpc searchFts(q: String) -> (RichTypesDb.docs, Float)[]!:
-    requires auth
+    requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid and r.search(["title", "body"], q))
       .orderBy(r => -r.searchRank(["title", "body"], q))
@@ -1893,7 +1923,7 @@ server stateless RichTypesApi:
       .select()?
 
   read_only rpc searchFuzzy(q: String) -> (RichTypesDb.docs, Float)[]!:
-    requires auth
+    requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid and r.title.similar(q) > 0.2)
       .orderBy(r => -r.title.similar(q))
@@ -1901,7 +1931,7 @@ server stateless RichTypesApi:
       .select()?
 
   read_only rpc searchVectorOwned(qVec: Vector(3), topK: Nat) -> (RichTypesDb.docs, Float)[]!:
-    requires auth
+    requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid)
       .orderBy(r => r.embedding.cosineDistance(qVec))
@@ -1919,21 +1949,21 @@ server stateless RichTypesApi:
       .select()?
 
   read_only rpc searchVectorIp(qVec: Vector(3)) -> RichTypesDb.docs[]!:
-    requires auth
+    requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid)
       .orderBy(r => r.embedding.innerProduct(qVec))
       .select()?
 
   read_only rpc listOrderedNullsLast() -> RichTypesDb.docs[]!:
-    requires auth
+    requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid)
       .orderBy(["deletedAt nulls_last", "title"])
       .select()?
 
   read_only rpc filterRegexAndCoalesce(pat: String) -> RichTypesDb.docs[]!:
-    requires auth
+    requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid and r.title.imatches(pat) and (r.props.getText("alias") ?? r.title) != "")
       .orderBy("title")
@@ -1952,7 +1982,7 @@ bad_db_auth "read policy `RichTypesDb.docs.read` failed" RichTypesDb badColPolSc
 /-! ## Phase 3: Analytics, Non-FK/Self/Full Joins, Set Ops, Multi-Agg, Windows, Recursive & Non-Recursive CTEs -/
 
 database AnalyticsDb:
-  url env("QED_TEST_DB_URL")
+  url secret("QED_TEST_DB_URL")
 
   table orgs:
     id      : String primary_key immutable where 1 <= id.length <= 64
@@ -2004,32 +2034,32 @@ server stateless AnalyticsApi:
   use db : AnalyticsDb
 
   rpc seedOrgs(rows: AnalyticsDb.orgs[]) -> AnalyticsDb.orgs[]!:
-    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
+    requires auth(uid), all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
     return await db.orgs.insertMany(rows)?
 
   rpc seedEmployees(rows: AnalyticsDb.employees[]) -> AnalyticsDb.employees[]!:
-    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
+    requires auth(uid), all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
     return await db.employees.insertMany(rows)?
 
   rpc seedRates(rows: AnalyticsDb.rates[]) -> AnalyticsDb.rates[]!:
-    requires auth, all r in rows: 1 <= r.code.length <= 16 and 1 <= r.ownerId.length <= 64 and r.ownerId == uid
+    requires auth(uid), all r in rows: 1 <= r.code.length <= 16 and 1 <= r.ownerId.length <= 64 and r.ownerId == uid
     return await db.rates.insertMany(rows)?
 
   rpc seedOrders(rows: AnalyticsDb.orders[]) -> AnalyticsDb.orders[]!:
-    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.orgId.length <= 64 and 1 <= r.currency.length <= 16 and 1 <= r.title.length <= 120 and r.status in ["paid", "pending", "refunded"] and r.ownerId == uid
+    requires auth(uid), all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.orgId.length <= 64 and 1 <= r.currency.length <= 16 and 1 <= r.title.length <= 120 and r.status in ["paid", "pending", "refunded"] and r.ownerId == uid
     return await db.orders.insertMany(rows)?
 
   rpc seedTargets(rows: AnalyticsDb.targets[]) -> AnalyticsDb.targets[]!:
-    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.orgId.length <= 64 and r.ownerId == uid
+    requires auth(uid), all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.orgId.length <= 64 and r.ownerId == uid
     return await db.targets.insertMany(rows)?
 
   rpc seedFolders(rows: AnalyticsDb.folders[]) -> AnalyticsDb.folders[]!:
-    requires auth, all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
+    requires auth(uid), all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
     return await db.folders.insertMany(rows)?
 
   -- 3A: Self-join + explicit aliases + non-FK `on` + joined `orderBy` with `nulls_last`
   read_only rpc employeesWithManager() -> (AnalyticsDb.employees, AnalyticsDb.employees?)[]!:
-    requires auth
+    requires auth(uid)
     return await db.employees.as("emp").where(r => r.ownerId == uid)
       .leftJoin(employees, as = "mgr", p => p.ownerId == uid, on = (e, m) => e.managerId == some(m.id))
       .orderBy(["mgr.name nulls_last", "emp.name"])
@@ -2037,7 +2067,7 @@ server stateless AnalyticsApi:
 
   -- 3A: Non-FK inner join + joined `orderBy`
   read_only rpc ordersWithRates() -> (AnalyticsDb.orders, AnalyticsDb.rates)[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(o => o.ownerId == uid)
       .join(rates, r => r.ownerId == uid, on = (o, r) => o.currency == r.code)
       .orderBy(["rates.code", "-orders.price"])
@@ -2045,7 +2075,7 @@ server stateless AnalyticsApi:
 
   -- 3A: FULL OUTER JOIN under RLS (preserves unmatched left AND unmatched right rows)
   read_only rpc orgsFullJoinTargets() -> (AnalyticsDb.orgs?, AnalyticsDb.targets?)[]!:
-    requires auth
+    requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid)
       .fullJoin(targets, t => t.ownerId == uid, on = (o, t) => o.id == t.orgId)
       .orderBy(["orgs.id nulls_last", "targets.id nulls_last"])
@@ -2053,35 +2083,35 @@ server stateless AnalyticsApi:
 
   -- 3A: Set operations (union, unionAll, intersect, except, full-row union)
   read_only rpc allNamesUnion() -> String[]!:
-    requires auth
+    requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid).columns("name")
       .union(db.employees.where(e => e.ownerId == uid).columns("name"))
       .orderBy("name")
       .select()?
 
   read_only rpc allNamesUnionAll() -> String[]!:
-    requires auth
+    requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid).columns("name")
       .unionAll(db.employees.where(e => e.ownerId == uid).columns("name"))
       .orderBy("name")
       .select()?
 
   read_only rpc sharedNamesIntersect() -> String[]!:
-    requires auth
+    requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid).columns("name")
       .intersect(db.employees.where(e => e.ownerId == uid).columns("name"))
       .orderBy("name")
       .select()?
 
   read_only rpc orgOnlyNamesExcept() -> String[]!:
-    requires auth
+    requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid).columns("name")
       .except(db.employees.where(e => e.ownerId == uid).columns("name"))
       .orderBy("name")
       .select()?
 
   read_only rpc paidOrBigOrders(minPrice: Nat) -> AnalyticsDb.orders[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid and r.status == "paid")
       .union(db.orders.where(r => r.ownerId == uid and r.price >= minPrice))
       .orderBy("id")
@@ -2089,20 +2119,20 @@ server stateless AnalyticsApi:
 
   -- 3B: Standalone avg / arrayAgg / stringAgg
   read_only rpc avgOrderPrice() -> Float?!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).avg("price")?
 
   read_only rpc allOrderTitlesArr() -> String[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).arrayAgg("title")?
 
   read_only rpc allOrderTitlesCsv() -> String?!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).stringAgg("title", ", ")?
 
   -- 3B: Multi-aggregate groupBy + conditional aggregates + having + lambda orderBy
   read_only rpc orgStatsMulti(minCount: Nat) -> (String, Nat, Nat, Float?, Nat, Nat, String[], String?)[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid)
       .groupBy("orgId")
       .having(g => g.count() >= minCount and g.sum("price") > 0)
@@ -2127,7 +2157,7 @@ server stateless AnalyticsApi:
 
   -- 3B: Window functions + .qualify(...) on full rows
   read_only rpc top2OrdersPerOrg() -> (AnalyticsDb.orders, Nat, Nat, Nat, Nat, Nat?, Nat?)[]!:
-    requires auth
+    requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid)
       .window(w => (
         w.rowNumber(partitionBy = "orgId", orderBy = ["-price", "id"]),
@@ -2153,7 +2183,7 @@ server stateless AnalyticsApi:
 
   -- 3C: Verified Recursive CTE (tree + cycle safety + RLS step proof)
   read_only rpc folderSubtree(rootId: String) -> AnalyticsDb.folders[]!:
-    requires auth
+    requires auth(uid)
     return await db.folders.where(r => r.ownerId == uid and r.id == rootId)
       .recurse(on = (cur, next) => next.parentId == some(cur.id), where = next => next.ownerId == uid, maxDepth = 16)
       .orderBy("id")
@@ -2161,7 +2191,7 @@ server stateless AnalyticsApi:
 
   -- 3C: Non-recursive grouped CTE leftJoin
   read_only rpc orgsWithOrderStats() -> (AnalyticsDb.orgs, (String, Nat, Nat)?)[]!:
-    requires auth
+    requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid)
       .leftJoin(
         db.orders.where(r => r.ownerId == uid).groupBy("orgId").aggregate(g => (g.count(), g.sum("price"))),
@@ -2173,7 +2203,7 @@ server stateless AnalyticsApi:
 
   -- 3C: Non-recursive filtered/projected CTE inner join
   read_only rpc orgsWithPaidTitles() -> (AnalyticsDb.orgs, (String, String))[]!:
-    requires auth
+    requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid)
       .join(
         db.orders.where(r => r.ownerId == uid and r.status == "paid").columns(["orgId", "title"]),
@@ -2365,7 +2395,7 @@ server stateless TwoRoleCloudApi:
     return await db.secret_roles.insert(userId = userId, level = level)?
 
   rpc createDoc(id: String, title: String) -> TwoRoleCloudDb.secret_docs!:
-    requires auth, 1 <= id.length <= 64, 1 <= uid.length <= 64, 1 <= title.length <= 120
+    requires auth(uid), 1 <= id.length <= 64, 1 <= uid.length <= 64, 1 <= title.length <= 120
     return await db.secret_docs.insert(id = id, ownerId = uid, title = title)?
 
   read_only rpc listAllAccountsAsOp() -> TwoRoleCloudDb.accounts[]!:

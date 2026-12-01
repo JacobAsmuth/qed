@@ -10,7 +10,7 @@ open Qed.Lang
 structure ParsedEnvDecl where
   (ident : Lean.Ident) (osKey : String) (default? : Option String := none) (isSecret : Bool := false)
 
-abbrev ParsedStateDecl := Lean.Ident × Lean.Term × Option Lean.Syntax × Option Lean.Term
+abbrev ParsedStateDecl := Lean.Ident × Option Lean.Term × Option Lean.Syntax × Option Lean.Term
 abbrev ParsedMutInv    := Lean.Ident × Lean.Syntax × String
 abbrev ParsedInv       := Lean.Syntax × Bool × String
 
@@ -39,7 +39,7 @@ structure ParsedFnParams where
   (defaultExprs : Array Lean.Syntax := #[]) (txParams : Array (Lean.Ident × DatabaseInfo) := #[])
 
 structure LoweredAuthBind where
-  (binderId : Lean.Ident) (binderName : String) (extraIds : Array Lean.Ident) (extraTys : Array Lean.Term) (authInfo? : Option AuthInfo)
+  (binderId : Lean.Ident) (binderName : String) (isExplicit : Bool := true) (extraIds : Array Lean.Ident) (extraTys : Array Lean.Term) (authInfo? : Option AuthInfo)
 
 structure LoweredPrincipalGuard where
   (hypId : Lean.Ident) (principalTerm : Lean.Term) (specTerm : Lean.Term) (hypTy : Lean.Term)
@@ -192,13 +192,16 @@ def hasNewErrors (log : MessageLog) (priorRep priorUnrep : Nat) : Bool :=
 @[noinline] def lowerSrvExpr (ctx : LowerCtx) (mode : ExprMode) (stx : Syntax) : SrvElabM Term := return (← liftM <| (lowerExpr ctx mode stx).run {}).1
 
 @[noinline] def elabServerStateCmds (stateDecls : Array ParsedStateDecl) : SrvElabM Bool := do
-  let c ← read; let (stFieldIds, stFieldTys) := (stateDecls.map (·.1), stateDecls.map (·.2.1))
+  let c ← read; let stFieldIds := stateDecls.map (·.1)
   let stInitRaw ← mapSrv stateDecls fun (_, _, initStx?, defT?) =>
     match initStx?, defT? with | some stx, _ => lowerSrvExpr { fnName := "initState" } .val stx | none, some dt => pure dt | none, none => unreachable!
   let (initId, invInitId) := (c.subId `initState, c.subId `inv_init)
   elabSrvPureCmds do
     let stInitVals ← mapPQ stInitRaw fun t => `(srvAutoField($t))
-    return #[← `(command| structure $(c.stateId) where $[$stFieldIds:ident : $stFieldTys:term]*),
+    let stBinders ← mapPQ (stateDecls.zip stInitRaw) fun ((fId, ty?, _, _), rawInit) => match ty? with
+      | some ty => `(Lean.Parser.Command.structExplicitBinder| ($fId:ident : $ty))
+      | none    => `(Lean.Parser.Command.structExplicitBinder| ($fId:ident := $rawInit))
+    return #[← `(command| structure $(c.stateId) where $[$stBinders:structExplicitBinder]*),
              ← `(command| @[noinline] def $initId : $(c.stateId) := { $[$stFieldIds:ident := $stInitVals:term],* })]
   if (← hasSrvErrors) then return false
   let sParam := mkIdent `_s
@@ -242,10 +245,16 @@ def unwrapDocClause (c : Syntax) (fuel : Nat := 16) : Option (TSyntax ``Lean.Par
 @[noinline] private def parseServerOnlyClause (srvName : Name) (b : ParsedServerBlock) (seenInv : Array Name) (rawC c : Syntax) : CommandElabM (ParsedServerBlock × Array Name) := do
   match c.getKind with
   | ``srvStateClause =>
-      let id : Ident := ⟨c.getArg 1⟩; let ty ← liftMacroCmd (lowerSrvType (c.getArg 3) false s!"state field `{id.getId}`"); checkUniqueDecl b "server" srvName id
-      let (initStx?, defT?) ← if (c.getArg 4).getNumArgs == 2 then pure (some ((c.getArg 4).getArg 1), none)
-        else match ← liftMacroCmd (inferQedTypeDefault? (c.getArg 3)) with | some dt => pure (none, some dt) | none => errAt id s!"state field `{id.getId}` requires an initial value `= ...`"
-      return ({ b with stateDecls := b.stateDecls.push (id, ty.term, initStx?, defT?) }, seenInv)
+      let id : Ident := ⟨c.getArg 1⟩; checkUniqueDecl b "server" srvName id
+      let optTy := c.getArg 2; let optInit := c.getArg 3
+      let tyStx? := if optTy.getNumArgs == 2 then some (optTy.getArg 1) else none
+      let initStx? := if optInit.getNumArgs == 2 then some (optInit.getArg 1) else none
+      let tyTerm? ← tyStx?.mapM fun ts => return (← liftMacroCmd (lowerSrvType ts false s!"state field `{id.getId}`")).term
+      let defT? ← match initStx?, tyStx? with
+        | some _, _ => pure none
+        | none, some ts => match ← liftMacroCmd (inferQedTypeDefault? ts) with | some dt => pure (some dt) | none => errAt id s!"state field `{id.getId}` requires an initial value `= ...`"
+        | none, none => errAt id s!"`state {id.getId}` needs a type (`: Type`), an initial value (`= value`), or both"
+      return ({ b with stateDecls := b.stateDecls.push (id, tyTerm?, initStx?, defT?) }, seenInv)
   | ``srvInvMutatingClause => let id : Ident := ⟨c.getArg 1⟩; return ({ b with mutInvs := b.mutInvs.push (⟨c.getArg 4⟩, c.getArg 6, s!"mutating:{id.getId}") }, ← checkUniqueInv seenInv "server" srvName id)
   | ``srvBeforeClause => return ({ b with beforeClause? := ← setOptOnce b.beforeClause? c s!"`before` middleware in `server {srvName}`" (pure c) }, seenInv)
   | ``srvOnCreateAccountClause => return ({ b with onCreateAccountClause? := ← setOptOnce b.onCreateAccountClause? c s!"`onCreateAccount` hook in `server {srvName}`" (pure c) }, seenInv)
@@ -262,16 +271,17 @@ def unwrapDocClause (c : Syntax) (fuel : Nat := 16) : Option (TSyntax ``Lean.Par
     let (_, c) := unwrapDocClause rawC
     match c.getKind with
     | ``srvDbClause => return (← parseUseClause srvName isService b c, seenInv)
-    | ``srvEnvClause | ``srvSecretClause =>
-        let (isSecret, id, osKey) := (c.getKind == ``srvSecretClause, (⟨c.getArg 1⟩ : Ident), (⟨c.getArg 3⟩ : TSyntax `str).getString)
-        if isSecret then unless isValidEnvVarName osKey do errAt (c.getArg 3) s!"invalid secret environment variable name `{osKey}`: must be non-empty and contain only ASCII letters, digits, or `_`"
+    | ``srvEnvBindingClause =>
+        let id : Ident := ⟨c.getArg 1⟩
+        let er ← parseQedEnvRef s!"`{blockKind} {srvName}`" (c.getArg 3)
+        if er.isSecret then unless isValidEnvVarName er.envKey do
+          errAt (c.getArg 3) s!"invalid secret environment variable name `{er.envKey}`: must be non-empty and contain only ASCII letters, digits, or `_`"
         checkUniqueDecl b blockKind srvName id
-        let def? := if !isSecret && (c.getArg 4).getNumArgs == 2 then some (⟨(c.getArg 4).getArg 1⟩ : TSyntax `str).getString else none
-        return ({ b with envDecls := b.envDecls.push { ident := id, osKey, default? := def?, isSecret } }, seenInv)
+        return ({ b with envDecls := b.envDecls.push { ident := id, osKey := er.envKey, default? := er.default?, isSecret := er.isSecret } }, seenInv)
     | ``srvHelperFnClause => return ({ b with helperClauses := b.helperClauses.push rawC }, seenInv)
     | ``srvInvClause => let id : Ident := ⟨c.getArg 1⟩; return ({ b with rawInvs := b.rawInvs.push (id, (c.getArg 3).getSepArgs) }, ← checkUniqueInv seenInv blockKind srvName id)
     | ``srvExampleClause => return ({ b with exampleClauses := b.exampleClauses.push rawC }, seenInv)
-    | _ => if isService then errAt c s!"only `use`, `env`, `secret`, `fn`, `example`, and `invariant` declarations are allowed in stateless `service {srvName}`" else parseServerOnlyClause srvName b seenInv rawC c
+    | _ => if isService then errAt c s!"only `use`, `let ... = env(...)/secret(...)`, `fn`, `example`, and `invariant` declarations are allowed in stateless `service {srvName}`" else parseServerOnlyClause srvName b seenInv rawC c
   if isService then
     if b0.helperClauses.isEmpty then errAt srvIdent s!"`service {srvName}` must declare at least one `fn`"
     return { b0 with metaInvs := b0.rawInvs }
@@ -321,7 +331,8 @@ def LoweredRequires.allBinderIds (r : LoweredRequires) : Array Ident :=
 def LoweredRequires.allBinderTys (r : LoweredRequires) : Array Term :=
   (r.authBind?.map (·.extraTys) |>.getD #[]) ++ (r.principalGuard?.map (fun pg => #[pg.hypTy]) |>.getD #[]) ++ r.reqPropTerms
 def LoweredRequires.allBinderArgs (r : LoweredRequires) : Array Term := r.allBinderIds.map (⟨·.raw⟩)
-def LoweredRequires.extraLocals (r : LoweredRequires) : Array String := r.authBind?.map (fun ab => #[ab.binderName]) |>.getD #[]
+def LoweredRequires.extraLocals (r : LoweredRequires) : Array String :=
+  match r.authBind? with | some ab => if ab.isExplicit then #[ab.binderName] else #[] | none => #[]
 
 @[noinline] def wrapAuthUserPure (ctxId uId hEq hNe : Ident) (authInfo? : Option AuthInfo)
     (unauthMsg : String) (pureWrap : Bool) (body : Term) (hLen? : Option Ident := none) : PureQuotM Term := do
@@ -352,16 +363,103 @@ def LoweredRequires.extraLocals (r : LoweredRequires) : Array String := r.authBi
   let some ab := reqs.authBind? | return body
   wrapAuthUserPure (mkIdent `ctx) ab.binderId ab.extraIds[1]! ab.extraIds[2]! ab.authInfo? "authentication required" pureWrap body (some ab.extraIds[3]!)
 
-@[noinline] private def matchAuthRequireExpr? (stx : Syntax) (hasAuthDecl : Bool) : CommandElabM (Option Ident) := do
+@[noinline] private def matchAuthRequireExpr? (stx : Syntax) : CommandElabM (Option (Option Ident)) := do
   let u := unwrapParens1 stx
-  if u.getKind == ``qedIdent && (u.getArg 0).getId.eraseMacroScopes == `auth then return some (mkIdentFrom u (if hasAuthDecl then `user else `uid))
+  if u.getKind == ``qedIdent && (u.getArg 0).getId.eraseMacroScopes == `auth then return some none
   if u.getKind == ``qedCall && (u.getArg 0).getKind == ``qedIdent && ((u.getArg 0).getArg 0).getId.eraseMacroScopes == `auth then
     let args := (u.getArg 2).getSepArgs
     if args.size == 1 && args[0]!.getKind == ``qedCallArgPos then
       let a := unwrapParens1 (args[0]!.getArg 0)
-      if a.getKind == ``qedIdent && (a.getArg 0).getId.eraseMacroScopes.isAtomic then return some ⟨a.getArg 0⟩
+      if a.getKind == ``qedIdent && (a.getArg 0).getId.eraseMacroScopes.isAtomic then return some (some ⟨a.getArg 0⟩)
     errAt stx "`requires auth(...)` expects a single identifier binder (e.g. `requires auth(user)`)"
   return none
+
+private partial def findFreeVarInStx? (targets : Array String) (bound : Std.HashSet String) (stx : Syntax) : Option (Syntax × String) :=
+  let insNames (b : Std.HashSet String) (ns : Array Name) : Std.HashSet String := ns.foldl (·.insert ·.toString) b
+  match stx.getKind with
+  | ``qedIdent =>
+      match (stx.getArg 0).getId.eraseMacroScopes.components with
+      | root :: _ => let r := root.toString; if targets.contains r && !bound.contains r then some (stx, r) else none
+      | [] => none
+  | ``qedProj => findFreeVarInStx? targets bound (stx.getArg 0)
+  | ``qedLam1 =>
+      let b' := if (stx.getArg 0).isIdent then bound.insert (stx.getArg 0).getId.eraseMacroScopes.toString else bound
+      findFreeVarInStx? targets b' (stx.getArg 2)
+  | ``qedLamN =>
+      let b' := (stx.getArg 1).getSepArgs.foldl (init := bound) fun acc p => insNames acc (collectLetBinderIds (p.getArg 0))
+      findFreeVarInStx? targets b' (stx.getArg 4)
+  | ``qedAllIn | ``qedAnyIn =>
+      (findFreeVarInStx? targets bound (stx.getArg 3)).orElse fun _ =>
+        findFreeVarInStx? targets (insNames bound (collectLetBinderIds (stx.getArg 1))) (stx.getArg 5)
+  | ``qedAllVars | ``qedAnyVars =>
+      let b' := (stx.getArg 1).getSepArgs.foldl (init := bound) fun acc b => acc.insert (qedAllVarIdent b).getId.eraseMacroScopes.toString
+      findFreeVarInStx? targets b' (stx.getArg 3)
+  | ``qedExprLet =>
+      (findFreeVarInStx? targets bound (stx.getArg 4)).orElse fun _ =>
+        findFreeVarInStx? targets (insNames bound (collectLetBinderIds (stx.getArg 1))) (stx.getArg 6)
+  | ``qedExprFor =>
+      (findFreeVarInStx? targets bound (stx.getArg 3)).orElse fun _ =>
+        findFreeVarInStx? targets (insNames bound (collectQedPatIds (stx.getArg 1))) (stx.getArg 5)
+  | ``qedExprIfLet =>
+      (findFreeVarInStx? targets bound (stx.getArg 4)).orElse fun _ =>
+        (findFreeVarInStx? targets (insNames bound (collectQedPatIds (stx.getArg 2))) (stx.getArg 6)).orElse fun _ =>
+          (findFreeVarInStx? targets bound (stx.getArg 7)).orElse fun _ => findFreeVarInStx? targets bound (stx.getArg 8)
+  | ``qedExprMatch =>
+      ((stx.getArg 1).getSepArgs.findSome? (findFreeVarInStx? targets bound)).orElse fun _ =>
+        (stx.getArg 3).getArgs.findSome? fun c =>
+          findFreeVarInStx? targets (insNames bound (collectCasePatIds (extractCasePatAlts (c.getArg 1)))) (c.getArg 3)
+  | `Qed.Lang.catchSingle =>
+      let b' := if (stx.getArg 0).isIdent then bound.insert (stx.getArg 0).getId.eraseMacroScopes.toString else bound
+      findFreeVarInStmts? targets b' (suiteStmts (stx.getArg 2)) 0
+  | `Qed.Lang.qedStmtCase =>
+      findFreeVarInStmts? targets (insNames bound (collectCasePatIds (extractCasePatAlts (stx.getArg 1)))) (suiteStmts (stx.getArg 3)) 0
+  | `Qed.Lang.suite => findFreeVarInStmts? targets bound (suiteStmts stx) 0
+  | _ => stx.getArgs.findSome? (findFreeVarInStx? targets bound)
+where
+  findFreeVarInStmts? (targets : Array String) (bound : Std.HashSet String) (stmts : Array Syntax) (i : Nat) : Option (Syntax × String) :=
+    let insNames (b : Std.HashSet String) (ns : Array Name) : Std.HashSet String := ns.foldl (·.insert ·.toString) b
+    if h : i < stmts.size then
+      let st := stmts[i]
+      match st.getKind with
+      | ``qedStmtLet =>
+          (findFreeVarInStx? targets bound (st.getArg 4)).orElse fun _ =>
+            (findFreeVarInStx? targets bound (st.getArg 5)).orElse fun _ =>
+              findFreeVarInStmts? targets (insNames bound (collectLetBinderIds (st.getArg 1))) stmts (i + 1)
+      | ``qedStmtLetMut =>
+          (findFreeVarInStx? targets bound (st.getArg 5)).orElse fun _ =>
+            findFreeVarInStmts? targets (bound.insert (st.getArg 2).getId.eraseMacroScopes.toString) stmts (i + 1)
+      | ``qedStmtLetElse =>
+          (findFreeVarInStx? targets bound (st.getArg 3)).orElse fun _ =>
+            (findFreeVarInStmts? targets bound (extractLetElseStmts st) 0).orElse fun _ =>
+              findFreeVarInStmts? targets (insNames bound (collectQedPatIds (st.getArg 1))) stmts (i + 1)
+      | ``qedStmtFor =>
+          (findFreeVarInStx? targets bound (st.getArg 3)).orElse fun _ =>
+            (findFreeVarInStmts? targets (insNames bound (collectLetBinderIds (st.getArg 1))) (suiteStmts (st.getArg 5)) 0).orElse fun _ =>
+              findFreeVarInStmts? targets bound stmts (i + 1)
+      | ``qedStmtIfLet =>
+          (findFreeVarInStx? targets bound (st.getArg 4)).orElse fun _ =>
+            (findFreeVarInStmts? targets (insNames bound (collectQedPatIds (st.getArg 2))) (suiteStmts (st.getArg 6)) 0).orElse fun _ =>
+              (findFreeVarInStx? targets bound (st.getArg 7)).orElse fun _ =>
+                (findFreeVarInStx? targets bound (st.getArg 8)).orElse fun _ =>
+                  findFreeVarInStmts? targets bound stmts (i + 1)
+      | ``qedStmtMatch =>
+          ((st.getArg 1).getSepArgs.findSome? (findFreeVarInStx? targets bound)).orElse fun _ =>
+            ((st.getArg 3).getArgs.findSome? (findFreeVarInStx? targets bound)).orElse fun _ =>
+              findFreeVarInStmts? targets bound stmts (i + 1)
+      | _ => (findFreeVarInStx? targets bound st).orElse fun _ => findFreeVarInStmts? targets bound stmts (i + 1)
+    else none
+
+@[noinline] def checkBareAuthHint (authBind? : Option LoweredAuthBind) (locals : Array String) (stmts : Array Syntax) (exprs : Array Syntax := #[]) : SrvElabM Unit := do
+  let some ab := authBind? | return
+  if ab.isExplicit then return
+  let c ← read
+  let bound : Std.HashSet String :=
+    (locals ++ c.stateFieldNames ++ c.envVarNames ++ c.dbDecls.map (·.1.getId.toString) ++
+     c.serviceDecls.map (·.1.getId.toString) ++ c.helpers.map (·.name) ++ c.chanSigs.map (·.name)).foldl (·.insert ·) {}
+  let targets : Array String := #["user", "uid"]
+  let hit? := (exprs.findSome? (findFreeVarInStx? targets bound)).orElse fun _ => findFreeVarInStx?.findFreeVarInStmts? targets bound stmts 0
+  if let some (ref, v) := hit? then
+    srvErrAt ref s!"`{v}` is not in scope: bare `requires auth` only enforces authentication without binding a variable; write `requires auth({v})` to bind `{v}`"
 
 @[noinline] private def parsePrincipalGuardExpr? (fnLabel hypPrefix : String) (allowPrincipalGuard : Bool) (rExpr : Syntax) :
     SrvElabM (Option LoweredPrincipalGuard) := do
@@ -435,22 +533,26 @@ private abbrev ReqFoldAcc := Array Term × Array Ident × Array String × Array 
     (reqExprs : Array Syntax) (excludedClientVars : Array String := #[]) (trackAuth : Bool := true) (allowPrincipalGuard : Bool := false) : SrvElabM LoweredRequires := do
   let c ← read
   let (authBind?, principalGuard?, filteredReqs) ← foldlSrv reqExprs (none, none, #[]) fun (ab?, pg?, fs) rExpr => do
-    if let some uId ← liftM <| matchAuthRequireExpr? rExpr c.authDecl?.isSome then
+    if let some optId ← liftM <| matchAuthRequireExpr? rExpr then
       if ab?.isSome then srvErrAt rExpr s!"duplicate `requires auth` in `{fnLabel}`"
       if pg?.isSome then srvErrAt rExpr s!"cannot combine `requires auth` with `requires system(...)` in `{fnLabel}`"
-      let uStr ← checkSrvParamName s!"`requires auth` in `{fnLabel}`" uId (extraShadow := serverLocals)
+      let (uId, uStr, isExplicit) ← match optId with
+        | some id => pure (id, ← checkSrvParamName s!"`requires auth` in `{fnLabel}`" id (extraShadow := serverLocals), true)
+        | none    => pure (mkIdentFrom rExpr `_qedAuthUser, "_qedAuthUser", false)
       let extraIds := #[uId, mkIdent (Name.mkSimple s!"{hypPrefix}_authEq"), mkIdent (Name.mkSimple s!"{hypPrefix}_authNe"), mkIdent (Name.mkSimple s!"{hypPrefix}_authLen")]
       let ai? := c.authDecl?.map Prod.snd
-      return (some { binderId := uId, binderName := uStr, extraIds, extraTys := ← runSrvPQ (mkAuthExtraTysPure c.ctxId uId ai?), authInfo? := ai? }, pg?, fs)
+      return (some { binderId := uId, binderName := uStr, isExplicit, extraIds, extraTys := ← runSrvPQ (mkAuthExtraTysPure c.ctxId uId ai?), authInfo? := ai? }, pg?, fs)
     if let some pg ← parsePrincipalGuardExpr? fnLabel hypPrefix allowPrincipalGuard rExpr then
       if pg?.isSome then srvErrAt rExpr s!"duplicate `requires system(...)` in `{fnLabel}`"
       if ab?.isSome then srvErrAt rExpr s!"cannot combine `requires auth` with `requires system(...)` in `{fnLabel}`"
       return (ab?, some pg, fs)
     return (ab?, pg?, fs.push rExpr)
-  let sLocs := authBind?.elim serverLocals (serverLocals.push ·.binderName)
-  let exVars := authBind?.elim excludedClientVars (excludedClientVars.push ·.binderName)
+  let authLoc : Array String := match authBind? with | some ab => if ab.isExplicit then #[ab.binderName] else #[] | none => #[]
+  let sLocs := serverLocals ++ authLoc
+  let exVars := excludedClientVars ++ authLoc
+  checkBareAuthHint authBind? serverLocals #[] filteredReqs
   let (props, hIds, labels, cliProps, cliLabels, reqAuth) ←
-    foldlSrv filteredReqs.zipIdx (#[], #[], #[], #[], #[], authBind?.isSome || principalGuard?.isSome) (lowerOneReqExpr fnLabel hypPrefix sLocs clientLocals exVars authBind? trackAuth)
+    foldlSrv filteredReqs.zipIdx (#[], #[], #[], #[], #[], authBind?.isSome || principalGuard?.isSome) (lowerOneReqExpr fnLabel hypPrefix sLocs clientLocals exVars (authBind?.filter (·.isExplicit)) trackAuth)
   let (clientReqId?, clientReqConst?) ← if cliProps.isEmpty then pure (none, none) else do
     let leaf := itemName.appendAfter reqSuffix; let cid := c.subId leaf refIdent
     elabSrvPure do noUnusedVarsPure (← `(command| @[simp] abbrev $cid $[($clientBindIds:ident : $clientBindTys:term)]* : Prop := $(← Qed.mkConjBody cliProps (ascribeProp := false))))
@@ -508,7 +610,7 @@ private def mergeSvcIntoAcc (acc : SecExtAcc) (si : ServiceInfo) : SecExtAcc :=
   let mut acc : SecExtAcc := (#[], #[], #[], c.dbDecls.map (·.2.configConst), c.envDecls.map fun e => (e.ident.getId.toString, e.osKey, e.default?))
   acc := c.dbDecls.foldl (init := acc) fun (r, o, ex, d, en) (_, dbi) =>
     let es := dbi.envSpecs; if !dbi.hasDevFallback && es.prod == es.staging && es.prod == es.preview then (dbi.secrets.foldl pushUnique r, o, ex, d, en) else (r, o, ex, d, en)
-  acc := c.envDecls.foldl (init := acc) fun (r, o, ex, d, en) e => if e.default?.isNone then (pushUnique r e.osKey, pushUnique o e.osKey, ex, d, en) else (r, o, ex, d, en)
+  acc := c.envDecls.foldl (init := acc) fun (r, o, ex, d, en) e => if e.isSecret then (pushUnique r e.osKey, pushUnique o e.osKey, ex, d, en) else (r, o, ex, d, en)
   if let some (_, ai) := c.authDecl? then if !ai.spec.isManaged then acc := (ai.secrets.foldl pushUnique acc.1, acc.2)
   acc := c.serviceDecls.foldl (init := acc) fun a (_, si) => mergeSvcIntoAcc a si
   return (← c.extRootsRef.get).foldl (init := acc) fun a root =>
@@ -526,9 +628,7 @@ private def mergeSvcIntoAcc (acc : SecExtAcc) (si : ServiceInfo) : SecExtAcc :=
       let secRawId := mkIdent `_secRaw; let fb ← errOrTriv s!"missing required secret `{e.osKey}`"
       let ok ← bindVal (mkCIdent ``Qed.Secret) (← mkAppC ``Qed.Secret.ofString #[secRawId]) body
       `(match _envOpt with | some $secRawId:ident => if ($secRawId).isEmpty then $fb else $ok | none => $fb)
-    else match e.default? with
-      | some defVal => bindVal (mkCIdent ``String) (← `(_envOpt.getD $(Syntax.mkStrLit defVal))) body
-      | none => let errT ← errOrTriv s!"missing required environment variable `{e.osKey}`"; `(match _envOpt with | some $eid:ident => $body | none => $errT)
+    else bindVal (mkCIdent ``String) (← `(_envOpt.getD $(Syntax.mkStrLit (e.default?.getD "")))) body
   let readCall ← mkAppC ``Qed.Server.MonadServer.readEnv #[keyLit]
   let pf? ← accPf?.mapM fun pf => do let br ← mkBr true pf; `(Qed.Server.ProgSpec.safeIO_bind $readCall fun _envOpt => $br)
   let runBr ← mkBr false accRun; return (← `($readCall >>= fun _envOpt => $runBr), pf?)

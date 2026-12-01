@@ -105,7 +105,7 @@ private def dbManagedSubClause : Parser :=
   dbNode `Qed.Server.Db.dbBackfill (atomic (identEq `backfill) >> ident >> identEq `set >> "{" >> sepBy1 dbAssignItem "," >> "}" >> optional (checkLineEq >> symbol "where" >> dbExpr)) <|>
   dbNode `Qed.Server.Db.dbInv (atomic (identEq `invariant >> ident >> ":") >> sepBy1 dbExpr ",") <|>
   dbNode `Qed.Server.Db.dbFn (atomic (identEq `fn >> ident >> checkNoWsBefore "" >> "(") >> sepBy dbFnParam "," >> ")" >>
-    optional (" -> " >> identEq `Bool) >> ":" >> (checkLineEq <|> checkColGt "expected indented `database` `fn` body") >> optional (symbol "return") >> dbExpr) <|>
+    optional ("->" >> identEq `Bool) >> ":" >> (checkLineEq <|> checkColGt "expected indented `database` `fn` body") >> optional (symbol "return") >> dbExpr) <|>
   dbNode `Qed.Server.Db.dbTable (atomic (identEq `table) >> ident >> dbIndented "expected indented `table` columns/policies" (categoryParser `dbTableClause 0)))
 
 @[command_parser] def databaseCmd : Parser := opaqueP (
@@ -526,7 +526,7 @@ private def renderSqlPredCore? (rc : RlsRenderCtx) (stx : Syntax) : Option (Stri
           (·.toList.map fun pr => (pr.envKey, pr.default?)) <$> Lang.mapCmd (prevOpt.getArg 4).getSepArgs (parseQedEnvRef "database")
         else pure []
       pure (tyT, SqlColType.text, isNull, false, isB, some { keyEnv := er.envKey, fallback? := er.default?, isBytes := isB, prevKeys }, none,
-        if er.isSecret && er.default?.isNone then some er.envKey else none)
+        if er.isSecret then some er.envKey else none)
     else
       let pty ← liftMacroM <| lowerSrvType tyStx false s!"column `{colName}`"
       let (sqlTy, isNull, isN, isB) ← inferSqlColType pty

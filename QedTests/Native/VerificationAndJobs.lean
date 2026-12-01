@@ -198,12 +198,12 @@ open CssChecks SyntaxChecks
       [(.classify 5, "low:5"), (.classify 25, "mid:25"), (.classify 80, "high:80"), (.addTag "qed", "tags:2"), (.usePick, "score=4"), (.describeTab (.tagged "ui"), "tag:ui"), (.exprBranches 3 (some 7), "pos:7"), (.exprBranches 0 none, "zero:none")].all (fun (m, want) => (updPy m).label == want) &&
       (updPy (.addTag "lean")).tags.size == 1 && (Html.render (PythonicShowcase.view PythonicShowcase.init)).contains "has-lean" &&
       Json.pathStr "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}" "choices.0.delta.content" == "hi" && Json.pathStr "{\"choices\":[]}" "choices.0.delta.content" == ""),
-    ("[syn] Enum/Record/Schema/RoomFrameMap encode/decode & PureForwardHost",
+    ("[syn] Enum/Record/Schema/RoomFrame encode/decode & PureForwardHost",
       (GamePhase.ofString (toString GamePhase.playing)).toOption == some .playing && rt GamePhase.encode GamePhase.decode .playing && rt GamePhase.encodeBytes GamePhase.decodeBytes .playing &&
       rt RoleCard.encode RoleCard.decode (.agent "Pilot" (some "ok")) && rt RoleCard.encodeBytes RoleCard.decodeBytes (.agent "Pilot" none) &&
       rt TickEvent.encode TickEvent.decode tickEv && rt TickEvent.encodeBytes TickEvent.decodeBytes tickEv && rt RoomSnapshotRec.encode RoomSnapshotRec.decode recS && rt RoomSnapshotRec.encodeBytes RoomSnapshotRec.decodeBytes recS &&
       rt OptSchema.encode OptSchema.decode { title := "x", note := some "n", phase := some .playing } && rt OptSchema.encode OptSchema.decode { title := "x", note := none, phase := none } &&
-      (RoomFrameMap.decode (RoomFrameMap.encode recS).val).toOption == some recS &&
+      (decodeRoomFrame (encodeRoomFrame recS)).toOption == some recS &&
       hasAll pfRendered ["class=\"lang-select\"", "data-qed-local=\"SyntaxChecks.KeyedTagPicker@tp\""] && PureForwardHost.app.locals.any (·.id == "SyntaxChecks.KeyedTagPicker") && pf1.lang == "fr" && pf2.lang == "en"),
     ("[syn] SessionParentShell, query coalescing/invalidation, Url codecs, headInfo",
       s1._sub_0.user == some "alice" && s2.visits == 1 && s2._sub_0.user == some "alice" && s3.visits == 2 && s3._sub_0.user == some "alice" && s4._sub_0.user == some "alice" &&

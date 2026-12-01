@@ -539,7 +539,7 @@ private def httpRespSpecs : Array (String × Name × Nat) := #[
               let rStr := root.toString
               unless ctx.stateFields.contains rStr do
                 if ctx.locals.contains rStr || ctx.envVars.contains rStr || rStr == "ctx" then
-                  lowerErr stx s!"cannot mutate `{rStr}`: parameters, `env` bindings, `ctx`, and `let` bindings are immutable; only `state` fields may be mutated"
+                  lowerErr stx s!"cannot mutate `{rStr}`: parameters, `env`/`secret` bindings, `ctx`, and immutable `let` bindings cannot be mutated; declare a local with `let mut {rStr} = ...` or mutate a `state` field"
                 let avail := if ctx.stateFields.isEmpty then "this server declares no `state` fields" else s!"`state` fields: {String.intercalate ", " (ctx.stateFields.toList.map fun f => s!"`{f}`")}"
                 lowerErr stx s!"cannot mutate unknown state field `{rStr}` ({avail})"
               let _ ← checkStateRead stx ctx rStr; modify fun s => { s with mutated := pushUnique s.mutated rStr }
@@ -560,7 +560,7 @@ private def httpRespSpecs : Array (String × Name × Nat) := #[
     match steps[idx] with
     | .field fid =>
         withUpdatedPathCPS qctx steps (idx + 1) (qctx.runPure `(($curVal).$fid:ident)) mkLeafNew fun ch =>
-          k (qctx.runPure `({ $curVal with $fid:ident := srvAutoField($ch) }))
+          k (qctx.runPure `(qedRecUpd($curVal with [$fid:ident][srvAutoField($ch)])))
     | .index idxT =>
         let elemId ← freshIdent "_elem"; let hElemId ← freshIdent "_srvEqElem"
         let body ← withUpdatedPathCPS qctx steps (idx + 1) ⟨elemId⟩ mkLeafNew fun el => k (qctx.runPure `(srvSetElem($curVal, $idxT, $el)))
@@ -807,23 +807,57 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
   let some catchNode := catchNode? | do
     let (rhsTerm, steps) ← lowerValHoist qctx ctx rhsRaw
     wrapHoists qctx mode ctx steps (← bindLet qctx mode xStx ty? (if steps.isEmpty then qctx.runPure `(srvRejectUnhandledErr($rhsTerm)) else rhsTerm) (← recBlock nextCtx rest))
-  if catchNode.getKind == `Qed.Lang.catchArms then lowerErr catchNode "multi-arm `catch: case ...` is for client components; in server/service functions use `catch err:`"
-  let (rhsStx, binderStx, catchStmts) := (unwrapParens1 rhsRaw, catchNode.getArg 0, suiteStmts (catchNode.getArg 2))
-  let (errId, catchCtx, okTerm) : Ident × LowerCtx × Term := (if binderStx.isIdent then ⟨binderStx⟩ else mkIdent `_srvCatchErr, pushPatLocals ctx (collectLetBinderIds binderStx), ← recBlock nextCtx rest)
+  let rhsStx := unwrapParens1 rhsRaw
   let (scrutTerm, steps, awaitCall?) : Term × Array HoistedStep × Option (Term × Ident) ← match ← matchMonadicTarget? mode ctx rhsRaw rhsStx false with
     | some tgt => let (c, s) ← lowerValHoist qctx { ctx with callHoist := .rawMonadic } tgt; let r ← freshIdent "_catchAw"; pure (⟨r⟩, s, some (c, r))
     | none => let (r, s) ← lowerValHoist qctx ctx rhsStx; pure (r, s, none)
-  let mkUnwrap (errBody okPat okBody : Term) : Term := qctx.runPure `(match Qed.Server.SrvUnwrap.unwrap (E := Qed.Server.ApiError) $scrutTerm with | Except.error $errId:ident => $errBody | Except.ok $okPat:term => $okBody)
-  let innerTerm ← if let some fbTerm ← lowerCatchFallback? qctx catchCtx catchStmts then
-      let okValId ← freshIdent "_catchOk"; bindLet qctx mode xStx ty? (mkUnwrap fbTerm ⟨okValId.raw⟩ ⟨okValId.raw⟩) okTerm
+  let okTerm ← recBlock nextCtx rest
+  let wrapOkBranch (mkMatch : Term → Term → Term) : LowerM Term := do
+    match ty? with
+    | some ty =>
+        let okValId ← freshIdent "_catchOk"
+        pure <| mkMatch ⟨okValId.raw⟩ (qctx.runPure (mkLetBindTerm xStx (some ty) ⟨okValId.raw⟩ okTerm))
+    | none =>
+        let okPat ← if xStx.isIdent then pure ⟨xStx⟩ else if xStx.getKind == ``qedLetPatTuple then liftLowerMacro (lowerLetBinderPat xStx) else pure ⟨(mkIdent `_srvDiscard).raw⟩
+        pure <| mkMatch okPat okTerm
+  let requireTerminating (ref : Syntax) (label : String) (stmts : Array Syntax) : LowerM Unit := do
+    unless blockAlwaysTerminates ctx.loopMuts?.isSome stmts do
+      lowerErr ref (if ctx.loopMuts?.isSome then s!"{label} must end with `return`, `break`, `continue`, or a fallback value expression" else s!"{label} must either `return` on all paths or end with a fallback value expression")
+  let innerTerm ←
+    if catchNode.getKind == `Qed.Lang.catchArms then
+      let errId ← freshIdent "_srvCatchErr"
+      let armInfo ← mapLower (catchNode.getArg 1).getArgs fun c => do
+        let altTerms ← liftLowerMacro (lowerCasePatAlts (c.getArg 1))
+        let armCtx := pushPatLocals ctx (collectCasePatIds (extractCasePatAlts (c.getArg 1)))
+        let cStmts := suiteStmts (c.getArg 3)
+        let fb? ← lowerCatchFallback? qctx armCtx cStmts
+        pure (c, altTerms, armCtx, cStmts, fb?)
+      let mkUnwrapArms (errBody okPat okBody : Term) : Term :=
+        qctx.runPure `(match Qed.Server.SrvCatchArms.unwrap $scrutTerm with | Except.error $errId:ident => $errBody | Except.ok $okPat:term => $okBody)
+      if armInfo.all (·.2.2.2.2.isSome) then
+        let errMatch := qctx.runPure do
+          let alts ← Lang.mapPQ armInfo fun (_, altTerms, _, _, fb?) => mkMatchAltFromAlts altTerms fb?.get!
+          `(match $errId:ident with $[$alts:matchAlt]*)
+        let okValId ← freshIdent "_catchOk"
+        bindLet qctx mode xStx ty? (mkUnwrapArms errMatch ⟨okValId.raw⟩ ⟨okValId.raw⟩) okTerm
+      else
+        let alts ← mapLower armInfo fun (c, altTerms, armCtx, cStmts, fb?) => do
+          let armBody ← match fb? with
+            | some fbTerm => bindLet qctx mode xStx ty? fbTerm okTerm
+            | none => requireTerminating c "each `catch` `case` arm" cStmts; recBlock armCtx cStmts
+          return qctx.runPure (mkMatchAltFromAlts altTerms armBody)
+        let errMatch := qctx.runPure `(match $errId:ident with $[$alts:matchAlt]*)
+        wrapOkBranch (mkUnwrapArms errMatch)
     else
-      unless blockAlwaysTerminates ctx.loopMuts?.isSome catchStmts do
-        lowerErr stmt (if ctx.loopMuts?.isSome then "the `catch` block must end with `return`, `break`, `continue`, or a fallback value expression" else "the `catch` block must either `return` on all paths or end with a fallback value expression")
-      let errBody ← recBlock catchCtx catchStmts
-      match ty? with
-      | some ty => let okValId ← freshIdent "_catchOk"; pure <| mkUnwrap errBody ⟨okValId.raw⟩ (qctx.runPure (mkLetBindTerm xStx (some ty) ⟨okValId.raw⟩ okTerm))
-      | none => let okPat ← if xStx.isIdent then pure ⟨xStx⟩ else if xStx.getKind == ``qedLetPatTuple then liftLowerMacro (lowerLetBinderPat xStx) else pure ⟨(mkIdent `_srvDiscard).raw⟩
-                pure <| mkUnwrap errBody okPat okTerm
+      let (binderStx, catchStmts) := (catchNode.getArg 0, suiteStmts (catchNode.getArg 2))
+      let (errId, catchCtx) : Ident × LowerCtx := (if binderStx.isIdent then ⟨binderStx⟩ else mkIdent `_srvCatchErr, pushPatLocals ctx (collectLetBinderIds binderStx))
+      let mkUnwrap (errBody okPat okBody : Term) : Term :=
+        qctx.runPure `(match Qed.Server.SrvUnwrap.unwrap (E := Qed.Server.ApiError) $scrutTerm with | Except.error $errId:ident => $errBody | Except.ok $okPat:term => $okBody)
+      if let some fbTerm ← lowerCatchFallback? qctx catchCtx catchStmts then
+        let okValId ← freshIdent "_catchOk"; bindLet qctx mode xStx ty? (mkUnwrap fbTerm ⟨okValId.raw⟩ ⟨okValId.raw⟩) okTerm
+      else
+        requireTerminating stmt "the `catch` block" catchStmts
+        wrapOkBranch (mkUnwrap (← recBlock catchCtx catchStmts))
   wrapHoists qctx mode ctx steps (match awaitCall? with | some (c, r) => qctx.runPure `($c >>= fun $r:ident => $innerTerm) | none => innerTerm)
 
 @[noinline] private def lowerPureMutationStmt (qctx : PureQuotCtx) (mode : BlockMode) (pCtx : LowerCtx) (sCur : Ident) (stmt : Syntax) (rest : Array Syntax)
@@ -974,9 +1008,18 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
 @[noinline] private def lowerAssignOrExprStmt (qctx : PureQuotCtx) (mode : BlockMode) (bCtx : LowerCtx) (stmt : Syntax) (rest : Array Syntax)
     (recSame : LowerCtx → Array Syntax → LowerM Term) : LowerM Term := do
   if let some act := tryMatchLocalMut? bCtx.mutLocals stmt then
-    rejectSrvAssignPredict stmt; let (rhsTerm, steps) ← lowerValHoist qctx bCtx act.rhsSyntax
-    let newVal ← liftLowerMacro (applyLocalMutRhs act rhsTerm); let lId := act.targetIdent; let cont ← recSame bCtx rest
-    return ← wrapHoists qctx mode bCtx steps (qctx.runPure `(let $lId:ident := $newVal; $cont))
+    rejectSrvAssignPredict stmt
+    let (termSteps, idxSteps) ← withCollectedHoists <| mapLower act.path fun
+      | .field fid => pure (LValTermStep.field fid)
+      | .index idxStx => LValTermStep.index <$> (lowerExprM .val idxStx).run (bCtx, qctx)
+    let (rhsTerm, rhsSteps) ← lowerValHoist qctx bCtx act.rhsSyntax
+    let newVal ← match applyLocalMutTermPathPure qctx act termSteps rhsTerm
+        (wrapField := fun t => `(srvAutoField($t)))
+        (mkGetElem := fun arr idx => `(srvGetElem($arr, $idx)))
+        (mkSetElem := fun arr idx val => `(srvSetElem($arr, $idx, $val))) with
+      | .ok t => pure t | .error (ref, msg) => lowerErr ref msg
+    let lId := act.targetIdent; let cont ← recSame bCtx rest
+    return ← wrapHoists qctx mode bCtx (idxSteps ++ rhsSteps) (qctx.runPure `(let $lId:ident := $newVal; $cont))
   let (isPure, isInf) := (mode matches .pure .., mode matches .infallibleAsync)
   if !isInf then
     if let some (chId, rawArgs) := matchSrvEmitStmt? stmt then

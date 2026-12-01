@@ -917,6 +917,10 @@ class SrvUnwrap (E W : Type) (Val : outParam Type) where unwrap : W → Except E
 @[reducible] instance {E α : Type} [SrvErr E] : SrvUnwrap E (Except String α) α := ⟨fun | .ok a => .ok a | .error e => .error (SrvErr.ofApi (ApiError.badRequest e))⟩
 @[reducible] instance {E α : Type} [SrvErr E] : SrvUnwrap E (Option α) α := ⟨fun | some a => .ok a | none => .error (SrvErr.ofApi (ApiError.notFound "optional value was empty"))⟩
 
+class SrvCatchArms (W : Type) (Err : outParam Type) (Val : outParam Type) where unwrap : W → Except Err Val
+@[reducible] instance {E α : Type} : SrvCatchArms (Except E α) E α := ⟨id⟩
+@[reducible] instance {α : Type} : SrvCatchArms (Option α) ApiError α := ⟨fun | some a => .ok a | none => .error (ApiError.notFound "optional value was empty")⟩
+
 class SrvUnwrapOpt (W Inner : Type) (Val : outParam Type) where unwrapOpt : W → Except (Except ApiError (Option Inner)) Val
 @[reducible] instance {Inner α : Type} : SrvUnwrapOpt (Option α) Inner α := ⟨fun | some a => .ok a | none => .error (.ok none)⟩
 @[reducible] instance {Inner α : Type} : SrvUnwrapOpt (Except ApiError α) Inner α := ⟨fun | .ok a => .ok a | .error e => .error (.error e)⟩

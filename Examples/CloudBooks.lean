@@ -38,9 +38,9 @@ schema Book:
   stock : Nat    where stock <= 10000
 
 server Catalog:
-  env cfAccount = "CF_ACCOUNT_ID" ?? "demo-account"
-  env d1Db      = "CF_D1_DB_ID"   ?? "demo-db"
-  env gcsBucket = "GCS_BUCKET"    ?? "qed-covers"
+  let cfAccount = env("CF_ACCOUNT_ID", "demo-account")
+  let d1Db      = env("CF_D1_DB_ID",   "demo-db")
+  let gcsBucket = env("GCS_BUCKET",    "qed-covers")
 
   state books: Book[] = [
     Book(slot=0, id="tpil4", title="Theorem Proving in Lean 4", stock=12),

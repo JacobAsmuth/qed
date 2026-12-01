@@ -41,7 +41,7 @@ private def stripStepPrefix : Name → Name
 private def runAddFieldFacts : TacticM Unit := do
   let env ← getEnv
   if env.contains `Qed.Field.ok || env.contains `Qed.Ensured.ok || env.contains `Qed.Dict.size_remove_le then
-    replaceMainGoal [(← collectAndAssertFacts (← getMainGoal) "_qedFld" { includeFin := false, includeDictRemove := true }).1]
+    replaceMainGoal [(← collectAndAssertFacts (← getMainGoal) "_qedFld" { includeFin := false, includeDictRemove := true, rounds := 2 }).1]
 
 private def impHypSimpNames : Array Name :=
   boolSimpNames ++ boolConstSimpNames ++ valUnwrapBaseNames ++
@@ -294,6 +294,11 @@ private def fnContractSimpNames : Array Name :=
     ``Nat.min_def, ``Nat.max_def, ``Int.min_def, ``Int.max_def,
     ``Qed.Bytes.ctEq_eq_beq, ``Qed.Str.ctEq_eq_beq, ``Qed.Bytes.uint8_or_eq_zero, ``Qed.Bytes.uint8_xor_eq_zero,
     `Qed.Server.Db.SqlIdent.ofString?_isSome, `Qed.Server.Db.SqlIdent.ofString?_eq_some_iff, `Qed.Server.Db.SqlIdent.ofString?_raw_self,
+    ``Qed.Lang.qedUnwrapOpt_some, ``Qed.Lang.qedUnwrapOpt_none,
+    ``Qed.Lang.qedUnwrapOpt_ok, ``Qed.Lang.qedUnwrapOpt_error,
+    ``Qed.Lang.qedUnwrapExc_ok, ``Qed.Lang.qedUnwrapExc_error,
+    ``Qed.Lang.qedUnwrapExc_some, ``Qed.Lang.qedUnwrapExc_none,
+    ``Except.ok.injEq, ``Except.error.injEq,
     ``true_and, ``and_true, ``false_or, ``or_false, ``true_or, ``or_true, ``id_eq, ``ne_eq]
 private def ordSimpNames : Array Name := #[
   ``Qed.QedOrd.le_nat, ``Qed.QedOrd.le_int, ``Qed.QedOrd.le_char, ``Qed.QedOrd.le_string, ``Qed.QedOrd.le_bool,
@@ -1686,6 +1691,7 @@ end
     (cmpErrRef? : Option (IO.Ref (Option String)) := none) : TacticM Unit := do
   let fnConst? : Option Name ← try some <$> (realizeGlobalConstNoOverload fnId : CoreM Name) catch _ => pure none
   let g0 :: rest0 ← getGoals | return
+  let savedInit ← saveState
   -- Fast path for pure `fn` containing `for` loops: keep `ensures` implications un-introduced so
   -- prefix generalization sees `(∃ x ∈ xs, P x) → result.isSome` as a whole before any `intros`.
   let env ← getEnv
@@ -1745,6 +1751,18 @@ end
     if (← getGoals).isEmpty then return
     setGoals (← finishStringGoals (← getGoals) (withLenBounds := true))
     forEachGoal (finishFnSubgoal fnSimpCtx fnSimpSP cmpErrRef?)
+  if !(← getGoals).isEmpty && !isBlind then
+    let savedFail ← saveState
+    let extra := match fnConst? with | some c => #[c] | none => #[]
+    restoreState savedInit
+    let remInit ← closePropGoalTactic g0 extra (allowUserUnfold := true)
+    if remInit.isEmpty then setGoals rest0
+    else
+      restoreState savedFail
+      forEachGoal fun g => do
+        let saved ← saveState
+        let rem ← closePropGoalTactic g extra (allowUserUnfold := true)
+        if rem.isEmpty then setGoals [] else restoreState saved
 
 @[noinline] private def runProveFnLoopInvs (fnId thmId : Ident) (loopTacs : Array (TSyntax ``Lean.Parser.Tactic.tacticSeq)) : TacticM Unit := do
   let g0 :: _ ← getGoals | return
@@ -1873,12 +1891,18 @@ private def lowerTypeOnly (s : Syntax) : CommandElabM Term := liftMacroM (return
 
 @[noinline] def elabPureFnContracts (thmBaseId fnConstId : Ident) (paramIds : Array Ident) (paramTys : Array Term) (retTy : Term)
     (contracts : Array Syntax) (extraPreHyps : Array (Ident × Term) := #[]) (isPrivate : Bool := false)
-    (hasLoopInv : Bool := false) (loopTacs : Array (TSyntax ``Lean.Parser.Tactic.tacticSeq) := #[]) : CommandElabM Unit := do
+    (hasLoopInv : Bool := false) (loopTacs : Array (TSyntax ``Lean.Parser.Tactic.tacticSeq) := #[])
+    (hasReqParam : Bool := false) (preParsed? : Option (ParsedFnContracts × Option Term) := none) : CommandElabM Unit := do
   if contracts.isEmpty && !hasLoopInv then return
-  let parsed ← collectFnContracts #[] contracts {}
-  let reqProp? ← if parsed.requires.isEmpty then pure none else some <$> lowerContractConj parsed.requires
+  let (parsed, reqProp?) ← match preParsed? with
+    | some pr => pure pr
+    | none =>
+        let p ← collectFnContracts #[] contracts {}
+        let rp? ← if p.requires.isEmpty then pure none else some <$> lowerContractConj p.requires
+        pure (p, rp?)
   let baseBinders ← Qed.Lang.runPQ (Qed.Lang.mapPQ (paramIds.zip paramTys ++ extraPreHyps ++ match reqProp? with | some rp => #[(mkIdent `_hReq, rp)] | none => #[]) fun (i, t) => mkTypedBinder i t)
-  let rhsCall ← mkAppTerms fnConstId (paramIds.map (⟨·.raw⟩)); let paramNames := paramIds.map (·.getId.eraseMacroScopes)
+  let rhsArgs : Array Term := paramIds.map (⟨·.raw⟩) ++ if hasReqParam then #[⟨(mkIdent `_hReq).raw⟩] else #[]
+  let rhsCall ← mkAppTerms fnConstId rhsArgs; let paramNames := paramIds.map (·.getId.eraseMacroScopes)
   let mkSfx (ref : Syntax) (tag : String) (total idx : Nat) : Ident := mkIdentFrom ref (thmBaseId.getId.appendAfter (if total == 1 then tag else s!"{tag}_{idx + 1}"))
   let forIdx {α : Type} (xs : Array α) (f : Nat → α → CommandElabM Unit) : CommandElabM Unit := discard <| Qed.Lang.foldlCmd xs 0 fun i x => do f i x; return i + 1
   let mkLoopArgs : PureQuotM (Array (TSyntax ``qedLoopProveArg)) := Qed.Lang.mapPQ loopTacs fun ts => `(qedLoopProveArg| ($ts:tacticSeq))
@@ -1895,7 +1919,11 @@ private def lowerTypeOnly (s : Syntax) : CommandElabM Term := liftMacroM (return
       else let lpArgs ← mkLoopArgs; `(Lean.Parser.Tactic.tacticSeq| qedProveFnLoopInvs $fnConstId $thmId _qedLoopProve [$[$lpArgs:qedLoopProveArg],*])
     elabContractThm isPrivate thmId baseBinders "_hIf_" #[] (← Qed.Lang.runPQ `(Qed.QedLoopInvCheck $rhsCall)) none defTac
   forIdx parsed.blinds fun i bl => do
-    let thmId := mkSfx bl.ref "_blindTo" parsed.blinds.size i; let (freshVars, lhsArgs, _) ← buildBlindToArgs bl.targets paramNames paramIds paramTys
+    let thmId := mkSfx bl.ref "_blindTo" parsed.blinds.size i; let (freshVars0, lhsArgs0, _) ← buildBlindToArgs bl.targets paramNames paramIds paramTys
+    let (freshVars, lhsArgs) := if hasReqParam then
+        let hBlind := mkIdent `_hReqBlind
+        (freshVars0.push (hBlind, none), lhsArgs0.push ⟨hBlind.raw⟩)
+      else (freshVars0, lhsArgs0)
     let descLit := Syntax.mkStrLit (String.intercalate ", " (bl.targets.toList.map fmtBlindTarget))
     elabContractThm isPrivate thmId baseBinders "_hIf_" bl.guards (← mkBlindToEqProp freshVars (← mkAppTerms fnConstId lhsArgs) rhsCall) bl.tac? `(Lean.Parser.Tactic.tacticSeq| qedProveBlindTo $fnConstId $thmId $descLit)
   Qed.Lang.foldlCmd parsed.examples () fun _ ex => do
@@ -1903,6 +1931,31 @@ private def lowerTypeOnly (s : Syntax) : CommandElabM Term := liftMacroM (return
     let pBinders ← Qed.Lang.mapCmd ex.params fun ep => do Qed.Lang.runPQ (mkTypedBinder ⟨ep.getArg 0⟩ (← lowerTypeOnly (ep.getArg 2)))
     let exTac := if ex.params.isEmpty && ex.wheres.isEmpty then `(Lean.Parser.Tactic.tacticSeq| qedProveFnExample ground $fnConstId $thmId) else `(Lean.Parser.Tactic.tacticSeq| qedProveFnExample $fnConstId $thmId)
     elabContractThm isPrivate thmId pBinders "_hExWhere_" ex.wheres (← lowerContractConj ex.preds) ex.tac? exTac
+
+@[noinline] private def withFnParamDecls {α : Type} (ids : Array Ident) (tys : Array Term) (k : Term.TermElabM α) (i : Nat := 0) : Term.TermElabM α := do
+  if h : i < ids.size then
+    let ty ← try Term.elabType tys[i]! catch _ => return ← k
+    Meta.withLocalDeclD ids[i].getId ty fun _ => withFnParamDecls ids tys k (i + 1)
+  else k
+termination_by ids.size - i
+
+private def fnSimplePrimRetTypes : Array Name :=
+  #[`Nat, `Int, `Float, `Bool, `String, `Char, `Unit, `ByteArray, `Bytes, `UInt8, `UInt32, `UInt64, `Int64]
+
+@[noinline] private def inspectFnRetTy (paramIds : Array Ident) (paramTys : Array Term) (retTy : Term) : CommandElabM (PureUnwrapMode × Bool) := do
+  if let `($id:ident) := retTy then
+    if fnSimplePrimRetTypes.contains id.getId.eraseMacroScopes then return (.none, false)
+  liftTermElabM <| withFnParamDecls paramIds paramTys do
+    let tyE ← try Term.elabType retTy catch _ => return (.none, false)
+    let tyW ← Meta.whnf (← instantiateMVars tyE)
+    if tyW.isAppOfArity ``Option 1 then return (.option, false)
+    if tyW.isAppOfArity ``Except 2 then
+      let errTyTerm : Term ← match retTy with
+        | `(Except $e:term $_:term) => pure e
+        | _ => Lean.PrettyPrinter.delab tyW.getAppArgs[0]!
+      return (.except errTyTerm, false)
+    if tyW.isAppOfArity `Qed.Field 2 then return (.none, true)
+    return (.none, false)
 
 @[noinline, command_elab fnCmd] def elabFnCmd : CommandElab := fun stx => do
   let doc? := Qed.Lang.extractOptDoc (stx.getArg 0)
@@ -1920,13 +1973,23 @@ private def lowerTypeOnly (s : Syntax) : CommandElabM Term := liftMacroM (return
     return (seen', ids.push pid, tys.push pty, bs.push b)
   let optRet := stx.getArg 7
   let (isUnitRet, retTy) ← if optRet.getNumArgs == 2 then do pure (false, ← lowerTypeOnly (optRet.getArg 1)) else do pure (true, ← Qed.Lang.runPQ `(Unit))
+  let (unwrapMode, isFieldRet) ← if isUnitRet then pure (.none, false) else inspectFnRetTy paramIds paramTys retTy
   let hasLoopInvRef ← IO.mkRef false
   let loopTacsRef ← IO.mkRef (#[] : Array (TSyntax ``Lean.Parser.Tactic.tacticSeq))
+  let rawContracts := (stx.getArg 9).getArgs
+  let parsedContracts ← collectFnContracts #[] rawContracts {}
+  let reqProp? ← if parsedContracts.requires.isEmpty then pure none else some <$> lowerContractConj parsedContracts.requires
+  let defBinders ← match reqProp? with
+    | none => pure defBinders
+    | some rp => pure (defBinders.push (← Qed.Lang.runPQ `(bracketedBinder| ($(mkIdent `_hReq):ident : $rp := by qedProveField))))
   let bodyTerm ← lowerPureFnStmts s!"fn {fnId.getId}" (suiteStmts (stx.getArg 10)).toList
     (onLoopInv? := some fun tac? => do hasLoopInvRef.set true; if let some ts := tac? then loopTacsRef.modify (·.push ts))
     (allowImplicitUnit := isUnitRet)
+    (unwrapMode := unwrapMode)
+    (autoFieldReturn := isFieldRet)
+    (initLocals := paramIds.map (·.getId.eraseMacroScopes.toString))
   Qed.Lang.elabCmdWithVis isPrivate (← Qed.Lang.runPQ `(command| $[$doc?:docComment]? def $fnId $[$defBinders:bracketedBinder]* : $retTy := $bodyTerm))
-  elabPureFnContracts fnId fnId paramIds paramTys retTy (stx.getArg 9).getArgs #[] isPrivate (← hasLoopInvRef.get) (← loopTacsRef.get)
+  elabPureFnContracts fnId fnId paramIds paramTys retTy rawContracts #[] isPrivate (← hasLoopInvRef.get) (← loopTacsRef.get) (hasReqParam := reqProp?.isSome) (preParsed? := some (parsedContracts, reqProp?))
 
 end FnElab
 end Qed

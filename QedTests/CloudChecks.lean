@@ -110,13 +110,13 @@ server BadLocalSrv:
   rpc ping() -> Bool: return true
 bad_deploy "`deploy BadLocal`: database `BadLocalDb` uses ephemeral local PostgreSQL in `prod`" BadLocal BadLocalSrv
 server LoopbackEnvSrv:
-  env apiUrl = "API_URL" ?? "http://localhost:9000"
+  let apiUrl = env("API_URL", "http://localhost:9000")
   rpc ping() -> String: return apiUrl
 bad_deploy "`deploy BadLoopbackEnv`: server `LoopbackEnvSrv` `env apiUrl` (`API_URL`) has a loopback default (`http://localhost:9000`)" BadLoopbackEnv LoopbackEnvSrv
 expect_err "cannot combine `managed [...]` with explicit OIDC clauses in `auth BadMixedAuth`" in
 auth BadMixedAuth:
   managed [google]
-  issuer env("X") ?? "http://127.0.0.1:8001"
+  issuer env("X", "http://127.0.0.1:8001")
 bad_db_raw "cannot combine a default endpoint with `prod` in `database BadDefaultProdDb`" BadDefaultProdDb : postgres secret("DEFAULT_URL") || prod postgres secret("PROD_URL") ||
   table t:
     id : Nat primary_key
@@ -133,4 +133,12 @@ schema CloudLogBundle:
 example : Repr Qed.Cloud.Protocol.RuntimeLogView := inferInstance
 example : Repr (Array Qed.Cloud.Protocol.RuntimeLogView) := inferInstance
 example : Repr CloudLogBundle := inferInstance
+
+deploy SpacedUnitDeploy:
+  app NotesApp
+  timeout 5 m
+  preview:
+    on_pr true
+    ttl 7 d
+check_decls [SpacedUnitDeploy.spec_valid]
 end CloudChecks

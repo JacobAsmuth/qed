@@ -235,6 +235,6 @@ open Lean Elab Command
     elabInvariantViewCmd doc? isPrivate name view rawPreds assumeE? pf?
   else
     let fullName := (← getCurrNamespace) ++ name.getId.eraseMacroScopes
-    Qed.Verify.Core.elabStaticMetaInv "" fullName #[] #[] name rawPreds pf? doc? isPrivate
+    Qed.Verify.Core.elabStaticMetaInv "" fullName #[] #[] name rawPreds pf? doc? isPrivate (allowUserUnfold := true)
 end InvariantViewElab
 end Qed

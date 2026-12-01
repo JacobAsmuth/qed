@@ -173,15 +173,16 @@ Qed.Base64: decode_encode encode_length encodeUrl_length encode_eq_fast encodeUr
 Qed.Str: nat_toString_injective int_toString_injective str_split_sep_inj str_append_ne_of_diff_prefix
   nat_toString_all int_toString_all str_length_bounds_of_mem_list dite_eq_cases splitChar_eq_fast
   containsBytes_eq_fast
-Qed.Mapping: decode_encode
+Qed.Field: ext
 Qed.Codec: run_refine_text run_refine_textarea
 Qed: toString_field fromUTF8?_toUTF8 isSafeUrl_eq_fast isSafeRenderedKey_eq_fast isSafeAttrName_eq_fast
   isUrlAttrName_eq_fast parse_eq_parseFast
 DbChecks.EncVaultDb.entries: rowInvBool_sound
 DbChecks.EncVaultApi: save_ensures edit_ensures get_ensures
-DbChecks.Base64BoundsMap: encode_ok decode_ok roundtrip decode_encode
-DbChecks.DollarsToCentsMap: encode_ok decode_ok roundtrip decode_encode
-DbChecks.NoteCipherMap: encode_ok decode_ok roundtrip decode_encode
+DbChecks: encodeBase64Bounds base64BoundsRoundtrip decodeBase64Bounds_example_roundtrip
+  sealPrefixBytes encodeSealedNote sealedNoteRoundtrip
+  dollarsToCents dollarsCentsRoundtrip centsToDollars_example_roundtrip
+  sealNoteWith noteCipherRoundtrip
 DbChecks.FieldRenderCheck: app_view_eq
 AuthChecks.AuthApi: adminAction_mutInv0
 "
@@ -212,6 +213,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 481 do
-    throwError "expected 481 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 480 do
+    throwError "expected 480 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

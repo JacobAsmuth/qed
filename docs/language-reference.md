@@ -68,22 +68,19 @@ The Qed parser enforces indentation and specific spacing rules around several op
 
 | Rule | Valid | Invalid |
 |---|---|---|
-| Spaces around `->` in signatures and implications | `fn f(x: Nat) -> Nat:` | `fn f(x: Nat)->Nat:` |
-| Spaces around `=>` in lambdas, `where`, and stubs | `x => x + 1`, `(a, b) => a + b` | `x=>x+1` |
-| Spaces around `??` in `env` and `secret` defaults | `env("K") ?? "v"` | `env("K")??"v"` |
 | No space before `(` in calls and typed clauses | `f(x)`, `Vector(3)`, `on_send(x: T):`, `project(r: R):`, `header("H")`, `expect ok(v)` | `f (x)`, `Vector (3)` |
 | No space before postfix `[`, `?`, or `.` | `xs[i]`, `xs[i]?`, `x?`, `a.b` | `xs [i]`, `x ?` |
 | Multiline method chains | Indent `.method(...)` strictly past the line start | Unindented `.method(...)` |
 | Comments | `-- line`, `/- block -/`, `/-- doc comment -/` | `//`, `#` |
 | Block indentation | Indent children past their parent and align siblings at the same column | Misaligned siblings |
 | Inline suites | `if cond: x += 1; return x` | Mixing inline and indented statements |
-| Visibility | `private` before `const`, `field`, `enum`, `schema`, `mapping`, `router`, `fn`, or top-level `invariant` | `private component` or `private server` |
+| Visibility | `private` before `const`, `field`, `enum`, `schema`, `router`, `fn`, or top-level `invariant` | `private component` or `private server` |
 
 ---
 
 ## 2. Core Grammar
 
-The unified core grammar in `Qed/Lang.lean` is shared across `fn`, `component`, `server`, `service`, `database`, `external`, `schema`, `enum`, `field`, `const`, `mapping`, `router`, `auth`, `deploy`, `invariant`, and JSX `{...}` expressions.
+The unified core grammar in `Qed/Lang.lean` is shared across `fn`, `component`, `server`, `service`, `database`, `external`, `schema`, `enum`, `field`, `const`, `router`, `auth`, `deploy`, `invariant`, and JSX `{...}` expressions.
 
 ### 2.1 Types
 
@@ -115,7 +112,7 @@ Listed from highest precedence to lowest:
 | Atom | `f"hello {name}, {n + 1}"` | String interpolation calling `toString` on each `{expr}`. Use `{{` and `}}` for literal braces. |
 | Atom | `sql!"table_name"` | Compile-time validated `SqlIdent` |
 | Atom | `url("/path")`, `url("https://...")` | Compile-time validated `Url` |
-| Atom | `env("KEY") [?? "default"]`, `secret("KEY") [?? "default"]` | Validated env and secret references in `database`, `auth`, and `external` |
+| Atom | `env("KEY", "default")`, `secret("KEY")` | Validated config (`env`, strictly 2 args with default, never added to `secrets`) and required secrets (`secret`, strictly 1 arg, redacted, added to `secrets`) in `server`, `service`, `database`, `auth`, and `external` |
 | Atom | `[e1, e2]` | Polymorphic `Array` or `List`, defaulting to `Array` |
 | Atom | `{k1: v1, k2: v2}` | Dictionary literal lowered to `Dict.ofList [(k1, v1), ...]` |
 | Atom | `{f1 = v1, f2 = v2}` | Record literal when the expected struct type is known |
@@ -138,7 +135,7 @@ Listed from highest precedence to lowest:
 | 30 | `a or b` | Right-associative short-circuiting logical OR |
 | 25 | `a -> b` | Logical implication in `Prop`, or `!a \|\| b` in `Bool` |
 | 20 | `a if cond else b` | Conditional expression. `else` is optional in JSX attributes and children and defaults to empty. |
-| 18 | `x => body`, `(a, b: T) => body`, `((a, b)) => body` | Lambdas with spaces required around `=>`. Supports tuple destructuring. |
+| 18 | `x => body`, `(a, b: T) => body`, `((a, b)) => body` | Lambdas. Supports tuple destructuring. |
 | 15 | `all x in xs: p`, `any x in xs: p`, `all x[: T], y[: U]: p`, `any ...` | Quantifiers. Bounded `in` works in both `Prop` and `Bool`; unbounded quantifiers are `Prop`-only. |
 | 10 | `let p [: T] = v; body` | Local `let` expression |
 | 10 | `if c: a [elif c2: b] [else: d]` | Block conditional expression. `else` is optional in JSX or `Prop` implications. |
@@ -172,16 +169,15 @@ A suite is either semicolon-separated statements on the same line after `:` or a
 - `return [expr]`.
 - `let pat [: T] = expr` binds an immutable local variable or tuple pattern `(a, b)`.
 - `let pat = expr else: suite` and inline `let pat = expr else return ...` provide early exits on refutable patterns.
-- `let mut x [: T] = expr` declares a mutable local variable. Mutable locals cannot be shadowed or re-declared in the same scope.
-- `lhs op= rhs` supports `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, and `>>=`, where `lhs` is `x`, `x.f`, `x.f.g`, `x[i]`, or `x[i].f`.
+- `let mut x [: T] = expr` declares a mutable local variable in `fn`, `server`/`service`, and `component` `action`/`mut fn`. Mutable locals cannot be shadowed or re-declared in the same scope.
+- `lhs op= rhs` supports `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, and `>>=`, where `lhs` is any nested field/index path (`x`, `x.f`, `x.f.g`, `x[i]`, `x[i].f`, `x[i][j]`) rooted at a `let mut` local or `state` field.
 - `if cond: suite`, optional `elif cond2: suite` branches, and optional `else: suite`.
 - `if let pat = expr: suite`, optional `elif let ...` branches, and optional `else: suite`.
 - `match e1, ...: case p1 | p2: suite ...`.
-- `for pat in iter:` with optional `invariant pred [prove: tactics]` lines followed by a suite.
-- Bare statement calls: `arr.push(x)`, `dict.remove(k)`, `ev.emit(...)`, `ch.send(...)`, `Cmd` calls, `q.refetch()`, `q.invalidate()`, `q.update(f)`, `q.set(v)`, `invalidate(q1, q2)`, `setCookie(...)`, `clearCookie(...)`, `send(...)`, and `await ...`.
+- `for pat in iter:` with optional `invariant pred [prove: tactics]` lines (in pure `fn`) followed by a suite. Supported in `fn`, `server`/`service`, and `component` `action`/`mut fn`.
+- Bare statement calls: `arr.push(x)` (including nested `box.xs.push(x)`), `dict.remove(k)` (including nested `box.d.remove(k)`), `ev.emit(...)`, `ch.send(...)`, `Cmd` calls, `q.refetch()`, `q.invalidate()`, `q.update(f)`, `q.set(v)`, `invalidate(q1, q2)`, `setCookie(...)`, `clearCookie(...)`, `send(...)`, and `await ...`.
 - Server-only block statements: `atomic: suite` and `<db>.transaction [as tx]: suite`.
-- Client-only `await` clauses: `predict expr`, `predict: suite`, `on_confirm: suite`, `rollback[(actual)]: suite`, and `catch: case ...:`.
-- Server-only `await` clause: `let x = await call(...) catch err: suite`.
+- `await` / fallible `let` clauses: `catch err: suite` and `catch: case ...:` work in both `component` and `server`/`service`. Client-only optimistic clauses: `predict expr`, `predict: suite`, `on_confirm: suite`, `rollback[(actual)]: suite`.
 
 ---
 
@@ -255,27 +251,7 @@ schema [private] Name[(ctx: T, ...)]:
 
 Every `schema` is checked for satisfiability at compile time, and all default values must satisfy their `where` predicates.
 
-### 3.5 Bidirectional Codecs with `mapping`
-
-```lean
-mapping [private] Name[(ctx: T)]:
-  from [x :] SrcType [where pred1, pred2]
-  to [y :] DstType [where pred1, pred2]
-  using [lemma1, lemma2]
-  encode(x):
-    return ...
-  decode(y):
-    let bytes = Proto.decodeHex(y)?
-    if bad: return fail("invalid")
-    return Proto.decode(bytes)?
-  prove:
-    case encode_ok: ...
-    case roundtrip: ...
-```
-
-`mapping` proves that `encode` produces valid `to` values and that `decode (encode x) == .ok x`. Inside `decode`, `?` unwraps `Option` or `Except`, and `fail("msg")` returns `.error "msg"`.
-
-### 3.6 Bijective URL Routing with `router`
+### 3.5 Bijective URL Routing with `router`
 
 ```lean
 router [private] Name:
@@ -289,7 +265,7 @@ router [private] Name:
 - Overlapping route shapes fail at compile time, and Qed proves `fromPath (toPath r) = some r`.
 - `router` generates `Name.toPath`, `Name.toUrl`, `Name.fromPath`, `Name.round_trip`, JSON and Protobuf codecs, and `ToHref` so route values work directly in `<a href={Name.post(1, "hi")}>` and `Cmd.navigate(...)`.
 
-### 3.7 Verified Pure Functions with `fn`
+### 3.6 Verified Pure Functions with `fn`
 
 ```lean
 fn [private] [Type.]name(p1: T1 [= def1], p2: T2) -> RetType:
@@ -300,16 +276,32 @@ fn [private] [Type.]name(p1: T1 [= def1], p2: T2) -> RetType:
     ensures ...
     blindTo ...
   example exName[(x: T)] [where guard]: pred [prove: tactics]
-  -- body statements: supports let mut, for with invariant, break, continue, return
+  -- body statements: supports let mut, for with invariant, break, continue, return, and `?`
 ```
 
 - **Method syntax:** Declaring `fn OrderRole.rank(self: OrderRole) -> Nat:` enables dot calls such as `role.rank()`.
 - **Multiline signatures:** Parameter lists may span multiple lines.
+- **Fallible `?` unwrap:** Inside a `fn` returning `T?` (`Option T`) or `Except E T`, postfix `?` short-circuits on `none` or `.error` (including unwrapping `Option` inside `Except String`, or `Except` inside `Option`, and inside `for` loops).
+- **Refined `field` returns:** When `RetType` is a `field` type, `return expr` automatically checks and wraps the refinement proof against local guards and `Field.ok` hypotheses (or you can pass an explicit proof via `MyField.make(val, by ...)`).
 - **Contracts:**
-  - `requires` generates proof obligations at call sites and hypotheses inside `ensures` and `blindTo`.
+  - `requires` supplies precondition hypotheses inside `ensures` and `blindTo`.
   - `ensures` binds `result`. It supports relational self-calls and injectivity proofs such as `ensures all a2, b2: result == f(a2, b2) -> a == a2 and b == b2`, as well as one-armed `if` and `if let` forms like `ensures if let some(v) = result: ...`.
   - `blindTo target` proves non-interference, guaranteeing that changing `target` cannot change the return value. Targets may be `param`, `param.field`, or `param.{f1, f2}`.
-  - `example` checks ground tests via kernel reduction, or proves universally quantified lemmas when parameterized.
+  - `example` checks ground tests via kernel reduction, or proves universally quantified lemmas (such as codec round-trips) when parameterized.
+- **Bidirectional codecs with `field`, `fn`, and `invariant`:** Combine `field` types with pure `encode`/`decode` functions and a parameterized `example` or top-level `invariant`:
+  ```lean
+  field SealedBytes : Bytes  where bs => 29 <= bs.size <= 228
+  field Ciphertext  : String where s  => 40 <= s.length <= 304
+
+  fn encodeB64(bs: SealedBytes) -> Ciphertext:
+    return Qed.Base64.encode(bs)
+
+  fn decodeB64(s: String) -> Except String SealedBytes:
+    return SealedBytes.parse(Qed.Base64.decode(s)?)
+
+  invariant b64Roundtrip:
+    all bs : SealedBytes: decodeB64(encodeB64(bs)) == .ok(bs)
+  ```
 - **Loop invariants:**
   ```lean
   for x in xs:
@@ -358,8 +350,8 @@ component Name:
     status 200
     meta "og:title", "App"
     redirect MyRoute.home, status = 301
-  fn pureHelper(x: T) -> R: suite               -- pure helper; auto-captures referenced state and props
-  fn mutHelper(x: T): suite                     -- mutating or async helper without -> R
+  fn pureHelper(x: T) [-> R]: suite             -- pure helper (omitting -> R means -> Unit); auto-captures state and props
+  mut fn mutHelper(x: T): suite                 -- explicit mutating or async state helper (cannot declare -> R)
   action actName[(p: T, ...)]: suite
   invariant invName: pred1, pred2 [holds_in view [assuming p]] [using [l1]] [prove: ...]
   invariant rowInv: pred for_each rows [holds_in view] [using lem] [prove: ...]
@@ -467,7 +459,7 @@ There are three ways to call an RPC from a client `action` or `fn`:
      stock = remaining
    ```
    - Call sites must prove every server `requires` precondition, including `user.isSome` when the server requires `auth` or `ctx.userId != none`.
-   - Every `fail(.tag)` variant declared by the RPC must be handled or covered by `case _:`.
+   - Every `fail(.tag)` variant declared by the RPC must be handled or covered by `case _:`. When an RPC declares no `fail(.tag)` variants and does not return `T?`, you can use the shorthand `catch err: suite` (equivalent to `catch: case .failed(err): suite`).
    - Server `ensures` postconditions become known facts about `remaining` after `await`.
 3. **Verified optimistic UI with `predict`, `on_confirm:`, and `rollback:`:**
    ```lean
@@ -588,10 +580,12 @@ style mutedLabel:
   invariant navTabs: exactlyOneOf(["t1", "t2", "t3"], tabOn, tabOff)
   ```
   Predicates referencing view helpers automatically bind to `view`. Write `holds_in view [assuming extraPred]` to make the binding or precondition explicit.
-- **Top-level view invariant:**
+- **Top-level view and pure invariants:**
   ```lean
   invariant navOk: exactlyOneOf(["a", "b"], navOn, navOff) holds_in navView [assuming (s => s.ready)]
+  invariant b64Roundtrip: all bs : SealedBytes: decodeB64(encodeB64(bs)) == .ok(bs)
   ```
+  Top-level invariants without `holds_in` verify ground static metadata assertions as well as universally quantified properties over pure `fn` and `field` definitions, with an optional `prove:` block.
 - **Manual proof escape hatch with `prove:`:**
   ```lean
   invariant uniqueIds: all i, j: i < j < rows.size -> rows[i].id != rows[j].id
@@ -683,9 +677,9 @@ auth AppAuth:
 
 -- Option B: Explicit OIDC; cannot mix with managed
 auth CustomAuth:
-  issuer       env("OIDC_ISSUER") ?? "http://127.0.0.1:8001"
-  audience     env("OIDC_AUDIENCE") ?? "my-app"
-  clientId     env("OIDC_CLIENT_ID") ?? "my-app"
+  issuer       env("OIDC_ISSUER", "http://127.0.0.1:8001")
+  audience     env("OIDC_AUDIENCE", "my-app")
+  clientId     env("OIDC_CLIENT_ID", "my-app")
   clientSecret secret("OIDC_CLIENT_SECRET")             -- optional for public PKCE clients
   providers    [google, github]
   session ttl  = 3600
@@ -868,7 +862,7 @@ db.transaction as tx:                                                       -- a
 ```lean
 service BillingSvc:                                     -- reusable stateless backend module; no state or use auth
   use db : AppDb
-  secret stripeKey = "STRIPE_KEY"
+  let stripeKey = secret("STRIPE_KEY")
   read_only fn getBalance(orgId: Nat) -> Nat!:
     requires auth
     return await db.orgs.where(r => r.id == orgId).sum("cents")?
@@ -883,9 +877,9 @@ server [stateless] AppServer:                           -- stateless forbids in-
   use auth : AppAuth
   use db   : AppDb
   use bill : BillingSvc
-  env    appUrl = "APP_URL" ?? "https://app.example.com"
-  secret webhookSec = "WEBHOOK_SECRET"
-  state  reqCount : Nat = 0
+  let appUrl = env("APP_URL", "https://app.example.com") -- infallible String; never added to secrets
+  let webhookSec = secret("WEBHOOK_SECRET")              -- redacted Secret; required at runtime and added to secrets
+  state reqCount [: Nat] = 0                             -- type annotation is optional when inferred from initializer
 
   invariant nonNeg: reqCount >= 0
   invariant mono:   reqCount >= old(reqCount)
@@ -902,12 +896,12 @@ server [stateless] AppServer:                           -- stateless forbids in-
 
   -- Private helper fn; may take tx: db.Tx to run inside caller's transaction
   [read_only] fn findOwned(id: Nat, tx: db.Tx) -> AppDb.notes?!:
-    requires auth
+    requires auth(user)
     return await tx.notes.where(r => r.id == id and r.ownerId == user.id).findOne()?
 
   -- Client-callable Protobuf RPC
   [read_only] rpc getNote(id: Nat) -> AppDb.notes?!:
-    requires auth(u)                                    -- custom binder u : AppAuth.User when use auth is set, else u : String
+    requires auth(u)                                    -- explicit binder u : AppAuth.User when use auth is set, else u : String
     ensures if let some(n) = result: n.id == id
     no_db_write, no_http
     return await db.notes.where(r => r.id == id and r.ownerId == u.id).findOne()?
@@ -986,9 +980,9 @@ server [stateless] AppServer:                           -- stateless forbids in-
   - If a handler contains any `await` or `transaction`, every in-memory `state` read or write must sit inside an `atomic:` block, and `await` is forbidden inside `atomic:`.
   - If a handler has no `await`, omit `atomic:`. The compiler rejects redundant `atomic:` blocks because the entire handler already executes atomically.
 - **Transaction restrictions:** Inside `db.transaction [as tx]:`, Qed forbids nested transactions, `atomic:`, outbound HTTP via `external`, `Webhook`, or `Http`, `Db.postgres`, `ch.emit`, `setCookie`, `clearCookie`, `send`, `Time.sleep*`, `Fs.*`, `Proc.*`, and queries on a different database.
-- **Error propagation:** Every fallible `await` must either end with `?` to propagate errors automatically, bind via `let x = await ... catch err: ...`, or be returned directly.
+- **Error propagation:** Every fallible `await` must either end with `?` to propagate errors automatically, bind via `let x = await ... catch err: ...` or `let x = await ... catch: case ...:` (matching `ApiError` or custom `Except E A` error constructors), or be returned directly.
 - **Contracts:** Handlers support `requires`, `ensures`, `ensures_fails [code]`, effect bans `no_http`, `no_decrypt`, `no_crypto`, `no_db_write`, `no_proc`, and `no_fs`, `blindTo`, and conditional `if cond: <contracts>` blocks.
-- **Auth shorthand:** `requires auth` checks `ctx.userId != none` and automatically proves `1 <= id.length <= 128`. It binds `user : MyAuth.User` when the server declares `use auth : MyAuth`, or `uid : String` when no `use auth` is declared or inside a `service`. Pass a custom binder name with `requires auth(customName)`.
+- **Auth guard & explicit binding:** Bare `requires auth` enforces `ctx.userId != none` (and proves `1 <= id.length <= 128`) without silently binding any variable in scope. Write `requires auth(name)` to explicitly bind `name : MyAuth.User` when the server declares `use auth : MyAuth`, or `name : String` when no `use auth` is declared or inside a `service`.
 - **Server `example` bindings:** Assertions can inspect `result`, `status`, `body` after HTTP routes, `state`, `http_calls`, `http`, `decrypt_calls`, `encrypt_calls`, `db_queries`, `cookies`, `slept_ms`, `proc_calls`, and `db_count("tbl")`.
 
 ### 7.6 Pairing Client and Server with `fullstack`
@@ -1090,18 +1084,18 @@ server stateless TasksApi:
   use db   : TasksDb
 
   read_only rpc list() -> TasksDb.tasks[]!:
-    requires auth
+    requires auth(user)
     ensures all t in result: 1 <= t.title.length <= 120
     return await db.tasks.where(r => r.ownerId == user.id).orderBy("-id").select()?
 
   rpc create(input: NewTask) -> Nat!:
-    requires auth
+    requires auth(user)
     let id = Time.nowMs()
     await db.tasks.insert(id = id, ownerId = user.id, title = input.title.val, done = false)?
     return id
 
   rpc toggle(id: Nat) -> TasksDb.tasks?!:
-    requires auth
+    requires auth(user)
     return await db.tasks.where(r => r.id == id and r.ownerId == user.id).updateOne(r => { done = not r.done })?
 
 style page:
@@ -1131,8 +1125,8 @@ component TasksApp:
 
   action add(input: NewTask):
     if not user.isSome: return
-    let _ = await TasksApi.create(input) catch:
-      case .failed(err): status = err
+    let _ = await TasksApi.create(input) catch err:
+      status = err
     draft = NewTask.Draft.empty
     tasks.refetch()
 
@@ -1180,13 +1174,13 @@ deploy Prod:
 ## 10. Common Pitfalls
 
 1. **Writing `Array T` or `Option T`:** Always write `T[]` and `T?`.
-2. **Missing spaces around `->` or `=>`:** Write `x => x + 1` and `fn f(x: Nat) -> Nat:`.
+2. **Omitting `mut` on mutating component helpers:** Inside a `component`, plain `fn name(...):` is always pure (defaulting to `-> Unit` when `-> R` is omitted). Declare state-mutating or `await`-using helpers with `mut fn name(...):`.
 3. **Awaiting fast local or pure builtins:** Never write `await Time.nowMs()`, `await Random.uuid()`, `await newId()`, or `await Crypto.sha256(...)`. Call them directly without `await`, and append `?` only for `newId()?` and `mintBearerToken(...)?`.
 4. **Touching server `state` outside `atomic:` in async handlers:** Wrap state reads and writes in `atomic:` whenever a handler contains `await`, and omit `atomic:` when it does not.
 5. **Forgetting `policy` on a `database` `table`:** Omitted policies default to DENY via `False`, causing every query to fail its policy proof. Always declare `policy read` and `policy write`, or individual `insert`, `update`, and `delete` policies.
 6. **Putting `<tr>` directly inside `<table>`:** HTML5 validation requires `<tbody>`, `<thead>`, or `<tfoot>` around `<tr>`.
 7. **Passing plain strings to `href`, `src`, or `action`:** Use `url("/path")`, `url("https://...")`, a `Router` value, or `Auth.loginUrl(...)`.
-8. **Mixing up client `catch:` and server `catch err:`:** In `component`, write `let x = await Srv.f() catch:` with indented `case .tag:` and `case .failed(e):` arms. In `server`, write `let x = await ... catch err:` with a single variable and block.
+8. **Using `catch err:` on a component RPC with typed errors or `Option`:** Both `component` and `server` support `catch err:` and `catch: case ...:`, but in `component`, `catch err:` is allowed only when the RPC has no `fail(.tag)` variants and does not return `T?`. Otherwise use `catch:` with explicit `case .tag:` / `case .none:` / `case .failed(e):` arms.
 9. **Forgetting `if user.isSome:` before auth-protected calls:** The client must prove every server `requires` precondition, including `user.isSome` and parameter bounds, at the call site.
 10. **Mutating a `let` variable:** Use `let mut x = ...` for mutable locals. `let x = ...` is immutable.
 11. **Mixing typed and untyped `fail` in one RPC:** Use `fail(.tag[, msg])` everywhere in a given `rpc`, or `fail(code, msg)` and `fail(msg)` everywhere. Typed `fail(.tag)` is valid only in `rpc`, not helper `fn` or `service` `fn`.
@@ -1194,6 +1188,7 @@ deploy Prod:
 13. **Putting `requires` or `ensures` after statements:** All contracts, including `requires`, `ensures`, `blindTo`, `no_*`, and `if:` contract blocks, must come at the top of the body before the first executable statement.
 14. **Calling `query` on a mutating RPC:** `query` accepts only read-only RPCs. Mark read-only database RPCs with `read_only rpc` when needed.
 15. **Multi-region `deploy` on a stateful server:** Remove in-memory `state` or mark `server stateless` and move state into `database` before listing multiple `regions`.
-16. **Confusing the `requires auth` binder:** With `use auth : MyAuth` on a server, `requires auth` binds `user : MyAuth.User`, so read `user.id`. Without `use auth`, it binds `uid : String`.
-17. **Mixing a single element and a `<>...</>` fragment in `if`/`else` JSX:** Both branches of `{if c: a else: b}` must have the same type, either both single `Html` elements or both `<>...</>` fragments.
-18. **Using `onKeyDown` or `role` incorrectly in JSX:** Keyboard handlers are spelled `onKeydown` and `onKeyup` with lowercase `d` and `u`. `role="x"` sets `data-role="x"` for Qed view invariants; use `ariaRole="dialog"` for WAI-ARIA `role`.
+16. **Expecting bare `requires auth` to bind `user` or `uid`:** Bare `requires auth` only enforces authentication (`ctx.userId != none`) without injecting a variable. Write `requires auth(user)` (or `requires auth(uid)`) when you want the authenticated user/id bound in scope.
+17. **Passing a fallback to `secret(...)` or omitting the default on `env(...)`:** `secret("KEY")` takes strictly one argument (no hardcoded defaults); `env("KEY", "default")` takes strictly two arguments and is always an infallible `String`.
+18. **Mixing a single element and a `<>...</>` fragment in `if`/`else` JSX:** Both branches of `{if c: a else: b}` must have the same type, either both single `Html` elements or both `<>...</>` fragments.
+19. **Using `onKeyDown` or `role` incorrectly in JSX:** Keyboard handlers are spelled `onKeydown` and `onKeyup` with lowercase `d` and `u`. `role="x"` sets `data-role="x"` for Qed view invariants; use `ariaRole="dialog"` for WAI-ARIA `role`.

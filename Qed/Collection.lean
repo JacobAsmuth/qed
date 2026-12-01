@@ -431,6 +431,27 @@ instance (c : Char) (s : String) : Decidable (QedMemProp.memProp c s) := inferIn
 @[reducible, inline] def qedInList {α : Type} [BEq α] (x : α) (xs : List α) : Bool := QedMem.mem x xs
 @[reducible, inline] def qedInListProp {α : Type} (x : α) (xs : List α) : Prop := QedMemProp.memProp x xs
 
+/-- Unwraps `Option` or `Except` values via postfix `?` inside pure `fn` bodies returning `Option` or `Except`. -/
+class QedUnwrap (M : Type → Type) (W : Type) (Val : outParam Type) where
+  unwrap : W → M Val
+
+@[reducible, inline] instance {α : Type} : QedUnwrap Option (Option α) α := ⟨id⟩
+@[reducible, inline] instance {ε α : Type} : QedUnwrap Option (Except ε α) α := ⟨fun | .ok a => some a | .error _ => none⟩
+@[reducible, inline] instance {ε α : Type} : QedUnwrap (Except ε) (Except ε α) α := ⟨id⟩
+@[reducible, inline] instance {α : Type} : QedUnwrap (Except String) (Option α) α := ⟨fun | some a => .ok a | none => .error "expected value"⟩
+
+@[reducible, inline] def qedUnwrapOpt {W α : Type} [QedUnwrap Option W α] (w : W) : Option α := QedUnwrap.unwrap (M := Option) w
+@[reducible, inline] def qedUnwrapExc (ε : Type) {W α : Type} [QedUnwrap (Except ε) W α] (w : W) : Except ε α := QedUnwrap.unwrap (M := Except ε) w
+
+@[simp] theorem qedUnwrapOpt_some {α : Type} (a : α) : qedUnwrapOpt (some a) = some a := rfl
+@[simp] theorem qedUnwrapOpt_none {α : Type} : qedUnwrapOpt (none : Option α) = none := rfl
+@[simp] theorem qedUnwrapOpt_ok {ε α : Type} (a : α) : qedUnwrapOpt (Except.ok a : Except ε α) = some a := rfl
+@[simp] theorem qedUnwrapOpt_error {ε α : Type} (e : ε) : qedUnwrapOpt (Except.error e : Except ε α) = none := rfl
+@[simp] theorem qedUnwrapExc_ok {ε α : Type} (a : α) : qedUnwrapExc ε (Except.ok a : Except ε α) = .ok a := rfl
+@[simp] theorem qedUnwrapExc_error {ε α : Type} (e : ε) : qedUnwrapExc ε (Except.error e : Except ε α) = .error e := rfl
+@[simp] theorem qedUnwrapExc_some {α : Type} (a : α) : qedUnwrapExc String (some a : Option α) = .ok a := rfl
+@[simp] theorem qedUnwrapExc_none {α : Type} : qedUnwrapExc String (none : Option α) = .error "expected value" := rfl
+
 end Lang
 
 /-! ## Component Primitive, `Array.sortBy`, and `ForEach` Preservation Lemmas -/

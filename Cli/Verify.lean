@@ -594,7 +594,7 @@ private partial def reachesGraph (adj : Std.HashMap String (Array String)) (targ
       ("Qed.Server.FnElab", "Qed.Server.External"), ("Qed.Invariant.State", "Qed.Runtime.App"),
       ("Qed.Invariant.View", "Qed.Runtime.App"), ("Qed.Invariant.ForEach", "Qed.Runtime.App"),
       ("Qed.Invariant.View", "Qed.Invariant.State"), ("Qed.Schema", "Qed.Runtime.Verify"),
-      ("Qed.Mapping", "Qed.Runtime.Verify"), ("Qed.Component.Rewrite", "Qed.Runtime.Verify")].foldlM (init := ok1) fun ok (src, dst) => do
+      ("Qed.Component.Rewrite", "Qed.Runtime.Verify")].foldlM (init := ok1) fun ok (src, dst) => do
     if adj.contains src && reaches src dst then
       IO.eprintln (red s!"  build-graph regression: `{src}` reaches forbidden dependency `{dst}`"); return false
     else return ok

@@ -204,7 +204,7 @@ server GuardedApi:
   read_only rpc readHits() -> Nat!: return readHitsHelper()?
   read_only rpc billingUrl() -> Qed.Url: return url("https://billing.example.com/portal")
   rpc hello() -> String!:
-    requires auth
+    requires auth(uid)
     let n = bump(1)?
     let id = Qed.Server.newId("req_")?
     if id.val.length < 1: return fail(400, "unreachable")
@@ -213,7 +213,7 @@ server GuardedApi:
     requires auth(callerId)
     return callerId
   rpc createToken() -> (String, String)!:
-    requires auth
+    requires auth(uid)
     return mintAndHash(uid)?
   rpc revokeHeader(hdr: String) -> Unit: revoked.push(hdr)
   get "/api/ping": return Qed.Server.HttpResponse.text("pong")
@@ -269,8 +269,8 @@ fn checkPureGuardAndProve(opt: (Nat, Nat)?, bonus: Nat = 1) -> Nat:
   let some((a, b)) = opt else return doublePlus(bonus)
   return doublePlus(a + b + bonus)
 service Webhooks:
-  secret signingKey = "WEBHOOK_SECRET"
-  env region = "APP_REGION" ?? "us-central1"
+  let signingKey = secret("WEBHOOK_SECRET")
+  let region = env("APP_REGION", "us-central1")
   fn parseSigHeader(hdr: String) -> (Nat, String)?:
     match Qed.Str.splitChar(hdr, ','):
       case [tsStr, sig]:
@@ -329,7 +329,7 @@ database ExVaultDb:
     payload : encrypted(String, key = secret("VAULT_KEY"))
     policy read, write requires some(ownerId) == ctx.userId
 service BatchSyncSvc:
-  env region = "SYNC_REGION" ?? "us-west1"
+  let region = env("SYNC_REGION", "us-west1")
   fn syncAll(ids: String[]) -> Nat!:
     if ids == []: no_http
     no_db_write
@@ -372,11 +372,11 @@ server VaultExApi:
   state counter : Nat = 0
   invariant counterCap: counter <= 100
   read_only rpc listMeta() -> ExVaultDb.vault_items.Meta[]!:
-    requires auth
+    requires auth(uid)
     no_http, no_decrypt, no_db_write
     return await db.vault_items.where(r => r.ownerId == uid).orderBy("id").selectMeta()?
   rpc saveItem(id: String, label: String, payload: String) -> ExVaultDb.vault_items!:
-    requires auth, 1 <= id.length <= 64, 1 <= label.length <= 120, 1 <= uid.length <= 64
+    requires auth(uid), 1 <= id.length <= 64, 1 <= label.length <= 120, 1 <= uid.length <= 64
     no_http
     return await db.vault_items.insert(id = id, ownerId = uid, label = label, payload = payload)?
   rpc bumpAndStamp() -> Nat!:
@@ -441,12 +441,12 @@ bad_svc "Server invariant `no_http` failed in `sneaky`" BadNoHttpSvc :
     return await ItemSyncApi.syncOne(id)?
 bad_db "Server invariant `no_decrypt` failed in `readSecret`" ExVaultDb :
   read_only rpc readSecret() -> ExVaultDb.vault_items[]!:
-    requires auth
+    requires auth(uid)
     no_decrypt
     return await db.vault_items.where(r => r.ownerId == uid).select()?
 bad_db "Server invariant `no_db_write` failed in `sneakyInsert`" ExVaultDb :
   rpc sneakyInsert(id: String, label: String, payload: String) -> ExVaultDb.vault_items!:
-    requires auth, 1 <= id.length <= 64, 1 <= label.length <= 120, 1 <= uid.length <= 64
+    requires auth(uid), 1 <= id.length <= 64, 1 <= label.length <= 120, 1 <= uid.length <= 64
     no_db_write
     return await db.vault_items.insert(id = id, ownerId = uid, label = label, payload = payload)?
 bad_svc "Server postcondition `ensures ensures_fails 400` failed in `actuallySucceeds`" BadEnsuresFailsSvc :
@@ -660,13 +660,13 @@ server stateless MetaGuardedApi:
   get "/api/health":
     return text("ok")
   get "/api/me":
-    requires auth
+    requires auth(uid)
     return text(uid)
   read_only rpc health() -> String:
     no_http, no_db_write, no_proc, no_fs
     return "ok"
   read_only rpc whoami() -> String:
-    requires auth
+    requires auth(uid)
     no_http, no_db_write, no_proc, no_fs
     return uid
   every 5s pollWorkerJob -> Bool:
@@ -1021,4 +1021,114 @@ service CodecFastChecksSvc:
   example protoFastCodecs:
     call runProto()
     expect result == true
+
+/-! ## Server Ergonomics & Explicitness Checks (`env`/`secret`, `state` inference, nested `let mut`, `catch: case`, `requires auth`) -/
+
+external CompactExtApi:
+  base "https://compact.example.com"
+  auth header("X-Key",secret("COMPACT_API_KEY"))
+  get "/item/{id}" getItem(id: String)->String
+
+enum ParseScoreErr:
+  empty
+  overflow
+
+schema SrvMutBox:
+  a  : Nat = 0
+  xs : Nat[] = []
+
+fn parseScoreRes(s: String) -> Except ParseScoreErr Nat:
+  if s == "": return .error(.empty)
+  if s == "big": return .error(.overflow)
+  return .ok(s.length)
+
+server ErgoUnifiedSrv:
+  let region = env("ERGO_REGION", "us-east1")
+  let apiKey = secret("ERGO_SECRET_KEY")
+  state count = 0
+  state label = "init"
+  state active = true
+  invariant nonNeg: count >= 0
+  rpc compactSig(x: Nat)->Nat: return x + 1
+  rpc bumpInferred() -> (Nat, String, Bool):
+    count += 1
+    return (count, label, active)
+  rpc envConfig() -> String:
+    return region
+  rpc nestedLocalMut() -> (Nat, Nat[]):
+    let mut box = SrvMutBox(a = 1, xs = [10, 20])
+    box.a += 4
+    box.xs[0] = 99
+    box.xs.push(30)
+    return (box.a, box.xs)
+  rpc catchEnumFallback(raw: String) -> Nat!:
+    let n = parseScoreRes(raw) catch:
+      case .empty: 0
+      case .overflow: 100
+    return n
+  rpc catchApiArms(id: String) -> String!:
+    let res = await CompactExtApi.getItem(id) catch:
+      case Qed.Server.ApiError.mk(404, _):
+        "missing"
+      case Qed.Server.ApiError.mk(code, msg):
+        return fail(code, f"upstream:{msg}")
+    return res
+  rpc authOnlyGuard() -> Bool!:
+    requires auth
+    return ctx.userId != none
+  rpc authExplicitGuard() -> String!:
+    requires auth(caller)
+    return caller
+  example inferredStateAndEnv:
+    call bumpInferred()
+    expect ok((1, "init", true))
+    call envConfig()
+    expect ok("us-east1")
+  example nestedLocalMutWorks:
+    call nestedLocalMut()
+    expect ok((5, [99, 20, 30]))
+  example catchEnumWorks:
+    call catchEnumFallback("")
+    expect ok(0)
+    call catchEnumFallback("big")
+    expect ok(100)
+    call catchEnumFallback("hello")
+    expect ok(5)
+  example catchApiArmsWorks:
+    with http_error GET "https://compact.example.com/item/a" => 404 "not found"
+    call catchApiArms("a")
+    expect ok("missing")
+    with http_error GET "https://compact.example.com/item/b" => 502 "down"
+    call catchApiArms("b")
+    expect error(502)
+  example bareAndExplicitAuthWork:
+    call authOnlyGuard()
+    expect error(401)
+    with user "alice"
+    call authOnlyGuard()
+    expect ok(true)
+    call authExplicitGuard()
+    expect ok("alice")
+
+example : ErgoUnifiedSrv.secrets == #["ERGO_SECRET_KEY", "COMPACT_API_KEY"] := by decide
+
+bad_srv "`secret(\"K\")` in `server BadSecretFallback` takes strictly one argument; fallback defaults are forbidden on secrets" BadSecretFallback :
+  let k = secret("K", "hardcoded") || rpc ping() -> Bool: return true
+bad_srv "`env(\"K\", ...)` in `server BadEnvNoDefault` requires a default value as its second argument" BadEnvNoDefault :
+  let k = env("K") || rpc ping() -> Bool: return true
+bad_db_raw "`secret(\"DB_URL\")` in database takes strictly one argument" BadDbSecretFallback :
+  url secret("DB_URL", "postgres://localhost/x") || table t: id : Nat primary_key
+expect_err "`env(\"ISS\", ...)` in `auth` requires a default value as its second argument" in
+auth BadAuthEnvNoDefault:
+  issuer env("ISS")
+bad_srv "`state broken` needs a type (`: Type`), an initial value (`= value`), or both" BadUntypedNoInitState :
+  state broken || rpc ping() -> Bool: return true
+bad_srv "`uid` is not in scope: bare `requires auth` only enforces authentication without binding a variable; write `requires auth(uid)` to bind `uid`" BadBareAuthUidBody :
+  rpc me() -> String!:
+    requires auth
+    return uid
+bad_srv "`uid` is not in scope: bare `requires auth` only enforces authentication without binding a variable; write `requires auth(uid)` to bind `uid`" BadBareAuthUidReq :
+  rpc me() -> String!:
+    requires auth, 1 <= uid.length <= 64
+    return "ok"
 end ServerChecks

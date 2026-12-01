@@ -53,21 +53,21 @@ private def runMovedDbChecks (c : TestChecker) : IO Unit := do
       let dupTok := AuthToken.ofUser "u1" [("role", "admin"), ("tenant", "acme"), ("role", "guest")]
       AuthToken.anonymous.rlsClaimsJson == "{}" &&
       dupTok.rlsClaimsJson == "{\"role\":\"admin\",\"tenant\":\"acme\"}"),
-    ("[db-pure] SQLi parameterization, migration safety, mappings, Date/Int FromSql, empty select, & Meta codecs",
+    ("[db-pure] SQLi parameterization, migration safety, codecs, Date/Int FromSql, empty select, & Meta codecs",
       let mkN (v : String) := SqlQuery.select (sql!"notes") [sql!"id"] (.binOp .eq (.col (sql!"ownerId")) (.param (.text v)))
       let (_, _, unsafeCol) := DbChecks.mkMigrationFixture (sql!"items")
       let d? := Qed.Date.mk? 2026 11 25
       let (tbl, col) := (sql!"projects", sql!"owner_id")
       let emptySel := (SqlQuery.select tbl [] .litTrue).compile
-      let cents := DbChecks.DollarsToCentsMap.encode ⟨25, by decide⟩
+      let cents := DbChecks.dollarsToCents (DbChecks.BoundedDollars.make 25)
       let m : DbChecks.RotatingVaultDb.entries.Meta := { id := 7, ownerId := "u1", label := "api-key" }
       DbChecks.sameCompiledSql (mkN "alice") (mkN "' OR 1=1; DROP TABLE notes; --") &&
       steps.length == 3 && (verifyMigrationSafe steps).isOk && (diffTableSchemas [newTbl] [newTbl]).isEmpty &&
       !(verifyMigrationSafe [.addColumn (sql!"items") unsafeCol none]).isOk &&
-      (match DbChecks.SecretNoteInput.parse { body := "hello" } with | some s => let ct := DbChecks.sealedNoteMap.encode s; 40 <= ct.val.length && ct.val.length <= 304 && (match DbChecks.sealedNoteMap.toSource ct.val with | .ok d => d.body.val == "hello" | .error _ => false) | none => false) &&
-      cents.val == 2500 && (match DbChecks.DollarsToCentsMap.decode cents.val with | .ok d => d.val == 25 | .error _ => false) &&
-      (match DbChecks.DollarsToCentsMap.decode 2550 with | .error msg => msg == "must be whole dollars" | .ok _ => false) &&
-      !(DbChecks.DollarsToCentsMap.decode 1000100).isOk && !DbChecks.EncVaultDb.secrets.contains "QED_TEST_ENC_KEY" &&
+      (match DbChecks.SecretNoteInput.parse { body := "hello" } with | some s => let ct := DbChecks.encodeSealedNote s; 40 <= ct.val.length && ct.val.length <= 304 && (match DbChecks.decodeSealedNote ct.val with | .ok d => d.body.val == "hello" | .error _ => false) | none => false) &&
+      cents.val == 2500 && (match DbChecks.centsToDollars cents.val with | .ok d => d.val == 25 | .error _ => false) &&
+      (match DbChecks.centsToDollars 2550 with | .error msg => msg == "must be whole dollars" | .ok _ => false) &&
+      !(DbChecks.centsToDollars 1000100).isOk && !DbChecks.EncVaultDb.secrets.contains "QED_TEST_ENC_KEY" &&
       (match d?.map fun d => FromSql.fromSql (α := Qed.Date) (ToSql.toSql d) with | some (.ok d') => some d' == d? | _ => false) &&
       DbChecks.RoadmapDb.config.backfills.length == 1 && FromSql.fromSql (α := Int) (.text "-42") == .ok (-42) && !(FromSql.fromSql (α := Int) (.text "not_int")).isOk &&
       !emptySel.1.contains "*" && emptySel.1.contains "0 = 1" && (SqlQuery.selectAll tbl .litTrue).compile.1 == "SELECT * FROM \"projects\" WHERE TRUE" &&
@@ -1055,7 +1055,7 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
     "    policy read(id, ownerId) requires ctx.userId != none\n" ++
     "    policy count requires ctx.userId != none\n" ++
     "server stateless GateSrv:\n  use db : GateDb\n  rpc okCount() -> Nat!:\n" ++
-    "    requires auth\n    return await db.notes.where(r => r.ownerId == uid).count()?\n"
+    "    requires auth(uid)\n    return await db.notes.where(r => r.ownerId == uid).count()?\n"
   let (fc, ferr) ← compileMod "RlsGateFixture" fixtureSrc
   if fc != 0 then c.check "[rls-gate] compile base fixture" false ferr; return
   let (pc, pout, perr) ← runCmd qedjs #["--verify-env", "--skip-qed", "RlsGateFixture"] (env := env)

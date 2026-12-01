@@ -5,9 +5,9 @@ open Qed
 namespace AuthChecks
 /-- Documented OIDC auth configuration with inline metadata invariants. -/
 auth CloudAuth:
-  issuer    env("QED_AUTH_ISSUER") ?? "http://127.0.0.1:8001"
-  audience  env("QED_AUTH_AUDIENCE") ?? "qed-cloud-test"
-  clientId  env("QED_AUTH_CLIENT_ID") ?? "qed-cloud-test"
+  issuer    env("QED_AUTH_ISSUER", "http://127.0.0.1:8001")
+  audience  env("QED_AUTH_AUDIENCE", "qed-cloud-test")
+  clientId  env("QED_AUTH_CLIENT_ID", "qed-cloud-test")
   providers [email, google, github]
   session   ttl = 7200
   claims:
@@ -63,7 +63,7 @@ server AuthApi:
     requires auth(user)
     return f"{user.id}:{user.role}"
   rpc approveInteractive() -> String!:
-    requires auth, ctx.isSession, user.emailVerified
+    requires auth(user), ctx.isSession, user.emailVerified
     return user.id
 /-- Documented app router. -/
 router AuthRoute:
@@ -90,4 +90,10 @@ example : Qed.Auth.parseJwtAlg "none" = none ∧ Qed.Auth.parseJwtAlg "HS256" = 
     (CloudAuth.loginUrl "//evil.com").raw = (CloudAuth.loginUrl "/").raw ∧ (CloudAuth.logoutUrl "//evil.com").raw = (CloudAuth.logoutUrl "/").raw ∧ (CloudAuth.loginUrl).raw = (CloudAuth.loginUrl "/").raw :=
   ⟨Qed.Auth.parseJwtAlg_rejects_none, Qed.Auth.parseJwtAlg_rejects_hs256, Qed.Auth.isSafeReturnTo_rejects_protocol_relative, Qed.Auth.isSafeReturnTo_rejects_javascript, rfl, rfl, rfl⟩
 bad_srv "`onSignIn` in `server MissingAuthServer` requires `use auth : <Auth>`" MissingAuthServer : onSignIn(user): pass
+expect_err "`user` is not in scope: bare `requires auth` only enforces authentication without binding a variable; write `requires auth(user)` to bind `user`" in
+server BadBareAuthUser:
+  use auth : CloudAuth
+  rpc me() -> String!:
+    requires auth
+    return user.id
 end AuthChecks

@@ -261,6 +261,7 @@ private structure CallableOpts where
   let (locs, bIds, bTys, cArgs) := match o.reqs? with
     | none => (o.locals, o.extraBinderIds, o.extraBinderTys, o.extraCallArgs)
     | some r => (o.locals ++ r.extraLocals, o.extraBinderIds ++ r.allBinderIds, o.extraBinderTys ++ r.allBinderTys, o.extraCallArgs ++ r.allBinderArgs)
+  checkBareAuthHint (o.reqs?.bind (·.authBind?)) locs body (o.contracts?.map (·.allStx) |>.getD #[])
   let baseCtx ← mkBaseLowerCtx fnStr locs (o.allowAwait?.getD isAsync) o.allowUnwrap o.hasFallible o.innerOpt? o.domainErrTy? o.isHttpRoute o.isStreamRoute o.includeDbs (txParams := o.txParams)
   let some hRes ← elabServerHandler isAsync fnStr fnIdent bIds bTys cArgs payloadTerm errTyTerm baseCtx body o.ensSpec? o.ctxArg? o.usedEnvs | return none
   checkReadOnlyDecl fnIdent o.roKindLabel fnStr o.declaredReadOnly hRes.mutatesState hRes.dbWrite hRes.hasEmit hRes.hasCookieOp
@@ -310,7 +311,8 @@ private structure CallableOpts where
   return (#[joinArm] ++ sendArms ++ #[leaveArm], projArm?)
 
 @[noinline] private def elabChanSub (hdr : ParsedChanHeader) (pProjs : Array Term) (suf : String) (retTy : Term) (isUnit : Bool) (usedEnvs : Array ParsedEnvDecl) (rawStmts : Array Syntax)
-    (eIds : Array Ident := #[]) (eTys eProjs : Array Term := #[]) (eReqIds : Array Ident := #[]) (eReqTys : Array Term := #[]) : SrvElabM (Option ElabHandlerRes) :=
+    (eIds : Array Ident := #[]) (eTys eProjs : Array Term := #[]) (eReqIds : Array Ident := #[]) (eReqTys : Array Term := #[]) : SrvElabM (Option ElabHandlerRes) := do
+  checkBareAuthHint hdr.reqs.authBind? (hdr.paramNames ++ hdr.reqs.extraLocals ++ eIds.map (·.getId.toString)) rawStmts
   elabSrvCallable (mkIdentFrom hdr.chIdent (hdr.chName.appendAfter s!"_{suf}")) s!"{hdr.chStr}_{suf}" rawStmts retTy (mkCIdent ``Qed.Server.ApiError) {
     thmBaseLeaf := hdr.chName, errRef? := some hdr.chIdent.raw, missingRetLabel := s!"`{hdr.chStr}.{suf}`", isUnit, normalizeAtomic := true, includeDbs := false,
     locals := hdr.paramNames ++ hdr.reqs.extraLocals ++ eIds.map (·.getId.toString),
@@ -577,8 +579,9 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
   let callsMonadic := c.helpers.any fun h => h.isMonadic && bodyStmts.any (stxMentionsVar h.name)
   let isMonadic := hasAwait || hasEmit || touchesState || callsMonadic || (isService && !usedEnvs.isEmpty)
   let bodyHasUnwrap ← liftM <| stmtsHaveUnwrapM (pp.names ++ c.stateFieldNames ++ c.envVarNames) bodyStmts
-  if isService && !isFallible && (usedEnvs.any (·.default?.isNone) || !contracts.requires.isEmpty || bodyStmts.any (stxAny (·.getKind == ``qedStmtDbTransaction)) || hasPlainFail || (bodyHasUnwrap && innerOpt?.isNone)) then
-    srvErrAt fnIdent s!"service `fn {fnStr}` can fail (uses required `secret`/`env`, `requires`, `transaction`, `fail`, or `?`); declare its return type as `-> ...!`"
+  if isService && !isFallible && (usedEnvs.any (·.isSecret) || !contracts.requires.isEmpty || bodyStmts.any (stxAny (·.getKind == ``qedStmtDbTransaction)) || hasPlainFail || (bodyHasUnwrap && innerOpt?.isNone)) then
+    srvErrAt fnIdent s!"service `fn {fnStr}` can fail (uses `secret`, `requires`, `transaction`, `fail`, or `?`); declare its return type as `-> ...!`"
+  checkBareAuthHint reqs.authBind? (pp.names ++ reqs.extraLocals) bodyStmts contracts.allStx
   let some ensRes? ← elabEnsuresAbbrev (mkIdentFrom fnIdent defLeaf) fnStr `result pp.names pp.idents pp.tyTerms (innerOpt?.getD payloadTerm) contracts.topEnsures | return none
   let baseCtx ← mkBaseLowerCtx fnStr (pp.names ++ reqs.extraLocals) isMonadic (isFallible || (innerOpt?.isSome && (!isService || isMonadic))) isFallible innerOpt? (includeDbs := isService || isMonadic) (ctxTerm? := ctxTerm?) (txParams := pp.txParams)
   let bodyHasCatch := !isService && bodyStmts.any (stxAny fun s => s.getKind == ``qedStmtLet && (s.getArg 5).getNumArgs > 0)

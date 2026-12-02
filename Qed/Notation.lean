@@ -29,6 +29,7 @@ def onFocus {msg : Type} (m : msg) : Attr msg := .on "focus" m
 def onDoubleClick {msg : Type} (m : msg) : Attr msg := .on "dblclick" m
 def onMouseDown {msg : Type} (m : msg) : Attr msg := .on "mousedown" m
 def onMouseUp {msg : Type} (m : msg) : Attr msg := .on "mouseup" m
+def onEscape {msg : Type} (m : msg) : Attr msg := .on "escape" m
 
 def onInput {msg : Type} (handler : String → msg) : Attr msg := .onValue "input" handler
 def onChange {msg : Type} (handler : String → msg) : Attr msg := .onValue "input" handler

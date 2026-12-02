@@ -61,7 +61,7 @@ private def isUnfoldableUserDef (env : Environment) (viewOnly : Bool) (n : Name)
 def qedHtmlHelperNames : Array Name := #[
   ``Qed.text, ``Qed.lazy, ``Qed.el, ``Qed.link, ``Qed.linkTo, ``Qed.cls, ``Qed.attr, ``Qed.role,
   ``Qed.on, ``Qed.onValue, ``Qed.onClick, ``Qed.onInput, ``Qed.onChange, ``Qed.onCheck, ``Qed.onKeyDown, ``Qed.onKeyUp,
-  ``Qed.onSubmit, ``Qed.onBlur, ``Qed.onFocus, ``Qed.onDoubleClick, ``Qed.onMouseDown, ``Qed.onMouseUp,
+  ``Qed.onSubmit, ``Qed.onBlur, ``Qed.onFocus, ``Qed.onDoubleClick, ``Qed.onMouseDown, ``Qed.onMouseUp, ``Qed.onEscape,
   ``Qed.key, ``Qed.value, ``Qed.placeholder, ``Qed.name, ``Qed.href, ``Qed.src, ``Qed.action, ``Qed.alt, ``Qed.title,
   ``Qed.style, ``Qed.inlineStyle, ``Qed.styleVars, ``Qed.type', ``Qed.disabled, ``Qed.required, ``Qed.checked, ``Qed.readOnly]
 def qedForEachHelperNames : Array Name := #[`Qed.ForEachItems.toList_array, `Qed.ForEachItems.toList_list, `Qed.ForEachItems.toArray, `Qed.mapList_eq]
@@ -97,6 +97,28 @@ private def isMatcherOrCases (fn : Name) : MetaM Bool := do
 private def isSafeKeyLit (k : Expr) : Bool := (strLitVal? k).any Qed.isSafeAttrName
 private def isSafeKeyValLit (k v : Expr) : Bool := (strLitVal? k).any fun ks => Qed.isSafeAttrName ks && (!Qed.isUrlAttrName ks || (strLitVal? v).any Qed.isSafeUrl)
 private def stripLetFuel : Nat := 256
+private def stripLetProj (fuel : Nat) (e : Expr) : MetaM Expr :=
+  let rec go : Nat → Expr → MetaM Expr
+    | 0, e => pure e.consumeMData.headBeta
+    | fuel + 1, e => do
+        match e.consumeMData.headBeta with
+        | .letE _ _ val body _ => go fuel (body.instantiate1 val)
+        | .proj sNm i s =>
+            let s' ← go fuel s
+            if let some r ← Meta.reduceProj? (.proj sNm i s') then go fuel r else pure (.proj sNm i s')
+        | e' =>
+            if let some fn := e'.getAppFn.constName? then
+              if let some pInfo ← getProjectionFnInfo? fn then
+                if !pInfo.fromClass then
+                  if let some (.ctorInfo ci) := (← getEnv).find? pInfo.ctorName then
+                    let args := e'.getAppArgs
+                    if h : pInfo.numParams < args.size then
+                      let s' ← go fuel args[pInfo.numParams]
+                      if let some r ← Meta.reduceProj? (.proj ci.induct pInfo.i s') then
+                        return ← go fuel (mkAppN r (args.extract (pInfo.numParams + 1) args.size))
+            pure e'
+  go fuel e
+
 def stripLetE : Nat → Expr → Expr
   | 0, e => e.consumeMData.headBeta
   | fuel + 1, e => match e.consumeMData.headBeta with | .letE _ _ val body _ => stripLetE fuel (body.instantiate1 val) | e => e
@@ -331,6 +353,10 @@ mutual
           if env.contains lem then
             let k := sz - 3; let pf := mkAppNode lem (a.extract 0 k ++ #[toExpr ctxV.inForm] ++ a.extract k sz)
             if ← Meta.isTypeCorrect pf then return some pf
+        if ← isUnfoldableUserDef env true fn then
+          if let some (.defnInfo d) := env.find? fn then
+            if !d.value.getUsedConstants.any fun c => c == fn || c == ``WellFounded.fix then
+              if let some hUnf ← Meta.unfoldDefinition? node then return some (← recH hUnf)
         pure none
     | _, _ => pure none
 
@@ -364,7 +390,7 @@ mutual
     match fuel with
     | 0 => emitValidMVar goalTy
     | fuel + 1 =>
-        let node := stripLetE stripLetFuel node; let a := node.getAppArgs
+        let node ← stripLetProj stripLetFuel node; let a := node.getAppArgs
         let elemArgs? := match kind with
           | .html => if node.isAppOfArity ``Html.element 4 || node.isAppOfArity ``Qed.el 4 then some (a[1]!, a[2]!, a[3]!) else none
           | .view _ _ => if node.isAppOfArity ``View.element 5 || node.isAppOfArity ``V.el 5 then some (a[2]!, a[3]!, a[4]!) else none
@@ -390,7 +416,7 @@ mutual
     match fuel with
     | 0 => emitValidMVar goalTy
     | fuel + 1 =>
-        let cs := stripLetE stripLetFuel cs; let a := cs.getAppArgs; let fn? := cs.getAppFn.constName?
+        let cs ← stripLetProj stripLetFuel cs; let a := cs.getAppArgs; let fn? := cs.getAppFn.constName?
         if fn? == some `Qed.ForEachItems.toList || fn? == some ``Qed.mapList then
           if let some csUnf ← Meta.unfoldDefinition? cs then return ← proveNodeList fuel env kind ctxV ctxE msgTy csUnf
         let listSpec : ListCombinatorSpec := match kind with
@@ -498,7 +524,8 @@ private def diagnoseHtmlStepFailure (ctx : HtmlCtx) (tag : String) : Option Stri
         | none => pure (acc.push g)
       setGoals out.toList
     runGoalsFixpoint 4 do
-      qedUnfoldHelpers 8 true; if (← getGoals).isEmpty then return
+      forEachGoal fun _ => qedUnfoldHelpers 8 true
+      if (← getGoals).isEmpty then return
       simpAllGoalsWith fwCtx sp; if (← getGoals).isEmpty then return
       splitSimp fwCtx
     if !(← getGoals).isEmpty then

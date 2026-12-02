@@ -313,6 +313,15 @@ private def civilFromDays (days : Int) : Int × Nat × Nat :=
   let yr := if m ≤ 2 then y + 1 else y
   (yr, m, d)
 
+def Date.weekday (d : Date) : Nat :=
+  (Int.emod (daysFromCivil d.year d.month d.day + 4) 7).toNat
+
+theorem Date.weekday_lt_seven (d : Date) : d.weekday < 7 := by
+  unfold Date.weekday
+  have h0 : 0 ≤ Int.emod (daysFromCivil d.year d.month d.day + 4) 7 := Int.emod_nonneg _ (by decide)
+  have h7 : Int.emod (daysFromCivil d.year d.month d.day + 4) 7 < 7 := Int.emod_lt_of_pos _ (by decide)
+  omega
+
 /-- Non-negative time duration with millisecond precision (`500ms`, `30s`, `5m`, `2h`, `7d`). -/
 structure Duration where
   ms : Nat
@@ -435,7 +444,31 @@ private def splitTimeAndTz (s : String) : String × String :=
         else go rest (c :: acc)
   go s.toList []
 
-/-- Parse ISO-8601 (`2026-11-28T12:34:56.789Z`) or PostgreSQL `TIMESTAMPTZ` (`2026-11-28 12:34:56.789+00`) strings. -/
+def fromDateTime (d : Date) (hour minute : Nat) (tzOffsetMin : Int := 0) : Timestamp :=
+  let hh := min hour 23; let mm := min minute 59
+  let secs := daysFromCivil d.year d.month d.day * 86400 + Int.ofNat (hh * 3600 + mm * 60) - tzOffsetMin * 60
+  ⟨secs * 1000000⟩
+
+def toDateTimeParts (t : Timestamp) (tzOffsetMin : Int := 0) : Date × Nat × Nat :=
+  let totalSec := Int.ediv t.epochMicros 1000000 + tzOffsetMin * 60
+  let days := Int.ediv totalSec 86400
+  let rem := (Int.emod totalSec 86400).toNat
+  let c := civilFromDays days
+  ((Date.mk? c.1 c.2.1 c.2.2).getD default, rem / 3600, (rem % 3600) / 60)
+
+def toLocalInput (t : Timestamp) (tzOffsetMin : Int := 0) : String :=
+  let (d, hh, mm) := t.toDateTimeParts tzOffsetMin
+  s!"{d}T{pad2 hh}:{pad2 mm}"
+
+theorem toDateTimeParts_bounds (t : Timestamp) (tzOffsetMin : Int := 0) :
+    (t.toDateTimeParts tzOffsetMin).2.1 < 24 ∧ (t.toDateTimeParts tzOffsetMin).2.2 < 60 := by
+  dsimp only [toDateTimeParts]
+  have h0 : 0 ≤ Int.emod (Int.ediv t.epochMicros 1000000 + tzOffsetMin * 60) 86400 := Int.emod_nonneg _ (by decide)
+  have h1 : Int.emod (Int.ediv t.epochMicros 1000000 + tzOffsetMin * 60) 86400 < 86400 := Int.emod_lt_of_pos _ (by decide)
+  omega
+
+/-- Parse ISO-8601 (`2026-11-28T12:34:56.789Z`), HTML5 `datetime-local` (`2026-11-28T12:34`),
+    or PostgreSQL `TIMESTAMPTZ` (`2026-11-28 12:34:56.789+00`) strings. -/
 def parse? (raw : String) : Option Timestamp := do
   let t := Str.trim raw
   let (datePart, timeTzPart) ←
@@ -452,16 +485,20 @@ def parse? (raw : String) : Option Timestamp := do
     | [a] => (a, "")
     | [a, b] => (a, b)
     | _ => ("", "")
-  match Str.splitChar hmsPart ':' with
-  | [hs, ms, ss] => do
-      let hh ← Str.parseNat? hs; let mm ← Str.parseNat? ms; let sc ← Str.parseNat? ss
-      guard (hh < 24 && mm < 60 && sc < 60)
-      let us ← parseFracMicros? fracStr
-      let tzOff ← parseTzOffsetSec? tzStr
-      let days := daysFromCivil d.year d.month d.day
-      let secs := days * 86400 + Int.ofNat (hh * 3600 + mm * 60 + sc) - tzOff
-      some ⟨secs * 1000000 + Int.ofNat us⟩
-  | _ => none
+  let (hh, mm, sc) ← match Str.splitChar hmsPart ':' with
+    | [hs, ms] => do
+        let hh ← Str.parseNat? hs; let mm ← Str.parseNat? ms
+        some (hh, mm, 0)
+    | [hs, ms, ss] => do
+        let hh ← Str.parseNat? hs; let mm ← Str.parseNat? ms; let sc ← Str.parseNat? ss
+        some (hh, mm, sc)
+    | _ => none
+  guard (hh < 24 && mm < 60 && sc < 60)
+  let us ← parseFracMicros? fracStr
+  let tzOff ← parseTzOffsetSec? tzStr
+  let days := daysFromCivil d.year d.month d.day
+  let secs := days * 86400 + Int.ofNat (hh * 3600 + mm * 60 + sc) - tzOff
+  some ⟨secs * 1000000 + Int.ofNat us⟩
 
 instance : ToString Timestamp := ⟨Timestamp.toIsoString⟩
 instance : Ord Timestamp := ⟨fun a b => compare a.epochMicros b.epochMicros⟩

@@ -90,6 +90,7 @@ def Cmd.afterKeyed (key : String) (d : Duration) (onTick : msg) : Cmd msg := .fx
 def Cmd.cancel (key : String) : Cmd msg := fx1 "timer.cancel" key
 def Cmd.setTitle (title : String) : Cmd msg := fx1 "document.title" title
 def Cmd.randomInt (lo hi : Int) (onInt : Int → msg) : Cmd msg := .fxResult "random.int" (toString lo) (toString hi) fun s => onInt ((s.toInt?).getD lo)
+def Cmd.localTzOffset (onOffset : Int → msg) : Cmd msg := .fxResult "tz.offset" "" "" fun s => onOffset ((s.toInt?).getD 0)
 def Cmd.download (filename mime content : String) : Cmd msg := .fx "file.download" filename mime content
 
 private def decodeJson {α : Type} [FromJson α] (s : String) (maxDepth : Nat := 64) : Except String α := (Json.parse s maxDepth).bind fromJson

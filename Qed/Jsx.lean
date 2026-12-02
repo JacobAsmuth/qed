@@ -61,7 +61,7 @@ private def normalizeText (lead raw : String) : String :=
   String.ofList (go (lead ++ raw).toList [] [] true)
 
 private def helperAttrs : List String :=
-  "value placeholder name href src action alt title style key role ariaRole onClick onInput onChange onCheck onKeyDown onKeyUp onSubmit onBlur onFocus onDoubleClick onMouseDown onMouseUp disabled required checked readOnly".splitOn " "
+  "value placeholder name href src action alt title style key role ariaRole onClick onInput onChange onCheck onKeyDown onKeyUp onSubmit onBlur onFocus onDoubleClick onMouseDown onMouseUp onEscape disabled required checked readOnly".splitOn " "
 private def flagAttrs : List String := ["disabled", "required", "checked", "readOnly"]
 private def attrHelper? : String → Option Name
   | "class" => some `Qed.cls | "type" => some `Qed.type'

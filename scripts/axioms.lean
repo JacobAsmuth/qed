@@ -1,4 +1,5 @@
 import Qed
+import Qed.Ui
 import Qed.Deploy
 import Qed.Server.Native
 import Qed.Proofs.DomArena
@@ -174,7 +175,51 @@ Qed.Str: nat_toString_injective int_toString_injective str_split_sep_inj str_app
   nat_toString_all int_toString_all str_length_bounds_of_mem_list dite_eq_cases splitChar_eq_fast
   containsBytes_eq_fast
 Qed.Field: ext
-Qed.Codec: run_refine_text run_refine_textarea
+Qed.Codec: run_refine_text run_refine_textarea withAriaInvalid_validIn
+Qed.Ui: Theme_contrast btnPrimary_contrast btnSecondary_contrast btnGhost_contrast btnDanger_contrast
+  badgeNeutral_contrast badgeInfo_contrast badgeSuccess_contrast badgeWarning_contrast badgeDanger_contrast
+  alertNeutral_contrast alertInfo_contrast alertSuccess_contrast alertWarning_contrast alertDanger_contrast
+  cardStyle_contrast cardTitleStyle_contrast cardSubtitleStyle_contrast
+  emptyStateStyle_contrast emptyTitleStyle_contrast emptyDescStyle_contrast
+  fieldLabelStyle_contrast controlBaseStyle_contrast controlInvalidStyle_contrast
+  fieldErrorStyle_contrast fieldHintStyle_contrast checkRowStyle_contrast
+  switchLabelStyle_contrast switchTrackOff_contrast switchTrackOn_contrast
+  natRangeGo_length natRange_length natRangeGo_mem natRange_mem
+  paginationItems_in_bounds paginationItems_strictly_inc nextTabId_enabled monthGrid_len_mod7
+  dialogPanelBase_contrast dialogTitleStyle_contrast dialogCloseStyle_contrast
+  tabBtnBase_contrast tabBtnActive_contrast accTriggerStyle_contrast
+  accChevClosed_contrast accChevOpen_contrast accPanelStyle_contrast
+  pagSummaryStyle_contrast pagBtnBase_contrast pagBtnActive_contrast pagEllipsisStyle_contrast
+  toastCardBase_contrast toastIconNeutral_contrast toastIconInfo_contrast toastIconSuccess_contrast
+  toastIconWarning_contrast toastIconDanger_contrast toastMsgStyle_contrast
+  calCardStyle_contrast calInlineStyle_contrast calMonthTitleStyle_contrast calNavBtnStyle_contrast
+  calWeekdayStyle_contrast calDayBase_contrast calDayOut_contrast calDayToday_contrast calDaySelected_contrast
+  dtTriggerStyle_contrast dtTriggerInvalidStyle_contrast dtPlaceholderStyle_contrast dtSelectStyle_contrast
+Qed.Ui.CalendarMonth: prev_valid next_valid
+Qed.Ui.tabBtnBase: onBg
+Qed.Ui.tabBtnActive: onBg
+Qed.Ui.pagSummaryStyle: onSurface
+Qed.Ui.pagEllipsisStyle: onSurface
+Qed.Ui.btnGhost: onSurface
+Qed.Ui.alertTextStyle: onPrimary onInfo onSuccess onWarning onDanger onSubtle
+Qed.Ui.fieldLabelStyle: onSurface
+Qed.Ui.fieldErrorStyle: onSurface
+Qed.Ui.fieldHintStyle: onSurface
+Qed.Ui.checkRowStyle: onSurface
+Qed.Ui.switchLabelStyle: onSurface
+Qed.Ui.Spinner: accessible
+Qed.Ui.Input: accessible
+Qed.Ui.Textarea: accessible
+Qed.Ui.Checkbox: accessible
+Qed.Ui.Switch: validAria
+Qed.Ui.Theme: textOnBg textOnSurface textOnSubtle mutedOnBg mutedOnSurface mutedOnSubtle
+  primaryFgOnPrimary primaryFgOnHover primaryOnBg primaryOnSurface primaryOnPrimaryBg
+  infoOnSurface infoOnInfoBg
+  dangerFgOnDanger dangerFgOnHover dangerOnBg dangerOnSurface dangerOnDangerBg
+  successOnSurface successOnSuccessBg warningOnSurface warningOnWarningBg
+  ctrlBorderOnSurface ctrlBorderOnBg focusOnBg focusOnSurface darkComplete_ok
+Qed.Date: weekday_lt_seven
+Qed.Timestamp: toDateTimeParts_bounds
 Qed: toString_field fromUTF8?_toUTF8 isSafeUrl_eq_fast isSafeRenderedKey_eq_fast isSafeAttrName_eq_fast
   isUrlAttrName_eq_fast parse_eq_parseFast
 DbChecks.EncVaultDb.entries: rowInvBool_sound
@@ -213,6 +258,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 480 do
-    throwError "expected 480 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 604 do
+    throwError "expected 604 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

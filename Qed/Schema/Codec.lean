@@ -81,7 +81,8 @@ def textarea : Codec String := mkSimpleCodec some (fun raw set => el "textarea" 
 def nat      : Codec Nat    := mkInputCodec Qed.Str.parseNat? (fun raw set => [type' "number", attr "min" "0", value raw, onInput set]) (fun _ _ => av_cons (av_kv "type" _) (av_cons (av_kv "min" _) (av_cons (av_kv "value" _) (av_cons rfl))))
 def int      : Codec Int    := mkInputCodec Qed.Str.parseInt? (fun raw set => [type' "number", value raw, onInput set]) (fun _ _ => av_cons (av_kv "type" _) (av_cons (av_kv "value" _) (av_cons rfl)))
 def checkbox : Codec Bool   := mkInputCodec (fun s => some (s == "true")) (fun raw set => [type' "checkbox", checked (raw == "true"), onCheck (fun b => set (toString b))]) (fun _ _ => av_cons (av_kv "type" _) (av_cons rfl (av_cons rfl)))
-def date     : Codec Date   := mkInputCodec Date.parse? (fun raw set => [type' "date", value raw, onInput set]) (fun _ _ => av_cons (av_kv "type" _) (av_cons (av_kv "value" _) (av_cons rfl)))
+def date      : Codec Date      := mkInputCodec Date.parse? (fun raw set => [type' "date", value raw, onInput set]) (fun _ _ => av_cons (av_kv "type" _) (av_cons (av_kv "value" _) (av_cons rfl)))
+def timestamp : Codec Timestamp := mkInputCodec Timestamp.parse? (fun raw set => [type' "datetime-local", value raw, onInput set]) (fun _ _ => av_cons (av_kv "type" _) (av_cons (av_kv "value" _) (av_cons rfl)))
 
 def select (options : List (String × String)) : Codec String :=
   mkSimpleCodec (fun s => if options.any (·.1 == s) then some s else none)
@@ -91,8 +92,8 @@ def select (options : List (String × String)) : Codec String :=
 
 def radios (group : String) (options : List (String × String)) : Codec String :=
   mkSimpleCodec (fun s => if options.any (·.1 == s) then some s else none)
-    (fun raw set => el "div" [cls "qed-radios"] (options.map fun (v, lbl) => el "label" [] [el "input" [type' "radio", Qed.name group, value v, checked (raw == v), onChange set], lbl]))
-    (fun inForm _ _ => validIn_nf (m := .normal) (p := false) (inter := false) inForm rfl (hk := Html.validListIn_map_intro _ _ _ fun _ =>
+    (fun raw set => el "div" [cls "qed-radios", ariaRole "radiogroup"] (options.map fun (v, lbl) => el "label" [] [el "input" [type' "radio", Qed.name group, value v, checked (raw == v), onChange set], lbl]))
+    (fun inForm _ _ => validIn_nf (m := .normal) (p := false) (inter := false) inForm rfl (hv := av_cons rfl (av_cons (av_kv "role" _))) (hk := Html.validListIn_map_intro _ _ _ fun _ =>
       validIn_nf (m := .normal) (p := false) (inter := false) inForm rfl (hk := by
         simp only [Html.validListIn, Bool.and_true, Bool.and_eq_true]
         exact ⟨validIn_el (step_input inForm) (.inr rfl) (av_cons (av_kv "type" _) (av_cons (av_kv "name" _) (av_cons (av_kv "value" _) (av_cons rfl (av_cons rfl))))), rfl⟩))) (wrapLabel := false)
@@ -100,10 +101,24 @@ def radios (group : String) (options : List (String × String)) : Codec String :
 @[simp] theorem render_valid_simp {α msg : Type} (c : Codec α) (inForm : Bool) (raw : String) (set : String → msg) :
     Html.validIn ⟨.normal, false, false, inForm⟩ (c.render raw set) = true := c.render_valid inForm raw set
 
+def withAriaInvalid {msg : Type} (bad : Bool) : Html msg → Html msg
+  | .element tag attrs kids => .element tag (attrs ++ [attr "aria-invalid" (if bad then "true" else "false")]) kids
+  | other => other
+
+theorem withAriaInvalid_validIn {msg : Type} (ctx : HtmlCtx) (bad : Bool) :
+    ∀ (h : Html msg), Html.validIn ctx h = true → Html.validIn ctx (withAriaInvalid bad h) = true
+  | .text _, hv => hv
+  | .element _ _ _, hv => by
+      simp only [withAriaInvalid, Html.validIn, Attr.validList_append, Attr.hasLocalCell_append] at hv ⊢
+      have ha : Attr.validList (msg := msg) [attr "aria-invalid" (if bad then "true" else "false")] = true := av_cons (av_kv "aria-invalid" _)
+      have hl : Attr.hasLocalCell (msg := msg) [attr "aria-invalid" (if bad then "true" else "false")] = false := rfl
+      rw [ha, hl, Bool.and_true, Bool.or_false]; exact hv
+
 def formFieldRow {msg : Type} (inForm wrapLabel bad : Bool) (label err : String) (ctrl : Html msg) : List (Html msg) :=
   if inForm then
-    [el (if wrapLabel then "label" else "fieldset") [cls "qed-field", attr "aria-invalid" (if bad then "true" else "false")]
-      ([el (if wrapLabel then "span" else "legend") [cls "qed-label"] [label], ctrl] ++ if bad then [el "span" [cls "qed-error"] [err]] else [])]
+    [el (if wrapLabel then "label" else "fieldset") [cls "qed-field", attr "data-invalid" (if bad then "true" else "false")]
+      ([el (if wrapLabel then "span" else "legend") [cls "qed-label"] [label], withAriaInvalid bad ctrl] ++
+       if bad then [el "span" [cls "qed-error", ariaRole "alert"] [err]] else [])]
   else []
 
 @[simp] theorem formFieldRow_validListIn {msg : Type} (ctxInForm inForm wrapLabel bad : Bool)
@@ -111,11 +126,12 @@ def formFieldRow {msg : Type} (inForm wrapLabel bad : Bool) (label err : String)
     Html.validListIn ⟨.normal, false, false, ctxInForm⟩ (formFieldRow inForm wrapLabel bad label err ctrl) = true := by
   cases inForm with | false => rfl | true =>
     have hLbl : Html.validIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (el (if wrapLabel then "span" else "legend") [cls "qed-label"] [label]) = true := by cases wrapLabel <;> exact validIn_nf ctxInForm rfl
-    have hTail : Html.validListIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (if bad then [el "span" [cls "qed-error"] [err]] else []) = true := by cases bad with | false => rfl | true => simp only [ite_true, Html.validListIn, Bool.and_true]; exact validIn_nf ctxInForm rfl
+    have hTail : Html.validListIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (if bad then [el "span" [cls "qed-error", ariaRole "alert"] [err]] else []) = true := by
+      cases bad with | false => rfl | true => simp only [ite_true, Html.validListIn, Bool.and_true]; exact validIn_nf ctxInForm rfl (hv := av_cons rfl (av_cons (av_kv "role" _)))
     have hStep : stepHtmlCtx ⟨.normal, false, false, ctxInForm⟩ (if wrapLabel then "label" else "fieldset") = some ⟨.normal, false, false, ctxInForm⟩ := by cases wrapLabel <;> exact step_inForm ctxInForm rfl rfl
     have hVoid : isVoidTag (if wrapLabel then "label" else "fieldset") = false := by cases wrapLabel <;> rfl
     simp only [formFieldRow, ite_true, Html.validListIn, Bool.and_true]
-    exact validIn_el hStep (.inl hVoid) (av_cons rfl (av_cons (av_kv "aria-invalid" _))) rfl (by simp only [List.cons_append, List.nil_append, Html.validListIn, hLbl, hctrl, hTail, Bool.and_self])
+    exact validIn_el hStep (.inl hVoid) (av_cons rfl (av_cons (av_kv "data-invalid" _))) rfl (by simp only [List.cons_append, List.nil_append, Html.validListIn, hLbl, withAriaInvalid_validIn _ bad ctrl hctrl, hTail, Bool.and_self])
 
 theorem formDiv_validIn {msg : Type} (inForm : Bool) (kids : List (Html msg)) (hk : Html.validListIn ⟨.normal, false, false, inForm⟩ kids = true) :
     Html.validIn ⟨.normal, false, false, inForm⟩ (el "div" [cls "qed-form"] kids) = true := validIn_nf inForm rfl (hk := hk)
@@ -126,9 +142,11 @@ theorem renderFieldRowCons_validIn {α msg : Type} (ctxInForm : Bool) (c : Codec
     Html.validListIn ⟨.normal, false, false, ctxInForm⟩ (c.renderFieldRow raw parsedIsNone label err set ++ rest) = true := by
   rw [renderFieldRow, Html.validListIn_append, formFieldRow_validListIn ctxInForm _ _ _ _ _ _ (c.render_valid ctxInForm raw set), hrest]; rfl
 def submitBtn {msg α : Type} (o : Option α) (submit : α → msg) : Html msg :=
-  match o with | some p => el "button" [onClick (submit p)] "Submit" | none => el "button" [disabled true] "Submit"
+  match o with
+  | some p => el "button" [cls "qed-submit", type' "button", onClick (submit p)] "Submit"
+  | none   => el "button" [cls "qed-submit", type' "button", disabled true] "Submit"
 theorem submitBtn_validIn {msg α : Type} (inForm : Bool) (o : Option α) (submit : α → msg) : Html.validListIn ⟨.normal, false, false, inForm⟩ [submitBtn o submit] = true := by
-  cases o <;> (simp only [submitBtn, Html.validListIn, Bool.and_true]; exact validIn_el (step_inForm inForm (tag := "button") rfl rfl) (.inl rfl) (av_cons rfl))
+  cases o <;> (simp only [submitBtn, Html.validListIn, Bool.and_true]; exact validIn_el (step_inForm inForm (tag := "button") rfl rfl) (.inl rfl) (av_cons rfl (av_cons (av_kv "type" _) (av_cons rfl))))
 def ofField {α : Type} (c : Codec α) (p : α → Prop) [DecidablePred p] : Codec (Field p) :=
   { c with parse := fun s => (c.parse s).bind (Field.parse? p), valid := fun _ => True, dec := fun _ => inferInstance }
 
@@ -138,7 +156,8 @@ end Codec
 @[reducible] instance : DefaultCodec Nat    := ⟨Codec.nat⟩
 @[reducible] instance : DefaultCodec Int    := ⟨Codec.int⟩
 @[reducible] instance : DefaultCodec Bool   := ⟨Codec.checkbox⟩
-@[reducible] instance : DefaultCodec Date   := ⟨Codec.date⟩
+@[reducible] instance : DefaultCodec Date      := ⟨Codec.date⟩
+@[reducible] instance : DefaultCodec Timestamp := ⟨Codec.timestamp⟩
 @[reducible] instance {α : Type} {p : α → Prop} [DefaultCodec α] [DecidablePred p] : DefaultCodec (Field p) := ⟨Codec.ofField DefaultCodec.codec p⟩
 @[reducible] instance (priority := low) {α : Type} [ToJson α] [FromJson α] : DefaultCodec α :=
   ⟨{ parse := fun _ => none, render := fun _ _ => el "span" [] [], valid := fun _ => True,

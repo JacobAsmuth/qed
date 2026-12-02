@@ -102,6 +102,8 @@ def modRootOf (env : Environment) (n : Name) (fallback : Name := .anonymous) : N
   ((env.getModuleIdxFor? n).map (env.header.moduleNames.getD ·.toNat fallback)).getD fallback |>.getRoot
 def isToolchainRoot (root : Name) (includeQed : Bool := false) : Bool :=
   root == `Init || root == `Std || root == `Lean || root == `Lake || (includeQed && root == `Qed)
+def isUserOrUiDef (env : Environment) (n : Name) : Bool :=
+  !isToolchainRoot (modRootOf env n n) (includeQed := true) || (`Qed.Ui).isPrefixOf n
 def ppQedExpr (e : Expr) (stripPrefixes : List String := []) : MetaM String := do
   return toQedAscii (← Meta.ppExpr (← cleanQedExpr e)).pretty stripPrefixes
 

@@ -1,4 +1,5 @@
 import Qed
+import Qed.Ui
 open Qed
 
 namespace LiveRoom
@@ -118,6 +119,57 @@ def statusLabel : Qed.SocketStatus → String
   | .reconnecting n => s!"reconnecting:{n}"
   | .failed e       => s!"failed:{e}"
 
+def statusTone : Qed.SocketStatus → Ui.Tone
+  | .disconnected   => .neutral
+  | .connecting     => .warning
+  | .connected      => .success
+  | .reconnecting _ => .warning
+  | .failed _       => .danger
+
+style shell:
+  max-width: 44rem
+  margin: 2rem auto
+  padding: 0 Ui.Theme.spaceLg
+
+style topnav:
+  display: flex
+  align-items: center
+  justify-content: space-between
+  flex-wrap: wrap
+  gap: Ui.Theme.spaceSm
+  margin-bottom: Ui.Theme.spaceLg
+
+style navGroup:
+  display: flex
+  align-items: center
+  gap: Ui.Theme.spaceXs
+
+style msgList:
+  list-style: none
+  margin: 0
+  padding: 0
+  display: flex
+  flex-direction: column
+  gap: Ui.Theme.spaceXs
+
+style msgItem:
+  padding: 0.45rem 0.7rem
+  border: 1px solid Ui.Theme.border
+  border-radius: Ui.Theme.radius
+  background-color: Ui.Theme.subtle
+  color: Ui.Theme.text
+  font-size: 0.875rem
+  invariant contrast >= 7.0
+
+style composer:
+  display: flex
+  align-items: flex-start
+  gap: Ui.Theme.spaceSm
+  margin-top: Ui.Theme.spaceMd
+
+style composerInput:
+  flex: 1
+
 component LiveApp:
   session user
   route : R = .home:
@@ -155,21 +207,36 @@ component LiveApp:
     ticker.send(PricePing(action="ping"))
 
   view:
-    <div class="live-room">
-      <nav>
-        <a href={R.home}>Home</a>
-        <a href={R.room(1)}>Room 1</a>
-        <a href={R.room(2)}>Room 2</a>
+    <main {Ui.Theme} {shell} class="live-room">
+      <nav {topnav}>
+        <div {navGroup}>
+          <Ui.LinkButton href={R.home} variant={.ghost} size={.sm}>Home</Ui.LinkButton>
+          <Ui.LinkButton href={R.room(1)} variant={.secondary} size={.sm}>Room 1</Ui.LinkButton>
+          <Ui.LinkButton href={R.room(2)} variant={.secondary} size={.sm}>Room 2</Ui.LinkButton>
+        </div>
+        <div {navGroup}>
+          <Ui.Badge tone={statusTone(chat)}>{statusLabel(chat)}</Ui.Badge>
+          <Ui.Badge tone={.neutral}>Online: {onlineCount}</Ui.Badge>
+          <Ui.Badge tone={.info}>{symbol}: {lastPrice}</Ui.Badge>
+        </div>
       </nav>
-      <p class="chat-status">{statusLabel(chat)} · Online: {onlineCount} · {symbol}: {lastPrice}</p>
-      <ul class="msg-list">
-        {for m in messages:
-          <li key={f"{m.roomId}:{m.author}:{m.body}"}>{f"[{m.roomId}] {m.author}: {m.body}"}</li>}
-      </ul>
-      <input class="draft-input" bind={draft} />
-      <button onClick={.sendChat}>Send</button>
-      <button onClick={.pingTicker}>Ping Ticker</button>
-    </div>
+      <Ui.Card title="Live Room" subtitle="Multiplexed WebSocket chat & live price ticker">
+        {if messages.isEmpty:
+          <Ui.EmptyState title="No messages yet" description="Join a room and send a message below."/>
+        else:
+          <ul {msgList} class="msg-list">
+            {for m in messages:
+              <li {msgItem} key={f"{m.roomId}:{m.author}:{m.body}"}>{f"[{m.roomId}] {m.author}: {m.body}"}</li>}
+          </ul>}
+        <div {composer}>
+          <div {composerInput}>
+            <Ui.Input ariaLabel="Chat message" placeholder="Send a message..." bind:value={draft}/>
+          </div>
+          <Ui.Button variant={.primary} disabled={draft.length == 0} onClick={.sendChat}>Send</Ui.Button>
+          <Ui.Button variant={.secondary} onClick={.pingTicker}>Ping Ticker</Ui.Button>
+        </div>
+      </Ui.Card>
+    </main>
 
 fullstack App:
   server Hub

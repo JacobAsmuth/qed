@@ -7,7 +7,6 @@ import Lean
 namespace Qed.Internal
 open Lean Elab Term Meta
 
-private def isFrameworkRoot (env : Environment) (n : Name) : Bool := Qed.Diag.isToolchainRoot (Qed.Diag.modRootOf env n n) (includeQed := true)
 private def isStyleConstructorFn (env : Environment) (fn : Name) : Bool :=
   fn == ``Qed.Style.mk ||
   match env.find? fn with | some (.defnInfo d) => d.type.getForallBody.isConstOf ``Qed.Style && !d.type.isConstOf ``Qed.Style | _ => false
@@ -38,7 +37,7 @@ private def isStyleConstructorFn (env : Environment) (fn : Name) : Bool :=
           go seen' (if env.contains compView then compView :: rest else rest)
         else if let some (.defnInfo d) := env.find? n then
           let ok ← onDef n d
-          go seen' (if ok && !isFrameworkRoot env n then d.value.getUsedConstants.toList ++ rest else rest)
+          go seen' (if ok && Qed.Diag.isUserOrUiDef env n then d.value.getUsedConstants.toList ++ rest else rest)
         else go seen' rest
   go {} value.getUsedConstants.toList
 
@@ -75,7 +74,7 @@ private def isStyleConstructorFn (env : Environment) (fn : Name) : Bool :=
     if let some tm := tokMetaMap.find? n then
       if let some ownerNm := tm.ownerStyle? then addDepStyles [ownerNm]
       return false
-    if !isFrameworkRoot env n then let (s, ds, sn, i) ← stRef.get; stRef.set (s, ds, sn, ← collectInlineStylesFromExpr env d.value i); return true
+    if Qed.Diag.isUserOrUiDef env n then let (s, ds, sn, i) ← stRef.get; stRef.set (s, ds, sn, ← collectInlineStylesFromExpr env d.value i); return true
     return false
   let (styles, depStyles, _, inlines) ← stRef.get
   mkListLit (Lean.mkConst ``Qed.Style) ((styles ++ inlines).foldl (init := depStyles) fun acc s => if acc.contains s then acc else acc.push s).toList

@@ -563,7 +563,7 @@ style mutedLabel:
   invariant readable: contrast >= 4.5 on AppTheme.bg
 ```
 
-- **Compile-time validation:** Qed checks CSS property names with did-you-mean suggestions, enum values for `display`, `position`, `flex-direction`, `justify-content`, `align-items`, `cursor`, `overflow`, `text-align`, `white-space`, `object-fit`, `box-sizing`, `pointer-events`, `user-select`, `visibility`, `font-style`, `text-overflow`, `text-transform`, `word-break`, and `border-style`, hex and RGB colors, length units `px rem em % vh vw dvh svh lvh dvw svw lvw fr ch ex vmin vmax pt cm mm in cqw cqh cqi cqb`, time units `ms` and `s`, duplicate properties in the same block, and token-kind mismatches.
+- **Compile-time validation:** Qed checks CSS property names with did-you-mean suggestions, enum values for `display`, `position`, `flex-direction`, `justify-content`, `align-items`, `cursor`, `overflow`, `text-align`, `white-space`, `object-fit`, `box-sizing`, `pointer-events`, `user-select`, `visibility`, `font-style`, `text-overflow`, `text-transform`, `word-break`, `border-style`, `color-scheme`, and `font-variant-numeric`, hex and RGB colors, length units `px rem em % vh vw dvh svh lvh dvw svw lvw fr ch ex vmin vmax pt cm mm in cqw cqh cqi cqb`, time units `ms` and `s`, duplicate properties in the same block, and token-kind mismatches.
 - **`extends b1, b2`:** Performs a deterministic property-level merge where later declarations override earlier ones.
 - **Uniform `invariant` clauses inside `style`:**
   - `invariant [name:] strict_tokens`: forbids raw color and non-zero length literals in favor of typed tokens.
@@ -571,6 +571,45 @@ style mutedLabel:
   - `invariant [name:] contrast(fg, bg) >= R`: proves WCAG 2.1 contrast between any two color tokens or literals in both light and dark modes. Standard thresholds are `4.5` for AA normal text, `7.0` for AAA, and `3.0` for large text or UI components.
 - **Auto-bundled `@keyframes`:** Referencing `fadeIn` or `AppTheme.fadeIn` in `animation:` or `animation-name:` automatically bundles its `@keyframes` rule into extracted CSS.
 - **Stylesheet-level checks:** `AppTheme.coversAll(MyApp.app.styles)`, `AppTheme.missingTokens([...])`, `AppTheme.darkComplete`, and `AppTheme.checkContrast(MyApp.app.styles)`.
+
+### 5.3 Built-in Theme & Pure UI Primitives (`Qed.Ui`)
+
+Import the opt-in `Qed.Ui` module to use `Ui.Theme` (a neutral light/dark token palette with kernel-proved WCAG 2.2 AA/AAA contrast, zero-specificity `:where(...)` base resets, and default styling for `<Schema.Form>`) along with pure, contrast- and accessibility-verified UI primitives:
+
+- **Shared enums & data types:** `Ui.ButtonVariant` (`.primary`, `.secondary`, `.ghost`, `.danger`), `Ui.Size` (`.sm`, `.md`, `.lg`), `Ui.Tone` (`.neutral`, `.info`, `.success`, `.warning`, `.danger`), `Ui.TabItem`, `Ui.PageItem`, `Ui.ToastItem`, `Ui.CalendarMonth`, `Ui.TzOption` (`Ui.commonTimezones`).
+- **Actions & navigation:** `<Ui.Button variant size disabled loading ariaLabel onClick>`, `<Ui.LinkButton href variant size external ariaLabel>` (`href` accepts any typed `Router` route or `Url`).
+- **Inputs & toggles:** `<Ui.Input label ariaLabel inputType placeholder error hint disabled required bind:value>`, `<Ui.Textarea label ariaLabel placeholder error hint rows disabled required bind:value>`, `<Ui.Checkbox label hint disabled bind:checked>`, `<Ui.Switch label hint disabled bind:checked>` (`role="switch"` with synced `aria-checked`).
+- **Surfaces & feedback:** `<Ui.Card title subtitle padded headerAction footer>`, `<Ui.Badge tone>`, `<Ui.Alert tone title>`, `<Ui.Spinner size label>`, `<Ui.EmptyState title description action>`.
+- **Overlays, navigation & disclosure:**
+  - `<Ui.Dialog isOpen title subtitle size alert closeOnBackdrop footer onClose>` (`role="dialog"` / `"alertdialog"`, `aria-modal="true"`, sibling scrim, `onEscape` close).
+  - `<Ui.Tabs tabs active ariaLabel onSelect>` (`role="tablist"` / `"tab"` / `"tabpanel"`, roving `tabindex`, `ArrowLeft`/`ArrowRight`/`Home`/`End` skipping disabled tabs).
+  - `<Ui.Accordion>` + `<Ui.AccordionItem title badge isOpen onToggle>` (controlled `aria-expanded` trigger + `role="region"` panel, supports nested interactive controls).
+  - `<Ui.Pagination page totalPages siblingCount showSummary onPage>` (`aria-current="page"`, proven bounds and strictly increasing page windowing).
+  - `<Ui.ToastHost toasts onDismiss>` + `Ui.Toast.scheduleDismiss(id, onDismiss, ms)` (`aria-live="polite"` stack, `role="alert"`/`"status"`, manual dismiss).
+- **Date, time & timezone (composable pickers):**
+  - `<Ui.Calendar selected today minDate maxDate embedded bind:month onSelect>` (standalone calendar grid on `Qed.Date` with proven 7-column alignment).
+  - `<Ui.DatePicker label placeholder error hint today minDate maxDate bind:isOpen bind:month bind:value>` (pure `Date?`).
+  - `<Ui.DateTimePicker label placeholder error hint today minDate maxDate minuteStep tzOffsetMin tzLabel tzSlot bind:isOpen bind:month bind:value>` (pure `Timestamp?`; pass `tzSlot={<Ui.TimezoneSelect bind:offsetMin={tz}/>}` for interactive timezone selection, or `Cmd.localTzOffset` on init to detect the browser's offset without SSR mismatch).
+  - `Timestamp` fields in `<Schema.Form>` automatically render via `Codec.timestamp` (`<input type="datetime-local">`).
+
+```lean
+import Qed
+import Qed.Ui
+open Qed
+
+component Page:
+  state query    : String = ""
+  state strictOn : Bool   = true
+  view:
+    <main {Ui.Theme}>
+      <Ui.Card title="Catalog" headerAction={<Ui.Badge tone={.success}>Verified</Ui.Badge>}>
+        <Ui.Input label="Search" placeholder="Filter..." bind:value={query}/>
+        <Ui.Switch label="Strict tokens" bind:checked={strictOn}/>
+      </Ui.Card>
+    </main>
+```
+
+Styles for `Ui.Theme` and each `Ui.*` primitive are auto-discovered and tree-shaken per app; unused primitives emit zero CSS. Override light/dark mode explicitly with `data-theme="dark"` or `data-theme="light"`, or customize individual tokens via `{styleVars([Ui.Theme.primary.set(hex("#0f766e"))])}`.
 
 ---
 

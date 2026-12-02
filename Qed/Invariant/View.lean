@@ -86,6 +86,9 @@ private def a11yReduceNames : Array Name := #[
   ``Qed.Html.collectHeadings, ``Qed.Html.collectHeadingsList, ``Qed.Html.htmlHasLang, ``Qed.Html.htmlHasLangList,
   ``Qed.attrValue, ``Qed.hasAttr, ``Qed.hasNonBlankAttr]
 
+private def a11yLeafNames : Array Name := #[
+  ``Qed.isNonBlank, ``Qed.isValidAriaRole, ``Qed.headingLevel?, ``Qed.headingLevelsOrderedFrom, ``Qed.listNoDups]
+
 private def styleLeafCoreNames : Array Name := #[``Qed.everyElement, ``Qed.everyElementL, ``Qed.attrClasses, ``Qed.attrRole, ``Qed.hasOneClass]
 private def styleReduceCoreNames : Array Name := #[
   ``Qed.roleHasOneOf, ``Qed.tagHasOneOf, ``Qed.roleHas, ``Qed.roleHasOnly, ``Qed.roleLacks, ``Qed.tagLacks, ``Qed.roleHasAll, ``Qed.tagHas,
@@ -95,7 +98,8 @@ private def styleReduceCoreNames : Array Name := #[
   ``Qed.Html.noDuplicateIds_map, ``Qed.Html.headingsOrdered_map, ``Qed.Html.htmlHasLang_map, ``Qed.Html.a11yValid_map,
   ``Qed.Html.map, ``Qed.Html.mapChildren, ``Qed.Html.mapAttrs, ``Qed.Html.mapAttrsList, ``Qed.Attr.map, ``Qed.Lang.QedVal.val_id,
   ``Qed.Lang.QedSeqLit.ofList_array, ``Qed.Lang.QedSeqLit.ofList_list, ``Qed.Lang.QedMem.mem_array, ``Qed.Lang.QedMem.mem_list,
-  ``Qed.Lang.QedMem.mem_string, ``Qed.Lang.QedMemProp.memProp_array, ``Qed.Lang.QedMemProp.memProp_list, ``Qed.Lang.QedMemProp.memProp_string]
+  ``Qed.Lang.QedMem.mem_string, ``Qed.Lang.QedMemProp.memProp_array, ``Qed.Lang.QedMemProp.memProp_list, ``Qed.Lang.QedMemProp.memProp_string,
+  ``beq_self_eq_true, ``eq_self, ``decide_true, ``decide_false] ++ boolConstSimpNames
 private def styleReduceOptNames : Array Name := Qed.viewCoreUnfolds ++ #[
   `Qed.View.mapScope, `Qed.View.mapScopeEach, `Qed.VAttr.mapScope, `Qed.View.memo,
   `Qed.Attr.empty, `Qed.Html.ofOption, `Qed.toString_string, `Qed.withKey, `Qed.ToHref.toHref] ++ Qed.qedForEachHelperNames ++ Qed.qedHtmlHelperNames
@@ -113,7 +117,7 @@ private def isUnprovableFalseGoal (g : MVarId) : MetaM Bool := g.withContext do
   let some g1 ← trySimpAll g (← mkCachedSimpCtx "styleLeafFast" styleLeafFastNames).1 | return []
   if ← tryReflGoal g1 then return []
   if ← isUnprovableFalseGoal g1 then return [g1]
-  let some g2 ← trySimpAll g1 (← mkSimpCtxWithBase (styleLeafCoreNames ++ a11yReduceNames) (cacheKey? := some "styleLeafFull")) #[← Meta.Simp.getSimprocs] | return []
+  let some g2 ← trySimpAll g1 (← mkSimpCtxWithBase (styleLeafCoreNames ++ a11yReduceNames ++ a11yLeafNames) (cacheKey? := some "styleLeafFull")) #[← Meta.Simp.getSimprocs] | return []
   if ← tryDirectDecide g2 then return []
   if ← tryDirectOmega g2 then return []
   if ← runCloseExhaustiveEnum g2 then return []
@@ -129,7 +133,7 @@ private def isUnprovableFalseGoal (g : MVarId) : MetaM Bool := g.withContext do
     try
       let env ← getEnv; let used ← collectGoalConsts g false
       let ctx ← mkDynamicSimpCtx (styleReduceOptNames.filter fun n => env.contains n && used.contains n) (some ("styleReduceCore", styleReduceCoreNames)) (withEqns := false)
-      setGoals (match ← simpGoalOnly g ctx with | none => rest | some g' => g' :: rest)
+      setGoals (match ← simpGoalOnly g ctx #[← Meta.Simp.getSimprocs] with | none => rest | some g' => g' :: rest)
     catch _ => pure ()
   if !(← getGoals).isEmpty then
     setGoals (← foldlMeta (← splitTargetsRec 32 (← getGoals)).toArray #[] fun acc g => return acc ++ (← runStyleLeafClose g).toArray).toList
@@ -141,6 +145,8 @@ private def isUnprovableFalseGoal (g : MVarId) : MetaM Bool := g.withContext do
     if (← g0.withContext (instantiateMVars (← g0.getType))).isFalse then return
     if let some vCtx := viewCtx? then
       match ← simpGoalOnly g0 vCtx with | none => setGoals []; return | some g1 => setGoals [g1]
+    else
+      evalTactic (← `(tactic| try dsimp only [$view:ident]))
     runSplitFiniteEnums; forEachGoal reduceOneStyleGoal
 
 private def a11yDiagTable : Array (String × String) := #[

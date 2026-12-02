@@ -107,8 +107,8 @@ def tagModeTable : Array (Lean.Name × TagMode) := #[
   (``TagMode.rawStyle, .rawStyle), (``TagMode.textarea, .textarea), (``TagMode.svg, .svg)]
 def tagModeConst (m : TagMode) : Lean.Name := (tagModeTable.find? (·.2 == m)).map Prod.fst |>.getD ``TagMode.normal
 
-private def snuRaw : String := "data-role data-qed-link value placeholder name alt title style type class id for role aria-label aria-invalid aria-live rows cols min max step tabindex target rel accept autocomplete"
-private def saRaw : String := "click input change keydown keyup submit blur focus dblclick mousedown mouseup disabled required checked readonly selected multiple hidden"
+private def snuRaw : String := "data-role data-qed-link data-invalid value placeholder name alt title style type class id for role aria-label aria-labelledby aria-invalid aria-live aria-busy aria-checked aria-hidden aria-describedby aria-modal aria-selected aria-expanded aria-current aria-haspopup aria-controls rows cols min max step tabindex target rel accept autocomplete"
+private def saRaw : String := "click input change keydown keyup escape submit blur focus dblclick mousedown mouseup disabled required checked readonly selected multiple hidden"
 private def blockRaw : String := "div section article aside header footer main nav blockquote pre fieldset figure figcaption hr"
 private def headingRaw : String := "p h1 h2 h3 h4 h5 h6"
 private def modeBlockRaw : String := "ul ol table"
@@ -210,7 +210,7 @@ def qedAttrWrapperMap : Std.HashMap Name (Name × String × Name) :=
   {} |> add ``attr_nonUrl safeNonUrlAttrMap #[(``Qed.role, "data-role"), (``Qed.placeholder, "placeholder"), (``Qed.name, "name"),
           (``Qed.alt, "alt"), (``Qed.title, "title"), (``Qed.style, "style"), (``Qed.type', "type")]
      |> add ``on_safe safeAttrMap #[(``Qed.onClick, "click"), (``Qed.onSubmit, "submit"), (``Qed.onBlur, "blur"), (``Qed.onFocus, "focus"),
-          (``Qed.onDoubleClick, "dblclick"), (``Qed.onMouseDown, "mousedown"), (``Qed.onMouseUp, "mouseup")]
+          (``Qed.onDoubleClick, "dblclick"), (``Qed.onMouseDown, "mousedown"), (``Qed.onMouseUp, "mouseup"), (``Qed.onEscape, "escape")]
      |> add ``onValue_safe safeAttrMap #[(``Qed.onInput, "input"), (``Qed.onChange, "input"), (``Qed.onKeyDown, "keydown"), (``Qed.onKeyUp, "keyup")]
      |> add ``flag_safe safeAttrMap #[(``Qed.disabled, "disabled"), (``Qed.required, "required"), (``Qed.checked, "checked"), (``Qed.readOnly, "readonly")]
 

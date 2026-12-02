@@ -1436,7 +1436,7 @@ def qedLooksGenerated (n : Name) : Bool := match n with
   | _ => n.isInternalDetail
 
 def qedIsHelper (env : Environment) (n : Name) : Bool :=
-  !Qed.Diag.isToolchainRoot (Qed.Diag.modRootOf env n n) (includeQed := true) &&
+  Qed.Diag.isUserOrUiDef env n &&
   (match env.find? n with | some (.defnInfo d) => !d.type.isConstOf `Qed.Style | _ => false) && !qedLooksGenerated n
 
 @[noinline] private def mkUnfoldSimpTac (present : Array Name) (extraLemmas : Array (TSyntax `Lean.Parser.Tactic.simpLemma))

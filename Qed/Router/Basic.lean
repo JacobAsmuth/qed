@@ -133,6 +133,7 @@ class ToHref (α : Type) where toUrl : α → Url
 def ToHref.toHref {α : Type} [ToHref α] (v : α) : String := (ToHref.toUrl v).raw
 instance : ToHref Url := ⟨id⟩
 instance [Router R] : ToHref R := ⟨Router.toUrl⟩
+instance {R : Type} [Router R] : CoeTC R Url := ⟨Router.toUrl⟩
 @[simp] theorem ToHref.toUrl_url (u : Url) : ToHref.toUrl u = u := rfl
 @[simp] theorem ToHref.toHref_url (u : Url) : ToHref.toHref u = u.raw := rfl
 @[simp] theorem ToHref.toHref_route {R : Type} [Router R] (r : R) : ToHref.toHref r = Router.toURL r := rfl

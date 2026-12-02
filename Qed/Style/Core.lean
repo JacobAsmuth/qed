@@ -175,7 +175,10 @@ instance : Coe Style (Attr msg) := ⟨fun s => .cls s.className⟩
 
 def cssJoinLines : List String → String | [] => "" | [s] => s | s :: ss => s ++ "\n" ++ cssJoinLines ss
 def renderResetRule : Item → String
-  | .nest s b => let clean := sanitizeCssSelector s; if clean.trimmed.startsWith "@" then clean ++ " { " ++ Item.renderList b ++ " }" else ":where(" ++ clean ++ ") { " ++ Item.renderList b ++ " }"
+  | .nest s b =>
+      let clean := sanitizeCssSelector s; let t := clean.trimmed
+      if t.startsWith "@" || t.startsWith ":where(" then clean ++ " { " ++ Item.renderList b ++ " }"
+      else ":where(" ++ clean ++ ") { " ++ Item.renderList b ++ " }"
   | i => i.render
 
 def Style.keyframesRule (name : String) (steps : List (String × List Item)) : String :=
@@ -184,7 +187,7 @@ def Style.keyframesRule (name : String) (steps : List (String × List Item)) : S
 def Style.renderGlobalParts (lightDecls darkDecls resets : List Item) : List String :=
   let lightPart := if lightDecls.isEmpty then [] else [":root { " ++ Item.renderList lightDecls ++ " }"]
   let darkPart := if darkDecls.isEmpty then [] else [
-    "@media (prefers-color-scheme: dark) { :root { " ++ Item.renderList darkDecls ++ " } }",
+    "@media (prefers-color-scheme: dark) { :root:not([data-theme=\"light\"]) { " ++ Item.renderList darkDecls ++ " } }",
     "[data-theme=\"dark\"] { " ++ Item.renderList darkDecls ++ " }"
   ]
   lightPart ++ darkPart ++ resets.map renderResetRule

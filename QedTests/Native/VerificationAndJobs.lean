@@ -118,7 +118,99 @@ open CssChecks SyntaxChecks
     ("[css] modernStyle.raw renders dvh/clamp/oklch/dark media", hasAll modernStyle.raw ["box-sizing: border-box;", "min-height: 100dvh;", "clamp(20rem, 50vw, 45rem)", "oklch(0.6 0.15 250)", "@media (prefers-color-scheme: dark)"]),
     ("[css] renderStyleSheet StyledShowcase + renderDocument stylesheet link",
       hasAll showcaseCss [":root {", "@media (prefers-color-scheme: dark)", StyledCard.wrapper.className, StyledShowcase.shell.className, StyledShowcase.pillActive.className, "border-radius: 999px;", "padding: 0.5rem; margin-top: 1rem;"] &&
-      (renderDocument "Demo" "" (stylesheets := StyledShowcase.app.stylesheets)).contains "<link rel=\"stylesheet\" href=\"/app.css\">")]
+      (renderDocument "Demo" "" (stylesheets := StyledShowcase.app.stylesheets)).contains "<link rel=\"stylesheet\" href=\"/app.css\">"),
+    ("[css] Qed.Ui.Theme & upgraded <Schema.Form> ARIA / styling",
+      let uiCss := renderStyleSheet UiThemeFormDemo.app.styles
+      let badForm := UiDemoAccount.formView { email := "bad", role := "nope", agree := "false" } id (fun _ => UiDemoAccount.Draft.empty)
+      let okForm := UiDemoAccount.formView { email := "a@b.c", role := "reader", agree := "true" } id (fun _ => UiDemoAccount.Draft.empty)
+      let badHtml := Html.render badForm
+      let okHtml := Html.render okForm
+      !Ui.Theme.isGlobal && Ui.Theme.darkComplete &&
+      hasAll uiCss [":root {", ":root:not([data-theme=\"light\"])", "[data-theme=\"dark\"]", "color-scheme: light;", "color-scheme: dark;",
+        "font-variant-numeric: tabular-nums;", "outline: 2px solid var(--focus);", "@media (pointer: coarse)",
+        "@media (prefers-reduced-motion: reduce)", ":where(.qed-form)", ":where(.qed-error)::before { content: \"! \"; font-weight: 700; }",
+        ":where(.qed-submit)", ":where(.qed-submit:disabled)", numericSchemeBox.className] &&
+      !uiCss.contains ":where(*, *::before" && !uiCss.contains ":where(.qed-error::before)" &&
+      Html.a11yValid badForm && Html.a11yValid okForm &&
+      hasAll badHtml ["data-invalid=\"true\"", "aria-invalid=\"true\"", "role=\"radiogroup\"", "role=\"alert\"", "class=\"qed-submit\"", "type=\"button\"", "disabled"] &&
+      !badHtml.contains "<label class=\"qed-field\" aria-invalid" &&
+      hasAll okHtml ["data-invalid=\"false\"", "aria-invalid=\"false\"", "class=\"qed-submit\"", "type=\"button\""] &&
+      !okHtml.contains "role=\"alert\""),
+    ("[css] Qed.Ui Phase 1 primitives render, a11yValid, & per-component CSS tree-shaking",
+      let badgeOnlyCss := renderStyleSheet UiBadgeOnly.app.styles
+      let primCss := renderStyleSheet UiPrimitivesShowcase.app.styles
+      let v0 := UiPrimitivesShowcase.view UiPrimitivesShowcase.init
+      let s1 : UiPrimitivesShowcase.State := { UiPrimitivesShowcase.init with strictOn := true, loading := true, showErr := true, items := #[] }
+      let v1 := UiPrimitivesShowcase.view s1
+      let h0 := Html.render v0
+      let h1 := Html.render v1
+      -- Per-component CSS tree-shaking on UiBadgeOnly
+      hasAll badgeOnlyCss [":root {", Ui.badgeSuccess.className] &&
+      [Ui.switchTrackOn.className, Ui.cardStyle.className, Ui.emptyStateStyle.className, "@keyframes qedSpin"].all (!badgeOnlyCss.contains ·) &&
+      -- Full auto-discovery on UiPrimitivesShowcase
+      hasAll primCss [":root {", "@keyframes qedSpin", Ui.btnPrimary.className, Ui.btnDanger.className, Ui.badgeSuccess.className,
+        Ui.alertInfo.className, Ui.alertDanger.className, Ui.cardStyle.className, Ui.emptyStateStyle.className,
+        Ui.controlBaseStyle.className, Ui.controlInvalidStyle.className, Ui.switchTrackOff.className, Ui.switchTrackOn.className] &&
+      -- Rendered HTML & a11yValid across both states
+      Html.a11yValid v0 && Html.a11yValid v1 &&
+      hasAll h0 ["href=\"/books/1\"", "href=\"https://lean-lang.org\"", "target=\"_blank\"", "rel=\"noopener noreferrer\"",
+        "role=\"switch\"", "aria-checked=\"false\"", "role=\"status\"", "aria-busy=\"false\"", "aria-label=\"Filter items\"",
+        "aria-label=\"Syncing\"", Ui.cardFooterStyle.className] &&
+      hasAll h1 ["aria-checked=\"true\"", "aria-busy=\"true\"", "aria-invalid=\"true\"", "role=\"alert\"",
+        "! Invalid slug", "No items", Ui.emptyStateStyle.className]),
+    ("[css] Qed.Ui palette, overlay/navigation components, DateTimePicker, & Codec.timestamp",
+      let badgeOnlyCss := renderStyleSheet UiBadgeOnly.app.styles
+      let p2Css := renderStyleSheet UiPhase2Showcase.app.styles
+      let vClosed := UiPhase2Showcase.view UiPhase2Showcase.init
+      let sOpen : UiPhase2Showcase.State := { UiPhase2Showcase.init with dlgOpen := true, dpOpen := true, dtOpen := true }
+      let vOpen := UiPhase2Showcase.view sOpen
+      let hClosed := Html.render vClosed
+      let hOpen := Html.render vOpen
+      let evForm := UiEventForm.formView { title := "Launch", startsAt := "2026-12-08T14:30" } id (fun _ => UiEventForm.Draft.empty)
+      let evHtml := Html.render evForm
+      let d1970 := (Date.mk? 1970 1 1).getD default
+      let d2026 := (Date.mk? 2026 12 1).getD default
+      let tsUtc := Timestamp.fromDateTime d2026 14 30 0
+      let tsLa := Timestamp.fromDateTime d2026 14 30 (-480)
+      let tsIn := Timestamp.fromDateTime d2026 14 30 330
+      let p12 := Ui.paginationItems 6 12 1
+      let g24 := Ui.monthGrid 2024 2
+      -- Neutral palette & overlay/picker CSS auto-discovery / tree-shaking
+      hasAll p2Css ["#ffffff", "#09090b", "#18181b", "#fafafa", "#f4f4f5", "#27272a",
+        "@keyframes qedDialogIn", "@keyframes qedToastIn", Ui.dialogSm.className, Ui.tablistStyle.className,
+        Ui.accTriggerStyle.className, Ui.pagBtnActive.className, Ui.toastHostStyle.className,
+        Ui.calDaySelected.className, Ui.dtSelectStyle.className] &&
+      [Ui.dialogSm.className, Ui.tablistStyle.className, Ui.pagBtnActive.className, Ui.calDaySelected.className,
+        "@keyframes qedDialogIn", "@keyframes qedToastIn"].all (!badgeOnlyCss.contains ·) &&
+      -- Date/Timestamp/Timezone/Pagination/Tabs pure helpers
+      d1970.weekday == 4 && d2026.weekday == 2 &&
+      Ui.CalendarMonth.ofDate d2026 == { year := 2026, month := 12 } &&
+      g24.length % 7 == 0 && (g24.filter (·.inMonth)).length == 29 &&
+      tsUtc.toDateTimeParts 0 == (d2026, 14, 30) &&
+      tsUtc.toLocalInput 0 == "2026-12-01T14:30" &&
+      tsLa.toDateTimeParts (-480) == (d2026, 14, 30) &&
+      tsLa.toLocalInput (-480) == "2026-12-01T14:30" &&
+      tsLa.toDateTimeParts 0 == (d2026, 22, 30) &&
+      tsIn.toDateTimeParts 330 == (d2026, 14, 30) &&
+      tsIn.toDateTimeParts 0 == (d2026, 9, 0) &&
+      (Timestamp.parse? "2026-12-01T14:30") == some tsUtc &&
+      (Timestamp.parse? "2026-12-01T14:30:00Z") == some tsUtc &&
+      (Timestamp.parse? "not-a-timestamp").isNone &&
+      Ui.formatTzOffset 0 == "UTC" && Ui.formatTzOffset (-480) == "UTC-08:00" && Ui.formatTzOffset 330 == "UTC+05:30" &&
+      p12 == [.page 1, .ellipsis, .page 5, .page 6, .page 7, .ellipsis, .page 12] &&
+      Ui.paginationItems 1 1 1 == [.page 1] && Ui.paginationItems 3 5 1 == [.page 1, .page 2, .page 3, .page 4, .page 5] &&
+      Ui.nextTabId phase2Tabs "overview" "ArrowRight" == some "proofs" &&
+      Ui.nextTabId phase2Tabs "proofs" "ArrowRight" == some "overview" &&
+      Ui.nextTabId phase2Tabs "overview" "End" == some "proofs" &&
+      -- Codec.timestamp & Phase 2 rendered HTML + a11yValid
+      Html.a11yValid evForm && hasAll evHtml ["type=\"datetime-local\"", "value=\"2026-12-08T14:30\""] &&
+      Html.a11yValid vClosed && Html.a11yValid vOpen &&
+      hasAll hClosed ["role=\"tablist\"", "role=\"tab\"", "role=\"tabpanel\"", "aria-expanded=\"true\"",
+        "role=\"region\"", "aria-label=\"Pagination\"", "aria-current=\"page\"", "aria-live=\"polite\"",
+        "aria-haspopup=\"dialog\"", "2026-12-01 06:30 UTC-08:00"] &&
+      !hClosed.contains "role=\"alertdialog\"" &&
+      hasAll hOpen ["role=\"alertdialog\"", "aria-modal=\"true\"", "data-qed-on-escape", "role=\"dialog\"",
+        "aria-label=\"Hour\"", "aria-label=\"Minute\"", "aria-label=\"Timezone\"", "UTC-08:00 (Pacific)"])]
 
 @[noinline] private def runMovedVerChecks (c : TestChecker) : IO Unit := do
   let d : Qed.Dict String Nat := Qed.Dict.ofList [("alice", 10), ("bob", 20)]

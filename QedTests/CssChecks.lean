@@ -1,4 +1,5 @@
 import Qed
+import Qed.Ui
 import QedTests.CheckHelper
 open Qed
 
@@ -266,4 +267,185 @@ invariant blockCommentedCardOk:
   Qed.Str.contains(blockCommentedCard.raw, "1/-1"),
   Qed.Str.contains(blockCommentedCard.raw, "#111827"),
   not Qed.Str.contains(blockCommentedCard.raw, "comment")
+
+/-! ## Built-in `Qed.Ui.Theme` & CSS `color-scheme` / `font-variant-numeric` Checks -/
+style numericSchemeBox:
+  color-scheme: light dark
+  font-variant-numeric: tabular-nums lining-nums
+  background-color: Ui.Theme.surface
+  color: Ui.Theme.text
+  border: 1px solid Ui.Theme.borderCtrl
+  border-radius: Ui.Theme.radius
+  invariant strict_tokens
+  invariant contrast >= 7.0
+
+bad_style "invalid value `sepia` for CSS property `color-scheme`" badColorScheme : color-scheme: sepia
+bad_style "invalid value `bogus-nums` for CSS property `font-variant-numeric`" badFontVarNum : font-variant-numeric: bogus-nums
+
+schema UiDemoAccount:
+  email : String where '@' in email, email.length >= 3
+  role  : radios("role", [("reader", "Reader"), ("author", "Author")])
+  agree : Bool where agree
+
+component UiThemeFormDemo:
+  state submitted : UiDemoAccount?
+  view:
+    <main {Ui.Theme}>
+      <h1>Create account</h1>
+      <div {numericSchemeBox}>
+        <UiDemoAccount.Form reset onSubmit={submitted = some(_)}/>
+      </div>
+    </main>
+
+invariant uiThemeCovered: Ui.Theme.coversAll(UiThemeFormDemo.app.styles)
+invariant uiThemeContrast: Ui.Theme.checkContrast(UiThemeFormDemo.app.styles)
+
+/-! ## Phase 1 `Qed.Ui` Core Pure Primitives Checks -/
+router UiDemoRoute:
+  * catalog = "/"
+  detail(id: Nat) = "/books/:id"
+
+component UiBadgeOnly:
+  state ok : Bool = true
+  view:
+    <div><Ui.Badge tone={.success}>Ready</Ui.Badge></div>
+
+component UiPrimitivesShowcase:
+  state slug        : String   = "qed-ui"
+  state search      : String   = ""
+  state bio         : String   = "Verified UI"
+  state strictOn    : Bool     = false
+  state autoCss     : Bool     = true
+  state loading     : Bool     = false
+  state showErr     : Bool     = false
+  state items       : String[] = ["Lean 4"]
+  state clicks      : Nat      = 0
+
+  action save:
+    clicks += 1
+  action clearItems:
+    items = []
+
+  view:
+    <main {Ui.Theme}>
+      <h1>Primitives Showcase</h1>
+      <Ui.Card title="Settings" subtitle="Verified controls"
+        headerAction={<Ui.Badge tone={.success}>Healthy</Ui.Badge>}
+        footer={<Ui.Button variant={.primary} size={.sm} loading={loading} onClick={.save}>Save</Ui.Button>}>
+        <Ui.Input label="Slug" placeholder="my-app" hint="Lowercase only" error={"Invalid slug" if showErr else ""} bind:value={slug}/>
+        <Ui.Input ariaLabel="Filter items" placeholder="Search..." bind:value={search}/>
+        <Ui.Textarea label="Summary" rows={3} bind:value={bio}/>
+        <Ui.Switch label="Strict tokens" hint="Reject raw hex" bind:checked={strictOn}/>
+        <Ui.Checkbox label="Extract CSS" bind:checked={autoCss}/>
+      </Ui.Card>
+      <Ui.Card title="Links & Feedback">
+        <Ui.LinkButton href={UiDemoRoute.detail(1)} variant={.secondary}>Book 1</Ui.LinkButton>
+        <Ui.LinkButton href={url("https://lean-lang.org")} variant={.ghost} external={true}>Lean Docs</Ui.LinkButton>
+        <Ui.Button variant={.danger} size={.lg} disabled={true} onClick={.clearItems}>Delete</Ui.Button>
+        <Ui.Alert tone={.danger if showErr else .info} title="Status">All invariants checked.</Ui.Alert>
+        <Ui.Spinner size={.sm} label="Syncing"/>
+      </Ui.Card>
+      {if items.isEmpty:
+        <Ui.EmptyState title="No items" description="Add one to begin."
+          action={<Ui.Button variant={.secondary} onClick={.save}>Restore</Ui.Button>}/>
+      else:
+        <ul>{for item in items:
+          <li key={item}><Ui.Badge tone={.neutral}>{item}</Ui.Badge></li>}</ul>}
+    </main>
+
+component UiA11yComposed:
+  state name    : String = ""
+  state enabled : Bool   = true
+  action ping:
+    enabled = not enabled
+  view:
+    <main>
+      <h1>Settings</h1>
+      <Ui.Card title="Profile" headerAction={<Ui.Badge tone={.success}>Active</Ui.Badge>}>
+        <Ui.Input label="Display name" bind:value={name}/>
+        <Ui.Switch label="Alerts" bind:checked={enabled}/>
+        <Ui.Button variant={.primary} onClick={.ping}>Save</Ui.Button>
+      </Ui.Card>
+    </main>
+  invariant accessible: a11yValid holds_in view
+
+invariant uiBadgeOnlyCovered: Ui.Theme.coversAll(UiBadgeOnly.app.styles)
+invariant uiBadgeOnlyContrast: Ui.Theme.checkContrast(UiBadgeOnly.app.styles)
+invariant uiPrimCovered: Ui.Theme.coversAll(UiPrimitivesShowcase.app.styles)
+invariant uiPrimContrast: Ui.Theme.checkContrast(UiPrimitivesShowcase.app.styles)
+
+/-! ## Phase 2 `Qed.Ui` Interactive, Overlay & Date/Time Checks -/
+schema UiEventForm:
+  title    : String    where title.length > 0
+  startsAt : Timestamp
+
+def phase2Tabs : Array Ui.TabItem := #[
+  { id := "overview", label := "Overview", badge := "3" },
+  { id := "proofs",   label := "Proofs" },
+  { id := "legacy",   label := "Legacy", disabled := true }
+]
+
+def phase2Today : Date := (Date.mk? 2026 12 1).getD default
+def phase2MinD  : Date := (Date.mk? 2026 12 1).getD default
+def phase2MaxD  : Date := (Date.mk? 2026 12 20).getD default
+
+component UiPhase2Showcase:
+  state dlgOpen   : Bool             = false
+  state activeTab : String           = "overview"
+  state accOpen   : Bool             = true
+  state curPage   : Nat              = 6
+  state toasts    : Ui.ToastItem[]   = [{ id = 1, tone = .success, title = "Saved", message = "Record verified." }]
+  state calMonth  : Ui.CalendarMonth = { year = 2026, month = 12 }
+  state pickedD   : Date?            = some(phase2Today)
+  state dpOpen    : Bool             = false
+  state dtOpen    : Bool             = false
+  state publishAt : Timestamp?       = some(Timestamp.fromDateTime(phase2Today, 14, 30, 0))
+  state tzOffset  : Int              = -480
+  state savedEvt  : UiEventForm?     = none
+
+  action openDlg: dlgOpen = true
+  action closeDlg: dlgOpen = false
+  action pickTab(id : String): activeTab = id
+  action toggleAcc: accOpen = not accOpen
+  action goPage(p : Nat): curPage = p
+  action dismissToast(id : Nat): toasts = toasts.filter(t => t.id != id)
+  action setTz(off : Int): tzOffset = off
+  start Cmd.localTzOffset(.setTz)
+  action notify:
+    toasts = toasts.push({ id = 2, tone = .info, title = "Queued", message = "Auto-dismiss scheduled." })
+    Ui.Toast.scheduleDismiss(2, .dismissToast)
+
+  view:
+    <main {Ui.Theme}>
+      <h1>Phase 2 Showcase</h1>
+      <Ui.Tabs tabs={phase2Tabs} active={activeTab} onSelect={.pickTab}>
+        <Ui.Accordion>
+          <Ui.AccordionItem title="Schedule" badge="UTC" isOpen={accOpen} onToggle={.toggleAcc}>
+            <Ui.DatePicker label="Release date" today={some(phase2Today)}
+              minDate={some(phase2MinD)} maxDate={some(phase2MaxD)}
+              bind:isOpen={dpOpen} bind:month={calMonth} bind:value={pickedD}/>
+            <Ui.DateTimePicker label="Publish at" today={some(phase2Today)}
+              minDate={some(phase2MinD)} maxDate={some(phase2MaxD)}
+              tzOffsetMin={tzOffset}
+              tzSlot={<Ui.TimezoneSelect bind:offsetMin={tzOffset}/>}
+              bind:isOpen={dtOpen} bind:month={calMonth} bind:value={publishAt}/>
+            <Ui.Calendar bind:month={calMonth} selected={pickedD} today={some(phase2Today)}
+              onSelect={pickedD = some(_)}/>
+          </Ui.AccordionItem>
+        </Ui.Accordion>
+      </Ui.Tabs>
+      <Ui.Pagination page={curPage} totalPages={12} onPage={.goPage}/>
+      <Ui.Button variant={.primary} onClick={.openDlg}>Open Dialog</Ui.Button>
+      <Ui.Button variant={.secondary} onClick={.notify}>Notify</Ui.Button>
+      <UiEventForm.Form reset onSubmit={savedEvt = some(_)}/>
+      <Ui.Dialog isOpen={dlgOpen} title="Confirm Release" subtitle="Modal check"
+        size={.sm} alert={true} closeOnBackdrop={false} onClose={.closeDlg}
+        footer={<Ui.Button variant={.danger} onClick={.closeDlg}>Confirm</Ui.Button>}>
+        <p>Publish this release now?</p>
+      </Ui.Dialog>
+      <Ui.ToastHost toasts={toasts} onDismiss={.dismissToast}/>
+    </main>
+
+invariant uiPhase2Covered: Ui.Theme.coversAll(UiPhase2Showcase.app.styles)
+invariant uiPhase2Contrast: Ui.Theme.checkContrast(UiPhase2Showcase.app.styles)
 end CssChecks

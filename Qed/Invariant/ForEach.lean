@@ -163,7 +163,7 @@ private def attrSimpNames : Array Name := #[``Qed.attrRole, ``Qed.attrValue, ``Q
   let (everyCtx, _) ← mkCachedSimpCtx "feEvery" #[``Qed.everyElement, ``Qed.everyElementL, ``Bool.and_eq_true]
   let (attrCtx, _) ← mkCachedSimpCtx "feAttr" attrSimpNames; let fullAttrCtx ← mkSimpCtxWithBase #[``Qed.attrRole, ``Qed.attrClasses, ``Qed.hasOneClass] (cacheKey? := some "feAttrFull")
   let childExpr ← Term.elabTerm childStyled none; let (_, g1) ← (← getMainGoal).intro `m; setGoals [g1]; runStyleReduce view
-  forEachGoal fun g => do if ← liftOneStyleGoal mapCtx fullMapCtx everyCtx attrCtx fullAttrCtx childExpr g then setGoals []
+  forEachGoal fun g => do setGoals (← filterUnsolvedM (liftOneStyleGoal mapCtx fullMapCtx everyCtx attrCtx fullAttrCtx childExpr) (← splitGoalAnds g))
 
 @[noinline] private def runDischargeStyledForEach (view field childStyled nm : Ident) (pred : Term) : TacticM Unit := withFreshHeartbeatsT do
   runForEachStyleLift view childStyled; let predStr := (pred.raw.reprint.getD "the rule").trimmed

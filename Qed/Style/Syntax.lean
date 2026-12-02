@@ -109,7 +109,8 @@ enum:align-items|flex-start flex-end start end center stretch baseline normal;en
 enum:box-sizing|content-box border-box;enum:scroll-behavior|auto smooth;enum:cursor|auto default pointer not-allowed text move grab grabbing wait progress help crosshair zoom-in zoom-out col-resize row-resize ew-resize ns-resize none;\
 enum:overflow overflow-x overflow-y|visible hidden clip scroll auto;enum:white-space|normal nowrap pre pre-wrap pre-line break-spaces;enum:object-fit|fill contain cover none scale-down;\
 enum:pointer-events|auto none all;enum:user-select|auto none text all contain;enum:visibility|visible hidden collapse;enum:font-style|normal italic oblique;enum:text-overflow|clip ellipsis;\
-enum:text-transform|none capitalize uppercase lowercase full-width;enum:word-break|normal break-all keep-all break-word;enum:border-style|solid dashed dotted double groove ridge inset outset none hidden"
+enum:text-transform|none capitalize uppercase lowercase full-width;enum:word-break|normal break-all keep-all break-word;enum:border-style|solid dashed dotted double groove ridge inset outset none hidden;\
+enum:color-scheme|normal light dark only;enum:font-variant-numeric|normal ordinal slashed-zero lining-nums oldstyle-nums proportional-nums tabular-nums diagonal-fractions stacked-fractions"
 
 private def cssPropMap : Std.HashMap String CssPropKind :=
   (cssPropTableRaw.splitOn ";").foldl (init := {}) fun m entry =>

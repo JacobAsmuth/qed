@@ -400,7 +400,7 @@ def pushHandlerAssign (ctx : RewriteCtx) (assigns : Array SiteAssign) (fId : Syn
 def noEmitsErr (ref : Syntax) : CommandElabM Unit :=
   throwErrorAt ref "`.emit(...)` bubbles an output, but this component declares no output event; add `event name` between the `state` fields and the `view`"
 
-private def unitEvents : List String := ["onClick", "onSubmit", "onBlur", "onFocus", "onDoubleClick", "onMouseDown", "onMouseUp"]
+private def unitEvents : List String := ["onClick", "onSubmit", "onBlur", "onFocus", "onDoubleClick", "onMouseDown", "onMouseUp", "onEscape"]
 private def strEvents  : List String := ["onInput", "onChange", "onKeyDown", "onKeyUp"]
 
 @[noinline] private def wrapEventAttrs (pairs : Array (Bool × Syntax)) (msgTy : Ident) (wrapMsg? : Option Ident)

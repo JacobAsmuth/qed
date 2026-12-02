@@ -28,6 +28,15 @@ function ensureEvent(event) {
   const root = document.getElementById('app');
   if (!root || attached.has(event)) return;
   attached.add(event);
+  if (event === 'escape') {
+    window.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !active) return;
+      const targets = root.querySelectorAll('[data-qed-on-escape]');
+      const top = targets[targets.length - 1];
+      if (top) { const id = intAttr(top, 'data-qed-on-escape'); if (id !== null) { e.preventDefault(); active.fire(top, id); } }
+    });
+    return;
+  }
   const onA = 'data-qed-on-' + event, rowA = 'data-qed-row-on-' + event, onvA = 'data-qed-onv-' + event;
   root.addEventListener(event, (e) => {
     const et = active && e.target; if (!et?.closest) return;
@@ -142,6 +151,7 @@ function mountApp(app, isTimeTravel = false) {
       case 'timer.after': { const tid = setTimeout(() => { rawTimers.delete(tid); if (!disposed) effectDone(id, ''); }, int0(a)); rawTimers.add(tid); break; }
       case 'timer.afterKeyed': clearKeyed(a); timers[a] = setTimeout(() => { delete timers[a]; if (!disposed) effectDone(id, ''); }, int0(b)); break;
       case 'random.int': { const lo = int0(a), hi = int0(b); effectDone(id, String(lo + Math.floor(Math.random() * (hi - lo + 1)))); break; }
+      case 'tz.offset': effectDone(id, String(-new Date().getTimezoneOffset())); break;
       case 'file.pick': pickFile(a, id, 0, false); break;
       case 'file.pickBytes': pickFile(a, id, int0(b), true); break;
       default: console.warn('qed: unknown result effect', kind);

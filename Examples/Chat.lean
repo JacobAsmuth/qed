@@ -1,4 +1,5 @@
 import Qed
+import Qed.Ui
 open Qed
 
 namespace Chat
@@ -12,9 +13,51 @@ schema ChatReq:
   stream   : Bool
   messages : Turn[]
 
+style shell:
+  max-width: 40rem
+  margin: 2.5rem auto
+  padding: 0 Ui.Theme.spaceLg
+
+style logStyle:
+  display: flex
+  flex-direction: column
+  gap: Ui.Theme.spaceSm
+  margin-bottom: Ui.Theme.spaceMd
+
+style bubbleBase:
+  padding: 0.55rem 0.8rem
+  border-radius: Ui.Theme.radius
+  font-size: 0.875rem
+  line-height: 1.45
+  max-width: 85%
+
+style userBubble extends bubbleBase:
+  align-self: flex-end
+  background-color: Ui.Theme.primary
+  color: Ui.Theme.primaryFg
+  invariant contrast >= 7.0
+
+style botBubble extends bubbleBase:
+  align-self: flex-start
+  background-color: Ui.Theme.subtle
+  color: Ui.Theme.text
+  border: 1px solid Ui.Theme.border
+  invariant contrast >= 7.0
+
+def bubbleStyle (role : String) : Style :=
+  if role == "user" then userBubble else botBubble
+
+style composer:
+  display: flex
+  align-items: flex-start
+  gap: Ui.Theme.spaceSm
+
+style composerInput:
+  flex: 1
+
 component Bubble:
   prop turn : Turn
-  view: <div class={"msg user" if turn.role == "user" else "msg bot"}>{turn.content}</div>
+  view: <div {bubbleStyle(turn.role)}>{turn.content}</div>
 
 end Chat
 
@@ -38,10 +81,20 @@ component Chat:
   invariant streamSafe: pending -> turns.size > 0
 
   view:
-    <div class="chat">
-      <div class="log">{for t in turns: <Bubble turn={t}/>}</div>
-      <div class="composer">
-        <input class="draft" placeholder="Message the model…" bind={draft}/>
-        <button class="send" disabled={pending or draft.trimmed.isEmpty} onClick={.send}>Send</button>
-      </div>
-    </div>
+    <main {Ui.Theme} {Chat.shell}>
+      <Ui.Card title="Streaming Chat" subtitle="SSE token stream with verified non-empty turns"
+        headerAction={<Ui.Badge tone={.info if pending else .neutral}>{"Streaming" if pending else "Ready"}</Ui.Badge>}>
+        {if turns.isEmpty:
+          <div {Chat.logStyle}>
+            <Ui.EmptyState title="No messages yet" description="Send a prompt below to start a streamed conversation."/>
+          </div>
+        else:
+          <div {Chat.logStyle}>{for t in turns: <Bubble turn={t}/>}</div>}
+        <div {Chat.composer}>
+          <div {Chat.composerInput}>
+            <Ui.Input ariaLabel="Message" placeholder="Message the model..." bind:value={draft}/>
+          </div>
+          <Ui.Button variant={.primary} loading={pending} disabled={draft.trimmed.isEmpty} onClick={.send}>Send</Ui.Button>
+        </div>
+      </Ui.Card>
+    </main>

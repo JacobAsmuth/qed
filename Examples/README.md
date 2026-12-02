@@ -1,6 +1,6 @@
 # Qed Examples
 
-Seven focused examples walking through every layer of Qed: components and invariants, `for_each` collections and scoped CSS, validated forms, streaming effects, routed SSR, full-stack RPCs, and multiplexed or third-party WebSockets.
+Seven focused examples walking through every layer of Qed: components and invariants, `Qed.Ui` accessible components, `for_each` collections and scoped CSS, validated forms, streaming effects, routed SSR, full-stack RPCs, and multiplexed or third-party WebSockets.
 
 ## Running the examples
 

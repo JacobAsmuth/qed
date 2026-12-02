@@ -1,14 +1,51 @@
 import Qed
+import Qed.Ui
 open Qed
 
 namespace Todo
 
+style shell:
+  max-width: 36rem
+  margin: 2.5rem auto
+  padding: 0 Ui.Theme.spaceLg
+
+style addRow:
+  display: flex
+  align-items: flex-start
+  gap: Ui.Theme.spaceSm
+  margin-bottom: Ui.Theme.spaceMd
+
+style addInput:
+  flex: 1
+
+style listStyle:
+  list-style: none
+  margin: 0
+  padding: 0
+  display: flex
+  flex-direction: column
+  gap: Ui.Theme.spaceXs
+
+style rowWrap:
+  display: flex
+  align-items: center
+  justify-content: space-between
+  gap: Ui.Theme.spaceSm
+  padding: 0.45rem 0.65rem
+  border: 1px solid Ui.Theme.border
+  border-radius: Ui.Theme.radius
+  background-color: Ui.Theme.surface
+
 style doneStyle:
   text-decoration: line-through
-  color: #888
+  color: Ui.Theme.muted
+  cursor: pointer
+  invariant contrast >= 4.5 on Ui.Theme.surface
 
 style openStyle:
-  color: #111
+  color: Ui.Theme.text
+  cursor: pointer
+  invariant contrast >= 7.0 on Ui.Theme.surface
 
 component Row:
   state id      : Nat
@@ -42,15 +79,23 @@ component Todo:
   invariant rowsSafe: Row.rowSafe for_each rows
   invariant rowsStyled: Row.rowStyled for_each rows
   view:
-    <div class="todo">
-      <div class="add">
-        <input class="new" bind={draft} placeholder="What needs doing?"/>
-        <button class="addbtn" disabled={draft.trimmed.isEmpty} onClick={.add}>Add</button>
-        <button class="sortbtn" onClick={.sort}>Sort</button>
-      </div>
-      <ul class="items">{for r in rows:
-        <li class="row">
-          <Row state={r}/>
-          <button class="rm" onClick={.remove(r.id)}>✕</button>
-        </li>}</ul>
-    </div>
+    <main {Ui.Theme} {Todo.shell}>
+      <Ui.Card title="Tasks" subtitle="Keyed collection with verified row invariants"
+        headerAction={<Ui.Badge tone={.neutral}>{rows.size} items</Ui.Badge>}>
+        <div {Todo.addRow}>
+          <div {Todo.addInput}>
+            <Ui.Input ariaLabel="New task" placeholder="What needs doing?" bind:value={draft}/>
+          </div>
+          <Ui.Button variant={.primary} disabled={draft.trimmed.isEmpty} onClick={.add}>Add</Ui.Button>
+          <Ui.Button variant={.secondary} onClick={.sort}>Sort</Ui.Button>
+        </div>
+        {if rows.isEmpty:
+          <Ui.EmptyState title="No tasks yet" description="Add a task above to get started."/>
+        else:
+          <ul {Todo.listStyle}>{for r in rows:
+            <li {Todo.rowWrap}>
+              <Row state={r}/>
+              <Ui.Button variant={.ghost} size={.sm} ariaLabel="Remove task" onClick={.remove(r.id)}>×</Ui.Button>
+            </li>}</ul>}
+      </Ui.Card>
+    </main>

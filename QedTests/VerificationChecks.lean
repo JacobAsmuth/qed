@@ -99,7 +99,7 @@ server ScheduledWorker:
   rpc status() -> Nat: return count
   every 500ms tick: if count < 100: count += 1; total += 1
   every 60s cleanup: atomic: count = 0
-  every 5m syncRemote: let _ = await HealthPing.ping()?; atomic: total += 1
+  every 5m syncRemote: let _ = await HealthPing.ping()?; total += 1
   every 1h hourlyNote: atomic: if count < 100: count += 1
 server StatelessCron:
   rpc ping() -> String: return "pong"
@@ -112,7 +112,7 @@ bad_srv "background job `badZero` interval must be positive (got `0s`)" BadZeroJ
 bad_srv "unknown duration unit `w` in `2w`" BadUnitJob : state n : Nat = 0 || every 2w badUnit: n += 1
 bad_srv "Server invariant `bounded` failed in `overflow`:\n  • must satisfy:  count + 1 <= 10" BadInvJob : state count : Nat = 0 || invariant bounded: count <= 10 || every 1s overflow: count += 1
 bad_srv "Server invariant `mono` failed in `shrink`:\n  • must satisfy:  s.total - 1 >= s.total" BadMonoJob : state total : Nat = 5 || invariant mono: total >= old(total) || every 10s shrink: atomic: total -= 1
-bad_srv "cannot access server state `count` outside an `atomic` block in `racySync`" BadRacyJob : state count : Nat = 0 || every 30s racySync: let _ = await HealthPing.ping()?; count += 1
+bad_srv "cannot implicitly access server state across `await HealthPing.ping(...)` in `racySync`:\n  • state `count` is accessed before `await HealthPing.ping(...)`\n  • state `count` is also accessed after it" BadRacyJob : state count : Nat = 0 || every 30s racySync: let c = count; let _ = await HealthPing.ping()?; count = c + 1
 bad_srv "cannot use `await` inside an `atomic` block" BadAwaitInAtomicJob : state count : Nat = 0 || every 30s badLock: atomic: let _ = await HealthPing.ping()?; count += 1
 
 /-! ## 5. Verified Typed Dictionaries (`{K: V}`) -/

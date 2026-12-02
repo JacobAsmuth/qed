@@ -920,7 +920,7 @@ server [stateless] AppServer:                           -- stateless forbids in-
     requires auth, 1 <= title.length <= 200, 1 <= body.length <= 10000
     let id = Time.nowMs()                               -- fast local effect; do not await
     await db.notes.insert(...) ?
-    atomic: reqCount += 1                               -- required because handler uses await
+    reqCount += 1                                       -- single post-await region: automatically atomic
     return id
 
   -- Typed domain errors in RPCs; cannot mix with untyped fail(msg)
@@ -988,9 +988,10 @@ server [stateless] AppServer:                           -- stateless forbids in-
 **Core `server` rules:**
 
 - **Concurrency and `atomic:`:**
-  - If a handler contains any `await` or `transaction`, every in-memory `state` read or write must sit inside an `atomic:` block, and `await` is forbidden inside `atomic:`.
-  - If a handler has no `await`, omit `atomic:`. The compiler rejects redundant `atomic:` blocks because the entire handler already executes atomically.
-- **Transaction restrictions:** Inside `db.transaction [as tx]:`, Qed forbids nested transactions, `atomic:`, outbound HTTP via `external`, `Webhook`, or `Http`, `Db.postgres`, `ch.emit`, `setCookie`, `clearCookie`, `send`, `Time.sleep*`, `Fs.*`, `Proc.*`, and queries on a different database.
+  - When all in-memory `state` accesses in a handler lie in a single unambiguous effect-free section (including synchronous handlers, handlers with local effects before/after state, read-only snapshots before `await`, or a single state region after `await`), Qed executes that section atomically without requiring `atomic:`.
+  - Explicit `atomic:` blocks are required when state is accessed on both sides of an `await` or server effect (preventing silent TOCTOU races), mutated before a fallible `await` or inside `db.transaction:` (making non-rollback commits explicit), accessed inside an `await`-containing `for` loop, or mixed with `await` across a state-guarded branch. `await` and server effects are always forbidden inside `atomic:`.
+  - If a handler has no `await` or server effects, omit `atomic:`. The compiler rejects redundant `atomic:` blocks in synchronous RPCs because the entire handler already executes atomically.
+- **Transaction restrictions:** Inside `db.transaction [as tx]:`, Qed forbids nested transactions, outbound HTTP via `external`, `Webhook`, or `Http`, `Db.postgres`, `ch.emit`, `setCookie`, `clearCookie`, `send`, `Time.sleep*`, `Fs.*`, `Proc.*`, and queries on a different database. Bare in-memory `state` mutations are also rejected inside `db.transaction:` because in-memory state does not roll back when SQL rolls back (move the update after the transaction, or wrap it in an explicit `atomic:` block if immediate commit is intentional).
 - **Error propagation:** Every fallible `await` must either end with `?` to propagate errors automatically, bind via `let x = await ... catch err: ...` or `let x = await ... catch: case ...:` (matching `ApiError` or custom `Except E A` error constructors), or be returned directly.
 - **Contracts:** Handlers support `requires`, `ensures`, `ensures_fails [code]`, effect bans `no_http`, `no_decrypt`, `no_crypto`, `no_db_write`, `no_proc`, and `no_fs`, `blindTo`, and conditional `if cond: <contracts>` blocks.
 - **Auth guard & explicit binding:** Bare `requires auth` enforces `ctx.userId != none` (and proves `1 <= id.length <= 128`) without silently binding any variable in scope. Write `requires auth(name)` to explicitly bind `name : MyAuth.User` when the server declares `use auth : MyAuth`, or `name : String` when no `use auth` is declared or inside a `service`.
@@ -1187,7 +1188,7 @@ deploy Prod:
 1. **Writing `Array T` or `Option T`:** Always write `T[]` and `T?`.
 2. **Omitting `mut` on mutating component helpers:** Inside a `component`, plain `fn name(...):` is always pure (defaulting to `-> Unit` when `-> R` is omitted). Declare state-mutating or `await`-using helpers with `mut fn name(...):`.
 3. **Awaiting fast local or pure builtins:** Never write `await Time.nowMs()`, `await Random.uuid()`, `await newId()`, or `await Crypto.sha256(...)`. Call them directly without `await`, and append `?` only for `newId()?` and `mintBearerToken(...)?`.
-4. **Touching server `state` outside `atomic:` in async handlers:** Wrap state reads and writes in `atomic:` whenever a handler contains `await`, and omit `atomic:` when it does not.
+4. **Accessing server `state` across `await` or mutating it before `await` without `atomic:`:** Single unambiguous state sections (e.g., all state updates after `await` or a read-only snapshot before `await`) are inferred automatically. Wrap each critical section in `atomic:` when state is accessed on both sides of `await`, mutated before a fallible `await` or inside `db.transaction:`, or accessed inside an `await` loop; omit `atomic:` in purely synchronous RPCs.
 5. **Forgetting `policy` on a `database` `table`:** Omitted policies default to DENY via `False`, causing every query to fail its policy proof. Always declare `policy read` and `policy write`, or individual `insert`, `update`, and `delete` policies.
 6. **Putting `<tr>` directly inside `<table>`:** HTML5 validation requires `<tbody>`, `<thead>`, or `<tfoot>` around `<tr>`.
 7. **Passing plain strings to `href`, `src`, or `action`:** Use `url("/path")`, `url("https://...")`, a `Router` value, or `Auth.loginUrl(...)`.

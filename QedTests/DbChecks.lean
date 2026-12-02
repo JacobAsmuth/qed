@@ -2270,6 +2270,55 @@ server TxSafetyApi:
     expect state.txCount == 1
     expect cookies.size == 1
 
+  rpc createAndBumpAfterTx(aid: String, aname: String) -> Nat!:
+    requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120
+    db.transaction as tx:
+      let _a = await svc.insertAuthorInTx(tx, aid, aname)?
+    txCount += 1
+    return txCount
+
+  rpc readStateInTx(aid: String, aname: String) -> Nat!:
+    requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120
+    db.transaction as tx:
+      let snap = txCount
+      let _a = await svc.insertAuthorInTx(tx, aid, aname)?
+      return snap
+
+  example autoBumpAfterTxCommits:
+    with user = "alice"
+    call createAndBumpAfterTx("a2", "Grace")
+    expect ok(1)
+    expect state.txCount == 1
+
+  example autoReadStateInTxWorks:
+    with user = "alice"
+    with state = { txCount = 7 }
+    call readStateInTx("a3", "Alan")
+    expect ok(7)
+
+expect_err "cannot implicitly mutate server state `txCount` inside `db.transaction:` in `badTxMut`:\n  in-memory server `state` commits immediately and will NOT roll back if `db.transaction:` rolls back or fails to commit." in
+server BadTxBareStateMut:
+  use db : ShopDb
+  state txCount : Nat = 0
+  rpc badTxMut(aid: String, aname: String) -> Unit!:
+    requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120
+    db.transaction:
+      let _a = await db.authors.insert(id = aid, name = aname)?
+      txCount += 1
+      return ()
+
+expect_err "cannot implicitly access server state across `db.transaction:` in `badTxSplit`:\n  • state `txCount` is accessed inside `db.transaction:`\n  • state `txCount` is also accessed after it" in
+server BadTxStateSplitAcrossTx:
+  use db : ShopDb
+  state txCount : Nat = 0
+  rpc badTxSplit(aid: String, aname: String) -> Nat!:
+    requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120
+    db.transaction:
+      let _snap = txCount
+      let _a = await db.authors.insert(id = aid, name = aname)?
+    txCount += 1
+    return txCount
+
 bad_srv "cannot call external HTTP service `TxGuardExt.charge` inside `db.transaction:`" BadTxExtHttp :
   use db : ShopDb || rpc f(id: String) -> String!: db.transaction: return await TxGuardExt.charge(id)?
 

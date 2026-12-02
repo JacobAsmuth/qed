@@ -72,11 +72,10 @@ server Store:
     requires 1 <= qty <= 10
     ensures result <= 10000
     await PaymentApi.charge(qty)?
-    atomic:
-      if stock < qty: return fail(.outOfStock)
-      stock -= qty
-      totalOrders += 1
-      return stock
+    if stock < qty: return fail(.outOfStock)
+    stock -= qty
+    totalOrders += 1
+    return stock
 ```
 
 ```lean
@@ -96,7 +95,7 @@ component Checkout:
 ```
 
 - **Auth & monotonic state:** `mutating stock requires ctx.userId != none` rejects any endpoint that could modify `stock` without an authenticated user; `old(totalOrders)` proves `totalOrders` can never decrease.
-- **No TOCTOU races across `await`:** In any handler that awaits I/O, Qed rejects state reads or writes outside `atomic:` and forbids `await` inside `atomic:`, so locks never span network calls and check-then-act races won't compile.
+- **No TOCTOU races across `await`:** Qed automatically executes unambiguous single-region state accesses atomically (never holding locks across `await`), and rejects handlers that access state across `await` or mutate state before a fallible `await` unless each critical section is explicitly marked with `atomic:`.
 - **End-to-end `requires` & `ensures`:** Calling `Store.placeOrder(qty)` proves session auth and parameter preconditions at the client call site. Server `ensures` postconditions are re-checked on incoming wire bytes and feed directly into client component invariants.
 - **Typed errors, optimistic UI & reactive queries:** `fail(.tag)` enforces exhaustive `await ... catch:` handling; `await ... predict` gives verified optimistic updates with automatic rollback on failure; `query` declarations enforce read-only endpoints with SSR preloading and stale-response rejection; `fullstack` proves every client RPC targets a mounted server method while keeping server secrets out of client JS.
 

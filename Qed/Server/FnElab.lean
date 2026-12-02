@@ -374,81 +374,6 @@ def LoweredRequires.extraLocals (r : LoweredRequires) : Array String :=
     errAt stx "`requires auth(...)` expects a single identifier binder (e.g. `requires auth(user)`)"
   return none
 
-private partial def findFreeVarInStx? (targets : Array String) (bound : Std.HashSet String) (stx : Syntax) : Option (Syntax × String) :=
-  let insNames (b : Std.HashSet String) (ns : Array Name) : Std.HashSet String := ns.foldl (·.insert ·.toString) b
-  match stx.getKind with
-  | ``qedIdent =>
-      match (stx.getArg 0).getId.eraseMacroScopes.components with
-      | root :: _ => let r := root.toString; if targets.contains r && !bound.contains r then some (stx, r) else none
-      | [] => none
-  | ``qedProj => findFreeVarInStx? targets bound (stx.getArg 0)
-  | ``qedLam1 =>
-      let b' := if (stx.getArg 0).isIdent then bound.insert (stx.getArg 0).getId.eraseMacroScopes.toString else bound
-      findFreeVarInStx? targets b' (stx.getArg 2)
-  | ``qedLamN =>
-      let b' := (stx.getArg 1).getSepArgs.foldl (init := bound) fun acc p => insNames acc (collectLetBinderIds (p.getArg 0))
-      findFreeVarInStx? targets b' (stx.getArg 4)
-  | ``qedAllIn | ``qedAnyIn =>
-      (findFreeVarInStx? targets bound (stx.getArg 3)).orElse fun _ =>
-        findFreeVarInStx? targets (insNames bound (collectLetBinderIds (stx.getArg 1))) (stx.getArg 5)
-  | ``qedAllVars | ``qedAnyVars =>
-      let b' := (stx.getArg 1).getSepArgs.foldl (init := bound) fun acc b => acc.insert (qedAllVarIdent b).getId.eraseMacroScopes.toString
-      findFreeVarInStx? targets b' (stx.getArg 3)
-  | ``qedExprLet =>
-      (findFreeVarInStx? targets bound (stx.getArg 4)).orElse fun _ =>
-        findFreeVarInStx? targets (insNames bound (collectLetBinderIds (stx.getArg 1))) (stx.getArg 6)
-  | ``qedExprFor =>
-      (findFreeVarInStx? targets bound (stx.getArg 3)).orElse fun _ =>
-        findFreeVarInStx? targets (insNames bound (collectQedPatIds (stx.getArg 1))) (stx.getArg 5)
-  | ``qedExprIfLet =>
-      (findFreeVarInStx? targets bound (stx.getArg 4)).orElse fun _ =>
-        (findFreeVarInStx? targets (insNames bound (collectQedPatIds (stx.getArg 2))) (stx.getArg 6)).orElse fun _ =>
-          (findFreeVarInStx? targets bound (stx.getArg 7)).orElse fun _ => findFreeVarInStx? targets bound (stx.getArg 8)
-  | ``qedExprMatch =>
-      ((stx.getArg 1).getSepArgs.findSome? (findFreeVarInStx? targets bound)).orElse fun _ =>
-        (stx.getArg 3).getArgs.findSome? fun c =>
-          findFreeVarInStx? targets (insNames bound (collectCasePatIds (extractCasePatAlts (c.getArg 1)))) (c.getArg 3)
-  | `Qed.Lang.catchSingle =>
-      let b' := if (stx.getArg 0).isIdent then bound.insert (stx.getArg 0).getId.eraseMacroScopes.toString else bound
-      findFreeVarInStmts? targets b' (suiteStmts (stx.getArg 2)) 0
-  | `Qed.Lang.qedStmtCase =>
-      findFreeVarInStmts? targets (insNames bound (collectCasePatIds (extractCasePatAlts (stx.getArg 1)))) (suiteStmts (stx.getArg 3)) 0
-  | `Qed.Lang.suite => findFreeVarInStmts? targets bound (suiteStmts stx) 0
-  | _ => stx.getArgs.findSome? (findFreeVarInStx? targets bound)
-where
-  findFreeVarInStmts? (targets : Array String) (bound : Std.HashSet String) (stmts : Array Syntax) (i : Nat) : Option (Syntax × String) :=
-    let insNames (b : Std.HashSet String) (ns : Array Name) : Std.HashSet String := ns.foldl (·.insert ·.toString) b
-    if h : i < stmts.size then
-      let st := stmts[i]
-      match st.getKind with
-      | ``qedStmtLet =>
-          (findFreeVarInStx? targets bound (st.getArg 4)).orElse fun _ =>
-            (findFreeVarInStx? targets bound (st.getArg 5)).orElse fun _ =>
-              findFreeVarInStmts? targets (insNames bound (collectLetBinderIds (st.getArg 1))) stmts (i + 1)
-      | ``qedStmtLetMut =>
-          (findFreeVarInStx? targets bound (st.getArg 5)).orElse fun _ =>
-            findFreeVarInStmts? targets (bound.insert (st.getArg 2).getId.eraseMacroScopes.toString) stmts (i + 1)
-      | ``qedStmtLetElse =>
-          (findFreeVarInStx? targets bound (st.getArg 3)).orElse fun _ =>
-            (findFreeVarInStmts? targets bound (extractLetElseStmts st) 0).orElse fun _ =>
-              findFreeVarInStmts? targets (insNames bound (collectQedPatIds (st.getArg 1))) stmts (i + 1)
-      | ``qedStmtFor =>
-          (findFreeVarInStx? targets bound (st.getArg 3)).orElse fun _ =>
-            (findFreeVarInStmts? targets (insNames bound (collectLetBinderIds (st.getArg 1))) (suiteStmts (st.getArg 5)) 0).orElse fun _ =>
-              findFreeVarInStmts? targets bound stmts (i + 1)
-      | ``qedStmtIfLet =>
-          (findFreeVarInStx? targets bound (st.getArg 4)).orElse fun _ =>
-            (findFreeVarInStmts? targets (insNames bound (collectQedPatIds (st.getArg 2))) (suiteStmts (st.getArg 6)) 0).orElse fun _ =>
-              (findFreeVarInStx? targets bound (st.getArg 7)).orElse fun _ =>
-                (findFreeVarInStx? targets bound (st.getArg 8)).orElse fun _ =>
-                  findFreeVarInStmts? targets bound stmts (i + 1)
-      | ``qedStmtMatch =>
-          ((st.getArg 1).getSepArgs.findSome? (findFreeVarInStx? targets bound)).orElse fun _ =>
-            ((st.getArg 3).getArgs.findSome? (findFreeVarInStx? targets bound)).orElse fun _ =>
-              findFreeVarInStmts? targets bound stmts (i + 1)
-      | _ => (findFreeVarInStx? targets bound st).orElse fun _ => findFreeVarInStmts? targets bound stmts (i + 1)
-    else none
-
 @[noinline] def checkBareAuthHint (authBind? : Option LoweredAuthBind) (locals : Array String) (stmts : Array Syntax) (exprs : Array Syntax := #[]) : SrvElabM Unit := do
   let some ab := authBind? | return
   if ab.isExplicit then return
@@ -457,7 +382,7 @@ where
     (locals ++ c.stateFieldNames ++ c.envVarNames ++ c.dbDecls.map (·.1.getId.toString) ++
      c.serviceDecls.map (·.1.getId.toString) ++ c.helpers.map (·.name) ++ c.chanSigs.map (·.name)).foldl (·.insert ·) {}
   let targets : Array String := #["user", "uid"]
-  let hit? := (exprs.findSome? (findFreeVarInStx? targets bound)).orElse fun _ => findFreeVarInStx?.findFreeVarInStmts? targets bound stmts 0
+  let hit? := (exprs.findSome? (findFreeVarInStx? targets bound)).orElse fun _ => findFreeVarInStmts? targets bound stmts 0
   if let some (ref, v) := hit? then
     srvErrAt ref s!"`{v}` is not in scope: bare `requires auth` only enforces authentication without binding a variable; write `requires auth({v})` to bind `{v}`"
 

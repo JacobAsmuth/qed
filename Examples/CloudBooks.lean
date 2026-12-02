@@ -90,11 +90,10 @@ server Catalog:
     requires 1 <= id.length <= 64, 1 <= title.length <= 200, stock <= 10000
     ensures result.id == id, result.stock == stock
     await GcpStorage.upload(gcsBucket, f"covers/{id}.png", coverPng)?
-    atomic:
-      if books.size >= 1000: return fail(.catalogFull)
-      let nb = Book(slot=books.size, id=id, title=title, stock=stock)
-      books.push(nb)
-      return nb
+    if books.size >= 1000: return fail(.catalogFull)
+    let nb = Book(slot=books.size, id=id, title=title, stock=stock)
+    books.push(nb)
+    return nb
 
 style shell:
   max-width: 42rem

@@ -82,7 +82,8 @@ abbrev LowerM := StateRefT LowerState Lean.Elab.Command.CommandElabM
   if reason.isEmpty then pure () else modify fun s => if s.txUnsafeReason.isEmpty then { s with txUnsafeReason := reason } else s
 
 private inductive LValStep where | field (id : Lean.Ident) | index (idxTerm : Lean.Term)
-private inductive BlockMode where | pure (inAtomic : Bool) (s₀ sCur : Lean.Ident) | async (stateTyTerm? : Option Lean.Term) | infallibleAsync
+private inductive AtomicKind where | sync | explicit | inferred deriving BEq
+private inductive BlockMode where | pure (kind : AtomicKind) (s₀ sCur : Lean.Ident) | async (stateTyTerm? : Option Lean.Term) | infallibleAsync
 
 @[noinline, nospecialize] private def lowerErr {α : Type} (ref : Lean.Syntax) (msg : String) : LowerM α := Lean.throwErrorAt ref msg
 @[noinline, nospecialize] private def foldlLower {α β : Type} (xs : Array α) (init : β) (f : β → α → LowerM β) : LowerM β := xs.foldlM f init
@@ -163,6 +164,7 @@ private def stmtChildSuites (stx : Lean.Syntax) : Array Lean.Syntax × Array (Ar
   | ``qedStmtMatch => ((stx.getArg 1).getSepArgs, (stx.getArg 3).getArgs.map fun c => (collectCasePatIds (extractCasePatAlts (c.getArg 1)), suiteStmts (c.getArg 3)))
   | ``qedStmtFor => (#[stx.getArg 3], #[(collectLetBinderIds (stx.getArg 1), suiteStmts (stx.getArg 5))])
   | ``qedStmtAtomic => (#[], #[(#[], suiteStmts (stx.getArg 2))])
+  | `Qed.Server.inferredAtomic => (#[], #[(#[], suiteStmts (stx.getArg 0))])
   | ``qedStmtDbTransaction => (#[], #[(#[], suiteStmts (stx.getArg 3))])
   | ``qedStmtLetElse => (#[stx.getArg 3], #[(#[], extractLetElseStmts stx)])
   | _ => (#[], #[])
@@ -173,6 +175,7 @@ private def stmtAlwaysTerminates (allowLoopExit : Bool) (stx : Lean.Syntax) (fue
   | fuel + 1 => match stx.getKind with
       | ``qedStmtReturn => true | ``qedStmtBreak | ``qedStmtContinue => allowLoopExit
       | ``qedStmtAtomic => (suiteStmts (stx.getArg 2)).any (stmtAlwaysTerminates allowLoopExit · fuel)
+      | `Qed.Server.inferredAtomic => (suiteStmts (stx.getArg 0)).any (stmtAlwaysTerminates allowLoopExit · fuel)
       | ``qedStmtDbTransaction => (suiteStmts (stx.getArg 3)).any (stmtAlwaysTerminates false · fuel)
       | ``qedStmtIf | ``qedStmtIfLet => let ss := (stmtChildSuites stx).2; ss.size == 2 && ss.all fun (_, bs) => bs.any (stmtAlwaysTerminates allowLoopExit · fuel)
       | ``qedStmtMatch => let ss := (stmtChildSuites stx).2; !ss.isEmpty && ss.all fun (_, bs) => bs.any (stmtAlwaysTerminates allowLoopExit · fuel)
@@ -205,11 +208,100 @@ private def stmtMayReturnEarly (stx : Lean.Syntax) (fuel : Nat := 256) : Bool :=
   match fuel with
   | 0 => true
   | fuel + 1 => match stx.getKind with
-      | ``qedStmtReturn | ``qedStmtAtomic | ``qedStmtDbTransaction | ``qedStmtLetElse => true
+      | ``qedStmtReturn | ``qedStmtAtomic | `Qed.Server.inferredAtomic | ``qedStmtDbTransaction | ``qedStmtLetElse => true
       | ``qedStmtLet => (stx.getArg 5).getNumArgs > 0 || exprHasUnwrap (stx.getArg 4)
       | ``qedStmtIf | ``qedStmtIfLet | ``qedStmtMatch => let (es, suites) := stmtChildSuites stx; es.any exprHasUnwrap || suites.any fun (_, bs) => bs.any (stmtMayReturnEarly · fuel)
       | _ => exprHasUnwrap stx
 def blockMayReturnEarly (stmts : Array Lean.Syntax) : Bool := stmts.any (stmtMayReturnEarly ·)
+
+private def insertBoundNames (b : Std.HashSet String) (ns : Array Lean.Name) : Std.HashSet String :=
+  ns.foldl (·.insert ·.toString) b
+
+mutual
+partial def findFreeVarInStx? (targets : Array String) (bound : Std.HashSet String) (stx : Lean.Syntax) (skipAtomic : Bool := false) : Option (Lean.Syntax × String) :=
+  match stx.getKind with
+  | ``qedStmtAtomic | `Qed.Server.inferredAtomic =>
+      if skipAtomic then none
+      else findFreeVarInStmts? targets bound (suiteStmts (if stx.getKind == ``qedStmtAtomic then stx.getArg 2 else stx.getArg 0)) 0 skipAtomic
+  | ``qedIdent =>
+      match (stx.getArg 0).getId.eraseMacroScopes.components with
+      | root :: _ => let r := root.toString; if targets.contains r && !bound.contains r then some (stx, r) else none
+      | [] => none
+  | ``qedProj => findFreeVarInStx? targets bound (stx.getArg 0) skipAtomic
+  | ``qedLam1 =>
+      let b' := if (stx.getArg 0).isIdent then bound.insert (stx.getArg 0).getId.eraseMacroScopes.toString else bound
+      findFreeVarInStx? targets b' (stx.getArg 2) skipAtomic
+  | ``qedLamN =>
+      let b' := (stx.getArg 1).getSepArgs.foldl (init := bound) fun acc p => insertBoundNames acc (collectLetBinderIds (p.getArg 0))
+      findFreeVarInStx? targets b' (stx.getArg 4) skipAtomic
+  | ``qedAllIn | ``qedAnyIn =>
+      (findFreeVarInStx? targets bound (stx.getArg 3) skipAtomic).orElse fun _ =>
+        findFreeVarInStx? targets (insertBoundNames bound (collectLetBinderIds (stx.getArg 1))) (stx.getArg 5) skipAtomic
+  | ``qedAllVars | ``qedAnyVars =>
+      let b' := (stx.getArg 1).getSepArgs.foldl (init := bound) fun acc b => acc.insert (qedAllVarIdent b).getId.eraseMacroScopes.toString
+      findFreeVarInStx? targets b' (stx.getArg 3) skipAtomic
+  | ``qedExprLet =>
+      (findFreeVarInStx? targets bound (stx.getArg 4) skipAtomic).orElse fun _ =>
+        findFreeVarInStx? targets (insertBoundNames bound (collectLetBinderIds (stx.getArg 1))) (stx.getArg 6) skipAtomic
+  | ``qedExprFor =>
+      (findFreeVarInStx? targets bound (stx.getArg 3) skipAtomic).orElse fun _ =>
+        findFreeVarInStx? targets (insertBoundNames bound (collectQedPatIds (stx.getArg 1))) (stx.getArg 5) skipAtomic
+  | ``qedExprIfLet =>
+      (findFreeVarInStx? targets bound (stx.getArg 4) skipAtomic).orElse fun _ =>
+        (findFreeVarInStx? targets (insertBoundNames bound (collectQedPatIds (stx.getArg 2))) (stx.getArg 6) skipAtomic).orElse fun _ =>
+          (findFreeVarInStx? targets bound (stx.getArg 7) skipAtomic).orElse fun _ => findFreeVarInStx? targets bound (stx.getArg 8) skipAtomic
+  | `Qed.Lang.exprElifLet =>
+      (findFreeVarInStx? targets bound (stx.getArg 4) skipAtomic).orElse fun _ =>
+        findFreeVarInStx? targets (insertBoundNames bound (collectQedPatIds (stx.getArg 2))) (stx.getArg 6) skipAtomic
+  | ``qedExprMatch =>
+      ((stx.getArg 1).getSepArgs.findSome? (findFreeVarInStx? targets bound · skipAtomic)).orElse fun _ =>
+        (stx.getArg 3).getArgs.findSome? fun c =>
+          findFreeVarInStx? targets (insertBoundNames bound (collectCasePatIds (extractCasePatAlts (c.getArg 1)))) (c.getArg 3) skipAtomic
+  | `Qed.Lang.elifLetClause =>
+      (findFreeVarInStx? targets bound (stx.getArg 4) skipAtomic).orElse fun _ =>
+        findFreeVarInStmts? targets (insertBoundNames bound (collectQedPatIds (stx.getArg 2))) (suiteStmts (stx.getArg 6)) 0 skipAtomic
+  | `Qed.Lang.catchSingle =>
+      let b' := if (stx.getArg 0).isIdent then bound.insert (stx.getArg 0).getId.eraseMacroScopes.toString else bound
+      findFreeVarInStmts? targets b' (suiteStmts (stx.getArg 2)) 0 skipAtomic
+  | `Qed.Lang.qedStmtCase =>
+      findFreeVarInStmts? targets (insertBoundNames bound (collectCasePatIds (extractCasePatAlts (stx.getArg 1)))) (suiteStmts (stx.getArg 3)) 0 skipAtomic
+  | `Qed.Lang.suite => findFreeVarInStmts? targets bound (suiteStmts stx) 0 skipAtomic
+  | ``qedStmtLet | ``qedStmtLetMut | ``qedStmtLetElse | ``qedStmtFor | ``qedStmtIfLet | ``qedStmtMatch =>
+      findFreeVarInStmts? targets bound #[stx] 0 skipAtomic
+  | _ => stx.getArgs.findSome? (findFreeVarInStx? targets bound · skipAtomic)
+
+partial def findFreeVarInStmts? (targets : Array String) (bound : Std.HashSet String) (stmts : Array Lean.Syntax) (i : Nat) (skipAtomic : Bool := false) : Option (Lean.Syntax × String) :=
+  if h : i < stmts.size then
+    let st := stmts[i]
+    match st.getKind with
+    | ``qedStmtLet =>
+        (findFreeVarInStx? targets bound (st.getArg 4) skipAtomic).orElse fun _ =>
+          (findFreeVarInStx? targets bound (st.getArg 5) skipAtomic).orElse fun _ =>
+            findFreeVarInStmts? targets (insertBoundNames bound (collectLetBinderIds (st.getArg 1))) stmts (i + 1) skipAtomic
+    | ``qedStmtLetMut =>
+        (findFreeVarInStx? targets bound (st.getArg 5) skipAtomic).orElse fun _ =>
+          findFreeVarInStmts? targets (bound.insert (st.getArg 2).getId.eraseMacroScopes.toString) stmts (i + 1) skipAtomic
+    | ``qedStmtLetElse =>
+        (findFreeVarInStx? targets bound (st.getArg 3) skipAtomic).orElse fun _ =>
+          (findFreeVarInStmts? targets bound (extractLetElseStmts st) 0 skipAtomic).orElse fun _ =>
+            findFreeVarInStmts? targets (insertBoundNames bound (collectQedPatIds (st.getArg 1))) stmts (i + 1) skipAtomic
+    | ``qedStmtFor =>
+        (findFreeVarInStx? targets bound (st.getArg 3) skipAtomic).orElse fun _ =>
+          (findFreeVarInStmts? targets (insertBoundNames bound (collectLetBinderIds (st.getArg 1))) (suiteStmts (st.getArg 5)) 0 skipAtomic).orElse fun _ =>
+            findFreeVarInStmts? targets bound stmts (i + 1) skipAtomic
+    | ``qedStmtIfLet =>
+        (findFreeVarInStx? targets bound (st.getArg 4) skipAtomic).orElse fun _ =>
+          (findFreeVarInStmts? targets (insertBoundNames bound (collectQedPatIds (st.getArg 2))) (suiteStmts (st.getArg 6)) 0 skipAtomic).orElse fun _ =>
+            (findFreeVarInStx? targets bound (st.getArg 7) skipAtomic).orElse fun _ =>
+              (findFreeVarInStx? targets bound (st.getArg 8) skipAtomic).orElse fun _ =>
+                findFreeVarInStmts? targets bound stmts (i + 1) skipAtomic
+    | ``qedStmtMatch =>
+        ((st.getArg 1).getSepArgs.findSome? (findFreeVarInStx? targets bound · skipAtomic)).orElse fun _ =>
+          ((st.getArg 3).getArgs.findSome? (findFreeVarInStx? targets bound · skipAtomic)).orElse fun _ =>
+            findFreeVarInStmts? targets bound stmts (i + 1) skipAtomic
+    | _ => (findFreeVarInStx? targets bound st skipAtomic).orElse fun _ => findFreeVarInStmts? targets bound stmts (i + 1) skipAtomic
+  else none
+end
 
 /-! ## Expression Lowering (`lowerExpr`) -/
 
@@ -261,7 +353,7 @@ private def peelTrailingQ (knownQ : Std.HashSet String) (isBound : String → Bo
   match ctx.stateRule with
   | .pureStep sv _ => return sv
   | .invariantProp curV oldV inOld => return if inOld then oldV else curV
-  | .forbidAsyncOutsideAtomic => lowerErr ref s!"cannot access server state `{field}` outside an `atomic` block in `{ctx.fnName}` because `{ctx.fnName}` uses `await` (prevents TOCTOU data races across suspension points)"
+  | .forbidAsyncOutsideAtomic => lowerErr ref s!"cannot access server state `{field}` outside an `atomic:` block in `{ctx.fnName}`"
   | .forbidInRequires => lowerErr ref s!"`requires` precondition in `{ctx.fnName}` cannot reference mutable server state `{field}`; check `{field}` inside the function body instead"
   | .forbidInEnsures => lowerErr ref s!"`ensures` postcondition in `{ctx.fnName}` cannot reference mutable server state `{field}`; state postconditions on `result` and parameters only"
   | .statelessServer => lowerErr ref s!"unknown identifier `{field}`"
@@ -653,7 +745,8 @@ private def srvErrTyTerm (ctx : LowerCtx) : PureQuotM Term :=
       return ← `(match $scrut:term with | Except.error $earlyId:ident => $(← wrapLoopStep (mode matches .pure ..) lm ``Qed.QedLoopStep.ret (some earlyId)) | Except.ok $tmp:ident => $acc)
     match mode with
     | .pure _ s₀ sCur =>
-        let noneLeaf ← mkPureLeaf ctx (← materializeState sCur (pureOvs ctx)) (← Db.mkOptTerm (some (← Db.mkAppC ``Except.ok #[mkCIdent `Option.none])))
+        let noneVal ← if ctx.wrapReturnSumInl then Db.mkAppC ``Sum.inl #[mkCIdent `Option.none] else pure (mkCIdent `Option.none)
+        let noneLeaf ← mkPureLeaf ctx (← materializeState sCur (pureOvs ctx)) (← Db.mkOptTerm (some (← Db.mkAppC ``Except.ok #[noneVal])))
         let errLeaf ← mkPureLeaf ctx s₀ (← Db.mkOptTerm (some (← Db.mkAppC ``Except.error #[eId]))) true
         return ← `(match $scrut:term with | Except.error (Except.ok none) => $noneLeaf | Except.error (Except.error $eId:ident) => $errLeaf | Except.ok $tmp:ident => $acc)
     | .async _ => return ← `(match $scrut:term with | Except.error _early => Pure.pure (some _early) | Except.ok $tmp:ident => $acc)
@@ -888,23 +981,51 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
       `(Qed.Server.srvLetEq $updatedRoot (fun $fNext:ident $hFNext:ident => $cont))
   wrapHoists qctx mode pCtx steps chain
 
-@[noinline] private def lowerAtomicStmt (qctx : PureQuotCtx) (aCtx : LowerCtx) (stateTyTerm? : Option Term) (stmt : Syntax) (rest : Array Syntax)
+@[noinline] private def collectAtomicExports (aCtx : LowerCtx) (atomStmts rest : Array Syntax) : Array Ident × Array Ident :=
+  let pushImm (s : Syntax) (nms : Array Name) (st : Array Ident × Array Ident × Std.HashSet String) :=
+    nms.foldl (init := st) fun (d, m, sh) nm =>
+      let sNm := nm.toString
+      if sNm == "_" then (d, m, sh)
+      else (d.filter (·.getId.eraseMacroScopes.toString != sNm) |>.push (mkIdentFrom s nm),
+            m.filter (·.getId.eraseMacroScopes.toString != sNm), sh.insert sNm)
+  let (decls, newMuts, shadowed) := atomStmts.foldl (init := (#[], #[], ({} : Std.HashSet String))) fun acc s =>
+    match s.getKind with
+    | ``qedStmtLet => pushImm s (collectLetBinderIds (s.getArg 1)) acc
+    | ``qedStmtLetElse => pushImm s (collectQedPatIds (s.getArg 1)) acc
+    | ``qedStmtLetMut =>
+        let (ds, ms, sh) := acc; let id : Ident := ⟨s.getArg 2⟩; let sNm := id.getId.eraseMacroScopes.toString
+        (ds.filter (·.getId.eraseMacroScopes.toString != sNm) |>.push id,
+         ms.filter (·.getId.eraseMacroScopes.toString != sNm) |>.push id, sh.insert sNm)
+    | _ => acc
+  let usedInRest (id : Ident) := rest.any (stxMentionsVar id.getId.eraseMacroScopes.toString)
+  let mutated := collectMutatedIds atomStmts
+  let outerMutExports := aCtx.mutLocals.filter fun m =>
+    let nm := m.getId.eraseMacroScopes; !shadowed.contains nm.toString && mutated.contains nm && usedInRest m
+  let exports := outerMutExports.foldl (init := decls.filter usedInRest) fun acc id =>
+    let sNm := id.getId.eraseMacroScopes.toString
+    if acc.any (·.getId.eraseMacroScopes.toString == sNm) then acc else acc.push id
+  (exports, aCtx.mutLocals.filter (fun m => !shadowed.contains m.getId.eraseMacroScopes.toString) ++ newMuts.filter usedInRest)
+
+@[noinline] private def lowerAtomicStmt (qctx : PureQuotCtx) (aCtx : LowerCtx) (stateTyTerm? : Option Term) (stmt : Syntax) (isInferred : Bool) (rest : Array Syntax)
     (lowerPure : LowerCtx → Ident → Ident → Array Syntax → LowerM Term) (lowerRest : LowerCtx → Array Syntax → LowerM Term) : LowerM Term := do
-  let atomStmts := suiteStmts (stmt.getArg 2); let alwaysRet := blockAlwaysReturns atomStmts
-  let exportedIds := if alwaysRet then #[] else atomStmts.foldl (init := #[]) fun ids s =>
-    if s.getKind == ``qedStmtLet then (collectLetBinderIds (s.getArg 1)).foldl (init := ids) fun acc nm =>
-      let sNm := nm.toString; if rest.any (stxMentionsVar sNm) then acc.filter (·.getId.eraseMacroScopes.toString != sNm) |>.push (mkIdentFrom s nm) else acc
-    else ids
+  let atomStmts := suiteStmts (if isInferred then stmt.getArg 0 else stmt.getArg 2); let alwaysRet := blockAlwaysReturns atomStmts
+  let (exportedIds, restMuts) := if alwaysRet then (#[], aCtx.mutLocals) else collectAtomicExports aCtx atomStmts rest
   let mkLoopRet (retTerm : Term) : PureQuotM Term := wrapLoopRet (.async none) aCtx retTerm (fun _ => unreachable!)
   let baseAtomCtx := { aCtx with loopMuts? := none }
   let (atomCtx, bodyStmts, isFinish, mkOnResult) : LowerCtx × Array Syntax × Bool × (Term → LowerM Term) ←
     if alwaysRet then pure (baseAtomCtx, atomStmts, true, fun res => pure <| qctx.runPure (mkLoopRet res))
     else if !exportedIds.isEmpty then
-      let hasEarlyOk := atomStmts.any (stxAny fun s => s.getKind == ``qedStmtReturn && ((s.getArg 1).getNumArgs == 0 || !isFailCallExpr (s.getArg 1)[0]))
+      let hasRetOk := atomStmts.any (stxAny fun s => s.getKind == ``qedStmtReturn && ((s.getArg 1).getNumArgs == 0 || !isFailCallExpr (s.getArg 1)[0]))
+      let hasOptUnwrap ← if !hasRetOk && !baseAtomCtx.hasFallible && baseAtomCtx.innerOptTy?.isSome then
+          liftM <| stmtsHaveUnwrapM (baseAtomCtx.locals ++ baseAtomCtx.stateFields ++ baseAtomCtx.envVars) atomStmts
+        else pure false
+      let hasEarlyOk := hasRetOk || hasOptUnwrap
       let expTuple := qctx.runPure (buildTupleVal (exportedIds.map (⟨·.raw⟩)))
+      let nextLocals := exportedIds.foldl (init := aCtx.locals) fun acc id =>
+        let sNm := id.getId.eraseMacroScopes.toString; if acc.contains sNm then acc else acc.push sNm
       pure (if hasEarlyOk then { baseAtomCtx with wrapReturnSumInl := true } else { baseAtomCtx with innerOptTy? := none },
         atomStmts.push (Syntax.node (.fromRef stmt) `Qed.Server.atomicExport #[expTuple.raw]), true, fun res => do
-          let cont ← lowerRest { aCtx with locals := aCtx.locals ++ exportedIds.map (·.getId.eraseMacroScopes.toString) } rest
+          let cont ← lowerRest { aCtx with locals := nextLocals, mutLocals := restMuts } rest
           return qctx.runPure do
             let (eId, vId) := (mkIdent `_e, mkIdent `_v)
             let errRet ← mkLoopRet (← Db.mkAppC ``Except.error #[eId])
@@ -1047,15 +1168,584 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
       return ← wrapHoists qctx mode bCtx steps (qctx.runPure `($(mkCIdent effNm) $argT >>= fun _ => $cont))
     let targetStx? := if stmt.getKind == ``qedStmtAssign then some (stmt.getArg 0) else ((matchPushCall? (stmt.getArg 0)).orElse fun _ => matchRemoveCall? (stmt.getArg 0)).map Prod.fst
     if let some targetStx := targetStx? then match mode with
-      | .pure inAtomic _ sCur =>
+      | .pure atomKind _ sCur =>
           if bCtx.loopMuts?.isSome then
-            let whereDesc := if inAtomic then "a `for` loop inside `atomic:`" else "a synchronous `for` loop"
+            let whereDesc := match atomKind with | .explicit => "a `for` loop inside `atomic:`" | .sync => "a synchronous `for` loop" | .inferred => "a `for` loop"
             lowerErr stmt s!"cannot mutate server `state` field inside {whereDesc}; accumulate into a `let mut` local and assign to the state field after the loop"
           return ← lowerPureMutationStmt qctx mode bCtx sCur stmt rest recSame
-      | _ => rejectSrvAssignPredict stmt; let _ ← parseLValPath qctx bCtx targetStx; lowerErr stmt s!"cannot mutate server state outside an `atomic:` block in `{bCtx.fnName}` because `{bCtx.fnName}` uses `await`"
+      | _ => rejectSrvAssignPredict stmt; let _ ← parseLValPath qctx bCtx targetStx; lowerErr stmt s!"cannot mutate server state outside an `atomic:` block in `{bCtx.fnName}`"
   let eStx := stmt.getArg 0; let (eTerm, steps) ← lowerValHoist qctx bCtx eStx
   let valTerm := if !isInf && isBareUnwrapExpr (!isPure) (← liftM getKnownQLeafNames) bCtx eStx then eTerm else qctx.runPure `(srvEnsureUnit($eTerm))
   wrapHoists qctx mode bCtx steps (← bindLet qctx mode Syntax.missing none valTerm (← recSame bCtx rest))
+
+/-! ## Hybrid Automatic Atomicity Planner (`planAsyncAtomicStmts`) -/
+
+private inductive SrvEffKind where
+  | awaitIo | dbTx (aliasName : String) | statefulHelper (name : String) | fallibleLocal | infallibleLocal
+  deriving BEq, Inhabited
+
+private structure SrvEffInfo where
+  (ref : Syntax) (kind : SrvEffKind) (label : String)
+  deriving Inhabited
+
+private def mkSuiteStx (ref : Syntax) (stmts : Array Syntax) : Syntax :=
+  let i := SourceInfo.fromRef ref
+  Syntax.node i `Qed.Lang.suite #[Syntax.node i nullKind stmts]
+
+private def mkInferredAtomicStx (ref : Syntax) (stmts : Array Syntax) : Syntax :=
+  Syntax.node (.fromRef ref) `Qed.Server.inferredAtomic #[mkSuiteStx ref stmts]
+
+private def mkForSuiteStx (orig : Syntax) (stmts : Array Syntax) : Syntax :=
+  let i := SourceInfo.fromRef orig
+  let invs := if orig.getKind == `Qed.Lang.forSuite && orig.getNumArgs == 2 then orig.getArg 0 else Syntax.node i nullKind #[]
+  Syntax.node i `Qed.Lang.forSuite #[invs, Syntax.node i nullKind stmts]
+
+private def mkLetElseTailStx (ref : Syntax) (stmts : Array Syntax) : Syntax :=
+  let i := SourceInfo.fromRef ref
+  Syntax.node i `Qed.Lang.letElseBlock #[Syntax.atom i ":", mkSuiteStx ref stmts]
+
+private def formatAwaitLabel (callStx : Syntax) : String :=
+  let u0 := unwrapParens1 callStx
+  let u := if u0.getKind == ``qedUnwrap then unwrapParens1 (u0.getArg 0) else u0
+  if u.getKind == ``qedCall then
+    let callee := u.getArg 0; let rawArgs := (u.getArg 2).getSepArgs
+    if let some (al, tblPath, steps) := Db.extractDbQueryChain? callee rawArgs then
+      let mid := if tblPath.isEmpty then "" else "." ++ String.intercalate "." tblPath
+      let m := steps.back?.map (·.2.1) |>.getD "query"
+      s!"`await {al}{mid}.{m}(...)`"
+    else if let some ch := extractDottedChain? callee then
+      s!"`await {String.intercalate "." ch}(...)`"
+    else "`await`"
+  else
+    let sn := stxSnippet u
+    if !sn.isEmpty && sn.length <= 32 && !sn.contains '\n' then s!"`await {sn}`" else "`await`"
+
+private def advanceBoundForStmt (bound : Std.HashSet String) (st : Syntax) : Std.HashSet String :=
+  match st.getKind with
+  | ``qedStmtLet     => insertBoundNames bound (collectLetBinderIds (st.getArg 1))
+  | ``qedStmtLetMut  => bound.insert (st.getArg 2).getId.eraseMacroScopes.toString
+  | ``qedStmtLetElse => insertBoundNames bound (collectQedPatIds (st.getArg 1))
+  | _                => bound
+
+private partial def findBareStateMutInStmts? (stateFields : Array String) (bound : Std.HashSet String) (stmts : Array Syntax) (i : Nat) : Option (Syntax × String) :=
+  if h : i < stmts.size then
+    let st := stmts[i]
+    let checkTarget (tgt : Syntax) : Option (Syntax × String) :=
+      match parseLValStx? tgt with
+      | some (rootId, _) =>
+          let r := rootId.getId.eraseMacroScopes.toString
+          if stateFields.contains r && !bound.contains r then some (st, r) else none
+      | none => none
+    let hit? : Option (Syntax × String) := match st.getKind with
+      | ``qedStmtAtomic | `Qed.Server.inferredAtomic => none
+      | ``qedStmtAssign => checkTarget (st.getArg 0)
+      | ``qedStmtExpr =>
+          match matchPushCall? (st.getArg 0) <|> matchRemoveCall? (st.getArg 0) with
+          | some (t, _) => checkTarget t | none => none
+      | ``qedStmtLet =>
+          (st.getArg 5).getArgs.findSome? fun cl =>
+            if cl.getKind == `Qed.Lang.letCatch then
+              let cn := cl.getArg 1
+              if cn.getKind == `Qed.Lang.catchArms then
+                (cn.getArg 1).getArgs.findSome? fun c =>
+                  findBareStateMutInStmts? stateFields (insertBoundNames bound (collectCasePatIds (extractCasePatAlts (c.getArg 1)))) (suiteStmts (c.getArg 3)) 0
+              else
+                let b' := if (cn.getArg 0).isIdent then bound.insert (cn.getArg 0).getId.eraseMacroScopes.toString else bound
+                findBareStateMutInStmts? stateFields b' (suiteStmts (cn.getArg 2)) 0
+            else none
+      | _ => (stmtChildSuites st).2.findSome? fun (ids, bs) => findBareStateMutInStmts? stateFields (insertBoundNames bound ids) bs 0
+    hit?.orElse fun _ => findBareStateMutInStmts? stateFields (advanceBoundForStmt bound st) stmts (i + 1)
+  else none
+
+private structure PlanCtx where
+  (env : Environment) (currNs : Name) (openDecls : List OpenDecl) (ctx : LowerCtx)
+  (allowLoopExit hasExplicitAtomic : Bool := false)
+  (inLoopWithEff? : Option SrvEffInfo := none)
+  (inDbTx? : Option String := none)
+  (priorState? : Option (Syntax × String × Option SrvEffInfo) := none)
+  (priorSplitKw? : Option (String × SrvEffInfo) := none)
+  (followingState? : Option (Syntax × String) := none)
+  (followingFallibleEff? : Option SrvEffInfo := none)
+
+private def classifyCallEff? (pctx : PlanCtx) (bound : Std.HashSet String) (stx : Syntax) (onlyFallible : Bool) : Option SrvEffInfo :=
+  let callee := stx.getArg 0
+  match extractDottedChain? callee with
+  | none => none
+  | some ch =>
+      match ch.head? with
+      | none => none
+      | some hd =>
+          if bound.contains hd || pctx.ctx.stateFields.contains hd || pctx.ctx.envVars.contains hd then none
+          else if let some disp := matchLocalEffectBuiltin? ch then
+            let isFal := disp == "newId" || disp == "mintBearerToken"
+            if !onlyFallible || isFal then some ⟨stx, if isFal then .fallibleLocal else .infallibleLocal, s!"`{disp}(...)`"⟩ else none
+          else match ch with
+            | [nm] =>
+                (pctx.ctx.helpers.find? (·.name == nm)).bind fun h =>
+                  if h.takesAtomic then some ⟨stx, .statefulHelper h.name, s!"`{h.name}(...)`"⟩
+                  else if !h.isMonadic then none
+                  else
+                    let k := if h.isAsyncIo then SrvEffKind.awaitIo else if h.isFallible then .fallibleLocal else .infallibleLocal
+                    if !onlyFallible || k != .infallibleLocal then some ⟨stx, k, s!"`{h.name}(...)`"⟩ else none
+            | [al, m] =>
+                let svc? := (pctx.ctx.services.find? (·.1 == al)).map Prod.snd |>.orElse fun _ =>
+                  lookupService? pctx.env pctx.currNs pctx.openDecls (.mkSimple al)
+                svc?.bind fun si => (si.methods.find? (·.name == m)).bind fun mi =>
+                  if !mi.isMonadic then none
+                  else
+                    let k := if mi.isAsyncIo then SrvEffKind.awaitIo else if mi.isFallible then .fallibleLocal else .infallibleLocal
+                    if !onlyFallible || k != .infallibleLocal then some ⟨stx, k, s!"`{si.shortName}.{m}(...)`"⟩ else none
+            | _ => none
+
+mutual
+private partial def findEffInStx? (pctx : PlanCtx) (bound : Std.HashSet String) (stx : Syntax) (onlyFallible : Bool := false) : Option SrvEffInfo :=
+  match stx.getKind with
+  | ``qedStmtAtomic | `Qed.Server.inferredAtomic => none
+  | ``qedAwait => some ⟨stx, .awaitIo, formatAwaitLabel (stx.getArg 1)⟩
+  | ``qedStmtDbTransaction =>
+      match matchTxStmt? stx with
+      | some (_, al, _, _) => some ⟨stx, .dbTx al, s!"`{al}.transaction:`"⟩
+      | none => none
+  | ``qedStmtExpr =>
+      match matchNamedStmtCall? stx with
+      | some (nm, rawArgs) =>
+          if nm == "setCookie" || nm == "clearCookie" || nm == "send" then
+            (rawArgs.findSome? (findEffInStx? pctx bound · onlyFallible)).orElse fun _ =>
+              if onlyFallible then none else some ⟨stx, .infallibleLocal, s!"`{nm}(...)`"⟩
+          else findEffInStx? pctx bound (stx.getArg 0) onlyFallible
+      | none => findEffInStx? pctx bound (stx.getArg 0) onlyFallible
+  | ``qedCall =>
+      ((stx.getArg 2).getSepArgs.findSome? (findEffInStx? pctx bound · onlyFallible)).orElse fun _ =>
+        (findEffInStx? pctx bound (stx.getArg 0) onlyFallible).orElse fun _ =>
+          classifyCallEff? pctx bound stx onlyFallible
+  | ``qedLam1 | ``qedLamN | ``qedAllIn | ``qedAnyIn | ``qedAllVars | ``qedAnyVars => none
+  | ``qedExprLet =>
+      (findEffInStx? pctx bound (stx.getArg 4) onlyFallible).orElse fun _ =>
+        findEffInStx? pctx (insertBoundNames bound (collectLetBinderIds (stx.getArg 1))) (stx.getArg 6) onlyFallible
+  | ``qedExprFor =>
+      (findEffInStx? pctx bound (stx.getArg 3) onlyFallible).orElse fun _ =>
+        findEffInStx? pctx (insertBoundNames bound (collectQedPatIds (stx.getArg 1))) (stx.getArg 5) onlyFallible
+  | ``qedExprIfLet =>
+      (findEffInStx? pctx bound (stx.getArg 4) onlyFallible).orElse fun _ =>
+        (findEffInStx? pctx (insertBoundNames bound (collectQedPatIds (stx.getArg 2))) (stx.getArg 6) onlyFallible).orElse fun _ =>
+          (findEffInStx? pctx bound (stx.getArg 7) onlyFallible).orElse fun _ => findEffInStx? pctx bound (stx.getArg 8) onlyFallible
+  | `Qed.Lang.exprElifLet =>
+      (findEffInStx? pctx bound (stx.getArg 4) onlyFallible).orElse fun _ =>
+        findEffInStx? pctx (insertBoundNames bound (collectQedPatIds (stx.getArg 2))) (stx.getArg 6) onlyFallible
+  | `Qed.Lang.elifLetClause =>
+      (findEffInStx? pctx bound (stx.getArg 4) onlyFallible).orElse fun _ =>
+        findEffInStmts? pctx (insertBoundNames bound (collectQedPatIds (stx.getArg 2))) (suiteStmts (stx.getArg 6)) 0 onlyFallible
+  | `Qed.Lang.catchSingle =>
+      let b' := if (stx.getArg 0).isIdent then bound.insert (stx.getArg 0).getId.eraseMacroScopes.toString else bound
+      findEffInStmts? pctx b' (suiteStmts (stx.getArg 2)) 0 onlyFallible
+  | `Qed.Lang.qedStmtCase =>
+      findEffInStmts? pctx (insertBoundNames bound (collectCasePatIds (extractCasePatAlts (stx.getArg 1)))) (suiteStmts (stx.getArg 3)) 0 onlyFallible
+  | `Qed.Lang.suite => findEffInStmts? pctx bound (suiteStmts stx) 0 onlyFallible
+  | ``qedStmtLet | ``qedStmtLetMut | ``qedStmtLetElse | ``qedStmtFor | ``qedStmtIfLet | ``qedStmtMatch =>
+      findEffInStmts? pctx bound #[stx] 0 onlyFallible
+  | _ => stx.getArgs.findSome? (findEffInStx? pctx bound · onlyFallible)
+
+private partial def findEffInStmts? (pctx : PlanCtx) (bound : Std.HashSet String) (stmts : Array Syntax) (i : Nat) (onlyFallible : Bool := false) : Option SrvEffInfo :=
+  if h : i < stmts.size then
+    let st := stmts[i]
+    let hit? := match st.getKind with
+      | ``qedStmtLet =>
+          (findEffInStx? pctx bound (st.getArg 4) onlyFallible).orElse fun _ => findEffInStx? pctx bound (st.getArg 5) onlyFallible
+      | ``qedStmtLetMut => findEffInStx? pctx bound (st.getArg 5) onlyFallible
+      | ``qedStmtLetElse =>
+          (findEffInStx? pctx bound (st.getArg 3) onlyFallible).orElse fun _ => findEffInStmts? pctx bound (extractLetElseStmts st) 0 onlyFallible
+      | ``qedStmtFor =>
+          (findEffInStx? pctx bound (st.getArg 3) onlyFallible).orElse fun _ =>
+            findEffInStmts? pctx (insertBoundNames bound (collectLetBinderIds (st.getArg 1))) (suiteStmts (st.getArg 5)) 0 onlyFallible
+      | ``qedStmtIfLet =>
+          (findEffInStx? pctx bound (st.getArg 4) onlyFallible).orElse fun _ =>
+            (findEffInStmts? pctx (insertBoundNames bound (collectQedPatIds (st.getArg 2))) (suiteStmts (st.getArg 6)) 0 onlyFallible).orElse fun _ =>
+              (findEffInStx? pctx bound (st.getArg 7) onlyFallible).orElse fun _ => findEffInStx? pctx bound (st.getArg 8) onlyFallible
+      | ``qedStmtMatch =>
+          ((st.getArg 1).getSepArgs.findSome? (findEffInStx? pctx bound · onlyFallible)).orElse fun _ =>
+            (st.getArg 3).getArgs.findSome? (findEffInStx? pctx bound · onlyFallible)
+      | _ => findEffInStx? pctx bound st onlyFallible
+    hit?.orElse fun _ => findEffInStmts? pctx (advanceBoundForStmt bound st) stmts (i + 1) onlyFallible
+  else none
+end
+
+private def stmtIsBranching (st : Syntax) : Bool :=
+  let k := st.getKind
+  k == ``qedStmtIf || k == ``qedStmtIfLet || k == ``qedStmtMatch || k == ``qedStmtLetElse
+
+private def stmtHasCatchClause (st : Syntax) : Bool :=
+  st.getKind == ``qedStmtLet && (st.getArg 5).getArgs.any (·.getKind == `Qed.Lang.letCatch)
+
+private def stmtIsCompoundPlan (st : Syntax) : Bool :=
+  stmtIsBranching st || st.getKind == ``qedStmtFor || st.getKind == ``qedStmtDbTransaction || stmtHasCatchClause st
+
+private def stmtKwLabel (st : Syntax) : String :=
+  match st.getKind with
+  | ``qedStmtIf => "if" | ``qedStmtIfLet => "if let" | ``qedStmtMatch => "match"
+  | ``qedStmtFor => "for" | ``qedStmtLetElse => "let ... else" | ``qedStmtDbTransaction => "transaction"
+  | ``qedStmtLet => "let ... catch" | _ => "statement"
+
+private partial def stmtMayFallthroughWith? (stateFields : Array String) (allowLoopExit isMut : Bool) (bound : Std.HashSet String) (st : Syntax) : Option (Syntax × String) :=
+  let scanBlock (b : Std.HashSet String) (bs : Array Syntax) :=
+    if isMut then findBareStateMutInStmts? stateFields b bs 0 else findFreeVarInStmts? stateFields b bs 0 true
+  if stmtAlwaysTerminates allowLoopExit st then none
+  else if stmtIsBranching st then
+    let (hdrs, suites) := stmtChildSuites st
+    let hdrHit? := if isMut then none else hdrs.findSome? (findFreeVarInStx? stateFields bound · true)
+    hdrHit?.orElse fun _ =>
+      if st.getKind == ``qedStmtLetElse then none
+      else suites.findSome? fun (ids, bs) =>
+        let b' := insertBoundNames bound ids
+        if blockAlwaysTerminates allowLoopExit bs then none
+        else if bs.size == 1 && stmtIsBranching bs[0]! then stmtMayFallthroughWith? stateFields allowLoopExit isMut b' bs[0]!
+        else scanBlock b' bs
+  else scanBlock bound #[st]
+
+private structure StmtPlanInfo where
+  (stx : Syntax) (boundBefore : Std.HashSet String) (hasAtomic hasEmit alwaysTerm : Bool)
+  (bareState? bareMut? fallthroughState? fallthroughMut? : Option (Syntax × String))
+  (eff? fallibleEff? : Option SrvEffInfo)
+  deriving Inhabited
+
+@[noinline] private def errAcrossEff {α : Type} (ref : Syntax) (fnName firstField secondField : String) (eff : SrvEffInfo)
+    (firstPos : String := "before") (secondPos : String := "after") : LowerM α :=
+  let fmtFld (f : String) := if f.isEmpty then "server state (inside `atomic:`)" else s!"state `{f}`"
+  match eff.kind with
+  | .statefulHelper hName =>
+      lowerErr ref <|
+        s!"cannot implicitly combine server {fmtFld secondField} with stateful helper `{hName}(...)` in `{fnName}`:\n" ++
+        s!"  `{hName}(...)` runs in its own atomic step, so concurrent requests can interleave between `{hName}(...)` and direct accesses to {fmtFld secondField}.\n\n" ++
+        s!"Hint: Wrap direct state accesses in explicit `atomic:` blocks so each lock boundary is clear, or move the `{secondField}` logic into `{hName}`."
+  | .awaitIo | .dbTx _ =>
+      lowerErr ref <|
+        s!"cannot implicitly access server state across {eff.label} in `{fnName}`:\n" ++
+        s!"  • {fmtFld firstField} is accessed {firstPos} {eff.label}\n" ++
+        s!"  • {fmtFld secondField} is also accessed {secondPos} it\n" ++
+        s!"  Concurrent requests can modify server state while {eff.label} is running, which can cause a TOCTOU race.\n\n" ++
+        s!"Hint: Wrap each critical section in its own `atomic:` block and re-check any state conditions after {eff.label}, or move all state accesses to one side of it."
+  | .fallibleLocal | .infallibleLocal =>
+      lowerErr ref <|
+        s!"cannot implicitly access server state both {firstPos} and {secondPos} {eff.label} in `{fnName}`:\n" ++
+        s!"  • {fmtFld firstField} is accessed {firstPos} {eff.label}\n" ++
+        s!"  • {fmtFld secondField} is also accessed {secondPos} it\n" ++
+        s!"  Server effects cannot execute while holding the server state lock, so this would split into two separate locks.\n\n" ++
+        s!"Hint: Move {eff.label} before the first state access (or after the last one) so all state operations run in one atomic section, or wrap each section in explicit `atomic:` blocks."
+
+@[noinline] private def errMutBeforeEff {α : Type} (ref : Syntax) (fnName field : String) (eff : SrvEffInfo) : LowerM α :=
+  lowerErr ref <|
+    s!"cannot implicitly mutate server state `{field}` before {eff.label} in `{fnName}`:\n" ++
+    s!"  state changes must commit before {eff.label} runs and will NOT roll back if it fails.\n\n" ++
+    s!"Hint: Move the `{field}` update after {eff.label} (no `atomic:` needed), or wrap the mutation before {eff.label} in an explicit `atomic:` block to make the early commit intentional."
+
+@[noinline] private def errSplitAcrossBranch {α : Type} (ref : Syntax) (fnName kw firstField secondField : String) (eff : SrvEffInfo) (isBefore : Bool) : LowerM α :=
+  if isBefore then
+    lowerErr ref <|
+      s!"cannot implicitly split server state accesses across an `{kw}` block containing {eff.label} in `{fnName}`:\n" ++
+      s!"  • state `{firstField}` is accessed before the `{kw}` block\n" ++
+      s!"  • state `{secondField}` is also accessed inside the `{kw}` branch\n" ++
+      s!"  These accesses cannot share a single lock across an effectful `{kw}` block.\n\n" ++
+      s!"Hint: Move the state access inside each terminating branch, or wrap each critical section in explicit `atomic:` blocks."
+  else
+    lowerErr ref <|
+      s!"cannot implicitly split server state accesses across an `{kw}` block containing {eff.label} in `{fnName}`:\n" ++
+      s!"  • state `{firstField}` is accessed inside the `{kw}` branch\n" ++
+      s!"  • state `{secondField}` is also accessed after the `{kw}` block\n" ++
+      s!"  These accesses cannot share a single lock across an effectful `{kw}` block.\n\n" ++
+      s!"Hint: Compute a local value inside the `{kw}` and perform all state updates together after it, return from each branch, or wrap each critical section in explicit `atomic:` blocks."
+
+@[noinline] private def errSameStmtMix {α : Type} (ref : Syntax) (fnName field : String) (isMut : Bool) (eff : SrvEffInfo) : LowerM α :=
+  if isMut then
+    lowerErr ref <|
+      s!"cannot mix server state mutation `{field}` and {eff.label} in the same statement in `{fnName}`:\n" ++
+      s!"  {eff.label} cannot run while holding the server state lock.\n\n" ++
+      s!"Hint: Bind {eff.label} to a local first (e.g. `let v = ...`), then update `{field}` on the next line."
+  else
+    lowerErr ref <|
+      s!"cannot mix server state `{field}` and {eff.label} in the same statement in `{fnName}`:\n" ++
+      s!"  {eff.label} cannot run while holding the server state lock.\n\n" ++
+      s!"Hint: Read `{field}` into a local on the previous line (e.g. `let v = {field}`), or bind {eff.label} to a local first, so state access and {eff.label} are separate statements."
+
+@[noinline] private def errCondStateWithBranchEff {α : Type} (ref : Syntax) (fnName condDesc field : String) (eff : SrvEffInfo) : LowerM α :=
+  lowerErr ref <|
+    s!"cannot implicitly read server state `{field}` in {condDesc} when a branch contains {eff.label} in `{fnName}`:\n" ++
+    s!"  the condition and branches cannot share a single lock across {eff.label}.\n\n" ++
+    s!"Hint: Move the pure state check/update into an `atomic:` block that returns early before {eff.label}, or read `{field}` inside an `atomic:` block first."
+
+private def summarizeBlockStmts (pctx : PlanCtx) (bound0 : Std.HashSet String) (stmts : Array Syntax) : Array StmtPlanInfo :=
+  (stmts.foldl (init := (#[], bound0)) fun (acc, b) st =>
+    let sf := pctx.ctx.stateFields
+    let info : StmtPlanInfo := {
+      stx := st, boundBefore := b,
+      hasAtomic := stxAny (·.getKind == ``qedStmtAtomic) st,
+      hasEmit := stxAny (fun s => (matchSrvEmitStmt? s).isSome) st,
+      alwaysTerm := stmtAlwaysTerminates pctx.allowLoopExit st,
+      bareState? := findFreeVarInStx? sf b st true,
+      bareMut? := findBareStateMutInStmts? sf b #[st] 0,
+      fallthroughState? := stmtMayFallthroughWith? sf pctx.allowLoopExit false b st,
+      fallthroughMut? := stmtMayFallthroughWith? sf pctx.allowLoopExit true b st,
+      eff? := findEffInStx? pctx b st false,
+      fallibleEff? := findEffInStx? pctx b st true }
+    (acc.push info, advanceBoundForStmt b st)).1
+
+private def firstStateInInfos? (infos : Array StmtPlanInfo) (start : Nat) : Option (Syntax × String) :=
+  let rec go (i : Nat) : Option (Syntax × String) :=
+    if h : i < infos.size then
+      let inf := infos[i]
+      if let some bs := inf.bareState? then some bs
+      else if inf.hasAtomic then some (inf.stx, "")
+      else if let some e := inf.eff? then
+        if e.kind matches .statefulHelper _ then some (e.ref, e.label) else go (i + 1)
+      else go (i + 1)
+    else none
+  go start
+
+private def firstFallibleEffInInfos? (infos : Array StmtPlanInfo) (start : Nat) : Option SrvEffInfo :=
+  let rec go (i : Nat) : Option SrvEffInfo :=
+    if h : i < infos.size then
+      if let some e := infos[i].fallibleEff? then some e else go (i + 1)
+    else none
+  go start
+
+@[noinline] private def planBlockGo : Nat → PlanCtx → Std.HashSet String → Array Syntax → LowerM (Array Syntax)
+  | 0, _, _, stmts => return stmts
+  | fuel + 1, pctx, bound0, stmts => do
+      let infos := summarizeBlockStmts pctx bound0 stmts
+      if !infos.any (·.bareState?.isSome) then return stmts
+      let fnName := pctx.ctx.fnName; let sf := pctx.ctx.stateFields
+      -- Rule B: bare state inside a `for` loop containing an effect
+      if let some loopEff := pctx.inLoopWithEff? then
+        if let some (ref, fld) := infos.findSome? (·.bareState?) then
+          lowerErr ref <|
+            s!"cannot implicitly access server state `{fld}` inside a `for` loop containing {loopEff.label} in `{fnName}`:\n" ++
+            s!"  each loop iteration crosses {loopEff.label}, so state accesses inside the loop run as separate critical sections and mutations commit before the next iteration.\n\n" ++
+            s!"Hint: Wrap the state operations inside the loop in an explicit `atomic:` block, or accumulate values in a `let mut` local and update server state once after the loop."
+      -- Rule D: bare state mutation inside `db.transaction:`
+      if let some txAlias := pctx.inDbTx? then
+        if let some (ref, fld) := infos.findSome? (·.bareMut?) then
+          lowerErr ref <|
+            s!"cannot implicitly mutate server state `{fld}` inside `{txAlias}.transaction:` in `{fnName}`:\n" ++
+            s!"  in-memory server `state` commits immediately and will NOT roll back if `{txAlias}.transaction:` rolls back or fails to commit.\n\n" ++
+            s!"Hint: Move the `{fld}` update after `{txAlias}.transaction:` commits (no `atomic:` needed), or wrap it in an explicit `atomic:` block if immediate commit is intentional."
+      -- Rule A/B/C/F: scan sequentially for cross-effect, stateful-helper, and same-statement violations
+      let planChildBranch (kw : String) (branchEff? : Option SrvEffInfo) (bChild : Std.HashSet String)
+          (armStmts : Array Syntax) (priorS? : Option (Syntax × String × Option SrvEffInfo))
+          (priorSplit? : Option (String × SrvEffInfo)) (afterState? : Option (Syntax × String))
+          (afterFalEff? : Option SrvEffInfo) : LowerM (Array Syntax) := do
+        let armTerm := blockAlwaysTerminates pctx.allowLoopExit armStmts
+        if !armTerm then
+          if let some eff := branchEff? then
+            if let some (bRef, bFld) := findFreeVarInStmts? sf bChild armStmts 0 true then
+              if let some (_, aFld) := afterState? then
+                errSplitAcrossBranch bRef fnName kw bFld aFld eff false
+        let childCtx : PlanCtx := { pctx with
+          priorState? := priorS?, priorSplitKw? := priorSplit?,
+          followingState? := if armTerm then none else afterState?,
+          followingFallibleEff? := if armTerm then none else afterFalEff? }
+        planBlockGo fuel childCtx bChild armStmts
+      let planCompound (inf : StmtPlanInfo) (priorS? : Option (Syntax × String × Option SrvEffInfo))
+          (priorSplit? : Option (String × SrvEffInfo)) (afterState? : Option (Syntax × String))
+          (afterFalEff? : Option SrvEffInfo) : LowerM Syntax := do
+        let st := inf.stx; let b := inf.boundBefore; let k := st.getKind; let kw := stmtKwLabel st
+        let upgradePrior (p : Option (Syntax × String × Option SrvEffInfo)) (e? : Option SrvEffInfo) :=
+          match p, e? with | some (r, f, none), some e => some (r, f, some e) | p, _ => p
+        let checkHdr (hdrs : Array Syntax) (condDesc : String) (branchEff? : Option SrvEffInfo) : LowerM (Option SrvEffInfo) := do
+          let hdrEff? := hdrs.findSome? (findEffInStx? pctx b · false)
+          if let some hEff := hdrEff? then
+            if let some (hRef, hFld) := hdrs.findSome? (findFreeVarInStx? sf b · true) then errSameStmtMix hRef fnName hFld false hEff
+          if let some bEff := branchEff? then
+            if let some (hRef, hFld) := hdrs.findSome? (findFreeVarInStx? sf b · true) then errCondStateWithBranchEff hRef fnName condDesc hFld bEff
+          return hdrEff?
+        let planIfLike (condIdx thIdx elifIdx elseIdx : Nat) (bTh : Std.HashSet String) (condDesc : String) : LowerM Syntax := do
+          let condStx := st.getArg condIdx; let thStmts := suiteStmts (st.getArg thIdx)
+          let optEl := desugarElifs (st.getArg elifIdx).getArgs (st.getArg elseIdx)
+          let branchEff? := (findEffInStmts? pctx bTh thStmts 0 false).orElse fun _ => optEl.bind (findEffInStmts? pctx b · 0 false)
+          let condEff? ← checkHdr #[condStx] condDesc branchEff?
+          let stmtEff? := condEff?.orElse fun _ => branchEff?
+          let childPrior := upgradePrior priorS? condEff?
+          let pSplit := if stmtEff?.isSome then priorSplit? else none
+          let th' ← planChildBranch kw stmtEff? bTh thStmts childPrior pSplit afterState? afterFalEff?
+          let el'? ← match optEl with | none => pure none | some es => some <$> planChildBranch kw stmtEff? b es childPrior pSplit afterState? afterFalEff?
+          let i := SourceInfo.fromRef st; let st1 := st.setArg thIdx (mkSuiteStx (st.getArg thIdx) th')
+          match el'? with
+          | none => return st1
+          | some es' => return (st1.setArg elifIdx (Syntax.node i nullKind #[])).setArg elseIdx (Syntax.node i nullKind #[Syntax.atom i "else", Syntax.atom i ":", mkSuiteStx st es'])
+        match k with
+        | ``qedStmtIf => planIfLike 1 3 4 5 b "an `if` condition"
+        | ``qedStmtIfLet => planIfLike 4 6 7 8 (insertBoundNames b (collectQedPatIds (st.getArg 2))) "an `if let` expression"
+        | ``qedStmtMatch =>
+            let scruts := (st.getArg 1).getSepArgs; let cases := (st.getArg 3).getArgs
+            let branchEff? := cases.findSome? fun c =>
+              findEffInStmts? pctx (insertBoundNames b (collectCasePatIds (extractCasePatAlts (c.getArg 1)))) (suiteStmts (c.getArg 3)) 0 false
+            let scrutEff? ← checkHdr scruts "a `match` scrutinee" branchEff?
+            let stmtEff? := scrutEff?.orElse fun _ => branchEff?
+            let childPrior := upgradePrior priorS? scrutEff?
+            let pSplit := if stmtEff?.isSome then priorSplit? else none
+            let cases' ← mapLower cases fun c => do
+              let bArm := insertBoundNames b (collectCasePatIds (extractCasePatAlts (c.getArg 1)))
+              return c.setArg 3 (mkSuiteStx (c.getArg 3) (← planChildBranch kw stmtEff? bArm (suiteStmts (c.getArg 3)) childPrior pSplit afterState? afterFalEff?))
+            return st.setArg 3 (Syntax.node (.fromRef (st.getArg 3)) nullKind cases')
+        | ``qedStmtLetElse =>
+            let scrutStx := st.getArg 3; let elseStmts := extractLetElseStmts st
+            let scrutEff? ← checkHdr #[scrutStx] "a `let ... else` expression" (findEffInStmts? pctx b elseStmts 0 false)
+            let else' ← planBlockGo fuel { pctx with priorState? := upgradePrior priorS? scrutEff?, priorSplitKw? := priorSplit?, followingState? := none, followingFallibleEff? := none } b elseStmts
+            return st.setArg 5 (mkLetElseTailStx (st.getArg 5) else')
+        | ``qedStmtFor =>
+            let iterStx := st.getArg 3; let bodyStmts := suiteStmts (st.getArg 5)
+            let bBody := insertBoundNames b (collectLetBinderIds (st.getArg 1))
+            let bodyEff? := findEffInStmts? pctx bBody bodyStmts 0 false
+            if let some iEff := findEffInStx? pctx b iterStx false then
+              if let some (iRef, iFld) := findFreeVarInStx? sf b iterStx true then errSameStmtMix iRef fnName iFld false iEff
+            if let some bEff := bodyEff? then
+              if let some (iRef, iFld) := findFreeVarInStx? sf b iterStx true then
+                lowerErr iRef <|
+                  s!"cannot implicitly read server state `{iFld}` in a `for` loop iterable whose body contains {bEff.label} in `{fnName}`:\n" ++
+                  s!"  server state cannot stay locked across {bEff.label}.\n\n" ++
+                  s!"Hint: Snapshot `{iFld}` into a local before the loop (e.g. `let snapshot = {iFld}`) so the snapshot boundary is explicit."
+            let loopEff? := bodyEff?.orElse fun _ => findEffInStx? pctx b iterStx false
+            let body' ← planBlockGo fuel { pctx with allowLoopExit := true, inLoopWithEff? := loopEff?.orElse fun _ => pctx.inLoopWithEff?, priorState? := none, priorSplitKw? := none, followingState? := none, followingFallibleEff? := none } bBody bodyStmts
+            return st.setArg 5 (mkForSuiteStx (st.getArg 5) body')
+        | ``qedStmtDbTransaction =>
+            let some (_, txAl, txVar?, txStmts) := matchTxStmt? st | return st
+            let txEff : SrvEffInfo := ⟨st, .dbTx txAl, s!"`{txAl}.transaction:`"⟩
+            let bTx := match txVar? with | some tv => b.insert tv.getId.eraseMacroScopes.toString | none => b
+            if let some (tRef, tFld) := findFreeVarInStmts? sf bTx txStmts 0 true then
+              if let some (_, aFld) := afterState? then errAcrossEff tRef fnName tFld aFld txEff (firstPos := "inside")
+            let tx' ← planBlockGo fuel { pctx with inDbTx? := some txAl, priorState? := upgradePrior priorS? (some txEff), priorSplitKw? := none, followingState? := none, followingFallibleEff? := none } bTx txStmts
+            return st.setArg 3 (mkSuiteStx (st.getArg 3) tx')
+        | ``qedStmtLet =>
+            let rhsStx := st.getArg 4; let clauses := (st.getArg 5).getArgs
+            let rhsEff? ← checkHdr #[rhsStx] "a `let ... catch` expression" (findEffInStx? pctx b (st.getArg 5) false)
+            let catchPrior := upgradePrior priorS? rhsEff?
+            let planCatchSuite (bArm : Std.HashSet String) (cStmts : Array Syntax) : LowerM (Array Syntax) := do
+              if !blockAlwaysTerminates pctx.allowLoopExit cStmts then
+                if let some (cRef, cFld) := findFreeVarInStmts? sf bArm cStmts 0 true then
+                  lowerErr cRef <|
+                    s!"cannot implicitly read server state `{cFld}` in a `catch` fallback expression in `{fnName}`:\n" ++
+                    s!"  `catch` fallback expressions cannot acquire the server state lock inline.\n\n" ++
+                    s!"Hint: Snapshot `{cFld}` into a local before `await` (e.g. `let fallback = {cFld}`), or use a terminating `catch` block with `return` (or an explicit `atomic:` block)."
+                return cStmts
+              planBlockGo fuel { pctx with priorState? := catchPrior, priorSplitKw? := priorSplit?, followingState? := none, followingFallibleEff? := none } bArm cStmts
+            let clauses' ← mapLower clauses fun cl => do
+              if cl.getKind != `Qed.Lang.letCatch then return cl
+              let cn := cl.getArg 1
+              if cn.getKind == `Qed.Lang.catchArms then
+                let arms' ← mapLower (cn.getArg 1).getArgs fun c => do
+                  let bArm := insertBoundNames b (collectCasePatIds (extractCasePatAlts (c.getArg 1)))
+                  return c.setArg 3 (mkSuiteStx (c.getArg 3) (← planCatchSuite bArm (suiteStmts (c.getArg 3))))
+                return cl.setArg 1 (cn.setArg 1 (Syntax.node (.fromRef (cn.getArg 1)) nullKind arms'))
+              else
+                let bArm := if (cn.getArg 0).isIdent then b.insert (cn.getArg 0).getId.eraseMacroScopes.toString else b
+                return cl.setArg 1 (cn.setArg 2 (mkSuiteStx (cn.getArg 2) (← planCatchSuite bArm (suiteStmts (cn.getArg 2)))))
+            return st.setArg 5 (Syntax.node (.fromRef (st.getArg 5)) nullKind clauses')
+        | _ => return st
+      let errOutsideExplicitAtomic (ref : Syntax) (fld : String) : LowerM Unit :=
+        lowerErr ref <|
+          s!"cannot access server state `{fld}` outside an `atomic:` block in `{fnName}`:\n" ++
+          s!"  `{fnName}` already uses explicit `atomic:` blocks, so accessing `{fld}` outside `atomic:` would run in a separate lock.\n\n" ++
+          s!"Hint: Move this access inside the `atomic:` block so it shares the same lock, or wrap it in its own `atomic:` block if a separate critical section is intended."
+      -- Walk sequentially to check Rules A/B/C/D/E/F and rewrite compound statements / guard branches
+      let mut rewritten := stmts
+      let mut pureBareIndices : Array Nat := #[]
+      let mut seenState? : Option (Syntax × String × Bool) := none
+      let mut seenEffAfterState? : Option SrvEffInfo := none
+      let mut seenPriorEff? : Option SrvEffInfo := pctx.priorState?.bind (·.2.2)
+      let mut seenStatefulHelper? : Option SrvEffInfo := none
+      let mut unreachable := false
+      for idx in [:infos.size] do
+        if unreachable then continue
+        let inf := infos[idx]!
+        let afterState? := (firstStateInInfos? infos (idx + 1)).orElse fun _ => pctx.followingState?
+        let afterFalEff? := (firstFallibleEffInInfos? infos (idx + 1)).orElse fun _ => pctx.followingFallibleEff?
+        -- Check stateful helper interaction with prior bare state
+        if let some eff := inf.eff? then
+          if eff.kind matches .statefulHelper _ then
+            if let some (sRef, sFld, false) := seenState? then
+              errAcrossEff sRef fnName sFld sFld eff
+            seenStatefulHelper? := some eff
+        -- Check pure bare state against outer priorState?, statefulHelper, or local seenEffAfterState?
+        let isPureGuardBranch := inf.eff?.isNone && !inf.hasAtomic && inf.bareState?.isSome &&
+          stmtIsBranching inf.stx && inf.fallthroughState?.isNone && seenState?.isNone && pctx.priorState?.isNone && !pctx.hasExplicitAtomic
+        if isPureGuardBranch then
+          rewritten := rewritten.set! idx (← planCompound inf none none afterState? afterFalEff?)
+        else if inf.eff?.isNone && !inf.hasAtomic then
+          if let some (cRef, cFld) := inf.bareState? then
+            if let some hEff := seenStatefulHelper? then
+              errAcrossEff cRef fnName cFld cFld hEff
+            if let some (_, pFld, _) := pctx.priorState? then
+              if let some pEff := seenPriorEff? then
+                let sPos := if pctx.inDbTx?.isSome && (pEff.kind matches .dbTx _) then "inside" else "after"
+                errAcrossEff cRef fnName pFld cFld pEff (secondPos := sPos)
+              else if let some (kw, kwEff) := pctx.priorSplitKw? then errSplitAcrossBranch cRef fnName kw pFld cFld kwEff true
+            if let some eff := seenEffAfterState? then
+              if let some (_, pFld, _) := seenState? then errAcrossEff cRef fnName pFld cFld eff
+            if let some (mRef, mFld) := inf.fallthroughMut? then
+              if let some fEff := afterFalEff? then errMutBeforeEff mRef fnName mFld fEff
+            if pctx.hasExplicitAtomic then errOutsideExplicitAtomic cRef cFld
+            pureBareIndices := pureBareIndices.push idx
+            if seenState?.isNone then
+              if let some (fsRef, fsFld) := inf.fallthroughState? then seenState? := some (fsRef, fsFld, false)
+        else if inf.eff?.isNone && inf.hasAtomic then
+          if let some eff := seenEffAfterState? then
+            if let some (pRef, pFld, false) := seenState? then errAcrossEff pRef fnName pFld "" eff
+          if let some (bRef, bFld) := inf.bareState? then errOutsideExplicitAtomic bRef bFld
+          if seenState?.isNone && !inf.alwaysTerm then seenState? := some (inf.stx, "", true)
+        else if let some eff := inf.eff? then
+          if stmtIsCompoundPlan inf.stx then
+            let childPrior? : Option (Syntax × String × Option SrvEffInfo) :=
+              match seenState? with
+              | some (r, f, _) => some (r, f, seenEffAfterState?)
+              | none => pctx.priorState?.map fun (r, f, _) => (r, f, seenPriorEff?)
+            let childSplit? : Option (String × SrvEffInfo) :=
+              if seenState?.isSome && seenEffAfterState?.isNone then some (stmtKwLabel inf.stx, eff) else pctx.priorSplitKw?
+            rewritten := rewritten.set! idx (← planCompound inf childPrior? childSplit? afterState? afterFalEff?)
+            if seenPriorEff?.isNone then seenPriorEff? := some eff
+            if seenState?.isSome && seenEffAfterState?.isNone then seenEffAfterState? := some eff
+            else if !inf.alwaysTerm && (inf.hasAtomic || (eff.kind matches .statefulHelper _)) then
+              if seenState?.isNone then seenState? := some (inf.stx, "", true)
+              if seenEffAfterState?.isNone then seenEffAfterState? := some eff
+          else if let some (bRef, bFld) := inf.bareState? then
+            if eff.kind matches .statefulHelper _ then errAcrossEff bRef fnName bFld bFld eff
+            else errSameStmtMix bRef fnName bFld inf.bareMut?.isSome eff
+          else
+            if seenPriorEff?.isNone then seenPriorEff? := some eff
+            if seenState?.isSome && seenEffAfterState?.isNone then seenEffAfterState? := some eff
+        if inf.alwaysTerm then unreachable := true
+      -- Trailing cross-effect check against outer followingState?
+      if !unreachable then
+        if let some (sRef, sFld, false) := seenState? then
+          if let some eff := seenEffAfterState? then
+            if let some (_, fFld) := pctx.followingState? then errAcrossEff sRef fnName sFld fFld eff
+      if pureBareIndices.isEmpty then return rewritten
+      let firstIdx := pureBareIndices[0]!; let lastIdx := pureBareIndices[pureBareIndices.size - 1]!
+      let anyMut := pureBareIndices.any fun i => infos[i]!.bareMut?.isSome
+      let rec findSegStart : Nat → Nat → Nat
+        | 0, best => best
+        | j + 1, best =>
+            let prev := infos[j]!
+            if prev.eff?.isSome || prev.hasAtomic then best
+            else findSegStart j (if prev.hasEmit then j else best)
+      let rec findNextBarrier (k : Nat) : Nat :=
+        if h : k < infos.size then
+          let inf := infos[k]
+          if inf.eff?.isSome || inf.hasAtomic then k else findNextBarrier (k + 1)
+        else infos.size
+      termination_by infos.size - k
+      let segStart := findSegStart firstIdx firstIdx
+      let nextEffIdx := findNextBarrier (lastIdx + 1)
+      let segEnd :=
+        if nextEffIdx == infos.size then infos.size - 1
+        else if anyMut then nextEffIdx - 1
+        else lastIdx
+      let wrapped := mkInferredAtomicStx rewritten[segStart]! (rewritten.extract segStart (segEnd + 1))
+      return (rewritten.extract 0 segStart).push wrapped ++ rewritten.extract (segEnd + 1) rewritten.size
+
+@[noinline] private def planAsyncAtomicStmts (ctx : LowerCtx) (stmts : Array Syntax) : LowerM (Array Syntax) := do
+  if ctx.stateFields.isEmpty then return stmts
+  let pctx : PlanCtx := {
+    env := ← getEnv, currNs := ← getCurrNamespace, openDecls := ← getOpenDecls, ctx,
+    allowLoopExit := ctx.loopMuts?.isSome, hasExplicitAtomic := blockHasAtomic stmts }
+  let bound0 : Std.HashSet String := ctx.locals.foldl (·.insert ·) {}
+  planBlockGo 256 pctx bound0 stmts
 
 @[noinline] private def lowerBlockGo (qctx : PureQuotCtx) : Nat → BlockMode → LowerCtx → Array Syntax → LowerM Term
   | 0, _, ctx, stmts => lowerErr (stmts[0]?.getD Syntax.missing) s!"server function `{ctx.fnName}` body nesting/length limit exceeded"
@@ -1065,7 +1755,7 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
       let k := stmt.getKind
       let bCtx := if isInf then ctx else { ctx with stateRule := if ctx.stateFields.isEmpty then .statelessServer else match mode with | .pure _ _ sCur => .pureStep sCur (pureOvs ctx) | _ => .forbidAsyncOutsideAtomic, allowAwait := !isPure }
       let recSame := lowerBlockGo qctx fuel mode
-      let recWithState (c : LowerCtx) (s : Ident) := lowerBlockGo qctx fuel (match mode with | .pure inAtomic s₀ _ => .pure inAtomic s₀ s | other => other) c
+      let recWithState (c : LowerCtx) (s : Ident) := lowerBlockGo qctx fuel (match mode with | .pure ak s₀ _ => .pure ak s₀ s | other => other) c
       match k with
       | ``qedStmtPass => recSame bCtx rest
       | ``qedStmtBreak =>
@@ -1104,9 +1794,13 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
           if isPure then lowerErr stmt "cannot start a database `transaction` inside an `atomic:` block; run database transactions outside `atomic:`"
           let some (aliasRef, aliasName, txVar?, txStmts) := matchTxStmt? stmt | unreachable!
           lowerTxStmt qctx bCtx stmt aliasRef aliasName txVar? txStmts rest recSame
-      | ``qedStmtAtomic => match mode with
-          | .pure inAtomic .. => lowerErr stmt (if inAtomic then "nested `atomic` blocks are forbidden" else if ctx.stateFields.isEmpty then "`atomic` is only valid in a `server` with `state` declarations" else s!"redundant `atomic` block: `{ctx.fnName}` has no `await` calls, so it already executes atomically")
-          | .async stateTyTerm? => lowerAtomicStmt qctx bCtx stateTyTerm? stmt rest (fun c s0 s st => lowerBlockGo qctx fuel (.pure true s0 s) c st) recSame
+      | ``qedStmtAtomic | `Qed.Server.inferredAtomic =>
+          let isInferred := k == `Qed.Server.inferredAtomic
+          match mode with
+          | .pure ak .. => lowerErr stmt (if ak != .sync then "nested `atomic` blocks are forbidden" else if ctx.stateFields.isEmpty then "`atomic` is only valid in a `server` with `state` declarations" else s!"redundant `atomic` block: `{ctx.fnName}` has no `await` calls, so it already executes atomically")
+          | .async stateTyTerm? =>
+              let childKind : AtomicKind := if isInferred then .inferred else .explicit
+              lowerAtomicStmt qctx bCtx stateTyTerm? stmt isInferred rest (fun c s0 s st => lowerBlockGo qctx fuel (.pure childKind s0 s) c st) recSame
           | .infallibleAsync => lowerErr stmt s!"unsupported statement `{stxSnippet stmt}` in infallible async function `{ctx.fnName}`"
       | `Qed.Server.atomicExport =>
           let .pure _ _ sCur := mode | unreachable!
@@ -1119,8 +1813,11 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
 @[noinline] private def lowerBlock (mode : BlockMode) (ctx : LowerCtx) (stmts : Array Syntax) : LowerM Term := do
   lowerBlockGo (← liftM Lang.getPureQuotCtxCmd) 10000 mode ctx stmts
 
-@[noinline] def lowerPureBlock (ctx : LowerCtx) (inAtomic : Bool) (s₀ sCur : Ident) (stmts : Array Syntax) : LowerM Term := lowerBlock (.pure inAtomic s₀ sCur) ctx stmts
-@[noinline] def lowerAsyncBlock (ctx : LowerCtx) (stateTyTerm? : Option Term) (stmts : Array Syntax) : LowerM Term := lowerBlock (.async stateTyTerm?) ctx stmts
+@[noinline] def lowerPureBlock (ctx : LowerCtx) (inAtomic : Bool) (s₀ sCur : Ident) (stmts : Array Syntax) : LowerM Term :=
+  lowerBlock (.pure (if inAtomic then .explicit else .sync) s₀ sCur) ctx stmts
+@[noinline] def lowerAsyncBlock (ctx : LowerCtx) (stateTyTerm? : Option Term) (stmts : Array Syntax) : LowerM Term := do
+  let planned ← if stateTyTerm?.isSome then planAsyncAtomicStmts ctx stmts else pure stmts
+  lowerBlock (.async stateTyTerm?) ctx planned
 @[noinline] def lowerInfallibleAsyncBlock (ctx : LowerCtx) (stmts : Array Syntax) : LowerM Term := lowerBlock .infallibleAsync ctx stmts
 
 end BlockLowering

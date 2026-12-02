@@ -10,8 +10,8 @@ external PingApi:
 schema CheckedItem:
   label : String where 1 <= label.length <= 32
   stock : Nat    where stock <= 100
-bad_srv "cannot access server state `count` outside an `atomic` block in `bump`" BadToctouRead : state count : Nat = 0 || rpc bump() -> Nat!: let c = count; await PingApi.ping()?; return c
-bad_srv "cannot access server state `count` outside an `atomic` block in `bump`" BadOutsideAtomicMut : state count : Nat = 0 || rpc bump() -> Nat!: await PingApi.ping()?; count += 1; return 1
+bad_srv "cannot implicitly access server state across `await PingApi.ping(...)` in `bump`:\n  • state `count` is accessed before `await PingApi.ping(...)`\n  • state `count` is also accessed after it" BadToctouRead : state count : Nat = 0 || rpc bump() -> Nat!: let c = count; await PingApi.ping()?; count = c + 1; return count
+bad_srv "cannot implicitly mutate server state `count` before `await PingApi.ping(...)` in `bump`:\n  state changes must commit before `await PingApi.ping(...)` runs and will NOT roll back if it fails." BadOutsideAtomicMut : state count : Nat = 0 || rpc bump() -> Nat!: count += 1; await PingApi.ping()?; return 1
 bad_srv "redundant `atomic` block: `bump` has no `await` calls" BadRedundantAtomic : state count : Nat = 0 || rpc bump() -> Nat: atomic: count += 1; return count
 bad_srv "cannot use `await` inside an `atomic` block" BadAwaitInAtomic : state count : Nat = 0 ||
   rpc bump() -> Nat!:
@@ -1182,4 +1182,296 @@ server BadAtomicForStateMut:
       for x in xs:
         total += x
       return total
+
+/-! ## Hybrid Automatic Atomicity (Inferred Single-Region & Actionable Multi-Region Errors) -/
+
+server AutoAtomicSrv:
+  state stock   : Nat   = 10
+  state orders  : Nat   = 0
+  state entries : Nat[] = [3, 4]
+  state lastTs  : Nat   = 0
+
+  invariant stockBounded: stock <= 100
+  invariant ordersMono: orders >= old(orders)
+
+  channel feed() -> String:
+    on_join: pass
+
+  fn bumpOrders() -> Nat:
+    orders += 1
+    return orders
+
+  -- Post-await check-and-mutate without `atomic:` (proves invariant + ensures + rollback)
+  rpc placeOrder(qty: Nat) -> Nat!:
+    requires 1 <= qty <= 50
+    ensures result <= 100
+    await PingApi.ping()?
+    if stock < qty: return fail(.outOfStock)
+    stock -= qty
+    orders += 1
+    return stock
+
+  -- Pre-await read-only snapshot without `atomic:`
+  rpc snapshotAndPing() -> Nat!:
+    ensures result <= 100
+    let cur = stock
+    let _ = await PingApi.ping()?
+    return cur
+
+  -- Local effects before state + infallible setCookie after state (no `atomic:`)
+  rpc stampAndTag(tag: String) -> (Nat, Nat)!:
+    let now = Time.nowMs()
+    let _u = Uuid.v7()
+    lastTs = now
+    orders += 1
+    let n = orders
+    setCookie("last_tag", f"{tag}:{n}")
+    return (n, now)
+
+  -- Pure guard-and-return branch before `await` + post-await mutation (1 lock per path)
+  rpc fastOrRefresh(useCache: Bool) -> Nat!:
+    ensures result <= 100
+    if useCache:
+      return stock
+    let _ = await PingApi.ping()?
+    if stock < 100: stock += 1
+    return stock
+
+  -- Mutually exclusive terminating `if`/`else` with `await` on one side and state on both
+  rpc branchChoice(remote: Bool) -> Nat!:
+    ensures result <= 100
+    if remote:
+      let _ = await PingApi.ping()?
+      if stock > 0: stock -= 1
+      return stock
+    else:
+      return stock
+
+  -- Terminating `catch` reading state + post-await continuation updating state
+  rpc pingOrFallback() -> Nat!:
+    ensures result <= 100
+    let _ = await PingApi.ping()
+      catch _e:
+        return stock
+    orders += 1
+    return stock
+
+  -- Pre-await pure `for` loop accumulating into outer `let mut` exported out of inferred atomic
+  rpc sumBeforePing() -> Nat!:
+    let mut acc : Nat = 0
+    for n in entries:
+      acc += n
+    let _ = await PingApi.ping()?
+    return acc
+
+  -- Explicit `atomic:` propagating an outer `let mut` mutation (regression for `drainOne`)
+  rpc drainFlag() -> Bool!:
+    let _ = await PingApi.ping()?
+    let mut didWork = false
+    atomic:
+      if stock > 0:
+        stock -= 1
+        orders += 1
+        didWork = true
+    return didWork
+
+  -- Local effect + buffered `emit` + rollback on `fail` without `atomic:`
+  rpc emitOrRollback(shouldFail: Bool) -> Nat!:
+    let now = Time.nowMs()
+    feed.emit(f"ts:{now}")
+    if shouldFail: return fail(.aborted)
+    lastTs = now
+    orders += 1
+    return orders
+
+  -- Local `let` shadowing a state field after reading it before `await`
+  rpc shadowState() -> Nat!:
+    let stock = stock + 5
+    let _ = await PingApi.ping()?
+    return stock
+
+  example autoOrderCommits:
+    with http GET "https://api.example.com/ping" => 200 "ok"
+    call placeOrder(4)
+    expect ok(6)
+    expect state.stock == 6 and state.orders == 1
+
+  example autoOrderOutOfStock:
+    with http GET "https://api.example.com/ping" => 200 "ok"
+    call placeOrder(20)
+    expect error(.outOfStock)
+    expect state.stock == 10 and state.orders == 0
+
+  example autoSnapshotReadOnly:
+    with http GET "https://api.example.com/ping" => 200 "ok"
+    call snapshotAndPing()
+    expect ok(10)
+    expect state.stock == 10
+
+  example autoLocalAndCookie:
+    with now = 1700
+    call stampAndTag("v1")
+    expect ok((1, 1700))
+    expect state.lastTs == 1700 and state.orders == 1
+    expect cookies.size == 1
+
+  example autoGuardBranchCacheHitSkipsHttp:
+    call fastOrRefresh(true)
+    expect ok(10)
+    expect http_calls == 0
+
+  example autoGuardBranchMissRefreshes:
+    with http GET "https://api.example.com/ping" => 200 "ok"
+    call fastOrRefresh(false)
+    expect ok(11)
+    expect state.stock == 11 and http_calls == 1
+
+  example autoCatchTerminatingFallback:
+    with http GET "https://api.example.com/ping" => error(503, "down")
+    call pingOrFallback()
+    expect ok(10)
+    expect state.orders == 0
+
+  example autoForMutExport:
+    with http GET "https://api.example.com/ping" => 200 "ok"
+    call sumBeforePing()
+    expect ok(7)
+
+  example explicitAtomicMutExportWorks:
+    with http GET "https://api.example.com/ping" => 200 "ok"
+    call drainFlag()
+    expect ok(true)
+    expect state.stock == 9 and state.orders == 1
+
+  example autoEmitRollbackDropsStateAndEmit:
+    with now = 1700000000123
+    call emitOrRollback(true)
+    expect error(.aborted)
+    expect state.orders == 0 and state.lastTs == 0
+
+  example autoShadowStateCompilesAndRuns:
+    with http GET "https://api.example.com/ping" => 200 "ok"
+    call shadowState()
+    expect ok(15)
+    expect state.stock == 10
+
+-- Negative tests covering every hybrid auto-atomic diagnostic and hint
+bad_srv "cannot implicitly access server state both before and after `Time.nowMs(...)` in `splitLocal`:\n  • state `lastTs` is accessed before `Time.nowMs(...)`\n  • state `lastTs` is also accessed after it" BadStateAcrossLocalEffect :
+  state lastTs : Nat = 0 || rpc splitLocal() -> Nat: let prev = lastTs; let now = Time.nowMs(); lastTs = now; return prev
+
+expect_err "cannot implicitly combine server state `hits` with stateful helper `bump(...)` in `mix`:\n  `bump(...)` runs in its own atomic step" in
+server BadStateWithStatefulHelper:
+  state hits : Nat = 0
+  fn bump() -> Nat:
+    hits += 1
+    return hits
+  rpc mix() -> Nat!:
+    let n = bump()?
+    hits += 1
+    return n + hits
+
+bad_srv "cannot implicitly mutate server state `count` before `newId(...)` in `earlyMut`:\n  state changes must commit before `newId(...)` runs and will NOT roll back if it fails." BadMutBeforeFallibleLocal :
+  state count : Nat = 0 || rpc earlyMut() -> String!: count += 1; let id = Qed.Server.newId("x")?; return id.val
+
+expect_err "cannot implicitly access server state `hits` inside a `for` loop containing `await PingApi.ping(...)` in `loopState`" in
+server BadStateInAwaitFor:
+  state hits : Nat = 0
+  rpc loopState() -> Nat!:
+    for _ in range(0, 3):
+      let _ = await PingApi.ping()?
+      hits += 1
+    return 0
+
+expect_err "cannot implicitly read server state `items` in a `for` loop iterable whose body contains `await PingApi.ping(...)` in `iterState`" in
+server BadStateInForIterAwait:
+  state items : Nat[] = [1, 2]
+  rpc iterState() -> Nat!:
+    for x in items:
+      let _ = await PingApi.ping()?
+    return 0
+
+expect_err "cannot implicitly read server state `stock` in an `if` condition when a branch contains `await PingApi.ping(...)` in `condAwait`" in
+server BadStateInIfCondAwait:
+  state stock : Nat = 10
+  rpc condAwait() -> Nat!:
+    if stock > 0:
+      stock -= 1
+      return stock
+    else:
+      let _ = await PingApi.ping()?
+      return 0
+
+expect_err "cannot implicitly split server state accesses across an `if` block containing `await PingApi.ping(...)` in `splitAfter`:\n  • state `hits` is accessed inside the `if` branch\n  • state `hits` is also accessed after the `if` block" in
+server BadSplitAcrossEffectIfAfter:
+  state hits : Nat = 0
+  rpc splitAfter(flag: Bool) -> Nat!:
+    if flag:
+      let _ = await PingApi.ping()?
+      hits += 1
+    hits += 2
+    return hits
+
+expect_err "cannot implicitly split server state accesses across an `if` block containing `await PingApi.ping(...)` in `splitBefore`:\n  • state `hits` is accessed before the `if` block\n  • state `hits` is also accessed inside the `if` branch" in
+server BadSplitAcrossEffectIfBefore:
+  state hits : Nat = 0
+  rpc splitBefore(flag: Bool) -> Nat!:
+    let snap = hits
+    if flag:
+      let _ = await PingApi.ping()?
+      return snap
+    else:
+      hits += 1
+      return hits
+
+expect_err "cannot implicitly split server state accesses across an `if` block containing `await PingApi.ping(...)` in `splitCondAwait`" in
+server BadSplitAcrossCondAwaitIf:
+  state hits : Nat = 0
+  rpc splitCondAwait() -> Nat!:
+    if (await PingApi.ping()?) == "ok":
+      hits += 1
+    return hits
+
+bad_srv "cannot mix server state mutation `lastTs` and `Time.nowMs(...)` in the same statement in `mixMut`" BadSameStmtMutEff :
+  state lastTs : Nat = 0 || rpc mixMut() -> Nat: lastTs = Time.nowMs(); return lastTs
+
+bad_srv "cannot mix server state `hits` and `setCookie(...)` in the same statement in `mixRead`" BadSameStmtReadEff :
+  state hits : Nat = 0 || rpc mixRead() -> Unit: setCookie("hits", f"{hits}")
+
+expect_err "cannot access server state `b` outside an `atomic:` block in `mixExplicit`:\n  `mixExplicit` already uses explicit `atomic:` blocks" in
+server BadBareOutsideExplicitAtomic:
+  state a : Nat = 0
+  state b : Nat = 0
+  rpc mixExplicit() -> Nat!:
+    let _ = await PingApi.ping()?
+    atomic: a += 1
+    b += 1
+    return b
+
+expect_err "cannot access server state `hits` outside an `atomic:` block in `mixNested`" in
+server BadBareOutsideExplicitAtomicNested:
+  state hits : Nat = 0
+  rpc mixNested(flag: Bool) -> Nat!:
+    let _ = await PingApi.ping()?
+    if flag:
+      atomic: hits += 1
+      return hits
+    return 0
+
+expect_err "cannot implicitly read server state `cached` in a `catch` fallback expression in `catchState`" in
+server BadStateInCatchFallback:
+  state cached : String = "fallback"
+  rpc catchState() -> String!:
+    let res = await PingApi.ping()
+      catch _e: cached
+    return res
+
+expect_err "cannot mutate server `state` field inside a `for` loop; accumulate into a `let mut` local and assign to the state field after the loop" in
+server BadInferredForStateMut:
+  state total : Nat = 0
+  rpc addAll(xs: Nat[]) -> Nat!:
+    await Time.sleep(1ms)?
+    for x in xs:
+      total += x
+    return total
+
 end ServerChecks

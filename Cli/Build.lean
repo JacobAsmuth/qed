@@ -506,11 +506,11 @@ private def linuxWrapSyms (trimInit436 : Bool) : List String := ("initialize_Ini
   let (specShimC, specInitLines) ← extractSpecShimsC (missingSyms.qsort (· < ·)) rtSyms localDefs qedIrDir metaCFiles
   return qedRuntimeInitCSrc (qedSubInits.qsort (· < ·)) (metaInits.qsort (· < ·)) specShimC specInitLines prod trimInit436
 
-private def resolveDirectLinkInputs (cObjTargets : Array String) : IO (Option (Array String)) :=
+private def resolveDirectLinkInputs (qedDir : FilePath) (cObjTargets : Array String) : IO (Option (Array String)) :=
   cObjTargets.foldlM (init := some #[]) fun acc? t => do
     let some out := acc? | return none
     let p? : Option FilePath ← match staticLibPaths.lookup t with
-      | some p => pure (some p)
+      | some p => pure (some (if qedDir == "." then p else qedDir / p))
       | none =>
           if t.startsWith "+" && t.endsWith ":c.o" then do
             let b := (FilePath.mk ".lake" / "build" / "ir" / (((t.drop 1).dropEnd 4).toString.replace "." "/")).toString
@@ -524,7 +524,9 @@ private def resolveDirectLinkInputs (cObjTargets : Array String) : IO (Option (A
 @[noinline] private def resolveLinkMeta (genDir : FilePath) (cObjTargets : Array String) (inRepo : Bool) : IO (Option (Array String)) := do
   let allExist (ps : Array String) : IO Bool := ps.allM fun p => (FilePath.mk p).pathExists
   if let some (ct, ci) ← fullstackLinkCache.get then if ← andB (ct == cObjTargets) (allExist ci) then return some ci
-  if inRepo then if let some direct ← resolveDirectLinkInputs cObjTargets then fullstackLinkCache.set (some (cObjTargets, direct)); return some direct
+  let directQedDir? ← if inRepo then pure (some (FilePath.mk ".")) else singlePathQedDir?
+  if let some qedDir := directQedDir? then
+    if let some direct ← resolveDirectLinkInputs qedDir cObjTargets then fullstackLinkCache.set (some (cObjTargets, direct)); return some direct
   let (cacheKey, metaFile) := (" ".intercalate cObjTargets.toList, genDir / "link_meta.txt")
   let lakeDep ← if ← (FilePath.mk "lakefile.lean").pathExists then pure #[FilePath.mk "lakefile.lean"]
     else if ← (FilePath.mk "lakefile.toml").pathExists then pure #[FilePath.mk "lakefile.toml"] else pure #[]
@@ -614,7 +616,10 @@ private def classifyQedjsError (out : String) : BuildStatus :=
     #["-Wl,--allow-shlib-undefined"] ++ ((linuxWrapSyms trimInit436).toArray.map (s!"-Wl,--wrap={·}")) ++ (if prod then #["-Wl,-s", "-Wl,--icf=safe"] else #[])
   let cArgs := (if prod then #["-O3", "-DNDEBUG"] else #["-O0"]) ++ #["-fno-asynchronous-unwind-tables", "-fno-unwind-tables", srvC.toString, rtInitC.toString] ++ linkInputs ++ #["-pthread"] ++ platFlags ++ #["-o", srvTmp.toString]
   let rc ← match ← resolveServerLinker with
-    | some (cc, pre, post) => sh cc (pre ++ cArgs ++ post)
+    | some (cc, pre, post) =>
+        let fastPost := post.filter (· != "-lLean")
+        let fastOk ← if fastPost.size < post.size then pure ((← shOut cc (pre ++ cArgs ++ fastPost)).1 == 0) else pure false
+        if fastOk then pure 0 else sh cc (pre ++ cArgs ++ post)
     | none => match ← resolveLeancBin with | some lc => sh lc cArgs | none => sh "lake" (#["env", "leanc"] ++ cArgs)
   let ok ← if rc != 0 then pure false else if prod && System.Platform.isOSX then pure ((← sh "strip" #["-x", srvTmp.toString]) == 0) else pure true
   if !ok then removeIfExists srvTmp; return (false, false) else return (true, true)
@@ -633,7 +638,7 @@ structure BuildHooks where
   let prebuiltOk ← andB prebuilt do
     if !(← (modOleanPath mod).pathExists) then return false
     if ← andB needDrv ((!·) <$> (fwRoot / ".lake" / "build" / "lib" / "lean" / "Qed" / "Driver.olean").pathExists) then return false
-    if serverMainSrc?.isNone then return true else if inRepo then return (← resolveDirectLinkInputs cObjTargets).isSome else return false
+    if serverMainSrc?.isNone then return true else if inRepo then return (← resolveDirectLinkInputs "." cObjTargets).isSome else return false
   let (effBuilt, effCObjs) := (alreadyBuilt || prebuiltOk, cObjsBuilt || prebuiltOk)
   if !effCObjs then
     let lakeTargets := (if effBuilt || prebuilt then #[] else #[mod]) ++ (if effBuilt || !needDrv then #[] else #["Qed.Driver"]) ++

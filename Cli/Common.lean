@@ -16,7 +16,8 @@ def nonEmptyEnv (k : String) : IO (Option String) := do return (← env k).bind 
 def optOrEnv (o : Option String) (k : String) : IO (Option String) := o.elim (nonEmptyEnv k) (pure ∘ some)
 def frameworkHome : IO FilePath := return (← env "QED_HOME").getD "."
 def runtimeFile (name : String) : IO FilePath := return (← frameworkHome) / "runtime" / name
-def isInRepo : IO Bool := (FilePath.mk "Examples").pathExists
+def isInRepo : IO Bool := do
+  if ← (FilePath.mk "Qed" / "Server" / "Native.lean").pathExists then (FilePath.mk "Examples").pathExists else pure false
 def modLeanPath (mod : String) : FilePath := FilePath.mk ((mod.replace "." "/") ++ ".lean")
 def modOleanPath (mod : String) : FilePath := FilePath.mk ".lake" / "build" / "lib" / "lean" / ((mod.replace "." "/") ++ ".olean")
 def dirPrefix (realDir : FilePath) : String := let s := realDir.toString; if s.endsWith "/" then s else s ++ "/"
@@ -498,6 +499,25 @@ private def writeLakeStamp (targets : Array String) : IO Unit := do
   if rc == 0 then writeLakeStamp targets
   return rc
 
+def singlePathQedDir? : IO (Option FilePath) := do
+  let some raw ← readTrimmed? "lake-manifest.json" | return none
+  let .ok (.obj fs) := Qed.Json.parse raw | return none
+  let some (.str ".lake") := fs.lookup "lakeDir" | return none
+  let some (.arr [.obj pfs]) := fs.lookup "packages" | return none
+  let some (.str "path") := pfs.lookup "type" | return none
+  let some (.str "qed") := pfs.lookup "name" | return none
+  let some (.str dir) := pfs.lookup "dir" | return none
+  if dir.isEmpty then return none
+  if let some lf ← readTrimmed? "lakefile.lean" then
+    if lf.contains "buildDir" || lf.contains "leanLibDir" then return none
+    if (lf.splitOn "\n").any fun l => let t := l.cliTrim; t.startsWith "require " && !t.startsWith "require qed " then return none
+  else if ← (FilePath.mk "lakefile.toml").pathExists then
+    return none
+  let some qedReal ← realPath? (FilePath.mk dir) | return none
+  if ← andB (← (qedReal / ".lake" / "build" / "lib" / "lean").pathExists) (FilePath.mk ".lake" / "build" / "lib" / "lean").pathExists then
+    return some qedReal
+  return none
+
 @[noinline] def lakeEnvLeanPath : IO (Option String) := do
   if let some lp ← leanPathCache.get then return some lp
   let cache (lp : String) : IO (Option String) := do leanPathCache.set (some lp); return some lp
@@ -505,6 +525,9 @@ private def writeLakeStamp (targets : Array String) : IO Unit := do
   if ← andB (← isInRepo) ((!·) <$> (FilePath.mk ".lake" / "packages").pathExists) then
     if let some (_, sysLib) ← resolveToolchainPrefixAndLibdir then
       return ← cache s!"{(← IO.currentDir) / ".lake" / "build" / "lib" / "lean"}:{sysLib}"
+  else if let some qedReal ← singlePathQedDir? then
+    if let some (_, sysLib) ← resolveToolchainPrefixAndLibdir then
+      return ← cache s!"{qedReal / ".lake" / "build" / "lib" / "lean"}:{(← IO.currentDir) / ".lake" / "build" / "lib" / "lean"}:{sysLib}"
   let o ← IO.Process.output { cmd := "lake", args := #["env", "printenv", "LEAN_PATH"] }
   if o.exitCode != 0 then IO.eprint (o.stdout ++ o.stderr); return none
   cache o.stdout.cliTrim

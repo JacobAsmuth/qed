@@ -554,13 +554,13 @@ private def testCloudProtocolAndCli (c : TestChecker) : IO Unit := do
     ("isValidAppSlug validates lowercase slug grammar", isValidAppSlug "my-app-1" && ["A", "my--app", "-bad"].all (!isValidAppSlug ·)),
     ("isValidDeployStatus accepts canceled and rejects invalid", isValidDeployStatus "canceled" && isValidDeployStatus "live" && !isValidDeployStatus "bogus"),
     ("isValidDeploymentId requires ASCII alphanumeric start and rejects leading `-`", ["dep_abc-1", "0123", "A_b-9"].all isValidDeploymentId && ["", "-bad", "--help", "_bad", "dep/bad"].all (!isValidDeploymentId ·)),
-    ("isValidSourceRelPath allows all static web assets and config files",
-      ["App.lean", "a.css", "a.html", "a.js", "a.mjs", "a.json", "a.txt", "a.xml", "site.webmanifest", "a.png", "A.PNG", "a.jpg", "a.jpeg", "a.gif", "a.svg", "a.webp", "a.ico",
+    ("isValidSourceRelPath allows all static web assets, config files, and nested Dist/Target modules",
+      ["App.lean", "App/Dist/Stats.lean", "App/Target/Model.lean", "a.css", "a.html", "a.js", "a.mjs", "a.json", "a.txt", "a.xml", "site.webmanifest", "a.png", "A.PNG", "a.jpg", "a.jpeg", "a.gif", "a.svg", "a.webp", "a.ico",
        "f.woff", "f.woff2", "f.ttf", "f.otf", "lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json", "qed.json", "robots.txt", "sitemap.xml", "manifest.json"].all isValidSourceRelPath),
     ("isValidSourceRelPath enforces all security blocks & rejects all dotfiles/dot-dirs",
       ["../a.png", "a/../b.png", "./a.png", ".env", ".env.prod", ".env.json", ".ENV.local", ".git/HEAD.txt", ".lake/a.lean", ".qed/x.json", ".config/qed/credentials.json",
-       ".docker/config.json", ".ssh/id_rsa.txt", ".htaccess.txt", "..png", ".a.png", "public/.png", "public/.a.png", "dist/a.js", "sub/dist/a.js",
-       "node_modules/p/i.js", "target/a.txt", "/abs.png", "a\\b.png", "a.png?v=1", "a.png#h", "a:b.png", "a\nb.png", ".png", ".lean", ".json"].all (!isValidSourceRelPath ·)),
+       ".docker/config.json", ".ssh/id_rsa.txt", ".htaccess.txt", "..png", ".a.png", "public/.png", "public/.a.png", "dist/a.js",
+       "node_modules/p/i.js", "sub/node_modules/p/i.js", "target/a.txt", "/abs.png", "a\\b.png", "a.png?v=1", "a.png#h", "a:b.png", "a\nb.png", ".png", ".lean", ".json"].all (!isValidSourceRelPath ·)),
     ("isBinarySourceExt inspects leaf segment and rejects dotfile stems",
       ["a.png", "public/logo.png", "a.woff2", "a.ico", "A.JPG"].all isBinarySourceExt && ["App.lean", "a.css", "a.svg", "a.json", "robots.txt", ".png", "public/.png", "public/.a.png"].all (!isBinarySourceExt ·)),
     ("SourceFile backwards-compat FromJson defaults omitted encoding to utf8", decodeJson SourceFile "{\"path\":\"App.lean\",\"content\":\"def x := 1\"}" == .ok { path := "App.lean", content := "def x := 1", encoding := "utf8" }),
@@ -606,12 +606,12 @@ private def testCloudProtocolAndCli (c : TestChecker) : IO Unit := do
   -- 2. Filesystem collectSourceBundle test
   withTempDir "qed-bundle-test" fun projDir => do
     let root := System.FilePath.mk projDir
-    forList ["public", "fonts", ".git", ".lake", ".qed", "dist", "node_modules/pkg", "target"] fun sub => IO.FS.createDirAll (root / sub)
+    forList ["public", "fonts", ".git", ".lake", ".qed", "dist", "node_modules/pkg", "sub/node_modules/p", "target"] fun sub => IO.FS.createDirAll (root / sub)
     let (woffBytes, icoBytes) := (ByteArray.mk #[0x77, 0x4F, 0x46, 0x32, 0x00, 0xFF, 0x80], ByteArray.mk #[0x00, 0x00, 0x01, 0x00])
     forList [("public/logo.png", pngMagic), ("fonts/inter.woff2", woffBytes), ("public/favicon.ico", icoBytes)] fun (p, bs) => IO.FS.writeBinFile (root / p) bs
     forList [("App.lean", "def main := 1\n"), ("robots.txt", "User-agent: *\n"), ("manifest.json", "{\"name\":\"demo\"}\n"),
         (".env", "SECRET=1"), (".env.local", "SECRET=2"), (".git/config.txt", "x"), (".lake/a.lean", "x"),
-        (".qed/x.json", "{}"), ("dist/app.js", "x"), ("node_modules/pkg/a.js", "x"), ("target/a.txt", "x")] fun (p, txt) => IO.FS.writeFile (root / p) txt
+        (".qed/x.json", "{}"), ("dist/app.js", "x"), ("node_modules/pkg/a.js", "x"), ("sub/node_modules/p/i.js", "x"), ("target/a.txt", "x")] fun (p, txt) => IO.FS.writeFile (root / p) txt
     withTempDir "qed-bundle-outside" fun outDir => do
       IO.FS.writeBinFile (System.FilePath.mk outDir / "outside.png") pngMagic
       withSymlink s!"{outDir}/outside.png" s!"{projDir}/public/escape.png" do
@@ -622,7 +622,7 @@ private def testCloudProtocolAndCli (c : TestChecker) : IO Unit := do
             ("collectSourceBundle encodes png/woff2/ico as base64 with exact byte round-trip", hasBin "public/logo.png" pngMagic && hasBin "fonts/inter.woff2" woffBytes && hasBin "public/favicon.ico" icoBytes),
             ("collectSourceBundle keeps lean/robots.txt/manifest.json as utf8", ["App.lean", "robots.txt", "manifest.json"].all fun p => (byPath p).any (·.encoding == "utf8")),
             ("collectSourceBundle excludes .env*, .git, .lake, .qed, dist, node_modules, target, and symlinks",
-              [".env", ".env.local", ".git/config.txt", ".lake/a.lean", ".qed/x.json", "dist/app.js", "node_modules/pkg/a.js", "target/a.txt", "public/escape.png"].all fun p => (byPath p).isNone)]
+              [".env", ".env.local", ".git/config.txt", ".lake/a.lean", ".qed/x.json", "dist/app.js", "node_modules/pkg/a.js", "sub/node_modules/p/i.js", "target/a.txt", "public/escape.png"].all fun p => (byPath p).isNone)]
     IO.FS.writeBinFile (root / "public" / "huge.png") (ByteArray.mk (Array.replicate (maxSourceFileBytes + 1) 0))
     c.checkErrContains "collectSourceBundle rejects >2 MiB file before reading" (← (Qed.Cli.collectSourceBundle root).run) "exceeds"
     IO.FS.removeFile (root / "public" / "huge.png")

@@ -24,7 +24,16 @@ def isValidDeploymentId (s : String) : Bool := checkAsciiIdent 1 128 isAsciiAlnu
 def isValidLogSeverity (s : String) : Bool := ["debug", "info", "warn", "error"].contains s
 def isValidSecretKey (s : String) : Bool :=
   checkAsciiIdent 1 64 (fun c => ('A' ≤ c && c ≤ 'Z') || c == '_') (fun c => ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') || c == '_') (s := s)
-def isValidModuleName (s : String) : Bool := !s.isEmpty && s.length ≤ 128 && s.toList.all fun c => c.isAlphanum || c == '.' || c == '_'
+def isValidModuleName (s : String) : Bool :=
+  let cs := s.toList
+  1 ≤ cs.length && cs.length ≤ 128 &&
+  (splitCharAux '.' cs []).all fun seg =>
+    match seg with
+    | c :: rest => isAsciiAlpha c && rest.all fun ch => isAsciiAlnum ch || ch == '_' || ch == '\''
+    | [] => false
+
+def isValidDeployName (s : String) : Bool :=
+  s.isEmpty || checkAsciiIdent 1 64 isAsciiAlpha (fun c => isAsciiAlnum c || c == '_' || c == '-') (s := s)
 
 def isValidDeviceUserCode (s : String) : Bool :=
   let cs := s.toList; let isCode (c : Char) := ('A' ≤ c && c ≤ 'Z') || ('2' ≤ c && c ≤ '9')
@@ -35,7 +44,7 @@ def validateSecretTarget (appSlug envStr name : String) (fmt : String → String
   if !isValidEnvName envStr then throw s!"invalid env `{fmt envStr}`{if envHint then " (expected prod, staging, or preview)" else ""}"
   if !isValidSecretKey name then throw s!"invalid secret name `{fmt name}` (use UPPER_SNAKE_CASE)"
 
-private def forbiddenSourceTopDirs : List String := ["dist", "node_modules", "target"]
+private def forbiddenSourceTopDirs : List String := ["dist", "target"]
 private def allowedSourceExactNames : List String :=
   ["lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json", "qed.json", "robots.txt", "sitemap.xml", "manifest.json"]
 private def binarySourceExts : List String := [".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".otf"]
@@ -50,10 +59,14 @@ def isBinarySourceExt (p : String) : Bool :=
 def isValidSourceRelPath (p : String) : Bool :=
   !p.isEmpty && p.length ≤ 240 && !Qed.Str.startsWith p "/" && !Qed.Str.endsWith p "/" &&
   !Env.hasCtrlOrWs p "\\?#:" (forbidWs := false) &&
-  let segs := Qed.Str.splitChar p '/'
-  let last := segs.getLastD ""
-  !segs.isEmpty && segs.all (fun seg => !seg.isEmpty && !Qed.Str.startsWith seg "." && !forbiddenSourceTopDirs.contains (Qed.Str.toLower seg)) &&
-  (allowedSourceExactNames.contains last || hasExtIn textSourceExts last || hasExtIn binarySourceExts last)
+  match Qed.Str.splitChar p '/' with
+  | [] => false
+  | first :: rest =>
+      let segs := first :: rest
+      let last := segs.getLastD ""
+      !forbiddenSourceTopDirs.contains (Qed.Str.toLower first) &&
+      segs.all (fun seg => !seg.isEmpty && !Qed.Str.startsWith seg "." && Qed.Str.toLower seg != "node_modules") &&
+      (allowedSourceExactNames.contains last || hasExtIn textSourceExts last || hasExtIn binarySourceExts last)
 
 def normalizeApiBase (raw : String) : String := trimTrailingSlash (Qed.Str.trim raw)
 
@@ -119,7 +132,7 @@ def DeployUploadReq.validate (r : DeployUploadReq) : Except String Unit := do
   if r.env == "preview" && r.pr == 0 then throw "preview deploy requires a positive PR number"
   if r.env != "preview" && r.pr != 0 then throw "PR number is only valid for preview deploys"
   if !isValidModuleName r.mod then throw s!"invalid root module `{r.mod}`"
-  if !r.deployName.isEmpty && !isValidModuleName r.deployName then throw s!"invalid deploy spec name `{r.deployName}`"
+  if !isValidDeployName r.deployName then throw s!"invalid deploy spec name `{r.deployName}`"
   r.bundle.validate
 json_obj_codec% DeployUploadReq [appSlug, env, pr, mod, deployName, bundle] validate DeployUploadReq.validate
 

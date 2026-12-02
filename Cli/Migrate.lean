@@ -145,8 +145,9 @@ def emitDbSchemaBaseline (q : QedjsEnv) (mod : String) (deployName? dbName? : Op
   IO.FS.createDirAll planDir
   let planDirReal ← IO.FS.realPath planDir
   let outPath : FilePath := planDir / s!"db_schema_{← Qed.Server.Prim.randomHex 16}.json"
+  let skipQed ← liftIO ((!·) <$> isInRepo)
   let args := #["--emit-db-schema", outPath.toString, mod] ++
-    (if skipVerify then #["--skip-verify"] else #[]) ++
+    (if skipVerify then #["--skip-verify"] else if skipQed then #["--skip-qed"] else #[]) ++
     (deployName?.elim #[] fun d => #["--deploy", d]) ++
     (dbName?.elim #[] fun d => #["--db", d])
   let res ← liftIO <| try

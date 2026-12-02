@@ -451,17 +451,18 @@ private def buildDeployManifest (env : Environment) (rootMod : String) (deployNa
   let manifest : Qed.Deploy.DeployManifest := { extractFromEnv env rootMod (resolveDeployServer env deploy?) (explicitTarget := deploy?.isSome) with deploy?, assets }
   orThrow manifest.validate; return (manifest, deploy?)
 
-private def prepareDeployManifest (rootMod : String) (rest : List String) :
-    IO (Qed.Deploy.DeployManifest × Option Qed.Cloud.DeploySpec) := do
-  let (flags, mods) ← orThrow (parseJsFlags rest {})
+private def prepareDeployManifest (rootMod : String) (rest : List String) (initSkipQed : Bool := false) :
+    IO (Nat × Qed.Deploy.DeployManifest × Option Qed.Cloud.DeploySpec × Option String) := do
+  let (flags, mods) ← orThrow (parseJsFlags rest { skipQed := initSkipQed })
   let (env, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods)
-  discard <| verifyLoadedEnv env ctx (skipFw := false)
-  buildDeployManifest env rootMod flags.deployName? flags.assetsDir?
+  let verifiedDecls ← verifyLoadedEnv env ctx (skipFw := flags.skipQed)
+  let (manifest, deploy?) ← buildDeployManifest env rootMod flags.deployName? flags.assetsDir?
+  return (verifiedDecls, manifest, deploy?, flags.deployOut?.map (·.1))
 
-private def extractDbSchemaBaseline (rootMod : String) (rest : List String) : IO Qed.Server.Db.Migrate.SchemaBaseline := do
-  let (flags, mods) ← orThrow (parseJsFlags rest {})
+private def extractDbSchemaBaseline (rootMod : String) (rest : List String) (initSkipQed : Bool := false) : IO Qed.Server.Db.Migrate.SchemaBaseline := do
+  let (flags, mods) ← orThrow (parseJsFlags rest { skipQed := initSkipQed })
   let (env, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods)
-  if !flags.skipVerify then discard <| verifyLoadedEnv env ctx (skipFw := false)
+  if !flags.skipVerify then discard <| verifyLoadedEnv env ctx (skipFw := flags.skipQed)
   let srvReg := readNameMapExt Qed.serverRegistry (·.serverName) env
   let dbReg := readNameMapExt Qed.Server.databaseRegistry (·.dbName) env
   let isUserConst (c : Name) : Bool := (env.getModuleIdxFor? c).elim true fun idx =>
@@ -504,21 +505,25 @@ private def parseModDecls (usage : String) : List String → IO (String × List 
 
 def main (args : List String) : IO Unit := do
   Lean.initSearchPath (← Lean.findSysroot)
+  let (preSkip, args) := match args with | "--skip-qed" :: r => (true, r) | _ => (false, args)
   match args with
   | "--emit-deploy-manifest" :: outJson :: rootMod :: rest =>
-    let (m, _) ← prepareDeployManifest rootMod rest; writeFileMkdir outJson (m.render ++ "\n")
+    let (_, m, _, _) ← prepareDeployManifest rootMod rest preSkip; writeFileMkdir outJson (m.render ++ "\n")
     IO.println s!"wrote {outJson} (mode={m.mode}, secrets={m.secrets.length}, dbs={m.databases.length}, egress={m.egress.length}, auth={m.auth?.isSome})"
   | "--emit-db-schema" :: outJson :: rootMod :: rest =>
-    let b ← extractDbSchemaBaseline rootMod rest
+    let b ← extractDbSchemaBaseline rootMod rest preSkip
     writeOrPrint outJson (Qed.Json.render (Qed.toJson b)) s!"dbs={b.databases.length}, hash={b.schemaHash}"
   | "--emit-cloud-plan" :: outJson :: rootMod :: envStr :: prStr :: prodProject :: nonProdProject :: tenantStr :: appStr :: buildHash :: rest =>
     let key ← orThrow (Qed.Cloud.DeployKey.mkCheckedStr prodProject nonProdProject tenantStr appStr envStr prStr)
-    let (manifest, deploy?) ← prepareDeployManifest rootMod rest
+    let (verifiedDecls, manifest, deploy?, manifestOut?) ← prepareDeployManifest rootMod rest preSkip
+    if let some mPath := manifestOut? then
+      writeFileMkdir mPath (manifest.render ++ "\n")
     let spec := deploy?.getD { name := rootMod, appName := rootMod }; orThrow spec.validate
     let p := Qed.Cloud.compileInfra key buildHash spec manifest
+    IO.println s!"kernel-verified {verifiedDecls} declarations across 1 root module(s)"
     writeOrPrint outJson (Qed.Json.render p.toJson) s!"service={p.cloudRunName}, regions={p.regions.length}, secrets={p.secretNames.length}"
   | "--verify-env" :: rest =>
-    let skipFw := rest.contains "--skip-qed"; let mods := rest.filter (· ≠ "--skip-qed")
+    let skipFw := preSkip || rest.contains "--skip-qed"; let mods := rest.filter (· ≠ "--skip-qed")
     if mods.isEmpty then fail "usage: qedjs --verify-env [--skip-qed] <module>…"
     IO.println s!"kernel-verified {← verifyModsAuto mods skipFw} declarations across {mods.length} root module(s)"
   | "--check-externs" :: rtPath :: rest =>
@@ -543,7 +548,7 @@ def main (args : List String) : IO Unit := do
     for (decl, res) in ← orThrow (Js.verifyDeclsInModule (← loadEnv [mod]) mod.toName (decls.map String.toName)) do
       match res with | .error err => IO.println s!"REJECT\t{decl}\t{err.replace "\n" " "}" | .ok () => IO.println s!"ALLOW\t{decl}\tok"
   | _ =>
-    let (flags, cleanArgs) ← orThrow (parseJsFlags args {})
+    let (flags, cleanArgs) ← orThrow (parseJsFlags args { skipQed := preSkip })
     match splitDashes cleanArgs with
     | (out :: mods, rest) =>
       let extraMods := flags.verifyMods.filter (!mods.contains ·)

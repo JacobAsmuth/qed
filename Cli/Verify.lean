@@ -619,10 +619,11 @@ def kernelVerifyTarget (targetMod? : Option String := none) : IO (Array String �
       "Examples.Counter", "Examples.Todo", "Examples.Signup", "Examples.Chat", "Examples.Bookshelf", "Examples.CloudBooks", "Examples.LiveRoom",
       "QedTests.ServerChecks", "QedTests.DbChecks", "QedTests.SpeculativeChecks", "QedTests.JsGate", "QedTests.VerificationChecks", "QedTests.CloudChecks"] root)
     return (mods, false)
+  else if let some tm := targetMod? then
+    return (#[tm], true)
   else
     let jsMod ← jsRoot; let mut mods := #[root]
     if ← (modLeanPath jsMod).pathExists then mods := addUniq mods jsMod
-    if let some tm := targetMod? then mods := addUniq mods tm
     return (mods, true)
 
 @[noinline] def kernelEnvClean (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (targetMod? : Option String := none) : IO Bool := do
@@ -662,14 +663,16 @@ private def spawnIf (cond : Bool) (act : IO Bool) : IO (Task (Except IO.Error Bo
   let tGrep ← IO.asTask grepForbidden; let tEff ← spawnIf hasExamples effectsCovered
   let tGraph ← spawnIf hasExamples buildGraphClean; let tLp ← IO.asTask (if hasExamples then lakeEnvLeanPath else pure none)
   let base ← if hasExamples then pure #["Qed", "Qed.Driver", "QedServer", "QedProofs", "JsProofs", "qedjs", "Examples", "QedTests"]
-    else do let (root, jsMod) := (← webRoot, ← jsRoot); pure (if checkExterns && jsMod != root then #[root, jsMod] else #[root])
+    else match targetMod? with
+      | some tm => pure #[tm]
+      | none => do let (root, jsMod) := (← webRoot, ← jsRoot); pure (if checkExterns && jsMod != root then #[root, jsMod] else #[root])
   let extra := targetMod?.elim extraLakeTargets (addUniq extraLakeTargets ·)
   let buildOk := (← shLakeBuildFast (base ++ extra.filter (!base.contains ·))) == 0
   if !buildOk then
     discard <| waitAllOk [tGrep, tEff, tGraph]; discard <| IO.wait tLp; return none
   let lp? := (← IO.wait tLp).toOption.join
-  let q? ← match ← resolveQedjsBin (needBuild := false), lp? with
-    | some bin, some leanPath => pure (some { bin, leanPath : QedjsEnv }) | _, _ => resolveQedjsEnv (needBuild := false)
+  let q? ← match ← resolveQedjsBin (needBuild := !hasExamples), lp? with
+    | some bin, some leanPath => pure (some { bin, leanPath : QedjsEnv }) | _, _ => resolveQedjsEnv (needBuild := !hasExamples)
   let tAxiom ← IO.asTask (axiomClean (q?.map (·.leanPath)))
   let tExt ← spawnIf checkExterns (externsCovered q? (alreadyBuilt := true))
   let tBaseline ← spawnIf (q?.isSome && baselineCheck?.isSome) do

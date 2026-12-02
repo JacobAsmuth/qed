@@ -58,10 +58,20 @@ def main (args : List String) : IO UInt32 := do
       if let some act := cloudCmds.lookup cmd then runExceptCmd (act rest)
       else match cmd with
         | "build" =>
-            let (dev, noVerify) := (rest.contains "--dev", rest.contains "--no-verify")
-            if rest.all (["--dev", "--no-verify", "--sourcemap"].contains ·) && (!noVerify || dev) then
-              cmdBuild defaultBuildHooks (prod := !dev) (skipVerify := noVerify) (sourceMap := rest.contains "--sourcemap")
-            else unknown
+            match parseCliFlags (σ := Bool × Bool × Bool × Option String) {
+              flags := [
+                .bool ["--dev"] (fun (_, nv, sm, m) => (true, nv, sm, m)),
+                .bool ["--no-verify"] (fun (d, _, sm, m) => (d, true, sm, m)),
+                .bool ["--sourcemap"] (fun (d, nv, _, m) => (d, nv, true, m)),
+                .val ["--mod"] (fun (d, nv, sm, _) v =>
+                  if Qed.Cloud.Protocol.isValidModuleName v then .ok (d, nv, sm, some v)
+                  else .error s!"invalid `--mod` module name `{redactArg v}`")],
+              allowPos := false,
+              unknownErr := fun f => s!"unknown `qed build` flag: `{redactArg f}`" } (false, false, false, none) rest with
+            | .ok ((dev, noVerify, sourceMap, mod?), _) =>
+                if !noVerify || dev then cmdBuild defaultBuildHooks (prod := !dev) (skipVerify := noVerify) (sourceMap := sourceMap) (mod? := mod?)
+                else unknown
+            | .error e => IO.eprintln (red s!"✗ {e}"); return 1
         | "serve"     => cmdServe rest
         | "manifest"  => cmdManifest rest
         | "deploy"    => cmdDeploy rest fun mod outDir => cmdBuild defaultBuildHooks (prod := true) (mod? := some mod) (outDir? := some outDir)

@@ -28,6 +28,8 @@ private def loadCredentials? : IO (Option CloudCredentials) := do
   | some .file => return (← try pure (some (← IO.FS.readFile p)) catch _ => pure none).bind fun raw => (Json.parse raw.cliTrim >>= fromJson).toOption
   | _ => return none
 
+def hasSavedCredentials : IO Bool := (·.any (!·.token.isEmpty)) <$> loadCredentials?
+
 private def saveCredentials (c : CloudCredentials) : ExceptT String IO Unit := do
   let p ← liftIO credentialsPath
   if let some dir := p.parent then IO.FS.createDirAll dir; discard <| liftIO (shQuiet "chmod" #["700", dir.toString])
@@ -61,19 +63,50 @@ private def resolveCloudAuth (flagApi? flagTok? : Option String) : ExceptT Strin
   if creds.token.isEmpty then throw "stored credentials have an empty token; run `qed login` again"
   return (apiBase, creds)
 
+private inductive CloudHttpErr where
+  | transport (msg : String)
+  | httpStatus (status : Nat) (msg : String)
+  | decode (msg : String)
+
+private def CloudHttpErr.msg : CloudHttpErr → String
+  | .transport m | .httpStatus _ m | .decode m => m
+
+private def CloudHttpErr.isTransient : CloudHttpErr → Bool
+  | .transport _ => true
+  | .httpStatus s _ => s == 429 || s >= 500
+  | .decode _ => false
+
+private def formatCloudStatusErr (status : Nat) (txt : String) : String :=
+  let t := txt.cliTrim
+  let detail := match Json.parse t with | .ok j => (j.strAt? "error").orElse (fun _ => j.strAt? "message") |>.getD t | .error _ => t
+  s!"Qed Cloud API error (HTTP {status}): {if detail.isEmpty then "request failed" else detail}"
+
+@[noinline, nospecialize]
+private def cloudHttpRaw {α : Type} [FromJson α] (apiBase method path : String)
+    (token? : Option String) (body : ByteArray := ByteArray.empty) (contentType? : Option String := none) : IO (Except CloudHttpErr α) := do
+  let hdrs := mkBearerHeaders token? contentType? #[("Accept", "application/json")]
+  match ← execHttpCall method (apiBase ++ path) hdrs body (!isStrictLoopbackUrl apiBase) with
+  | .error e => return .error (.transport s!"cannot reach Qed Cloud at `{apiBase}`: {e}")
+  | .ok (status, respBody, _) =>
+      let txt := (String.fromUTF8? respBody).getD ""
+      if !(200 ≤ status && status < 300) then return .error (.httpStatus status (formatCloudStatusErr status txt))
+      match Json.parse txt.cliTrim with
+      | .error e => return .error (.decode s!"invalid JSON response from Qed Cloud `{path}`: {e}")
+      | .ok j => match (fromJson j : Except String α) with
+          | .ok v => return .ok v
+          | .error e => return .error (.decode s!"unexpected Qed Cloud response for `{path}`: {e}")
+
+@[noinline, nospecialize]
+private def cloudHttpBytesJson {α : Type} [FromJson α] (apiBase method path : String)
+    (token? : Option String) (body : ByteArray := ByteArray.empty) (contentType? : Option String := none) : ExceptT String IO α := do
+  match ← liftIO (cloudHttpRaw apiBase method path token? body contentType?) with
+  | .ok v => return v
+  | .error e => throw e.msg
+
 @[noinline, nospecialize]
 private def cloudHttpJson {α : Type} [FromJson α] (apiBase method path : String)
-    (token? : Option String) (body? : Option Json := none) : ExceptT String IO α := do
-  let (_, j) ← liftE <| execHttpJson method (apiBase ++ path) token?
-    (body?.elim ByteArray.empty (·.render.toUTF8)) (body?.map fun _ => "application/json")
-    #[("Accept", "application/json")] (ssrfGuard := !isStrictLoopbackUrl apiBase)
-    (fmtTransportErr := fun e => s!"cannot reach Qed Cloud at `{apiBase}`: {e}")
-    (fmtStatusErr := fun status txt =>
-      let t := txt.cliTrim
-      let detail := match Json.parse t with | .ok j => (j.strAt? "error").orElse (fun _ => j.strAt? "message") |>.getD t | .error _ => t
-      s!"Qed Cloud API error (HTTP {status}): {if detail.isEmpty then "request failed" else detail}")
-    (fmtJsonErr := fun _ e => s!"invalid JSON response from Qed Cloud `{path}`: {e}")
-  liftP <| (fromJson j : Except String α).mapError (s!"unexpected Qed Cloud response for `{path}`: {·}")
+    (token? : Option String) (body? : Option Json := none) : ExceptT String IO α :=
+  cloudHttpBytesJson apiBase method path token? (body?.elim ByteArray.empty (·.render.toUTF8)) (body?.map fun _ => "application/json")
 
 private def defaultAppSlug : IO String := do
   let raw := String.ofList <| ((← IO.currentDir).fileName.getD "qed-app").toLower.toList.map fun c => if ('a' ≤ c && c ≤ 'z') || ('0' ≤ c && c ≤ '9') then c else '-'
@@ -85,21 +118,43 @@ private def checkSize (rel : String) (fileSz nextTotal : Nat) : Except String Un
   if fileSz > maxSourceFileBytes then throw s!"source file `{rel}` exceeds {maxSourceFileBytes} bytes"
   if nextTotal > maxTotalSourceBytes then throw s!"project source exceeds {maxTotalSourceBytes} bytes"
 
+private structure BundleSkips where
+  symlinks : Nat := 0
+  other    : Nat := 0
+  samples  : Array String := #[]
+
+private def BundleSkips.addOther (s : BundleSkips) (rel : String) : BundleSkips :=
+  { s with other := s.other + 1, samples := if s.samples.size < 5 then s.samples.push rel else s.samples }
+
+private def BundleSkips.warnIfAny (s : BundleSkips) : IO Unit := do
+  let total := s.symlinks + s.other
+  if total == 0 then return
+  let parts :=
+    (if s.symlinks > 0 then [s!"{s.symlinks} symlink(s)"] else []) ++
+    (if s.other > 0 then
+      let shown := ", ".intercalate s.samples.toList ++ (if s.other > s.samples.size then ", …" else "")
+      [s!"{s.other} unsupported file(s) ({shown})"]
+    else [])
+  IO.eprintln (yellow s!"  ! skipped {total} item(s) from upload: {"; ".intercalate parts}")
+
 private def collectSourceFilesLoop (rootReal : FilePath) (rootPfx : String) :
-    Nat → List (FilePath × String) → Array SourceFile → Nat → ExceptT String IO SourceBundle
-  | 0, _, _, _ => throw "source directory traversal exceeded depth/file budget"
-  | _, [], acc, _ => do let b : SourceBundle := { files := acc }; liftP b.validate; return b
-  | fuel + 1, (dir, relPfx) :: rest, acc, totalBytes => do
-      let (nextDirs, nextAcc, nextBytes) ← ((← liftIO dir.readDir).qsort (·.fileName < ·.fileName)).foldlM (init := (rest, acc, totalBytes)) fun st e => do
-        let (nd, na, nb) := st; let name := e.fileName
-        if name.startsWith "." || ["dist", "node_modules", "target"].contains name.toLower then return st
+    Nat → List (FilePath × String) → Array SourceFile → Nat → BundleSkips → ExceptT String IO SourceBundle
+  | 0, _, _, _, _ => throw "source directory traversal exceeded depth/file budget"
+  | _, [], acc, _, skips => do
+      let b : SourceBundle := { files := acc }; liftP b.validate
+      liftIO skips.warnIfAny
+      return b
+  | fuel + 1, (dir, relPfx) :: rest, acc, totalBytes, skips => do
+      let (nextDirs, nextAcc, nextBytes, nextSkips) ← ((← liftIO dir.readDir).qsort (·.fileName < ·.fileName)).foldlM (init := (rest, acc, totalBytes, skips)) fun st e => do
+        let (nd, na, nb, sk) := st; let name := e.fileName
+        if name.startsWith "." || name.toLower == "node_modules" || (relPfx.isEmpty && ["dist", "target"].contains name.toLower) then return st
         let full := dir / name
-        let some md ← liftIO (symlinkMetadata? full) | return st
-        if md.type == .symlink then return st
-        let some rp ← liftIO (realPath? full) | return st
-        if !rp.toString.startsWith rootPfx then return st
         let rel := if relPfx.isEmpty then name else s!"{relPfx}/{name}"
-        if md.type == .dir then return ((full, rel) :: nd, na, nb)
+        let some md ← liftIO (symlinkMetadata? full) | return st
+        if md.type == .symlink then return (nd, na, nb, { sk with symlinks := sk.symlinks + 1 })
+        let some rp ← liftIO (realPath? full) | return st
+        if !rp.toString.startsWith rootPfx then return (nd, na, nb, { sk with symlinks := sk.symlinks + 1 })
+        if md.type == .dir then return ((full, rel) :: nd, na, nb, sk)
         else if md.type == .file && isValidSourceRelPath rel then
           if na.size >= maxSourceFiles then throw s!"project exceeds maximum of {maxSourceFiles} source files"
           liftP (checkSize rel md.byteSize.toNat (nb + md.byteSize.toNat))
@@ -111,13 +166,21 @@ private def collectSourceFilesLoop (rootReal : FilePath) (rootPfx : String) :
               | some content => pure { path := rel, content, encoding := "utf8" }
               | none => if rel.toLower.endsWith ".lean" then throw s!"source file `{rel}` is not valid UTF-8"
                         else pure { path := rel, content := encodeBase64 bytes, encoding := "base64" }
-          return (nd, na.push file, nb + bytes.size)
-        else return st
-      collectSourceFilesLoop rootReal rootPfx fuel nextDirs nextAcc nextBytes
+          return (nd, na.push file, nb + bytes.size, sk)
+        else return (nd, na, nb, sk.addOther rel)
+      collectSourceFilesLoop rootReal rootPfx fuel nextDirs nextAcc nextBytes nextSkips
 
 def collectSourceBundle (rootDir : FilePath) : ExceptT String IO SourceBundle := do
   let some rootReal ← liftIO (realPath? rootDir) | throw s!"project directory not found: `{rootDir}`"
-  collectSourceFilesLoop rootReal (dirPrefix rootReal) 2000 [(rootReal, "")] #[] 0
+  collectSourceFilesLoop rootReal (dirPrefix rootReal) 2000 [(rootReal, "")] #[] 0 {}
+
+private def isValidLeanToolchain (raw : String) : Bool :=
+  let line := ((raw.splitOn "\n").headD "").replace "\r" "" |>.cliTrim
+  let pfx := "leanprover/lean4:"
+  if !line.startsWith pfx then false
+  else
+    let ver := (line.drop pfx.length).toString
+    !ver.contains ".." && checkAsciiIdent 1 64 isAsciiAlnum (fun c => isAsciiAlnum c || c == '.' || c == '_' || c == '-') (s := ver)
 
 /-! ### Pure CLI Parsers & Query Builders -/
 
@@ -224,9 +287,26 @@ private def rejectLeadingDashFlags (cmdName : String) (args : List String) : Exc
     if ← liftIO (onPath opener) then discard <| liftIO (IO.Process.spawn { cmd := opener, args := #[start.verifyUrl], stdin := .null, stdout := .null, stderr := .null })
   liftIO (step "waiting for browser approval...")
   let intervalSec := max 1 (min 10 start.intervalSec)
-  let poll ← pollUntil (intervalSec.toUInt32 * 1000) (throw "login timed out waiting for browser approval") (fun () => do
-    let r : DevicePollResp ← cloudHttpJson apiBase "POST" "/api/v1/cli/device/poll" none (some (toJson ({ deviceCode := start.deviceCode } : DevicePollReq)))
-    if r.status == "approved" then return .inl r else if r.status == "expired" then throw "device login code expired; run `qed login` again" else return .inr ()) (max 10 (min 300 (start.expiresInSec / intervalSec))) ()
+  let intervalMs := intervalSec * 1000
+  let deadlineMs ← liftIO <| (· + start.expiresInSec * 1000) <$> IO.monoMsNow
+  let timeoutMsg := "login timed out waiting for browser approval"
+  let pollBody := (toJson ({ deviceCode := start.deviceCode } : DevicePollReq)).render.toUTF8
+  let poll ← pollUntil intervalMs.toUInt32 (throw timeoutMsg) (fun backoffSec => do
+    if (← liftIO IO.monoMsNow) >= deadlineMs then throw timeoutMsg
+    match ← liftIO (cloudHttpRaw (α := DevicePollResp) apiBase "POST" "/api/v1/cli/device/poll" none pollBody (some "application/json")) with
+    | .ok r =>
+        if r.status == "approved" then return .inl r
+        else if r.status == "expired" then throw "device login code expired; run `qed login` again"
+        else return .inr 0
+    | .error (.httpStatus 429 _) =>
+        let now ← liftIO IO.monoMsNow
+        if now >= deadlineMs || deadlineMs - now <= intervalMs then throw timeoutMsg
+        let nextBackoff := max intervalSec (if backoffSec == 0 then intervalSec * 2 else min 30 (backoffSec * 2))
+        let sleepMs := min (nextBackoff * 1000 - intervalMs) (deadlineMs - now - intervalMs)
+        liftIO <| IO.eprintln (yellow "  ! rate limited, backing off...")
+        if sleepMs > 0 then liftIO (IO.sleep sleepMs.toUInt32)
+        return .inr nextBackoff
+    | .error e => throw e.msg) (max 10 (min 900 (start.expiresInSec / intervalSec + 1))) 0
   let some tok := poll.token | throw "control plane approved login without issuing a token"
   let userId := poll.userId.getD "user"; let email := poll.email.getD userId
   saveCredentials { apiBase, token := tok, userId, email }; liftIO (IO.println (green s!"✓ logged in as {email} ({apiBase})")); return 0
@@ -276,11 +356,21 @@ private def printNewLogs (logs : Array DeployLogEntry) (lastSeq : Nat) : IO Nat 
     return c
   (← IO.getStdout).flush; return cur
 
-private def streamDeployLoop (apiBase token deployId : String) (fuel : Nat := 600) : ExceptT String IO DeploymentView :=
-  pollUntil 1000 (throw s!"timed out waiting for deployment `{deployId}` to finish") (fun lastSeq => do
-    let dv : DeploymentView ← cloudHttpJson apiBase "GET" s!"/api/v1/deployment?id={Qed.encodeSeg deployId}" (some token)
-    let nextSeq ← liftIO (printNewLogs dv.logs lastSeq)
-    return if ["live", "failed", "canceled"].contains dv.status then .inl dv else .inr nextSeq) fuel 0
+private def streamDeployLoop (apiBase token deployId : String) (fuel : Nat := 1800) : ExceptT String IO DeploymentView :=
+  pollUntil 1000 (throw s!"timed out waiting for deployment `{deployId}` to finish") (fun (lastSeq, errs) => do
+    match ← liftIO (cloudHttpRaw (α := DeploymentView) apiBase "GET" s!"/api/v1/deployment?id={Qed.encodeSeg deployId}&afterSeq={lastSeq}" (some token)) with
+    | .ok dv =>
+        let nextSeq ← liftIO (printNewLogs dv.logs lastSeq)
+        if ["live", "failed", "canceled"].contains dv.status then
+          if dv.logs.size >= 200 && nextSeq > lastSeq then return .inr (nextSeq, 0) else return .inl dv
+        else return .inr (nextSeq, 0)
+    | .error e =>
+        if e.isTransient && errs < 5 then
+          let backoffMs := (min 8000 (1000 * (1 <<< errs))).toUInt32
+          liftIO <| IO.eprintln (yellow s!"  ! transient poll error ({errs + 1}/5), retrying: {e.msg}")
+          liftIO (IO.sleep backoffMs)
+          return .inr (lastSeq, errs + 1)
+        else throw e.msg) fuel (0, 0)
 
 private def formatRuntimeSeverity (sev : String) : String :=
   match sev.toLower with | "error" => red "ERROR" | "warn" | "warning" => "\x1b[33mWARN \x1b[0m" | "debug" => "\x1b[2mDEBUG\x1b[0m" | _ => green "INFO "
@@ -294,6 +384,13 @@ private def printRuntimeLogs (logs : Array RuntimeLogView) (seen : Std.HashSet S
   fresh.forM fun entry => IO.println s!"  {if entry.timestamp.isEmpty then "-" else entry.timestamp}  {formatRuntimeSeverity entry.severity}  [{if entry.source.isEmpty then "app" else entry.source}]  {entry.message}"
   if !fresh.isEmpty then (← IO.getStdout).flush
   return (nextSeen, fresh.size)
+
+private def fetchDeployLogsTail (apiBase token deployId : String) : Nat → Nat → ExceptT String IO Unit
+  | 0, _ => liftIO (IO.eprintln (yellow "  ! log output truncated after 10 pages (see dashboard for full logs)"))
+  | fuel + 1, lastSeq => do
+      let dv : DeploymentView ← cloudHttpJson apiBase "GET" s!"/api/v1/deployment?id={Qed.encodeSeg deployId}&afterSeq={lastSeq}" (some token)
+      let nextSeq ← liftIO (printNewLogs dv.logs lastSeq)
+      if dv.logs.size >= 200 && nextSeq > lastSeq then fetchDeployLogsTail apiBase token deployId fuel nextSeq
 
 private def runLogs (args : List String) : ExceptT String IO UInt32 :=
   withCloudAuth args parseLogsArgs fun opts apiBase creds => do
@@ -313,7 +410,10 @@ private def runLogs (args : List String) : ExceptT String IO UInt32 :=
     else if opts.follow then return if (← streamDeployLoop apiBase creds.token opts.target).status == "live" then 0 else 1
     else
       let dv : DeploymentView ← cloudHttpJson apiBase "GET" s!"/api/v1/deployment?id={Qed.encodeSeg opts.target}" (some creds.token)
-      liftIO <| IO.println s!"{bold dv.appSlug} ({dv.env}) [{dv.status}] id={dv.id}"; discard <| liftIO (printNewLogs dv.logs 0); return 0
+      liftIO <| IO.println s!"{bold dv.appSlug} ({dv.env}) [{dv.status}] id={dv.id}"
+      let nextSeq ← liftIO (printNewLogs dv.logs 0)
+      if dv.logs.size >= 200 && nextSeq > 0 then fetchDeployLogsTail apiBase creds.token opts.target 9 nextSeq
+      return 0
 
 private def runCancel (args : List String) : ExceptT String IO UInt32 :=
   withCloudAuth args (fun rest => do
@@ -384,12 +484,19 @@ private structure HostedDeployOpts where
       let appSlug ← opts.appSlug?.elim (liftIO defaultAppSlug) pure; liftP (requireSlug appSlug); liftP (requireEnv opts.envStr)
       let mod ← opts.mod?.elim (liftIO jsRoot) pure
       liftP (requireValid (isValidModuleName mod) s!"invalid root module `{redactArg mod}`")
-      liftP (requireValid (opts.deployName.isEmpty || isValidModuleName opts.deployName) s!"invalid deploy spec name `{redactArg opts.deployName}`")
+      liftP (requireValid (isValidDeployName opts.deployName) s!"invalid deploy spec name `{redactArg opts.deployName}`")
       liftIO (step s!"bundling verified source for `{appSlug}` (root={mod}, env={opts.envStr})")
       let bundle ← collectSourceBundle (FilePath.mk ".")
+      if let some tc := bundle.files.find? (·.path == "lean-toolchain") then
+        if !isValidLeanToolchain tc.content then
+          throw "invalid `lean-toolchain`: expected `leanprover/lean4:<version>` (e.g. `leanprover/lean4:v4.28.0`)"
       let req : DeployUploadReq := { appSlug, env := opts.envStr, pr := opts.pr, mod, deployName := opts.deployName, bundle }; liftP req.validate
-      liftIO (step s!"uploading {bundle.files.size} file(s) to Qed Cloud ({apiBase})")
-      let up : DeployUploadResp ← cloudHttpJson apiBase "POST" "/api/v1/deploy" (some creds.token) (some (toJson req))
+      let bodyBytes := (toJson req).render.toUTF8
+      let maxUploadBytes : Nat := 30 * 1024 * 1024
+      if bodyBytes.size >= maxUploadBytes then
+        throw s!"serialized upload payload is too large ({bodyBytes.size / (1024 * 1024)} MiB; limit is 30 MiB). Remove large assets or unused files before deploying."
+      liftIO (step s!"uploading {bundle.files.size} file(s) ({(bodyBytes.size + 1023) / 1024} KiB) to Qed Cloud ({apiBase})")
+      let up : DeployUploadResp ← cloudHttpBytesJson apiBase "POST" "/api/v1/deploy" (some creds.token) bodyBytes (some "application/json")
       liftIO <| IO.println s!"  deployment: {bold up.deploymentId} (tenant={up.tenantId}, app={up.appId})\n  dashboard:  {up.dashboardUrl}"
       if opts.noWait then return 0
       liftIO (step "streaming remote verification & rollout logs...")

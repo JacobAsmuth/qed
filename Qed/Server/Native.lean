@@ -312,7 +312,10 @@ def resolveDbMigrationConfigCore (rawDeployEnv? : Option String) (onCloudRun : B
 
 private def loadDeployEnvFlags : IO (Option String × Bool) := do
   let r ← loadNonEmptyEnv "QED_DEPLOY_ENV"
-  let onCr ← if r.isNone then (·.isSome) <$> loadNonEmptyEnv "K_SERVICE" else pure false
+  let onCr ← if r.isNone then
+      if (← loadNonEmptyEnv "K_SERVICE").isSome then pure true
+      else (·.isSome) <$> loadNonEmptyEnv "CLOUD_RUN_JOB"
+    else pure false
   return (r, onCr)
 private abbrev DbCfgKey := Db.DbEndpoint × Option Db.DbEndpoint × Option (Qed.Cloud.EnvMap Db.DbEndpoint) × Bool
 private def dbCfgKey (c : Db.DbConfig) : DbCfgKey := (c.endpoint, c.devFallback?, c.envEndpoints?, c.usesTwoRoleRls)
@@ -988,11 +991,22 @@ private def isBlockingRpcPath (methods : Array String) (pathOnly : String) (pfxB
   runFullstackCore caps "" [] (fun _ _ _ _ _ _ => pure (404, {}, "not found".toUTF8)) fm dispatchFn wsDispatchFn? httpDispatchFn? jobs authHookFn?
 private def drainWorkOnce (job : IoJob) : Nat → IO (Except ApiError Unit)
   | 0 => pure (.ok ()) | fuel + 1 => do match ← job.runWorkOnce with | .ok true => drainWorkOnce job fuel | .ok false => pure (.ok ()) | .error e => pure (.error e)
+private def parseMaxJobsArg : List String → Except String Nat
+  | [] => .ok 10000
+  | "--max-jobs" :: n :: _ => parseVal n
+  | ["--max-jobs"] => .error "missing value for --max-jobs"
+  | a :: rest => if a.startsWith "--max-jobs=" then parseVal (a.drop 11).toString else parseMaxJobsArg rest
+where
+  parseVal (n : String) : Except String Nat :=
+    match n.toNat? with | some k => if k > 0 then .ok (min k 10000) else .error "--max-jobs must be > 0" | none => .error s!"invalid --max-jobs value `{n}`"
 @[noinline] def runConcreteJobsOnly (srvName : String) (ioJobs : Array IoJob) (args : List String) : IO UInt32 := do
   if !args.contains "--once" then
     for t in ← spawnServerJobs ioJobs do discard <| IO.wait t
     return 0
-  ioJobs.foldlM (init := (0 : UInt32)) fun code j => do match ← drainWorkOnce j 10000 with | .ok () => return code | .error e => IO.eprintln s!"[{srvName}:{j.name}] error: {e.message}"; return 1
+  let maxJobs ← match parseMaxJobsArg args with
+    | .ok n => pure n
+    | .error e => IO.eprintln s!"[{srvName}] error: {e}"; return 1
+  ioJobs.foldlM (init := (0 : UInt32)) fun code j => do match ← drainWorkOnce j maxJobs with | .ok () => return code | .error e => IO.eprintln s!"[{srvName}:{j.name}] error: {e.message}"; return 1
 @[noinline, nospecialize] def runServerJobsOnly {σ : Type} (srvName : String) (primaryDb? : Option Db.DbConfig) (initState : σ) (jobs : Array (ServerJob σ)) (args : List String) (caps : NativeCapabilities := NativeCapabilities.full) : IO UInt32 := do
   let (box, srvEnv) := (← Prim.mkStateBox initState, ← mkNativeSrvEnv caps primaryDb? (args.contains "--dev"))
   runConcreteJobsOnly srvName (jobs.map (·.toIoJob (mkPlainSrvInst srvEnv) (withStateBox box))) args

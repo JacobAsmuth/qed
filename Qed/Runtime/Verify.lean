@@ -72,7 +72,7 @@ def viewCoreUnfolds : Array Name := #[
   ``View.render, ``View.renderEach, ``View.showIf, ``View.ofHtml, ``VAttr.eval, ``V.el, ``V.text, ``V.dyn,
   ``V.ifElse, ``V.static, ``V.dynNode, ``V.memo, ``V.render_forEach, ``View.isDyn]
 private def viewFrameworkUnfolds (env : Environment) : Array Name :=
-  #[``Html.valid, ``Html.validIn, ``Html.validListIn, ``Attr.validKeyValue, ``View.renderSig, ``View.renderSigList,
+  #[``Html.valid, ``Html.validIn, ``Html.validListIn, ``Attr.validKeyValue, ``Attr.opt, ``View.renderSig, ``View.renderSigList,
     ``View.hasOpaque, ``View.hasOpaqueList, ``View.collectDyn, ``View.collectDynList, ``dynValGets, ``SoundMemo.ofLawful] ++ viewCoreUnfolds ++ viewEquivHelperNames env
 
 private def qedUnfoldHelpers (maxIters : Nat) (allowView : Bool) (extraLemmas : Array (TSyntax `Lean.Parser.Tactic.simpLemma) := #[])
@@ -246,6 +246,8 @@ private def proveAttrIsLocalCellFalse (msgTy a : Expr) : Nat → Option Expr
   | fuel + 1 =>
       let a := stripLetE stripLetFuel a
       if (classifyAttr a).isNonCell then some rflBoolFalse
+      else if a.isAppOfArity ``Attr.opt 3 then
+        let args := a.getAppArgs; some (mkApp3 (mkConst ``Attr.opt_isLocalCell) args[0]! args[1]! args[2]!)
       else
         let args := a.getAppArgs
         let branch? := if a.isAppOfArity ``ite 5 then some (``Qed.Attr.isLocalCell_ite_eq_false, `_qed_h, `_qed_h, args[3]!, args[4]!)

@@ -311,36 +311,50 @@ component UiBadgeOnly:
     <div><Ui.Badge tone={.success}>Ready</Ui.Badge></div>
 
 component UiPrimitivesShowcase:
-  state slug        : String   = "qed-ui"
-  state search      : String   = ""
-  state bio         : String   = "Verified UI"
-  state strictOn    : Bool     = false
-  state autoCss     : Bool     = true
-  state loading     : Bool     = false
-  state showErr     : Bool     = false
-  state items       : String[] = ["Lean 4"]
-  state clicks      : Nat      = 0
+  state slug            : String   = "qed-ui"
+  state search          : String   = ""
+  state pw              : String   = ""
+  state bio             : String   = "Verified UI"
+  state strictOn        : Bool     = false
+  state requireVerified : Bool     = false
+  state autoCss         : Bool     = true
+  state accessLogs      : Bool     = false
+  state loading         : Bool     = false
+  state showErr         : Bool     = false
+  state items           : String[] = ["Lean 4"]
+  state clicks          : Nat      = 0
 
   action save:
     clicks += 1
   action clearItems:
     items = []
+  action setSearch(q : String):
+    search = q
+  action setPw(v : String):
+    pw = v
+  action setRequireVerified(v : Bool):
+    requireVerified = v
+  action toggleAccessLogs:
+    accessLogs = not accessLogs
 
   view:
     <main {Ui.Theme}>
       <h1>Primitives Showcase</h1>
       <Ui.Card title="Settings" subtitle="Verified controls"
-        headerAction={<Ui.Badge tone={.success}>Healthy</Ui.Badge>}
-        footer={<Ui.Button variant={.primary} size={.sm} loading={loading} onClick={.save}>Save</Ui.Button>}>
+        headerAction={<Ui.Badge tone={.success} title="Protected production branch">Healthy</Ui.Badge>}
+        footer={<Ui.Button variant={.primary} size={.sm} loading={loading} title="Save settings" onClick={.save}>Save</Ui.Button>}>
         <Ui.Input label="Slug" placeholder="my-app" hint="Lowercase only" error={"Invalid slug" if showErr else ""} bind:value={slug}/>
-        <Ui.Input ariaLabel="Filter items" placeholder="Search..." bind:value={search}/>
+        <Ui.Input inline={true} size={.sm} ariaLabel="Filter items" placeholder="Search..." value={search} onInput={.setSearch}/>
+        <Ui.Input label="New password" inputType="password" id="new-pw" name="password" autocomplete="new-password" value={pw} onInput={.setPw}/>
         <Ui.Textarea label="Summary" rows={3} bind:value={bio}/>
         <Ui.Switch label="Strict tokens" hint="Reject raw hex" bind:checked={strictOn}/>
+        <Ui.Switch label="Require verified" title="Enforce verified email" checked={requireVerified} onChange={.setRequireVerified}/>
         <Ui.Checkbox label="Extract CSS" bind:checked={autoCss}/>
+        <Ui.Checkbox label="Access logs" id="access-logs" name="access_logs" checked={accessLogs} onChange={_ => .toggleAccessLogs}/>
       </Ui.Card>
       <Ui.Card title="Links & Feedback">
         <Ui.LinkButton href={UiDemoRoute.detail(1)} variant={.secondary}>Book 1</Ui.LinkButton>
-        <Ui.LinkButton href={url("https://lean-lang.org")} variant={.ghost} external={true}>Lean Docs</Ui.LinkButton>
+        <Ui.LinkButton href={url("https://lean-lang.org")} variant={.ghost} external={true} title="Open Lean docs">Lean Docs</Ui.LinkButton>
         <Ui.Button variant={.danger} size={.lg} disabled={true} onClick={.clearItems}>Delete</Ui.Button>
         <Ui.Alert tone={.danger if showErr else .info} title="Status">All invariants checked.</Ui.Alert>
         <Ui.Spinner size={.sm} label="Syncing"/>

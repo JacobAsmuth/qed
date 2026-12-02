@@ -220,8 +220,9 @@ Qed.Ui.Theme: textOnBg textOnSurface textOnSubtle mutedOnBg mutedOnSurface muted
   ctrlBorderOnSurface ctrlBorderOnBg focusOnBg focusOnSurface darkComplete_ok
 Qed.Date: weekday_lt_seven
 Qed.Timestamp: toDateTimeParts_bounds
+Qed.Attr: opt_map opt_isLocalCell opt_nonUrl
 Qed: toString_field fromUTF8?_toUTF8 isSafeUrl_eq_fast isSafeRenderedKey_eq_fast isSafeAttrName_eq_fast
-  isUrlAttrName_eq_fast parse_eq_parseFast
+  isUrlAttrName_eq_fast parse_eq_parseFast attrValue_opt_ne attrValue_opt_eq attrsValidAriaRoles_opt_ne collectIdOpt_eq
 DbChecks.EncVaultDb.entries: rowInvBool_sound
 DbChecks.EncVaultApi: save_ensures edit_ensures get_ensures
 DbChecks: encodeBase64Bounds base64BoundsRoundtrip decodeBase64Bounds_example_roundtrip
@@ -258,6 +259,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 604 do
-    throwError "expected 604 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 611 do
+    throwError "expected 611 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

@@ -1143,9 +1143,46 @@ private theorem attrsValidAriaRoles_cons (a : Attr msg) (r : List (Attr msg)) :
     · rw [List.filterMap_cons, hc, attrsValidAriaRoles_cons, attrsValidAriaRoles_cons, hkv, ih]
 private theorem attrsValidAriaRoles_of_onlySignalBind {msg : Type} : ∀ as : List (Attr msg), onlySignalBind as = true → attrsValidAriaRoles as = true := onlySignalBind_elim (fun _ => rfl) (fun _ _ _ ih => ih)
 
+/-- Emit `Attr.attr k v` when `v` is non-empty, or `Attr.empty` when `v == ""`. -/
+def Attr.opt {msg : Type} (k v : String) : Attr msg :=
+  if v == "" then .empty else .attr k v
+
+@[simp] theorem Attr.opt_map {α β : Type} (f : α → β) (k v : String) :
+    (Attr.opt k v : Attr α).map f = Attr.opt k v := by unfold Attr.opt; split <;> rfl
+@[simp] theorem Attr.opt_isLocalCell {msg : Type} (k v : String) :
+    (Attr.opt k v : Attr msg).isLocalCell = false := by unfold Attr.opt; split <;> rfl
+theorem Attr.opt_nonUrl {msg : Type} (k v : String) (h : isSafeAttrName k = true ∧ isUrlAttrName k = false) :
+    (Attr.opt k v : Attr msg).valid = true := by
+  unfold Attr.opt; split
+  · rfl
+  · simp only [Attr.valid, Attr.validKeyValue, h.1, h.2, Bool.not_false, Bool.true_or, Bool.and_self]
+@[simp] theorem attrValue_opt_ne {msg : Type} (key k v : String) (r : List (Attr msg)) (h : (k == key) = false) :
+    attrValue key (Attr.opt k v :: r) = attrValue key r := by
+  unfold Attr.opt; split
+  · rfl
+  · simp only [attrValue, h, Bool.false_eq_true, ↓reduceIte]
+@[simp] theorem attrValue_opt_eq {msg : Type} (k v : String) (r : List (Attr msg)) :
+    attrValue k (Attr.opt k v :: r) = if v == "" then attrValue k r else some v := by
+  unfold Attr.opt; cases h : (v == "")
+  · simp only [Bool.false_eq_true, ↓reduceIte, attrValue, beq_self_eq_true]
+  · simp only [↓reduceIte]; rfl
+@[simp] theorem attrsValidAriaRoles_opt_ne {msg : Type} (k v : String) (r : List (Attr msg)) (h : (k == "role") = false) :
+    attrsValidAriaRoles (Attr.opt k v :: r) = attrsValidAriaRoles r := by
+  unfold Attr.opt; split
+  · rfl
+  · simp only [attrsValidAriaRoles, bne, h, Bool.not_false, Bool.true_or, Bool.true_and]
+
 def isFormControlTag (tag : String) : Bool := tag == "input" || tag == "select" || tag == "textarea"
 def headingLevel? : String → Option Nat | "h1" => some 1 | "h2" => some 2 | "h3" => some 3 | "h4" => some 4 | "h5" => some 5 | "h6" => some 6 | _ => none
 def listNoDups : List String → Bool | [] => true | x :: xs => !xs.contains x && listNoDups xs
+@[simp] theorem listNoDups_nil : listNoDups [] = true := rfl
+@[simp] theorem listNoDups_singleton (x : String) : listNoDups [x] = true := rfl
+@[simp] theorem listNoDups_ite (p : Prop) [Decidable p] (a b : List String) :
+    listNoDups (if p then a else b) = if p then listNoDups a else listNoDups b := by split <;> rfl
+@[simp] theorem collectIdOpt_eq (v : String) (r : List String) :
+    (match (if v = "" then none else some v) with | some x => if x = "" then r else x :: r | none => r) =
+    if v = "" then r else v :: r := by
+  by_cases h : v = "" <;> simp only [h, ↓reduceIte]
 def headingLevelsOrderedFrom (prev : Nat) : List Nat → Bool | [] => true | lvl :: rest => (prev == 0 || lvl ≤ prev + 1) && headingLevelsOrderedFrom lvl rest
 
 /-! ### Unified `Html.fold` Paramorphism & Accessibility Predicates -/

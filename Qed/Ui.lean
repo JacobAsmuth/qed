@@ -439,12 +439,14 @@ component Button:
   prop disabled  : Bool          = false
   prop loading   : Bool          = false
   prop ariaLabel : String        = ""
+  prop title     : String        = ""
   event onClick
   view:
     <button type="button"
       disabled={disabled or loading}
       aria-busy={"true" if loading else "false"}
-      {attr("aria-label", ariaLabel) if ariaLabel != ""}
+      {Attr.opt("aria-label", ariaLabel)}
+      {Attr.opt("title", title)}
       {btnVariantStyle(variant)} {btnSizeStyle(size)}
       onClick={onClick}>
       {if loading: <span aria-hidden="true" {spinBase} {spinSm}/>}
@@ -457,11 +459,13 @@ component LinkButton:
   prop size      : Size          = .md
   prop external  : Bool          = false
   prop ariaLabel : String        = ""
+  prop title     : String        = ""
   view:
     <a href={href}
       {attr("target", "_blank") if external}
       {attr("rel", "noopener noreferrer") if external}
-      {attr("aria-label", ariaLabel) if ariaLabel != ""}
+      {Attr.opt("aria-label", ariaLabel)}
+      {Attr.opt("title", title)}
       {btnVariantStyle(variant)} {btnSizeStyle(size)}>
       {children}
     </a>
@@ -518,9 +522,10 @@ def badgeToneStyle : Tone → Style
   | .danger  => badgeDanger
 
 component Badge:
-  prop tone : Tone = .neutral
+  prop tone  : Tone   = .neutral
+  prop title : String = ""
   view:
-    <span {badgeToneStyle(tone)}>{children}</span>
+    <span {Attr.opt("title", title)} {badgeToneStyle(tone)}>{children}</span>
 
 style alertBase:
   display: flex
@@ -742,6 +747,22 @@ style fieldWrapStyle:
   flex-direction: column
   gap: Theme.spaceXs
 
+style fieldInlineWrapStyle:
+  display: inline-flex
+  align-items: center
+  gap: Theme.spaceSm
+
+style fieldInlineColStyle:
+  display: inline-flex
+  flex-direction: column
+  gap: Theme.spaceXs
+
+def fieldWrapColStyle (inline : Bool) : Style :=
+  if inline then fieldInlineColStyle else fieldWrapStyle
+
+def fieldLabelWrapStyle (inline : Bool) : Style :=
+  if inline then fieldInlineWrapStyle else fieldWrapStyle
+
 style fieldLabelStyle:
   font-size: 0.8125rem
   font-weight: 500
@@ -780,6 +801,37 @@ style controlInvalidStyle extends controlBaseStyle:
 def controlStyle (err : String) : Style :=
   if err == "" then controlBaseStyle else controlInvalidStyle
 
+style controlFullStyle:
+  width: 100%
+
+style controlInlineStyle:
+  width: auto
+  min-width: 0
+
+def controlWidthStyle (inline : Bool) : Style :=
+  if inline then controlInlineStyle else controlFullStyle
+
+style controlSmStyle:
+  min-height: 2rem
+  padding: 0.25rem 0.55rem
+  font-size: 0.75rem
+  @media (pointer: coarse):
+    min-height: 2.75rem
+    font-size: 1rem
+
+style controlMdStyle:
+  min-height: Theme.ctrlHeight
+
+style controlLgStyle:
+  min-height: 2.75rem
+  padding: 0.55rem 0.85rem
+  font-size: 0.9375rem
+
+def controlSizeStyle : Size → Style
+  | .sm => controlSmStyle
+  | .md => controlMdStyle
+  | .lg => controlLgStyle
+
 style textareaExtraStyle:
   min-height: 5.5rem
   resize: vertical
@@ -803,49 +855,69 @@ def fieldFeedback {msg : Type} (error hint : String) : Html msg :=
     if hint == "" then .text "" else el "span" [fieldHintStyle] [.text hint]
   else el "span" [ariaRole "alert", fieldErrorStyle] [.text ("! " ++ error)]
 
-def wrapField {msg : Type} (label ariaLabel error hint : String) (mkCtrl : Attr msg → Html msg) : Html msg :=
-  let feedback := fieldFeedback error hint
-  if label == "" then
-    el "div" [fieldWrapStyle] [mkCtrl (if ariaLabel == "" then .empty else attr "aria-label" ariaLabel), feedback]
+def wrapField {msg : Type} (label ariaLabel error hint : String) (inline : Bool := false)
+    (mkCtrl : Attr msg → Html msg) : Html msg :=
+  if error == "" then
+    if hint == "" then
+      if label == "" then mkCtrl (Attr.opt "aria-label" ariaLabel)
+      else el "label" [fieldLabelWrapStyle inline] [el "span" [fieldLabelStyle] [.text label], mkCtrl .empty]
+    else
+      let hintEl := el "span" [fieldHintStyle] [.text hint]
+      if label == "" then el "div" [fieldWrapColStyle inline] [mkCtrl (Attr.opt "aria-label" ariaLabel), hintEl]
+      else el "label" [fieldWrapStyle] [el "span" [fieldLabelStyle] [.text label], mkCtrl .empty, hintEl]
   else
-    el "label" [fieldWrapStyle] [el "span" [fieldLabelStyle] [.text label], mkCtrl .empty, feedback]
+    let errEl := el "span" [ariaRole "alert", fieldErrorStyle] [.text ("! " ++ error)]
+    if label == "" then el "div" [fieldWrapColStyle inline] [mkCtrl (Attr.opt "aria-label" ariaLabel), errEl]
+    else el "label" [fieldWrapStyle] [el "span" [fieldLabelStyle] [.text label], mkCtrl .empty, errEl]
 
 component Input:
-  prop label       : String = ""
-  prop ariaLabel   : String = ""
-  prop inputType   : String = "text"
-  prop placeholder : String = ""
-  prop error       : String = ""
-  prop hint        : String = ""
-  prop disabled    : Bool   = false
-  prop required    : Bool   = false
-  bind value       : String
+  prop label        : String = ""
+  prop ariaLabel    : String = ""
+  prop inputType    : String = "text"
+  prop placeholder  : String = ""
+  prop id           : String = ""
+  prop name         : String = ""
+  prop autocomplete : String = ""
+  prop size         : Size   = .md
+  prop inline       : Bool   = false
+  prop error        : String = ""
+  prop hint         : String = ""
+  prop disabled     : Bool   = false
+  prop required     : Bool   = false
+  prop value        : String
+  event onInput(value : String)
   view:
-    wrapField(label, ariaLabel, error, hint, (a) =>
+    wrapField(label, ariaLabel, error, hint, inline, (a) =>
       <input type={inputType} placeholder={placeholder}
-        disabled={disabled} required={required} {a}
+        disabled={disabled} required={required}
+        {Attr.opt("id", id)} {Attr.opt("name", name)} {Attr.opt("autocomplete", autocomplete)} {a}
         aria-invalid={"false" if error == "" else "true"}
-        {controlStyle(error)}
-        bind={value}/>)
+        {controlStyle(error)} {controlSizeStyle(size)} {controlWidthStyle(inline)}
+        value={value} onInput={onInput}/>)
   invariant accessible: a11yValid holds_in view
 
 component Textarea:
-  prop label       : String = ""
-  prop ariaLabel   : String = ""
-  prop placeholder : String = ""
-  prop error       : String = ""
-  prop hint        : String = ""
-  prop rows        : Nat    = 4
-  prop disabled    : Bool   = false
-  prop required    : Bool   = false
-  bind value       : String
+  prop label        : String = ""
+  prop ariaLabel    : String = ""
+  prop placeholder  : String = ""
+  prop id           : String = ""
+  prop name         : String = ""
+  prop autocomplete : String = ""
+  prop error        : String = ""
+  prop hint         : String = ""
+  prop rows         : Nat    = 4
+  prop disabled     : Bool   = false
+  prop required     : Bool   = false
+  prop value        : String
+  event onInput(value : String)
   view:
-    wrapField(label, ariaLabel, error, hint, (a) =>
+    wrapField(label, ariaLabel, error, hint, false, (a) =>
       <textarea rows={toString(rows)} placeholder={placeholder}
-        disabled={disabled} required={required} {a}
+        disabled={disabled} required={required}
+        {Attr.opt("id", id)} {Attr.opt("name", name)} {Attr.opt("autocomplete", autocomplete)} {a}
         aria-invalid={"false" if error == "" else "true"}
         {controlStyle(error)} {textareaExtraStyle}
-        bind={value}></textarea>)
+        value={value} onInput={onInput}></textarea>)
   invariant accessible: a11yValid holds_in view
 
 style checkRowStyle:
@@ -878,11 +950,17 @@ style checkTextStyle:
 component Checkbox:
   prop label    : String
   prop hint     : String = ""
+  prop id       : String = ""
+  prop name     : String = ""
+  prop title    : String = ""
   prop disabled : Bool   = false
-  bind checked  : Bool
+  prop checked  : Bool
+  event onChange(checked : Bool)
   view:
-    <label {checkRowStyle}>
-      <input type="checkbox" disabled={disabled} {checkBoxStyle} bind={checked}/>
+    <label {checkRowStyle} {Attr.opt("title", title)}>
+      <input type="checkbox" disabled={disabled}
+        {Attr.opt("id", id)} {Attr.opt("name", name)}
+        {checkBoxStyle} checked={checked} onCheck={onChange}/>
       <span {checkTextStyle}>
         <span>{label}</span>
         {if hint != "": <span {fieldHintStyle}>{hint}</span>}
@@ -959,10 +1037,12 @@ def switchThumbStyle (checked : Bool) : Style :=
 component Switch:
   prop label    : String
   prop hint     : String = ""
+  prop title    : String = ""
   prop disabled : Bool   = false
-  bind checked  : Bool
+  prop checked  : Bool
+  event onChange(checked : Bool)
   view:
-    <div {switchRowStyle}>
+    <div {switchRowStyle} {Attr.opt("title", title)}>
       <div {checkTextStyle}>
         <span {switchLabelStyle}>{label}</span>
         {if hint != "": <span {fieldHintStyle}>{hint}</span>}
@@ -971,7 +1051,7 @@ component Switch:
         aria-checked={"true" if checked else "false"}
         disabled={disabled}
         {switchTrackStyle(checked)}
-        onClick={checked = not checked}>
+        onClick={onChange(not checked)}>
         <span aria-hidden="true" {switchThumbStyle(checked)}/>
       </button>
     </div>

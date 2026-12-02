@@ -432,12 +432,12 @@ private def isSomePlaceholder (stx : Syntax) : Bool :=
   u.getKind == ``qedCall && (u.getArg 0).getKind == ``qedIdent && ((u.getArg 0).getArg 0).getId.eraseMacroScopes == `some &&
   (u.getArg 2).getSepArgs.size == 1 && (u.getArg 2).getSepArgs[0]!.getKind == ``qedCallArgPos && isPlaceholder (u.getArg 2).getSepArgs[0]![0]
 
-@[noinline] def partitionBindPropsPure (props : Array (Syntax × String × Term)) (evSigs : Array CompEventSig) (bindAsEvent : Bool) :
-    PureQuotM (Array (Ident × Term) × Array OutArm) :=
+@[noinline] def partitionBindPropsPure (props : Array (Syntax × String × Term)) (evSigs : Array CompEventSig) (bindAsEvent : Bool)
+    (info? : Option ComponentInfo := none) : PureQuotM (Array (Ident × Term) × Array OutArm) :=
   Lang.foldlPQ props (#[], #[]) fun (dataPairs, evArms) (ref, nm, v) => do
     match ← classifyCompPropPure evSigs nm v with
     | .bindProp bNm v1 v2 =>
-        let setNm := bindSetName bNm; let dp := dataPairs.push (mkIdentFrom ref bNm, v1)
+        let setNm := resolveBindSetterName info? bNm; let dp := dataPairs.push (mkIdentFrom ref bNm, v1)
         return if bindAsEvent then (dp, evArms.push (.mk setNm 1 v2)) else (dp.push (mkIdentFrom ref setNm, v2), evArms)
     | .eventProp arm  => return (dataPairs, evArms.push arm)
     | .dataProp pNm v => return (dataPairs.push (mkIdentFrom ref pNm, v), evArms)
@@ -459,7 +459,7 @@ private def isSomePlaceholder (stx : Syntax) : Bool :=
       else pure (if cInfo.events.any (·.name.toString == aname) then kept else kept.push a)
     return (nps.push (nameRef, aname, vT), kept', key?)
   let (allData, outArms, hoistVal) ← Lang.runPQ do
-    let (ad, oa) ← partitionBindPropsPure namedProps cInfo.events true
+    let (ad, oa) ← partitionBindPropsPure namedProps cInfo.events true (some cInfo)
     return (ad, oa, ← `(($(← wrapMsgArityPure ctx.wrapMsg? 1 ⟨ctx.spec.msgCtor subName⟩), $subFieldId)))
   ctx.accum.modify fun a => { a with hoisted := a.hoisted.push (.mk subFieldId subName cInfo (allData.filter fun (id, _) => cInfo.propNames.contains id.getId) outArms keyExpr? ctx.guards) }
   return some (rebuildJsxEl stx (keptAttrs.push (mkJsxAttrExpr "_hoist" hoistVal)) kids?)

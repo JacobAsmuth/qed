@@ -4,10 +4,23 @@ import Qed.Runtime.Verify
 namespace Qed
 open Lean Elab Tactic Qed.Verify.Core
 
-@[noinline] private def runUnfoldViewHelpers : TacticM Unit :=
-  qedUnfoldHelperLoop 6 fun env n =>
+private def pureA11yPredNames : Array Name := #[
+  ``Qed.a11yValid, ``Qed.Html.a11yValid, ``Qed.imgsHaveAlt, ``Qed.Html.imgsHaveAlt,
+  ``Qed.buttonsAccessible, ``Qed.Html.buttonsAccessible, ``Qed.validAriaRoles, ``Qed.Html.validAriaRoles,
+  ``Qed.labelsAssociated, ``Qed.Html.labelsAssociated, ``Qed.noDuplicateIds, ``Qed.Html.noDuplicateIds,
+  ``Qed.headingsOrdered, ``Qed.Html.headingsOrdered, ``Qed.htmlHasLang, ``Qed.Html.htmlHasLang]
+
+private def isPureA11yGoal (g : MVarId) : MetaM Bool := g.withContext do
+  let some (_, lhs, _) := (← instantiateMVars (← g.getType)).eq? | return false
+  return lhs.getAppFn.constName?.any pureA11yPredNames.contains
+
+@[noinline] private def runUnfoldViewHelpers (skipStyle : Bool := false) : TacticM Unit :=
+  qedUnfoldHelperLoop 6 fun env n => do
     if !qedIsHelper env n || (n.getString! == "view" && env.contains (n.getPrefix ++ `keyOf)) then return false
-    else return (← getProjectionFnInfo? n).isNone
+    if skipStyle then
+      if let some ci := env.find? n then
+        if ci.type.getForallBody.getAppFn.constName? == some ``Qed.Style then return false
+    return (← getProjectionFnInfo? n).isNone
 
 @[noinline] private def generalizeAndCases (g : MVarId) (e : Expr) : MetaM (Option (List MVarId)) :=
   tryRestoreM none Option.isSome <| g.withContext do
@@ -87,9 +100,11 @@ private def a11yReduceNames : Array Name := #[
   ``Qed.attrValue, ``Qed.hasAttr, ``Qed.hasNonBlankAttr]
 
 private def a11yLeafNames : Array Name := #[
-  ``Qed.isNonBlank, ``Qed.isValidAriaRole, ``Qed.headingLevel?, ``Qed.headingLevelsOrderedFrom, ``Qed.listNoDups]
+  ``Qed.isNonBlank, ``Qed.isValidAriaRole, ``Qed.headingLevel?, ``Qed.headingLevelsOrderedFrom, ``Qed.listNoDups,
+  ``Qed.listNoDups_nil, ``Qed.listNoDups_singleton, ``Qed.listNoDups_ite, ``Qed.collectIdOpt_eq, ``ite_self]
 
-private def styleLeafCoreNames : Array Name := #[``Qed.everyElement, ``Qed.everyElementL, ``Qed.attrClasses, ``Qed.attrRole, ``Qed.hasOneClass]
+private def styleLeafCoreNames : Array Name := #[``Qed.everyElement, ``Qed.everyElementL, ``Qed.attrClasses, ``Qed.attrRole, ``Qed.hasOneClass,
+  ``Qed.Attr.opt_map, ``Qed.attrValue_opt_ne, ``Qed.attrValue_opt_eq, ``Qed.attrsValidAriaRoles_opt_ne]
 private def styleReduceCoreNames : Array Name := #[
   ``Qed.roleHasOneOf, ``Qed.tagHasOneOf, ``Qed.roleHas, ``Qed.roleHasOnly, ``Qed.roleLacks, ``Qed.tagLacks, ``Qed.roleHasAll, ``Qed.tagHas,
   ``Qed.noConflictingStyles, ``Qed.hasRole, ``Qed.hasTag, ``Qed.both, ``Qed.either, ``Qed.exactlyOne, ``Qed.allRolesOff, ``Qed.exactlyOneOf,
@@ -125,10 +140,10 @@ private def isUnprovableFalseGoal (g : MVarId) : MetaM Bool := g.withContext do
 
 @[noinline] private def reduceOneStyleGoal (g1 : MVarId) : TacticM Unit := do
   if (← g1.withContext (instantiateMVars (← g1.getType))).isFalse then return
-  runUnfoldViewHelpers
+  runUnfoldViewHelpers (← isPureA11yGoal g1)
   if let [g] ← getGoals then
     if ← tryReflGoal g then setGoals []; return
-    if ← tryRestoreM false id (closeAllGoals tryReflGoal (← splitTargetsRec 32 [g])) then setGoals []; return
+    if ← tryRestoreM false id (do closeAllGoals tryReflGoal (← splitTargetsRec 32 [g])) then setGoals []; return
   if let g :: rest ← getGoals then
     try
       let env ← getEnv; let used ← collectGoalConsts g false

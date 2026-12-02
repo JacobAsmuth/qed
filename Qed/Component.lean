@@ -419,7 +419,7 @@ private def mkPropsRecPure (pairs : Array (Ident × Term)) (ty : Term) : PureQuo
   let callT ← runPureQuot do
     let core ← match hPair? with
       | none =>
-          let (pairs0, _) ← partitionBindPropsPure props #[] false
+          let (pairs0, _) ← partitionBindPropsPure props #[] false (some info)
           let pairs := if hasKids then pairs0.push (mkIdentFrom stx `children, kidsT) else pairs0
           if info.hasProps then `($(cId `view) $(← mkPropsRecPure pairs (← `($(cId `Props) _)))) else `($(cId `view))
       | some hPair =>
@@ -437,7 +437,7 @@ private def mkPropsRecPure (pairs : Array (Ident × Term)) (ty : Term) : PureQuo
 @[noinline] private def elabStatefulCompTag (stx : Syntax) (expectedType? : Option Expr) (info? : Option ComponentInfo)
     (baseName : Name) (cId : Name → Term) (tag pPath : String) (posNum : Nat)
     (props : Array (Syntax × String × Term)) (key? state? initial? onMsg? : Option Term) : TermElabM Expr := do
-  let (dataPairs, evArms) ← runPureQuot (partitionBindPropsPure props (info?.map (·.events) |>.getD #[]) true)
+  let (dataPairs, evArms) ← runPureQuot (partitionBindPropsPure props (info?.map (·.events) |>.getD #[]) true info?)
   if let some st := state? then
     if initial?.isSome then throwErrorAt stx s!"<{tag}>: `initial` seeds local state and cannot be combined with parent-owned `state=\{...}`"
     if !evArms.isEmpty then

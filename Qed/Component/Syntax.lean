@@ -137,6 +137,20 @@ abbrev BinderStx   := TSyntax `Lean.Parser.Term.bracketedBinder
 structure OutArm where mk :: (ctor : Name) (arity : Nat) (handler : Term)
 
 def bindSetName (f : Name) : Name := Name.mkSimple s!"set_{f}"
+def resolveBindSetterName (info? : Option ComponentInfo) (bNm : Name) : Name :=
+  match info? with
+  | some info =>
+      if info.bindNames.contains bNm then bindSetName bNm
+      else
+        let ev1 := info.events.filter (·.arity == 1)
+        let preferred := match bNm.toString with
+          | "value"   => [`onInput, `onChange]
+          | "checked" => [`onChange, `onCheck]
+          | _         => [`onChange, `onInput]
+        match preferred.find? (fun cand => ev1.any (·.name == cand)) with
+        | some ev => ev
+        | none => if ev1.size == 1 then ev1[0]!.name else bindSetName bNm
+  | none => bindSetName bNm
 def setStxArg (n : Syntax) (i : Nat) (v : Syntax) : Syntax := Syntax.node n.getHeadInfo n.getKind (n.getArgs.set! i v)
 def isPlaceholder (stx : Syntax) : Bool := let u := unwrapParens1 stx; u.getKind == ``qedPlaceholder || (u.reprint.getD "").trimmed == "_"
 def atomStr : Syntax → String := Qed.Jsx.tokenVal

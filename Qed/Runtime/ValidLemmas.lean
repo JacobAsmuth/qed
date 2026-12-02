@@ -215,7 +215,7 @@ def qedAttrWrapperMap : Std.HashMap Name (Name × String × Name) :=
      |> add ``flag_safe safeAttrMap #[(``Qed.disabled, "disabled"), (``Qed.required, "required"), (``Qed.checked, "checked"), (``Qed.readOnly, "readonly")]
 
 private def fastAttrCtorMap : Std.HashMap Name (Nat × Nat × Bool × Name) :=
-  #[(``Attr.attr, (3, 1, true, ``attr_nonUrl)), (``Attr.signalAttr, (4, 2, true, ``signalAttr_nonUrl)),
+  #[(``Attr.attr, (3, 1, true, ``attr_nonUrl)), (``Attr.opt, (3, 1, true, ``Attr.opt_nonUrl)), (``Attr.signalAttr, (4, 2, true, ``signalAttr_nonUrl)),
     (``Attr.flag, (3, 1, false, ``flag_safe)), (``Attr.on, (3, 1, false, ``on_safe)),
     (``Attr.signalOn, (4, 2, false, ``signalOn_safe)), (``Attr.onValue, (3, 1, false, ``onValue_safe))].foldl (fun m (k, v) => m.insert k v) {}
 

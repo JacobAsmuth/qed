@@ -124,7 +124,8 @@ private def a11yForEachLiftPairs : List (Name × Name × Name) := [
   (``Qed.Html.labelsAssociatedList_mapList, ``Qed.Html.labelsAssociated_map, ``Qed.Html.labelsAssociated_canonical),
   (``Qed.Html.htmlHasLangList_mapList, ``Qed.Html.htmlHasLang_map, ``Qed.Html.htmlHasLang_canonical)]
 private def mapSimpNames : Array Name := #[``Qed.attrRole_map, ``Qed.attrClasses_map, ``Qed.hasOneClass]
-private def attrSimpNames : Array Name := #[``Qed.attrRole, ``Qed.attrValue, ``Qed.attrClasses, ``Qed.hasOneClass, ``beq_self_eq_true, ``eq_self] ++ boolConstSimpNames
+private def attrSimpNames : Array Name := #[``Qed.attrRole, ``Qed.attrValue, ``Qed.attrClasses, ``Qed.hasOneClass,
+  ``Qed.Attr.opt_map, ``Qed.attrValue_opt_ne, ``Qed.attrValue_opt_eq, ``beq_self_eq_true, ``eq_self] ++ boolConstSimpNames
 
 @[noinline] private def applyWithMVars (g : MVarId) (tgt : Expr) (c : Name) (vals : List (Nat × Expr)) (subIdx? : Option Nat := none) : MetaM (Option (Option MVarId)) :=
   tryRestoreM none Option.isSome do

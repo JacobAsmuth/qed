@@ -138,24 +138,37 @@ open CssChecks SyntaxChecks
       !okHtml.contains "role=\"alert\""),
     ("[css] Qed.Ui Phase 1 primitives render, a11yValid, & per-component CSS tree-shaking",
       let badgeOnlyCss := renderStyleSheet UiBadgeOnly.app.styles
+      let badgeOnlyHtml := Html.render (UiBadgeOnly.view UiBadgeOnly.init)
       let primCss := renderStyleSheet UiPrimitivesShowcase.app.styles
       let v0 := UiPrimitivesShowcase.view UiPrimitivesShowcase.init
       let s1 : UiPrimitivesShowcase.State := { UiPrimitivesShowcase.init with strictOn := true, loading := true, showErr := true, items := #[] }
+      let sEv1 := UiPrimitivesShowcase.update UiPrimitivesShowcase.init (.setSearch "prod")
+      let sEv2 := UiPrimitivesShowcase.update sEv1 (.setPw "s3cr3t")
+      let sEv3 := UiPrimitivesShowcase.update sEv2 (.setRequireVerified true)
+      let sEv4 := UiPrimitivesShowcase.update sEv3 .toggleAccessLogs
       let v1 := UiPrimitivesShowcase.view s1
       let h0 := Html.render v0
       let h1 := Html.render v1
-      -- Per-component CSS tree-shaking on UiBadgeOnly
+      -- Per-component CSS tree-shaking on UiBadgeOnly (and no empty title attribute)
       hasAll badgeOnlyCss [":root {", Ui.badgeSuccess.className] &&
+      !badgeOnlyHtml.contains "title=" &&
       [Ui.switchTrackOn.className, Ui.cardStyle.className, Ui.emptyStateStyle.className, "@keyframes qedSpin"].all (!badgeOnlyCss.contains ·) &&
       -- Full auto-discovery on UiPrimitivesShowcase
       hasAll primCss [":root {", "@keyframes qedSpin", Ui.btnPrimary.className, Ui.btnDanger.className, Ui.badgeSuccess.className,
         Ui.alertInfo.className, Ui.alertDanger.className, Ui.cardStyle.className, Ui.emptyStateStyle.className,
-        Ui.controlBaseStyle.className, Ui.controlInvalidStyle.className, Ui.switchTrackOff.className, Ui.switchTrackOn.className] &&
-      -- Rendered HTML & a11yValid across both states
+        Ui.controlBaseStyle.className, Ui.controlInvalidStyle.className, Ui.controlInlineStyle.className, Ui.controlSmStyle.className,
+        Ui.switchTrackOff.className, Ui.switchTrackOn.className] &&
+      -- Controlled onInput/onChange actions update state cleanly
+      sEv4.search == "prod" && sEv4.pw == "s3cr3t" && sEv4.requireVerified && sEv4.accessLogs &&
+      -- Rendered HTML & a11yValid across both states (tooltips, id/name/autocomplete, bare inline input)
       Html.a11yValid v0 && Html.a11yValid v1 &&
       hasAll h0 ["href=\"/books/1\"", "href=\"https://lean-lang.org\"", "target=\"_blank\"", "rel=\"noopener noreferrer\"",
+        "title=\"Protected production branch\"", "title=\"Save settings\"", "title=\"Open Lean docs\"", "title=\"Enforce verified email\"",
+        "type=\"password\"", "id=\"new-pw\"", "name=\"password\"", "autocomplete=\"new-password\"",
+        "id=\"access-logs\"", "name=\"access_logs\"", Ui.controlInlineStyle.className, Ui.controlSmStyle.className,
         "role=\"switch\"", "aria-checked=\"false\"", "role=\"status\"", "aria-busy=\"false\"", "aria-label=\"Filter items\"",
         "aria-label=\"Syncing\"", Ui.cardFooterStyle.className] &&
+      !h0.contains s!"<div class=\"{Ui.fieldWrapStyle.className}\"><input type=\"text\" placeholder=\"Search...\"" &&
       hasAll h1 ["aria-checked=\"true\"", "aria-busy=\"true\"", "aria-invalid=\"true\"", "role=\"alert\"",
         "! Invalid slug", "No items", Ui.emptyStateStyle.className]),
     ("[css] Qed.Ui palette, overlay/navigation components, DateTimePicker, & Codec.timestamp",

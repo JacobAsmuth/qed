@@ -16,10 +16,10 @@ def stripCommentOpenLoop (afterSlash : Bool) : List Char → List Char
 def stripCommentOpen (cs : List Char) : List Char := stripCommentOpenLoop false cs
 
 def noLtBytes : List UInt8 → Bool | [] => true | b :: bs => if b == 60 then false else noLtBytes bs
-def sanitizeWith (p : Char → Bool) (s : String) : String := let cs := s.toList; if cs.all p then s else String.ofList (cs.filter p)
+def sanitizeWith (p : Char → Bool) (s : String) : String := let cs := Str.toChars s; if cs.all p then s else String.ofList (cs.filter p)
 def sanitizeNoLt (s : String) : String := if noLtBytes s.toByteArray.data.toList then s else sanitizeWith (· != '<') s
 def sanitizeCssWith (p : Char → Bool) (s : String) : String :=
-  let s1 := sanitizeWith p s; let cs := s1.toList; if hasCommentOpen cs then String.ofList (stripCommentOpen cs) else s1
+  let s1 := sanitizeWith p s; let cs := Str.toChars s1; if hasCommentOpen cs then String.ofList (stripCommentOpen cs) else s1
 def sanitizeCssAtom (s : String) : String := sanitizeCssWith isSafeCssAtomChar s
 def sanitizeCssSelector (s : String) : String := sanitizeCssAtom s
 def sanitizeInlineCssAtom (s : String) : String := sanitizeCssWith isSafeInlineCssChar s
@@ -41,7 +41,7 @@ where
   extractVarNamesLoop : List Char → List String
     | [] => [] | 'v' :: 'a' :: 'r' :: '(' :: '-' :: '-' :: rest => takeVarName [] rest | _ :: rest => extractVarNamesLoop rest
 
-def extractVarNames (s : String) : List String := takeVarName.extractVarNamesLoop s.toList
+def extractVarNames (s : String) : List String := takeVarName.extractVarNamesLoop (Str.toChars s)
 def dedupStrings (xs : List String) : List String := xs.eraseDups
 
 mutual
@@ -94,7 +94,7 @@ structure Time where raw : String deriving Inhabited, BEq
 instance : ToString Time := ⟨Time.raw⟩
 
 abbrev hexDigitVal? : Char → Option Nat := unhexNat?
-private def stripHashChars (raw : String) : List Char := match raw.toList with | '#' :: cs => cs | cs => cs
+private def stripHashChars (raw : String) : List Char := match Str.toChars raw with | '#' :: cs => cs | cs => cs
 def isValidHexColor (raw : String) : Bool := let cs := stripHashChars raw; [3, 4, 6, 8].contains cs.length && cs.all fun c => (hexDigitVal? c).isSome
 private def hexPair? (c1 c2 : Char) : Option Nat := do pure ((← hexDigitVal? c1) * 16 + (← hexDigitVal? c2))
 

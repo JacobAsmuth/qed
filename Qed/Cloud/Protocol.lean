@@ -25,7 +25,7 @@ def isValidLogSeverity (s : String) : Bool := ["debug", "info", "warn", "error"]
 def isValidSecretKey (s : String) : Bool :=
   checkAsciiIdent 1 64 (fun c => ('A' ≤ c && c ≤ 'Z') || c == '_') (fun c => ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') || c == '_') (s := s)
 def isValidModuleName (s : String) : Bool :=
-  let cs := s.toList
+  let cs := Qed.Str.toChars s
   1 ≤ cs.length && cs.length ≤ 128 &&
   (splitCharAux '.' cs []).all fun seg =>
     match seg with
@@ -36,7 +36,7 @@ def isValidDeployName (s : String) : Bool :=
   s.isEmpty || checkAsciiIdent 1 64 isAsciiAlpha (fun c => isAsciiAlnum c || c == '_' || c == '-') (s := s)
 
 def isValidDeviceUserCode (s : String) : Bool :=
-  let cs := s.toList; let isCode (c : Char) := ('A' ≤ c && c ≤ 'Z') || ('2' ≤ c && c ≤ '9')
+  let cs := Qed.Str.toChars s; let isCode (c : Char) := ('A' ≤ c && c ≤ 'Z') || ('2' ≤ c && c ≤ '9')
   cs.length == 9 && cs[4]? == some '-' && (cs.take 4).all isCode && (cs.drop 5).all isCode
 
 def validateSecretTarget (appSlug envStr name : String) (fmt : String → String := id) (envHint : Bool := false) : Except String Unit := do
@@ -51,13 +51,13 @@ private def binarySourceExts : List String := [".png", ".jpg", ".jpeg", ".gif", 
 private def textSourceExts : List String := [".lean", ".css", ".html", ".js", ".mjs", ".json", ".txt", ".xml", ".webmanifest", ".svg"]
 
 private def hasExtIn (exts : List String) (seg : String) : Bool :=
-  let low := Qed.Str.toLower seg; exts.any fun ext => low.length > ext.length && Qed.Str.endsWith low ext
+  let low := Qed.Str.toLower seg; exts.any fun ext => Qed.Str.charLen low > Qed.Str.charLen ext && Qed.Str.endsWith low ext
 
 def isBinarySourceExt (p : String) : Bool :=
   let seg := (Qed.Str.splitChar p '/').getLastD p; !Qed.Str.startsWith seg "." && hasExtIn binarySourceExts seg
 
 def isValidSourceRelPath (p : String) : Bool :=
-  !p.isEmpty && p.length ≤ 240 && !Qed.Str.startsWith p "/" && !Qed.Str.endsWith p "/" &&
+  !p.isEmpty && Qed.Str.charLen p ≤ 240 && !Qed.Str.startsWith p "/" && !Qed.Str.endsWith p "/" &&
   !Env.hasCtrlOrWs p "\\?#:" (forbidWs := false) &&
   match Qed.Str.splitChar p '/' with
   | [] => false

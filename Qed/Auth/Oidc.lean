@@ -253,7 +253,7 @@ private theorem parseExpDigitsLoop_le (s : String) : ∀ (cs : List Char) (i hi 
 
 private theorem checkNotExpiredRange_of_digits (s : String) (lo hi expSec nowSec : Nat) (hexp : expSec ≤ nowSec) (hhi : hi ≤ s.utf8ByteSize) (hlen : hi = lo + (toString expSec).toList.length)
     (hbytes : ∀ j (hj : j < (toString expSec).toList.length), strByteAt s (lo + j) (by omega) = UInt8.ofNat (toString expSec).toList[j].toNat) : checkNotExpiredRange s lo hi nowSec = false := by
-  have hpn : Str.parseNatAux 0 (toString expSec).toList = some expSec := by have h := Str.parseNat?_repr expSec; unfold Str.parseNat? at h; cases htl : (Nat.repr expSec).toList with | nil => rw [htl] at h; cases h | cons _ _ => rw [htl] at h; dsimp only at h; exact htl.symm ▸ h
+  have hpn : Str.parseNatAux 0 (toString expSec).toList = some expSec := by have h := Str.parseNat?_repr expSec; unfold Str.parseNat? at h; rw [Str.toChars_eq_toList] at h; cases htl : (Nat.repr expSec).toList with | nil => rw [htl] at h; cases h | cons _ _ => rw [htl] at h; dsimp only at h; exact htl.symm ▸ h
   unfold checkNotExpiredRange; split; · have := parseExpDigitsLoop_le s (toString expSec).toList lo hi hhi 0 expSec hpn hlen hbytes; exact decide_eq_false (by omega)
   rfl
 

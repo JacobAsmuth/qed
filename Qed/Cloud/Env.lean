@@ -1,3 +1,5 @@
+import Qed.Html
+
 /-! ## Qed Cloud Environment & Target Primitives (`Qed.Cloud.Env`) -/
 
 namespace Qed.Cloud
@@ -115,7 +117,7 @@ private def isAsciiDigit (c : Char) : Bool := '0' ≤ c && c ≤ '9'
 /-- Validate a bounded ASCII identifier with head/body character predicates and optional tail guard. -/
 def checkAsciiIdent (minLen maxLen : Nat) (headOk bodyOk : Char → Bool)
     (tailOk : Char → Bool := fun _ => true) (s : String) : Bool :=
-  match s.toList with
+  match Qed.Str.toChars s with
   | [] => false
   | c :: rest =>
       let cs := c :: rest
@@ -124,13 +126,13 @@ def checkAsciiIdent (minLen maxLen : Nat) (headOk bodyOk : Char → Bool)
 
 /-- True if `s` contains ASCII control chars (`< 0x20` or `0x7F`), whitespace (when `forbidWs`), or any char in `extra`. -/
 def Env.hasCtrlOrWs (s : String) (extra : String := "") (forbidWs : Bool := true) : Bool :=
-  let extraCs := extra.toList
-  s.toList.any fun c =>
+  let extraCs := Qed.Str.toChars extra
+  (Qed.Str.toChars s).any fun c =>
     c.toNat < 0x20 || c.toNat == 0x7F || (forbidWs && (c.toNat == 0x20 || c.isWhitespace)) || extraCs.contains c
 
 /-- Strip a single trailing `'/'` if present. -/
 def trimTrailingSlash (s : String) : String :=
-  match s.toList.reverse with
+  match (Qed.Str.toChars s).reverse with
   | '/' :: rest => String.ofList rest.reverse
   | _ => s
 
@@ -165,7 +167,7 @@ private def parseIpv4Part (maxVal : Nat) : List Char → Option Nat
 /-- Parses IPv4 in standard 4-octet or shorthand 1/2/3-part decimal/hex/octal notation into a 32-bit `Nat`. -/
 def parseIpv4UInt32 (host : String) : Option Nat :=
   let p := parseIpv4Part
-  match splitCharAux '.' (host.toList.map asciiToLower) [] with
+  match splitCharAux '.' ((Qed.Str.toChars host).map asciiToLower) [] with
   | [a]          => p 0xFFFFFFFF a
   | [a, b]       => do return ((← p 0xFF a) <<< 24) ||| (← p 0xFFFFFF b)
   | [a, b, c]    => do return ((← p 0xFF a) <<< 24) ||| ((← p 0xFF b) <<< 16) ||| (← p 0xFFFF c)
@@ -176,19 +178,19 @@ def isValidDnsLabelChars (cs : List Char) : Bool :=
   1 ≤ cs.length && cs.length ≤ 63 && cs.all isDnsLabelChar &&
   match cs.head?, cs.getLast? with | some h, some t => isDnsAlnum h && isDnsAlnum t | _, _ => false
 
-def isValidDnsLabel (s : String) : Bool := isValidDnsLabelChars s.toList
+def isValidDnsLabel (s : String) : Bool := isValidDnsLabelChars (Qed.Str.toChars s)
 
 def isValidHostname (s : String) : Bool :=
-  let cs := s.toList; let labels := splitCharAux '.' cs []
+  let cs := Qed.Str.toChars s; let labels := splitCharAux '.' cs []
   cs.length ≤ 253 && labels.length ≥ 2 && labels.all isValidDnsLabelChars &&
   (labels.getLast?.map (·.any isDnsAlpha)).getD false && (parseIpv4UInt32 s).isNone
 
 def isReservedLocalDomain (s : String) : Bool :=
-  match (splitCharAux '.' (s.toList.map asciiToLower) []).getLast? with
-  | some tld => tld == "localhost".toList || tld == "local".toList | none => false
+  match (splitCharAux '.' ((Qed.Str.toChars s).map asciiToLower) []).getLast? with
+  | some tld => tld == Qed.Str.toChars "localhost" || tld == Qed.Str.toChars "local" | none => false
 
 def isDomainAncestor (anc child : String) : Bool :=
-  let (acs, ccs) := (anc.toList.map asciiToLower, child.toList.map asciiToLower)
+  let (acs, ccs) := ((Qed.Str.toChars anc).map asciiToLower, (Qed.Str.toChars child).map asciiToLower)
   acs == ccs || (let dotAnc := '.' :: acs; ccs.length > dotAnc.length && ccs.drop (ccs.length - dotAnc.length) == dotAnc)
 
 inductive HostPattern where | exact (host : String) | wildcard (suffix : String)
@@ -198,16 +200,16 @@ def HostPattern.baseHost : HostPattern → String | .exact h | .wildcard h => h
 def HostPattern.render : HostPattern → String | .exact h => h | .wildcard s => "*." ++ s
 def HostPattern.isValid : HostPattern → Bool | .exact s | .wildcard s => isValidHostname s
 def HostPattern.parse? (raw : String) : Option HostPattern :=
-  match raw.toList with
+  match Qed.Str.toChars raw with
   | '*' :: '.' :: rest => let suf := String.ofList rest; if isValidHostname suf then some (.wildcard suf) else none
   | _ => if isValidHostname raw then some (.exact raw) else none
 
 def HostPattern.matches (pat : HostPattern) (h : String) : Bool :=
-  let hcs := h.toList.map asciiToLower
+  let hcs := (Qed.Str.toChars h).map asciiToLower
   match pat with
-  | .exact target => hcs == target.toList.map asciiToLower
+  | .exact target => hcs == (Qed.Str.toChars target).map asciiToLower
   | .wildcard suf =>
-      let scs := '.' :: suf.toList.map asciiToLower
+      let scs := '.' :: (Qed.Str.toChars suf).map asciiToLower
       if hcs.length ≤ scs.length then false
       else let n := hcs.length - scs.length; isValidDnsLabelChars (hcs.take n) && (hcs.drop n == scs)
 
@@ -215,7 +217,7 @@ def derivePreviewHost (prodHost subdomain : String) : HostPattern := .wildcard (
 
 theorem derivePreviewHost_disjoint (prodHost subLabel : String) : (derivePreviewHost prodHost subLabel).matches prodHost = false := by
   unfold derivePreviewHost HostPattern.matches
-  exact ite_eq_left (by simp [String.toList_append]; omega)
+  exact ite_eq_left (by simp [Qed.Str.toChars_append]; omega)
 
 private def findAfterScheme : List Char → Option (List Char)
   | ':' :: '/' :: '/' :: rest => some rest
@@ -223,7 +225,7 @@ private def findAfterScheme : List Char → Option (List Char)
   | [] => none
 
 def extractUrlHost (raw : String) : String :=
-  let low := (((raw.toList.dropWhile (·.toNat ≤ 32)).reverse.dropWhile (·.toNat ≤ 32)).reverse).map asciiToLower
+  let low := ((((Qed.Str.toChars raw).dropWhile (·.toNat ≤ 32)).reverse.dropWhile (·.toNat ≤ 32)).reverse).map asciiToLower
   let auth := ((findAfterScheme low).getD low).takeWhile fun c => c != '/' && c != '?' && c != '#' && c != '\\'
   let hostChars := match (splitCharAux '@' auth []).getLast?.getD [] with
     | '[' :: rest => if rest.contains ']' then (rest.takeWhile (· != ']')).takeWhile (· != '%') else []
@@ -244,7 +246,7 @@ private def splitDoubleColonAux (acc : List Char) : List Char → Option (Option
   | c :: cs => splitDoubleColonAux (c :: acc) cs
 
 private def parseIpv6Groups (host : String) : Option (List Nat) := do
-  let cs := host.toList.map asciiToLower; guard (!cs.isEmpty && cs.contains ':')
+  let cs := (Qed.Str.toChars host).map asciiToLower; guard (!cs.isEmpty && cs.contains ':')
   match ← splitDoubleColonAux [] cs with
   | none => let gs ← parseIpv6Side true (splitCharAux ':' cs []); guard (gs.length == 8); some gs
   | some (lhs, rhs) =>
@@ -263,15 +265,15 @@ private def isLoopbackIpv6 (host : String) : Bool :=
 def isLocalhostUrl (s : String) : Bool :=
   let host := extractUrlHost s
   if host.isEmpty then false
-  else if host == "localhost" || (let hcs := host.toList; hcs.head? != some '.' && hcs.length > 10 && hcs.drop (hcs.length - 10) == ".localhost".toList) then true
+  else if host == "localhost" || (let hcs := Qed.Str.toChars host; hcs.head? != some '.' && hcs.length > 10 && hcs.drop (hcs.length - 10) == Qed.Str.toChars ".localhost") then true
   else match parseIpv4UInt32 host with | some ip => isLoopbackIpv4 ip | none => isLoopbackIpv6 host
 
 def isStrictLoopbackUrl (u : String) : Bool :=
-  match u.toList with
+  match Qed.Str.toChars u with
   | 'h' :: 't' :: 't' :: 'p' :: ':' :: '/' :: '/' :: rest =>
       let trimmed := match rest.reverse with | '/' :: r => r.reverse | _ => rest
       ["127.0.0.1", "localhost", "[::1]"].any fun exp =>
-        let ecs := exp.toList
+        let ecs := Qed.Str.toChars exp
         trimmed == ecs || (trimmed.take ecs.length == ecs && match trimmed.drop ecs.length with | ':' :: pc => (parsePort? pc).isSome | _ => false)
   | _ => false
 
@@ -279,7 +281,7 @@ def isStrictLoopbackUrl (u : String) : Bool :=
     wildcards, control chars, whitespace, and non-canonical ports). Returns `(host, port?)`. -/
 def parseHttpsHostPort? (raw : String) (allowTrailingSlash : Bool := false)
     (lowercaseHost : Bool := true) : Option (String × Option Nat) :=
-  match raw.toList with
+  match Qed.Str.toChars raw with
   | 'h' :: 't' :: 't' :: 'p' :: 's' :: ':' :: '/' :: '/' :: rest =>
       let auth := if allowTrailingSlash then match rest.reverse with | '/' :: r => r.reverse | _ => rest else rest
       if auth.isEmpty || auth.any (fun c => c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' || c == '*' ||

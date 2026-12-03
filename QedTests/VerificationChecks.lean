@@ -370,4 +370,49 @@ component BadCompExWithAfterStep:
     with props = { step = 2 }
     expect count == 2
   view: <span>{count}</span>
+
+/-! ## Kernel String Reduction Guardrails (`String.toList` / `String.length` / `Qed.Str.toChars`) -/
+
+private def placeholderMaskLike (s : String) : Nat :=
+  s.toList.foldl (fun acc c => if c == 'A' then acc + 1 else acc) 0
+
+private def longUtf8HalfA : String :=
+  "éBCDEFGHIJ語LMNOPQRST🚀VWXYZABCDéFGHIJKLMN語PQRSTUVWX🚀ZABCDEFGHéJKLMNOPQR語TUVWXYZAB🚀DEFGHIJKLéNOPQRSTUV語XYZABCDEF🚀HIJKLMNOPéRSTUVWXYZ語BCDEFGHIJ🚀LMNOPQRSTéVWXYZABCD語FGHIJKLMN🚀PQRSTUVWXéZABCDEFGH語JKLMNOPQR"
+private def longUtf8HalfB : String :=
+  "🚀TUVWXYZABéDEFGHIJKL語NOPQRSTUV🚀XYZABCDEFéHIJKLMNOP語RSTUVWXYZ🚀BCDEFGHIJéLMNOPQRST語VWXYZABCD🚀FGHIJKLMNéPQRSTUVWX語ZABCDEFGH🚀JKLMNOPQRéTUVWXYZAB語DEFGHIJKL🚀NOPQRSTUVéXYZABCDEF語HIJKLMNOP🚀RSTUVWXYZéBCDEFGHIJ"
+
+private theorem strToChars_utf8_ok : Qed.Str.toChars "hé語🚀!" = ['h', 'é', '語', '🚀', '!'] := rfl
+private theorem strCharLen_utf8_ok : Qed.Str.charLen "hé語🚀!" = 5 := rfl
+private theorem placeholderMask_long_ground : placeholderMaskLike (longUtf8HalfA ++ longUtf8HalfB) = 12 := by qedCloseGround
+private theorem placeholderMask_long_srv : placeholderMaskLike (longUtf8HalfA ++ longUtf8HalfB) = 12 := by qedCloseServerExample
+private theorem longStr_simp_len : (longUtf8HalfA ++ longUtf8HalfB).length = 400 := by simp [longUtf8HalfA, longUtf8HalfB]
+private theorem longStr_simp_beq : (longUtf8HalfA ++ longUtf8HalfB == longUtf8HalfA ++ longUtf8HalfB) = true := by simp [longUtf8HalfA, longUtf8HalfB]
+private theorem longStr_simp_bne : (longUtf8HalfA ++ longUtf8HalfB != longUtf8HalfB ++ longUtf8HalfA) = true := by simp [longUtf8HalfA, longUtf8HalfB]
+
+fn countStrCharsDemo(s: String) -> Nat:
+  example longOk: countStrCharsDemo(longUtf8HalfA ++ longUtf8HalfB) == 12
+  let mut n = 0
+  for c in s:
+    if c == 'A':
+      n += 1
+  return n
+
+expect_err "Tactic `decide` proved that the proposition evaluated to `false`" in
+example : placeholderMaskLike (longUtf8HalfA ++ longUtf8HalfB) = 9999 := by qedCloseServerExample
+
+expect_warn "reaches `String.toList`/`String.length` through `placeholderMaskLike`" in
+private theorem warnKernelToListThm : placeholderMaskLike "hi" = 0 := by decide
+
+expect_warn "reaches `String.toList`/`String.length` through `placeholderMaskLike`" in
+example : placeholderMaskLike "hi" = 0 := rfl
+
+expect_warn "evaluates `String.toList` on a string literal" in
+example : "a twenty character string".toList.length = 25 := rfl
+
+expect_warn "`dsimproc` relies on definitional kernel reduction" in
+local dsimproc warnBadDsimproc (String.toList _) := fun _ => return .continue
+
+check_decls [strToChars_utf8_ok, strCharLen_utf8_ok, placeholderMask_long_ground, placeholderMask_long_srv,
+  longStr_simp_len, longStr_simp_beq, longStr_simp_bne, countStrCharsDemo_example_longOk]
+
 end VerificationChecks

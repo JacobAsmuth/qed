@@ -29,7 +29,7 @@ private def parseVectorDimChars (cs : List Char) : Option Nat :=
   | some rest => match rest.reverse with | ')' :: digitsRev => Qed.Str.parseNat? (String.ofList digitsRev.reverse) | _ => none
   | none => none
 
-private def parseVectorDim? (s : String) : Option Nat := parseVectorDimChars s.toList
+private def parseVectorDim? (s : String) : Option Nat := parseVectorDimChars (Qed.Str.toChars s)
 
 private def parsePgLower? : String → Option SqlColType
   | "text" => some .text | "bigint" | "int8" => some .int | "boolean" | "bool" => some .bool
@@ -49,7 +49,7 @@ private def wrapArrayDepth : Nat → SqlColType → SqlColType
   | 0, t => t | d + 1, t => .array (wrapArrayDepth d t)
 
 def parsePgType (raw : String) : Option SqlColType :=
-  let (depth, baseRev) := stripArraySuffixRev raw.toList.reverse
+  let (depth, baseRev) := stripArraySuffixRev (Qed.Str.toChars raw).reverse
   (parsePgScalar? (String.ofList baseRev.reverse)).map (wrapArrayDepth depth)
 
 def _root_.Qed.Server.Db.SqlColType.isSameAsPg (want : SqlColType) (livePgType : String) : Bool := parsePgType livePgType == some want
@@ -65,7 +65,7 @@ def fkConName (tbl col : String) : String := fitPgIdent ("qed_fk_" ++ tbl ++ "_"
 def uqConName (tbl col : String) : String := fitPgIdent ("qed_uq_" ++ tbl ++ "_" ++ col)
 def nnConName (tbl col : String) : String := fitPgIdent ("qed_nn_" ++ tbl ++ "_" ++ col)
 def colChkConName (tbl col : String) : String := fitPgIdent ("qed_colchk_" ++ tbl ++ "_" ++ col)
-def autoColChkName (tbl col : String) : String := String.ofList ((tbl ++ "_" ++ col ++ "_check").toList.take 63)
+def autoColChkName (tbl col : String) : String := String.ofList ((Qed.Str.toChars (tbl ++ "_" ++ col ++ "_check")).take 63)
 def isColCheckName (tbl col conName : String) : Bool := conName == colChkConName tbl col || conName == autoColChkName tbl col
 def isQedPolicyName (tblName pName : String) : Bool :=
   ["read", "insert", "update", "delete"].any fun tag => pName == fitPgIdent ("qed_" ++ tag ++ "_" ++ tblName) || pName.startsWith s!"qed_{tag}_"
@@ -758,7 +758,7 @@ private def splitSqlLoop : SqlLexMode → Bool → List Char → List String →
         | none => splitSqlLoop (.dollar tag) true (c :: curRev) acc rest fuel
       else splitSqlLoop (.dollar tag) true (c :: curRev) acc rest fuel
 
-def splitSqlStatements (sql : String) : List String := let cs := sql.toList; splitSqlLoop .normal false [] [] cs (cs.length + 1)
+def splitSqlStatements (sql : String) : List String := let cs := Qed.Str.toChars sql; splitSqlLoop .normal false [] [] cs (cs.length + 1)
 
 /-! ### 8. Pure Verified Proofs -/
 
@@ -768,7 +768,7 @@ private theorem stripArraySuffixRev_append_brackets (cs : List Char) :
 
 private theorem parseVectorDim_render (n : Nat) : parseVectorDim? ("VECTOR(" ++ toString n ++ ")") = some n := by
   have hrep : toString n = Nat.repr n := rfl
-  unfold parseVectorDim? parseVectorDimChars; rw [hrep]
+  unfold parseVectorDim? parseVectorDimChars; rw [Qed.Str.toChars_eq_toList, hrep]
   simp only [String.toList_append, List.cons_append, List.nil_append,
     show "VECTOR(".toList = ['V', 'E', 'C', 'T', 'O', 'R', '('] from rfl, show ")".toList = [')'] from rfl,
     matchPrefixChars, beq_self_eq_true, ↓reduceIte, Option.orElse_some,
@@ -778,13 +778,13 @@ private theorem parseVectorDim_render (n : Nat) : parseVectorDim? ("VECTOR(" ++ 
 theorem parsePgType_render : ∀ t : SqlColType, parsePgType t.render = some t
   | .text | .int | .bool | .bytes | .float | .timestamptz | .uuid | .jsonb => rfl
   | .vector n => by
-      unfold parsePgType SqlColType.render
+      unfold parsePgType SqlColType.render; rw [Qed.Str.toChars_eq_toList]
       have hrev : ("VECTOR(" ++ toString n ++ ")").toList.reverse = ')' :: ("VECTOR(" ++ toString n).toList.reverse := by
         simp only [String.toList_append, show ")".toList = [')'] from rfl, List.reverse_append, List.reverse_cons, List.reverse_nil, List.nil_append, List.singleton_append]
       have hstrip : stripArraySuffixRev ("VECTOR(" ++ toString n ++ ")").toList.reverse = (0, ("VECTOR(" ++ toString n ++ ")").toList.reverse) := by rw [hrev]; rfl
       rw [hstrip]; simp only [List.reverse_reverse, String.ofList_toList, parsePgScalar?, parseVectorDim_render, Option.map_some, wrapArrayDepth]
   | .array e => by
-      have ih := parsePgType_render e; unfold parsePgType at ih ⊢; unfold SqlColType.render
+      have ih := parsePgType_render e; unfold parsePgType at ih ⊢; unfold SqlColType.render; rw [Qed.Str.toChars_eq_toList] at ih ⊢
       rw [String.toList_append, show "[]".toList = ['[', ']'] from rfl, stripArraySuffixRev_append_brackets]; dsimp only at ih ⊢
       cases hs : stripArraySuffixRev e.render.toList.reverse with | mk d r =>
         rw [hs] at ih; dsimp only at ih ⊢
@@ -819,9 +819,9 @@ private theorem takeUtf8Bytes_length_le : ∀ (cs : List Char) (rem : Nat), (tak
 
 theorem fitPgIdent_len_le (s : String) : (fitPgIdent s).length ≤ 63 := by
   unfold fitPgIdent; split
-  · rename_i h; exact decide_eq_true_iff.mp (Bool.and_eq_true_iff.mp h).1
+  · rename_i h; rw [← Qed.Str.charLen_eq_length]; exact decide_eq_true_iff.mp (Bool.and_eq_true_iff.mp h).1
   · have h8 : (fnv1aHex8 s.toUTF8).length = 8 := by unfold fnv1aHex8 fnv1aHexN; simp only [String.length_ofList, List.length_map, List.length_range]
-    have h1 := takeUtf8Bytes_length_le s.toList 54
+    have h1 := takeUtf8Bytes_length_le (Qed.Str.toChars s) 54
     simp only [String.length_append, String.length_ofList, show "_".length = 1 from rfl, h8]; omega
 
 private theorem pushStmtIfNonEmpty_all {hasCode : Bool} {curRev : List Char} {acc : List String}
@@ -845,7 +845,7 @@ private theorem splitSqlLoop_all_nonempty :
         | exact splitSqlLoop_all_nonempty fuel _ _ _ _ _ hacc | split | dsimp only))
 
 theorem splitSqlStatements_all_nonempty (sql : String) : ∀ s ∈ splitSqlStatements sql, s.isEmpty = false :=
-  splitSqlLoop_all_nonempty (sql.toList.length + 1) .normal false [] [] sql.toList (fun _ h => nomatch h)
+  splitSqlLoop_all_nonempty ((Qed.Str.toChars sql).length + 1) .normal false [] [] (Qed.Str.toChars sql) (fun _ h => nomatch h)
 
 private theorem topoOrderAux_cons {α : Type} (isReady : List α → α → Bool) (fuel : Nat) (r : α) (rs acc : List α) :
     let p := isReady (r :: rs)

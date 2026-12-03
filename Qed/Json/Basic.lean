@@ -83,15 +83,15 @@ mutual
     | 0, _, _ => .error "out of fuel" | fuel + 1, budget, cs => parseSep '}' "expected ',' or '}'" (parseMember (parseVal fuel budget)) (parseMembers fuel budget) cs
 end
 
-private def parseSlow (s : String) (maxDepth : Nat := 64) : Except String Json := let cs := s.toList; (parseVal (cs.length + 1) maxDepth cs).bind fun (j, r) => if (skipWs r).isEmpty then .ok j else .error "trailing characters"
-def parse (s : String) (maxDepth : Nat := 64) : Except String Json := let cs := s.toList; (parseVal (cs.length + 1) maxDepth cs).bind fun (j, r) => if (skipWs r).isEmpty then .ok j else .error "trailing characters"
+private def parseSlow (s : String) (maxDepth : Nat := 64) : Except String Json := let cs := Str.toChars s; (parseVal (cs.length + 1) maxDepth cs).bind fun (j, r) => if (skipWs r).isEmpty then .ok j else .error "trailing characters"
+def parse (s : String) (maxDepth : Nat := 64) : Except String Json := let cs := Str.toChars s; (parseVal (cs.length + 1) maxDepth cs).bind fun (j, r) => if (skipWs r).isEmpty then .ok j else .error "trailing characters"
 abbrev Json.parse (s : String) (maxDepth : Nat := 64) : Except String Json := Qed.parse s maxDepth
 abbrev toHexDigit : Nat → Char := hexDigitLower
 def hexEscapeL (n : Nat) : List Char := ['\\', 'u', toHexDigit (n / 4096 % 16), toHexDigit (n / 256 % 16), toHexDigit (n / 16 % 16), toHexDigit (n % 16)]
 def escapeCharL : Char → List Char
   | '"' => ['\\', '"'] | '\\' => ['\\', '\\'] | '\n' => ['\\', 'n'] | '\r' => ['\\', 'r'] | '\t' => ['\\', 't']
   | c => if c.toNat < 0x20 then hexEscapeL c.toNat else [c]
-def Json.renderStrL (s : String) : List Char := '"' :: (s.toList.flatMap escapeCharL ++ ['"'])
+def Json.renderStrL (s : String) : List Char := '"' :: ((Str.toChars s).flatMap escapeCharL ++ ['"'])
 
 def natDigitsAux (n : Nat) (acc : List Char) : List Char :=
   let acc' := Char.ofNat ('0'.toNat + n % 10) :: acc; if n < 10 then acc' else natDigitsAux (n / 10) acc'
@@ -193,7 +193,7 @@ private theorem renderStrEscLoop_eq (s : String) (cs : List Char) (pos : Nat) (a
           appendEscapedByte_spec c hcle hqc, str_append_ofList, str_append_ofList, hEq, List.flatMap_append, List.flatMap_cons, flatMap_escapeCharL_of_none mid hmid]
 
 private theorem renderStrAcc_eq (s acc : String) : renderStrAcc s acc = acc ++ String.ofList (renderStrL s) := by
-  unfold renderStrAcc renderStrL
+  unfold renderStrAcc renderStrL; rw [Str.toChars_eq_toList]
   by_cases h0 : (s.utf8ByteSize == 0) = true
   · rw [ite_eq_left h0, (splitAt_nil_iff (splitAt_zero s)).2 (beq_iff_eq.1 h0).symm]; rfl
   · rw [ite_eq_right h0, renderStrEscLoop_eq s s.toList 0 _ (splitAt_zero s) fun _ => rfl, str_wrap_ofList]
@@ -618,7 +618,7 @@ abbrev parseFast (s : String) (maxDepth : Nat := 64) : Except String Json := Jso
     rcases jp with ⟨j, pos'⟩; dsimp only; split; rotate_left; · rfl
     rename_i hend; have ⟨rest, hsRest, _, hspec⟩ := (Json.parseFast_sound_all s (s.utf8ByteSize + 1)).1 maxDepth 0 s.toList j pos' (splitAt_zero s) h
     have hnil := (splitAt_nil_iff (Json.skipWsFast_spec s pos' rest hsRest)).2 (beq_iff_eq.1 hend)
-    unfold parse; dsimp only; rw [show parseVal (s.toList.length + 1) maxDepth s.toList = _ from hspec (s.toList.length + 1) (by omega)]; dsimp only [Except.bind]; rw [hnil]; rfl
+    unfold parse; dsimp only; rw [Str.toChars_eq_toList, show parseVal (s.toList.length + 1) maxDepth s.toList = _ from hspec (s.toList.length + 1) (by omega)]; dsimp only [Except.bind]; rw [hnil]; rfl
 
 instance : Repr Json where reprPrec j _ := Std.Format.text j.render
 

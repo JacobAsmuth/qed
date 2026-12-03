@@ -154,7 +154,7 @@ private theorem rt_all (fuel : Nat) :
       obtain ⟨ihV, ihE, ihM⟩ := ih; refine ⟨?_, ?_, ?_⟩
       · intro j budget rest hd hf hr; cases j with
         | null => rfl | bool b => cases b <;> rfl | num n => exact parseVal_num n f budget rest hr
-        | str s => simp only [Json.renderL, Json.renderStrL, List.cons_append, List.nil_append, List.append_assoc, parseVal, skipWs_cons (rfl : isWs '"' = false), beq_self_eq_true, ↓reduceIte, parseStr_render, Except.map]
+        | str s => simp only [Json.renderL, Json.renderStrL, Str.toChars_eq_toList, List.cons_append, List.nil_append, List.append_assoc, parseVal, skipWs_cons (rfl : isWs '"' = false), beq_self_eq_true, ↓reduceIte, parseStr_render, Except.map]
         | arr es =>
             cases budget with | zero => simp only [Json.depth] at hd; omega | succ b =>
               cases es with | nil => rfl | cons e es =>
@@ -177,7 +177,7 @@ private theorem rt_all (fuel : Nat) :
               (by cases xs <;> simp only [Json.renderElemsL, List.append_assoc] <;> exact skipWs_renderL x _) (ihE x xs budget rest (fun y hy => hd y (.tail _ hy)) (by omega))
       · intro ⟨k, v⟩ ms budget rest hd hf
         have hstep (tail : List Char) (hv : parseVal f budget (Json.renderL v ++ tail) = .ok (v, tail)) : parseMember (parseVal f budget) (Json.renderStrL k ++ ':' :: (Json.renderL v ++ tail)) = .ok ((k, v), tail) := by
-          simp only [parseMember, Json.renderStrL, List.cons_append, List.nil_append, List.append_assoc, skipWs_cons (rfl : isWs '"' = false), parseStr_render, Except.bind, skipWs_cons (rfl : isWs ':' = false), skipWs_renderL, hv, Except.map]
+          simp only [parseMember, Json.renderStrL, Str.toChars_eq_toList, List.cons_append, List.nil_append, List.append_assoc, skipWs_cons (rfl : isWs '"' = false), parseStr_render, Except.bind, skipWs_cons (rfl : isWs ':' = false), skipWs_renderL, hv, Except.map]
         cases ms with
         | nil => simp only [Json.renderMembersL, Json.renderStrL, List.length_append, List.length_cons] at hf; exact parseSep_single (rfl : isWs '}' = false) (by decide) (by rw [Json.renderMembersL, List.append_assoc]; exact hstep _ (ihV v budget ('}' :: rest) (hd (k, v) (.head _)) (by omega) rfl))
         | cons kv' ms =>
@@ -187,6 +187,6 @@ private theorem rt_all (fuel : Nat) :
 
 theorem parse_render {j : Json} {maxDepth : Nat} (h : j.depth ≤ maxDepth) : parse (Json.render j) maxDepth = .ok j := by
   have hv := (rt_all ((Json.renderL j).length + 1)).1 j maxDepth [] h (by omega) rfl
-  simp only [List.append_nil] at hv; simp only [parse, Json.render, String.toList_ofList, hv, Except.bind, skipWs, List.isEmpty_nil, ↓reduceIte]
+  simp only [List.append_nil] at hv; simp only [parse, Json.render, Str.toChars_ofList, hv, Except.bind, skipWs, List.isEmpty_nil, ↓reduceIte]
 
 end Qed

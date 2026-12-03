@@ -67,12 +67,12 @@ theorem decodeList_encodeList : ∀ bs : List UInt8, decodeList (encodeListWith 
       exact ⟨u8_eq b0 (by omega), u8_eq b1 (by omega), u8_eq b2 (by omega)⟩
 
 def encode (bs : ByteArray) : String := String.ofList (encodeListWith encodeChar true bs.data.toList)
-def decode (s : String) : Except String ByteArray := (decodeList s.toList).map fun xs => ByteArray.mk xs.toArray
-theorem decode_encode (bs : ByteArray) : decode (encode bs) = .ok bs := by unfold decode encode; rw [String.toList_ofList, decodeList_encodeList]; cases bs; rfl
+def decode (s : String) : Except String ByteArray := (decodeList (Str.toChars s)).map fun xs => ByteArray.mk xs.toArray
+theorem decode_encode (bs : ByteArray) : decode (encode bs) = .ok bs := by unfold decode encode; rw [Str.toChars_ofList, decodeList_encodeList]; cases bs; rfl
 
 def encodeUrl (bs : ByteArray) : String := String.ofList (encodeListWith (fun n => toUrlChar (encodeChar n)) false bs.data.toList)
 private def decodeUrlSlow (s : String) : Except String ByteArray :=
-  let cs := s.toList; let stripped := if cs.isEmpty then [] else (cs.reverse.dropWhile (· == '=')).reverse
+  let cs := Str.toChars s; let stripped := if cs.isEmpty then [] else (cs.reverse.dropWhile (· == '=')).reverse
   if stripped.length % 4 == 1 then .error "base64url: invalid length"
   else if stripped.any (fun c => c == '+' || c == '/' || c == '=') then .error "base64url: invalid character"
   else let m := stripped.map fromUrlChar; decode (String.ofList (m ++ match m.length % 4 with | 2 => ['=', '='] | 3 => ['='] | _ => []))
@@ -229,8 +229,8 @@ def decodeFast (s : String) : Except String ByteArray :=
   let n := s.utf8ByteSize
   if n &&& 3 == 0 then
     match decodeBytesLoop false s 0 n (Nat.le_refl _) (ByteArray.emptyWithCapacity ((n >>> 2) * 3)) with
-    | some out => .ok out | none => (decodeList s.toList).map fun xs => ByteArray.mk xs.toArray
-  else (decodeList s.toList).map fun xs => ByteArray.mk xs.toArray
+    | some out => .ok out | none => (decodeList (Str.toChars s)).map fun xs => ByteArray.mk xs.toArray
+  else (decodeList (Str.toChars s)).map fun xs => ByteArray.mk xs.toArray
 
 def decodeUrlFast (s : String) : Except String ByteArray :=
   match decodeUrlRangeCore s 0 s.utf8ByteSize (Nat.zero_le _) (Nat.le_refl _) with | some out => .ok out | none => decodeUrlSlow s
@@ -338,7 +338,7 @@ private theorem byteArray_of_empty_res {cap : Nat} {out : ByteArray} {tail : Lis
     have ⟨hall, _, tail, hdec, hres⟩ := decodeBytesLoop_sound false s s.utf8ByteSize (Nat.le_refl _) 0 _ out (Nat.zero_le _) h
     have ht : s.toByteArray.data.toList.take s.utf8ByteSize = s.toByteArray.data.toList := List.take_of_length_le (string_bytes_len s ▸ Nat.le_refl _)
     simp only [ht, List.drop_zero, b64Pad, Bool.false_eq_true, ↓reduceIte, List.append_nil] at hdec
-    unfold decode; rw [utf8_ascii_toList_of_bytes fun j hj => (hall j (Nat.zero_le _) hj).1, show (fun b : UInt8 => Char.ofNat b.toNat) = b64Char false from rfl, hdec]; exact congrArg Except.ok (byteArray_of_empty_res hres)
+    unfold decode; rw [Str.toChars_eq_toList, utf8_ascii_toList_of_bytes fun j hj => (hall j (Nat.zero_le _) hj).1, show (fun b : UInt8 => Char.ofNat b.toNat) = b64Char false from rfl, hdec]; exact congrArg Except.ok (byteArray_of_empty_res hres)
 
 private theorem stripTrailingEqFrom_spec (s : String) (lo n : Nat) (hlo : lo ≤ n) (hn : n ≤ s.utf8ByteSize) :
     let r := stripTrailingEqFrom s lo n hlo hn; r.val ≤ n ∧ ∀ j, r.val ≤ j → (hj : j < n) → strByteAt s j (Nat.lt_of_lt_of_le hj hn) = 61 := by
@@ -375,8 +375,8 @@ private theorem decodeUrl_of_strip (s : String) (len : Nat) (hlen : len ≤ s.ut
     cases hsl : s.toList with
     | nil => rw [hsl] at hsplit; exact (List.append_eq_nil_iff.1 hsplit.symm).1.symm
     | cons _ _ => simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte]; rw [← hsl, hsplit]; exact dropWhile_eq_trail pre suf hsufEq fun c hc heq => by have := hpreOk c hc; rw [heq] at this; cases this
-  unfold decodeUrlSlow; dsimp only; rw [hstripped, show pre.length = len by rw [List.length_map, htakeLen], beq_false_of_ne (by omega : len % 4 ≠ 1), List.any_eq_false.2 fun c hc => Bool.eq_false_iff.1 (hpreOk c hc)]
-  simp only [Bool.false_eq_true, ↓reduceIte, decode, String.toList_ofList]; simp only [b64Pad, ↓reduceIte, List.drop_zero] at hdec
+  unfold decodeUrlSlow; dsimp only; rw [Str.toChars_eq_toList, hstripped, show pre.length = len by rw [List.length_map, htakeLen], beq_false_of_ne (by omega : len % 4 ≠ 1), List.any_eq_false.2 fun c hc => Bool.eq_false_iff.1 (hpreOk c hc)]
+  simp only [Bool.false_eq_true, ↓reduceIte, decode, Str.toChars_ofList]; simp only [b64Pad, ↓reduceIte, List.drop_zero] at hdec
   rw [show pre.map fromUrlChar = (s.toByteArray.data.toList.take len).map (b64Char true) by rw [List.map_map]; rfl, hdec]; exact congrArg Except.ok (byteArray_of_empty_res hres)
 
 @[csimp] theorem decodeUrl_eq_fast : @decodeUrl = @decodeUrlFast := by

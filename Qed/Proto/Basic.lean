@@ -144,7 +144,7 @@ def encodeHexList : List UInt8 → List Char | [] => [] | b :: bs => hexDigitLow
 def decodeHexList : List Char → Option (List UInt8)
   | [] => some [] | hi :: lo :: rest => (unhexByte hi lo).bind fun b => (decodeHexList rest).map (b :: ·) | [_] => none
 def encodeHex (b : ByteArray) : String := String.ofList (encodeHexList (bytesToList b))
-def decodeHex (s : String) : Except String ByteArray := (decodeHexList s.toList).elim (.error "invalid hex byte string") (.ok ∘ bytesOfList)
+def decodeHex (s : String) : Except String ByteArray := (decodeHexList (Str.toChars s)).elim (.error "invalid hex byte string") (.ok ∘ bytesOfList)
 
 abbrev hexByteLower : UInt8 → UInt8 := Qed.hexByteLower
 abbrev unhexByteVal : UInt8 → UInt8 := Qed.unhexByteVal

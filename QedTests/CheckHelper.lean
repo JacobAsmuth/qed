@@ -7,12 +7,15 @@ abbrev strHasNone := Qed.Str.containsNoneBytes
 open Lean in
 elab "rollback_env " cmd:command : command => withoutModifyingEnv (Elab.Command.elabCommand cmd)
 
+@[noinline] private def mkGuardDoc (msg : Lean.TSyntax `str) : Lean.TSyntax `Lean.Parser.Command.docComment :=
+  .mk (.node .none ``Lean.Parser.Command.docComment #[Lean.mkAtom "/--", .node .none ``Lean.Parser.Command.commentBody #[Lean.mkAtom msg.getString, Lean.mkAtom "-/"]])
+
 @[noinline] private def wrapExpectErr (msg : Lean.TSyntax `str) (cmd : Lean.TSyntax `command) : Lean.MacroM (Lean.TSyntax `command) :=
-  let doc : Lean.TSyntax `Lean.Parser.Command.docComment :=
-    .mk (.node .none ``Lean.Parser.Command.docComment #[Lean.mkAtom "/--", .node .none ``Lean.Parser.Command.commentBody #[Lean.mkAtom msg.getString, Lean.mkAtom "-/"]])
-  `($doc:docComment #guard_msgs (error, drop warning, substring := true) in rollback_env $cmd)
+  `($(mkGuardDoc msg):docComment #guard_msgs (error, drop warning, substring := true) in rollback_env $cmd)
 
 macro "expect_err " msg:str " in " cmd:command : command => wrapExpectErr msg cmd
+macro "expect_warn " msg:str " in " cmd:command : command =>
+  `($(mkGuardDoc msg):docComment #guard_msgs (warning, substring := true) in $cmd)
 
 macro "check_decls " "[" ids:ident,* "]" : command => do
   `(example : True := by $[$(← ids.getElems.mapM fun id => `(tactic| have _ := @$id)):tactic];* ; trivial)

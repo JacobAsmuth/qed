@@ -118,13 +118,13 @@ private theorem dropWhile_slash_safe : ∀ (cs : List Char), cs.all isSafePathBo
           simp only [Bool.and_eq_true, bne, hslash, Bool.not_false, true_and, Bool.not_eq_true', beq_eq_false_iff_ne]
           exact fun h => by subst h; cases hcNot92
 def Router.toURL {α} [Router α] (a : α) : String :=
-  String.ofList ('/' :: (joinSlash ((Router.print a).map encodeSeg)).toList.dropWhile (· == '/'))
+  String.ofList ('/' :: (Str.toChars (joinSlash ((Router.print a).map encodeSeg))).dropWhile (· == '/'))
 @[simp] theorem Router.isSafeUrl_toURL {α : Type} [Router α] (a : α) : isSafeUrl (Router.toURL a) = true := by
-  unfold Router.toURL isSafeUrl; rw [String.toList_ofList]
+  unfold Router.toURL isSafeUrl; rw [Str.toChars_ofList, Str.toChars_eq_toList]
   exact Bool.and_eq_true_iff.2 <| dropWhile_slash_safe _ <| joinSlash_all isSafePathBodyChar rfl _ fun s hs => by
     rcases List.mem_map.1 hs with ⟨raw, _, rfl⟩; exact encodeSeg_safe raw
 def Router.toUrl {α : Type} [Router α] (a : α) : Url := ⟨Router.toURL a, Router.isSafeUrl_toURL a⟩
-def stripQueryAndHash (path : String) : String := String.ofList (path.toList.takeWhile fun c => c != '#' && c != '?')
+def stripQueryAndHash (path : String) : String := String.ofList ((Str.toChars path).takeWhile fun c => c != '#' && c != '?')
 def splitSlash (s : String) : List String := Str.splitChar s '/'
 def Router.fromURL {α} [Router α] (path : String) : Option α :=
   Router.parse (((splitSlash (stripQueryAndHash path)).filter (· ≠ "")).map decodeSeg)

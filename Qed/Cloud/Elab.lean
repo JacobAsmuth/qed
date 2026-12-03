@@ -67,7 +67,7 @@ private def optTerm {α : Type} (f : α → Term) : Option α → PureQuotM Term
     } : Qed.Cloud.DeploySpec))
   return #[← Lang.mkMarkerThmPure (mkIdentFrom depIdent (depName ++ `_qed_deploy_marker)),
     ← `(command| $[$doc?:docComment]? @[noinline] def $specId : Qed.Cloud.DeploySpec := $specTm),
-    ← `(command| theorem $(mkIdentFrom depIdent (depName ++ `spec_valid)) : ($specId).validate.isOk = true := by decide)]
+    ← `(command| theorem $(mkIdentFrom depIdent (depName ++ `spec_valid)) : ($specId).validate.isOk = true := by qedCloseGround)]
 
 private def parseNamedEnum {α : Type} (ref : Syntax) (label : String) (parse? : String → Option α) (allNames : List String) : CommandElabM α := do
   let s := ref.getId.eraseMacroScopes.toString

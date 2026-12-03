@@ -41,9 +41,18 @@ dsimproc [simp] reduceIsUrlAttrName (isUrlAttrName _) := strBoolSimproc Qed.isUr
 dsimproc [simp] reduceIsSafeUrl (isSafeUrl _) := strBoolSimproc Qed.isSafeUrl
 dsimproc [simp] reduceTagBlocksDirectSpan (tagBlocksDirectSpan _) := strBoolSimproc Qed.tagBlocksDirectSpan
 dsimproc [simp] reduceTagBlocksSpanSubtree (tagBlocksSpanSubtree _) := strBoolSimproc Qed.tagBlocksSpanSubtree
-dsimproc [simp] reduceContainsCloseSeq (containsCloseSeq (String.toList _)) := fun e => do
+private def mkContainsCloseSeqProof (toListThm : Name) (s : String) : MetaM Simp.Step := do
+  let csExpr := toExpr s.toList
+  let pf ← Meta.mkCongrArg (mkConst ``Qed.containsCloseSeq) (mkApp (mkConst toListThm) csExpr)
+  return .done { expr := toExpr (Qed.containsCloseSeq s.toList), proof? := some pf }
+
+simproc ↓ [simp] reduceContainsCloseSeq (containsCloseSeq (String.toList _)) := fun e => do
   let some s := strLitVal? e.appArg!.appArg! | return .continue
-  return .done (toExpr (Qed.containsCloseSeq s.toList))
+  mkContainsCloseSeqProof ``String.toList_ofList s
+
+simproc ↓ [simp] reduceContainsCloseSeqChars (containsCloseSeq (Qed.Str.toChars _)) := fun e => do
+  let some s := strLitVal? e.appArg!.appArg! | return .continue
+  mkContainsCloseSeqProof ``Qed.Str.toChars_ofList s
 
 private def isUnfoldableUserDef (env : Environment) (viewOnly : Bool) (n : Name) : MetaM Bool := do
   if !qedIsHelper env n then return false
@@ -277,7 +286,13 @@ private def proveTextValidIn (ctxV : HtmlCtx) (str goalTy : Expr) : ProveValidM 
   match ctxV.mode with
   | .normal | .option | .textarea | .svg => return rflBoolTrue
   | .rawStyle =>
-      if strLitVal? str == some "" || (strLitVal? str).any (!Qed.containsCloseSeq ·.toList) then return rflBoolTrue
+      if let some s := strLitVal? str then
+        if s.isEmpty then return rflBoolTrue
+        if !Qed.containsCloseSeq s.toList then
+          let csExpr := toExpr s.toList
+          let notClose := mkLambda `cs .default (mkApp (mkConst ``List [Level.zero]) (mkConst ``Char))
+            (mkApp (mkConst ``Bool.not) (mkApp (mkConst ``Qed.containsCloseSeq) (.bvar 0)))
+          return ← Meta.mkCongrArg notClose (mkApp (mkConst ``Qed.Str.toChars_ofList) csExpr)
       if str.consumeMData.isAppOfArity ``Qed.escapeRawText 1 then return mkApp4 (mkConst ``Qed.validTextIn_rawStyle_escape) (toExpr ctxV.inP) (toExpr ctxV.interactive) (toExpr ctxV.inForm) str.consumeMData.appArg!
       emitValidMVar goalTy
   | _ => if strLitVal? str == some "" then return rflBoolTrue else emitValidMVar goalTy

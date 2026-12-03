@@ -10,7 +10,7 @@ def localKey (component key : String) : String := component ++ "@" ++ key
 def escapeHtmlStep (acc : String) : Char → String
   | '&' => acc ++ "&amp;" | '<' => acc ++ "&lt;" | '>' => acc ++ "&gt;" | '"' => acc ++ "&quot;" | '\'' => acc ++ "&#39;" | c => acc.push c
 
-def escapeHtml (s : String) : String := let cs := s.toList; if !cs.any isHtmlSpecial then s else cs.foldl escapeHtmlStep ""
+def escapeHtml (s : String) : String := let cs := Str.toChars s; if !cs.any isHtmlSpecial then s else cs.foldl escapeHtmlStep ""
 
 @[inline] private def isHtmlSpecialByte (b : UInt8) : Bool := b ≤ 62 && 34 ≤ b && (b == 60 || b == 62 || b == 38 || b == 34 || b == 39)
 
@@ -73,13 +73,13 @@ private theorem escapeHtmlLoop_eq (s : String) (cs : List Char) (pos : Nat) (acc
           ih tl.length (by rw [← hlen, hEq, List.length_append, List.length_cons]; omega) tl (pos + utf8Len mid + 1) _ (splitAt_step_ascii_one hsRest hcle) (fun _ => by omega) rfl, hEq, List.foldl_append, List.foldl_cons]
 
 private theorem escapeHtml_eq_foldl (s : String) : escapeHtml s = s.toList.foldl escapeHtmlStep "" := by
-  unfold escapeHtml; dsimp only; cases h : s.toList.any isHtmlSpecial
+  unfold escapeHtml; dsimp only; rw [Str.toChars_eq_toList]; cases h : s.toList.any isHtmlSpecial
   · simp only [Bool.not_false, ↓reduceIte, foldl_escapeHtmlStep_clean s.toList "" fun c hc => Bool.eq_false_iff.2 (List.any_eq_false.1 h c hc), String.empty_append, String.ofList_toList]
   · simp
 
 theorem escapeHtmlAcc_eq (acc s : String) : escapeHtmlAcc acc s = acc ++ escapeHtml s := by
   unfold escapeHtmlAcc; by_cases h0 : (s.utf8ByteSize == 0) = true
-  · rw [ite_eq_left h0]; obtain rfl : s = "" := String.ext ((splitAt_nil_iff (splitAt_zero s)).2 (beq_iff_eq.1 h0).symm); simp [escapeHtml]
+  · rw [ite_eq_left h0]; obtain rfl : s = "" := String.ext ((splitAt_nil_iff (splitAt_zero s)).2 (beq_iff_eq.1 h0).symm); simp [escapeHtml, Str.toChars_empty]
   · rw [ite_eq_right h0, escapeHtmlLoop_eq s s.toList 0 acc (splitAt_zero s) (fun _ => rfl), escapeHtml_eq_foldl]; simpa using foldl_escapeHtmlStep_append s.toList acc ""
 
 private theorem escapeHtml_append (a b : String) : escapeHtml (a ++ b) = escapeHtml a ++ escapeHtml b := by
@@ -100,7 +100,7 @@ private theorem foldl_escapeHtmlStep_safe : ∀ (cs : List Char) (acc : String),
 
 /-- Every character emitted by `escapeHtml` is free of `<`, `>`, `"`, and `'`. -/
 theorem escapeHtml_no_markup_or_quote (s : String) : ∀ c ∈ (escapeHtml s).toList, isMarkupOrQuote c = false := by
-  unfold escapeHtml; dsimp only; cases h : s.toList.any isHtmlSpecial
+  unfold escapeHtml; dsimp only; rw [Str.toChars_eq_toList]; cases h : s.toList.any isHtmlSpecial
   · simp only [Bool.not_false, ↓reduceIte]; rw [List.any_eq_false] at h
     exact fun c hc => (Bool.or_eq_false_iff.1 (Bool.eq_false_iff.2 (h c hc))).2
   · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
@@ -118,7 +118,7 @@ def normalizeAttrs (attrs : List (Attr msg)) : List (Attr msg) :=
   let classes := (attrs.filterMap fun | .cls c => some c | _ => none).filter (· != "")
   (if classes.isEmpty then [] else [Attr.cls (String.intercalate " " classes)]) ++ dedupAttrs (attrs.filter fun | .cls _ => false | _ => true)
 
-def sanitizeKey (k : String) : String := let cs := k.toList; if cs.all isKeyChar then k else String.ofList (cs.filter isKeyChar)
+def sanitizeKey (k : String) : String := let cs := Str.toChars k; if cs.all isKeyChar then k else String.ofList (cs.filter isKeyChar)
 def sanitizeKeyFast (k : String) : String :=
   if allAsciiBytes k isKeyByte then k else k.foldl (fun acc c => if isKeyChar c then acc.push c else acc) ""
 
@@ -130,10 +130,10 @@ private theorem foldl_filterPush_eq (p : Char → Bool) (cs : List Char) (acc : 
   funext k; unfold sanitizeKey sanitizeKeyFast
   have h2 : k.foldl (fun acc c => if isKeyChar c then acc.push c else acc) "" = String.ofList (k.toList.filter isKeyChar) := by
     rw [show k.foldl (fun acc c => if isKeyChar c then acc.push c else acc) "" = k.toList.foldl (fun acc c => if isKeyChar c then acc.push c else acc) "" by simp, foldl_filterPush_eq]; simp
-  rw [allAsciiBytes_isKeyByte, h2]
+  rw [Str.toChars_eq_toList, allAsciiBytes_isKeyByte, h2]
 
 theorem sanitizeKey_safe (k : String) : ∀ c ∈ (sanitizeKey k).toList, isKeyChar c = true := by
-  unfold sanitizeKey; dsimp only; cases h : k.toList.all isKeyChar
+  unfold sanitizeKey; dsimp only; rw [Str.toChars_eq_toList]; cases h : k.toList.all isKeyChar
   · intro c hc; simp only [Bool.false_eq_true, ↓reduceIte, String.toList_ofList] at hc; exact (List.mem_filter.1 hc).2
   · exact List.all_eq_true.1 h
 
@@ -148,9 +148,9 @@ def renderAttr (hs : Array msg) : Attr msg → String × Array msg
   | .signalBind name => (s!" data-qed-signal=\"{escapeHtml name}\"", hs)
 
 theorem renderAttr_blocks_inline_handler (hs : Array msg) (k v : String) (hon : hasOnPrefix ((sanitizeKey k).toList.map asciiLowerChar) = true) :
-    (renderAttr hs (.attr k v)).1 = "" := by simp [renderAttr, isSafeRenderedKey, hon]
+    (renderAttr hs (.attr k v)).1 = "" := by simp [renderAttr, isSafeRenderedKey, Str.toChars_eq_toList, hon]
 theorem renderAttr_blocks_srcdoc (hs : Array msg) (k v : String) (hsd : asciiLower (sanitizeKey k) = "srcdoc") :
-    (renderAttr hs (.attr k v)).1 = "" := by simp [renderAttr, isSafeRenderedKey, hsd]
+    (renderAttr hs (.attr k v)).1 = "" := by simp [renderAttr, isSafeRenderedKey, Str.toChars_eq_toList, hsd]
 theorem renderAttr_blocks_unsafe_url (hs : Array msg) (k v : String) (hurl : isUrlAttrName (sanitizeKey k) = true) (hbad : isSafeUrl v = false) :
     (renderAttr hs (.attr k v)).1 = "" := by simp [renderAttr, hurl, hbad]
 
@@ -481,22 +481,22 @@ theorem hydrate_coalesce (cs : List (Html msg)) : hydrateChildrenSpec false cs (
 
 /-! ## End-to-End Serialization & Valid-Attribute Preservation Closure -/
 
-theorem sanitizeKey_of_safe {k : String} (hk : k.toList.all isKeyChar = true) : sanitizeKey k = k := by simp [sanitizeKey, hk]
+theorem sanitizeKey_of_safe {k : String} (hk : k.toList.all isKeyChar = true) : sanitizeKey k = k := by simp [sanitizeKey, Str.toChars_eq_toList, hk]
 
 theorem renderAttr_valid_attr (hs : Array msg) {k v : String} (hv : (Attr.attr k v : Attr msg).valid = true) :
     renderAttr hs (.attr k v) = (" " ++ k ++ "=\"" ++ escapeHtml v ++ "\"", hs) := by
-  simp only [Attr.valid, Attr.validKeyValue, isSafeAttrName, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hv
+  simp only [Attr.valid, Attr.validKeyValue, isSafeAttrName, Str.toChars_eq_toList, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hv
   rcases hv with ⟨⟨hkc, hsafe⟩, hurl⟩
   have hnb : (!isSafeRenderedKey k || isUrlAttrName k && !isSafeUrl v) = false := by cases hu : isUrlAttrName k <;> rcases hurl with huF | hsUrl <;> simp_all
   simp [renderAttr, sanitizeKey_of_safe hkc, hnb]
 
 theorem renderAttr_valid_flag (hs : Array msg) {k : String} (hv : (Attr.flag k true : Attr msg).valid = true) :
     renderAttr hs (.flag k true) = (" " ++ k ++ "=\"" ++ k ++ "\"", hs) := by
-  simp only [Attr.valid, isSafeAttrName, Bool.and_eq_true] at hv; simp [renderAttr, sanitizeKey_of_safe hv.1, hv.2]
+  simp only [Attr.valid, isSafeAttrName, Str.toChars_eq_toList, Bool.and_eq_true] at hv; simp [renderAttr, sanitizeKey_of_safe hv.1, hv.2]
 
 theorem renderAttr_valid_on (hs : Array msg) {ev : String} (m : msg) (hv : (Attr.on ev m).valid = true) (hne : ev ≠ "") :
     renderAttr hs (.on ev m) = (" data-qed-on-" ++ ev ++ "=\"" ++ toString hs.size ++ "\"", hs.push m) := by
-  simp only [Attr.valid, isSafeAttrName, Bool.and_eq_true] at hv
+  simp only [Attr.valid, isSafeAttrName, Str.toChars_eq_toList, Bool.and_eq_true] at hv
   simp [renderAttr, sanitizeKey_of_safe hv.1, Bool.eq_false_iff.2 fun h => hne (String.isEmpty_iff.1 h)]
 
 private abbrev NoAngle (c : Char) : Prop := c ≠ '<' ∧ c ≠ '>'

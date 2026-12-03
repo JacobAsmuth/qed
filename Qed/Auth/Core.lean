@@ -89,7 +89,7 @@ theorem validateJwtClaims_rejects_empty_sub (h : c.sub = "") : (validateJwtClaim
 end JwtValidation
 
 def isSafeReturnTo (s : String) : Bool :=
-  match s.toList with
+  match Str.toChars s with
   | '/' :: '/' :: _ | '/' :: '\\' :: _ => false
   | '/' :: rest => rest.all fun c => c != '\\' && c != '\r' && c != '\n' && c != '\x00' && decide (32 ≤ c.toNat ∧ c.toNat ≠ 127)
   | _ => false

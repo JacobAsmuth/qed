@@ -194,7 +194,7 @@ private theorem splitSlash_joinSlash : ∀ (segs : List String),
       exact congrArg (s₁ :: ·) (splitSlash_joinSlash (s₂ :: rest) fun x hx => hs x (.tail _ hx))
 theorem Router.fromURL_toURL {α : Type} [Router α] (a : α) (hne : ∀ s ∈ Router.print a, s ≠ "") :
     Router.fromURL (Router.toURL a) = some a := by
-  unfold Router.fromURL Router.toURL splitSlash Str.splitChar stripQueryAndHash; rw [String.toList_ofList]
+  unfold Router.fromURL Router.toURL splitSlash Str.splitChar stripQueryAndHash; simp only [Str.toChars_eq_toList, String.toList_ofList]
   let segs := (Router.print a).map encodeSeg
   have hnonempty : ∀ s ∈ segs, s ≠ "" ∧ s.toList.all isPctEncodedChar = true := fun s hs => by
     rcases List.mem_map.1 hs with ⟨raw, hraw, rfl⟩
@@ -210,7 +210,7 @@ theorem Router.fromURL_toURL {α : Type} [Router α] (a : α) (hne : ∀ s ∈ R
   have hall : (joinSlash segs).toList.all (fun c => c != '#' && c != '?') = true :=
     joinSlash_all _ rfl _ fun s hs => List.all_eq_true.2 fun c hc => by
       have ⟨_, hq, hh⟩ := isPctEncodedChar_props (List.all_eq_true.1 (hnonempty s hs).2 c hc); simp [bne_iff_ne, hq, hh]
-  rw [hdrop, String.toList_ofList, List.takeWhile_cons, ite_eq_left (by decide : ('/' != '#' && '/' != '?') = true),
+  rw [hdrop, List.takeWhile_cons, ite_eq_left (by decide : ('/' != '#' && '/' != '?') = true),
     list_takeWhile_eq_self _ fun c hc => List.all_eq_true.1 hall c hc,
     show Str.splitCharAux '/' [] [] ('/' :: (joinSlash segs).toList) = "" :: Str.splitCharAux '/' [] [] (joinSlash segs).toList by
       simp only [Str.splitCharAux, beq_self_eq_true, ↓reduceIte]; rw [Str.splitCharAux_acc]; rfl]

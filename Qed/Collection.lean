@@ -245,14 +245,16 @@ inductive QedLoopStep (σ ρ : Type) where
   | ret (st : σ) (val : ρ)
 deriving Inhabited, DecidableEq, Repr
 
-/-- Unified iterable class for `for x in xs:` over `List`, `Array`, and `QedRange`. -/
+/-- Unified iterable class for `for x in xs:` over `List`, `Array`, `QedRange`, and `String`. -/
 class QedIterable (C : Type) (α : outParam Type) where toList : C → List α
 instance {α : Type} : QedIterable (List α) α := ⟨id⟩
 instance {α : Type} : QedIterable (Array α) α := ⟨Array.toList⟩
 instance : QedIterable QedRange Nat := ⟨QedRange.toList⟩
-@[simp] theorem qedIterable_toList_list  {α : Type} (xs : List α)  : QedIterable.toList xs = xs := rfl
-@[simp] theorem qedIterable_toList_array {α : Type} (xs : Array α) : QedIterable.toList xs = xs.toList := rfl
-@[simp] theorem qedIterable_toList_range (r : QedRange)            : QedIterable.toList r = r.toList := rfl
+instance : QedIterable String Char := ⟨Qed.Str.toChars⟩
+@[simp] theorem qedIterable_toList_list   {α : Type} (xs : List α)  : QedIterable.toList xs = xs := rfl
+@[simp] theorem qedIterable_toList_array  {α : Type} (xs : Array α) : QedIterable.toList xs = xs.toList := rfl
+@[simp] theorem qedIterable_toList_range  (r : QedRange)            : QedIterable.toList r = r.toList := rfl
+@[simp] theorem qedIterable_toList_string (s : String)              : QedIterable.toList s = Qed.Str.toChars s := rfl
 
 /-- Closure-free pure fold for `for x in xs:` with mutable state `σ` and early `break`/`return`. -/
 def qedForFoldList {α σ ρ : Type} (xs : List α) (st : σ) (body : σ → α → QedLoopStep σ ρ) : σ × Option ρ :=

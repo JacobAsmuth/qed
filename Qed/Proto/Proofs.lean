@@ -223,7 +223,7 @@ private theorem decodeHexList_encodeHexList : ∀ (xs : List UInt8), decodeHexLi
       have hb : b.toNat < 256 := b.toBitVec.isLt
       simp only [encodeHexList, decodeHexList, unhexByte, unhexNat?_hexDigitLower (show b.toNat / 16 < 16 by omega), unhexNat?_hexDigitLower (show b.toNat % 16 < 16 by omega), Option.bind_some, Option.map_some, show UInt8.ofNat (b.toNat / 16 * 16 + b.toNat % 16) = b by rw [show b.toNat / 16 * 16 + b.toNat % 16 = b.toNat by omega]; exact UInt8.ofNat_toNat, decodeHexList_encodeHexList bs]
 
-theorem decodeHex_encodeHex (b : ByteArray) : decodeHex (encodeHex b) = .ok b := by simp [encodeHex, decodeHex, String.toList_ofList, decodeHexList_encodeHexList]
+theorem decodeHex_encodeHex (b : ByteArray) : decodeHex (encodeHex b) = .ok b := by simp [encodeHex, decodeHex, Str.toChars_ofList, decodeHexList_encodeHexList]
 
 theorem encodeHex_encode_injective {α : Type} {p : String} (enc : α → ByteArray) (dec : ByteArray → Except String α) (hinv : ∀ x, dec (enc x) = .ok x)
     {a b : α} (h : p ++ encodeHex (enc a) = p ++ encodeHex (enc b)) : a = b := by
@@ -279,7 +279,7 @@ private theorem decodeHexBytesLoop_even (s : String) (i : Nat) (out res : ByteAr
   | case1 _ _ _ _ _ _ ih => have := ih res h; omega | case3 _ _ _ heq => have := beq_iff_eq.1 heq; omega | case2 | case4 => cases h
 
 @[csimp] theorem decodeHex_eq_fast : @decodeHex = @decodeHexFast := by
-  funext s; unfold decodeHex decodeHexFast; dsimp only
+  funext s; unfold decodeHex decodeHexFast; dsimp only; rw [Str.toChars_eq_toList]
   have hloop := decodeHexBytesLoop_eq s s.toList 0 (ByteArray.emptyWithCapacity (s.utf8ByteSize >>> 1)) (splitAt_zero s)
   simp only [show (ByteArray.emptyWithCapacity (s.utf8ByteSize >>> 1)).data = #[] from rfl, Array.empty_append] at hloop
   split

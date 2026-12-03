@@ -215,11 +215,11 @@ private def reservedEnvNames : List String :=
    "QED_RPC_ALLOWED_ORIGINS", "QED_WS_ALLOWED_ORIGINS", "QED_AUTH_SECRET", "QED_AUTH_SECRET_PREV", "QED_AUTH_REQUIRE_EXP", "QED_HOST", "QED_WORKERS", "QED_BLOCKING_THREADS", "QED_RATE_LIMIT_RPS", "QED_RATE_LIMIT_BURST"]
 def isValidEnvVarName (s : String) : Bool :=
   let isA (c : Char) := ('A' ≤ c && c ≤ 'Z') || ('a' ≤ c && c ≤ 'z') || c == '_'
-  let u := s.toUpper
-  match s.toList with
+  let u := Qed.Str.toUpper s
+  match Qed.Str.toChars s with
   | [] => false
-  | first :: rest => s.length <= 128 && isA first && rest.all (fun c => isA c || ('0' ≤ c && c ≤ '9')) &&
-      !(reservedEnvNames.contains u || ["K_", "LD_", "SSL_CERT_", "CLOUD_RUN_", "QED_EXT_"].any (u.startsWith ·))
+  | first :: rest => rest.length < 128 && isA first && rest.all (fun c => isA c || ('0' ≤ c && c ≤ '9')) &&
+      !(reservedEnvNames.contains u || ["K_", "LD_", "SSL_CERT_", "CLOUD_RUN_", "QED_EXT_"].any (Qed.Str.startsWith u ·))
 
 private def NoCrlf (s : String) : Prop := ∀ c ∈ s.toList, c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00'
 private theorem noCrlf_of_bytePred (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false) (s : String) (hall : ∀ b ∈ s.toByteArray.data.toList, p b = true) : NoCrlf s :=
@@ -377,7 +377,7 @@ private theorem joinDelim_safe {sep : Char} (hsep : isSafeExtSuffixChar sep = tr
 private def encodeMultiSegElem (seg : String) : Except ApiError String :=
   if seg.isEmpty || seg == "." || seg == ".." then .error (ApiError.badRequest "invalid multi-segment URL path component") else encodeSingleSeg seg
 def encodeMultiSeg (s : String) : Except ApiError String := do
-  let trimmed := match s.toList with | '/' :: cs => String.ofList cs | _ => s
+  let trimmed := match Qed.Str.toChars s with | '/' :: cs => String.ofList cs | _ => s
   let segs ← match Qed.Str.splitChar trimmed '/' with | [] => .error (ApiError.badRequest "multi-segment URL path cannot be empty") | xs => xs.mapM encodeMultiSegElem
   return joinDelim '/' segs
 theorem encodeMultiSeg_safe {s out : String} (h : encodeMultiSeg s = .ok out) : out.toList.all isSafeExtSuffixChar = true := by

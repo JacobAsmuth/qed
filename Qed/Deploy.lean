@@ -90,14 +90,14 @@ def isValidEgressOrigin (s : String) : Bool :=
 def isValidDbShortName (s : String) : Bool := checkAsciiIdent 1 63 isAsciiAlpha (fun c => isAsciiAlnum c || c == '_') (s := s)
 
 def isValidAssetPath (p : String) : Bool :=
-  let cs := p.toList
+  let cs := Qed.Str.toChars p
   if cs.isEmpty || Env.hasCtrlOrWs p "\\?#" (forbidWs := false) then false
   else
     let rel := match cs with | '/' :: rest => rest | _ => cs
     if rel.isEmpty then false
     else
       let segs := splitCharAux '/' rel []
-      let lastOk := (segs.getLast?.map fun last => let low := last.map asciiToLower; low != "qed_deploy.json".toList && low != "qed_manifest.json".toList).getD false
+      let lastOk := (segs.getLast?.map fun last => let low := last.map asciiToLower; low != Qed.Str.toChars "qed_deploy.json" && low != Qed.Str.toChars "qed_manifest.json").getD false
       lastOk && segs.all fun seg => !seg.isEmpty && seg != ['.'] && seg != ['.', '.']
 
 private def checkAll (xs : List (Bool × String)) : Except String Unit :=

@@ -18,17 +18,17 @@ private def dropWhileWs : List Char → List Char
   | [] => []
   | c :: cs => if isWs c then dropWhileWs cs else c :: cs
 
-def trimLeft (s : String) : String := String.ofList (dropWhileWs s.toList)
-def trimRight (s : String) : String := String.ofList (dropWhileWs s.toList.reverse).reverse
-def trim (s : String) : String := String.ofList (dropWhileWs (dropWhileWs s.toList).reverse).reverse
+def trimLeft (s : String) : String := String.ofList (dropWhileWs (toChars s))
+def trimRight (s : String) : String := String.ofList (dropWhileWs (toChars s).reverse).reverse
+def trim (s : String) : String := String.ofList (dropWhileWs (dropWhileWs (toChars s)).reverse).reverse
 
-def toLower (s : String) : String := String.ofList (s.toList.map Char.toLower)
-def toUpper (s : String) : String := String.ofList (s.toList.map Char.toUpper)
+def toLower (s : String) : String := String.ofList ((toChars s).map Char.toLower)
+def toUpper (s : String) : String := String.ofList ((toChars s).map Char.toUpper)
 
-def startsWith (s pfx : String) : Bool := listStartsWith s.toList pfx.toList
-def endsWith (s sfx : String) : Bool := listStartsWith s.toList.reverse sfx.toList.reverse
+def startsWith (s pfx : String) : Bool := listStartsWith (toChars s) (toChars pfx)
+def endsWith (s sfx : String) : Bool := listStartsWith (toChars s).reverse (toChars sfx).reverse
 def contains (haystack needle : String) : Bool :=
-  if needle.isEmpty then true else listContains needle.toList haystack.toList
+  if needle.isEmpty then true else listContains (toChars needle) (toChars haystack)
 
 def containsCI (haystack needle : String) : Bool :=
   contains (toLower haystack) (toLower needle)
@@ -46,18 +46,19 @@ def likeMatch (pat str : List Char) : Nat → Bool
       | _, _ => false
 
 def like (s pat : String) : Bool :=
-  likeMatch pat.toList s.toList (pat.length + s.length + 2)
+  let pcs := toChars pat; let scs := toChars s
+  likeMatch pcs scs (pcs.length + scs.length + 2)
 
 def ilike (s pat : String) : Bool :=
   like (toLower s) (toLower pat)
 
-def take (s : String) (n : Nat) : String := String.ofList (s.toList.take n)
-def drop (s : String) (n : Nat) : String := String.ofList (s.toList.drop n)
+def take (s : String) (n : Nat) : String := String.ofList ((toChars s).take n)
+def drop (s : String) (n : Nat) : String := String.ofList ((toChars s).drop n)
 
 def truncate (s : String) (maxLen : Nat) (ellipsis : String := "...") : String :=
-  if s.length ≤ maxLen then s
-  else if maxLen ≤ ellipsis.length then take s maxLen
-  else take s (maxLen - ellipsis.length) ++ ellipsis
+  if charLen s ≤ maxLen then s
+  else if maxLen ≤ charLen ellipsis then take s maxLen
+  else take s (maxLen - charLen ellipsis) ++ ellipsis
 
 private def splitAux (sep : List Char) (sepLen : Nat) (cur : List Char) (acc : List String) : Nat → List Char → List String
   | 0, xs => (String.ofList (cur.reverse ++ xs) :: acc).reverse
@@ -68,9 +69,9 @@ private def splitAux (sep : List Char) (sepLen : Nat) (cur : List Char) (acc : L
 
 def split (s sep : String) : List String :=
   if sep.isEmpty then [s]
-  else match sep.toList with
+  else match toChars sep with
     | [c] => splitChar s c
-    | sepCs => splitAux sepCs sepCs.length [] [] (s.length + 1) s.toList
+    | sepCs => let scs := toChars s; splitAux sepCs sepCs.length [] [] (scs.length + 1) scs
 
 def replace (s old new : String) : String :=
   if old.isEmpty then s else String.intercalate new (split s old)
@@ -79,20 +80,20 @@ private theorem dropWhileWs_length_le : ∀ cs : List Char, (dropWhileWs cs).len
   | [] => Nat.le_refl 0
   | c :: cs => by unfold dropWhileWs; split; exact Nat.le_trans (dropWhileWs_length_le cs) (Nat.le_succ _); exact Nat.le_refl _
 
-theorem take_length (s : String) (n : Nat) : (take s n).length = min s.length n := by simp only [take, String.length_ofList, List.length_take, String.length_toList]; exact Nat.min_comm _ _
+theorem take_length (s : String) (n : Nat) : (take s n).length = min s.length n := by simp only [take, String.length_ofList, List.length_take, toChars_eq_toList, String.length_toList]; exact Nat.min_comm _ _
 theorem take_length_le (s : String) (n : Nat) : (take s n).length ≤ n := by rw [take_length]; exact Nat.min_le_right _ _
-theorem drop_length (s : String) (n : Nat) : (drop s n).length = s.length - n := by simp only [drop, String.length_ofList, List.length_drop, String.length_toList]
-theorem trimLeft_length_le (s : String) : (trimLeft s).length ≤ s.length := by simpa only [trimLeft, String.length_ofList, String.length_toList] using dropWhileWs_length_le s.toList
-theorem trimRight_length_le (s : String) : (trimRight s).length ≤ s.length := by simpa only [trimRight, String.length_ofList, List.length_reverse, String.length_toList] using dropWhileWs_length_le s.toList.reverse
+theorem drop_length (s : String) (n : Nat) : (drop s n).length = s.length - n := by simp only [drop, String.length_ofList, List.length_drop, toChars_eq_toList, String.length_toList]
+theorem trimLeft_length_le (s : String) : (trimLeft s).length ≤ s.length := by simpa only [trimLeft, String.length_ofList, toChars_eq_toList, String.length_toList] using dropWhileWs_length_le s.toList
+theorem trimRight_length_le (s : String) : (trimRight s).length ≤ s.length := by simpa only [trimRight, String.length_ofList, List.length_reverse, toChars_eq_toList, String.length_toList] using dropWhileWs_length_le s.toList.reverse
 theorem trim_length_le (s : String) : (trim s).length ≤ s.length := by
   have : (dropWhileWs (dropWhileWs s.toList).reverse).reverse.length ≤ s.toList.length := by
     rw [List.length_reverse]; exact Nat.le_trans (dropWhileWs_length_le _) (by rw [List.length_reverse]; exact dropWhileWs_length_le _)
-  simpa only [trim, String.length_ofList, String.length_toList] using this
-theorem toLower_length (s : String) : (toLower s).length = s.length := by simp only [toLower, String.length_ofList, List.length_map, String.length_toList]
-theorem toUpper_length (s : String) : (toUpper s).length = s.length := by simp only [toUpper, String.length_ofList, List.length_map, String.length_toList]
+  simpa only [trim, String.length_ofList, toChars_eq_toList, String.length_toList] using this
+theorem toLower_length (s : String) : (toLower s).length = s.length := by simp only [toLower, String.length_ofList, List.length_map, toChars_eq_toList, String.length_toList]
+theorem toUpper_length (s : String) : (toUpper s).length = s.length := by simp only [toUpper, String.length_ofList, List.length_map, toChars_eq_toList, String.length_toList]
 theorem truncate_length (s : String) (maxLen : Nat) (ellipsis : String := "...") :
     (truncate s maxLen ellipsis).length = min s.length maxLen := by
-  unfold truncate; split; · omega
+  unfold truncate; simp only [charLen_eq_length]; split; · omega
   · split; · exact take_length s maxLen
     · rw [String.length_append, take_length]; omega
 
@@ -103,7 +104,8 @@ attribute [irreducible] trimLeft trimRight trim toLower toUpper contains contain
 end Str
 
 private def padZero (w : Nat) (s : String) : String :=
-  if s.length < w then String.ofList (List.replicate (w - s.length) '0') ++ s else s
+  let len := Str.charLen s
+  if len < w then String.ofList (List.replicate (w - len) '0') ++ s else s
 private def padNat (w n : Nat) : String := padZero w (Nat.repr n)
 private def pad2 (n : Nat) : String := padNat 2 n
 private def fmtYmd (y : Int) (m d : Nat) : String :=
@@ -139,7 +141,7 @@ private theorem parseNatAux_repZero : ∀ k xs, Str.parseNatAux 0 (List.replicat
   | k + 1, xs => by simp only [List.replicate_succ, List.cons_append, Str.parseNatAux]; exact parseNatAux_repZero k xs
 
 private theorem padNat_noDash (w n : Nat) : '-' ∉ (padNat w n).toList := by
-  unfold padNat padZero; have hdig : '-' ∉ (Nat.repr n).toList := Str.nat_toString_not_mem (by decide) n
+  unfold padNat padZero; dsimp only; have hdig : '-' ∉ (Nat.repr n).toList := Str.nat_toString_not_mem (by decide) n
   split
   · rw [String.toList_append, String.toList_ofList, List.mem_append]
     exact fun h => h.elim (fun hr => by cases List.eq_of_mem_replicate hr) hdig
@@ -147,25 +149,25 @@ private theorem padNat_noDash (w n : Nat) : '-' ∉ (padNat w n).toList := by
 
 private theorem parseNat?_padNat (w n : Nat) : Str.parseNat? (padNat w n) = some n := by
   have hrep (k : Nat) : Str.parseNat? (String.ofList (List.replicate k '0') ++ Nat.repr n) = some n := by
-    unfold Str.parseNat? Nat.repr Nat.toDigits; rw [String.toList_append, String.toList_ofList, String.toList_ofList]
+    unfold Str.parseNat? Nat.repr Nat.toDigits; rw [Str.toChars_eq_toList, String.toList_append, String.toList_ofList, String.toList_ofList]
     have hne := Str.toDigitsCore_ne_nil n n []
     cases hEq : List.replicate k '0' ++ Nat.toDigitsCore 10 (n + 1) n [] with
     | nil => exact absurd (List.append_eq_nil_iff.1 hEq).2 hne
     | cons _ _ => dsimp only; rw [← hEq, parseNatAux_repZero, Str.parseNatAux_toDigitsCore n n [] (Nat.le_refl n)]; rfl
-  unfold padNat padZero; split
+  unfold padNat padZero; dsimp only; split
   · exact hrep _
   · exact Str.parseNat?_repr n
 
 private theorem splitChar_sep (s : String) (a : String) (ha : '-' ∉ a.toList) :
     Str.splitChar (a ++ "-" ++ s) '-' = a :: Str.splitChar s '-' := by
-  unfold Str.splitChar
+  unfold Str.splitChar; rw [Str.toChars_eq_toList, Str.toChars_eq_toList]
   rw [show (a ++ "-" ++ s).toList = a.toList ++ '-' :: s.toList by simp [String.toList_append, List.append_assoc],
       Str.splitCharAux_append_not_mem '-' a.toList s.toList [] [] ha, Str.splitCharAux_acc,
       List.reverse_nil, List.nil_append, String.ofList_toList]
   rfl
 
 private theorem splitChar_single (a : String) (ha : '-' ∉ a.toList) : Str.splitChar a '-' = [a] := by
-  unfold Str.splitChar; rw [Str.splitCharAux_not_mem '-' a.toList [] [] ha, List.reverse_nil, List.nil_append, String.ofList_toList]; rfl
+  unfold Str.splitChar; rw [Str.toChars_eq_toList, Str.splitCharAux_not_mem '-' a.toList [] [] ha, List.reverse_nil, List.nil_append, String.ofList_toList]; rfl
 
 private theorem splitChar_ymd (a b c : String) (ha : '-' ∉ a.toList) (hb : '-' ∉ b.toList) (hc : '-' ∉ c.toList) :
     Str.splitChar (a ++ "-" ++ b ++ "-" ++ c) '-' = [a, b, c] := by
@@ -407,7 +409,7 @@ def toIsoString (t : Timestamp) : String :=
   s!"{fmtYmd yr mo dy}T{pad2 hh}:{pad2 mm}:{pad2 ss}{frac}Z"
 
 private def parseTzOffsetSec? (s : String) : Option Int :=
-  match s.toList with
+  match Str.toChars s with
   | ['Z'] | ['z'] | [] => some 0
   | sgn :: rest =>
       if sgn != '+' && sgn != '-' then none
@@ -416,8 +418,9 @@ private def parseTzOffsetSec? (s : String) : Option Int :=
         let tail := String.ofList rest
         match Str.splitChar tail ':' with
         | [hs] =>
-            if hs.length == 2 then (Str.parseNat? hs).map fun h => mult * Int.ofNat (h * 3600)
-            else if hs.length == 4 then do
+            let hlen := Str.charLen hs
+            if hlen == 2 then (Str.parseNat? hs).map fun h => mult * Int.ofNat (h * 3600)
+            else if hlen == 4 then do
               let h ← Str.parseNat? (Str.take hs 2); let m ← Str.parseNat? (Str.drop hs 2)
               some (mult * Int.ofNat (h * 3600 + m * 60))
             else none
@@ -432,7 +435,8 @@ private def parseTzOffsetSec? (s : String) : Option Int :=
 private def parseFracMicros? (s : String) : Option Nat :=
   if s.isEmpty then some 0
   else
-    let six := if s.length >= 6 then Str.take s 6 else s ++ String.ofList (List.replicate (6 - s.length) '0')
+    let len := Str.charLen s
+    let six := if len >= 6 then Str.take s 6 else s ++ String.ofList (List.replicate (6 - len) '0')
     Str.parseNat? six
 
 private def splitTimeAndTz (s : String) : String × String :=
@@ -442,7 +446,7 @@ private def splitTimeAndTz (s : String) : String × String :=
         if c == 'Z' || c == 'z' || c == '+' || c == '-' then
           (String.ofList acc.reverse, String.ofList (c :: rest))
         else go rest (c :: acc)
-  go s.toList []
+  go (Str.toChars s) []
 
 def fromDateTime (d : Date) (hour minute : Nat) (tzOffsetMin : Int := 0) : Timestamp :=
   let hh := min hour 23; let mm := min minute 59
@@ -519,7 +523,7 @@ def isLowerHexChar (c : Char) : Bool :=
   let n := c.toNat; (48 ≤ n && n ≤ 57) || (97 ≤ n && n ≤ 102)
 
 def isValidUuid (s : String) : Bool :=
-  let cs := s.toList
+  let cs := Str.toChars s
   cs.length == 36 &&
   (cs.zipIdx.all fun (c, i) =>
     if i == 8 || i == 13 || i == 18 || i == 23 then c == '-' else isLowerHexChar c)
@@ -587,7 +591,7 @@ private theorem list_map_eq_self {α : Type} (f : α → α) : ∀ (xs : List α
 private theorem uuid_char_ok {s : String} (h : isValidUuid s = true) (c : Char) (hc : c ∈ s.toList) :
     c = '-' ∨ isLowerHexChar c = true := by
   unfold isValidUuid at h
-  simp only [Bool.and_eq_true, List.all_eq_true] at h
+  simp only [Str.toChars_eq_toList, Bool.and_eq_true, List.all_eq_true] at h
   have ⟨i, hi, hci⟩ := List.getElem_of_mem hc
   have hmem : (c, i) ∈ s.toList.zipIdx := by
     have := List.getElem_mem (l := s.toList.zipIdx) (n := i) (by simp [hi])
@@ -610,7 +614,7 @@ private theorem trim_isValidUuid {s : String} (h : isValidUuid s = true) : Str.t
     | [], _ => rfl
     | c :: cs, hall => by unfold Str.dropWhileWs; simp [hall c (List.mem_cons_self ..)]
   unfold Str.trim
-  rw [hdrop s.toList hnoWs, hdrop s.toList.reverse (fun c hc => hnoWs c (List.mem_reverse.1 hc)), List.reverse_reverse, String.ofList_toList]
+  rw [Str.toChars_eq_toList, hdrop s.toList hnoWs, hdrop s.toList.reverse (fun c hc => hnoWs c (List.mem_reverse.1 hc)), List.reverse_reverse, String.ofList_toList]
 
 private theorem toLower_isValidUuid {s : String} (h : isValidUuid s = true) : Str.toLower s = s := by
   have hfix : ∀ c ∈ s.toList, c.toLower = c := by
@@ -627,7 +631,7 @@ private theorem toLower_isValidUuid {s : String} (h : isValidUuid s = true) : St
           omega
         unfold Char.toLower; simp [hnotU]
   unfold Str.toLower
-  rw [list_map_eq_self Char.toLower s.toList hfix, String.ofList_toList]
+  rw [Str.toChars_eq_toList, list_map_eq_self Char.toLower s.toList hfix, String.ofList_toList]
 
 theorem parse?_raw (u : Uuid) : Uuid.parse? u.raw = some u := by
   unfold Uuid.parse?
@@ -767,7 +771,7 @@ private def tokenizeWordsAux : List Char → List Char → List String → List 
       else if cur.isEmpty then tokenizeWordsAux rest [] acc
       else tokenizeWordsAux rest [] (String.ofList cur.reverse :: acc)
 
-def tokenizeWords (s : String) : List String := tokenizeWordsAux s.toList [] []
+def tokenizeWords (s : String) : List String := tokenizeWordsAux (toChars s) [] []
 
 /-- Pure approximation of PostgreSQL `to_tsvector @@ websearch_to_tsquery` for `example` tests. -/
 def ftsMatch (doc query : String) : Bool :=
@@ -791,7 +795,7 @@ private def trigramsOfWordAux : List Char → List String → List String
   | _, acc => acc
 
 private def trigramsOf (s : String) : List String :=
-  let raw := (tokenizeWords s).flatMap fun w => trigramsOfWordAux ([' ', ' '] ++ w.toList ++ [' ']) []
+  let raw := (tokenizeWords s).flatMap fun w => trigramsOfWordAux ([' ', ' '] ++ toChars w ++ [' ']) []
   raw.foldl (init := []) fun acc tg => if acc.contains tg then acc else tg :: acc
 
 /-- Pure PostgreSQL `pg_trgm` `similarity(a, b)` (Jaccard similarity of padded word trigrams). -/
@@ -884,11 +888,11 @@ private def matchSeq (ci anchorEnd : Bool) : Nat → RxSeq → List Char → Boo
       | _ => false
 
 private def regexTest (ci : Bool) (s pat : String) : Bool :=
-  let pcs0 := pat.toList
+  let pcs0 := toChars pat
   let (anchorStart, pcs1) := match pcs0 with | '^' :: r => (true, r) | _ => (false, pcs0)
   let (anchorEnd, pcs2) := match pcs1.reverse with | '$' :: r => (true, r.reverse) | _ => (false, pcs1)
   let (alts, _) := parseRx 16 pcs2
-  let scs := s.toList
+  let scs := toChars s
   let fuel := scs.length * 4 + pcs2.length * 4 + 32
   let checkAt (inp : List Char) : Bool := alts.any fun seq => matchSeq ci anchorEnd fuel seq inp
   if anchorStart then checkAt scs

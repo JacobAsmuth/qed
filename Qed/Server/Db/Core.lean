@@ -142,7 +142,7 @@ private def parsePgArrElems : Nat → List Char → List (Option String) → Exc
         | _ => .error "pg array literal: expected ',' or '}'"
 
 def parsePgArray (s : String) : Except String (List (Option String)) :=
-  match s.toList with
+  match Qed.Str.toChars s with
   | ['{', '}'] => .ok [] | '{' :: rest => parsePgArrElems (rest.length + 2) rest []
   | _ => .error s!"invalid PostgreSQL array literal '{s}'"
 
@@ -168,10 +168,10 @@ def endsWithLikeVal (s : String) : SqlVal := .text ("%" ++ escapeLikePattern s)
 @[inline] def isSqlIdentHeadChar (c : Char) : Bool := let n := c.toNat; (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122) || n == 95
 @[inline] def isSqlIdentBodyChar (c : Char) : Bool := let n := c.toNat; (48 ≤ n && n ≤ 57) || isSqlIdentHeadChar c
 def isSafeSqlIdent (s : String) : Bool :=
-  match s.toList with | [] => false | c :: cs => isSqlIdentHeadChar c && cs.all isSqlIdentBodyChar && decide (cs.length < 63)
+  match Qed.Str.toChars s with | [] => false | c :: cs => isSqlIdentHeadChar c && cs.all isSqlIdentBodyChar && decide (cs.length < 63)
 
 def isSafeExtName (s : String) : Bool :=
-  match s.toList with | [] => false | c :: cs => isSqlIdentHeadChar c && cs.all (fun ch => isSqlIdentBodyChar ch || ch == '-') && decide (cs.length < 63)
+  match Qed.Str.toChars s with | [] => false | c :: cs => isSqlIdentHeadChar c && cs.all (fun ch => isSqlIdentBodyChar ch || ch == '-') && decide (cs.length < 63)
 
 def quotePgIdent (s : String) : String := "\"" ++ s.replace "\"" "\"\"" ++ "\""
 def escapeSqlLit (s : String) : String := s.replace "'" "''"
@@ -191,7 +191,7 @@ def fnv1aHexN (digits : Nat) (bytes : ByteArray) : String :=
   String.ofList <| (List.range digits).map fun i => hex[((h >>> UInt64.ofNat ((digits - 1 - i) * 4)) &&& 0xF).toNat]!
 
 def fnv1aHex8 (bytes : ByteArray) : String := fnv1aHexN 8 bytes
-def fitPgIdent (s : String) : String := if s.length ≤ 63 && s.utf8ByteSize ≤ 63 then s else String.ofList (takeUtf8Bytes s.toList 54) ++ "_" ++ fnv1aHex8 s.toUTF8
+def fitPgIdent (s : String) : String := if Qed.Str.charLen s ≤ 63 && s.utf8ByteSize ≤ 63 then s else String.ofList (takeUtf8Bytes (Qed.Str.toChars s) 54) ++ "_" ++ fnv1aHex8 s.toUTF8
 
 structure SqlIdent where (raw : String) (valid : isSafeSqlIdent raw = true) deriving DecidableEq
 instance : Inhabited SqlIdent := ⟨⟨"id", rfl⟩⟩
@@ -226,6 +226,7 @@ macro_rules | `(sql!$s:str) => `(Qed.Server.Db.SqlIdent.mk $s rfl)
 theorem isSafeSqlIdent_all_body {s : String} (h : isSafeSqlIdent s = true) :
     ∀ c ∈ s.toList, isSqlIdentBodyChar c = true := by
   unfold isSafeSqlIdent at h
+  rw [Qed.Str.toChars_eq_toList] at h
   rcases hcs : s.toList with _ | ⟨hd, tl⟩
   · rw [hcs] at h; contradiction
   · rw [hcs] at h; simp only [Bool.and_eq_true, List.all_eq_true] at h
@@ -1288,7 +1289,7 @@ private def isSingleParenExpr (s : String) : Bool :=
     | '(' :: rest, depth, _ => go rest (depth + 1) true
     | ')' :: rest, depth, seen => if depth == 0 then false else if depth == 1 then rest.isEmpty else go rest (depth - 1) seen
     | _ :: rest, depth, seen => if seen && depth == 0 then false else go rest depth seen
-  go s.toList 0 false
+  go (Qed.Str.toChars s) 0 false
 private def wrapIdxExpr (e : String) : String :=
   let s := e.trimAscii.toString
   if (s.startsWith "\"" && s.endsWith "\"" && ((s.drop 1).dropEnd 1).all isSqlIdentBodyChar) || isSingleParenExpr s then s else "(" ++ s ++ ")"

@@ -18,17 +18,17 @@ private theorem stripCommentOpenLoop_mem : ∀ (cs : List Char) (b : Bool) {c : 
       · exact (List.mem_cons.1 hc).elim (· ▸ List.mem_cons_self ..) (List.mem_cons_of_mem x <| stripCommentOpenLoop_mem xs (x == '/') ·)
 
 private theorem sanitizeWith_safe (p : Char → Bool) (s : String) : ∀ c ∈ (sanitizeWith p s).toList, p c = true := by
-  unfold sanitizeWith; dsimp only; split
+  unfold sanitizeWith; dsimp only; rw [Str.toChars_eq_toList]; split
   · exact List.all_eq_true.1 ‹_›
   · exact fun _ hc => (List.mem_filter.1 (String.toList_ofList ▸ hc)).2
 
 private theorem sanitizeCssWith_safe (p : Char → Bool) (s : String) : ∀ c ∈ (sanitizeCssWith p s).toList, p c = true := by
-  unfold sanitizeCssWith; dsimp only; split
+  unfold sanitizeCssWith; dsimp only; rw [Str.toChars_eq_toList]; split
   · exact fun c hc => sanitizeWith_safe p s c (stripCommentOpenLoop_mem _ false (by simpa [stripCommentOpen] using hc))
   · exact sanitizeWith_safe p s
 
 private theorem sanitizeCssWith_no_comment (p : Char → Bool) (s : String) : hasCommentOpen (sanitizeCssWith p s).toList = false := by
-  unfold sanitizeCssWith; dsimp only; split
+  unfold sanitizeCssWith; dsimp only; rw [Str.toChars_eq_toList]; split
   · simpa [hasCommentOpen, stripCommentOpen] using hasCommentOpenLoop_stripCommentOpenLoop _ false
   · exact Bool.eq_false_iff.2 ‹_›
 

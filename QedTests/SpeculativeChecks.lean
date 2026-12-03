@@ -158,7 +158,7 @@ private def step {S M C : Type} (upd : S → M → S × C) (st : S) (m : M) : S 
 private def runTrace {S M C : Type} (upd : S → M → S × C) (st : S) (ms : List M) : S := ms.foldl (step upd) st
 private def mkOrderOk (qty v : Nat) (h : v ≤ 10000) : StoreSrv.placeOrder_Outcome qty := .ok ⟨v, h⟩
 private def mkSpecBook (slot : Nat) (hSlot : slot ≤ 1000) (stock : Nat) (hStock : stock ≤ 10000) : SpecBook :=
-  { slot := ⟨slot, by simp [Codec.refine, Codec.nat]; exact hSlot⟩, title := ⟨"Lean 4", by simp [Codec.refine, Codec.text]; decide⟩, stock := ⟨stock, by simp [Codec.refine, Codec.nat]; exact hStock⟩ }
+  { slot := ⟨slot, by simp [Codec.refine, Codec.nat]; exact hSlot⟩, title := ⟨"Lean 4", by simp [Codec.refine, Codec.text]⟩, stock := ⟨stock, by simp [Codec.refine, Codec.nat]; exact hStock⟩ }
 example : (
   let u := CheckoutSpec.app.update
   let snap (s : Qed.SpecState CheckoutSpec.State CheckoutSpec.Msg) := (s.visible.remaining, s.confirmed.remaining, s.visible.status, s.visible.note, s.visible.confirmedCount, s.visible.clicks, s.confirmed.clicks, s.log.length)

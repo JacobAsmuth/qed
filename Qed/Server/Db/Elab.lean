@@ -986,7 +986,7 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
 
 @[noinline] private def elabTableCheckThm (qctx : PureQuotCtx) (ref : Syntax) (thmId : Ident) (goal : Term) (simpIds : Array Ident) (errMsg : String) : CommandElabM Unit :=
   withRef ref <| elabCommand <| qctx.runPure `(command| theorem $thmId : $goal := by
-    (try simp only [$[$simpIds:ident],*, Qed.Lang.QedVal.val_id]); all_goals (first | trivial | qedCloseGround | rfl | decide | omega | fail $(Syntax.mkStrLit errMsg)))
+    (try simp only [$[$simpIds:ident],*, Qed.Lang.QedVal.val_id]); all_goals (first | qedCloseGround | trivial | rfl | decide | omega | fail $(Syntax.mkStrLit errMsg)))
 
 @[noinline] private def elabOneTableEx (qctx : PureQuotCtx) (dbName : Name) (tables : Array ParsedTable) (t : ParsedTable) (tInfo : DbTableInfo)
     (allEx : Std.HashMap String (Array Name)) (snapTyId? : Option Ident) (hasInhab : Bool) (stx : Syntax) : CommandElabM Unit := do

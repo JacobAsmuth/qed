@@ -55,6 +55,7 @@ Qed: diff_apply diffChildren_apply applyChildrenTR_toList renderNode_eq_renderNo
   rpcQueryKey_injective wsTopicKey_injective safeCanonicalHref_no_markup_or_quote
   escapeHeadMetaValue_no_markup_or_quote renderHeadMeta_empty
 Qed.View: render_showIf collectDyn_showIf renderSig_showIf DomClean_forEach
+Qed.Str: toChars_eq_toList charLen_eq_length toChars_eq_toListImpl charLen_eq_lengthImpl str_append_ofList str_push_ofList_char str_toByteArray_ofList_mk str_utf8ByteSize_ofList
 Qed.Route: round_trip
 Qed.TypedRoute: round_trip
 Qed.Demo.Signup: canSubmit_iff instLawfulBEq
@@ -259,6 +260,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 611 do
-    throwError "expected 611 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 619 do
+    throwError "expected 619 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

@@ -875,7 +875,7 @@ private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
     let (fullProp, cmdFast) ← runSrvPQ do
       let bodyProp ← foldrPQ steps (← `(True)) (compileOneSrvExStepPure exCtx envId stId ctxId)
       let fp ← `(let $envId:ident : Qed.Server.Eval.EvalEnv := {}; let $stId:ident : Qed.Server.Eval.EvalState $stateTy := { shared := $initShared }; let $ctxId:ident : Qed.Server.RequestCtx := {}; $bodyProp)
-      return (fp, ← noUnusedVarsPure (← `(command| $[$doc?:docComment]? theorem $thmId:ident : $fp:term := by first | qedCloseGroundKernel | decide +kernel)))
+      return (fp, ← noUnusedVarsPure (← `(command| $[$doc?:docComment]? theorem $thmId:ident : $fp:term := by qedCloseServerExample)))
     let stBefore ← get; withRef exId <| elabSrvCmd cmdFast; let stAfter ← get
     return (seen.insert exNm, acc.push (exId, stBefore.messages.reported.size, stBefore.messages.unreported.size, stBefore.snapshotTasks.size, stAfter.snapshotTasks.size, fullProp))
   deferSrvProof do
@@ -885,7 +885,7 @@ private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
     if failed.isEmpty then return true
     modify fun s => { s with messages := savedLog0, snapshotTasks := savedTasks0 }
     foldlCmd failed () fun _ (exId, _, _, _, _, fp) =>
-      withRef exId <| elabPureCmd do noUnusedVarsPure (← `(command| example : $fp:term := by decide +kernel))
+      withRef exId <| elabPureCmd do noUnusedVarsPure (← `(command| example : $fp:term := by qedDiagnoseServerExample))
     return false
 
 /-! ## Unified `server` & `service` Command Elaborator -/

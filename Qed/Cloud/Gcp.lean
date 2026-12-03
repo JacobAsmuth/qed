@@ -137,7 +137,7 @@ def encNatAux : Nat → Nat → List Char → List Char
 def encNat (n : Nat) : String := String.ofList (encNatAux 10 n [])
 def decDigitsAux (acc : Nat) : List Char → Option Nat
   | [] => some acc | c :: cs => if '0' ≤ c && c ≤ '9' then decDigitsAux (acc * 10 + (c.toNat - 48)) cs else none
-def decNat (s : String) : Option Nat := match s.toList with | [] => none | cs => decDigitsAux 0 cs
+def decNat (s : String) : Option Nat := match Qed.Str.toChars s with | [] => none | cs => decDigitsAux 0 cs
 
 private theorem encNatAux_bounds (d k n : Nat) (hn : n < 10 ^ (d + 1)) (hk : d + 1 ≤ k) (acc : List Char) :
     acc.length < (encNatAux k n acc).length ∧ (encNatAux k n acc).length ≤ d + 1 + acc.length := by
@@ -177,7 +177,7 @@ private theorem decDigitsAux_encNatAux (k n : Nat) (hbound : n < 10 ^ k) (cs : L
       · rw [ih (n / 10) (by rw [Nat.pow_succ] at hbound; omega) _, step (n / 10) (n % 10) (Nat.mod_lt _ (by decide)), show n / 10 * 10 + n % 10 = n by omega]
 
 theorem decNat_encNat (n : Nat) (hn : n < 10000000000) : decNat (encNat n) = some n := by
-  unfold decNat encNat; rw [String.toList_ofList]; have hpos := (encNatAux_bounds 9 10 n hn (by decide) []).1
+  unfold decNat encNat; rw [Qed.Str.toChars_ofList]; have hpos := (encNatAux_bounds 9 10 n hn (by decide) []).1
   cases h : encNatAux 10 n [] with | nil => simp [h] at hpos | cons _ _ => have hdec := decDigitsAux_encNatAux 10 n hn []; rwa [h] at hdec
 theorem encNat_injective {a b : Nat} (ha : a < 10000000000) (hb : b < 10000000000) (heq : encNat a = encNat b) : a = b :=
   Option.some.inj ((decNat_encNat a ha).symm.trans (heq ▸ decNat_encNat b hb))

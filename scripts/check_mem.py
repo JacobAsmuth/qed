@@ -47,6 +47,7 @@ def measure(cmd, env):
         _, status, ru = os.wait4(proc.pid, 0)
         wall_s = time.monotonic() - t0
         rc = os.waitstatus_to_exitcode(status)
+        proc.returncode = rc
         rss_mib = ru.ru_maxrss / (1024.0 * 1024.0) if sys.platform == "darwin" else ru.ru_maxrss / 1024.0
         err_msg = ""
         if rc != 0:

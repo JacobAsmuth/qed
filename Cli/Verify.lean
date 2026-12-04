@@ -634,27 +634,34 @@ private def extractPrivDefName : List String → Option String
       skipMod rest
   | _ => none
 
-private partial def collectPrivDefCands (cs : Array Char) (n i line : Nat) (atStart prevAttr curAttr : Bool)
+private partial def collectPrivDefCands (cs : Array Char) (n i line attrD : Nat) (atStart prevAttr curAttr : Bool)
     (cands : Array (Nat × String × String)) : Array (Nat × String × String) :=
   if i >= n then cands
   else
     let c := cs[i]!
-    if c == '\n' then collectPrivDefCands cs n (i + 1) (line + 1) true curAttr false cands
-    else if c == ' ' || c == '\t' || c == '\r' then collectPrivDefCands cs n (i + 1) line atStart prevAttr curAttr cands
-    else if at2 cs n i '-' '-' then collectPrivDefCands cs n (skipLine cs n (i + 2)) line atStart prevAttr curAttr cands
+    if c == '\n' then
+      collectPrivDefCands cs n (i + 1) (line + 1) attrD true (if attrD == 0 then curAttr else false) (attrD > 0) cands
+    else if c == ' ' || c == '\t' || c == '\r' then
+      collectPrivDefCands cs n (i + 1) line attrD atStart prevAttr curAttr cands
+    else if at2 cs n i '-' '-' then
+      collectPrivDefCands cs n (skipLine cs n (i + 2)) line attrD atStart prevAttr curAttr cands
     else if at2 cs n i '/' '-' then
       let (ni, nln, _) := enterBlockComment cs n i line 0
-      collectPrivDefCands cs n ni nln (if nln > line then true else atStart) (if nln > line then false else prevAttr) (if nln > line then false else curAttr) cands
+      let nl := nln > line
+      collectPrivDefCands cs n ni nln attrD (if nl then true else atStart) (if nl then false else prevAttr) (if nl then attrD > 0 else curAttr) cands
     else if isRawStrStart cs n i (i > 0 && Lean.isIdRest cs[i - 1]!) then
       let (ni, _, _, nln, _) := scanRawStr cs n i line 0
-      collectPrivDefCands cs n ni nln false false false cands
+      collectPrivDefCands cs n ni nln attrD false false (attrD > 0) cands
     else if c == '"' then
       let (ni, nln, _) := scanStrLoop cs n false (i + 1) line
-      collectPrivDefCands cs n ni nln false false false cands
+      collectPrivDefCands cs n ni nln attrD false false (attrD > 0) cands
     else if c == '\'' then
-      collectPrivDefCands cs n (if i + 1 < n && cs[i + 1]! != '\'' then scanCharLit cs n i else i + 1) line false prevAttr curAttr cands
-    else if atStart && at2 cs n i '@' '[' then
-      collectPrivDefCands cs n (i + 2) line false prevAttr true cands
+      collectPrivDefCands cs n (if i + 1 < n && cs[i + 1]! != '\'' then scanCharLit cs n i else i + 1) line attrD false prevAttr (attrD > 0) cands
+    else if attrD > 0 then
+      let attrD' := if c == '[' then attrD + 1 else if c == ']' then attrD - 1 else attrD
+      collectPrivDefCands cs n (i + 1) line attrD' false prevAttr true cands
+    else if (atStart || curAttr) && at2 cs n i '@' '[' then
+      collectPrivDefCands cs n (i + 2) line 1 false prevAttr true cands
     else if Lean.isIdFirst c then
       let ni := scanIdentEnd cs n (i + 1)
       let cands' := if atStart && !prevAttr && !curAttr && matchWord cs i ni "private" then
@@ -664,8 +671,8 @@ private partial def collectPrivDefCands (cs : Array Char) (n i line : Nat) (atSt
               if !full.startsWith "_" && !leaf.startsWith "_" then cands.push (line, full, leaf) else cands
           | none => cands
         else cands
-      collectPrivDefCands cs n ni line false prevAttr curAttr cands'
-    else collectPrivDefCands cs n (i + 1) line false prevAttr curAttr cands
+      collectPrivDefCands cs n ni line 0 false prevAttr false cands'
+    else collectPrivDefCands cs n (i + 1) line 0 false prevAttr false cands
 
 private def bumpCand (cs : Array Char) (lenMask : UInt64) (i ni : Nat) (counts : Std.HashMap String Nat) : Std.HashMap String Nat :=
   if ((lenMask >>> (min (ni - i) 63).toUInt64) &&& 1) != 0 then
@@ -693,7 +700,7 @@ private partial def countCandRefs (cs : Array Char) (n : Nat) (lenMask : UInt64)
 
 private def findDeadPrivateDefs (src : String) : Array (Nat × String) :=
   let cs := strToChars src
-  let cands := collectPrivDefCands cs cs.size 0 1 true false false #[]
+  let cands := collectPrivDefCands cs cs.size 0 1 0 true false false #[]
   if cands.isEmpty then #[]
   else
     let (mask, init) := cands.foldl (init := ((0 : UInt64), ({} : Std.HashMap String Nat))) fun (m, mp) (_, _, leaf) =>

@@ -25,10 +25,16 @@ private def defaultBuildHooks : BuildHooks := {
   onDevReload := do if ← isInRepo then discard effectsCovered
 }
 
-private def cmdCheck : IO UInt32 := do
-  if ← verify (checkExterns := true) (strictBaseline := false) (baselineCheck? := some defaultBaselineCheck) then
-    IO.println (green "✓ verified"); return 0
-  else IO.eprintln (red "✗ verification failed"); return 1
+private def cmdCheck (runMem : Bool := false) : IO UInt32 := do
+  if !(← verify (checkExterns := true) (strictBaseline := false) (baselineCheck? := some defaultBaselineCheck)) then
+    IO.eprintln (red "✗ verification failed"); return 1
+  if runMem then
+    let script := (← frameworkHome) / "scripts" / "check_mem.py"
+    if ← script.pathExists then
+      step "running memory canaries"
+      let rc ← sh "python3" #[script.toString]
+      if rc != 0 then IO.eprintln (red "✗ memory canary failed"); return rc
+  IO.println (green "✓ verified"); return 0
 
 private def cmdTest : IO UInt32 := do
   let targets := #["qedtest", "qed/QedServer:static", "qed/QedRuntime:static", "qed/libqed_server"] ++
@@ -52,7 +58,8 @@ public def main (args : List String) : IO UInt32 := do
   | ["dev"]        => cmdDev defaultBuildHooks
   | ["start"] | ["preview"] => cmdStart
   | ["test"]       => cmdTest
-  | ["check"]      => cmdCheck
+  | ["check"]          => cmdCheck
+  | ["check", "--mem"] => cmdCheck (runMem := true)
   | ["clean"]      => cmdClean
   | ["doctor"]     => cmdDoctor
   | ["new", dir]   => cmdNew dir

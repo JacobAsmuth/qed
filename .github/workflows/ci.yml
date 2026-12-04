@@ -71,6 +71,9 @@ jobs:
       - name: Build CLI and verify proofs, axioms & gates
         run: ./scripts/qed check
 
+      - name: Run memory regression canaries
+        run: python3 scripts/check_mem.py
+
       - name: Run full test suite
         env:
           QED_TEST_TIMING: "1"

@@ -574,28 +574,203 @@ private partial def reachesGraph (adj : Std.HashMap String (Array String)) (targ
           let vis' := vis.insert cur
           reachesGraph adj target (deps.foldl (init := rest) fun s dep => if !vis'.contains dep && adj.contains dep then dep :: s else s) vis'
 
-private def parsePublicImports (src : String) : Array String :=
-  (src.splitOn "\n").foldl (init := #[]) fun imps raw =>
-    match tokenizeCodeLine raw with
-    | "meta" :: "import" :: _ | "private" :: "meta" :: "import" :: _ => imps
-    | _ => imps ++ parseLeanImports raw
+private def importDeclOfTokens (toks : List String) : Option (Bool × Bool × List String) :=
+  let dropAll : List String → List String | "all" :: r => r | r => r
+  match toks with
+  | "import" :: ds => some (false, false, dropAll ds)
+  | "public" :: "import" :: ds => some (true, false, dropAll ds)
+  | "private" :: "import" :: ds => some (false, false, dropAll ds)
+  | "meta" :: "import" :: ds => some (false, true, dropAll ds)
+  | "public" :: "meta" :: "import" :: ds => some (true, true, dropAll ds)
+  | "private" :: "meta" :: "import" :: ds => some (false, true, dropAll ds)
+  | _ => none
+
+private def parseHeaderInfo (src : String) : Bool × Bool × Array (Bool × Bool × String) :=
+  let rec go (depth : Nat) (hasMod hasPrel seenImp : Bool) (imps : Array (Bool × Bool × String)) :
+      List String → Bool × Bool × Array (Bool × Bool × String)
+    | [] => (hasMod, hasPrel, imps)
+    | raw :: rest =>
+        let opens := (raw.splitOn "/-").length - 1
+        let closes := (raw.splitOn "-/").length - 1
+        if depth > 0 then go (depth + opens - closes) hasMod hasPrel seenImp imps rest
+        else
+          let t := raw.cliTrim
+          if t.isEmpty || t.startsWith "--" then go 0 hasMod hasPrel seenImp imps rest
+          else if t.startsWith "/-" then go (opens - closes) hasMod hasPrel seenImp imps rest
+          else match tokenizeCodeLine raw with
+            | [] => go 0 hasMod hasPrel seenImp imps rest
+            | ["module"] => if !seenImp && !hasPrel then go 0 true hasPrel false imps rest else (hasMod, hasPrel, imps)
+            | ["prelude"] => if !seenImp then go 0 hasMod true false imps rest else (hasMod, hasPrel, imps)
+            | toks => match importDeclOfTokens toks with
+                | some (isPub, isMeta, ds) =>
+                    let imps' := (ds.takeWhile (!·.startsWith "/-")).foldl (init := imps) fun acc d =>
+                      let m := takeIdentChars d; if m.isEmpty then acc else acc.push (isPub, isMeta, m)
+                    go 0 hasMod hasPrel true imps' rest
+                | none => (hasMod, hasPrel, imps)
+  go 0 false false false #[] (src.splitOn "\n")
+
+private def countLines (src : String) : Nat :=
+  if src.isEmpty then 0
+  else src.foldl (init := if src.endsWith "\n" then 0 else 1) fun n c => if c == '\n' then n + 1 else n
+
+private def maxFileLines (rel : String) : Nat :=
+  match rel with
+  | "Js/VerifyEnv.lean" => 2679 | "Qed/Ui.lean" => 2362 | "QedElab/Verify/Core.lean" => 2360
+  | "Qed/Html.lean" => 2140 | "QedElab/Invariant/State.lean" => 2064 | "QedTests/Native/Database.lean" => 2057
+  | "QedElab/Lang.lean" => 1950 | "QedElab/Server/Lower.lean" => 1879 | "QedElab/Server/Db/QueryLower.lean" => 1859
+  | "Qed/Server/Core.lean" => 1656 | "Qed/Server/Db/Core.lean" => 1633 | "Qed/Collection.lean" => 1583
+  | "QedTests/ServerChecks.lean" => 1534 | "QedElab/Server/Db/Elab.lean" => 1399 | "Js/Main.lean" => 1319
+  | "QedElab/Server/Elab.lean" => 1293 | "Qed/Server/Db/PgWire.lean" => 1254
+  | _ => 1200
+
+private def extractPrivDefName : List String → Option String
+  | "private" :: rest =>
+      let rec skipMod : List String → Option String
+        | "partial" :: r | "noncomputable" :: r | "unsafe" :: r | "meta" :: r => skipMod r
+        | "def" :: nm :: _ =>
+            let c := (nm.takeWhile fun ch => Lean.isIdRest ch || ch == '.').toString
+            if c.isEmpty then none else some c
+        | _ => none
+      skipMod rest
+  | _ => none
+
+private partial def collectPrivDefCands (cs : Array Char) (n i line : Nat) (atStart prevAttr curAttr : Bool)
+    (cands : Array (Nat × String × String)) : Array (Nat × String × String) :=
+  if i >= n then cands
+  else
+    let c := cs[i]!
+    if c == '\n' then collectPrivDefCands cs n (i + 1) (line + 1) true curAttr false cands
+    else if c == ' ' || c == '\t' || c == '\r' then collectPrivDefCands cs n (i + 1) line atStart prevAttr curAttr cands
+    else if at2 cs n i '-' '-' then collectPrivDefCands cs n (skipLine cs n (i + 2)) line atStart prevAttr curAttr cands
+    else if at2 cs n i '/' '-' then
+      let (ni, nln, _) := enterBlockComment cs n i line 0
+      collectPrivDefCands cs n ni nln (if nln > line then true else atStart) (if nln > line then false else prevAttr) (if nln > line then false else curAttr) cands
+    else if isRawStrStart cs n i (i > 0 && Lean.isIdRest cs[i - 1]!) then
+      let (ni, _, _, nln, _) := scanRawStr cs n i line 0
+      collectPrivDefCands cs n ni nln false false false cands
+    else if c == '"' then
+      let (ni, nln, _) := scanStrLoop cs n false (i + 1) line
+      collectPrivDefCands cs n ni nln false false false cands
+    else if c == '\'' then
+      collectPrivDefCands cs n (if i + 1 < n && cs[i + 1]! != '\'' then scanCharLit cs n i else i + 1) line false prevAttr curAttr cands
+    else if atStart && at2 cs n i '@' '[' then
+      collectPrivDefCands cs n (i + 2) line false prevAttr true cands
+    else if Lean.isIdFirst c then
+      let ni := scanIdentEnd cs n (i + 1)
+      let cands' := if atStart && !prevAttr && !curAttr && matchWord cs i ni "private" then
+          match extractPrivDefName (tokenizeCodeLine (sliceStr cs i (skipLine cs n i))) with
+          | some full =>
+              let leaf := (full.splitOn ".").getLastD full
+              if !full.startsWith "_" && !leaf.startsWith "_" then cands.push (line, full, leaf) else cands
+          | none => cands
+        else cands
+      collectPrivDefCands cs n ni line false prevAttr curAttr cands'
+    else collectPrivDefCands cs n (i + 1) line false prevAttr curAttr cands
+
+private def bumpCand (cs : Array Char) (lenMask : UInt64) (i ni : Nat) (counts : Std.HashMap String Nat) : Std.HashMap String Nat :=
+  if ((lenMask >>> (min (ni - i) 63).toUInt64) &&& 1) != 0 then
+    let tok := sliceStr cs i ni
+    match counts.get? tok with | some k => counts.insert tok (k + 1) | none => counts
+  else counts
+
+private partial def countCandRefs (cs : Array Char) (n : Nat) (lenMask : UInt64) (i : Nat) (inStr : Bool)
+    (counts : Std.HashMap String Nat) : Std.HashMap String Nat :=
+  if i >= n then counts
+  else
+    let c := cs[i]!
+    if inStr then
+      if c == '\\' then countCandRefs cs n lenMask (min (i + 2) n) true counts
+      else if c == '"' then countCandRefs cs n lenMask (i + 1) false counts
+      else if Lean.isIdFirst c then let ni := scanIdentEnd cs n (i + 1); countCandRefs cs n lenMask ni true (bumpCand cs lenMask i ni counts)
+      else countCandRefs cs n lenMask (i + 1) true counts
+    else if at2 cs n i '-' '-' then countCandRefs cs n lenMask (skipLine cs n (i + 2)) false counts
+    else if at2 cs n i '/' '-' then countCandRefs cs n lenMask (enterBlockComment cs n i 0 0).1 false counts
+    else if isRawStrStart cs n i (i > 0 && Lean.isIdRest cs[i - 1]!) then countCandRefs cs n lenMask (scanRawStr cs n i 0 0).1 false counts
+    else if c == '"' then countCandRefs cs n lenMask (i + 1) true counts
+    else if c == '\'' then countCandRefs cs n lenMask (if i + 1 < n && cs[i + 1]! != '\'' then scanCharLit cs n i else i + 1) false counts
+    else if Lean.isIdFirst c then let ni := scanIdentEnd cs n (i + 1); countCandRefs cs n lenMask ni false (bumpCand cs lenMask i ni counts)
+    else countCandRefs cs n lenMask (i + 1) false counts
+
+private def findDeadPrivateDefs (src : String) : Array (Nat × String) :=
+  let cs := strToChars src
+  let cands := collectPrivDefCands cs cs.size 0 1 true false false #[]
+  if cands.isEmpty then #[]
+  else
+    let (mask, init) := cands.foldl (init := ((0 : UInt64), ({} : Std.HashMap String Nat))) fun (m, mp) (_, _, leaf) =>
+      (m ||| (1 <<< (min leaf.length 63).toUInt64), mp.insert leaf 0)
+    let counts := countCandRefs cs cs.size mask 0 false init
+    cands.foldl (init := #[]) fun acc (ln, full, leaf) => if counts.getD leaf 0 <= 1 then acc.push (ln, full) else acc
+
+private partial def pubConeGo (pubAdj : Std.HashMap String (Array String)) : List String → Std.HashSet String → Std.HashSet String
+  | [], vis => vis
+  | cur :: rest, vis =>
+      if vis.contains cur then pubConeGo pubAdj rest vis
+      else
+        let vis' := vis.insert cur
+        let next := (pubAdj.getD cur #[]).foldl (init := rest) fun s dep => if !vis'.contains dep then dep :: s else s
+        pubConeGo pubAdj next vis'
+
+private def collectRepoLeanFiles (qh : FilePath) : IO (Array (FilePath × String × String)) := do
+  let pref := dirPrefix qh
+  let mut raw : Array FilePath := #[]
+  for d in #["Qed", "QedElab", "Js", "Cli", "Examples", "QedTests"] do
+    let dp := qh / d
+    if ← dp.pathExists then raw := raw ++ (← collect dp "lean")
+  for top in #["Qed.lean", "QedElab.lean", "Cli.lean"] do
+    let fp := qh / top
+    if ← fp.pathExists then raw := raw.push fp
+  return raw.foldl (init := #[]) fun acc f =>
+    let s := f.toString
+    let rel := if s.startsWith pref then (s.drop pref.length).toString else s
+    if rel.endsWith ".lean" then acc.push (f, rel, (rel.dropEnd 5).toString.replace "/" ".") else acc
+
+private def isBannedUmbrellaImp (dep : String) : Bool :=
+  dep == "Init.Grind" || dep == "Init.Sym" ||
+  dep == "Init.Data.BitVec" || dep.startsWith "Init.Data.BitVec." ||
+  dep == "Init.Control.Lawful" || dep.startsWith "Init.Control.Lawful."
+
+private def isForbiddenProofConeDep (rootMod dep : String) (isDirect : Bool) : Bool :=
+  if dep.startsWith "Qed.Proofs." || dep == "Qed.Style.Proofs" || dep == "Qed.Cloud.Proofs" || dep == "Js.Proofs" then true
+  else if !dep.endsWith ".Proofs" then false
+  else if rootMod == "Qed.Prelude" then true
+  else if rootMod == "Qed.Client" then isDirect || (dep != "Qed.Json.Proofs" && dep != "Qed.Proto.Proofs")
+  else dep != "Qed.Json.Proofs" && dep != "Qed.Proto.Proofs" && dep != "Qed.Speculative.Proofs"
 
 @[noinline] def buildGraphClean : IO Bool := do
-  let qh ← frameworkHome; let (qedDir, elabDir) := (qh / "Qed", qh / "QedElab")
-  unless ← qedDir.pathExists do return true
-  let mut files ← collect qedDir "lean"
-  if ← (qh / "Qed.lean").pathExists then files := files.push (qh / "Qed.lean")
-  if ← elabDir.pathExists then files := files ++ (← collect elabDir "lean")
-  if ← (qh / "QedElab.lean").pathExists then files := files.push (qh / "QedElab.lean")
-  let adj ← files.foldlM (init := ({} : Std.HashMap String (Array String))) fun m f => do
-    match pathToModule qh f with
-    | some mod =>
-        let src ← IO.FS.readFile f
-        let imps := if mod == "QedElab" then parsePublicImports src else parseLeanImports src
-        return m.insert mod imps
-    | none => return m
+  let qh ← frameworkHome
+  unless ← (qh / "Qed").pathExists do return true
+  let files ← collectRepoLeanFiles qh
+  let (adj, pubAdj, okFiles) ← files.foldlM
+    (init := (({} : Std.HashMap String (Array String)), ({} : Std.HashMap String (Array String)), true))
+    fun (mAll, mPub, ok) (f, rel, mod) => do
+      let src ← IO.FS.readFile f
+      let (hasMod, hasPrel, rawImps) := parseHeaderInfo src
+      let mut ok' := ok
+      if !hasMod then
+        IO.eprintln (red s!"  module ratchet: `{rel}` is missing a top-level `module` header"); ok' := false
+      let needsPrel := ((mod == "Qed" || mod.startsWith "Qed.") && !(mod.startsWith "Qed.Proofs." || mod.endsWith ".Proofs")) ||
+        mod.startsWith "Examples." || mod == "Cli" || mod.startsWith "Cli."
+      if needsPrel && !hasPrel then
+        IO.eprintln (red s!"  prelude ratchet: `{rel}` is missing a `prelude` header"); ok' := false
+      for (isPub, _, dep) in rawImps do
+        if dep == "Lean" && mod != "Js.Backend" && mod != "Js.VerifyEnv" then
+          IO.eprintln (red s!"  import ratchet: `{mod}` imports umbrella `Lean` (use specific `Lean.*` modules)"); ok' := false
+        if dep == "Std.Data.HashSet" || dep == "Std.Data.HashMap" then
+          IO.eprintln (red s!"  import ratchet: `{mod}` imports umbrella `{dep}` (use `{dep}.Basic`)"); ok' := false
+        if isPub && (dep == "Std.Data.HashSet.Lemmas" || dep == "Std.Data.HashMap.Lemmas") then
+          IO.eprintln (red s!"  import ratchet: `{mod}` publicly imports `{dep}` (keep `.Lemmas` private)"); ok' := false
+      let lines := countLines src; let cap := maxFileLines rel
+      if lines > cap then
+        IO.eprintln (red s!"  file-size ratchet: `{rel}` has {lines} lines (budget <= {cap})"); ok' := false
+      if mod == "Qed" || mod.startsWith "Qed." || mod == "QedElab" || mod.startsWith "QedElab." ||
+         mod.startsWith "Js." || mod == "Cli" || mod.startsWith "Cli." then
+        for (ln, nm) in findDeadPrivateDefs src do
+          IO.eprintln (red s!"  dead private def `{nm}` in {rel}:{ln}"); ok' := false
+      let allImps := (if mod == "QedElab" then rawImps.filter (!·.2.1) else rawImps).map (·.2.2)
+      let pubImps := (rawImps.filter fun (isPub, isMeta, _) => isPub && !isMeta).map (·.2.2)
+      return (mAll.insert mod allImps, mPub.insert mod pubImps, ok')
   let reaches (start target : String) : Bool := reachesGraph adj target [start] {}
-  let ok1 ← adj.toList.foldlM (init := true) fun ok (mod, _) => do
+  let ok1 ← adj.toList.foldlM (init := okFiles) fun ok (mod, _) => do
     if (mod == "Qed" || mod == "QedElab" || mod.startsWith "Qed.") && reaches mod "Lean" then
       IO.eprintln (red s!"  build-graph regression: pure module `{mod}` transitively imports `Lean`"); return false
     else return ok
@@ -610,12 +785,59 @@ private def parsePublicImports (src : String) : Array String :=
     if adj.contains src && reaches src dst then
       IO.eprintln (red s!"  build-graph regression: `{src}` reaches forbidden dependency `{dst}`"); return false
     else return ok
+  let mut ok3 := ok2
+  for (rootMod, cap?) in #[("Qed.Prelude", none), ("Qed.Client", some 112), ("Qed", some 130)] do
+    if adj.contains rootMod then
+      let direct := adj.getD rootMod #[]
+      for dep in direct do
+        if isBannedUmbrellaImp dep || isForbiddenProofConeDep rootMod dep true then
+          IO.eprintln (red s!"  import-cone regression: `{rootMod}` directly imports forbidden `{dep}`"); ok3 := false
+      let cone := pubConeGo pubAdj (pubAdj.getD rootMod #[]).toList {}
+      let mut localInit := 0
+      for dep in cone do
+        if isBannedUmbrellaImp dep || isForbiddenProofConeDep rootMod dep false then
+          IO.eprintln (red s!"  import-cone regression: `{rootMod}` publicly reaches forbidden `{dep}`"); ok3 := false
+        if pubAdj.contains dep || dep == "Init" || dep.startsWith "Init." then localInit := localInit + 1
+      if let some cap := cap? then
+        if localInit > cap then
+          IO.eprintln (red s!"  import-cone regression: `{rootMod}` has {localInit} local+Init public imports (budget <= {cap})"); ok3 := false
   let lockPath := qh / "rust" / "qed_server" / "Cargo.lock"
   if ← lockPath.pathExists then
     let lockSrc ← IO.FS.readFile lockPath
     let pkgCount := (lockSrc.splitOn "\n[[package]]\n").length - 1 + (if lockSrc.startsWith "[[package]]\n" then 1 else 0)
-    if pkgCount > 50 then IO.eprintln (red s!"  build-graph regression: rust/qed_server/Cargo.lock has {pkgCount} packages (budget ≤ 50)"); return false
-  return ok2
+    if pkgCount > 50 then IO.eprintln (red s!"  build-graph regression: rust/qed_server/Cargo.lock has {pkgCount} packages (budget <= 50)"); return false
+  return ok3
+
+private def fmtMiB (bytes : Nat) : String :=
+  let h := (bytes * 100 + 524288) / 1048576
+  s!"{h / 100}.{if h % 100 < 10 then "0" else ""}{h % 100}"
+
+private def fileBytes (p : FilePath) : IO Nat := do
+  return ((← fileStamp p).map (·.2.toNat)).getD 0
+
+@[noinline] def artifactSizesClean : IO Bool := do
+  let qh ← frameworkHome
+  let oleanRoot := qh / ".lake" / "build" / "lib" / "lean"
+  let irRoot := qh / ".lake" / "build" / "ir"
+  unless ← oleanRoot.pathExists do return true
+  let files ← collectRepoLeanFiles qh
+  let mut qedBytes := 0; let mut cliBytes := 0; let mut ok := true
+  for (_, rel, mod) in files do
+    let stem := (rel.dropEnd 5).toString
+    let ob ← fileBytes (oleanRoot / (stem ++ ".olean"))
+    if mod == "Qed" || mod.startsWith "Qed." then qedBytes := qedBytes + ob
+    else if mod == "Cli" || mod.startsWith "Cli." then cliBytes := cliBytes + ob
+    else if mod.startsWith "Examples." then
+      if ob > 3145728 then
+        IO.eprintln (red s!"  artifact budget: `{mod}.olean` is {fmtMiB ob} MiB (budget <= 3.00 MiB)"); ok := false
+      let cb ← fileBytes (irRoot / (stem ++ ".c"))
+      if cb > 2097152 then
+        IO.eprintln (red s!"  artifact budget: `{mod}.c` is {fmtMiB cb} MiB (budget <= 2.00 MiB)"); ok := false
+  if qedBytes > 68157440 then
+    IO.eprintln (red s!"  artifact budget: `Qed/` public .olean total is {fmtMiB qedBytes} MiB (budget <= 65.00 MiB)"); ok := false
+  if cliBytes > 2621440 then
+    IO.eprintln (red s!"  artifact budget: `Cli/` public .olean total is {fmtMiB cliBytes} MiB (budget <= 2.50 MiB)"); ok := false
+  return ok
 
 private def ensureQedjsEnv (q? : Option QedjsEnv) (needBuild : Bool := true) : IO (Option QedjsEnv) :=
   match q? with | some e => pure (some e) | none => resolveQedjsEnv (needBuild := needBuild)
@@ -687,11 +909,12 @@ private def spawnIf (cond : Bool) (act : IO Bool) : IO (Task (Except IO.Error Bo
     | some bin, some leanPath => pure (some { bin, leanPath : QedjsEnv }) | _, _ => resolveQedjsEnv (needBuild := !hasExamples)
   let tAxiom ← IO.asTask (axiomClean (q?.map (·.leanPath)))
   let tExt ← spawnIf checkExterns (externsCovered q? (alreadyBuilt := true))
+  let tArt ← spawnIf hasExamples artifactSizesClean
   let tBaseline ← spawnIf (q?.isSome && baselineCheck?.isSome) do
     let (some q, some checkFn) := (q?, baselineCheck?) | return true
     let checkMod ← match targetMod? with | some tm => pure tm | none => jsRoot
     checkFn q checkMod strictBaseline
-  return some (q?, [tGrep, tEff, tGraph, tAxiom, tExt, tBaseline])
+  return some (q?, [tGrep, tEff, tGraph, tAxiom, tExt, tArt, tBaseline])
 
 @[noinline] def verify (checkExterns : Bool := true) (extraLakeTargets : Array String := #[]) (targetMod? : Option String := none)
     (strictBaseline : Bool := true) (baselineCheck? : Option (QedjsEnv → String → Bool → IO Bool) := none) : IO Bool := do

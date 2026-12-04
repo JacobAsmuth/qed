@@ -902,6 +902,9 @@ example :
     ParamFieldDb.notes.schema.columns.map (fun c => (c.name.raw, c.colType)) =
       [("id", .text), ("title", .text), ("score", .int), ("optTag", .text), ("scores", .array .int)] := rfl
 
+-- Regression: DB row structs with Float + Json columns retain BEq
+def richDocsBeqCheck (a b : RichTypesDb.docs) : Bool := a == b
+
 end DbChecks
 
 end

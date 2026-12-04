@@ -60,38 +60,60 @@ private structure RouteAltInfo where mk ::
       pure params
   return .mk c finalParams segs marked
 
-@[noinline] private def mkRouterRowPure (tName : Name) (a : RouteAltInfo) : PureQuotM (Term × Term × Term × Option Term × Term) := do
+@[noinline] private def mkRouterPrintRowPure (tName : Name) (a : RouteAltInfo) : PureQuotM (Term × Term) := do
   let bs := a.params.map (·.1); let ctorId := mkIdent (tName ++ a.ctor.getId)
   let printSeg ← Lang.mapPQ a.segments fun | .inl s => pure (quote s : Term) | .inr b => `(RouteParam.toSeg $(⟨b.raw⟩))
-  let (patVars, litConds) ← Lang.foldlPQ a.segments.zipIdx ((#[] : Array Term), (#[] : Array Term)) fun (pvs, lcs) (seg, i) => do
+  return (← `($ctorId $bs*), ← `([$printSeg,*]))
+
+@[noinline] private def mkRouterParseArmPure (tName : Name) (segVars : Array Ident) (a : RouteAltInfo) : PureQuotM (Option Term × Term) := do
+  let bs := a.params.map (·.1); let ctorId := mkIdent (tName ++ a.ctor.getId)
+  let mut litConds : Array Term := #[]
+  let mut paramSegIdx : Std.HashMap Name Nat := {}
+  for (seg, i) in a.segments.zipIdx do
     match seg with
     | .inl s =>
-        let pv := mkIdent (Name.mkSimple s!"_seg{i}")
-        let sLit : Term := quote s
-        pure (pvs.push ⟨pv.raw⟩, lcs.push (← `($pv == $sLit)))
-    | .inr b => pure (pvs.push ⟨b.raw⟩, lcs)
+        let sv := segVars[i]!; let sLit : Term := quote s
+        litConds := litConds.push (← `($sv == $sLit))
+    | .inr b => paramSegIdx := paramSegIdx.insert b.getId i
   let cond? : Option Term ← if litConds.isEmpty then pure none
     else some <$> Lang.foldlPQ (litConds.extract 1 litConds.size) litConds[0]! fun acc c => `($acc && $c)
   let parseBody ← Lang.foldrPQ a.params (← `(some ($ctorId $bs*))) fun (b, bt) body =>
-    let bT : Term := ⟨b.raw⟩; `(match (RouteParam.fromSeg $bT : Option $bt) with | some $bT => $body | none => none)
-  return (← `($ctorId $bs*), ← `([$printSeg,*]), ← `([$patVars,*]), cond?, parseBody)
+    let sv := segVars[paramSegIdx.getD b.getId 0]!
+    `(match (RouteParam.fromSeg $sv : Option $bt) with | some $b => $body | none => none)
+  return (cond?, parseBody)
 
 @[noinline] private def mkRouterCmdsPure (doc? : Option (TSyntax ``Lean.Parser.Command.docComment)) (t : Ident)
     (alts : Array RouteAltInfo) (markedCtor : Option Ident) : PureQuotM (Array (TSyntax `command)) := do
   let (printId, parseId, rtId) := (mkIdent (t.getId ++ `print), mkIdent (t.getId ++ `parse), mkIdent (t.getId ++ `round_trip))
   let (toPathId, toUrlId, fromPathId) := (mkIdent (t.getId ++ `toPath), mkIdent (t.getId ++ `toUrl), mkIdent (t.getId ++ `fromPath))
   let (ctorNames, ctorBs, ctorBts) := (alts.map (·.ctor), alts.map (·.params.map (·.1)), alts.map (·.params.map (·.2)))
-  let rows ← Lang.mapPQ alts (mkRouterRowPure t.getId)
-  let (printPats, printRhss) := (rows.map (·.1), rows.map (·.2.1))
-  let parseChain ← Lang.foldrPQ rows (← `(none)) fun (_, _, patList, cond?, body) rest => do
-    let armBody ← match cond? with | none => pure body | some c => `(if $c then $body else $rest)
-    `(match p with | $patList => $armBody | _ => $rest)
+  let printRows ← Lang.mapPQ alts (mkRouterPrintRowPure t.getId)
+  let (printPats, printRhss) := (printRows.map (·.1), printRows.map (·.2))
+  let mut segPfx := "_qseg"
+  while alts.any (fun a => a.params.any fun (b, _) => (toString b.getId).startsWith segPfx) do
+    segPfx := segPfx ++ "_"
+  let mut arities : Array Nat := #[]
+  let mut groups : Std.HashMap Nat (Array RouteAltInfo) := {}
+  for a in alts do
+    let k := a.segments.size
+    if !groups.contains k then arities := arities.push k
+    groups := groups.insert k ((groups.getD k #[]).push a)
+  let mut parsePats : Array Term := #[]
+  let mut parseRhss : Array Term := #[]
+  for k in arities do
+    let segVars := (Array.range k).map fun i => mkIdent (Name.mkSimple s!"{segPfx}_{i}")
+    let segVarTerms : Array Term := segVars.map (⟨·.raw⟩)
+    let groupArms ← Lang.mapPQ (groups.getD k #[]) (mkRouterParseArmPure t.getId segVars)
+    let groupChain ← Lang.foldrPQ groupArms (← `(none)) fun (cond?, body) rest =>
+      match cond? with | none => pure body | some c => `(if $c then $body else $rest)
+    parsePats := parsePats.push (← `([$segVarTerms,*]))
+    parseRhss := parseRhss.push groupChain
   let inhCmd : TSyntax `command ← markedCtor.elim `(command| deriving instance Inhabited for $t) fun mc => `(command| instance : Inhabited $t := ⟨$(mkIdent (t.getId ++ mc.getId))⟩)
   return #[
     ← `(command| $[$doc?:docComment]? inductive $t:ident where $[| $ctorNames:ident $[($ctorBs:ident : $ctorBts:term)]*]* deriving Repr, DecidableEq),
     inhCmd,
     ← `(command| def $printId:ident (r : $t) : List String := match r with $[| $printPats:term => $printRhss:term]*),
-    ← `(command| def $parseId:ident (p : List String) : Option $t := $parseChain),
+    ← `(command| def $parseId:ident (p : List String) : Option $t := match p with $[| $parsePats:term => $parseRhss:term]* | _ => none),
     ← `(command| theorem $rtId:ident : ∀ a, $parseId:ident ($printId:ident a) = some a := by
       intro a; cases a <;>
         (try simp only [$printId:ident, $parseId:ident, beq_self_eq_true, Bool.and_true, Bool.true_and,

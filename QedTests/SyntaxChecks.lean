@@ -740,8 +740,37 @@ example : (match InferredRouteComp.view InferredRouteComp.init with
         .element "ul" [] [.element "li" _ [.text "a"], .element "li" _ [.text "b"]]] => true
     | _ => false) = true := by cbv
 
+-- Regression tests for O(N) router parse, hygienic segment vars, and Schema.Draft LawfulBEq/DecidableEq
+router WideCheckRouter:
+  home = ""
+  r1 = "r1"
+  r2 = "r2"
+  r3 = "r3"
+  r4 = "r4"
+  r5 = "r5"
+  r6 = "r6"
+  r7 = "r7"
+  r8 = "r8"
+  r9 = "r9"
+  r10 = "r10"
+  r11 = "r11"
+  r12 = "r12"
+  r13 = "r13"
+  r14 = "r14"
+  r15 = "r15"
+  item(_seg0: String) = "items/:_seg0"
+  post(id: Nat) = "posts/:id"
+  pair(_qseg_0: String, _qseg_1: Nat) = "p/:_qseg_0/:_qseg_1"
+
+example : WideCheckRouter.parse ["posts", "notanumber"] = none := by decide
+example : WideCheckRouter.parse ["items", "abc"] = some (.item "abc") := by decide
+example : WideCheckRouter.parse ["p", "hello", "42"] = some (.pair "hello" 42) := by decide
+def wideDraftDecEqCheck (d : Wide24Schema.Draft) : Bool := if d = Wide24Schema.Draft.empty then true else false
+theorem wideDraftLawfulBeqCheck (a b : Wide24Schema.Draft) (h : (a == b) = true) : a = b := eq_of_beq h
+
 check_decls [PureUnitFnComp.view, LoopAndCatchComp.app_view_eq, CachePolicySchema.shortCache, DurationColDb.timers.t1, durationArithmeticOk,
-  namedCalcCaller_ensures, InferredRouteComp.app_view_eq, NamedInferredRouteComp.app_view_eq, roughEdgesOk]
+  namedCalcCaller_ensures, InferredRouteComp.app_view_eq, NamedInferredRouteComp.app_view_eq, roughEdgesOk,
+  WideCheckRouter.round_trip, wideDraftDecEqCheck, wideDraftLawfulBeqCheck]
 end SyntaxChecks
 
 end

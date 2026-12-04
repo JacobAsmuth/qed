@@ -791,25 +791,27 @@ private def formatRlsCycleErr (dbName : Name) (cycleDesc : String) (twoRole : Bo
             s!"Under `FORCE ROW LEVEL SECURITY`, `EXISTS (SELECT 1 FROM \"{u}\" ...)` will always evaluate to `FALSE` on PostgreSQL.\n" ++
             s!"Add `policy read requires ...` on `table {u}` (for example `some(row.userId) == ctx.userId` for a leaf table)."
 
-@[noinline] private def checkColInstances (fTys : Array Term) (initRepr : Bool) : TermElabM (Bool × Bool × Bool × Bool × Bool) := do
-  let mut (hLBEq, hD, hI, hR, hLP) := (true, true, true, initRepr, true)
+@[noinline] private def checkColInstances (fTys : Array Term) (initRepr : Bool) : TermElabM (Bool × Bool × Bool × Bool × Bool × Bool) := do
+  let mut (hBEq, hLBEq, hD, hI, hR, hLP) := (true, true, true, true, initRepr, true)
   let hasInst (cls : Name) (ty : Expr) : TermElabM Bool := do pure ((← Meta.trySynthInstance (← Meta.mkAppM cls #[ty])) matches .some _)
   for fTy in fTys do
-    if !hLBEq && !hD && !hI && !hR && !hLP then break
+    if !hBEq && !hLBEq && !hD && !hI && !hR && !hLP then break
     let ty ← Term.elabType fTy.raw
-    if hLBEq then
-      hLBEq ← match ← Meta.trySynthInstance (← Meta.mkAppM ``BEq #[ty]) with
-        | .some bi => pure ((← Meta.trySynthInstance (← Meta.mkAppOptM ``LawfulBEq #[some ty, some bi])) matches .some _)
-        | _ => pure false
+    if hBEq then
+      match ← Meta.trySynthInstance (← Meta.mkAppM ``BEq #[ty]) with
+      | .some bi =>
+          if hLBEq then
+            hLBEq ← pure ((← Meta.trySynthInstance (← Meta.mkAppOptM ``LawfulBEq #[some ty, some bi])) matches .some _)
+      | _ => hBEq := false; hLBEq := false
     if hD then hD ← hasInst ``DecidableEq ty
     if hI then hI ← hasInst ``Inhabited ty
     if hR then hR ← hasInst ``Repr ty
     if hLP then hLP ← hasInst ``Qed.LawfulProto ty
-  return (hLBEq, hD, hI, hR, hLP)
+  return (hBEq, hLBEq, hD, hI, hR, hLP)
 
 @[noinline] private def elabRowStructAndCodecs (tyId : Ident) (cols : Array ParsedCol) : CommandElabM Unit := do
   let (fIds, fTys) := (cols.map (·.ident), cols.map (·.tyTerm))
-  let (allLawfulBEq, allDecEq, allInhab, allRepr, allLawfulProto) ← liftTermElabM (checkColInstances fTys (!cols.any (·.isBytes)))
+  let (allBEq, allLawfulBEq, allDecEq, allInhab, allRepr, allLawfulProto) ← liftTermElabM (checkColInstances fTys (!cols.any (·.isBytes)))
   let derives := (if !allLawfulBEq && allDecEq then #[mkIdent `DecidableEq] else #[]) ++
     (if allInhab then #[mkIdent `Inhabited] else #[]) ++ (if allRepr then #[mkIdent `Repr] else #[])
   let specs : Array Qed.StructFieldSpec := cols.map fun c => { ident := c.ident, wireKey := c.colName, valTy := c.tyTerm }
@@ -817,7 +819,9 @@ private def formatRlsCycleErr (dbName : Name) (cycleDesc : String) (twoRole : Bo
     if derives.isEmpty then Lang.elabPureCmd `(command| structure $tyId where $[$fIds:ident : $fTys:term]*)
     else Lang.elabPureCmd `(command| structure $tyId where $[$fIds:ident : $fTys:term]* deriving $[$derives:ident],*)
     Lang.elabPureCmds do
-      let beqCmds ← if allLawfulBEq then Qed.mkStructBeqCmdsPure tyId.getId #[] #[] ⟨tyId.raw⟩ fIds true else pure #[]
+      let beqCmds ← if allLawfulBEq then Qed.mkStructBeqCmdsPure tyId.getId #[] #[] ⟨tyId.raw⟩ fIds true
+        else if allBEq then Qed.mkStructBeqCmdsPure tyId.getId #[] #[] ⟨tyId.raw⟩ fIds false
+        else pure #[]
       return beqCmds ++
         (← Qed.mkStructJsonCmdsPure tyId specs { emitNamedDefs := false }) ++
         (← Qed.mkStructProtoCmdsPure tyId specs { emitBytesCodec := false, emitLawful := allLawfulProto })

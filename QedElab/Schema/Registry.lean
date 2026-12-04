@@ -115,9 +115,17 @@ private def mkIdxId (pfx : String) (i : Nat) : Ident := mkIdent (Name.mkSimple s
   let beqExpr ← if fs.isEmpty then `(true) else Lang.foldlPQ (fs.extract 1 fs.size) (← `(a.$(fs[0]!):ident == b.$(fs[0]!):ident)) fun acc fi => `($acc && (a.$fi:ident == b.$fi:ident))
   let defCmd ← `(command| def $beqFnId $[($cbns:ident : $cbts:term)]* (a b : $tApp) : Bool := $beqExpr)
   if !allLawfulBEq then return #[defCmd, ← `(command| instance $(mkIdent (tId ++ `instBEq)):ident $[($cbns:ident : $cbts:term)]* : BEq $tApp := ⟨$beqApp⟩)]
+  let eqOfBeqTac ← if fs.isEmpty then `(Lean.Parser.Tactic.tacticSeq| cases a; cases b; rfl)
+    else if fs.size == 1 then
+      `(Lean.Parser.Tactic.tacticSeq| cases a; cases b; dsimp only [$beqFnId:ident] at h; simp only [beq_iff_eq] at h; subst h; rfl)
+    else do
+      let hIds := fs.mapIdx fun i _ => mkIdent (Name.mkSimple s!"_heq{i}")
+      let pat ← Lang.foldlPQ (hIds.extract 1 hIds.size) (← `(Lean.Parser.Tactic.rcasesPatLo| $(hIds[0]!):ident)) fun acc hi =>
+        `(Lean.Parser.Tactic.rcasesPatLo| ⟨$acc, $hi:ident⟩)
+      `(Lean.Parser.Tactic.tacticSeq| cases a; cases b; dsimp only [$beqFnId:ident] at h; simp only [Bool.and_eq_true, beq_iff_eq] at h; rcases h with $pat; subst $hIds*; rfl)
   return #[defCmd,
     ← `(command| def $bcId $[($cbns:ident : $cbts:term)]* : Qed.StructBeqCodec $tApp where
-          beq := $beqApp; eq_of_beq {a b} h := by cases a; cases b; dsimp only [$beqFnId:ident] at h; simp only [Bool.and_eq_true, beq_iff_eq] at h; simp_all only
+          beq := $beqApp; eq_of_beq {a b} h := by $eqOfBeqTac:tacticSeq
           beq_rfl {a} := by cases a; dsimp only [$beqFnId:ident]; simp only [beq_self_eq_true, Bool.and_self]),
     ← `(command| instance $(mkIdent (tId ++ `instBEq)):ident $[($cbns:ident : $cbts:term)]* : BEq $tApp := ($bcApp).instBEq),
     ← `(command| instance $(mkIdent (tId ++ `instLawfulBEq)):ident $[($cbns:ident : $cbts:term)]* : LawfulBEq $tApp := ($bcApp).instLawfulBEq),

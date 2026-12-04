@@ -462,12 +462,18 @@ example : "A TWENTY CHARACTER STRING".toLower.isEmpty = false := by decide +kern
 expect_warn "evaluates `Array.range` on a large collection" in
 example : (Array.range 40).size = 40 := by decide
 
+theorem cbv_encodeHex_computed_uint8 : (Qed.Proto.encodeHex (ByteArray.mk #[0xab])).toUpper = "AB" := by qedCloseGround
+theorem cbv_b64_computed_uint8 : (Qed.Base64.encode "hi".toUTF8).toUpper = "AGK=" := by cbv
+theorem cbv_b64url_computed_uint8 : (Qed.Base64.encodeUrl "hi".toUTF8).toUpper = "AGK" := by cbv
+theorem cbv_fromUtf8_computed_uint8 : (Qed.Str.fromUtf8? ⟨#[UInt8.ofNat 97, UInt8.ofNat 98]⟩).map String.toUpper = some "AB" := by cbv
+
 check_decls [strToChars_utf8_ok, strCharLen_utf8_ok, placeholderMask_long_ground, placeholderMask_long_srv,
   longStr_simp_len, longStr_simp_beq, longStr_simp_bne, countStrCharsDemo_example_longOk,
   longStr_toLower_ground, longStr_fromUTF8_ground, longStr_rawExtract_ground, longStr_intercalate_ground,
   longArr_range_fold_ground, longArr_filter_map_ground, longArr_sumBy_ground, longArr_countWhere_ground,
   longArr_isSortedBy_ground, sanitizeHeader_long_dirty_ground, escapeLike_long_ground, scanByteUntil_long_ground,
-  toChars_ofList_toList_decide, parseStrAux_toList_decide, fromUtf8_long_ground]
+  toChars_ofList_toList_decide, parseStrAux_toList_decide, fromUtf8_long_ground,
+  cbv_encodeHex_computed_uint8, cbv_b64_computed_uint8, cbv_b64url_computed_uint8, cbv_fromUtf8_computed_uint8]
 
 end VerificationChecks
 

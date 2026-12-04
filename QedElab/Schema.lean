@@ -185,7 +185,7 @@ termination_by cbns.size - i
         ← `(command| theorem $(mkIdent (tId ++ `canSubmit_iff)) $[($cbns:ident : $cbts:term)]* (d : $draftId) : $canApp d = true ↔ ∃ _x : $tApp, $parseApp d = some _x := Option.isSome_iff_exists))
   return #[← `(command| structure $draftId where $[$fs:ident : String := ""]* deriving Inhabited, Repr),
            ← `(command| def $(mkIdent (tId ++ `Draft ++ `empty)) : $draftId := {})] ++
-           (← mkStructBeqCmdsPure draftId.getId #[] #[] ⟨draftId.raw⟩ fs false) ++
+           (← mkStructBeqCmdsPure draftId.getId #[] #[] ⟨draftId.raw⟩ fs true) ++
            (← mkStructJsonCmdsPure draftId draftFields { fixedDepthBound := some 1 }) ++ #[
     ← `(command| def $parseId $[($cbns:ident : $cbts:term)]* (d : $draftId) : Option $tApp := $parseBody),
     ← `(command| def $canId $[($cbns:ident : $cbts:term)]* (d : $draftId) : Bool := ($parseApp d).isSome), canSubmitCmd,

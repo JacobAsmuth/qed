@@ -486,9 +486,36 @@ private def getLitListAux {α : Type} (getElem? : Expr → Option α) (acc : Lis
       match getElem? hd with | some x => getLitListAux getElem? (x :: acc) tl | none => none
   | _ => none
 
+private def getNatLitAny? (e : Expr) : Option Nat :=
+  match Sym.getNatValue? e with
+  | some n => some n
+  | none =>
+      match e.consumeMData with
+      | .lit (.natVal n) => some n
+      | .app (.app (.app (.const ``OfNat.ofNat _) _) (.lit (.natVal n))) _ => some n
+      | _ => none
+
+private def getUInt8Lit? (e : Expr) : Option UInt8 :=
+  match Sym.getUInt8Value? e with
+  | some v => some v
+  | none =>
+      match e.consumeMData with
+      | .app (.const c _) bv =>
+          if c == ``UInt8.ofBitVec || c == `UInt8.mk then
+            match Sym.getBitVecValue? bv with
+            | some v => if v.n == 8 then some (UInt8.ofNat v.val.toNat) else none
+            | none =>
+                match bv.consumeMData with
+                | .app (.app (.const ``BitVec.ofNat _) _) nE => (getNatLitAny? nE).map UInt8.ofNat
+                | .app (.app (.app (.const ``OfNat.ofNat _) _) (.lit (.natVal n))) _ => some (UInt8.ofNat n)
+                | _ => none
+          else if c == ``UInt8.ofNat then (getNatLitAny? bv).map UInt8.ofNat
+          else none
+      | _ => none
+
 private def getByteArrayLit? : Expr → Option ByteArray
   | .app (.const ``ByteArray.mk _) (.app (.app (.const ``Array.mk _) _) listE) =>
-      (getLitListAux Sym.getUInt8Value? [] listE).map fun bs => ByteArray.mk bs.toArray
+      (getLitListAux getUInt8Lit? [] listE).map fun bs => ByteArray.mk bs.toArray
   | _ => none
 
 private def simpEvalWith (isVal : Expr → Bool) (arg : Expr) : Simp.SimpM (Expr × Option Expr) := do
@@ -638,8 +665,9 @@ builtin_cbv_simproc ↓ qedCbvStrOfListFast (Qed.Str.ofListFast _) := fun e => d
 builtin_cbv_simproc ↓ qedCbvStrOfAsciiBytes (Qed.Str.ofAsciiBytes _ _) := fun e => do
   unless e.isAppOfArity ``Qed.Str.ofAsciiBytes 2 do return .rfl
   let origArgE := e.appFn!.appArg!
-  let (argE, argPf?) ← cbvEvalWith (getLitListAux Sym.getUInt8Value? [] · |>.isSome) origArgE
-  let some bs := getLitListAux Sym.getUInt8Value? [] argE | return .rfl
+  let (argE, argPf?) ← cbvEvalWith (getLitListAux getUInt8Lit? [] · |>.isSome) origArgE
+  let some bs := getLitListAux getUInt8Lit? [] argE | return .rfl
+  unless bs.all (·.toNat ≤ 127) do return .rfl
   let some s := String.fromUTF8? (ByteArray.mk bs.toArray) | return .rfl
   withBumpRecDepth do
     let resE ← Sym.share (toExpr s)

@@ -148,10 +148,26 @@ def escapeCharL : Char → List Char
   | c => if c.toNat < 0x20 then hexEscapeL c.toNat else [c]
 def Json.renderStrL (s : String) : List Char := '"' :: ((Str.toChars s).flatMap escapeCharL ++ ['"'])
 
-def natDigitsAux (n : Nat) (acc : List Char) : List Char :=
-  let acc' := Char.ofNat ('0'.toNat + n % 10) :: acc; if n < 10 then acc' else natDigitsAux (n / 10) acc'
+private def natDigitsWF (n : Nat) (acc : List Char) : List Char :=
+  let acc' := Char.ofNat ('0'.toNat + n % 10) :: acc; if n < 10 then acc' else natDigitsWF (n / 10) acc'
 termination_by n
 decreasing_by omega
+
+private def natDigitsFuel : Nat → Nat → List Char → List Char :=
+  Nat.rec natDigitsWF fun _ ih n acc =>
+    let acc' := Char.ofNat ('0'.toNat + n % 10) :: acc; if n < 10 then acc' else ih (n / 10) acc'
+
+def natDigitsAux (n : Nat) (acc : List Char) : List Char := natDigitsFuel 20 n acc
+
+private theorem natDigitsFuel_eq_wf : ∀ (k n : Nat) (acc : List Char), natDigitsFuel k n acc = natDigitsWF n acc
+  | 0, _, _ => rfl
+  | k + 1, n, acc => by
+      change (let acc' := Char.ofNat ('0'.toNat + n % 10) :: acc; if n < 10 then acc' else natDigitsFuel k (n / 10) acc') = _
+      rw [natDigitsWF.eq_def]; dsimp only; rw [natDigitsFuel_eq_wf k (n / 10)]
+
+theorem natDigitsAux_eq (n : Nat) (acc : List Char) :
+    natDigitsAux n acc = (let acc' := Char.ofNat ('0'.toNat + n % 10) :: acc; if n < 10 then acc' else natDigitsAux (n / 10) acc') := by
+  simp only [natDigitsAux, natDigitsFuel_eq_wf]; exact natDigitsWF.eq_def n acc
 
 def intCharsL (i : Int) : List Char := (if i < 0 then ['-'] else []) ++ natDigitsAux i.natAbs []
 def Json.renderNumL (n : JsonNumber) : List Char := intCharsL n.mantissa ++ (if n.exponent == 0 then [] else 'e' :: intCharsL n.exponent)
@@ -162,9 +178,12 @@ mutual
     | .null => ['n', 'u', 'l', 'l'] | .bool true => ['t', 'r', 'u', 'e'] | .bool false => ['f', 'a', 'l', 's', 'e']
     | .num n => renderNumL n | .str s => renderStrL s
     | .arr es => '[' :: (renderElemsL es ++ [']']) | .obj ms => '{' :: (renderMembersL ms ++ ['}'])
-  def renderElemsL : List Json → List Char | [] => [] | [e] => renderL e | e :: x :: xs => renderL e ++ ',' :: renderElemsL (x :: xs)
+  def renderElemsL : List Json → List Char
+    | [] => []
+    | e :: es => match es with | [] => renderL e | _ :: _ => renderL e ++ ',' :: renderElemsL es
   def renderMembersL : List (String × Json) → List Char
-    | [] => [] | [(k, v)] => renderStrL k ++ ':' :: renderL v | (k, v) :: m :: ms => renderStrL k ++ ':' :: (renderL v ++ ',' :: renderMembersL (m :: ms))
+    | [] => []
+    | (k, v) :: ms => match ms with | [] => renderStrL k ++ ':' :: renderL v | _ :: _ => renderStrL k ++ ':' :: (renderL v ++ ',' :: renderMembersL ms)
 end
 def render (j : Json) : String := String.ofList (renderL j)
 
@@ -204,10 +223,11 @@ mutual
     | .num n => renderNumAcc n acc | .str s => renderStrAcc s acc
     | .arr es => (renderElemsAcc (acc.push '[') es).push ']' | .obj ms => (renderMembersAcc (acc.push '{') ms).push '}'
   private def renderElemsAcc (acc : String) : List Json → String
-    | [] => acc | [e] => renderAcc acc e | e :: x :: xs => renderElemsAcc ((renderAcc acc e).push ',') (x :: xs)
+    | [] => acc
+    | e :: es => match es with | [] => renderAcc acc e | _ :: _ => renderElemsAcc ((renderAcc acc e).push ',') es
   private def renderMembersAcc (acc : String) : List (String × Json) → String
-    | [] => acc | [(k, v)] => renderAcc ((renderStrAcc k acc).push ':') v
-    | (k, v) :: m :: ms => renderMembersAcc ((renderAcc ((renderStrAcc k acc).push ':') v).push ',') (m :: ms)
+    | [] => acc
+    | (k, v) :: ms => match ms with | [] => renderAcc ((renderStrAcc k acc).push ':') v | _ :: _ => renderMembersAcc ((renderAcc ((renderStrAcc k acc).push ':') v).push ',') ms
 end
 def renderFast (j : Json) : String := renderAcc "" j
 
@@ -255,14 +275,14 @@ private theorem renderStrAcc_eq (s acc : String) : renderStrAcc s acc = acc ++ S
 
 theorem natDigitsAux_append (n : Nat) : ∀ acc : List Char, natDigitsAux n acc = natDigitsAux n [] ++ acc := by
   induction n using Nat.strongRecOn with | _ n ih =>
-    intro acc; rw [natDigitsAux.eq_def (acc := acc), natDigitsAux.eq_def (acc := [])]
+    intro acc; rw [natDigitsAux_eq (acc := acc), natDigitsAux_eq (acc := [])]
     by_cases h : n < 10; · simp only [ite_eq_left h, List.singleton_append]
     simp only [ite_eq_right h]; rw [ih (n / 10) (by omega), ih (n / 10) (by omega) [_], List.append_assoc, List.singleton_append]
 
 private theorem renderNumAcc_eq (n : JsonNumber) (acc : String) : renderNumAcc n acc = acc ++ String.ofList (renderNumL n) := by
   have hnat (m : Nat) : ∀ a : String, pushNatAcc m a = a ++ String.ofList (natDigitsAux m []) := by
     induction m using Nat.strongRecOn with | _ m ih =>
-      intro a; unfold pushNatAcc; rw [natDigitsAux.eq_def]; dsimp only
+      intro a; unfold pushNatAcc; rw [natDigitsAux_eq]; dsimp only
       by_cases h10 : m < 10; · rw [ite_eq_left h10, ite_eq_left h10, Nat.mod_eq_of_lt h10]; exact str_push_eq ..
       rw [ite_eq_right h10, ite_eq_right h10, ih (m / 10) (by omega), str_push_eq, str_append_ofList, ← natDigitsAux_append]
   have hint (i : Int) (a : String) : pushIntAcc i a = a ++ String.ofList (intCharsL i) := by unfold pushIntAcc intCharsL; split <;> rw [hnat]; exact str_push_ofList ..; rfl
@@ -275,11 +295,11 @@ mutual
     | .obj ms => by unfold renderAcc renderL; rw [renderMembersAcc_eq]; exact str_wrap_ofList ..
   private theorem renderElemsAcc_eq (acc : String) : ∀ es, renderElemsAcc acc es = acc ++ String.ofList (renderElemsL es)
     | [] => by simp only [renderElemsAcc, renderElemsL, String.ofList_nil, String.append_empty] | [e] => renderAcc_eq acc e
-    | e :: x :: xs => by unfold renderElemsAcc renderElemsL; rw [renderElemsAcc_eq, renderAcc_eq, str_push_ofList, str_append_ofList]
+    | e :: x :: xs => by rw [renderElemsAcc.eq_3, renderElemsL.eq_3]; rw [renderElemsAcc_eq, renderAcc_eq, str_push_ofList, str_append_ofList]
   private theorem renderMembersAcc_eq (acc : String) : ∀ ms, renderMembersAcc acc ms = acc ++ String.ofList (renderMembersL ms)
     | [] => by simp only [renderMembersAcc, renderMembersL, String.ofList_nil, String.append_empty]
-    | [(k, v)] => by unfold renderMembersAcc renderMembersL; rw [renderAcc_eq, renderStrAcc_eq, str_push_ofList, str_append_ofList]
-    | (k, v) :: m :: ms => by unfold renderMembersAcc renderMembersL; rw [renderMembersAcc_eq, renderAcc_eq, renderStrAcc_eq, str_push_ofList, str_push_ofList, str_append_ofList, str_append_ofList, List.cons_append]
+    | [(k, v)] => by dsimp only [renderMembersAcc, renderMembersL]; rw [renderAcc_eq, renderStrAcc_eq, str_push_ofList, str_append_ofList]
+    | (k, v) :: m :: ms => by rw [renderMembersAcc.eq_3, renderMembersL.eq_3]; rw [renderMembersAcc_eq, renderAcc_eq, renderStrAcc_eq, str_push_ofList, str_push_ofList, str_append_ofList, str_append_ofList, List.cons_append]
 end
 @[csimp] theorem render_eq_renderFast : @Json.render = @Json.renderFast := by funext j; symm; unfold render renderFast; rw [renderAcc_eq, String.empty_append]
 

@@ -5,12 +5,12 @@ namespace Qed.Server
 /-! ## Runtime Wire Execution Helpers for `external` & `Webhook` -/
 
 private def mergeHeaders (defaults custom : List (String × String)) : List (String × String) :=
-  let sc := custom.map fun (k, v) => (sanitizeHeader k, sanitizeHeader v); let cl := sc.map (·.1.toLower)
-  defaults.filter (fun (k, _) => !cl.contains k.toLower) ++ sc
+  let sc := custom.map fun (k, v) => (sanitizeHeader k, sanitizeHeader v); let cl := sc.map (fun p => Qed.Str.toLower p.1)
+  defaults.filter (fun (k, _) => !cl.contains (Qed.Str.toLower k)) ++ sc
 
 private def checkHttpOk (okStatuses : List UInt32 := []) (resp : OutboundResp) : Except ApiError OutboundResp :=
   if (if okStatuses.isEmpty then 200 ≤ resp.status && resp.status < 300 else okStatuses.contains resp.status) then .ok resp
-  else let msg := (String.fromUTF8? resp.body).getD "external HTTP error"
+  else let msg := (Qed.Str.fromUtf8? resp.body).getD "external HTTP error"
        .error { code := resp.status.toNat, message := if msg.isEmpty then s!"HTTP {resp.status}" else msg }
 
 @[noinline, nospecialize] def execExternalRaw {m : Type → Type} [Monad m] [MonadServer m] (serviceName baseOrigin method : String)
@@ -42,12 +42,12 @@ end ExternalSpecs
 def decodeRespBytes (res : Except ApiError OutboundResp) : Except ApiError Bytes := res.map (·.body)
 def decodeRespUnit (res : Except ApiError OutboundResp) : Except ApiError Unit := res.map fun _ => ()
 def decodeRespString (res : Except ApiError OutboundResp) : Except ApiError String :=
-  res.bind fun r => (String.fromUTF8? r.body).elim (.error (ApiError.internal "external API returned invalid UTF-8")) .ok
+  res.bind fun r => (Qed.Str.fromUtf8? r.body).elim (.error (ApiError.internal "external API returned invalid UTF-8")) .ok
 @[noinline, nospecialize] def decodeRespProto {α : Type} [FromProto α] (res : Except ApiError OutboundResp) : Except ApiError α :=
   res.bind fun r => (Proto.decode (α := α) r.body).mapError fun e => ApiError.internal s!"external protobuf decode failed: {e}"
 @[noinline, nospecialize] def decodeRespJson {α : Type} [FromJson α] (res : Except ApiError OutboundResp) : Except ApiError α :=
   (decodeRespString res).bind fun raw =>
-    ((Json.parse (if raw.toList.all Char.isWhitespace then "{}" else raw) 128).bind (FromJson.fromJson (α := α))).mapError fun e => ApiError.internal s!"external JSON decode failed: {e}"
+    ((Json.parse (if (Qed.Str.toChars raw).all Char.isWhitespace then "{}" else raw) 128).bind (FromJson.fromJson (α := α))).mapError fun e => ApiError.internal s!"external JSON decode failed: {e}"
 
 theorem validOrigin_of_ok {s orig : String} (hs : isValidBaseOrigin s = true) (h : (Except.ok s : Except ApiError String) = .ok orig) : isValidBaseOrigin orig = true := by
   cases h; exact hs
@@ -58,8 +58,8 @@ theorem validOrigin_of_ite {P : Prop} [Decidable P] {a b : Except ApiError Strin
 namespace Webhook
 
 def splitHttpsOriginAndPath (raw : String) : String × String :=
-  match Qed.Str.splitChar (String.ofList (raw.toList.drop 8)) '/' with
-  | [] => (raw, "/") | host :: rest => ("https://" ++ host, if rest.isEmpty then "/" else "/" ++ String.intercalate "/" rest)
+  match Qed.Str.splitChar (Qed.Str.drop raw 8) '/' with
+  | [] => (raw, "/") | host :: rest => ("https://" ++ host, if rest.isEmpty then "/" else "/" ++ Qed.Str.intercalate "/" rest)
 
 @[noinline, nospecialize] def postRaw {m : Type → Type} [Monad m] [MonadServer m] (url : WebhookUrl) (headers : List (String × String)) (body : Bytes) : m (Except ApiError OutboundResp) := do
   let (origin, path) := splitHttpsOriginAndPath url.raw

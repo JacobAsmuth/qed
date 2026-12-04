@@ -71,7 +71,7 @@ private def fromSqlErr {α : Type} (ty : String) : SqlVal → Except String α
       else if s == "false" || s == "f" || s == "0" then .ok false else .error s!"invalid BOOL: {s}"
   | v => fromSqlErr "BOOL" v⟩
 def decodeSqlHex (s : String) : Except String ByteArray :=
-  Proto.decodeHex (if s.startsWith "\\x" then String.Pos.Raw.extract s ⟨2⟩ ⟨s.utf8ByteSize⟩ else s)
+  Proto.decodeHex (if s.startsWith "\\x" then Qed.Str.sliceBytes s 2 s.utf8ByteSize else s)
 
 @[inline] instance : ToSql ByteArray := ⟨.bytes⟩
 @[inline] instance : FromSql ByteArray := ⟨fun | .bytes bs => .ok bs | .text s => decodeSqlHex s | v => fromSqlErr "BLOB" v⟩
@@ -176,7 +176,7 @@ def escapePgArrayStrFast (s : String) : String := escapeAsciiWithFast s '\\' (fu
     simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]; exact ⟨fun h => by subst h; exact absurd hb (by decide), fun h => by subst h; exact absurd hb (by decide)⟩).symm
 
 def encodePgArray (vals : List SqlVal) : String :=
-  "{" ++ String.intercalate "," (vals.map fun
+  "{" ++ Qed.Str.intercalate "," (vals.map fun
     | .null => "NULL" | .int i => toString i | .bool b => if b then "t" else "f"
     | .float b => toString (Float.ofBits b) | .bytes bs => "\"\\\\x" ++ Proto.encodeHex bs ++ "\""
     | .text s => "\"" ++ escapePgArrayStr s ++ "\"") ++ "}"
@@ -757,9 +757,10 @@ inductive SqlQuery where
   | delete (table : SqlIdent) (whereExpr : SqlExpr) (returning : List SqlIdent)
 deriving Inhabited
 
-@[reducible] def SqlQuery.isWrite : SqlQuery → Bool
+@[reducible, simp] def SqlQuery.isWrite : SqlQuery → Bool
   | .insert .. | .insertOrIgnore .. | .insertMany .. | .upsert .. | .update .. | .delete .. => true
-  | _ => false
+  | .select .. | .selectAll .. | .selectSchema .. | .count .. | .countSchema .. | .aggregate ..
+  | .groupAggregate .. | .multiAgg .. | .windowSelect .. | .setOp .. | .recurseSelect .. | .joinSelect .. => false
 
 def SqlQuery.usesTrgm : SqlQuery → Bool
   | .select _ _ w _ _ _ _ _ oEs s? => w.usesTrgm || oEs.any (·.expr.usesTrgm) || s?.any SqlExpr.usesTrgm
@@ -1331,7 +1332,7 @@ structure TableSchema where
 deriving Inhabited
 
 private def optClause (opt : Option α) (f : α → String) : String := opt.map f |>.getD ""
-private def joinSqlStmts (stmts : List String) : String := if stmts.isEmpty then "" else String.intercalate ";\n" stmts ++ ";\n"
+private def joinSqlStmts (stmts : List String) : String := if stmts.isEmpty then "" else Qed.Str.intercalate ";\n" stmts ++ ";\n"
 private def ColumnSchema.renderCore (c : ColumnSchema) (mid : String) : String :=
   c.name.quoteIdent ++ " " ++ c.colType.render ++ (if c.nullable then "" else " NOT NULL") ++ mid ++ optClause c.checkSql? (" CHECK (" ++ · ++ ")")
 def ColumnSchema.renderDef (c : ColumnSchema) (skipPk : Bool := false) (skipFk : Bool := false) : String :=
@@ -1345,7 +1346,7 @@ def TableSchema.renderCreateTableWith (t : TableSchema) (deferFks : Bool := fals
   let hasTablePk := !t.primaryKey.isEmpty
   let pkDefs := if hasTablePk then ["PRIMARY KEY (" ++ SqlIdent.joinQuoted t.primaryKey ++ ")"] else []
   let chkDefs := t.checks.zipIdx.map fun (chk, i) => "CONSTRAINT " ++ quotePgIdent (t.chkName i) ++ " CHECK (" ++ chk ++ ")"
-  "CREATE TABLE IF NOT EXISTS " ++ t.name.quoteIdent ++ " (" ++ String.intercalate ", " (t.columns.map (·.renderDef hasTablePk deferFks) ++ pkDefs ++ chkDefs) ++ ")"
+  "CREATE TABLE IF NOT EXISTS " ++ t.name.quoteIdent ++ " (" ++ Qed.Str.intercalate ", " (t.columns.map (·.renderDef hasTablePk deferFks) ++ pkDefs ++ chkDefs) ++ ")"
 def TableSchema.renderCreateTable (t : TableSchema) : String := t.renderCreateTableWith false
 def TableSchema.idxName (t : TableSchema) (i : Nat) : String := fitPgIdent ("idx_" ++ t.name.raw ++ "_" ++ toString i)
 private def IndexMethod.renderUsing : IndexMethod → String | .btree => "" | .gin | .trgm | .search _ => " USING GIN" | .hnsw _ => " USING hnsw" | .ivfflat _ => " USING ivfflat"
@@ -1361,10 +1362,10 @@ private def wrapIdxExpr (e : String) : String :=
   if (s.startsWith "\"" && s.endsWith "\"" && ((s.drop 1).dropEnd 1).all isSqlIdentBodyChar) || isSingleParenExpr s then s else "(" ++ s ++ ")"
 def renderCreateIndex (tbl : SqlIdent) (idxName : String) (idx : IndexSchema) (concurrently : Bool := false) : String :=
   let items := match idx.method with
-    | .search lang => "to_tsvector('" ++ escapeSqlLit lang ++ "', " ++ String.intercalate " || ' ' || " (idx.exprs.map fun e => "COALESCE(" ++ e ++ ", '')") ++ ")"
-    | .trgm => String.intercalate ", " (idx.exprs.map fun e => wrapIdxExpr e ++ " gin_trgm_ops")
-    | .hnsw opClass | .ivfflat opClass => String.intercalate ", " (idx.exprs.map fun e => wrapIdxExpr e ++ " " ++ opClass)
-    | .btree | .gin => String.intercalate ", " (idx.exprs.map wrapIdxExpr)
+    | .search lang => "to_tsvector('" ++ escapeSqlLit lang ++ "', " ++ Qed.Str.intercalate " || ' ' || " (idx.exprs.map fun e => "COALESCE(" ++ e ++ ", '')") ++ ")"
+    | .trgm => Qed.Str.intercalate ", " (idx.exprs.map fun e => wrapIdxExpr e ++ " gin_trgm_ops")
+    | .hnsw opClass | .ivfflat opClass => Qed.Str.intercalate ", " (idx.exprs.map fun e => wrapIdxExpr e ++ " " ++ opClass)
+    | .btree | .gin => Qed.Str.intercalate ", " (idx.exprs.map wrapIdxExpr)
   "CREATE " ++ (if idx.isUnique then "UNIQUE " else "") ++ "INDEX " ++ (if concurrently then "CONCURRENTLY " else "") ++
     "IF NOT EXISTS " ++ quotePgIdent idxName ++ " ON " ++ tbl.quoteIdent ++ idx.method.renderUsing ++ " (" ++ items ++ ")" ++ optClause idx.whereSql? (" WHERE (" ++ · ++ ")")
 def TableSchema.renderIndexes (t : TableSchema) : List String := t.indexes.zipIdx.map fun (idx, i) => renderCreateIndex t.name (t.idxName i) idx
@@ -1379,7 +1380,7 @@ structure RlsFnSchema where
   (name sqlName : String) (paramTypes : List SqlColType := []) (bodySql : String)
 deriving Inhabited, DecidableEq
 
-def RlsFnSchema.paramSig (f : RlsFnSchema) : String := ", ".intercalate (f.paramTypes.map SqlColType.render)
+def RlsFnSchema.paramSig (f : RlsFnSchema) : String := Qed.Str.intercalate ", " (f.paramTypes.map SqlColType.render)
 
 def RlsFnSchema.renderCreateSql (f : RlsFnSchema) (grantToRole? : Option String := none) : List String :=
   let fnId := quotePgIdent f.sqlName; let sig := f.paramSig

@@ -21,13 +21,31 @@ private theorem dec_enc (n : Nat) (h : n < 64) : decChar (encodeChar n) = .ok n 
 private theorem enc_ne_pad (n : Nat) (h : n < 64) : (encodeChar n == '=') = false :=
   beq_false_of_ne fun heq => by have h1 := (char_spec n h).1; rw [heq] at h1; cases h1
 
-def encodeListWith (f : Nat → Char) (pad : Bool) : List UInt8 → List Char
-  | [] => []
-  | [b0] => let n0 := b0.toNat; let cs := [f (n0 / 4), f ((n0 % 4) * 16)]; if pad then cs ++ ['=', '='] else cs
-  | [b0, b1] => let n0 := b0.toNat; let n1 := b1.toNat; let cs := [f (n0 / 4), f ((n0 % 4) * 16 + n1 / 16), f ((n1 % 16) * 4)]; if pad then cs ++ ['='] else cs
-  | b0 :: b1 :: b2 :: rest =>
+private inductive B64EncSt where | s0 | s1 (b0 : UInt8) | s2 (b0 b1 : UInt8)
+
+private def encodeListAux (f : Nat → Char) (pad : Bool) : B64EncSt → List UInt8 → List Char
+  | .s0, [] => []
+  | .s1 b0, [] =>
+      let n0 := b0.toNat; let cs := [f (n0 / 4), f ((n0 % 4) * 16)]; if pad then cs ++ ['=', '='] else cs
+  | .s2 b0 b1, [] =>
+      let n0 := b0.toNat; let n1 := b1.toNat; let cs := [f (n0 / 4), f ((n0 % 4) * 16 + n1 / 16), f ((n1 % 16) * 4)]; if pad then cs ++ ['='] else cs
+  | .s0, b0 :: rest => encodeListAux f pad (.s1 b0) rest
+  | .s1 b0, b1 :: rest => encodeListAux f pad (.s2 b0 b1) rest
+  | .s2 b0 b1, b2 :: rest =>
       let n0 := b0.toNat; let n1 := b1.toNat; let n2 := b2.toNat
-      f (n0 / 4) :: f ((n0 % 4) * 16 + n1 / 16) :: f ((n1 % 16) * 4 + n2 / 64) :: f (n2 % 64) :: encodeListWith f pad rest
+      f (n0 / 4) :: f ((n0 % 4) * 16 + n1 / 16) :: f ((n1 % 16) * 4 + n2 / 64) :: f (n2 % 64) :: encodeListAux f pad .s0 rest
+
+def encodeListWith (f : Nat → Char) (pad : Bool) (bs : List UInt8) : List Char := encodeListAux f pad .s0 bs
+
+private theorem encodeListWith_nil (f : Nat → Char) (pad : Bool) : encodeListWith f pad [] = [] := rfl
+private theorem encodeListWith_one (f : Nat → Char) (pad : Bool) (b0 : UInt8) :
+    encodeListWith f pad [b0] = let n0 := b0.toNat; let cs := [f (n0 / 4), f ((n0 % 4) * 16)]; if pad then cs ++ ['=', '='] else cs := rfl
+private theorem encodeListWith_two (f : Nat → Char) (pad : Bool) (b0 b1 : UInt8) :
+    encodeListWith f pad [b0, b1] = let n0 := b0.toNat; let n1 := b1.toNat; let cs := [f (n0 / 4), f ((n0 % 4) * 16 + n1 / 16), f ((n1 % 16) * 4)]; if pad then cs ++ ['='] else cs := rfl
+private theorem encodeListWith_three (f : Nat → Char) (pad : Bool) (b0 b1 b2 : UInt8) (rest : List UInt8) :
+    encodeListWith f pad (b0 :: b1 :: b2 :: rest) =
+      let n0 := b0.toNat; let n1 := b1.toNat; let n2 := b2.toNat
+      f (n0 / 4) :: f ((n0 % 4) * 16 + n1 / 16) :: f ((n1 % 16) * 4 + n2 / 64) :: f (n2 % 64) :: encodeListWith f pad rest := rfl
 
 def decodeQuad (c0 c1 c2 c3 : Char) (isLast : Bool) : Except String (List UInt8) :=
   (decChar c0).bind fun v0 => (decChar c1).bind fun v1 =>
@@ -40,10 +58,21 @@ def decodeQuad (c0 c1 c2 c3 : Char) (isLast : Bool) : Except String (List UInt8)
         if v2 % 4 == 0 then .ok [b0, b1] else .error "base64: non-canonical padding bits"
       else (decChar c3).map fun v3 => [b0, b1, UInt8.ofNat ((v2 % 4) * 64 + v3)]
 
-def decodeList : List Char → Except String (List UInt8)
-  | [] => .ok []
-  | c0 :: c1 :: c2 :: c3 :: rest => (decodeQuad c0 c1 c2 c3 rest.isEmpty).bind fun chunk => (decodeList rest).map (chunk ++ ·)
-  | _ => .error "base64: invalid length"
+private inductive B64DecSt where | s0 | s1 (c0 : Char) | s2 (c0 c1 : Char) | s3 (c0 c1 c2 : Char)
+
+private def decodeListAux : B64DecSt → List Char → Except String (List UInt8)
+  | .s0, [] => .ok []
+  | .s1 _, [] | .s2 _ _, [] | .s3 _ _ _, [] => .error "base64: invalid length"
+  | .s0, c0 :: rest => decodeListAux (.s1 c0) rest
+  | .s1 c0, c1 :: rest => decodeListAux (.s2 c0 c1) rest
+  | .s2 c0 c1, c2 :: rest => decodeListAux (.s3 c0 c1 c2) rest
+  | .s3 c0 c1 c2, c3 :: rest => (decodeQuad c0 c1 c2 c3 rest.isEmpty).bind fun chunk => (decodeListAux .s0 rest).map (chunk ++ ·)
+
+def decodeList (cs : List Char) : Except String (List UInt8) := decodeListAux .s0 cs
+
+private theorem decodeList_nil : decodeList [] = .ok [] := rfl
+private theorem decodeList_cons4 (c0 c1 c2 c3 : Char) (rest : List Char) :
+    decodeList (c0 :: c1 :: c2 :: c3 :: rest) = (decodeQuad c0 c1 c2 c3 rest.isEmpty).bind fun chunk => (decodeList rest).map (chunk ++ ·) := rfl
 
 private theorem u8_eq (b : UInt8) {k : Nat} (h : k = b.toNat) : UInt8.ofNat k = b := h ▸ UInt8.ofNat_toNat
 
@@ -51,18 +80,18 @@ theorem decodeList_encodeList : ∀ bs : List UInt8, decodeList (encodeListWith 
   | [] => rfl
   | [b0] => by
       have := b0.toNat_lt; have hp : ((b0.toNat % 4) * 16) % 16 = 0 := by omega
-      simp only [encodeListWith, decodeList, decodeQuad, List.isEmpty_nil, beq_self_eq_true, Bool.and_self, ↓reduceIte, List.cons_append, List.nil_append]
+      simp only [encodeListWith_one, decodeList_cons4, decodeList_nil, decodeQuad, List.isEmpty_nil, beq_self_eq_true, Bool.and_self, ↓reduceIte, List.cons_append, List.nil_append]
       repeat rw [dec_enc _ (by omega)]
       simp only [Except.bind, Except.map, hp, beq_self_eq_true, ↓reduceIte, List.append_nil, Except.ok.injEq, List.cons.injEq, and_true]; exact u8_eq b0 (by omega)
   | [b0, b1] => by
       have := b0.toNat_lt; have := b1.toNat_lt; have hp : ((b1.toNat % 16) * 4) % 4 = 0 := by omega
-      simp only [encodeListWith, ↓reduceIte, List.cons_append, List.nil_append, decodeList, decodeQuad, List.isEmpty_nil]
+      simp only [encodeListWith_two, ↓reduceIte, List.cons_append, List.nil_append, decodeList_cons4, decodeList_nil, decodeQuad, List.isEmpty_nil]
       repeat rw [dec_enc _ (by omega)]
       simp only [Except.bind, enc_ne_pad ((b1.toNat % 16) * 4) (by omega), hp, beq_self_eq_true, Bool.true_and, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Except.map, List.append_nil, Except.ok.injEq, List.cons.injEq, and_true]
       exact ⟨u8_eq b0 (by omega), u8_eq b1 (by omega)⟩
   | b0 :: b1 :: b2 :: rest => by
       have := b0.toNat_lt; have := b1.toNat_lt; have := b2.toNat_lt
-      simp only [encodeListWith, decodeList, decodeQuad]; repeat rw [dec_enc _ (by omega)]
+      simp only [encodeListWith_three, decodeList_cons4, decodeQuad]; repeat rw [dec_enc _ (by omega)]
       simp only [Except.bind, Except.map, enc_ne_pad (b2.toNat % 64) (by omega), Bool.and_false, Bool.false_eq_true, ↓reduceIte, decodeList_encodeList rest, List.cons_append, List.nil_append, Except.ok.injEq, List.cons.injEq, and_true]
       exact ⟨u8_eq b0 (by omega), u8_eq b1 (by omega), u8_eq b2 (by omega)⟩
 
@@ -80,9 +109,9 @@ def decodeUrl (s : String) : Except String ByteArray := decodeUrlSlow s
 
 private theorem encodeListWith_all (f : Nat → Char) (p : Char → Bool) (hf : ∀ {n}, n < 64 → p (f n) = true) : ∀ bs : List UInt8, (encodeListWith f false bs).all p = true
   | [] => rfl
-  | [b0] => by have := b0.toNat_lt; simp only [encodeListWith, Bool.false_eq_true, ↓reduceIte, List.all_cons, List.all_nil, Bool.and_true]; rw [hf (by omega), hf (by omega)]; rfl
-  | [b0, b1] => by have := b0.toNat_lt; have := b1.toNat_lt; simp only [encodeListWith, Bool.false_eq_true, ↓reduceIte, List.all_cons, List.all_nil, Bool.and_true]; rw [hf (by omega), hf (by omega), hf (by omega)]; rfl
-  | b0 :: b1 :: b2 :: rest => by have := b0.toNat_lt; have := b1.toNat_lt; have := b2.toNat_lt; simp only [encodeListWith, List.all_cons, encodeListWith_all f p hf rest, Bool.and_true]; rw [hf (by omega), hf (by omega), hf (by omega), hf (by omega)]; rfl
+  | [b0] => by have := b0.toNat_lt; simp only [encodeListWith_one, Bool.false_eq_true, ↓reduceIte, List.all_cons, List.all_nil, Bool.and_true]; rw [hf (by omega), hf (by omega)]; rfl
+  | [b0, b1] => by have := b0.toNat_lt; have := b1.toNat_lt; simp only [encodeListWith_two, Bool.false_eq_true, ↓reduceIte, List.all_cons, List.all_nil, Bool.and_true]; rw [hf (by omega), hf (by omega), hf (by omega)]; rfl
+  | b0 :: b1 :: b2 :: rest => by have := b0.toNat_lt; have := b1.toNat_lt; have := b2.toNat_lt; simp only [encodeListWith_three, List.all_cons, encodeListWith_all f p hf rest, Bool.and_true]; rw [hf (by omega), hf (by omega), hf (by omega), hf (by omega)]; rfl
 
 theorem encodeUrl_safe (bs : ByteArray) : (encodeUrl bs).toList.all isUrlChar = true := by
   unfold encodeUrl; rw [String.toList_ofList]; exact encodeListWith_all (fun n => toUrlChar (encodeChar n)) isUrlChar (fun h => (char_spec _ h).2) bs.data.toList
@@ -93,10 +122,11 @@ abbrev encodedUrlLength (n : Nat) : Nat := (4 * n + 2) / 3
 private theorem encodeListWith_length (f : Nat → Char) (pad : Bool) :
     ∀ bs : List UInt8, (encodeListWith f pad bs).length = if pad then encodedLength bs.length else encodedUrlLength bs.length
   | [] => by cases pad <;> rfl
-  | [_] | [_, _] => by cases pad <;> simp [encodeListWith, encodedLength, encodedUrlLength]
+  | [_] => by cases pad <;> simp [encodeListWith_one, encodedLength, encodedUrlLength]
+  | [_, _] => by cases pad <;> simp [encodeListWith_two, encodedLength, encodedUrlLength]
   | _ :: _ :: _ :: rest => by
       have ih := encodeListWith_length f pad rest
-      cases pad <;> simp only [encodeListWith, List.length_cons, encodedLength, encodedUrlLength, ↓reduceIte, Bool.false_eq_true] at ih ⊢ <;> omega
+      cases pad <;> simp only [encodeListWith_three, List.length_cons, encodedLength, encodedUrlLength, ↓reduceIte, Bool.false_eq_true] at ih ⊢ <;> omega
 
 theorem encode_length (bs : ByteArray) : (encode bs).length = encodedLength bs.size := by unfold encode; rw [String.length_ofList, encodeListWith_length]; rfl
 theorem encodeUrl_length (bs : ByteArray) : (encodeUrl bs).length = encodedUrlLength bs.size := by unfold encodeUrl; rw [String.length_ofList, encodeListWith_length]; rfl
@@ -150,20 +180,20 @@ private theorem encodeBytesLoop_data (url : Bool) (bs : ByteArray) (i : Nat) (ac
       · rename_i h3; let b0 := bs[i]'(by omega); let b1 := bs[i + 1]'(by omega); let b2 := bs[i + 2]; have := b0.toNat_lt; have := b1.toNat_lt; have := b2.toNat_lt
         have hdrop : bs.data.toList.drop i = b0 :: b1 :: b2 :: bs.data.toList.drop (i + 3) := by
           rw [List.drop_eq_getElem_cons (hbsLen ▸ (by omega)), List.drop_eq_getElem_cons (hbsLen ▸ (by omega)), List.drop_eq_getElem_cons (hbsLen ▸ h3)]; rfl
-        rw [ih (bs.size - (i + 3)) (by omega) (i + 3) _ rfl, hdrop, encodeListWith]; simp only [ByteArray.push, Array.toList_push, List.flatMap_cons, List.append_assoc]
+        rw [ih (bs.size - (i + 3)) (by omega) (i + 3) _ rfl, hdrop, encodeListWith_three]; simp only [ByteArray.push, Array.toList_push, List.flatMap_cons, List.append_assoc]
         rw [← encodeByte_utf8 url (b0 >>> 2) (by omega) (u8_shr_toNat b0 2 4), ← encodeByte_utf8 url (((b0 &&& 3) <<< 4) ||| (b1 >>> 4)) (by omega) (u8_lor_enc1 b0 b1),
             ← encodeByte_utf8 url (((b1 &&& 15) <<< 2) ||| (b2 >>> 6)) (by omega) (u8_lor_enc2 b1 b2), ← encodeByte_utf8 url (b2 &&& 63) (by omega) (u8_and_mask_toNat b2 63 64 6)]
       · split
         · rename_i _ h2; let b0 := bs[i]'(by omega); let b1 := bs[i + 1]; have := b0.toNat_lt; have := b1.toNat_lt
           have hdrop : bs.data.toList.drop i = [b0, b1] := by rw [List.drop_eq_getElem_cons (hbsLen ▸ (by omega)), List.drop_eq_getElem_cons (hbsLen ▸ h2), List.drop_eq_nil_of_le (hbsLen ▸ (by omega))]; rfl
           have hshl2 : ((b1 &&& 15) <<< 2).toNat = (b1.toNat % 16) * 4 := by rw [u8_shl_toNat _ 2 64 4, u8_and_mask_toNat b1 15 16 4, Nat.mod_eq_of_lt (by omega)]
-          rw [hdrop, encodeListWith]; cases url <;> (simp only [ByteArray.push, Array.toList_push, List.flatMap_append, List.flatMap_cons, List.flatMap_nil, List.append_nil, List.append_assoc, Bool.not_true, Bool.not_false, ↓reduceIte, Bool.false_eq_true]; rw [encodeByte_utf8 _ (b0 >>> 2) (by omega) (u8_shr_toNat b0 2 4), encodeByte_utf8 _ (((b0 &&& 3) <<< 4) ||| (b1 >>> 4)) (by omega) (u8_lor_enc1 b0 b1), encodeByte_utf8 _ ((b1 &&& 15) <<< 2) (by omega) hshl2]; rfl)
+          rw [hdrop, encodeListWith_two]; cases url <;> (simp only [ByteArray.push, Array.toList_push, List.flatMap_append, List.flatMap_cons, List.flatMap_nil, List.append_nil, List.append_assoc, Bool.not_true, Bool.not_false, ↓reduceIte, Bool.false_eq_true]; rw [encodeByte_utf8 _ (b0 >>> 2) (by omega) (u8_shr_toNat b0 2 4), encodeByte_utf8 _ (((b0 &&& 3) <<< 4) ||| (b1 >>> 4)) (by omega) (u8_lor_enc1 b0 b1), encodeByte_utf8 _ ((b1 &&& 15) <<< 2) (by omega) hshl2]; rfl)
         · split
           · rename_i _ _ h1; let b0 := bs[i]; have := b0.toNat_lt
             have hdrop : bs.data.toList.drop i = [b0] := by rw [List.drop_eq_getElem_cons (hbsLen ▸ h1), List.drop_eq_nil_of_le (hbsLen ▸ (by omega))]; rfl
             have hshl4 : ((b0 &&& 3) <<< 4).toNat = (b0.toNat % 4) * 16 := by rw [u8_shl_toNat _ 4 16 16, u8_and_mask_toNat b0 3 4 2, Nat.mod_eq_of_lt (by omega)]
-            rw [hdrop, encodeListWith]; cases url <;> (simp only [ByteArray.push, Array.toList_push, List.flatMap_append, List.flatMap_cons, List.flatMap_nil, List.append_nil, List.append_assoc, Bool.not_true, Bool.not_false, ↓reduceIte, Bool.false_eq_true]; rw [encodeByte_utf8 _ (b0 >>> 2) (by omega) (u8_shr_toNat b0 2 4), encodeByte_utf8 _ ((b0 &&& 3) <<< 4) (by omega) hshl4]; rfl)
-          · rw [List.drop_eq_nil_of_le (hbsLen ▸ (by omega)), encodeListWith, List.flatMap_nil, List.append_nil]
+            rw [hdrop, encodeListWith_one]; cases url <;> (simp only [ByteArray.push, Array.toList_push, List.flatMap_append, List.flatMap_cons, List.flatMap_nil, List.append_nil, List.append_assoc, Bool.not_true, Bool.not_false, ↓reduceIte, Bool.false_eq_true]; rw [encodeByte_utf8 _ (b0 >>> 2) (by omega) (u8_shr_toNat b0 2 4), encodeByte_utf8 _ ((b0 &&& 3) <<< 4) (by omega) hshl4]; rfl)
+          · rw [List.drop_eq_nil_of_le (hbsLen ▸ (by omega)), encodeListWith_nil, List.flatMap_nil, List.append_nil]
 
 private theorem encodeBytes_eq_toByteArray (url : Bool) (bs : ByteArray) (cap : Nat) :
     encodeBytesLoop url bs 0 (ByteArray.emptyWithCapacity cap) =
@@ -263,14 +293,14 @@ private theorem decodeList_quad2 {c0 c1 : Char} {v0 v1 : UInt8} (hv0 : v0 < 64) 
     (h0 : decodeChar c0 = some v0.toNat) (h1 : decodeChar c1 = some v1.toNat) (hmod : (v1 &&& 15 == 0) = true) :
     decodeList [c0, c1, '=', '='] = .ok [(v0 <<< 2) ||| (v1 >>> 4)] := by
   have hm : v1.toNat % 16 = 0 := by have := congrArg UInt8.toNat (beq_iff_eq.1 hmod); rw [u8_and_mask_toNat v1 15 16 4] at this; exact this
-  rw [u8_dec_b0 v0 v1 hv0 hv1]; simp only [decodeList, List.isEmpty_nil, decodeQuad, decChar_of_decodeChar h0, decChar_of_decodeChar h1, Except.bind, Except.map, hm, beq_self_eq_true, Bool.and_self, ↓reduceIte, List.append_nil]
+  rw [u8_dec_b0 v0 v1 hv0 hv1]; simp only [decodeList_cons4, decodeList_nil, List.isEmpty_nil, decodeQuad, decChar_of_decodeChar h0, decChar_of_decodeChar h1, Except.bind, Except.map, hm, beq_self_eq_true, Bool.and_self, ↓reduceIte, List.append_nil]
 
 private theorem decodeList_quad3 {c0 c1 c2 : Char} {v0 v1 v2 : UInt8} (hv0 : v0 < 64) (hv1 : v1 < 64) (hv2 : v2 < 64)
     (h0 : decodeChar c0 = some v0.toNat) (h1 : decodeChar c1 = some v1.toNat) (h2 : decodeChar c2 = some v2.toNat) (hne2 : (c2 == '=') = false) (hmod : (v2 &&& 3 == 0) = true) :
     decodeList [c0, c1, c2, '='] = .ok [(v0 <<< 2) ||| (v1 >>> 4), (v1 <<< 4) ||| (v2 >>> 2)] := by
   have hm : v2.toNat % 4 = 0 := by have := congrArg UInt8.toNat (beq_iff_eq.1 hmod); rw [u8_and_mask_toNat v2 3 4 2] at this; exact this
   rw [u8_dec_b0 v0 v1 hv0 hv1, u8_dec_b1 v1 v2 hv2]
-  simp only [decodeList, List.isEmpty_nil, decodeQuad, decChar_of_decodeChar h0, decChar_of_decodeChar h1, decChar_of_decodeChar h2, hne2, hm, beq_self_eq_true, Bool.true_and, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Except.bind, Except.map, List.append_nil]
+  simp only [decodeList_cons4, decodeList_nil, List.isEmpty_nil, decodeQuad, decChar_of_decodeChar h0, decChar_of_decodeChar h1, decChar_of_decodeChar h2, hne2, hm, beq_self_eq_true, Bool.true_and, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Except.bind, Except.map, List.append_nil]
 
 private theorem decodeList_quad4 {c0 c1 c2 c3 : Char} {rest : List Char} {v0 v1 v2 v3 : UInt8} {tail : List UInt8}
     (hv0 : v0 < 64) (hv1 : v1 < 64) (hv2 : v2 < 64) (hv3 : v3 < 64)
@@ -278,7 +308,7 @@ private theorem decodeList_quad4 {c0 c1 c2 c3 : Char} {rest : List Char} {v0 v1 
     (hne2 : (c2 == '=') = false) (hne3 : (c3 == '=') = false) (hrest : decodeList rest = .ok tail) :
     decodeList (c0 :: c1 :: c2 :: c3 :: rest) = .ok ([(v0 <<< 2) ||| (v1 >>> 4), (v1 <<< 4) ||| (v2 >>> 2), (v2 <<< 6) ||| v3] ++ tail) := by
   rw [u8_dec_b0 v0 v1 hv0 hv1, u8_dec_b1 v1 v2 hv2, u8_dec_b2 v2 v3 hv3]
-  simp only [decodeList, decodeQuad, decChar_of_decodeChar h0, decChar_of_decodeChar h1, decChar_of_decodeChar h2, decChar_of_decodeChar h3, hne2, hne3, Bool.and_false, Bool.false_eq_true, ↓reduceIte, Except.bind, Except.map, hrest]
+  simp only [decodeList_cons4, decodeQuad, decChar_of_decodeChar h0, decChar_of_decodeChar h1, decChar_of_decodeChar h2, decChar_of_decodeChar h3, hne2, hne3, Bool.and_false, Bool.false_eq_true, ↓reduceIte, Except.bind, Except.map, hrest]
 
 private theorem drop_take_byte (s : String) {i len : Nat} (hi : i < len) (hlen : len ≤ s.utf8ByteSize) :
     (s.toByteArray.data.toList.take len).drop i = strByteAt s i (by omega) :: (s.toByteArray.data.toList.take len).drop (i + 1) := by

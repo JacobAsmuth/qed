@@ -49,7 +49,7 @@ private theorem natDigits_spec (n : Nat) :
     natDigitsAux n [] ≠ [] ∧ (∀ c ∈ natDigitsAux n [], isDigit c = true) ∧ (natDigitsAux n []).foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) 0 = n := by
   induction n using Nat.strongRecOn with | _ n ih =>
     have hunf : natDigitsAux n [] = (if n < 10 then [] else natDigitsAux (n / 10) []) ++ [Char.ofNat ('0'.toNat + n % 10)] := by
-      rw [natDigitsAux.eq_def]; by_cases h : n < 10; (simp only [ite_eq_left h, List.nil_append]); simp only [ite_eq_right h]; exact Json.natDigitsAux_append (n / 10) [_]
+      rw [natDigitsAux_eq]; by_cases h : n < 10; (simp only [ite_eq_left h, List.nil_append]); simp only [ite_eq_right h]; exact Json.natDigitsAux_append (n / 10) [_]
     rw [hunf]; have hd := digit_spec_fin ⟨n % 10, Nat.mod_lt _ (by decide)⟩
     refine ⟨List.append_ne_nil_of_right_ne_nil _ (List.cons_ne_nil _ _),
       fun c hc => (List.mem_append.1 hc).elim (fun h => if h10 : n < 10 then by rw [ite_eq_left h10] at h; cases h else (ih (n / 10) (by omega)).2.1 c (by rw [ite_eq_right h10] at h; exact h)) (fun h => List.mem_singleton.1 h ▸ hd.2), ?_⟩
@@ -172,17 +172,17 @@ private theorem rt_all (fuel : Nat) :
       · intro e es budget rest hd hf; cases es with
         | nil => exact parseSep_single (rfl : isWs ']' = false) (by decide) (ihV e budget (']' :: rest) (hd e (.head _)) (by simp only [Json.renderElemsL] at hf; omega) rfl)
         | cons x xs =>
-            simp only [Json.renderElemsL, List.length_append, List.length_cons] at hf
-            exact parseSep_cons (by rw [Json.renderElemsL, List.append_assoc]; exact ihV e budget (',' :: (Json.renderElemsL (x :: xs) ++ ']' :: rest)) (hd e (.head _)) (by omega) rfl)
+            rw [Json.renderElemsL.eq_3] at hf; simp only [List.length_append, List.length_cons] at hf
+            exact parseSep_cons (by rw [Json.renderElemsL.eq_3, List.append_assoc]; exact ihV e budget (',' :: (Json.renderElemsL (x :: xs) ++ ']' :: rest)) (hd e (.head _)) (by omega) rfl)
               (by cases xs <;> simp only [Json.renderElemsL, List.append_assoc] <;> exact skipWs_renderL x _) (ihE x xs budget rest (fun y hy => hd y (.tail _ hy)) (by omega))
       · intro ⟨k, v⟩ ms budget rest hd hf
         have hstep (tail : List Char) (hv : parseVal f budget (Json.renderL v ++ tail) = .ok (v, tail)) : parseMember (parseVal f budget) (Json.renderStrL k ++ ':' :: (Json.renderL v ++ tail)) = .ok ((k, v), tail) := by
           simp only [parseMember, Json.renderStrL, Str.toChars_eq_toList, List.cons_append, List.nil_append, List.append_assoc, skipWs_cons (rfl : isWs '"' = false), parseStr_render, Except.bind, skipWs_cons (rfl : isWs ':' = false), skipWs_renderL, hv, Except.map]
         cases ms with
-        | nil => simp only [Json.renderMembersL, Json.renderStrL, List.length_append, List.length_cons] at hf; exact parseSep_single (rfl : isWs '}' = false) (by decide) (by rw [Json.renderMembersL, List.append_assoc]; exact hstep _ (ihV v budget ('}' :: rest) (hd (k, v) (.head _)) (by omega) rfl))
+        | nil => simp only [Json.renderMembersL, Json.renderStrL, List.length_append, List.length_cons] at hf; exact parseSep_single (rfl : isWs '}' = false) (by decide) (by rw [Json.renderMembersL.eq_2, List.append_assoc]; exact hstep _ (ihV v budget ('}' :: rest) (hd (k, v) (.head _)) (by omega) rfl))
         | cons kv' ms =>
-            rcases kv' with ⟨k', v'⟩; simp only [Json.renderMembersL, Json.renderStrL, List.length_append, List.length_cons] at hf
-            exact parseSep_cons (by rw [Json.renderMembersL, List.append_assoc, List.cons_append, List.append_assoc]; exact hstep _ (ihV v budget (',' :: (Json.renderMembersL ((k', v') :: ms) ++ '}' :: rest)) (hd (k, v) (.head _)) (by omega) rfl))
+            rcases kv' with ⟨k', v'⟩; rw [Json.renderMembersL.eq_3] at hf; simp only [Json.renderStrL, List.length_append, List.length_cons] at hf
+            exact parseSep_cons (by rw [Json.renderMembersL.eq_3, List.append_assoc, List.cons_append, List.append_assoc]; exact hstep _ (ihV v budget (',' :: (Json.renderMembersL ((k', v') :: ms) ++ '}' :: rest)) (hd (k, v) (.head _)) (by omega) rfl))
               (by cases ms <;> rfl) (ihM (k', v') ms budget rest (fun y hy => hd y (.tail _ hy)) (by omega))
 
 theorem parse_render {j : Json} {maxDepth : Nat} (h : j.depth ≤ maxDepth) : parse (Json.render j) maxDepth = .ok j := by

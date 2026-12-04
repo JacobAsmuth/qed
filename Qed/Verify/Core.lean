@@ -705,71 +705,125 @@ private def listConsLen : Expr → Nat
   | .app (.app (.app (.const ``List.cons _) _) _) tl => 1 + listConsLen tl
   | _ => 0
 
-private def maxStrLitBytes (e : Expr) : Nat :=
-  let rec go : Expr → Nat → Nat
-    | .lit (.strVal s), acc => max acc s.utf8ByteSize
-    | .app f a, acc => go a (go f acc)
-    | .lam _ t b _, acc => go b (go t acc)
-    | .forallE _ t b _, acc => go b (go t acc)
-    | .letE _ t v b _, acc => go b (go v (go t acc))
-    | .mdata _ b, acc => go b acc
-    | .proj _ _ b, acc => go b acc
-    | _, acc => acc
-  go e 0
+private def isSkipBfsRoot (c : Name) : Bool :=
+  match c.getRoot with
+  | `Init | `Lean | `Lake | `System | `IO | `Decidable | `BEq | `Ord | `Ordering
+  | `Nat | `Int | `UInt8 | `UInt16 | `UInt32 | `UInt64 | `USize | `Float | `BitVec | `Fin | `Char | `Bool
+  | `Option | `Except | `Prod | `PProd | `Sum | `List | `Subtype | `Functor | `Applicative | `Monad | `Pure | `Bind
+  | `HAppend | `HAdd | `HSub | `HMul | `HDiv | `HMod | `ToString | `OfNat | `Inhabited | `Repr
+  | `Eq | `And | `Or | `Not | `LT | `LE | `GE | `GT => true
+  | _ => false
 
-private def maxArrLitSize (e : Expr) : Nat :=
-  let rec go : Expr → Nat → Nat
-    | .app (.app (.app (.const ``List.cons _) _) hd) tl, acc =>
-        go hd (max acc (1 + listConsLen tl))
-    | e@(.app f a), acc =>
-        let acc1 :=
-          if e.isAppOfArity ``Array.range 1 || e.isAppOfArity ``List.range 1 then
-            match Sym.getNatValue? a with | some n => max acc n | none => acc
-          else if e.isAppOfArity ``Array.replicate 3 || e.isAppOfArity ``List.replicate 3 then
-            match Sym.getNatValue? f.appArg! with | some n => max acc n | none => acc
-          else acc
-        go a (go f acc1)
-    | .lam _ t b _, acc => go b (go t acc)
-    | .forallE _ t b _, acc => go b (go t acc)
-    | .letE _ t v b _, acc => go b (go v (go t acc))
-    | .mdata _ b, acc => go b acc
-    | .proj _ _ b, acc => go b acc
-    | _, acc => acc
-  go e 0
+private def isSkipLitRoot (c : Name) : Bool :=
+  isSkipBfsRoot c || match c.getRoot with | `Std | `String | `Array | `ByteArray => true | _ => false
 
-/-- Bounded BFS over `env` returning the first `(rootConst, targetPrim)` pair reachable from `e`
-    satisfying `isTarget`. -/
+private def maxStrLitBytesWith (sub : Name → Nat) : Expr → Nat → Nat
+  | .lit (.strVal s), acc => max acc s.utf8ByteSize
+  | .const c _, acc => max acc (sub c)
+  | e@(.app (.app f0 lhs) rhs), acc =>
+      if e.isAppOfArity ``HAppend.hAppend 6 || e.isAppOfArity ``String.append 2 then
+        max acc (maxStrLitBytesWith sub lhs 0 + maxStrLitBytesWith sub rhs 0)
+      else maxStrLitBytesWith sub rhs (maxStrLitBytesWith sub lhs (maxStrLitBytesWith sub f0 acc))
+  | .app f a, acc => maxStrLitBytesWith sub a (maxStrLitBytesWith sub f acc)
+  | .lam _ t b _, acc | .forallE _ t b _, acc => maxStrLitBytesWith sub b (maxStrLitBytesWith sub t acc)
+  | .letE _ t v b _, acc => maxStrLitBytesWith sub b (maxStrLitBytesWith sub v (maxStrLitBytesWith sub t acc))
+  | .mdata _ b, acc | .proj _ _ b, acc => maxStrLitBytesWith sub b acc
+  | _, acc => acc
+
+private def expandDefLit (env : Environment) (go : Expr → Nat) (c : Name) : Nat :=
+  if isSkipLitRoot c then 0
+  else match env.find? c with
+    | some (.defnInfo d) => if d.value.isLambda || d.value.approxDepth ≥ 24 then 0 else go d.value
+    | _ => 0
+
+private def maxStrLitBytesGo (env : Environment) : Nat → Expr → Nat
+  | 0, e => maxStrLitBytesWith (fun _ => 0) e 0
+  | h + 1, e => maxStrLitBytesWith (expandDefLit env (maxStrLitBytesGo env h)) e 0
+
+private def maxStrLitBytes (env : Environment) (e : Expr) : Nat := maxStrLitBytesGo env 2 e
+
+private def maxArrLitSizeWith (sub : Name → Nat) : Expr → Nat → Nat
+  | .const c _, acc => max acc (sub c)
+  | .app (.app (.app (.const ``List.cons _) _) hd) tl, acc =>
+      maxArrLitSizeWith sub hd (max acc (1 + listConsLen tl))
+  | e@(.app f a), acc =>
+      let acc1 :=
+        if e.isAppOfArity ``Array.range 1 || e.isAppOfArity ``List.range 1 then
+          match Sym.getNatValue? a with | some n => max acc n | none => acc
+        else if e.isAppOfArity ``Array.replicate 3 || e.isAppOfArity ``List.replicate 3 then
+          match Sym.getNatValue? f.appArg! with | some n => max acc n | none => acc
+        else acc
+      maxArrLitSizeWith sub a (maxArrLitSizeWith sub f acc1)
+  | .lam _ t b _, acc | .forallE _ t b _, acc => maxArrLitSizeWith sub b (maxArrLitSizeWith sub t acc)
+  | .letE _ t v b _, acc => maxArrLitSizeWith sub b (maxArrLitSizeWith sub v (maxArrLitSizeWith sub t acc))
+  | .mdata _ b, acc | .proj _ _ b, acc => maxArrLitSizeWith sub b acc
+  | _, acc => acc
+
+private def maxArrLitSizeGo (env : Environment) : Nat → Expr → Nat
+  | 0, e => maxArrLitSizeWith (fun _ => 0) e 0
+  | h + 1, e => maxArrLitSizeWith (expandDefLit env (maxArrLitSizeGo env h)) e 0
+
+private def maxArrLitSize (env : Environment) (e : Expr) : Nat := maxArrLitSizeGo env 2 e
+
+/-- Collect constant names reachable in computational positions of `e`, skipping erased proof
+    arguments (e.g. `of_decide_eq_true` / `Eq.refl` inside `Qed.Field.mk`). -/
+private def collectCompConsts (e : Expr) : Array Name :=
+  let rec go (e : Expr) (acc : Array Name) : Array Name :=
+    match e with
+    | .const c _ => acc.push c
+    | .app f a =>
+        let fn := e.getAppFn
+        if fn.isConstOf ``of_decide_eq_true || fn.isConstOf ``Eq.refl then acc
+        else if (fn.isConstOf ``Subtype.mk || fn.isConstOf `Qed.Field.mk) && e.getAppNumArgs == 4 then
+          match f with | .app _ val => go val acc | _ => acc
+        else go a (go f acc)
+    | .lam _ _ b _ => go b acc
+    | .letE _ _ v b _ => go b (go v acc)
+    | .mdata _ b | .proj _ _ b => go b acc
+    | _ => acc
+  go e #[]
+
+/-- Bounded true queue-BFS over `env` returning the first `(rootConst, targetPrim)` pair reachable from `e`
+    satisfying `isTarget`, skipping non-offending toolchain roots for expansion. -/
 @[noinline] private def findReachableConstPair (env : Environment) (e : Expr) (isTarget : Name → Bool) : Option (Name × Name) :=
-  let rec bfs (fuel : Nat) (visited : Std.HashSet Name) : List (Name × Name) → Option (Name × Name)
-    | [] => none
-    | (cur, root) :: rest =>
-        match fuel with
-        | 0 => none
-        | fuel' + 1 =>
-            if visited.contains cur then bfs fuel' visited rest
+  let rec bfs (fuel : Nat) (visited : Std.HashSet Name) (front back : List (Name × Name)) : Option (Name × Name) :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+        match front with
+        | [] =>
+            match back with
+            | [] => none
+            | _ => bfs fuel' visited back.reverse []
+        | (cur, root) :: rest =>
+            if visited.contains cur then bfs fuel' visited rest back
             else if isTarget cur then some (root, cur)
             else
               let visited' := visited.insert cur
-              match env.find? cur with
-              | some (.defnInfo d) =>
-                  let next := d.value.getUsedConstants.foldl (init := rest) fun acc c =>
-                    if visited'.contains c then acc else (c, root) :: acc
-                  bfs fuel' visited' next
-              | _ => bfs fuel' visited' rest
-  let seeds := e.getUsedConstants.foldl (init := ([] : List (Name × Name))) fun acc c => (c, c) :: acc
-  bfs 384 {} seeds
+              if isSkipBfsRoot cur then bfs fuel' visited' rest back
+              else match env.find? cur with
+                | some (.defnInfo d) =>
+                    let back' := (collectCompConsts d.value).foldl (init := back) fun acc c =>
+                      if visited'.contains c then acc else (c, root) :: acc
+                    bfs fuel' visited' rest back'
+                | _ => bfs fuel' visited' rest back
+  let seeds := (collectCompConsts e).foldl (init := ([] : List (Name × Name))) fun acc c => (c, c) :: acc
+  bfs 448 {} seeds.reverse []
 
 /-- Check if evaluating `e` in the kernel would hit a super-quadratic / `O(n²)` `String`, `Array`,
     or `ByteArray` primitive. Returns the offending `(rootConst, targetPrim)` when found. -/
 @[noinline] def findKernelBlowupCause (env : Environment) (e : Expr)
-    (includeByteOps : Bool := false) (minLongBytes : Nat := 256) (minArrSize : Nat := 32) : Option (Name × Name) :=
-  let strBytes := maxStrLitBytes e
-  let arrSize := maxArrLitSize e
+    (includeByteOps : Bool := false) (minLongBytes : Nat := 256) (minArrSize : Nat := 32) (minSlowStrBytes : Nat := 0) : Option (Name × Name) :=
+  let strBytes := maxStrLitBytes env e
+  let arrSize := maxArrLitSize env e
+  let slowStr := strBytes ≥ minSlowStrBytes
   let longStr := includeByteOps && strBytes ≥ minLongBytes
   let largeArr := arrSize ≥ minArrSize
   let largeByteArr := strBytes ≥ minArrSize || arrSize ≥ minArrSize
   findReachableConstPair env e fun c =>
-    isSlowKernelStrPrim c || (longStr && isByteKernelStrPrim c) ||
+    (slowStr && isSlowKernelStrPrim c) ||
+    (c == ``String.intercalate && arrSize ≥ 16) ||
+    (longStr && isByteKernelStrPrim c) ||
     (largeArr && isSlowKernelArrPrim c) || (largeByteArr && isSlowKernelByteArrPrim c)
 
 @[noinline] private def formatOpaqueStdlibHint? (env : Environment) (e : Expr) : Option MessageData :=
@@ -788,17 +842,84 @@ private def maxArrLitSize (e : Expr) : Nat :=
   c == `Qed.Crypto.sha256Bytes || c == `Qed.Crypto.hmacSha256Bytes ||
   c.toString.endsWith ".sha256Pure" || c.toString.endsWith ".hmacSha256Pure"
 
+/-- Build a structural congruence proof between two definitionally equal expressions that differ only
+    under unfolded `@[reducible]` subterms (e.g. `instQedVal` vs `QedVal.mk`, `Unit` vs `PUnit`).
+    Prevents the kernel from unfolding an `@[reducible]` matcher head (`match_N`) and re-evaluating
+    large ground arguments (like 400-char strings) inside `Eq.trans` checks of `cbv` proofs. -/
+private partial def mkCongrDefEq? (a b : Expr) : MetaM (Option Expr) := do
+  if a == b then return none
+  if a.isApp && b.isApp then
+    let af := a.getAppFn; let bf := b.getAppFn
+    let aArgs := a.getAppArgs; let bArgs := b.getAppArgs
+    if af == bf && aArgs.size == bArgs.size then
+      let mut pf? : Option Expr := none
+      let mut curA := af
+      for i in [:aArgs.size] do
+        let ai := aArgs[i]!; let bi := bArgs[i]!
+        if ai == bi then
+          if let some pf := pf? then
+            pf? := some (← mkCongrFun pf ai)
+        else
+          let subPf ← match ← mkCongrDefEq? ai bi with
+            | some sp => pure sp
+            | none => mkExpectedTypeHint (← mkEqRefl ai) (← mkEq ai bi)
+          let step? ← match pf? with
+            | none => try some <$> mkCongrArg curA subPf catch _ => pure none
+            | some pf => try some <$> mkCongr pf subPf catch _ => pure none
+          match step? with
+          | some p => pf? := some p
+          | none => return some (← mkExpectedTypeHint (← mkEqRefl a) (← mkEq a b))
+        curA := mkApp curA ai
+      return pf?
+  return some (← mkExpectedTypeHint (← mkEqRefl a) (← mkEq a b))
+
+private def isAbbrevOrMatcher (env : Environment) (c : Name) : Bool :=
+  isMatcherCore env c || match env.find? c with | some (.defnInfo d) => d.hints.isAbbrev | _ => false
+
+private def tryBridgeEqStep (env : Environment) (target h2 : Expr) : MetaM Expr := do
+  let some c := h2.getAppFn.constName? | return h2
+  unless c.toString.contains ".eq_" do return h2
+  let some (_, _, rhs) := (← inferType h2).eq? | return h2
+  unless rhs != target do return h2
+  let some head := rhs.getAppFn.constName? | return h2
+  unless isAbbrevOrMatcher env head do return h2
+  try
+    let some bridge ← mkCongrDefEq? rhs target | return h2
+    mkEqTrans h2 bridge
+  catch _ => return h2
+
+/-- Patch `Eq.trans _ (f.eq_k ...)` steps in a `cbv` proof where `Sym.unfoldReducible` changed
+    reducible subterms inside a matcher/`abbrev` RHS, avoiding full kernel re-reduction. -/
+private def bridgeCbvMatcherEq (env : Environment) : Nat → Expr → MetaM Expr
+  | 0, e => return e
+  | d + 1, e => do
+      if e.isAppOfArity ``of_decide_eq_true 3 || e.isAppOfArity ``Lean.Sym.decide_prop_eq_true 3 then
+        let a := e.getAppArgs
+        return mkApp3 e.getAppFn a[0]! a[1]! (← bridgeCbvMatcherEq env d a[2]!)
+      if e.isAppOfArity ``congrArg 6 then
+        let a := e.getAppArgs
+        return mkAppN e.getAppFn (a.set! 5 (← bridgeCbvMatcherEq env d a[5]!))
+      if e.isAppOfArity ``congrFun' 6 then
+        let a := e.getAppArgs
+        return mkAppN e.getAppFn (a.set! 4 (← bridgeCbvMatcherEq env d a[4]!))
+      if e.isAppOfArity ``Eq.trans 6 then
+        let a := e.getAppArgs
+        let h1 ← bridgeCbvMatcherEq env d a[4]!
+        let h2 ← tryBridgeEqStep env a[3]! (← bridgeCbvMatcherEq env d a[5]!)
+        return mkAppN e.getAppFn ((a.set! 4 h1).set! 5 h2)
+      return e
+
 /-- Try to discharge a ground goal using `cbv` (which applies Qed's `O(n)` propositional string simprocs).
     Returns `some true` if proved, `some false` if refuted (so callers avoid falling back to slow kernel `rfl`),
     or `none` if `cbv` could not decide the goal. -/
 @[noinline] def tryCloseGroundCbv (g : MVarId) : MetaM (Option Bool) := withBumpRecDepth do
   let saved ← saveState
-  try
+  tryCatchRuntimeEx (do
     let tgt ← g.withContext do instantiateMVars (← g.getType)
     if (findReachableConstPair (← getEnv) tgt isHeavyBitwiseLoop).isSome then
       return none
     let hb ← IO.getNumHeartbeats
-    let cbvBudget : Nat := 60000 * 1000
+    let cbvBudget : Nat := 10000 * 1000
     withTheReader Core.Context (fun ctx =>
       let lim := if ctx.maxHeartbeats == 0 then cbvBudget else min ctx.maxHeartbeats cbvBudget
       { ctx with toCold := { ctx.toCold with initHeartbeats := hb, maxHeartbeats := lim } }) do
@@ -812,19 +933,20 @@ private def maxArrLitSize (e : Expr) : Nat :=
                 g.assign (mkApp3 (mkConst ``of_decide_eq_true) tgt decInst rflBoolTrue); return some true
           | .step e' pf .. =>
               if e'.isConstOf ``Bool.true then
-                g.assign (mkApp3 (mkConst ``of_decide_eq_true) tgt decInst pf); return some true
+                let pf' ← g.withContext (bridgeCbvMatcherEq (← getEnv) 64 pf)
+                g.assign (mkApp3 (mkConst ``of_decide_eq_true) tgt decInst pf'); return some true
               if e'.isConstOf ``Bool.false then
                 restoreState saved; return some false
           restoreState saved; return none
       | _ =>
           if (← Lean.Meta.Tactic.Cbv.cbvGoal g).isNone then return some true
-          restoreState saved; return none
-  catch _ => restoreState saved; return none
+          restoreState saved; return none)
+    (fun _ => do restoreState saved; return none)
 
 def tryDirectDecide (g : MVarId) : MetaM Bool := do
   let tgt ← g.withContext do instantiateMVars (← g.getType)
   if tgt.hasFVar || tgt.hasMVar then return false
-  if (findKernelBlowupCause (← getEnv) tgt (includeByteOps := true)).isSome then
+  if (findKernelBlowupCause (← getEnv) tgt (includeByteOps := true) (minSlowStrBytes := 32)).isSome then
     match ← tryCloseGroundCbv g with
     | some ok => return ok
     | none => pure ()
@@ -943,17 +1065,38 @@ elab "qedNonlinearClose" : tactic => do
             if ← isKDefEq lhs rhs then return some (mkApp2 (mkConst ``Eq.refl [← getLevel ty]) ty rhs)
           return none
 
+private def arrToListRewriteNames : Array Name := #[
+  ``cbv_array_range, ``cbv_array_map, ``cbv_array_filter, ``cbv_array_foldl,
+  ``cbv_array_any, ``cbv_array_all, ``cbv_array_contains, ``cbv_array_reverse,
+  ``cbv_array_eraseIdx, ``cbv_array_extract, ``cbv_byteArray_extract]
+
+/-- Rewrite slow kernel `Array`/`ByteArray` combinators (`Array.range`, `foldl`, `filter`, `map`, ...)
+    to structural `List` equivalents in O(1) rewrite steps before deciding whether `cbv` is still needed. -/
+@[noinline] private def tryRewriteSlowArrayPrims (g : MVarId) : MetaM (Option MVarId) := do
+  let (ctx, _) ← mkCachedSimpCtx "arrToListGround" arrToListRewriteNames (cfg := { decide := false })
+  simpGoalOnly g ctx
+
 /-- Close a ground goal quickly without blowing elaborator `maxRecDepth`.
     Returns `some true` if proved, `some false` if refuted via `cbv`, or `none` if undecided. -/
 def tryCloseGroundKernelCore (g : MVarId) (check : Bool := true) : MetaM (Option Bool) := do
   if ← tryCloseTrivial g (reducibleOnly := true) then return some true
-  let tgt ← g.withContext do instantiateMVars (← g.getType)
-  if !tgt.hasFVar && !tgt.hasMVar && !tgt.hasLevelMVar then
-    if (findKernelBlowupCause (← getEnv) tgt (includeByteOps := true)).isSome then
-      match ← tryCloseGroundCbv g with
-      | some ok => return some ok
-      | none => pure ()
-    if let some pf ← withLCtx {} {} (buildGroundKernelProof check tgt) then g.assign pf; return some true
+  let tgt0 ← g.withContext do instantiateMVars (← g.getType)
+  if !tgt0.hasFVar && !tgt0.hasMVar && !tgt0.hasLevelMVar then
+    let env ← getEnv
+    let mut gCur := g
+    let mut tgt := tgt0
+    if let some (_, prim) := findKernelBlowupCause env tgt (includeByteOps := true) (minSlowStrBytes := 32) then
+      if isSlowKernelArrPrim prim || isSlowKernelByteArrPrim prim then
+        match ← tryRewriteSlowArrayPrims gCur with
+        | none => return some true
+        | some g' =>
+            gCur := g'
+            tgt ← gCur.withContext do instantiateMVars (← gCur.getType)
+      if (findKernelBlowupCause env tgt (includeByteOps := true) (minSlowStrBytes := 32)).isSome then
+        match ← tryCloseGroundCbv gCur with
+        | some ok => return some ok
+        | none => pure ()
+    if let some pf ← withLCtx {} {} (buildGroundKernelProof check tgt) then gCur.assign pf; return some true
   return none
 
 def tryCloseGroundKernel (g : MVarId) (check : Bool := true) : MetaM Bool := do
@@ -993,7 +1136,7 @@ elab "qedDiagnoseServerExample" : tactic => do
   let g ← getMainGoal
   let tgt ← g.withContext do instantiateMVars (← g.getType)
   if !tgt.hasFVar && !tgt.hasMVar && !tgt.hasLevelMVar &&
-     (findKernelBlowupCause (← getEnv) tgt (includeByteOps := true)).isSome then
+     (findKernelBlowupCause (← getEnv) tgt (includeByteOps := true) (minSlowStrBytes := 32)).isSome then
     match ← tryCloseGroundCbv g with
     | some true  => replaceMainGoal []; return
     | some false => throwError serverExampleFalseMsg
@@ -1642,11 +1785,11 @@ private def infoTreeHasGuardMsgs : Nat → Elab.InfoTree → Bool
           m!"kernel reduction (`rfl`/`decide`) evaluates {via} on a large collection (`>= 32` items), which runs `O(n²)` `Nat.brecOn`/`List.getElem`/`List.concat` in the Lean kernel (+300 MB to +3.6 GB at 400-1000 elements). Prove with `by cbv` or `by qedCloseGround`, or operate on `.toList`."
       else
         if (prim == ``String.fromUTF8? || prim == ``ByteArray.validateUTF8 || prim == ``String.intercalate) &&
-            max (maxStrLitBytes ty) (maxArrLitSize ty) < 32 then
+            max (maxStrLitBytes env ty) (maxArrLitSize env ty) < 32 then
           return
         let blowup := "which runs `ByteArray.utf8Decode?.go` / `WellFounded.Nat.fix` / quadratic UTF-8 reduction in the Lean kernel and blows up super-quadratically on long strings (~136 MB at 200 chars, ~1-4 GB at 400 chars)"
         if isSlowKernelStrPrim cause then
-          if maxStrLitBytes ty < 16 && prim != ``String.intercalate then return
+          if maxStrLitBytes env ty < 16 && prim != ``String.intercalate then return
           Lean.Linter.logLintIf linter.qedKernelStringToList ref
             m!"kernel reduction (`rfl`/`decide`) evaluates `{.ofConstName cause}` on a string literal, {blowup}. Use `Qed.Str.toChars` / `Qed.Str.charLen` / `s.toByteArray`, or prove with `by cbv`, `by simp`, or `by qedCloseGround`."
         else
@@ -1700,6 +1843,7 @@ private def isExampleDeclStx (stx : Syntax) : Bool :=
       Lean.Linter.logLintIf linter.qedKernelStringToList stx
         m!"`dsimproc` relies on definitional kernel reduction (`rfl`), which triggers `ByteArray.utf8Decode?.go` on `String.toList`/`String.length` (~136 MB at 200 chars, ~1.6 GB at 400 chars). Use a propositional `simproc ↓` with `String.toList_ofList` / `String.length_ofList` instead."
       return
+    unless stx.getKind == ``Lean.Parser.Command.declaration do return
     let env ← getEnv
     let checkedDecls ← trees.foldlM (init := false) fun checked t =>
       (Lean.Linter.getDeclsByBody t).foldlM (init := checked) fun acc declName =>

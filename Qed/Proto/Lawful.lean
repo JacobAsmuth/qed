@@ -235,7 +235,7 @@ private def decodeArrayBytesLoop [FromProto α] (fuel : Nat) (buf : @& ByteArray
 
 private theorem tag1_varint (w : WireVal) : encodeVarintList (8 + w.wireType) = [UInt8.ofNat (8 + w.wireType)] := by
   have hwt : w.wireType < 8 := by cases w <;> dsimp only [WireVal.wireType] <;> decide
-  unfold encodeVarintList; rw [ite_eq_left (by omega)]
+  rw [encodeVarintList_eq, ite_eq_left (by omega)]
 
 private theorem encodeArrayBytesLoop_toList [ToProto α] (xs : Array α) (i : Nat) (buf : ByteArray) :
     bytesToList (encodeArrayBytesLoop xs i buf) = bytesToList buf ++ encodeFieldsList (encodeRepeatedField1 (xs.toList.drop i)) := by

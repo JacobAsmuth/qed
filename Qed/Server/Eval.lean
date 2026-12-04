@@ -67,7 +67,7 @@ private def parseVecFloats? (raw : String) : Option (Array Float) :=
   let t := Qed.Str.trim raw
   if !(t.startsWith "[" && t.endsWith "]") then none
   else
-    let inner := Qed.Str.trim (Qed.Str.drop (Qed.Str.take t (t.length - 1)) 1)
+    let inner := Qed.Str.trim (Qed.Str.drop (Qed.Str.take t (Qed.Str.charLen t - 1)) 1)
     ((if inner.isEmpty then [] else Qed.Str.splitChar inner ',').mapM Qed.Str.parseFloat?).map List.toArray
 
 private def evalVecOp (op : SqlFn2) (a b : Array Float) : Float :=
@@ -116,7 +116,7 @@ private def evalAggOnRows (k : SqlAggKind) (col? : Option SqlIdent) (sep : SqlVa
   | .stringAgg =>
       let sepStr := match sep with | .text s => s | _ => ","
       let ss := colNonNull.filterMap fun | .text s => some s | _ => none
-      if ss.isEmpty then .null else .text (String.intercalate sepStr ss)
+      if ss.isEmpty then .null else .text (Qed.Str.intercalate sepStr ss)
 
 private def evalSqlExpr (db : MemDb) (env : List (String × List String × DbRow)) (aggVal? : Option SqlVal := none)
     (grpCtx? : Option (String × List String × List DbRow) := none) : Nat → SqlExpr → SqlVal
@@ -129,12 +129,12 @@ private def evalSqlExpr (db : MemDb) (env : List (String × List String × DbRow
       let arr2 (l r : SqlExpr) (f : List (Option String) → List (Option String) → Bool) : SqlVal :=
         text2 l r (.bool false) fun sa sb => match parsePgArray sa, parsePgArray sb with | .ok a, .ok b => .bool (f a b) | _, _ => .bool false
       let ftsDoc (cs : List SqlIdent) : String :=
-        String.intercalate " " (cs.map fun c => match lookupEnvCol env none c.raw with | .text s => s | _ => "")
+        Qed.Str.intercalate " " (cs.map fun c => match lookupEnvCol env none c.raw with | .text s => s | _ => "")
       match e with
       | .litTrue => .bool true | .litFalse => .bool false | .param v => v
       | .col c => lookupEnvCol env none c.raw | .qualCol tbl c => lookupEnvCol env (some tbl.raw) c.raw
       | .not inner => .bool (!sqlValToBool (recEv inner)) | .isNull inner => .bool (recEv inner == .null) | .isNotNull inner => .bool (recEv inner != .null)
-      | .strLen inner => match recEv inner with | .text s => .int (Int.ofNat s.length) | .bytes bs => .int (Int.ofNat bs.size) | _ => .int 0
+      | .strLen inner => match recEv inner with | .text s => .int (Int.ofNat (Qed.Str.charLen s)) | .bytes bs => .int (Int.ofNat bs.size) | _ => .int 0
       | .lower inner => match recEv inner with | .text s => .text (Qed.Str.toLower s) | v => v
       | .upper inner => match recEv inner with | .text s => .text (Qed.Str.toUpper s) | v => v
       | .startsWith l r => strOp l r Qed.Str.startsWith | .contains l r => strOp l r Qed.Str.contains
@@ -336,7 +336,7 @@ def evalSqlQuery (cfg : DbConfig) (db0 : MemDb) (q : SqlQuery) : MemDb × Except
   | .select tn cols w ob lim off distinct _ oEs score? => withTbl tn fun t => runSelectOn t tn (some cols) w ob lim off distinct oEs score?
   | .selectAll tn w ob lim off => withTbl tn fun t => runSelectOn t tn none w ob lim off
   | .selectSchema sc tn cols w ob lim off => withSchemaTbl sc tn fun t => runSelectOn t tn (if cols.isEmpty then none else some cols) w ob lim off
-  | .count tn w distinctCols => withTbl tn fun t => let f := filterRows t tn w; okScalar (.int (Int.ofNat (if distinctCols.isEmpty then f.length else (dedupeRows ((f.map (projectRow t.columns distinctCols)).filter fun r => r.any (· != .null))).length)))
+  | .count tn w distinctCols => withTbl tn fun t => let f := filterRows t tn w; okScalar (.int (Int.ofNat (if distinctCols.isEmpty then f.length else (dedupeRows ((f.map (projectRow t.columns distinctCols)).filter fun r => r.toList.any (· != .null))).length)))
   | .countSchema sc tn w => withSchemaTbl sc tn fun t => okScalar (.int (Int.ofNat (filterRows t tn w).length))
   | .aggregate op tn col w => withTbl tn fun t => okScalar (evalAggOnRows (match op with | .sum => .sum | .min => .min | .max => .max) (some col) (.text ",") t.columns (filterRows t tn w) (sumEmptyZero := true))
   | .groupAggregate op tn gCols aggCol? w ob lim off having? => withTbl tn fun t =>

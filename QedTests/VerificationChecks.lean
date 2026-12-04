@@ -383,7 +383,7 @@ private def longUtf8HalfB : String :=
 
 private theorem strToChars_utf8_ok : Qed.Str.toChars "hé語🚀!" = ['h', 'é', '語', '🚀', '!'] := rfl
 private theorem strCharLen_utf8_ok : Qed.Str.charLen "hé語🚀!" = 5 := rfl
-private theorem placeholderMask_long_ground : placeholderMaskLike (longUtf8HalfA ++ longUtf8HalfB) = 12 := by qedCloseGround
+private theorem placeholderMask_long_ground : placeholderMaskLike (longUtf8HalfA ++ longUtf8HalfB) = 12 := by qedCloseGroundKernel
 private theorem placeholderMask_long_srv : placeholderMaskLike (longUtf8HalfA ++ longUtf8HalfB) = 12 := by qedCloseServerExample
 private theorem longStr_simp_len : (longUtf8HalfA ++ longUtf8HalfB).length = 400 := by simp [longUtf8HalfA, longUtf8HalfB]
 private theorem longStr_simp_beq : (longUtf8HalfA ++ longUtf8HalfB == longUtf8HalfA ++ longUtf8HalfB) = true := by simp [longUtf8HalfA, longUtf8HalfB]
@@ -397,21 +397,21 @@ fn countStrCharsDemo(s: String) -> Nat:
       n += 1
   return n
 
-private theorem longStr_toLower_ground : (longUtf8HalfA ++ longUtf8HalfB).toLower.isEmpty = false := by qedCloseGround
-private theorem longStr_fromUTF8_ground : (String.fromUTF8? (longUtf8HalfA ++ longUtf8HalfB).toUTF8).isSome = true := by qedCloseGround
-private theorem longStr_rawExtract_ground : (String.Pos.Raw.extract (longUtf8HalfA ++ longUtf8HalfB) ⟨0⟩ ⟨20⟩).isEmpty = false := by qedCloseGround
-private theorem longStr_intercalate_ground : (String.intercalate "," ((List.range 400).map toString)).utf8ByteSize = 1489 := by qedCloseGround
-private theorem longArr_range_fold_ground : ((Array.range 400).foldl (· + ·) 0) = 79800 := by qedCloseGround
-private theorem longArr_filter_map_ground : (((Array.range 400).filter (· % 2 == 0)).map (· + 1)).size = 200 := by qedCloseGround
-private theorem longArr_sumBy_ground : (Array.mk (List.range 400)).sumBy id = 79800 := by qedCloseGround
-private theorem longArr_countWhere_ground : (Array.mk (List.range 400)).countWhere (· % 2 == 0) = 200 := by qedCloseGround
-private theorem longArr_isSortedBy_ground : (Array.mk (List.range 400)).isSortedBy id := by qedCloseGround
+private theorem longStr_toLower_ground : (longUtf8HalfA ++ longUtf8HalfB).toLower.isEmpty = false := by qedCloseGroundKernel
+private theorem longStr_fromUTF8_ground : (String.fromUTF8? (longUtf8HalfA ++ longUtf8HalfB).toUTF8).isSome = true := by qedCloseGroundKernel
+private theorem longStr_rawExtract_ground : (String.Pos.Raw.extract (longUtf8HalfA ++ longUtf8HalfB) ⟨0⟩ ⟨20⟩).isEmpty = false := by qedCloseGroundKernel
+private theorem longStr_intercalate_ground : (String.intercalate "," ((List.range 400).map toString)).utf8ByteSize = 1489 := by qedCloseGroundKernel
+private theorem longArr_range_fold_ground : ((Array.range 400).foldl (· + ·) 0) = 79800 := by qedCloseGroundKernel
+private theorem longArr_filter_map_ground : (((Array.range 400).filter (· % 2 == 0)).map (· + 1)).size = 200 := by qedCloseGroundKernel
+private theorem longArr_sumBy_ground : (Array.mk (List.range 400)).sumBy id = 79800 := by qedCloseGroundKernel
+private theorem longArr_countWhere_ground : (Array.mk (List.range 400)).countWhere (· % 2 == 0) = 200 := by qedCloseGroundKernel
+private theorem longArr_isSortedBy_ground : (Array.mk (List.range 400)).isSortedBy id := by qedCloseGroundKernel
 private theorem sanitizeHeader_long_dirty_ground :
-    (Qed.Server.sanitizeHeader (longUtf8HalfA ++ "\r\n" ++ longUtf8HalfB)).utf8ByteSize = (longUtf8HalfA ++ longUtf8HalfB).utf8ByteSize := by qedCloseGround
+    (Qed.Server.sanitizeHeader (longUtf8HalfA ++ "\r\n" ++ longUtf8HalfB)).utf8ByteSize = (longUtf8HalfA ++ longUtf8HalfB).utf8ByteSize := by qedCloseGroundKernel
 private theorem escapeLike_long_ground :
-    (Qed.Server.Db.escapeLikePattern (longUtf8HalfA ++ "%" ++ longUtf8HalfB)).utf8ByteSize = (longUtf8HalfA ++ longUtf8HalfB).utf8ByteSize + 2 := by qedCloseGround
+    (Qed.Server.Db.escapeLikePattern (longUtf8HalfA ++ "%" ++ longUtf8HalfB)).utf8ByteSize = (longUtf8HalfA ++ longUtf8HalfB).utf8ByteSize + 2 := by qedCloseGroundKernel
 private theorem scanByteUntil_long_ground :
-    Qed.scanByteUntil (longUtf8HalfA ++ longUtf8HalfB) (· == 0) 0 = (longUtf8HalfA ++ longUtf8HalfB).utf8ByteSize := by qedCloseGround
+    Qed.scanByteUntil (longUtf8HalfA ++ longUtf8HalfB) (· == 0) 0 = (longUtf8HalfA ++ longUtf8HalfB).utf8ByteSize := by qedCloseGroundKernel
 set_option linter.qedKernelStringToList false in
 private theorem toChars_ofList_toList_decide :
     Qed.Str.parseInt? (String.ofList "999999999999".toList) = some 999999999999 ∧
@@ -420,7 +420,7 @@ set_option linter.qedKernelStringToList false in
 private theorem parseStrAux_toList_decide :
     (match Qed.parseStrAux [] "123456789012\"".toList with | .ok (s, []) => s == "123456789012" | _ => false) = true := by decide
 private theorem fromUtf8_long_ground :
-    Qed.Str.fromUtf8? (longUtf8HalfA ++ longUtf8HalfB).toUTF8 = some (longUtf8HalfA ++ longUtf8HalfB) := by qedCloseGround
+    Qed.Str.fromUtf8? (longUtf8HalfA ++ longUtf8HalfB).toUTF8 = some (longUtf8HalfA ++ longUtf8HalfB) := by qedCloseGroundKernel
 
 expect_err "Tactic `decide` proved that the proposition evaluated to `false`" in
 example : placeholderMaskLike (longUtf8HalfA ++ longUtf8HalfB) = 9999 := by qedCloseServerExample

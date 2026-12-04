@@ -38,6 +38,15 @@ def fromUtf8? (b : ByteArray) : Option String :=
   let cs := decodeUtf8Bytes bs
   if cs.flatMap String.utf8EncodeChar == bs then some (String.ofList cs) else none
 
+private def intercalateLoop (sep acc : String) : List String → String
+  | [] => acc
+  | s :: ss => intercalateLoop sep (acc ++ sep ++ s) ss
+
+/-- Kernel-fast, single-step structural string join (avoids `String.intercalate` kernel blowups). -/
+def intercalate (sep : String) : List String → String
+  | [] => ""
+  | s :: ss => intercalateLoop sep s ss
+
 end Qed.Str
 
 -- Avoids `String.Slice` from Lean ≥ 4.30 `trimAscii` so JS bundles stay free of `Slice` primitives.
@@ -337,6 +346,22 @@ theorem fromUtf8?_eq (b : ByteArray) : fromUtf8? b = String.fromUTF8? b := by
 
 @[csimp] theorem fromUtf8?_eq_fromUTF8? : @fromUtf8? = @String.fromUTF8? :=
   funext fromUtf8?_eq
+
+/-- Kernel-fast UTF-8 byte-range slice (avoids `String.Pos.Raw.extract` and `ByteArray.extract`),
+    `@[csimp]`'d to `sliceBytesFast` for zero-list runtime slicing. -/
+def sliceBytes (s : String) (lo hi : Nat) : String :=
+  if lo == 0 && hi == s.utf8ByteSize then s
+  else (fromUtf8? ⟨((s.toByteArray.data.toList.drop lo).take (hi - lo)).toArray⟩).getD ""
+
+def sliceBytesFast (s : String) (lo hi : Nat) : String :=
+  if lo == 0 && hi == s.utf8ByteSize then s
+  else (String.fromUTF8? (s.toByteArray.extract lo hi)).getD ""
+
+@[csimp] theorem sliceBytes_eq_fast : @sliceBytes = @sliceBytesFast := by
+  funext s lo hi; unfold sliceBytes sliceBytesFast
+  have hba : (⟨((s.toByteArray.data.toList.drop lo).take (hi - lo)).toArray⟩ : ByteArray) = s.toByteArray.extract lo hi := by
+    apply ByteArray.ext; apply Array.ext'; simp only [ByteArray.data_extract, Array.toList_extract, List.take_drop]
+  rw [hba, fromUtf8?_eq]
 
 end Str
 
@@ -1184,7 +1209,12 @@ theorem Html.validListIn_ite_intro {msg : Type} (ctx : HtmlCtx) (c : Prop) [Deci
 theorem Html.validListIn_map_intro {α msg : Type} (ctx : HtmlCtx) (xs : List α) (f : α → Html msg) (hf : ∀ a, Html.validIn ctx (f a) = true) : Html.validListIn ctx (xs.map f) = true := by simp [hf]
 theorem Html.validListIn_toList_map_intro {α msg : Type} (ctx : HtmlCtx) (xs : Array α) (f : α → Html msg) (hf : ∀ a, Html.validIn ctx (f a) = true) : Html.validListIn ctx (xs.map f).toList = true := by simp [hf]
 
-def onlySignalBind : List (Attr msg) → Bool | [.signalBind _] => true | .key _ :: rest => onlySignalBind rest | _ => false
+def onlySignalBind : List (Attr msg) → Bool
+  | [] => false
+  | .key _ :: rest => onlySignalBind rest
+  | .signalBind _ :: rest => rest.isEmpty
+  | .cls _ :: _ | .attr _ _ :: _ | .flag _ _ :: _ | .on _ _ :: _ | .onValue _ _ :: _
+  | .localCell _ _ _ _ _ :: _ | .signalAttr _ _ _ :: _ | .signalOn _ _ _ :: _ => false
 
 def mkCanonicalElem (tag : String) (attrs : List (Attr msg)) (cs : List (Html msg)) : Html msg :=
   if tag == "span" && onlySignalBind attrs then match cs with | [c] => c | _ => .element tag (attrs.filterMap Attr.canonical) cs
@@ -1195,8 +1225,18 @@ mutual
   def Html.canonicalList : List (Html msg) → List (Html msg) | [] => [] | c :: cs => Html.canonical c :: Html.canonicalList cs
 end
 
+@[simp] theorem onlySignalBind_nil : onlySignalBind ([] : List (Attr msg)) = false := rfl
 @[simp] theorem onlySignalBind_signalBind (sig : String) : onlySignalBind ([.signalBind sig] : List (Attr msg)) = true := rfl
+@[simp] theorem onlySignalBind_signalBind_cons (sig : String) (rest : List (Attr msg)) : onlySignalBind (.signalBind sig :: rest) = rest.isEmpty := rfl
 @[simp] theorem onlySignalBind_key (k : String) (rest : List (Attr msg)) : onlySignalBind (.key k :: rest) = onlySignalBind rest := rfl
+@[simp] theorem onlySignalBind_cls (n : String) (rest : List (Attr msg)) : onlySignalBind (.cls n :: rest) = false := rfl
+@[simp] theorem onlySignalBind_attr (k v : String) (rest : List (Attr msg)) : onlySignalBind (.attr k v :: rest) = false := rfl
+@[simp] theorem onlySignalBind_flag (k : String) (p : Bool) (rest : List (Attr msg)) : onlySignalBind (.flag k p :: rest) = false := rfl
+@[simp] theorem onlySignalBind_on (e : String) (m : msg) (rest : List (Attr msg)) : onlySignalBind (.on e m :: rest) = false := rfl
+@[simp] theorem onlySignalBind_onValue (e : String) (f : String → msg) (rest : List (Attr msg)) : onlySignalBind (.onValue e f :: rest) = false := rfl
+@[simp] theorem onlySignalBind_localCell (k c : String) (i? : Option String) (p : String) (b : String → Option msg) (rest : List (Attr msg)) : onlySignalBind (.localCell k c i? p b :: rest) = false := rfl
+@[simp] theorem onlySignalBind_signalAttr (n a v : String) (rest : List (Attr msg)) : onlySignalBind (.signalAttr n a v :: rest) = false := rfl
+@[simp] theorem onlySignalBind_signalOn (n e : String) (m : msg) (rest : List (Attr msg)) : onlySignalBind (.signalOn n e m :: rest) = false := rfl
 @[simp] theorem mkCanonicalElem_signalBind (sig : String) (c : Html msg) : mkCanonicalElem "span" [.signalBind sig] [c] = c := rfl
 @[simp] theorem mkCanonicalElem_not_signal (tag : String) (attrs : List (Attr msg)) (cs : List (Html msg))
     (h : (tag == "span" && onlySignalBind attrs) = false) : mkCanonicalElem tag attrs cs = .element tag (attrs.filterMap Attr.canonical) cs := by simp [mkCanonicalElem, h]
@@ -1373,20 +1413,33 @@ theorem hasAttr_canonical {msg : Type} (key : String) (hk : key ≠ "class") (as
 theorem hasNonBlankAttr_canonical {msg : Type} (key : String) (hk : key ≠ "class") (as : List (Attr msg)) : hasNonBlankAttr key (as.filterMap Attr.canonical) = hasNonBlankAttr key as := by simp only [hasNonBlankAttr, attrValue_canonical key hk]
 theorem attrValue_of_onlySignalBind {msg : Type} (key : String) : ∀ as : List (Attr msg), onlySignalBind as = true → attrValue key as = none := onlySignalBind_elim (fun _ => rfl) (fun _ _ _ ih => ih)
 
-/-- Official WAI-ARIA 1.2 concrete role names (first-character indexed for fast kernel reduction). -/
+@[simp] private def lookupAriaBucket (c : Char) : List (Char × List String) → List String
+  | [] => [] | (k, vs) :: rest => if k == c then vs else lookupAriaBucket c rest
+
+private abbrev ariaRoleBuckets : List (Char × List String) := [
+  ('a', ["alert", "alertdialog", "application", "article"]),
+  ('b', ["banner", "blockquote", "button"]),
+  ('c', ["caption", "cell", "checkbox", "code", "columnheader", "combobox", "complementary", "contentinfo"]),
+  ('d', ["definition", "deletion", "dialog", "directory", "document"]),
+  ('e', ["emphasis"]),
+  ('f', ["feed", "figure", "form"]),
+  ('g', ["generic", "grid", "gridcell", "group"]),
+  ('h', ["heading"]),
+  ('i', ["img", "insertion"]),
+  ('l', ["link", "list", "listbox", "listitem", "log"]),
+  ('m', ["main", "marquee", "math", "menu", "menubar", "menuitem", "menuitemcheckbox", "menuitemradio", "meter"]),
+  ('n', ["navigation", "none", "note"]),
+  ('o', ["option"]),
+  ('p', ["paragraph", "presentation", "progressbar"]),
+  ('r', ["radio", "radiogroup", "region", "row", "rowgroup", "rowheader"]),
+  ('s', ["scrollbar", "search", "searchbox", "separator", "slider", "spinbutton", "status", "strong", "subscript", "superscript", "switch"]),
+  ('t', ["tab", "table", "tablist", "tabpanel", "term", "textbox", "time", "timer", "toolbar", "tooltip", "tree", "treegrid", "treeitem"])]
+
+/-- Official WAI-ARIA 1.2 concrete role names (first-character indexed without a multi-arm match splitter). -/
 def isValidAriaRole (r : String) : Bool :=
   match Str.toChars r with
-  | 'a' :: _ => r == "alert" || r == "alertdialog" || r == "application" || r == "article"
-  | 'b' :: _ => r == "banner" || r == "blockquote" || r == "button" | 'e' :: _ => r == "emphasis" | 'h' :: _ => r == "heading" | 'o' :: _ => r == "option"
-  | 'c' :: _ => r == "caption" || r == "cell" || r == "checkbox" || r == "code" || r == "columnheader" || r == "combobox" || r == "complementary" || r == "contentinfo"
-  | 'd' :: _ => r == "definition" || r == "deletion" || r == "dialog" || r == "directory" || r == "document" | 'i' :: _ => r == "img" || r == "insertion"
-  | 'f' :: _ => r == "feed" || r == "figure" || r == "form" | 'g' :: _ => r == "generic" || r == "grid" || r == "gridcell" || r == "group"
-  | 'l' :: _ => r == "link" || r == "list" || r == "listbox" || r == "listitem" || r == "log" | 'n' :: _ => r == "navigation" || r == "none" || r == "note"
-  | 'm' :: _ => r == "main" || r == "marquee" || r == "math" || r == "menu" || r == "menubar" || r == "menuitem" || r == "menuitemcheckbox" || r == "menuitemradio" || r == "meter"
-  | 'p' :: _ => r == "paragraph" || r == "presentation" || r == "progressbar" | 'r' :: _ => r == "radio" || r == "radiogroup" || r == "region" || r == "row" || r == "rowgroup" || r == "rowheader"
-  | 's' :: _ => r == "scrollbar" || r == "search" || r == "searchbox" || r == "separator" || r == "slider" || r == "spinbutton" || r == "status" || r == "strong" || r == "subscript" || r == "superscript" || r == "switch"
-  | 't' :: _ => r == "tab" || r == "table" || r == "tablist" || r == "tabpanel" || r == "term" || r == "textbox" || r == "time" || r == "timer" || r == "toolbar" || r == "tooltip" || r == "tree" || r == "treegrid" || r == "treeitem"
-  | _ => false
+  | [] => false
+  | c :: _ => (lookupAriaBucket c ariaRoleBuckets).any (· == r)
 
 def attrsValidAriaRoles : List (Attr msg) → Bool
   | [] => true | .attr k v :: r | .signalAttr _ k v :: r => (k != "role" || isValidAriaRole v) && attrsValidAriaRoles r | _ :: r => attrsValidAriaRoles r

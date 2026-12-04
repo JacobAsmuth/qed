@@ -963,29 +963,29 @@ private def protoHexCases : List (List UInt8 × String) :=
 private def protoBadHex : List String := ["a", "abc", "zz", "0g", "éa"]
 
 private def checkJsonCodecs : Bool :=
-  jsonValidCases.all (fun (s, j) => eqEx (Json.parseFast s) (.ok j) && eqEx (Json.parse s) (.ok j)) &&
-  jsonInvalidCases.all (fun s => match Json.parseFast s, Json.parse s with | .error e1, .error e2 => e1 == e2 | _, _ => false) &&
-  (match Json.parseFast "[[[1]]]" 2, Json.parseFast "[[1]]" 2 with | .error "maximum depth exceeded", .ok _ => true | _, _ => false) &&
-  jsonRenderCases.all (fun j => let r := j.renderFast; r == j.render && eqEx (Json.parseFast r) (.ok j))
+  jsonValidCases.all (fun (s, j) => eqEx (Json.parse s) (.ok j)) &&
+  jsonInvalidCases.all (fun s => match Json.parse s with | .error _ => true | .ok _ => false) &&
+  (match Json.parse "[[[1]]]" 2, Json.parse "[[1]]" 2 with | .error "maximum depth exceeded", .ok _ => true | _, _ => false) &&
+  jsonRenderCases.all (fun j => eqEx (Json.parse j.render) (.ok j))
 
 private def checkBase64Codecs : Bool :=
   b64Cases.all (fun (bs, std, url) =>
     let ba := ByteArray.mk bs.toArray
-    let eStd := Base64.encodeFast ba; let eUrl := Base64.encodeUrlFast ba
-    eStd == std && eStd == Base64.encode ba && eUrl == url && eUrl == Base64.encodeUrl ba &&
-    eqEx ((Base64.decodeFast std).map (·.data.toList)) (.ok bs) &&
-    eqEx ((Base64.decodeUrlFast url).map (·.data.toList)) (.ok bs) &&
-    eqEx ((Base64.decodeUrlFast (url ++ (if url.length % 4 == 2 then "==" else if url.length % 4 == 3 then "=" else ""))).map (·.data.toList)) (.ok bs)) &&
-  b64BadStd.all (fun s => match Base64.decodeFast s, Base64.decode s with | .error e1, .error e2 => e1 == e2 | _, _ => false) &&
-  b64BadUrl.all (fun s => match Base64.decodeUrlFast s, Base64.decodeUrl s with | .error e1, .error e2 => e1 == e2 | _, _ => false)
+    let eStd := Base64.encode ba; let eUrl := Base64.encodeUrl ba
+    eStd == std && eUrl == url &&
+    eqEx ((Base64.decode std).map (·.data.toList)) (.ok bs) &&
+    eqEx ((Base64.decodeUrl url).map (·.data.toList)) (.ok bs) &&
+    eqEx ((Base64.decodeUrl (url ++ (if Qed.Str.charLen url % 4 == 2 then "==" else if Qed.Str.charLen url % 4 == 3 then "=" else ""))).map (·.data.toList)) (.ok bs)) &&
+  b64BadStd.all (fun s => match Base64.decode s with | .error _ => true | .ok _ => false) &&
+  b64BadUrl.all (fun s => match Base64.decodeUrl s with | .error _ => true | .ok _ => false)
 
 private def checkProtoCodecs : Bool :=
   protoHexCases.all (fun (bs, hx) =>
     let ba := ByteArray.mk bs.toArray
-    Proto.encodeHexFast ba == hx && Proto.encodeHex ba == hx &&
-    eqEx ((Proto.decodeHexFast hx).map (·.data.toList)) (.ok bs) &&
-    eqEx ((Proto.decodeHexFast hx.toUpper).map (·.data.toList)) (.ok bs)) &&
-  protoBadHex.all (fun s => match Proto.decodeHexFast s, Proto.decodeHex s with | .error e1, .error e2 => e1 == e2 | _, _ => false) &&
+    Proto.encodeHex ba == hx &&
+    eqEx ((Proto.decodeHex hx).map (·.data.toList)) (.ok bs) &&
+    eqEx ((Proto.decodeHex (Qed.Str.toUpper hx)).map (·.data.toList)) (.ok bs)) &&
+  protoBadHex.all (fun s => match Proto.decodeHex s with | .error _ => true | .ok _ => false) &&
   (let arrs : List (Array Nat) := [#[], #[42], #[0, 1, 127, 128, 300, 100000]]
    arrs.all fun xs =>
      eqEx (Proto.decode (Proto.encode xs)) (.ok xs) &&
@@ -997,7 +997,7 @@ private def checkProtoCodecs : Bool :=
   (let strs : Array String := #["", "hello", "café"]
    eqEx (Proto.decode (Proto.encode strs)) (.ok strs) &&
    eqEx (FromProto.fromProtoVal (ToProto.toProtoVal strs)) (.ok strs)) &&
-  (let withUnknown := Proto.encodeFieldsFast [(99, .varint 7), (1, .varint 42), (98, .fixed64 123), (97, .bytes (ByteArray.mk #[1, 2])), (96, .fixed32 9), (1, .varint 99)]
+  (let withUnknown := Proto.encodeFieldsSpec [(99, .varint 7), (1, .varint 42), (98, .fixed64 123), (97, .bytes (ByteArray.mk #[1, 2])), (96, .fixed32 9), (1, .varint 99)]
    eqEx (Proto.decode (α := Array Nat) withUnknown) (.ok #[42, 99]))
 
 check_decls [Qed.parse_eq_parseFast, Qed.Json.render_eq_renderFast,

@@ -14,9 +14,25 @@ def zigzagEncode : Int → Nat | .ofNat n => 2 * n | .negSucc n => 2 * n + 1
 def zigzagDecode (n : Nat) : Int := if n % 2 == 0 then .ofNat (n / 2) else .negSucc (n / 2)
 theorem zigzagDecode_zigzagEncode (i : Int) : zigzagDecode (zigzagEncode i) = i := by cases i <;> simp [zigzagEncode, zigzagDecode] <;> omega
 
-def encodeVarintList (n : Nat) : List UInt8 :=
-  if n < 128 then [UInt8.ofNat n] else UInt8.ofNat (n % 128 + 128) :: encodeVarintList (n / 128)
+private def encodeVarintWF (n : Nat) : List UInt8 :=
+  if n < 128 then [UInt8.ofNat n] else UInt8.ofNat (n % 128 + 128) :: encodeVarintWF (n / 128)
 termination_by n
+
+private def encodeVarintFuel : Nat → Nat → List UInt8 :=
+  Nat.rec encodeVarintWF fun _ ih n =>
+    if n < 128 then [UInt8.ofNat n] else UInt8.ofNat (n % 128 + 128) :: ih (n / 128)
+
+def encodeVarintList (n : Nat) : List UInt8 := encodeVarintFuel 10 n
+
+private theorem encodeVarintFuel_eq_wf : ∀ (k n : Nat), encodeVarintFuel k n = encodeVarintWF n
+  | 0, _ => rfl
+  | k + 1, n => by
+      change (if n < 128 then [UInt8.ofNat n] else UInt8.ofNat (n % 128 + 128) :: encodeVarintFuel k (n / 128)) = _
+      rw [encodeVarintWF.eq_def, encodeVarintFuel_eq_wf k (n / 128)]
+
+theorem encodeVarintList_eq (n : Nat) :
+    encodeVarintList n = if n < 128 then [UInt8.ofNat n] else UInt8.ofNat (n % 128 + 128) :: encodeVarintList (n / 128) := by
+  simp only [encodeVarintList, encodeVarintFuel_eq_wf]; exact encodeVarintWF.eq_def n
 
 def decodeVarintList : List UInt8 → Except String (Nat × List UInt8)
   | [] => .error "protobuf: truncated varint"
@@ -141,8 +157,17 @@ def decodeFrameList (bs : List UInt8) : Except String (List UInt8 × List UInt8)
 
 @[inline] def unhexByte (hi lo : Char) : Option UInt8 := (unhexNat? hi).bind fun h => (unhexNat? lo).map fun l => UInt8.ofNat (h * 16 + l)
 def encodeHexList : List UInt8 → List Char | [] => [] | b :: bs => hexDigitLower (b.toNat / 16) :: hexDigitLower (b.toNat % 16) :: encodeHexList bs
-def decodeHexList : List Char → Option (List UInt8)
-  | [] => some [] | hi :: lo :: rest => (unhexByte hi lo).bind fun b => (decodeHexList rest).map (b :: ·) | [_] => none
+private def decodeHexAux : Option Char → List Char → Option (List UInt8)
+  | none, [] => some []
+  | some _, [] => none
+  | none, c :: rest => decodeHexAux (some c) rest
+  | some hi, lo :: rest => (unhexByte hi lo).bind fun b => (decodeHexAux none rest).map (b :: ·)
+
+def decodeHexList (cs : List Char) : Option (List UInt8) := decodeHexAux none cs
+theorem decodeHexList_nil : decodeHexList [] = some [] := rfl
+theorem decodeHexList_singleton (c : Char) : decodeHexList [c] = none := rfl
+theorem decodeHexList_cons2 (hi lo : Char) (rest : List Char) :
+    decodeHexList (hi :: lo :: rest) = (unhexByte hi lo).bind fun b => (decodeHexList rest).map (b :: ·) := rfl
 def encodeHex (b : ByteArray) : String := String.ofList (encodeHexList (bytesToList b))
 def decodeHex (s : String) : Except String ByteArray := (decodeHexList (Str.toChars s)).elim (.error "invalid hex byte string") (.ok ∘ bytesOfList)
 

@@ -15,7 +15,7 @@ private def decodeRowErr {Row : Type} (decode : DbRow → Except String Row) (r 
 def decodeOptJoinSlice {Row : Type} (decode : DbRow → Except String Row) (slice : DbRow) : Except String (Option Row) :=
   if slice.all (· == .null) then .ok none else (decode slice).map some
 
-@[specialize 1 2]
+@[noinline]
 private def decodeCheckedArrLoop {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool)
     (errMsg : String) (rows : Array DbRow) (idx : Nat) (acc : Array Row) : Nat → Except ApiError (Array Row)
   | 0 => .ok acc

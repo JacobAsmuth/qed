@@ -74,7 +74,7 @@ def split (s sep : String) : List String :=
     | sepCs => let scs := toChars s; splitAux sepCs sepCs.length [] [] (scs.length + 1) scs
 
 def replace (s old new : String) : String :=
-  if old.isEmpty then s else String.intercalate new (split s old)
+  if old.isEmpty then s else intercalate new (split s old)
 
 private theorem dropWhileWs_length_le : ∀ cs : List Char, (dropWhileWs cs).length ≤ cs.length
   | [] => Nat.le_refl 0
@@ -671,13 +671,13 @@ def ofArray? {n : Nat} (xs : Array Float) : Option (Vector n) :=
 def ofList? {n : Nat} (xs : List Float) : Option (Vector n) := ofArray? xs.toArray
 
 protected def toString {n : Nat} (v : Vector n) : String :=
-  "[" ++ String.intercalate "," (v.data.toList.map toString) ++ "]"
+  "[" ++ Str.intercalate "," (v.data.toList.map toString) ++ "]"
 
 def parse? {n : Nat} (raw : String) : Option (Vector n) :=
   let t := Str.trim raw
   if !(t.startsWith "[" && t.endsWith "]") then none
   else
-    let inner := Str.trim (Str.drop (Str.take t (t.length - 1)) 1)
+    let inner := Str.trim (Str.drop (Str.take t (Str.charLen t - 1)) 1)
     let parts := if inner.isEmpty then [] else Str.splitChar inner ','
     match parts.mapM Str.parseFloat? with
     | some fs => ofArray? fs.toArray

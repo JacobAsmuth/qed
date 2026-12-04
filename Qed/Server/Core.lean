@@ -32,7 +32,7 @@ termination_by hiCap - i
 
 @[inline] private def trimBy (p : UInt8 → Bool) (s : String) : String :=
   let (lo, hi) := trimRangeBytes p s 0 s.utf8ByteSize
-  if lo == 0 && hi == s.utf8ByteSize then s else String.Pos.Raw.extract s ⟨lo⟩ ⟨hi⟩
+  Qed.Str.sliceBytes s lo hi
 def trimWs  (s : String) : String := trimBy isAsciiWsByte s
 def trimOws (s : String) : String := trimBy isOwsByte s
 
@@ -86,7 +86,7 @@ def parseStrictU64Range (s : String) (lo0 hi0 : Nat) (maxVal : UInt64) : Option 
 def extractBearer (authHdr : String) : Option String :=
   let (lo, hi) := trimWsRange authHdr 0 authHdr.utf8ByteSize
   if hi - lo >= 7 && eqCIRange authHdr lo (lo + 7) "bearer " 0 7 then
-    let (tLo, tHi) := trimWsRange authHdr (lo + 7) hi; if tLo >= tHi then none else some (String.Pos.Raw.extract authHdr ⟨tLo⟩ ⟨tHi⟩)
+    let (tLo, tHi) := trimWsRange authHdr (lo + 7) hi; if tLo >= tHi then none else some (Qed.Str.sliceBytes authHdr tLo tHi)
   else none
 
 end Qed.Server.Net
@@ -176,7 +176,7 @@ end RequestCtx
 /-! ## Validated HTTPS Webhook URLs & CRLF Header / Cookie Injection Closure -/
 
 abbrev isValidWebhookUrl (s : String) : Bool :=
-  Qed.Str.startsWith s "https://" && Qed.isSafeUrl s && s.toList.all fun c => c != '\\'
+  Qed.Str.startsWith s "https://" && Qed.isSafeUrl s && (Qed.Str.toChars s).all fun c => c != '\\'
 abbrev WebhookUrl := Qed.Field (fun s : String => isValidWebhookUrl s = true)
 @[match_pattern] abbrev WebhookUrl.make (raw : String) (valid : isValidWebhookUrl raw = true := by decide) : WebhookUrl := Qed.Field.mk raw valid
 @[inline] def WebhookUrl.parse? (raw : String) : Option WebhookUrl := Qed.Field.parse? (fun s => isValidWebhookUrl s = true) raw
@@ -371,7 +371,7 @@ private def pushSseEvent (dst : ByteArray) (ev : SseEvent) : ByteArray :=
   let dst := pushOpt (pushOpt (pushOpt dst "event: " (ev.event.map sanitizeHeader)) "id: " (ev.id.map sanitizeHeader)) "retry: " (ev.retry.map toString)
   if (findUnsafeAsciiByte isNotCrOrLf ev.data 0).isNone then pushStr (pushStr (pushStr dst "data: ") ev.data) "\n\n"
   else ((Qed.Str.splitChar (Qed.Str.replace (Qed.Str.replace ev.data "\r\n" "\n") "\r" "\n") '\n').foldl (init := dst) fun acc ln => (pushStr (pushStr acc "data: ") ln).push 10).push 10
-def render (ev : SseEvent) : String := (String.fromUTF8? (pushSseEvent (ByteArray.emptyWithCapacity (ev.data.utf8ByteSize + 32)) ev)).getD ""
+def render (ev : SseEvent) : String := (Qed.Str.fromUtf8? (pushSseEvent (ByteArray.emptyWithCapacity (ev.data.utf8ByteSize + 32)) ev)).getD ""
 def formatStream (events : List SseEvent) : ByteArray := events.foldl pushSseEvent (ByteArray.emptyWithCapacity (events.foldl (init := 0) fun acc ev => acc + ev.data.utf8ByteSize + 32))
 def formatStreamArray (events : Array SseEvent) : ByteArray := events.foldl pushSseEvent (ByteArray.emptyWithCapacity (events.foldl (init := 0) fun acc ev => acc + ev.data.utf8ByteSize + 32))
 end SseEvent
@@ -431,11 +431,12 @@ private theorem list_mapM_except_all {α β ε : Type} {f : α → Except ε β}
     | x :: l, acc, r, hacc, h => let ⟨b, hx, hrest⟩ := except_bind_ok h; go l (b :: acc) r (fun y hy => (List.mem_cons.1 hy).elim (· ▸ hf x b hx) (hacc y)) hrest
   exact go xs [] ys (fun _ hm => nomatch hm) h
 private def joinDelim (sep : Char) : List String → String
-  | [] => "" | [s] => s | s :: ss => s ++ String.singleton sep ++ joinDelim sep ss
+  | [] => ""
+  | s :: ss => match ss with | [] => s | _ :: _ => s ++ String.singleton sep ++ joinDelim sep ss
 private theorem joinDelim_safe {sep : Char} (hsep : isSafeExtSuffixChar sep = true) :
     ∀ (ss : List String), (∀ s ∈ ss, s.toList.all isSafeExtSuffixChar = true) → (joinDelim sep ss).toList.all isSafeExtSuffixChar = true
   | [], _ => rfl | [s], hs => hs s (by simp)
-  | s₁ :: s₂ :: rest, hs => by simp [joinDelim, String.toList_append, hs s₁ (by simp), hsep, joinDelim_safe hsep (s₂ :: rest) (fun x hx => hs x (by simp [hx]))]
+  | s₁ :: s₂ :: rest, hs => by rw [joinDelim.eq_3]; simp [String.toList_append, hs s₁ (by simp), hsep, joinDelim_safe hsep (s₂ :: rest) (fun x hx => hs x (by simp [hx]))]
 
 private def encodeMultiSegElem (seg : String) : Except ApiError String :=
   if seg.isEmpty || seg == "." || seg == ".." then .error (ApiError.badRequest "invalid multi-segment URL path component") else encodeSingleSeg seg
@@ -483,13 +484,14 @@ instance (priority := low) {α : Type} [ToJson α] : ToFormFields α := ⟨fun a
 def encodeFormBodyOf {α : Type} [ToFormFields α] (val : α) : ByteArray := (Qed.encodeFormBody (ToFormFields.toFormFields val)).toUTF8
 
 private def hasValidOriginBody (base : String) : Bool :=
-  base.toList.getLast? != some '/' && base.toList.all fun c => isSafeUrlChar c && c != '?' && c != '#' && c != '\\' && c != '@' && decide (32 < c.toNat ∧ c.toNat ≠ 127)
+  let cs := Qed.Str.toChars base
+  cs.getLast? != some '/' && cs.all fun c => isSafeUrlChar c && c != '?' && c != '#' && c != '\\' && c != '@' && decide (32 < c.toNat ∧ c.toNat ≠ 127)
 def isValidBaseOrigin (base : String) : Bool := (Qed.Str.startsWith base "https://" || Qed.Str.startsWith base "http://") && hasValidOriginBody base
 def isValidWsBaseOrigin (base : String) : Bool :=
   (Qed.Str.startsWith base "wss://" || Qed.Str.startsWith base "ws://" || Qed.Str.startsWith base "https://" || Qed.Str.startsWith base "http://") && hasValidOriginBody base
 def toWsOrigin (base : String) : String :=
-  if base.startsWith "https://" then "wss://" ++ String.Pos.Raw.extract base ⟨8⟩ ⟨base.utf8ByteSize⟩
-  else if base.startsWith "http://" then "ws://" ++ String.Pos.Raw.extract base ⟨7⟩ ⟨base.utf8ByteSize⟩ else base
+  if Qed.Str.startsWith base "https://" then "wss://" ++ Qed.Str.sliceBytes base 8 base.utf8ByteSize
+  else if Qed.Str.startsWith base "http://" then "ws://" ++ Qed.Str.sliceBytes base 7 base.utf8ByteSize else base
 
 private def concatStrings : List String → String
   | [] => "" | s :: ss => s ++ concatStrings ss
@@ -499,10 +501,10 @@ private theorem concatStrings_safe {ss : List String} (hs : ∀ s ∈ ss, s.toLi
   | nil => rfl
   | cons s rest ih => simp [concatStrings, String.toList_append, hs s (by simp), ih (fun x hx => hs x (by simp [hx]))]
 private def renderSegPiece : SegPiece → Except ApiError String
-  | .lit s => if s.toList.all isSafeLitSegChar then .ok s else .error (ApiError.internal "invalid static path literal in external endpoint")
+  | .lit s => if (Qed.Str.toChars s).all isSafeLitSegChar then .ok s else .error (ApiError.internal "invalid static path literal in external endpoint")
   | .param v => encodeSingleSeg v
 private def renderPathPart : PathPart → Except ApiError String
-  | .lit s => if !s.isEmpty && s != "." && s != ".." && s.toList.all isSafeLitSegChar then .ok s else .error (ApiError.internal "invalid static path literal in external endpoint")
+  | .lit s => if !s.isEmpty && s != "." && s != ".." && (Qed.Str.toChars s).all isSafeLitSegChar then .ok s else .error (ApiError.internal "invalid static path literal in external endpoint")
   | .seg v => encodeSingleSeg v | .multiSeg v => encodeMultiSeg v
   | .compound ps => do
       let joined := concatStrings (← ps.mapM renderSegPiece)
@@ -528,13 +530,13 @@ theorem buildExternalSuffix_safe {parts : List PathPart} {query : List (String �
   unfold buildExternalSuffix at h; rcases except_bind_ok h with ⟨segs, hr, hret⟩
   have hpath := joinDelim_safe (sep := '/') rfl segs <| list_mapM_except_all (fun p _ hp => by
     cases p with
-    | lit s => dsimp only [renderPathPart] at hp; split at hp <;> first | (rename_i hok; cases hp; simp only [Bool.and_eq_true] at hok; exact safeLitSeg_implies_extSuffix hok.2) | cases hp
+    | lit s => dsimp only [renderPathPart] at hp; split at hp <;> first | (rename_i hok; cases hp; simp only [Bool.and_eq_true, Qed.Str.toChars_eq_toList] at hok; exact safeLitSeg_implies_extSuffix hok.2) | cases hp
     | seg _ => exact safeSeg_implies_extSuffix (encodeSingleSeg_safe hp).2.2.2
     | multiSeg _ => exact encodeMultiSeg_safe hp
     | compound ps =>
         dsimp only [renderPathPart] at hp; rcases except_bind_ok hp with ⟨pcs, hpcs, hj⟩; split at hj <;> first | contradiction | (cases hj; exact concatStrings_safe (list_mapM_except_all (fun pc _ hpc => by
           cases pc with
-          | lit s => dsimp only [renderSegPiece] at hpc; split at hpc <;> first | (rename_i hok; cases hpc; exact safeLitSeg_implies_extSuffix hok) | contradiction
+          | lit s => dsimp only [renderSegPiece] at hpc; split at hpc <;> first | (rename_i hok; cases hpc; rw [Qed.Str.toChars_eq_toList] at hok; exact safeLitSeg_implies_extSuffix hok) | contradiction
           | param _ => exact safeSeg_implies_extSuffix (encodeSingleSeg_safe hpc).2.2.2) hpcs))) hr
   by_cases hq : (renderQueryPairs query).isEmpty <;> (simp [hq, pure, Except.pure] at hret; subst hret)
   · exact hpath
@@ -566,7 +568,7 @@ structure OutboundReq where
 deriving Inhabited
 
 def OutboundReq.url (r : OutboundReq) : String := r.baseOrigin ++ r.pathAndQuery
-def OutboundReq.bodyStr (r : OutboundReq) : String := (String.fromUTF8? r.body).getD ""
+def OutboundReq.bodyStr (r : OutboundReq) : String := (Qed.Str.fromUtf8? r.body).getD ""
 
 structure OutboundResp where
   (status : UInt32) (body : ByteArray) (headers : List (String × String) := [])
@@ -611,33 +613,66 @@ structure RouteMeta where (method path : String) (requiresAuth : Bool) deriving 
 end Qed.Server
 
 namespace Qed.Crypto
-open Qed.Server.Net (readU32BE pushU32BE pushU16BE merklePad64)
-private def rotr32 (x n : UInt32) : UInt32 := (x >>> n) ||| (x <<< (32 - n))
-private def sha256K : Array UInt32 := #[
+private def rotrN (x p2 p2c : Nat) : Nat := Nat.add (Nat.div x p2) (Nat.mul (Nat.mod x p2) p2c)
+private def sha256KList : List Nat := [
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
   0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
   0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
   0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
-private def sha256Expand (w : Array UInt32) (i : Nat) : Nat → Array UInt32
-  | 0 => w | k + 1 => let g idx := w.getD idx 0; let (w15, w2) := (g (i - 15), g (i - 2))
-      sha256Expand (w.push (g (i - 16) + (rotr32 w15 7 ^^^ rotr32 w15 18 ^^^ (w15 >>> 3)) + g (i - 7) + (rotr32 w2 17 ^^^ rotr32 w2 19 ^^^ (w2 >>> 10)))) (i + 1) k
-private def sha256Rounds (w : Array UInt32) (i : Nat) (a b c d e f g h : UInt32) : Nat → UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32
-  | 0 => (a, b, c, d, e, f, g, h)
-  | k + 1 =>
-      let t1 := h + (rotr32 e 6 ^^^ rotr32 e 11 ^^^ rotr32 e 25) + ((e &&& f) ^^^ ((~~~e) &&& g)) + sha256K.getD i 0 + w.getD i 0
-      let t2 := (rotr32 a 2 ^^^ rotr32 a 13 ^^^ rotr32 a 22) + ((a &&& b) ^^^ (a &&& c) ^^^ (b &&& c))
-      sha256Rounds w (i + 1) (t1 + t2) a b c (d + t1) e f g k
-private def sha256Blocks (padded : ByteArray) (off : Nat) (h0 h1 h2 h3 h4 h5 h6 h7 : UInt32) : Nat → UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32
-  | 0 => (h0, h1, h2, h3, h4, h5, h6, h7)
-  | k + 1 => let (a, b, c, d, e, f, g, h) := sha256Rounds (sha256Expand ((Array.range 16).map fun i => UInt32.ofNat ((readU32BE padded (off + i * 4)).getD 0)) 16 48) 0 h0 h1 h2 h3 h4 h5 h6 h7 64
-      sha256Blocks padded (off + 64) (h0 + a) (h1 + b) (h2 + c) (h3 + d) (h4 + e) (h5 + f) (h6 + g) (h7 + h) k
-private def sha256Pure (msg : ByteArray) : ByteArray :=
-  let padded := merklePad64 msg
-  let (h0, h1, h2, h3, h4, h5, h6, h7) := sha256Blocks padded 0 0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19 (padded.size / 64)
-  pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE (pushU32BE ByteArray.empty h0.toNat) h1.toNat) h2.toNat) h3.toNat) h4.toNat) h5.toNat) h6.toNat) h7.toNat
+private def sha256Rounds16 : List Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat →
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat →
+    Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat
+  | [], a, b, c, d, e, f, g, h, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ => (a, b, c, d, e, f, g, h)
+  | k :: ks, a, b, c, d, e, f, g, h, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15 =>
+      let s1 := Nat.xor (Nat.xor (rotrN e 64 67108864) (rotrN e 2048 2097152)) (rotrN e 33554432 128)
+      let ch := Nat.xor (Nat.land e f) (Nat.land (Nat.sub 4294967295 e) g)
+      let t1 := Nat.mod (Nat.add (Nat.add (Nat.add (Nat.add h s1) ch) k) w0) 4294967296
+      let s0 := Nat.xor (Nat.xor (rotrN a 4 1073741824) (rotrN a 8192 524288)) (rotrN a 4194304 1024)
+      let maj := Nat.xor (Nat.xor (Nat.land a b) (Nat.land a c)) (Nat.land b c)
+      let t2 := Nat.mod (Nat.add s0 maj) 4294967296
+      let ws0 := Nat.xor (Nat.xor (rotrN w1 128 33554432) (rotrN w1 262144 16384)) (Nat.div w1 8)
+      let ws1 := Nat.xor (Nat.xor (rotrN w14 131072 32768) (rotrN w14 524288 8192)) (Nat.div w14 1024)
+      let wNext := Nat.mod (Nat.add (Nat.add (Nat.add w0 ws0) w9) ws1) 4294967296
+      sha256Rounds16 ks (Nat.mod (Nat.add t1 t2) 4294967296) a b c (Nat.mod (Nat.add d t1) 4294967296) e f g
+        w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 wNext
+private def sha256ReadU32 : List UInt8 → Nat × List UInt8
+  | b0 :: b1 :: b2 :: b3 :: rest =>
+      (Nat.add (Nat.add (Nat.add (Nat.mul b0.toNat 16777216) (Nat.mul b1.toNat 65536)) (Nat.mul b2.toNat 256)) b3.toNat, rest)
+  | _ => (0, [])
+private def sha256PadList (msg : List UInt8) : List UInt8 :=
+  let len := msg.length
+  let bitLen := Nat.mul len 8
+  let rem := Nat.mod (Nat.add len 1) 64
+  let zeros := if rem ≤ 56 then Nat.sub 56 rem else Nat.sub 120 rem
+  msg ++ (0x80 :: List.replicate zeros 0) ++
+    [UInt8.ofNat (Nat.mod (Nat.div bitLen 0x100000000000000) 256), UInt8.ofNat (Nat.mod (Nat.div bitLen 0x1000000000000) 256),
+     UInt8.ofNat (Nat.mod (Nat.div bitLen 0x10000000000) 256), UInt8.ofNat (Nat.mod (Nat.div bitLen 0x100000000) 256),
+     UInt8.ofNat (Nat.mod (Nat.div bitLen 0x1000000) 256), UInt8.ofNat (Nat.mod (Nat.div bitLen 0x10000) 256),
+     UInt8.ofNat (Nat.mod (Nat.div bitLen 0x100) 256), UInt8.ofNat (Nat.mod bitLen 256)]
+private def sha256BlocksList (h0 h1 h2 h3 h4 h5 h6 h7 : Nat) : Nat → List UInt8 → Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat
+  | 0, _ => (h0, h1, h2, h3, h4, h5, h6, h7)
+  | k + 1, bs =>
+      let (w0, bs) := sha256ReadU32 bs; let (w1, bs) := sha256ReadU32 bs; let (w2, bs) := sha256ReadU32 bs; let (w3, bs) := sha256ReadU32 bs
+      let (w4, bs) := sha256ReadU32 bs; let (w5, bs) := sha256ReadU32 bs; let (w6, bs) := sha256ReadU32 bs; let (w7, bs) := sha256ReadU32 bs
+      let (w8, bs) := sha256ReadU32 bs; let (w9, bs) := sha256ReadU32 bs; let (w10, bs) := sha256ReadU32 bs; let (w11, bs) := sha256ReadU32 bs
+      let (w12, bs) := sha256ReadU32 bs; let (w13, bs) := sha256ReadU32 bs; let (w14, bs) := sha256ReadU32 bs; let (w15, bs) := sha256ReadU32 bs
+      let (a, b, c, d, e, f, g, h) := sha256Rounds16 sha256KList h0 h1 h2 h3 h4 h5 h6 h7 w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15
+      sha256BlocksList (Nat.mod (Nat.add h0 a) 4294967296) (Nat.mod (Nat.add h1 b) 4294967296) (Nat.mod (Nat.add h2 c) 4294967296) (Nat.mod (Nat.add h3 d) 4294967296)
+        (Nat.mod (Nat.add h4 e) 4294967296) (Nat.mod (Nat.add h5 f) 4294967296) (Nat.mod (Nat.add h6 g) 4294967296) (Nat.mod (Nat.add h7 h) 4294967296) k bs
+private def u32BytesBE (n : Nat) : List UInt8 :=
+  [UInt8.ofNat (Nat.mod (Nat.div n 16777216) 256), UInt8.ofNat (Nat.mod (Nat.div n 65536) 256),
+   UInt8.ofNat (Nat.mod (Nat.div n 256) 256), UInt8.ofNat (Nat.mod n 256)]
+private def sha256PureList (msg : List UInt8) : List UInt8 :=
+  let padded := sha256PadList msg
+  let (h0, h1, h2, h3, h4, h5, h6, h7) := sha256BlocksList 0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19 (Nat.div padded.length 64) padded
+  u32BytesBE h0 ++ u32BytesBE h1 ++ u32BytesBE h2 ++ u32BytesBE h3 ++ u32BytesBE h4 ++ u32BytesBE h5 ++ u32BytesBE h6 ++ u32BytesBE h7
+private def sha256Pure (msg : ByteArray) : ByteArray := ByteArray.mk (sha256PureList msg.data.toList).toArray
 private def hmacSha256Pure (key msg : ByteArray) : ByteArray :=
-  let k0 := if key.size > 64 then sha256Pure key else key; let kPad : Array UInt8 := k0.data ++ Array.replicate (64 - k0.size) 0
-  sha256Pure (ByteArray.mk (kPad.map (· ^^^ 0x5c)) ++ sha256Pure (ByteArray.mk (kPad.map (· ^^^ 0x36)) ++ msg))
+  let kRaw := key.data.toList
+  let k0 := if kRaw.length > 64 then sha256PureList kRaw else kRaw
+  let kPad := k0 ++ List.replicate (Nat.sub 64 k0.length) 0
+  let inner := sha256PureList (kPad.map (fun b => UInt8.ofNat (Nat.xor b.toNat 0x36)) ++ msg.data.toList)
+  ByteArray.mk (sha256PureList (kPad.map (fun b => UInt8.ofNat (Nat.xor b.toNat 0x5c)) ++ inner)).toArray
 
 /-- Pure RFC 6234 SHA-256 backed by native Rust `ring` at runtime and kernel-reducible in proofs/`example`s. -/
 @[extern "qed_server_sha256_pure"] def sha256Bytes (data : @& ByteArray) : ByteArray := sha256Pure data
@@ -645,7 +680,8 @@ private def hmacSha256Pure (key msg : ByteArray) : ByteArray :=
 @[extern "qed_server_hmac_sha256_pure"] def hmacSha256Bytes (key msg : @& ByteArray) : ByteArray := hmacSha256Pure key msg
 /-- Pure constant-time byte-slice equality backed by native Rust `ct_eq` at runtime and `a == b` in proofs/`example`s. -/
 @[extern "qed_server_const_eq_pure"] def constEqBytes (a b : @& ByteArray) : Bool := a == b
-theorem sha256Bytes_size (data : ByteArray) : (sha256Bytes data).size = 32 := by unfold sha256Bytes sha256Pure; simp only [pushU32BE, pushU16BE, ByteArray.size_push]; rfl
+theorem sha256Bytes_size (data : ByteArray) : (sha256Bytes data).size = 32 := by
+  unfold sha256Bytes sha256Pure sha256PureList; simp only [ByteArray.size, List.size_toArray, u32BytesBE]; rfl
 theorem constEqBytes_eq_beq (a b : ByteArray) : constEqBytes a b = (a == b) := rfl
 end Qed.Crypto
 
@@ -767,12 +803,42 @@ variable {σ α β γ : Type} {Inv Inv₁ Inv₂ : σ → Prop} {A A₁ A₂ : P
 @[simp] theorem threadProg_bind_assoc' (p : ThreadProg σ α) (f : α → ThreadProg σ β) (g : β → ThreadProg σ γ) :
     ThreadProg.bind (ThreadProg.bind p f) g = ThreadProg.bind p (fun x => ThreadProg.bind (f x) g) := threadProg_bind_assoc p f g
 
-@[reducible] def ServerEffect.isHttp : ServerEffect → Bool | .httpCall _ => true | _ => false
-@[reducible] def ServerEffect.isDecrypt : ServerEffect → Bool | .aeadDecrypt _ _ _ _ => true | _ => false
-@[reducible] def ServerEffect.isCrypto : ServerEffect → Bool | .aeadEncrypt _ _ _ _ | .aeadDecrypt _ _ _ _ => true | _ => false
-@[reducible] def ServerEffect.isDbWrite : ServerEffect → Bool | .dbExec _ q _ | .dbTxExec _ _ q => q.isWrite | .dbExecDdl _ => true | _ => false
-@[reducible] def ServerEffect.isProc : ServerEffect → Bool | .procExec _ _ _ _ | .procSpawn _ _ _ _ | .procWait _ _ | .procKill _ => true | _ => false
-@[reducible] def ServerEffect.isFs : ServerEffect → Bool | .fsRead _ | .fsWrite _ _ | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => true | _ => false
+@[reducible, simp] def ServerEffect.isHttp : ServerEffect → Bool
+  | .httpCall _ => true
+  | .dbExec .. | .dbExecDdl _ | .dbTxBegin .. | .dbTxExec .. | .dbTxCommit .. | .dbTxRollback ..
+  | .setCookie _ | .sendSse _ | .readEnv _ | .nowMs | .sleep _ | .randomHex _ | .randomBytes _ | .wsBroadcast ..
+  | .aeadEncrypt .. | .aeadDecrypt .. | .procExec .. | .procSpawn .. | .procWait .. | .procKill _
+  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => false
+@[reducible, simp] def ServerEffect.isDecrypt : ServerEffect → Bool
+  | .aeadDecrypt .. => true
+  | .httpCall _ | .dbExec .. | .dbExecDdl _ | .dbTxBegin .. | .dbTxExec .. | .dbTxCommit .. | .dbTxRollback ..
+  | .setCookie _ | .sendSse _ | .readEnv _ | .nowMs | .sleep _ | .randomHex _ | .randomBytes _ | .wsBroadcast ..
+  | .aeadEncrypt .. | .procExec .. | .procSpawn .. | .procWait .. | .procKill _
+  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => false
+@[reducible, simp] def ServerEffect.isCrypto : ServerEffect → Bool
+  | .aeadEncrypt .. | .aeadDecrypt .. => true
+  | .httpCall _ | .dbExec .. | .dbExecDdl _ | .dbTxBegin .. | .dbTxExec .. | .dbTxCommit .. | .dbTxRollback ..
+  | .setCookie _ | .sendSse _ | .readEnv _ | .nowMs | .sleep _ | .randomHex _ | .randomBytes _ | .wsBroadcast ..
+  | .procExec .. | .procSpawn .. | .procWait .. | .procKill _
+  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => false
+@[reducible, simp] def ServerEffect.isDbWrite : ServerEffect → Bool
+  | .dbExec _ q _ | .dbTxExec _ _ q => q.isWrite
+  | .dbExecDdl _ => true
+  | .httpCall _ | .dbTxBegin .. | .dbTxCommit .. | .dbTxRollback ..
+  | .setCookie _ | .sendSse _ | .readEnv _ | .nowMs | .sleep _ | .randomHex _ | .randomBytes _ | .wsBroadcast ..
+  | .aeadEncrypt .. | .aeadDecrypt .. | .procExec .. | .procSpawn .. | .procWait .. | .procKill _
+  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => false
+@[reducible, simp] def ServerEffect.isProc : ServerEffect → Bool
+  | .procExec .. | .procSpawn .. | .procWait .. | .procKill _ => true
+  | .httpCall _ | .dbExec .. | .dbExecDdl _ | .dbTxBegin .. | .dbTxExec .. | .dbTxCommit .. | .dbTxRollback ..
+  | .setCookie _ | .sendSse _ | .readEnv _ | .nowMs | .sleep _ | .randomHex _ | .randomBytes _ | .wsBroadcast ..
+  | .aeadEncrypt .. | .aeadDecrypt ..
+  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => false
+@[reducible, simp] def ServerEffect.isFs : ServerEffect → Bool
+  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => true
+  | .httpCall _ | .dbExec .. | .dbExecDdl _ | .dbTxBegin .. | .dbTxExec .. | .dbTxCommit .. | .dbTxRollback ..
+  | .setCookie _ | .sendSse _ | .readEnv _ | .nowMs | .sleep _ | .randomHex _ | .randomBytes _ | .wsBroadcast ..
+  | .aeadEncrypt .. | .aeadDecrypt .. | .procExec .. | .procSpawn .. | .procWait .. | .procKill _ => false
 
 inductive ProgEffSpec {σ α : Type} (Inv : σ → Prop) (AllowAtomic : Prop) (Step : σ → σ → Prop) (EffOk : ServerEffect → Prop) (Post : α → Prop) : ThreadProg σ α → Prop where
   | pure (a : α) : Post a → ProgEffSpec Inv AllowAtomic Step EffOk Post (.pure a)
@@ -1236,7 +1302,7 @@ end Proc
 namespace Fs
 @[reducible] def readBytes [MonadServer m] (path : String) : m (Except ApiError ByteArray) := MonadServer.fsRead path
 def readText [Monad m] [MonadServer m] (path : String) : m (Except ApiError String) :=
-  MonadServer.fsRead path >>= fun r => Pure.pure <| r.bind fun bs => (String.fromUTF8? bs).elim (.error (ApiError.internal s!"file `{path}` is not valid UTF-8")) .ok
+  MonadServer.fsRead path >>= fun r => Pure.pure <| r.bind fun bs => (Qed.Str.fromUtf8? bs).elim (.error (ApiError.internal s!"file `{path}` is not valid UTF-8")) .ok
 @[reducible] def writeBytes [MonadServer m] (path : String) (data : ByteArray) : m (Except ApiError Unit) := MonadServer.fsWrite path data
 @[reducible] def writeText [MonadServer m] (path : String) (text : String) : m (Except ApiError Unit) := MonadServer.fsWrite path text.toUTF8
 @[reducible] def mkdirAll [MonadServer m] (path : String) : m (Except ApiError Unit) := MonadServer.fsMkdirAll path
@@ -1284,12 +1350,10 @@ deriving Inhabited
 private def extractLowerAsciiRange (s : String) (lo hi : Nat) : String :=
   let hiCap := min hi s.utf8ByteSize
   if allBytesInRange (fun b => b < 65 || b > 90) s lo hiCap then
-    if lo == 0 && hiCap == s.utf8ByteSize then s else String.Pos.Raw.extract s ⟨lo⟩ ⟨hiCap⟩
+    Qed.Str.sliceBytes s lo hiCap
   else
-    let rec copy (i : Nat) (out : ByteArray) : ByteArray :=
-      if h : i < hiCap then copy (i + 1) (out.push (asciiLowerByte (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))))) else out
-    termination_by min hi s.utf8ByteSize - i
-    (String.fromUTF8? (copy lo (ByteArray.emptyWithCapacity (hiCap - lo)))).getD ""
+    let bs := ((s.toByteArray.data.toList.drop lo).take (hiCap - lo)).map asciiLowerByte
+    (Qed.Str.fromUtf8? (ByteArray.mk bs.toArray)).getD ""
 
 private def parseStripePartsLoop (hdr : String) (pos : Nat) (ts? : Option Nat) (v1s : List String) : Nat → Option (Nat × List String)
   | 0 => none

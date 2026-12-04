@@ -311,13 +311,35 @@ def dynOnGets (attrs : List (VAttr σ msg)) : List (σ → msg) := attrs.filterM
 
 mutual
   def View.collectDyn : View σ msg → List (σ → String)
-    | .dyn get => [get] | .element _ attrs kids => dynValGets attrs ++ View.collectDynList kids | .ifElse _ y no => View.collectDyn y ++ View.collectDyn no | _ => []
+    | .dyn get => [get]
+    | .element _ attrs kids => dynValGets attrs ++ View.collectDynList kids
+    | .ifElse _ y no => View.collectDyn y ++ View.collectDyn no
+    | .text _ | .keyedList _ _ _ _ _ _ _ _ | .static _ | .dynNode _ | .memo _ => []
   def View.collectDynList : List (View σ msg) → List (σ → String) | [] => [] | k :: ks => View.collectDyn k ++ View.collectDynList ks
 end
 
+@[simp] theorem View.collectDyn_text (s : String) : (View.text s : View σ msg).collectDyn = [] := rfl
+@[simp] theorem View.collectDyn_dyn (g : σ → String) : (View.dyn g : View σ msg).collectDyn = [g] := rfl
+@[simp] theorem View.collectDyn_element (t : String) (as : List (VAttr σ msg)) (ks : List (View σ msg)) :
+    (View.element t as ks).collectDyn = dynValGets as ++ View.collectDynList ks := rfl
+@[simp] theorem View.collectDyn_ifElse (c : σ → Bool) (y n : View σ msg) :
+    (View.ifElse c y n).collectDyn = y.collectDyn ++ n.collectDyn := rfl
+@[simp] theorem View.collectDyn_keyedList (t : String) (as : List (VAttr σ msg)) (keys : σ → Array String)
+    (marks : σ → Array USize) (rs : σ → Array String → Nat → Array (String × String))
+    (re : σ → Array String → Nat → Array (String × msg)) (rh : σ → List (Html msg)) (tm? : Option (RowTmpl σ msg)) :
+    (View.keyedList t as keys marks rs re rh tm?).collectDyn = [] := rfl
+@[simp] theorem View.collectDyn_static (h : Html msg) : (View.static h : View σ msg).collectDyn = [] := rfl
+@[simp] theorem View.collectDyn_dynNode (g : σ → Html msg) : (View.dynNode g : View σ msg).collectDyn = [] := rfl
+@[simp] theorem View.collectDyn_memo (sm : SoundMemo σ msg) : (View.memo sm : View σ msg).collectDyn = [] := rfl
+@[simp] theorem View.collectDynList_nil : View.collectDynList ([] : List (View σ msg)) = [] := rfl
+@[simp] theorem View.collectDynList_cons (k : View σ msg) (ks : List (View σ msg)) :
+    View.collectDynList (k :: ks) = k.collectDyn ++ View.collectDynList ks := rfl
+
 mutual
   def View.collectDynOn : View σ msg → List (σ → msg)
-    | .element _ attrs kids => dynOnGets attrs ++ View.collectDynOnList kids | .ifElse _ y no => View.collectDynOn y ++ View.collectDynOn no | _ => []
+    | .element _ attrs kids => dynOnGets attrs ++ View.collectDynOnList kids
+    | .ifElse _ y no => View.collectDynOn y ++ View.collectDynOn no
+    | .text _ | .dyn _ | .keyedList _ _ _ _ _ _ _ _ | .static _ | .dynNode _ | .memo _ => []
   def View.collectDynOnList : List (View σ msg) → List (σ → msg) | [] => [] | k :: ks => View.collectDynOn k ++ View.collectDynOnList ks
 end
 
@@ -332,9 +354,27 @@ mutual
     | .element tag attrs kids =>
         attrs.any (fun | .bind _ => true | _ => false) || (tagBlocksDirectSpan tag && kids.any (fun | .dyn _ => true | _ => false)) ||
         (tagBlocksSpanSubtree tag && !(View.collectDynList kids).isEmpty) || View.hasOpaqueList kids
-    | _ => true
+    | .ifElse _ _ _ | .keyedList _ _ _ _ _ _ _ _ | .dynNode _ | .memo _ => true
   def View.hasOpaqueList : List (View σ msg) → Bool | [] => false | k :: ks => k.hasOpaque || View.hasOpaqueList ks
 end
+
+@[simp] theorem View.hasOpaque_text (s : String) : (View.text s : View σ msg).hasOpaque = false := rfl
+@[simp] theorem View.hasOpaque_dyn (g : σ → String) : (View.dyn g : View σ msg).hasOpaque = false := rfl
+@[simp] theorem View.hasOpaque_static (h : Html msg) : (View.static h : View σ msg).hasOpaque = false := rfl
+@[simp] theorem View.hasOpaque_element (tag : String) (attrs : List (VAttr σ msg)) (kids : List (View σ msg)) :
+    (View.element tag attrs kids).hasOpaque =
+      (attrs.any (fun | .bind _ => true | _ => false) || (tagBlocksDirectSpan tag && kids.any (fun | .dyn _ => true | _ => false)) ||
+       (tagBlocksSpanSubtree tag && !(View.collectDynList kids).isEmpty) || View.hasOpaqueList kids) := rfl
+@[simp] theorem View.hasOpaque_ifElse (c : σ → Bool) (y n : View σ msg) : (View.ifElse c y n).hasOpaque = true := rfl
+@[simp] theorem View.hasOpaque_keyedList (t : String) (as : List (VAttr σ msg)) (keys : σ → Array String)
+    (marks : σ → Array USize) (rs : σ → Array String → Nat → Array (String × String))
+    (re : σ → Array String → Nat → Array (String × msg)) (rh : σ → List (Html msg)) (tm? : Option (RowTmpl σ msg)) :
+    (View.keyedList t as keys marks rs re rh tm?).hasOpaque = true := rfl
+@[simp] theorem View.hasOpaque_dynNode (g : σ → Html msg) : (View.dynNode g : View σ msg).hasOpaque = true := rfl
+@[simp] theorem View.hasOpaque_memo (sm : SoundMemo σ msg) : (View.memo sm : View σ msg).hasOpaque = true := rfl
+@[simp] theorem View.hasOpaqueList_nil : View.hasOpaqueList ([] : List (View σ msg)) = false := rfl
+@[simp] theorem View.hasOpaqueList_cons (k : View σ msg) (ks : List (View σ msg)) :
+    View.hasOpaqueList (k :: ks) = (k.hasOpaque || View.hasOpaqueList ks) := rfl
 
 def renderSigAttrs (s : σ) (pre : String) : List (VAttr σ msg) → Nat → Nat → List (Attr msg) × Nat × Nat
   | [], n, en => ([], n, en)

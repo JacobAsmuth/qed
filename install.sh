@@ -54,9 +54,16 @@ else
   git clone --depth 1 --branch "${BRANCH}" "${REPO}" "${SRC}"
 fi
 
-# 3. Build the CLI (auto-installs the pinned Lean toolchain on first run).
+# 3. Build the Rust native server library and Qed CLI (auto-installs the pinned Lean toolchain on first run).
 info "building the qed CLI"
-( cd "${SRC}" && lake build qed qedjs Qed Qed.Ui Qed.Driver QedServer )
+(
+  cd "${SRC}"
+  LEAN_INCLUDE_DIR="$(lean --print-prefix)/include" cargo build --release --manifest-path rust/qed_server/Cargo.toml
+  mkdir -p .lake/build/lib
+  cp rust/qed_server/target/release/libqed_server.a .lake/build/lib/libqed_server.a
+  strip -S .lake/build/lib/libqed_server.a 2>/dev/null || true
+  lake build qed qedjs Qed Qed.Ui Qed.Driver QedServer
+)
 
 # 4. Install the launcher on PATH.
 mkdir -p "${BIN}"

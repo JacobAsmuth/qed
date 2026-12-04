@@ -369,30 +369,55 @@ def findLakefile? (dir : FilePath := ".") : IO (Option FilePath) := do
   if ← lean.pathExists then return some lean
   return none
 
+private def stripTomlComment (s : String) : String :=
+  let rec go (inDq inSq esc : Bool) (out : String) : List Char → String
+    | [] => out
+    | c :: rest =>
+        if esc then go inDq inSq false (out.push c) rest
+        else if inDq then go (c != '"') false (c == '\\') (out.push c) rest
+        else if inSq then go false (c != '\'') false (out.push c) rest
+        else if c == '#' then out
+        else go (c == '"') (c == '\'') false (out.push c) rest
+  (go false false false "" s.toList).cliTrim
+
+private def tomlStrVal? (line key : String) : Option String :=
+  match (stripTomlComment line).splitOn "=" with
+  | lhs :: rhs :: rest =>
+      if lhs.cliTrim != key then none
+      else
+        let v := ("=".intercalate (rhs :: rest)).cliTrim
+        if v.length >= 2 && ((v.startsWith "\"" && v.endsWith "\"") || (v.startsWith "'" && v.endsWith "'")) then
+          some ((v.drop 1).dropEnd 1).toString
+        else none
+  | _ => none
+
+private def trimTrailingBlankLines (ls : List String) : List String :=
+  (ls.reverse.dropWhile (·.cliTrim.isEmpty)).reverse
+
 private def splitTomlBlocks (src : String) : List (List String) :=
+  let finish (cur : List String) (acc : List (List String)) :=
+    let b := trimTrailingBlankLines cur.reverse
+    if b.isEmpty then acc else b :: acc
   let rec go (cur : List String) (acc : List (List String)) : List String → List (List String)
-    | [] => (if cur.isEmpty then acc else cur.reverse :: acc).reverse
+    | [] => (finish cur acc).reverse
     | ln :: rest =>
-        let t := ln.cliTrim
-        if t.startsWith "[[" || (t.startsWith "[" && t.endsWith "]") then
-          go [ln] (if cur.isEmpty then acc else cur.reverse :: acc) rest
-        else if t.isEmpty then
-          go [] (if cur.isEmpty then acc else cur.reverse :: acc) rest
+        let t := stripTomlComment ln
+        if t.startsWith "[" then go [ln] (finish cur acc) rest
         else go (ln :: cur) acc rest
   go [] [] (src.splitOn "\n")
 
 private def hasNonQedRequire (lakePath : FilePath) (src : String) : Bool :=
   if lakePath.extension == some "toml" then
     (splitTomlBlocks src).any fun blk =>
-      blk.head?.any (·.cliTrim == "[[require]]") &&
-      !blk.any fun l => l.cliTrim == "name = \"qed\""
+      blk.head?.any (stripTomlComment · == "[[require]]") &&
+      !blk.any fun l => tomlStrVal? l "name" == some "qed"
   else
     (src.splitOn "\n").any fun l => let t := l.cliTrim; t.startsWith "require " && !t.startsWith "require qed "
 
 def extractLakeLibLines (lakeSrc libName : String) : List String :=
   match (splitTomlBlocks lakeSrc).find? fun blk =>
-      blk.head?.any (·.cliTrim == "[[lean_lib]]") &&
-      blk.any fun l => l.cliTrim == s!"name = \"{libName}\"" with
+      blk.head?.any (stripTomlComment · == "[[lean_lib]]") &&
+      blk.any fun l => tomlStrVal? l "name" == some libName with
   | some blk => blk
   | none => ((lakeSrc.splitOn "\n").dropWhile (!·.startsWith s!"lean_lib {libName}")).takeWhile (!·.cliTrim.isEmpty)
 
@@ -500,7 +525,7 @@ private def scanExe (inRepo : Bool) (qedPkgDir : FilePath) (exeName rootMod : St
       if t == "qed/libqed_server" then scanRustLib qedPkgDir st
       else if t == "qed/QedRuntime:static" || t == "QedRuntime:static" then scanStaticLib inRepo qedPkgDir lakeSrc "QedRuntime" st
       else if t == "qed/QedServer:static" || t == "QedServer:static" then scanStaticLib inRepo qedPkgDir lakeSrc "QedServer" st
-      else if t == "qedjs" && inRepo then scanExe inRepo qedPkgDir "qedjs" "Js.Main" false st
+      else if t == "qedjs" && inRepo then scanExe inRepo qedPkgDir "qedjs" "Js.Main" true st
       else if t == "qedtest" && inRepo then scanExe inRepo qedPkgDir "qedtest" "QedTests.Runner" true st
       else if t.startsWith "+" && t.endsWith ":c.o" then scanMod inRepo qedPkgDir true ((t.drop 1).dropEnd 4).toString st
       else if inRepo && (t == "Examples" || t == "QedTests" || t == "Cli") then do
@@ -533,6 +558,49 @@ private def writeLakeStamp (targets : Array String) : IO Unit := do
   let some (key, fp) ← scanLakeState targets | return false
   readLakeStampMatch key fp
 
+private def manifestQedDir? : IO (Option FilePath) := do
+  let some raw ← readTrimmed? "lake-manifest.json" | return none
+  let .ok (.obj fs) := Qed.Json.parse raw | return none
+  let some (.arr pkgs) := fs.lookup "packages" | return none
+  for pkg in pkgs do
+    if let .obj pfs := pkg then
+      if let some (.str "qed") := pfs.lookup "name" then
+        match pfs.lookup "type" with
+        | some (.str "path") =>
+            if let some (.str dir) := pfs.lookup "dir" then
+              if !dir.isEmpty then return ← realPath? (FilePath.mk dir)
+        | some (.str "git") =>
+            let p := FilePath.mk ".lake" / "packages" / "qed"
+            if ← p.pathExists then return some p
+        | _ => pure ()
+  return none
+
+private def lakefilePathQedDir? : IO (Option FilePath) := do
+  let some lfPath ← findLakefile? "." | return none
+  let some raw ← readTrimmed? lfPath | return none
+  if lfPath.extension == some "toml" then
+    for blk in splitTomlBlocks raw do
+      if blk.head?.any (stripTomlComment · == "[[require]]") &&
+         blk.any (tomlStrVal? · "name" == some "qed") then
+        if let some dir := blk.findSome? (tomlStrVal? · "path") then
+          if !dir.isEmpty then return ← realPath? (FilePath.mk dir)
+  else
+    for ln in raw.splitOn "\n" do
+      let t := ln.cliTrim
+      if t.startsWith "require qed from \"" then
+        let rest := (t.drop 18).toString
+        if let dir :: _ := rest.splitOn "\"" then
+          if !dir.isEmpty then return ← realPath? (FilePath.mk dir)
+  return none
+
+private def resolveQedPkgDir : IO FilePath := do
+  if ← isInRepo then return FilePath.mk "."
+  if let some d ← manifestQedDir? then return d
+  if let some d ← lakefilePathQedDir? then return d
+  let pkg := FilePath.mk ".lake" / "packages" / "qed"
+  if ← pkg.pathExists then return pkg
+  frameworkHome
+
 def singlePathQedDir? : IO (Option FilePath) := do
   let some raw ← readTrimmed? "lake-manifest.json" | return none
   let .ok (.obj fs) := Qed.Json.parse raw | return none
@@ -552,20 +620,14 @@ def singlePathQedDir? : IO (Option FilePath) := do
 
 private def targetsNeedRustLib (targets : Array String) : Bool :=
   targets.any fun t =>
-    t == "qed/libqed_server" || t == "libqed_server" || t == "qedtest" || t == "qed" || t == "qedjs" ||
+    t == "qed/libqed_server" || t == "libqed_server" || t == "qedtest" || t == "qed" ||
+    t == "qedjs" || t == "qed/qedjs" ||
     t == "QedServer" || t == "qed/QedServer:static" || t == "QedServer:static"
 
 @[noinline] def ensureRustServerLib (qedPkgDir? : Option FilePath := none) : IO UInt32 := do
   let qedPkgDir ← match qedPkgDir? with
     | some d => pure d
-    | none =>
-        if ← isInRepo then pure (FilePath.mk ".")
-        else
-          let pkg := FilePath.mk ".lake" / "packages" / "qed"
-          if ← pkg.pathExists then pure pkg
-          else match ← singlePathQedDir? with
-            | some d => pure d
-            | none => frameworkHome
+    | none => resolveQedPkgDir
   let crateDir := qedPkgDir / "rust" / "qed_server"
   if !(← (crateDir / "Cargo.toml").pathExists) then return 0
   let libFile := qedPkgDir / ".lake" / "build" / "lib" / "libqed_server.a"
@@ -588,9 +650,11 @@ private def targetsNeedRustLib (targets : Array String) : Bool :=
     let rrc ← ensureRustServerLib
     if rrc != 0 then return rrc
   if ← lakeBuildUpToDate targets then return 0
-  let rc ← shLakeBuild (#["build"] ++ targets)
-  if rc != 0 && needRust then
-    let pkg := FilePath.mk ".lake" / "packages" / "qed"
+  let preLibReady ← if !needRust then pure true else ((← resolveQedPkgDir) / ".lake" / "build" / "lib" / "libqed_server.a").pathExists
+  if !preLibReady then
+    let (rc, out) ← shOut "lake" (#["build"] ++ targets)
+    if rc == 0 then writeLakeStamp targets; return 0
+    let pkg ← resolveQedPkgDir
     let hasCrate ← (pkg / "rust" / "qed_server" / "Cargo.toml").pathExists
     let hasLib ← (pkg / ".lake" / "build" / "lib" / "libqed_server.a").pathExists
     if hasCrate && !hasLib then
@@ -599,6 +663,9 @@ private def targetsNeedRustLib (targets : Array String) : Bool :=
       let rc2 ← shLakeBuild (#["build"] ++ targets)
       if rc2 == 0 then writeLakeStamp targets
       return rc2
+    if !out.isEmpty then IO.eprint out; lastBuildErrorRef.set out
+    return rc
+  let rc ← shLakeBuild (#["build"] ++ targets)
   if rc == 0 then writeLakeStamp targets
   return rc
 
@@ -628,9 +695,7 @@ def resolveQedjsBin (needBuild : Bool := true) : IO (Option FilePath) := do
     if !inRepo then if let (some a, some b) := (← readTrimmed? "lean-toolchain", ← readTrimmed? (qh / "lean-toolchain")) then if a == b then return some prebuilt
   let target := if inRepo then "qedjs" else "qed/qedjs"
   if needBuild then
-    if !(← lakeBuildUpToDate #[target]) then
-      if (← shQuiet "lake" #["build", target]) != 0 then return none
-      writeLakeStamp #[target]
+    if (← shLakeBuildFast #[target]) != 0 then return none
   if ← andB inRepo prebuilt.pathExists then return some prebuilt
   return (← lakeQueryPaths #[target]).bind (·[0]?.map FilePath.mk)
 

@@ -56,7 +56,7 @@ def cmdStageSdk (args : List String) : IO UInt32 := do
   let some lakePath ← findLakefile? home | do IO.eprintln (red s!"cannot find Qed framework lakefile.toml at `{home}` (set QED_HOME)"); return 1
   let libDir := home / ".lake" / "build" / "lib"
   for req in [libDir / "libqed_server.a", libDir / "libqed_QedRuntime.a", libDir / "libqed_QedServer.a", libDir / "lean" / "Qed.olean"] do
-    unless ← req.pathExists do IO.eprintln (red s!"missing prebuilt artifact `{req}`; run `lake build Qed QedRuntime:static QedServer:static` first"); return 1
+    unless ← req.pathExists do IO.eprintln (red s!"missing prebuilt artifact `{req}`; run `./scripts/qed check && lake build QedRuntime:static QedServer:static` first"); return 1
   let stagedLake ← match renderStagedLakefile (← IO.FS.readFile lakePath) with | .ok s => pure s | .error e => IO.eprintln (red e); return 1
   step s!"staging prebuilt Qed SDK into {dst}"; IO.FS.createDirAll dst; IO.FS.writeFile (dst / "lakefile.toml") stagedLake
   for rel in [FilePath.mk "lean-toolchain", "Qed.lean", FilePath.mk "scripts" / "axioms.lean"] do copyFileIfExists (home / rel) (dst / rel)

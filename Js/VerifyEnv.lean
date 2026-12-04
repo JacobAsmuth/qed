@@ -212,6 +212,26 @@ def calleesAlts : List Lean.IR.Alt → Array Name → Array Name
   | [], acc => acc | .ctor _ b :: rest, acc | .default b :: rest, acc => calleesAlts rest (callees b acc)
 end
 
+def needTcPrivPrefix : String := "__QED_NEED_TC_PRIV__:"
+
+private def extractPrivateTcMod? (n : Name) : Option Name :=
+  if !Lean.isPrivateName n then none
+  else
+    let s := n.toString
+    if !s.startsWith "_private." then none
+    else match ((s.drop 9).toString).splitOn ".0." with
+      | modStr :: _ =>
+          let m := modStr.toName
+          let r := m.getRoot
+          if r == `Init || r == `Std then some m else none
+      | _ => none
+
+@[inline] private def missingPrivateTcMod? (env : Environment) (checked : Std.HashSet Name) (n : Name) : Option Name :=
+  if env.contains n then none
+  else match extractPrivateTcMod? n with
+    | some pm => if checked.contains pm then none else some pm
+    | none => none
+
 private def pushIrCallees (env : Environment) (n : Name) (clean : Std.HashSet Name) (stack : Array Name) : Array Name :=
   match Lean.IR.findEnvDecl env n with
   | some (.fdecl (body := b) ..) => (callees b #[]).foldl (pushUnseen clean) stack
@@ -220,8 +240,9 @@ private def pushValAndImplDeps (env : Environment) (n : Name) (ci? : Option Cons
   let s := (Compiler.getImplementedBy? env n).elim stack (pushUnseen clean stack)
   match ci? with
   | some (.defnInfo v) | some (.opaqueInfo v) => pushExprDeps v.value clean s
-  | some (.axiomInfo _) =>
-      if isToolchainModule (definingModule env n) then
+  | some (.axiomInfo _) | none =>
+      let dm := definingModule env n
+      if isToolchainModule dm || dm.isAnonymous then
         pushIrCallees env (Name.str n "_redArg") clean (pushIrCallees env n clean s)
       else s
   | _ => s
@@ -229,24 +250,66 @@ private def pushValAndImplDeps (env : Environment) (n : Name) (ci? : Option Cons
 private def isAllowedToolchainPartialBase (c : Name) : Bool :=
   let base := match c with | .str p "_unsafe_rec" => p | n => n
   base == `Nat.toSubDigitsAux || base == `Nat.toSuperDigitsAux || base == `Lean.Name.needsNoEscapeAsciiRest || isWfFixLeaf false base
-def isForbiddenToolchainPartial (env : Environment) (c : Name) : Bool :=
+
+private def isExportedTcTotalAux (env : Environment) (declName : Name) : Bool :=
+  match declName with
+  | .str root "_unsafe_rec" =>
+      (Lean.declRangeExt.find? env declName).isNone &&
+      (Compiler.getImplementedBy? env root).isNone &&
+      env.getModuleIdxFor? declName == env.getModuleIdxFor? root &&
+      Lean.getOriginalConstKind? env root == some .defn
+  | _ => false
+
+def isPrivateTcPartialInMod (env : Environment) (c : Name) : Bool :=
+  Lean.isPrivateName c && !withPriv isAllowedToolchainPartialBase c &&
+  match env.find? c with
+  | some (.opaqueInfo _) => !Lean.isExtern env c && env.contains (Name.str c "_unsafe_rec")
+  | some (.defnInfo dv) =>
+      dv.safety == .partial && !isTotalCompilerAux env c &&
+      !(match c with
+        | .str root "_unsafe_rec" =>
+            (Lean.declRangeExt.find? env c).isNone &&
+            (Compiler.getImplementedBy? env root).isNone &&
+            env.getModuleIdxFor? c == env.getModuleIdxFor? root &&
+            (match env.find? root with | some (.defnInfo rdv) => rdv.safety == .safe | _ => false)
+        | _ => false)
+  | _ => false
+
+private def owningKernelConst? (env : Environment) : Name → Option Name
+  | .anonymous => none | n => if env.contains n then some n else match n with | .str p _ | .num p _ => owningKernelConst? env p | .anonymous => none
+
+private def isForbiddenTcPartialCore (env : Environment) (c : Name) : Bool :=
+  !withPriv isAllowedToolchainPartialBase c &&
+  match env.find? c with
+  | some (.opaqueInfo _) => !Lean.isExtern env c && env.contains (Name.str c "_unsafe_rec")
+  | some (.defnInfo dv) =>
+      dv.safety == .partial && !isTotalCompilerAux env c && !isExportedTcTotalAux env c
+  | some (.axiomInfo _) =>
+      !Lean.isExtern env c &&
+      match Lean.getOriginalConstKind? env c with
+      | some .opaque => env.contains (Name.str c "_unsafe_rec")
+      | _ => isUnsafeRecName c && !isExportedTcTotalAux env c
+  | _ => false
+
+def isForbiddenToolchainPartial (env : Environment) (c : Name)
+    (privTcPartials : Std.HashSet Name := {}) : Bool :=
   let dm := definingModule env c
   if dm.isAnonymous then
     let r := c.getRoot
-    (r == `Lean || r == `Lake) && !isMetaNamespaceConst env c
+    if r == `Lean || r == `Lake then true
+    else if !privTcPartials.isEmpty && hasNamePrefix privTcPartials.contains c then true
+    else match owningKernelConst? env c with
+      | some owner => isToolchainModule (definingModule env owner) && isForbiddenTcPartialCore env owner
+      | none => false
   else
-    isToolchainModule dm && !withPriv isAllowedToolchainPartialBase c &&
+    isToolchainModule dm &&
     match env.find? c with
-    | some (.opaqueInfo _) => !Lean.isExtern env c && env.contains (Name.str c "_unsafe_rec")
-    | some (.defnInfo dv) => dv.safety == .partial && !isTotalCompilerAux env c
-    | some (.axiomInfo _) =>
-        !Lean.isExtern env c &&
-        match Lean.getOriginalConstKind? env c with
-        | some .opaque => env.contains (Name.str c "_unsafe_rec")
-        | _ => match c with
-            | .str root "_unsafe_rec" => Lean.getOriginalConstKind? env root == some .opaque
-            | _ => false
-    | _ => false
+    | some _ => isForbiddenTcPartialCore env c
+    | none =>
+        (!privTcPartials.isEmpty && hasNamePrefix privTcPartials.contains c) ||
+        match owningKernelConst? env c with
+        | some owner => isToolchainModule (definingModule env owner) && isForbiddenTcPartialCore env owner
+        | none => false
 private def forbiddenCustomClass (c : Name) : Bool := c == `Std.Iterator || c == `Std.IteratorLoop || c == `Std.Stream || c == `Std.PRange.UpwardEnumerable
 private def metaAliasAllowlist : Std.HashSet Name := mkNameSet "
   Lean.MacroM Lean.Macro Lean.CoreM Lean.Meta.MetaM Lean.Elab.Command.CommandElabM Lean.Elab.Command.CommandElab
@@ -278,8 +341,6 @@ private def collectCSimpData (env : Environment) : Option (Name × Name) × Std.
   (Lean.Compiler.CSimp.ext.getState env).map.toList.foldl (init := acc) fun a (_, e) => step (definingModule env e.thmName) e a
 private def verifyCSimpClean (env : Environment) : Except String (Std.HashMap Name (Array Name)) :=
   let (bad?, repls) := collectCSimpData env; bad?.elim (.ok repls) fun (modName, declName) => .error (csimpErr declName modName)
-private def owningKernelConst? (env : Environment) : Name → Option Name
-  | .anonymous => none | n => if env.contains n then some n else match n with | .str p _ | .num p _ => owningKernelConst? env p | .anonymous => none
 
 @[inline] private def hasOwnerMarker (env : Environment) (owner marker : Name) : Bool := !owner.isAnonymous && env.contains (owner ++ marker)
 
@@ -1891,7 +1952,8 @@ private def irCallSite (irName modName : Name) (transitive : Bool) : String :=
   s!"{if transitive then "transitively called in IR" else "called"} by `{irName}` in `{modName}`"
 
 private def checkIrCallee (env : Environment) (checkNonFw checkTcPartials : Bool)
-    (irName modName : Name) (transitive : Bool) (c : Name) (cleanPartials : Std.HashSet Name := {}) : Except String Unit := do
+    (irName modName : Name) (transitive : Bool) (c : Name) (cleanPartials : Std.HashSet Name := {})
+    (checkedPrivTcMods : Std.HashSet Name := {}) (privTcPartials : Std.HashSet Name := {}) : Except String Unit := do
   if isRuntimeLoopConst c then
     throw s!"kernel gate: unbounded `while`/`repeat`/`partial_fixpoint` loop (`{c}`) is {irCallSite irName modName transitive}"
   if checkNonFw && isMutableRefConst c then
@@ -1902,8 +1964,11 @@ private def checkIrCallee (env : Environment) (checkNonFw checkTcPartials : Bool
       throw s!"rls gate: forbidden server/DB/auth primitive (`{c}`) is {irCallSite irName modName transitive} outside framework modules"
   if checkTcPartials then
     let owner := (owningKernelConst? env c).getD c
-    if !cleanPartials.contains owner && isForbiddenToolchainPartial env owner then
-      throw s!"kernel gate: non-total toolchain `partial` declaration `{owner}` (via `{c}`) is {irCallSite irName modName transitive}"
+    if !cleanPartials.contains owner then
+      if let some pm := missingPrivateTcMod? env checkedPrivTcMods owner then
+        throw s!"{needTcPrivPrefix}{pm}"
+      if isForbiddenToolchainPartial env owner privTcPartials then
+        throw s!"kernel gate: non-total toolchain `partial` declaration `{owner}` (via `{c}`) is {irCallSite irName modName transitive}"
 
 private def scanDefnBadSteps (isNonFw : Bool) : Nat → Expr → UInt8 → Nat × UInt8 × Bool
   | 0, _, acc => (0, acc, false)
@@ -1946,7 +2011,8 @@ private def isCompilerCtorIdxImpl (env : Environment) (n : Name) : Bool :=
       | _, _, _ => false
   | _ => false
 
-private def verifyUserDecl (env : Environment) (modName n : Name) (ci? : Option ConstantInfo) (checkIr : Bool := true) : Except String Unit := do
+private def verifyUserDecl (env : Environment) (modName n : Name) (ci? : Option ConstantInfo) (checkIr : Bool := true)
+    (checkedPrivTcMods : Std.HashSet Name := {}) (privTcPartials : Std.HashSet Name := {}) : Except String Unit := do
   let ownerMod := if !modName.isAnonymous then modName else definingModule env ((owningKernelConst? env n).getD n)
   let isNonFw := !isFrameworkModule ownerMod
   let gate (msg : String) := s!"kernel gate: {msg}"
@@ -1985,7 +2051,7 @@ private def verifyUserDecl (env : Environment) (modName n : Name) (ci? : Option 
     let checkTcPartials := isNonFw && !ci?.any (hasMetaReturnType env ·.type)
     for irName in #[n, Name.str n "_redArg"] do
       if let some (.fdecl (body := b) ..) := Lean.IR.findEnvDecl env irName then
-        for c in callees b #[] do checkIrCallee env isNonFw checkTcPartials n modName false c
+        for c in callees b #[] do checkIrCallee env isNonFw checkTcPartials n modName false c {} checkedPrivTcMods privTcPartials
   if Lean.isExtern env n && !isAllowedExternMod modName && !isAllowedPureServerExtern modName n then
     throw (gate s!"unverified `@[extern]` `{n}` in `{modName}` is forbidden outside `Qed.Dom` and `Qed.Server.Prim`")
 
@@ -2056,11 +2122,15 @@ def verifyNoServerLeakInClient (env : Environment) (reachable : Array Name) : Ex
   for n in reachable do if let some err := clientLeakReason? env n then throw err
 
 structure VerifyHints where
-  cleanAxiomMods : Array Bool := #[]
-  verifiedFwMods : Array Bool := #[]
+  cleanAxiomMods    : Array Bool := #[]
+  verifiedFwMods    : Array Bool := #[]
+  checkedPrivTcMods : Std.HashSet Name := {}
+  privTcPartials    : Std.HashSet Name := {}
 
 private inductive DfsMode where
-  | partials (declName : Name) | mutRefs (declName : Name) | axioms (declName : Name) (cleanMods : Array Bool)
+  | partials (declName : Name) (checkedPrivTcMods privTcPartials : Std.HashSet Name)
+  | mutRefs (declName : Name)
+  | axioms (declName : Name) (cleanMods : Array Bool) (allowUnloadedLean : Bool := false)
   | kernel (csimpRepls : Std.HashMap Name (Array Name)) (checkLeak : Bool)
 
 private def envDfsAux (mode : DfsMode) (env : Environment) :
@@ -2072,13 +2142,13 @@ private def envDfsAux (mode : DfsMode) (env : Environment) :
         match fuel with
         | 0 =>
             let pfx := match mode with
-              | .partials d => s!"kernel gate: toolchain totality check for `{d}`" | .mutRefs d => s!"kernel gate: mutable-reference check for `{d}`"
-              | .axioms d _ => s!"kernel gate: axiom check for `{d}`" | .kernel _ lk => if lk then "client bundle leak gate: kernel expression check" else "kernel gate: reachability closure"
+              | .partials d _ _ => s!"kernel gate: toolchain totality check for `{d}`" | .mutRefs d => s!"kernel gate: mutable-reference check for `{d}`"
+              | .axioms d _ _ => s!"kernel gate: axiom check for `{d}`" | .kernel _ lk => if lk then "client bundle leak gate: kernel expression check" else "kernel gate: reachability closure"
             .error s!"{pfx} exceeded fuel limit while inspecting `{n}`"
         | fuel + 1 =>
             if firstCi?.isNone && visited.contains n then envDfsAux mode env fuel visited stack none strLits
             else match mode with
-              | .axioms d cleanMods =>
+              | .axioms d cleanMods allowLean =>
                   let skipMod := firstCi?.isNone && !cleanMods.isEmpty && match env.getModuleIdxFor? n with
                     | some idx => cleanMods.getD idx.toNat false | none => false
                   let visited := visited.insert n
@@ -2092,9 +2162,18 @@ private def envDfsAux (mode : DfsMode) (env : Environment) :
                         | some bad => .error s!"kernel gate: `{d}` depends on disallowed axiom `{bad}` (only {allowedKernelAxioms} are permitted)"
                       else .error s!"kernel gate: `{d}` depends on disallowed axiom `{ax.name}` (only {allowedKernelAxioms} are permitted)"
                   | some ci => envDfsAux mode env fuel visited (pushConstDeps ci visited stack) none strLits
-                  | none => envDfsAux mode env fuel visited stack none strLits
-              | .partials d =>
-                  if isForbiddenToolchainPartial env n then .error s!"kernel gate: `{d}` depends on non-total toolchain `partial` declaration `{n}`"
+                  | none =>
+                      let r := n.getRoot
+                      if r == `Lean || r == `Lake then
+                        let forbiddenLean := n == `Lean.ofReduceBool || n == `Lean.trustCompiler
+                        if !forbiddenLean && r == `Lean && allowLean then envDfsAux mode env fuel visited stack none strLits
+                        else .error s!"kernel gate: `{d}` depends on unloaded toolchain constant `{n}` (from `{r}.*`)"
+                      else envDfsAux mode env fuel visited stack none strLits
+              | .partials d checkedPriv privPartials =>
+                  if let some pm := missingPrivateTcMod? env checkedPriv n then
+                    .error s!"{needTcPrivPrefix}{pm}"
+                  else if isForbiddenToolchainPartial env n privPartials then
+                    .error s!"kernel gate: `{d}` depends on non-total toolchain `partial` declaration `{n}`"
                   else
                     let ci? := firstCi?.orElse fun _ => env.find? n
                     let visited := visited.insert n
@@ -2163,32 +2242,36 @@ def verifyNoServerLeakInClientExprs (env : Environment) (roots : List Name) (irR
   discard <| walkKernelClosure env csimpRepls true extraSeeds exprVis exprStrLits
 
 private structure VerifyCache where
-  axioms         : Std.HashSet Name
-  partials       : Std.HashSet Name
-  mutRefs        : Std.HashSet Name
-  irNodes        : Std.HashSet Name := {}
-  cleanAxiomMods : Array Bool := #[]
+  axioms            : Std.HashSet Name
+  partials          : Std.HashSet Name
+  mutRefs           : Std.HashSet Name
+  irNodes           : Std.HashSet Name := {}
+  cleanAxiomMods    : Array Bool := #[]
+  checkedPrivTcMods : Std.HashSet Name := {}
+  privTcPartials    : Std.HashSet Name := {}
 
 @[noinline] private def checkDeclCache (env : Environment) (n : Name) (ci? : Option ConstantInfo)
-    (doAx doPart doRef : Bool) (c : VerifyCache) : Except String VerifyCache := do
-  let { axioms, partials, mutRefs, irNodes, cleanAxiomMods } := c
-  let axioms ← if doAx then dfsClean (.axioms n cleanAxiomMods) env n axioms ci? else pure axioms
-  let partials ← if doPart then dfsClean (.partials n) env n partials ci? else pure partials
+    (doAx doPart doRef : Bool) (c : VerifyCache) (allowUnloadedLean : Bool := false) : Except String VerifyCache := do
+  let { axioms, partials, mutRefs, irNodes, cleanAxiomMods, checkedPrivTcMods, privTcPartials } := c
+  let axioms ← if doAx then dfsClean (.axioms n cleanAxiomMods allowUnloadedLean) env n axioms ci? else pure axioms
+  let partials ← if doPart then dfsClean (.partials n checkedPrivTcMods privTcPartials) env n partials ci? else pure partials
   let mutRefs ← if doRef then dfsClean (.mutRefs n) env n mutRefs ci? else pure mutRefs
-  return { axioms, partials, mutRefs, irNodes, cleanAxiomMods }
+  return { axioms, partials, mutRefs, irNodes, cleanAxiomMods, checkedPrivTcMods, privTcPartials }
 
-@[noinline] private def verifyReachableEntry (env : Environment) (envVerifiedAll : Bool) (cleanAxiomMods : Array Bool)
+@[noinline] private def verifyReachableEntry (env : Environment) (envVerifiedAll : Bool) (hints : VerifyHints)
     (st : Std.HashSet Name × Std.HashSet Name × Array Name) (n : Name) :
     Except String (Std.HashSet Name × Std.HashSet Name × Array Name) := do
   if isRuntimeLoopConst n then throw s!"kernel gate: unbounded `while`/`repeat`/`partial_fixpoint` loop (`{n}`) is reachable at runtime"
   let (clean, tcOk, seeds) := st
   let modName := definingModule env n; let isTc := isToolchainModule modName; let ci? := if isTc then none else env.find? n
   let fwMeta := !isTc && isFrameworkModule modName && ci?.any (isCompileTimeMetaDecl env n ·)
-  let clean ← if !envVerifiedAll || isTc || fwMeta then dfsClean (.axioms n cleanAxiomMods) env n clean ci? else pure clean
-  if !isTc && (!envVerifiedAll || fwMeta) then verifyUserDecl env modName n ci?
+  let clean ← if !envVerifiedAll || isTc || fwMeta then dfsClean (.axioms n hints.cleanAxiomMods) env n clean ci? else pure clean
+  if !isTc && (!envVerifiedAll || fwMeta) then verifyUserDecl env modName n ci? true hints.checkedPrivTcMods hints.privTcPartials
   let owner := (owningKernelConst? env n).getD n
   let tcOk ← if tcOk.contains owner then pure tcOk
-    else if isForbiddenToolchainPartial env owner then
+    else if let some pm := missingPrivateTcMod? env hints.checkedPrivTcMods owner then
+      throw s!"{needTcPrivPrefix}{pm}"
+    else if isForbiddenToolchainPartial env owner hints.privTcPartials then
       throw s!"kernel gate: non-total toolchain `partial` declaration `{owner}` (via `{n}`) is reachable at runtime"
     else pure (tcOk.insert owner)
   return (clean, tcOk, if !isToolchainModule (definingModule env owner) && env.contains owner then seeds.push owner else seeds)
@@ -2199,24 +2282,24 @@ private structure VerifyCache where
   if envVerifiedAll then
     if isFw then
       let isMeta := ci?.any (isCompileTimeMetaDecl env k ·)
-      if isMeta then verifyUserDecl env modName k ci?
+      if isMeta then verifyUserDecl env modName k ci? true c.checkedPrivTcMods c.privTcPartials
       checkDeclCache env k ci? isMeta (!isMeta) false c
     else if ci?.any (hasMetaReturnType env ·.type) then
       checkDeclCache env k ci? false true true c
     else return c
   else
-    verifyUserDecl env modName k ci?
+    verifyUserDecl env modName k ci? true c.checkedPrivTcMods c.privTcPartials
     checkDeclCache env k ci? true (!(isFw && ci?.any (isCompileTimeMetaDecl env k ·))) (!isFw) c
 
 def verifyReachableWithCSimp (env : Environment) (reachable : Array Name) (roots : List Name := [])
     (envVerifiedAll : Bool := false) (hints : VerifyHints := {}) : Except String (Std.HashMap Name (Array Name)) := do
   let csimpRepls ← if envVerifiedAll then pure (collectCSimpData env).2 else verifyCSimpClean env
-  let cleanMods := hints.cleanAxiomMods
-  let (clean, _, kernelSeeds) ← reachable.foldlM (verifyReachableEntry env envVerifiedAll cleanMods)
+  let (clean, _, kernelSeeds) ← reachable.foldlM (verifyReachableEntry env envVerifiedAll hints)
     (Std.HashSet.emptyWithCapacity (if envVerifiedAll then 64 else 1024), Std.HashSet.emptyWithCapacity 512, roots.toArray)
   let (kernelClosure, _) ← walkKernelClosure env csimpRepls false kernelSeeds (Std.HashSet.emptyWithCapacity 4096)
   discard <| kernelClosure.foldM (verifyReachableKernelEntry env envVerifiedAll)
-    { axioms := clean, partials := Std.HashSet.emptyWithCapacity 4096, mutRefs := Std.HashSet.emptyWithCapacity (if envVerifiedAll then 64 else 4096), cleanAxiomMods := cleanMods }
+    { axioms := clean, partials := Std.HashSet.emptyWithCapacity 4096, mutRefs := Std.HashSet.emptyWithCapacity (if envVerifiedAll then 64 else 4096),
+      cleanAxiomMods := hints.cleanAxiomMods, checkedPrivTcMods := hints.checkedPrivTcMods, privTcPartials := hints.privTcPartials }
   return csimpRepls
 
 def verifyReachable (env : Environment) (reachable : Array Name) (roots : List Name := []) : Except String Unit :=
@@ -2252,9 +2335,9 @@ private def checkTransitiveIr (env : Environment) (modIrMap : Std.HashMap Name L
             let c := irStack.back!; let irStack := irStack.pop
             if cache.irNodes.contains c then checkTransitiveIr env modIrMap irName modName fuel irStack cache
             else
-              let { axioms, partials, mutRefs, irNodes, cleanAxiomMods } := cache
-              let mut cache : VerifyCache := { axioms, partials, mutRefs, irNodes := irNodes.insert c, cleanAxiomMods }
-              checkIrCallee env true true irName modName true c cache.partials
+              let { axioms, partials, mutRefs, irNodes, cleanAxiomMods, checkedPrivTcMods, privTcPartials } := cache
+              let mut cache : VerifyCache := { axioms, partials, mutRefs, irNodes := irNodes.insert c, cleanAxiomMods, checkedPrivTcMods, privTcPartials }
+              checkIrCallee env true true irName modName true c cache.partials checkedPrivTcMods privTcPartials
               let cOwner := (owningKernelConst? env c).getD c; let cTarget := resolveIrTarget env c
               cache ← checkNonFwPartRefs env cOwner cache
               if cTarget != cOwner then cache ← checkNonFwPartRefs env cTarget cache
@@ -2271,12 +2354,18 @@ private def checkTransitiveIr (env : Environment) (modIrMap : Std.HashMap Name L
   if isNonFw && csimpThms.contains n then throw (csimpErr n modName)
   match ci with
   | .axiomInfo _ => throw s!"kernel gate: custom `axiom {n}` declared in `{modName}` is forbidden"
-  | .thmInfo _   => checkDeclCache env n (some ci) true false false c
+  | .thmInfo _   =>
+      let isRealizedLeanMetaEq :=
+        (Lean.declRangeExt.find? env n).isNone &&
+        (match n with | .str base s => (s.startsWith "eq_" || s == "eq_def") && !env.contains base | _ => false) &&
+        exprHasConst (isMetaNamespaceConst env) ci.type
+      checkDeclCache env n (some ci) true false false c (allowUnloadedLean := !isNonFw || isRealizedLeanMetaEq)
   | _ =>
       if !isNonFw && isCompileTimeMetaDecl env n ci then return c
       verifyUserDecl env modName n (some ci) (checkIr := false)
-      let chk := isNonFw && !hasMetaReturnType env ci.type
-      checkDeclCache env n (some ci) true chk chk c
+      let isUserMeta := isNonFw && hasMetaReturnType env ci.type
+      let chk := isNonFw && !isUserMeta
+      checkDeclCache env n (some ci) true chk chk c (allowUnloadedLean := !isNonFw || isUserMeta)
 
 @[noinline] private def verifyIrDeclEntry (env : Environment) (modIrMap : Std.HashMap Name Lean.IR.FnBody)
     (modName : Name) (isNonFw : Bool) (c : VerifyCache) (d : Lean.IR.Decl) : Except String VerifyCache := do
@@ -2290,10 +2379,10 @@ private def checkTransitiveIr (env : Environment) (modIrMap : Std.HashMap Name L
     return c
   let owner := resolveIrTarget env irName; let ownerCi? := env.find? owner
   let checkTcPartials := !ownerCi?.any (hasMetaReturnType env ·.type)
-  for callee in irCallees do checkIrCallee env true checkTcPartials irName modName false callee c.partials
+  for callee in irCallees do checkIrCallee env true checkTcPartials irName modName false callee c.partials c.checkedPrivTcMods c.privTcPartials
   if checkTcPartials && !c.irNodes.contains irName then
-    let { axioms, partials, mutRefs, irNodes, cleanAxiomMods } := c
-    checkTransitiveIr env modIrMap irName modName 200000 irCallees { axioms, partials, mutRefs, irNodes := irNodes.insert irName, cleanAxiomMods }
+    let { axioms, partials, mutRefs, irNodes, cleanAxiomMods, checkedPrivTcMods, privTcPartials } := c
+    checkTransitiveIr env modIrMap irName modName 200000 irCallees { axioms, partials, mutRefs, irNodes := irNodes.insert irName, cleanAxiomMods, checkedPrivTcMods, privTcPartials }
   else return c
 
 private structure VerifySlice where
@@ -2309,9 +2398,11 @@ private def verifyRangeAux {α : Type} (arr : Array α) (stop : Nat) (f : Verify
   | 0, _, c => .ok c
   | fuel + 1, i, c => if h : i < arr.size then if i < stop then do verifyRangeAux arr stop f fuel (i + 1) (← f c arr[i]) else .ok c else .ok c
 
-private def verifySlices (env : Environment) (slices : Array VerifySlice) (initCap : Nat) (cleanAxiomMods : Array Bool) : Except String Nat := do
+private def verifySlices (env : Environment) (slices : Array VerifySlice) (initCap : Nat) (hints : VerifyHints) : Except String Nat := do
   let mk (_ : Unit) := Std.HashSet.emptyWithCapacity initCap
-  let c0 : VerifyCache := { axioms := mk (), partials := mk (), mutRefs := mk (), irNodes := mk (), cleanAxiomMods }
+  let c0 : VerifyCache := {
+    axioms := mk (), partials := mk (), mutRefs := mk (), irNodes := mk (),
+    cleanAxiomMods := hints.cleanAxiomMods, checkedPrivTcMods := hints.checkedPrivTcMods, privTcPartials := hints.privTcPartials }
   let (modNames, modData) := (env.header.moduleNames, env.header.moduleData)
   let csimpThms := (Lean.Compiler.CSimp.ext.getState env).thmNames
   let (_, checkedCount) ← slices.foldlM (init := (c0, 0)) fun (c, cnt) sl => do
@@ -2433,7 +2524,6 @@ def computeCleanAxiomMods (env : Environment) (initClean : Array Bool) (verified
 def verifyProjectEnv (env : Environment) (skipFramework : Bool := false) (hints : VerifyHints := {}) : Except String Nat := do
   discard <| verifyCSimpClean env
   let fwOk := sanitizeVerifiedFwMods env hints.verifiedFwMods
-  let cleanMods := hints.cleanAxiomMods
   let (modNames, modData) := (env.header.moduleNames, env.header.moduleData)
   let (slices, totalWeight, cachedCnt) := (min modNames.size modData.size).fold (init := (#[], 0, 0)) fun i _ (sls, wTot, cCnt) =>
     let m := modNames[i]!
@@ -2458,16 +2548,16 @@ def verifyProjectEnv (env : Environment) (skipFramework : Bool := false) (hints 
           (sls', wTot', cCnt)
   if slices.isEmpty then return cachedCnt
   if totalWeight < 3500 || slices.size < 4 then
-    return cachedCnt + (← verifySlices env (slices.map Prod.fst) (max 2048 (totalWeight * 2)) cleanMods)
+    return cachedCnt + (← verifySlices env (slices.map Prod.fst) (max 2048 (totalWeight * 2)) hints)
   let nWorkers := min 4 slices.size
   let (buckets, _) := (slices.qsort (·.2 > ·.2)).foldl (init := (Array.replicate nWorkers #[], Array.replicate nWorkers 0))
     fun (bs, ls) (sl, w) =>
       let bestW := nWorkers.fold (init := 0) fun wi _ best => if ls[wi]! < ls[best]! then wi else best
       (bs.set! bestW (bs[bestW]!.push sl), ls.set! bestW (ls[bestW]! + w))
-  let tasks := buckets.map fun b => Task.spawn fun _ => verifySlices env b 2048 cleanMods
+  let tasks := buckets.map fun b => Task.spawn fun _ => verifySlices env b 2048 hints
   tasks.foldlM (init := cachedCnt) fun acc t => return acc + (← t.get)
 
-def verifyDeclsInModule (env : Environment) (modName : Name) (declNames : List Name) :
+def verifyDeclsInModule (env : Environment) (modName : Name) (declNames : List Name) (hints : VerifyHints := {}) :
     Except String (List (Name × Except String Unit)) := do
   let some modIdx := env.header.moduleNames.idxOf? modName
     | throw s!"module `{modName}` not loaded in environment"
@@ -2478,7 +2568,9 @@ def verifyDeclsInModule (env : Environment) (modName : Name) (declNames : List N
     match d with | .fdecl (f := irName) (body := b) .. => m.insert irName b | _ => m
   return declNames.map fun declName => (declName, do
     let some ci := env.find? declName | throw s!"declaration `{declName}` not found in `{modName}`"
-    let c0 : VerifyCache := { axioms := {}, partials := {}, mutRefs := {}, irNodes := {} }
+    let c0 : VerifyCache := {
+      axioms := {}, partials := {}, mutRefs := {}, irNodes := {},
+      checkedPrivTcMods := hints.checkedPrivTcMods, privTcPartials := hints.privTcPartials }
     let c1 ← verifyConstEntry env modName isNonFw csimpThms c0 ci
     discard <| irEntries.foldlM (init := c1) fun c d =>
       match d with

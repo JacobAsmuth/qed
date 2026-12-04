@@ -5,20 +5,6 @@ import Qed.Invariant.View
 namespace Qed
 open Lean Elab Tactic Qed.Verify.Core
 
-theorem Html.liftA11yWithKey {α β msg : Type} {P : ∀ {m : Type}, Html m → Bool} {PL : ∀ {m : Type}, List (Html m) → Bool}
-    (hML : ∀ {γ m : Type} (g : γ → Html m) (l : List γ), PL (l.map g) = true ↔ ∀ x ∈ l, P (g x) = true)
-    (hCan : ∀ {m : Type} (h : Html m), P h.canonical = P h) (hMap : ∀ {γ δ : Type} (f : γ → δ) (h : Html γ), P (h.map f) = P h)
-    {k : α → String} {f : α → β → msg} {v : α → Html β} {l : List α} (hc : ∀ c : α, P (v c) = true) :
-    PL (l.map fun c => withKey (k c) ((v c).map (f c))) = true :=
-  (hML _ _).2 fun c _ => by rw [← hCan, Html.canonical_withKey, hCan, hMap]; exact hc c
-
-theorem Html.liftA11yPlain {α β msg : Type} {P : ∀ {m : Type}, Html m → Bool} {PL : ∀ {m : Type}, List (Html m) → Bool}
-    (hML : ∀ {γ m : Type} (g : γ → Html m) (l : List γ), PL (l.map g) = true ↔ ∀ x ∈ l, P (g x) = true)
-    (hMap : ∀ {γ δ : Type} (f : γ → δ) (h : Html γ), P (h.map f) = P h)
-    {f : α → β → msg} {v : α → Html β} {l : List α} (hc : ∀ c : α, P (v c) = true) :
-    PL (l.map fun c => (v c).map (f c)) = true :=
-  (hML _ _).2 fun c _ => (hMap (f c) (v c)).trans (hc c)
-
 def extractViewInvPred (childStyled : Ident) : Term.TermElabM Term := do
   Meta.forallTelescope (← getConstInfo (← realizeGlobalConstNoOverload childStyled)).type fun _ body => do
     let some lhs := body.eq?.map (·.2.1) | throwErrorAt childStyled "`{childStyled}` doesn't look like a `… holds_in …` invariant, so its predicate can't be inferred, write it explicitly (`<pred> for_each … using {childStyled}`)."

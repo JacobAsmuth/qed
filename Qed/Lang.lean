@@ -1274,9 +1274,31 @@ private def builtinQualCall? : Name → Option (Name × Nat)
   return cmd
 
 @[noinline] def markCmdPrivate (cmd : TSyntax `command) : Elab.Command.CommandElabM (TSyntax `command) := Lang.runPQ (markCmdPrivatePure cmd)
-@[noinline] def elabCmdWithVis (isPrivate : Bool) (cmd : TSyntax `command) : Elab.Command.CommandElabM Unit := do
-  let c ← if isPrivate then markCmdPrivate cmd else pure cmd
-  Elab.Command.elabCommand c
+@[noinline] def checkModuleQedImport (ref : Syntax) : Elab.Command.CommandElabM Unit := do
+  let env ← getEnv
+  if !env.header.isModule then return
+  if env.contains `Qed.Html && !(env.setExporting true).contains `Qed.Html then
+    throwErrorAt ref "in a `module` file, Qed declarations are exported publicly and require `public import Qed` instead of private `import Qed`"
+@[noinline] def withQedPublicScope {α : Type} (isPrivate : Bool := false) (ref : Syntax := Syntax.missing)
+    (k : Elab.Command.CommandElabM α) : Elab.Command.CommandElabM α := do
+  let env ← getEnv
+  if !env.header.isModule || isPrivate then return ← k
+  checkModuleQedImport ref
+  let openCmd ← Lang.runPQ `(command| @[expose] public section)
+  let closeCmd ← Lang.runPQ `(command| end)
+  Elab.Command.elabCommand openCmd
+  try k finally Elab.Command.elabCommand closeCmd
+@[noinline] def elabQedPublicCmds (cmds : Array (TSyntax `command)) (isPrivate : Bool := false) : Elab.Command.CommandElabM Unit := do
+  if cmds.isEmpty then return
+  withQedPublicScope isPrivate cmds[0]!.raw do
+    Lang.foldlCmd cmds () fun _ c => do
+      let c' ← if isPrivate then markCmdPrivate c else pure c
+      Elab.Command.elabCommand c'
+@[noinline, nospecialize] def withQedExporting {m : Type → Type} [Monad m] [MonadEnv m] [MonadFinally m] [MonadOptions m]
+    (isPrivate : Bool := false) (k : m α) : m α :=
+  Lean.withExporting (isExporting := !isPrivate) k
+@[noinline] def elabCmdWithVis (isPrivate : Bool) (cmd : TSyntax `command) : Elab.Command.CommandElabM Unit :=
+  elabQedPublicCmds #[cmd] isPrivate
 def extractOptDoc (optDoc : Syntax) : Option (TSyntax ``Lean.Parser.Command.docComment) :=
   if optDoc.getNumArgs == 1 then some ⟨optDoc.getArg 0⟩ else none
 

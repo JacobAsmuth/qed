@@ -1,4 +1,4 @@
-import Std.Data.HashSet
+import Std.Data.HashSet.Basic
 import Cli.Common
 import Qed.Router.Basic
 import Qed.Cloud.Protocol

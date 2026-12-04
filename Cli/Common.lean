@@ -1,4 +1,4 @@
-import Std.Data.HashMap
+import Std.Data.HashMap.Basic
 import Qed.Json.Basic
 open System (FilePath)
 

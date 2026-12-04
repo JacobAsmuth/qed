@@ -1,6 +1,6 @@
 import Cli.Common
-import Std.Data.HashMap
-import Std.Data.HashSet
+import Std.Data.HashMap.Basic
+import Std.Data.HashSet.Basic
 
 open System (FilePath)
 
@@ -579,6 +579,7 @@ private partial def reachesGraph (adj : Std.HashMap String (Array String)) (targ
     match pathToModule qh f with | some mod => return m.insert mod (parseLeanImports (← IO.FS.readFile f)) | none => return m
   let reaches (start target : String) : Bool := reachesGraph adj target [start] {}
   let pureExact := #["Qed.Html", "Qed.Notation", "Qed.Router.Basic", "Qed.Diff", "Qed.Render", "Qed.View.Core", "Qed.Ssr", "Qed.Style.Contrast", "Qed.Auth.Core", "Qed.Resource", "Qed.Socket", "Qed.Driver",
+    "Qed.Invariant.Predicates", "Qed.Invariant.Reachability", "Qed.Verify.Lemmas", "Qed.Runtime.ValidLemmas",
     "Qed.Schema.Codec", "Qed.Runtime.AppCore", "Qed.Runtime.LocalCore", "Qed.Runtime.Cmd", "Qed.Server.Core", "Qed.Server.ExternalCore", "Qed.Server.Eval", "Qed.Server.Http", "Qed.Server.Net",
     "Qed.Server.Prim", "Qed.Server.Native", "Qed.Server.Db.Core", "Qed.Server.Db.Runtime", "Qed.Server.Db.PgWire",
     "Qed.Server.Db.Migrate", "Qed.Server.Db.MigrateExec",

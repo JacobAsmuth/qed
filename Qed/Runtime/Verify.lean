@@ -1,6 +1,93 @@
 import Qed.Runtime.ValidLemmas
 import Qed.Verify.Core
 
+namespace Qed.ValidLemmas
+open Lean
+
+private def camelValidName (pfx s : String) : String :=
+  match s.splitOn "-" with
+  | [] => pfx | h :: t => pfx ++ h ++ String.join (t.map fun p => match p.toList with | [] => "" | c :: cs => String.ofList (c.toUpper :: cs))
+private def validThmName (pfx s : String) : Name := .str (.str (.str .anonymous "Qed") "ValidLemmas") (camelValidName pfx s)
+private def modeStepInfo : String → TagMode × TagMode × Bool
+  | "li" => (.ulOl, .normal, true) | "thead" | "tbody" => (.table, .tableSection, true)
+  | "tr" => (.tableSection, .tableRow, true) | "option" => (.select, .option, false) | _ => (.tableRow, .normal, true)
+def tagModeTable : Array (Name × TagMode) := #[
+  (``TagMode.normal, .normal), (``TagMode.ulOl, .ulOl), (``TagMode.dl, .dl), (``TagMode.table, .table),
+  (``TagMode.colgroup, .colgroup), (``TagMode.tableSection, .tableSection), (``TagMode.tableRow, .tableRow),
+  (``TagMode.select, .select), (``TagMode.optgroup, .optgroup), (``TagMode.option, .option),
+  (``TagMode.rawStyle, .rawStyle), (``TagMode.textarea, .textarea), (``TagMode.svg, .svg)]
+def tagModeConst (m : TagMode) : Name := (tagModeTable.find? (·.2 == m)).map Prod.fst |>.getD ``TagMode.normal
+
+private def snuRaw : String := "data-role data-qed-link data-invalid value placeholder name alt title style type class id for role aria-label aria-labelledby aria-invalid aria-live aria-busy aria-checked aria-hidden aria-describedby aria-modal aria-selected aria-expanded aria-current aria-haspopup aria-controls rows cols min max step tabindex target rel accept autocomplete"
+private def saRaw : String := "click input change keydown keyup escape submit blur focus dblclick mousedown mouseup disabled required checked readonly selected multiple hidden"
+private def blockRaw : String := "div section article aside header footer main nav blockquote pre fieldset figure figcaption hr"
+private def headingRaw : String := "p h1 h2 h3 h4 h5 h6"
+private def modeBlockRaw : String := "ul ol table"
+private def inlineRaw : String := "span strong em code small b i u s mark time kbd img br legend"
+private def interRaw : String := "button a summary"
+private def inputRaw : String := "input label"
+private def modeInterRaw : String := "textarea select"
+private def modeStepRaw : String := "li thead tbody tr td th option"
+private def nvRaw : String := "div span p a button form label ul ol li h1 h2 h3 h4 h5 h6 section article aside header footer main nav blockquote pre code strong em small b i u s mark time kbd table thead tbody tr td th select option textarea fieldset legend figure figcaption summary"
+
+private def mkNameMap (pfx raw : String) : Std.HashMap String Name :=
+  (raw.splitOn " ").foldl (fun m s => m.insert s (validThmName pfx s)) {}
+
+def safeNonUrlAttrMap : Std.HashMap String Name := mkNameMap "snu_" snuRaw
+def safeAttrMap : Std.HashMap String Name := mkNameMap "sa_" saRaw
+private def stepBlockMap : Std.HashMap String Name := mkNameMap "step_" (blockRaw ++ " " ++ headingRaw ++ " " ++ modeBlockRaw)
+def stepInlineMap : Std.HashMap String Name := mkNameMap "step_" inlineRaw
+private def stepNonInterMap : Std.HashMap String Name := mkNameMap "step_" (interRaw ++ " " ++ inputRaw ++ " " ++ modeInterRaw)
+private def stepModeMap : Std.HashMap (Nat × String) Name := (modeStepRaw.splitOn " ").foldl (fun m s => m.insert ((modeStepInfo s).1.ctorIdx, s) (validThmName "step_" s)) {}
+def nonVoidTagMap : Std.HashMap String Name := mkNameMap "nv_" nvRaw
+
+def strLitVal? (e : Expr) : Option String := match e.consumeMData with | .lit (.strVal s) => some s | _ => none
+
+def proveStepHtmlCtx (ctxV : HtmlCtx) (tagS : String) (childCtxE : Expr) : Expr :=
+  let (bP, bI, bF) := (toExpr ctxV.inP, toExpr ctxV.interactive, toExpr ctxV.inForm)
+  let rflStep := mkApp2 (mkConst ``Eq.refl [Level.one]) (mkApp (mkConst ``Option [Level.zero]) (mkConst ``HtmlCtx))
+    (mkApp2 (mkConst ``Option.some [Level.zero]) (mkConst ``HtmlCtx) childCtxE)
+  match ctxV.mode with
+  | .normal =>
+      if let some lm := if !ctxV.inP then stepBlockMap[tagS]? else none then mkApp2 (mkConst lm) bI bF
+      else if !ctxV.inP && !ctxV.interactive && !ctxV.inForm && tagS == "form" then mkConst ``step_form
+      else if let some lm := if !ctxV.interactive then stepNonInterMap[tagS]? else none then mkApp2 (mkConst lm) bP bF
+      else if let some lm := stepInlineMap[tagS]? then mkApp3 (mkConst lm) bP bI bF
+      else rflStep
+  | m => (stepModeMap[(m.ctorIdx, tagS)]?.map fun lm => mkApp3 (mkConst lm) bP bI bF).getD rflStep
+
+def qedAttrWrapperMap : Std.HashMap Name (Name × String × Name) :=
+  let add (comb : Name) (tbl : Std.HashMap String Name) (ps : Array (Name × String)) (m : Std.HashMap Name (Name × String × Name)) :=
+    ps.foldl (fun m (fn, key) => match tbl[key]? with | some lm => m.insert fn (comb, key, lm) | none => m) m
+  {} |> add ``attr_nonUrl safeNonUrlAttrMap #[(``Qed.role, "data-role"), (``Qed.placeholder, "placeholder"), (``Qed.name, "name"),
+          (``Qed.alt, "alt"), (``Qed.title, "title"), (``Qed.style, "style"), (``Qed.type', "type")]
+     |> add ``on_safe safeAttrMap #[(``Qed.onClick, "click"), (``Qed.onSubmit, "submit"), (``Qed.onBlur, "blur"), (``Qed.onFocus, "focus"),
+          (``Qed.onDoubleClick, "dblclick"), (``Qed.onMouseDown, "mousedown"), (``Qed.onMouseUp, "mouseup"), (``Qed.onEscape, "escape")]
+     |> add ``onValue_safe safeAttrMap #[(``Qed.onInput, "input"), (``Qed.onChange, "input"), (``Qed.onKeyDown, "keydown"), (``Qed.onKeyUp, "keyup")]
+     |> add ``flag_safe safeAttrMap #[(``Qed.disabled, "disabled"), (``Qed.required, "required"), (``Qed.checked, "checked"), (``Qed.readOnly, "readonly")]
+
+private def fastAttrCtorMap : Std.HashMap Name (Nat × Nat × Bool × Name) :=
+  #[(``Attr.attr, (3, 1, true, ``attr_nonUrl)), (``Attr.opt, (3, 1, true, ``Attr.opt_nonUrl)), (``Attr.signalAttr, (4, 2, true, ``signalAttr_nonUrl)),
+    (``Attr.flag, (3, 1, false, ``flag_safe)), (``Attr.on, (3, 1, false, ``on_safe)),
+    (``Attr.signalOn, (4, 2, false, ``signalOn_safe)), (``Attr.onValue, (3, 1, false, ``onValue_safe))].foldl (fun m (k, v) => m.insert k v) {}
+
+def fastAttrValidProof? (msgTy a : Expr) : Option Expr :=
+  let a := a.consumeMData; let args := a.getAppArgs
+  a.getAppFn.constName?.bind fun fn => match fn, args.size with
+    | ``VAttr.eval, 4 =>
+        let va := args[3]!.consumeMData
+        if va.isAppOfArity ``V.onCheck' 3 then some (mkApp4 (mkConst ``valid_vOnCheck) args[0]! args[1]! args[2]! va.getAppArgs[2]!) else none
+    | ``Qed.value, 4 => some (mkApp4 (mkConst ``valid_value) args[0]! args[1]! args[2]! args[3]!)
+    | ``Qed.onCheck, 2 => some (mkApp2 (mkConst ``valid_onCheck) args[0]! args[1]!)
+    | ``Qed.attr, 5 => (strLitVal? args[3]! >>= (safeNonUrlAttrMap[·]?)).map fun lem =>
+        mkAppN (mkConst ``valid_attr_nonUrl) #[args[0]!, args[1]!, args[2]!, args[3]!, args[4]!, mkConst lem]
+    | _, 2 => qedAttrWrapperMap[fn]?.map fun (comb, key, lem) => mkApp4 (mkConst comb) msgTy (toExpr key) args[1]! (mkConst lem)
+    | _, sz => fastAttrCtorMap[fn]?.bind fun (arity, keyIdx, nonUrl, thm) =>
+        if sz != arity then none else (strLitVal? args[keyIdx]! >>= ((if nonUrl then safeNonUrlAttrMap else safeAttrMap)[·]?)).map fun lem =>
+          mkAppN (mkConst thm) (#[msgTy] ++ args.extract 1 arity ++ #[mkConst lem])
+
+end Qed.ValidLemmas
+
 namespace Qed
 open Lean Meta Elab Tactic Qed.Verify.Core Qed.ValidLemmas
 
@@ -653,8 +740,6 @@ private def tryFastFullDehydrateInv (tgt : Expr) : MetaM (Option Expr) := do
     (m!"SSR hydration mismatch: `ephemeral` field affects the rendered view:", m!"\n\nHint: Do not mark fields read by `view:` as `ephemeral` (rehydration resets them to their initial value).", "  • view mismatch after rehydration:  ")
   else (m!"SSR rehydration can violate the component's state invariant:", m!"\n\nHint: Rehydration resets `ephemeral` fields to their initial value. Remove `ephemeral` from fields constrained by an `invariant`, or weaken the invariant.", "  • after rehydration must satisfy:  ")
   Qed.Diag.throwUnsolvedGoals hdr hint (stripPrefixes := ["_qed_m", "m"]) (bulletPrefix := bullet)
-
-@[simp] theorem ite_bool_eq_true (c : Prop) [Decidable c] {α : Sort _} (a b : α) : (if (if c then true else false) = true then a else b) = (if c then a else b) := by by_cases hc : c <;> simp [hc]
 
 private def viewEquivCoreNames : Array Name :=
   (viewCoreUnfolds.filter fun n => n != ``V.render_forEach && n != ``View.isDyn) ++ #[``View.render_mapScope, ``View.renderEach_mapScopeEach, ``List.map_cons, ``List.map_nil]

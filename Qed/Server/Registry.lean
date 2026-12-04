@@ -8,9 +8,6 @@ import Qed.Socket.Basic
 
 namespace Qed
 
-@[simp] theorem QedVal.val_ensured {α : Type} {p : α → Prop} (e : Ensured α p) :
-    Qed.Lang.QedVal.val e = Field.val e := rfl
-
 structure ServerMethodInfo where
   (name : String) (paramNames : Array Lean.Name := #[]) (paramCount : Nat)
   (isReadOnly isAsync isFallible isOption : Bool) (hasClientReq requiresAuth hasCookieOp : Bool := false)

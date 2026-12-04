@@ -1,7 +1,7 @@
 import Qed.Driver.Template
 import Qed.Runtime.LocalCore
 import Qed.Runtime.AppCore
-import Std.Data.HashMap
+import Std.Data.HashMap.Basic
 
 namespace Qed
 

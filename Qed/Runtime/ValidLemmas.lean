@@ -1,7 +1,12 @@
 import Qed.View.Core
-import Qed.Verify.Core
 
-namespace Qed.ValidLemmas
+namespace Qed
+
+@[simp] theorem ite_bool_eq_true (c : Prop) [Decidable c] {α : Sort _} (a b : α) :
+    (if (if c then true else false) = true then a else b) = (if c then a else b) := by
+  by_cases hc : c <;> simp [hc]
+
+namespace ValidLemmas
 
 theorem not_isVoidTag_or (tag : String) (b : Bool) (h : isVoidTag tag = false) : (!isVoidTag tag || b) = true := by rw [h]; rfl
 theorem attr_nonUrl {msg : Type} (k v : String) (h : isSafeAttrName k = true ∧ isUrlAttrName k = false) : (Attr.attr k v : Attr msg).valid = true := by simp [Attr.valid, Attr.validKeyValue, h.1, h.2]
@@ -93,82 +98,92 @@ private theorem mk_modeStep (m1 m2 : TagMode) (tag : String) (resetP : Bool)
       cases hstep
   | _ => cases hstep
 
-private def camelValidName (pfx s : String) : String :=
-  match s.splitOn "-" with
-  | [] => pfx | h :: t => pfx ++ h ++ String.join (t.map fun p => match p.toList with | [] => "" | c :: cs => String.ofList (c.toUpper :: cs))
-private def validThmName (pfx s : String) : Lean.Name := .str (.str (.str .anonymous "Qed") "ValidLemmas") (camelValidName pfx s)
-private def modeStepInfo : String → TagMode × TagMode × Bool
-  | "li" => (.ulOl, .normal, true) | "thead" | "tbody" => (.table, .tableSection, true)
-  | "tr" => (.tableSection, .tableRow, true) | "option" => (.select, .option, false) | _ => (.tableRow, .normal, true)
-def tagModeTable : Array (Lean.Name × TagMode) := #[
-  (``TagMode.normal, .normal), (``TagMode.ulOl, .ulOl), (``TagMode.dl, .dl), (``TagMode.table, .table),
-  (``TagMode.colgroup, .colgroup), (``TagMode.tableSection, .tableSection), (``TagMode.tableRow, .tableRow),
-  (``TagMode.select, .select), (``TagMode.optgroup, .optgroup), (``TagMode.option, .option),
-  (``TagMode.rawStyle, .rawStyle), (``TagMode.textarea, .textarea), (``TagMode.svg, .svg)]
-def tagModeConst (m : TagMode) : Lean.Name := (tagModeTable.find? (·.2 == m)).map Prod.fst |>.getD ``TagMode.normal
+local syntax "qedGenSnu " ("(" ident "," str ")")* : command
+local syntax "qedGenSa " ("(" ident "," str ")")* : command
+local syntax "qedGenNv " ("(" ident "," str ")")* : command
+local syntax "qedGenStepP " term:max term:max ("(" ident "," str ")")* : command
+local syntax "qedGenStepPI " ("(" ident "," str ")")* : command
+local syntax "qedGenStepI " term:max term:max ("(" ident "," str ")")* : command
+local syntax "qedGenStepM " ident str term:max term:max term:max : command
 
-private def snuRaw : String := "data-role data-qed-link data-invalid value placeholder name alt title style type class id for role aria-label aria-labelledby aria-invalid aria-live aria-busy aria-checked aria-hidden aria-describedby aria-modal aria-selected aria-expanded aria-current aria-haspopup aria-controls rows cols min max step tabindex target rel accept autocomplete"
-private def saRaw : String := "click input change keydown keyup escape submit blur focus dblclick mousedown mouseup disabled required checked readonly selected multiple hidden"
-private def blockRaw : String := "div section article aside header footer main nav blockquote pre fieldset figure figcaption hr"
-private def headingRaw : String := "p h1 h2 h3 h4 h5 h6"
-private def modeBlockRaw : String := "ul ol table"
-private def inlineRaw : String := "span strong em code small b i u s mark time kbd img br legend"
-private def interRaw : String := "button a summary"
-private def inputRaw : String := "input label"
-private def modeInterRaw : String := "textarea select"
-private def modeStepRaw : String := "li thead tbody tr td th option"
-private def nvRaw : String := "div span p a button form label ul ol li h1 h2 h3 h4 h5 h6 section article aside header footer main nav blockquote pre code strong em small b i u s mark time kbd table thead tbody tr td th select option textarea fieldset legend figure figcaption summary"
+local macro_rules
+  | `(qedGenSnu) => `(section end)
+  | `(qedGenSnu ($id:ident, $s:str) $[($ids:ident, $ss:str)]*) =>
+      `(theorem $id : isSafeAttrName $s = true ∧ isUrlAttrName $s = false := ⟨isSafeAttrName_of_bytes $s rfl, rfl⟩
+        qedGenSnu $[($ids, $ss)]*)
+  | `(qedGenSa) => `(section end)
+  | `(qedGenSa ($id:ident, $s:str) $[($ids:ident, $ss:str)]*) =>
+      `(theorem $id : isSafeAttrName $s = true := isSafeAttrName_of_bytes $s rfl
+        qedGenSa $[($ids, $ss)]*)
+  | `(qedGenNv) => `(section end)
+  | `(qedGenNv ($id:ident, $s:str) $[($ids:ident, $ss:str)]*) =>
+      `(theorem $id : isVoidTag $s = false := mk_nv $s rfl
+        qedGenNv $[($ids, $ss)]*)
+  | `(qedGenStepP $_ $_) => `(section end)
+  | `(qedGenStepP $m2 $wh ($id:ident, $s:str) $[($ids:ident, $ss:str)]*) =>
+      `(theorem $id (i f : Bool) : stepHtmlCtx { mode := .normal, inP := false, interactive := i, inForm := f } $s =
+            some { mode := $m2, inP := $wh, interactive := i, inForm := f } :=
+          mk_normalStep $s $m2 false true $wh false rfl false i f $wh i rfl (Bool.and_false i) rfl (Bool.or_false i)
+        qedGenStepP $m2 $wh $[($ids, $ss)]*)
+  | `(qedGenStepPI) => `(section end)
+  | `(qedGenStepPI ($id:ident, $s:str) $[($ids:ident, $ss:str)]*) =>
+      `(theorem $id (p i f : Bool) : stepHtmlCtx { mode := .normal, inP := p, interactive := i, inForm := f } $s =
+            some { mode := .normal, inP := p, interactive := i, inForm := f } :=
+          mk_normalStep $s .normal true true false false rfl p i f p i (Bool.and_false p) (Bool.and_false i) (Bool.or_false p) (Bool.or_false i)
+        qedGenStepPI $[($ids, $ss)]*)
+  | `(qedGenStepI $_ $_) => `(section end)
+  | `(qedGenStepI $m2 $wi ($id:ident, $s:str) $[($ids:ident, $ss:str)]*) =>
+      `(theorem $id (p f : Bool) : stepHtmlCtx { mode := .normal, inP := p, interactive := false, inForm := f } $s =
+            some { mode := $m2, inP := p, interactive := $wi, inForm := f } :=
+          mk_normalStep $s $m2 true false false $wi rfl p false f p $wi (Bool.and_false p) rfl (Bool.or_false p) rfl
+        qedGenStepI $m2 $wi $[($ids, $ss)]*)
+  | `(qedGenStepM $id:ident $s:str $m1 $m2 $rst) =>
+      `(theorem $id (p i f : Bool) : stepHtmlCtx { mode := $m1, inP := p, interactive := i, inForm := f } $s =
+            some { mode := $m2, inP := if $rst then false else p, interactive := i, inForm := f } :=
+          mk_modeStep $m1 $m2 $s $rst rfl rfl rfl p i f)
 
-section GenValid
-open Lean Elab Command Qed.Verify.Core
-
-@[noinline] private def emitValidThms : CommandElabM Unit := do
-  let boolT := mkConst ``Bool; let bT := mkConst ``Bool.true; let bF := mkConst ``Bool.false
-  let bE (b : Bool) := if b then bT else bF
-  let rflB (b : Bool) := if b then rflBoolTrue else rflBoolFalse
-  let forWords (raw : String) (f : String → CommandElabM Unit) := Qed.Lang.foldlCmd (raw.splitOn " ").toArray () fun _ => f
-  let addT (pfx s : String) (type value : Expr) : CommandElabM Unit := liftCoreM (addDecl (.thmDecl { name := validThmName pfx s, levelParams := [], type, value }))
-  forWords snuRaw fun s => let se := mkStrLit s; let t1 := mkBoolEqTrue (mkApp (mkConst ``Qed.isSafeAttrName) se); let t2 := mkBoolEq (mkApp (mkConst ``Qed.isUrlAttrName) se) bF
-    addT "snu_" s (mkApp2 (mkConst ``And) t1 t2) (mkApp4 (mkConst ``And.intro) t1 t2 (mkApp2 (mkConst ``Qed.isSafeAttrName_of_bytes) se rflBoolTrue) rflBoolFalse)
-  forWords saRaw fun s => let se := mkStrLit s; addT "sa_" s (mkBoolEqTrue (mkApp (mkConst ``Qed.isSafeAttrName) se)) (mkApp2 (mkConst ``Qed.isSafeAttrName_of_bytes) se rflBoolTrue)
-  forWords nvRaw fun s => let se := mkStrLit s; addT "nv_" s (mkBoolEq (mkApp (mkConst ``Qed.isVoidTag) se) bF) (mkApp2 (mkConst ``mk_nv) se rflBoolFalse)
-  let optCtxT := mkApp (mkConst ``Option [Level.zero]) (mkConst ``HtmlCtx)
-  let mkStepTy (m1 m2 : TagMode) (pIn iIn pOut iOut fE se : Expr) :=
-    mkApp3 (mkConst ``Eq [Level.one]) optCtxT (mkApp2 (mkConst ``Qed.stepHtmlCtx) (mkApp4 (mkConst ``HtmlCtx.mk) (mkConst (tagModeConst m1)) pIn iIn fE) se)
-      (mkApp2 (mkConst ``Option.some [Level.zero]) (mkConst ``HtmlCtx) (mkApp4 (mkConst ``HtmlCtx.mk) (mkConst (tagModeConst m2)) pOut iOut fE))
-  let wrap (pVar iVar isTy : Bool) (e : Expr) : Expr :=
-    let mk1 (n : Name) (b : Expr) := if isTy then Expr.forallE n boolT b .default else Expr.lam n boolT b .default
-    let e2 := if iVar then mk1 `i (mk1 `f e) else mk1 `f e
-    if pVar then mk1 `p e2 else e2
-  let normalSpecs : Array (Bool × Bool × Bool × Bool × (String → TagMode) × String) := #[
-    (false, true,  false, false, fun _ => .normal, blockRaw),
-    (false, true,  true,  false, fun _ => .normal, headingRaw),
-    (false, true,  false, false, fun s => if s == "table" then .table else .ulOl, modeBlockRaw),
-    (true,  true,  false, false, fun _ => .normal, inlineRaw),
-    (true,  false, false, true,  fun _ => .normal, interRaw),
-    (true,  false, false, false, fun _ => .normal, inputRaw),
-    (true,  false, false, true,  fun s => if s == "select" then .select else .textarea, modeInterRaw)]
-  Qed.Lang.foldlCmd normalSpecs () fun _ (pVar, iVar, wHead, wInter, m2Of, raw) =>
-    forWords raw fun s => do
-      let se := mkStrLit s; let m2 := m2Of s; let fE := mkBVar 0; let iE := if iVar then mkBVar 1 else bF
-      let pE := if pVar then mkBVar (if iVar then 2 else 1) else bF
-      let pOut := if pVar then pE else bE wHead; let iOut := if iVar then iE else bE wInter
-      let optPf (flag : Bool) (lem : Name) (v : Expr) (dflt : Bool) := if flag then mkApp (mkConst lem) v else rflB dflt
-      let bodyTy := mkStepTy .normal m2 pE iE pOut iOut fE se
-      let bodyPf := mkAppN (mkConst ``mk_normalStep) #[se, mkConst (tagModeConst m2), bE pVar, bE iVar, bE wHead, bE wInter, rflBoolTrue, pE, iE, fE, pOut, iOut,
-        optPf pVar ``Bool.and_false pE false, optPf iVar ``Bool.and_false iE false, optPf pVar ``Bool.or_false pE wHead, optPf iVar ``Bool.or_false iE wInter]
-      addT "step_" s (wrap pVar iVar true bodyTy) (wrap pVar iVar false bodyPf)
-  let prodM := mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) (mkConst ``TagMode) boolT
-  forWords modeStepRaw fun s => do
-    let se := mkStrLit s; let (m1, m2, rst) := modeStepInfo s; let (pE, iE, fE) := (mkBVar 2, mkBVar 1, mkBVar 0)
-    let rflOpt := mkApp2 (mkConst ``Eq.refl [Level.one]) (mkApp (mkConst ``Option [Level.zero]) prodM)
-      (mkApp2 (mkConst ``Option.some [Level.zero]) prodM (mkApp4 (mkConst ``Prod.mk [Level.zero, Level.zero]) (mkConst ``TagMode) boolT (mkConst (tagModeConst m2)) (bE rst)))
-    addT "step_" s (wrap true true true (mkStepTy m1 m2 pE iE (if rst then bF else pE) iE fE se))
-      (wrap true true false (mkAppN (mkConst ``mk_modeStep) #[mkConst (tagModeConst m1), mkConst (tagModeConst m2), se, bE rst, rflBoolTrue, rflBoolFalse, rflOpt, pE, iE, fE]))
-
-local elab "#genValidLemmas" : command => emitValidThms
-#genValidLemmas
-end GenValid
+qedGenSnu (snu_dataRole, "data-role") (snu_dataQedLink, "data-qed-link") (snu_dataInvalid, "data-invalid")
+  (snu_value, "value") (snu_placeholder, "placeholder") (snu_name, "name") (snu_alt, "alt") (snu_title, "title")
+  (snu_style, "style") (snu_type, "type") (snu_class, "class") (snu_id, "id") (snu_for, "for") (snu_role, "role")
+  (snu_ariaLabel, "aria-label") (snu_ariaLabelledby, "aria-labelledby") (snu_ariaInvalid, "aria-invalid")
+  (snu_ariaLive, "aria-live") (snu_ariaBusy, "aria-busy") (snu_ariaChecked, "aria-checked")
+  (snu_ariaHidden, "aria-hidden") (snu_ariaDescribedby, "aria-describedby") (snu_ariaModal, "aria-modal")
+  (snu_ariaSelected, "aria-selected") (snu_ariaExpanded, "aria-expanded") (snu_ariaCurrent, "aria-current")
+  (snu_ariaHaspopup, "aria-haspopup") (snu_ariaControls, "aria-controls") (snu_rows, "rows") (snu_cols, "cols")
+  (snu_min, "min") (snu_max, "max") (snu_step, "step") (snu_tabindex, "tabindex") (snu_target, "target")
+  (snu_rel, "rel") (snu_accept, "accept") (snu_autocomplete, "autocomplete")
+qedGenSa (sa_click, "click") (sa_input, "input") (sa_change, "change") (sa_keydown, "keydown") (sa_keyup, "keyup")
+  (sa_escape, "escape") (sa_submit, "submit") (sa_blur, "blur") (sa_focus, "focus") (sa_dblclick, "dblclick")
+  (sa_mousedown, "mousedown") (sa_mouseup, "mouseup") (sa_disabled, "disabled") (sa_required, "required")
+  (sa_checked, "checked") (sa_readonly, "readonly") (sa_selected, "selected") (sa_multiple, "multiple") (sa_hidden, "hidden")
+qedGenNv (nv_div, "div") (nv_span, "span") (nv_p, "p") (nv_a, "a") (nv_button, "button") (nv_form, "form") (nv_label, "label")
+  (nv_ul, "ul") (nv_ol, "ol") (nv_li, "li") (nv_h1, "h1") (nv_h2, "h2") (nv_h3, "h3") (nv_h4, "h4") (nv_h5, "h5") (nv_h6, "h6")
+  (nv_section, "section") (nv_article, "article") (nv_aside, "aside") (nv_header, "header") (nv_footer, "footer") (nv_main, "main")
+  (nv_nav, "nav") (nv_blockquote, "blockquote") (nv_pre, "pre") (nv_code, "code") (nv_strong, "strong") (nv_em, "em")
+  (nv_small, "small") (nv_b, "b") (nv_i, "i") (nv_u, "u") (nv_s, "s") (nv_mark, "mark") (nv_time, "time") (nv_kbd, "kbd")
+  (nv_table, "table") (nv_thead, "thead") (nv_tbody, "tbody") (nv_tr, "tr") (nv_td, "td") (nv_th, "th") (nv_select, "select")
+  (nv_option, "option") (nv_textarea, "textarea") (nv_fieldset, "fieldset") (nv_legend, "legend") (nv_figure, "figure")
+  (nv_figcaption, "figcaption") (nv_summary, "summary")
+qedGenStepP .normal false (step_div, "div") (step_section, "section") (step_article, "article") (step_aside, "aside")
+  (step_header, "header") (step_footer, "footer") (step_main, "main") (step_nav, "nav") (step_blockquote, "blockquote")
+  (step_pre, "pre") (step_fieldset, "fieldset") (step_figure, "figure") (step_figcaption, "figcaption") (step_hr, "hr")
+qedGenStepP .normal true (step_p, "p") (step_h1, "h1") (step_h2, "h2") (step_h3, "h3") (step_h4, "h4") (step_h5, "h5") (step_h6, "h6")
+qedGenStepP .ulOl false (step_ul, "ul") (step_ol, "ol")
+qedGenStepP .table false (step_table, "table")
+qedGenStepPI (step_span, "span") (step_strong, "strong") (step_em, "em") (step_code, "code") (step_small, "small")
+  (step_b, "b") (step_i, "i") (step_u, "u") (step_s, "s") (step_mark, "mark") (step_time, "time") (step_kbd, "kbd")
+  (step_img, "img") (step_br, "br") (step_legend, "legend")
+qedGenStepI .normal true (step_button, "button") (step_a, "a") (step_summary, "summary")
+qedGenStepI .normal false (step_input, "input") (step_label, "label")
+qedGenStepI .textarea true (step_textarea, "textarea")
+qedGenStepI .select true (step_select, "select")
+qedGenStepM step_li "li" .ulOl .normal true
+qedGenStepM step_thead "thead" .table .tableSection true
+qedGenStepM step_tbody "tbody" .table .tableSection true
+qedGenStepM step_tr "tr" .tableSection .tableRow true
+qedGenStepM step_td "td" .tableRow .normal true
+qedGenStepM step_th "th" .tableRow .normal true
+qedGenStepM step_option "option" .select .option false
 
 theorem valid_value {msg α : Type} [ToString α] (v : α) : (Qed.value v : Attr msg).valid = true := attr_nonUrl "value" (toString v) snu_value
 theorem valid_onCheck {msg : Type} (f : Bool → msg) : (Qed.onCheck f).valid = true := sa_change
@@ -176,62 +191,5 @@ theorem valid_vOnCheck {σ msg : Type} (s : σ) (f : σ → Bool → msg) : (VAt
 theorem step_form : stepHtmlCtx { mode := .normal, inP := false, interactive := false, inForm := false } "form" =
     some { mode := .normal, inP := false, interactive := false, inForm := true } := rfl
 
-private def mkNameMap (pfx raw : String) : Std.HashMap String Lean.Name :=
-  (raw.splitOn " ").foldl (fun m s => m.insert s (validThmName pfx s)) {}
-
-def safeNonUrlAttrMap : Std.HashMap String Lean.Name := mkNameMap "snu_" snuRaw
-def safeAttrMap : Std.HashMap String Lean.Name := mkNameMap "sa_" saRaw
-private def stepBlockMap : Std.HashMap String Lean.Name := mkNameMap "step_" (blockRaw ++ " " ++ headingRaw ++ " " ++ modeBlockRaw)
-def stepInlineMap : Std.HashMap String Lean.Name := mkNameMap "step_" inlineRaw
-private def stepNonInterMap : Std.HashMap String Lean.Name := mkNameMap "step_" (interRaw ++ " " ++ inputRaw ++ " " ++ modeInterRaw)
-private def stepModeMap : Std.HashMap (Nat × String) Lean.Name := (modeStepRaw.splitOn " ").foldl (fun m s => m.insert ((modeStepInfo s).1.ctorIdx, s) (validThmName "step_" s)) {}
-def nonVoidTagMap : Std.HashMap String Lean.Name := mkNameMap "nv_" nvRaw
-
-open Lean
-
-def strLitVal? (e : Expr) : Option String := match e.consumeMData with | .lit (.strVal s) => some s | _ => none
-
-def proveStepHtmlCtx (ctxV : HtmlCtx) (tagS : String) (childCtxE : Expr) : Expr :=
-  let (bP, bI, bF) := (toExpr ctxV.inP, toExpr ctxV.interactive, toExpr ctxV.inForm)
-  let rflStep := mkApp2 (mkConst ``Eq.refl [Level.one]) (mkApp (mkConst ``Option [Level.zero]) (mkConst ``HtmlCtx))
-    (mkApp2 (mkConst ``Option.some [Level.zero]) (mkConst ``HtmlCtx) childCtxE)
-  match ctxV.mode with
-  | .normal =>
-      if let some lm := if !ctxV.inP then stepBlockMap[tagS]? else none then mkApp2 (mkConst lm) bI bF
-      else if !ctxV.inP && !ctxV.interactive && !ctxV.inForm && tagS == "form" then mkConst ``step_form
-      else if let some lm := if !ctxV.interactive then stepNonInterMap[tagS]? else none then mkApp2 (mkConst lm) bP bF
-      else if let some lm := stepInlineMap[tagS]? then mkApp3 (mkConst lm) bP bI bF
-      else rflStep
-  | m => (stepModeMap[(m.ctorIdx, tagS)]?.map fun lm => mkApp3 (mkConst lm) bP bI bF).getD rflStep
-
-def qedAttrWrapperMap : Std.HashMap Name (Name × String × Name) :=
-  let add (comb : Name) (tbl : Std.HashMap String Name) (ps : Array (Name × String)) (m : Std.HashMap Name (Name × String × Name)) :=
-    ps.foldl (fun m (fn, key) => match tbl[key]? with | some lm => m.insert fn (comb, key, lm) | none => m) m
-  {} |> add ``attr_nonUrl safeNonUrlAttrMap #[(``Qed.role, "data-role"), (``Qed.placeholder, "placeholder"), (``Qed.name, "name"),
-          (``Qed.alt, "alt"), (``Qed.title, "title"), (``Qed.style, "style"), (``Qed.type', "type")]
-     |> add ``on_safe safeAttrMap #[(``Qed.onClick, "click"), (``Qed.onSubmit, "submit"), (``Qed.onBlur, "blur"), (``Qed.onFocus, "focus"),
-          (``Qed.onDoubleClick, "dblclick"), (``Qed.onMouseDown, "mousedown"), (``Qed.onMouseUp, "mouseup"), (``Qed.onEscape, "escape")]
-     |> add ``onValue_safe safeAttrMap #[(``Qed.onInput, "input"), (``Qed.onChange, "input"), (``Qed.onKeyDown, "keydown"), (``Qed.onKeyUp, "keyup")]
-     |> add ``flag_safe safeAttrMap #[(``Qed.disabled, "disabled"), (``Qed.required, "required"), (``Qed.checked, "checked"), (``Qed.readOnly, "readonly")]
-
-private def fastAttrCtorMap : Std.HashMap Name (Nat × Nat × Bool × Name) :=
-  #[(``Attr.attr, (3, 1, true, ``attr_nonUrl)), (``Attr.opt, (3, 1, true, ``Attr.opt_nonUrl)), (``Attr.signalAttr, (4, 2, true, ``signalAttr_nonUrl)),
-    (``Attr.flag, (3, 1, false, ``flag_safe)), (``Attr.on, (3, 1, false, ``on_safe)),
-    (``Attr.signalOn, (4, 2, false, ``signalOn_safe)), (``Attr.onValue, (3, 1, false, ``onValue_safe))].foldl (fun m (k, v) => m.insert k v) {}
-
-def fastAttrValidProof? (msgTy a : Expr) : Option Expr :=
-  let a := a.consumeMData; let args := a.getAppArgs
-  a.getAppFn.constName?.bind fun fn => match fn, args.size with
-    | ``VAttr.eval, 4 =>
-        let va := args[3]!.consumeMData
-        if va.isAppOfArity ``V.onCheck' 3 then some (mkApp4 (mkConst ``valid_vOnCheck) args[0]! args[1]! args[2]! va.getAppArgs[2]!) else none
-    | ``Qed.value, 4 => some (mkApp4 (mkConst ``valid_value) args[0]! args[1]! args[2]! args[3]!)
-    | ``Qed.onCheck, 2 => some (mkApp2 (mkConst ``valid_onCheck) args[0]! args[1]!)
-    | ``Qed.attr, 5 => (strLitVal? args[3]! >>= (safeNonUrlAttrMap[·]?)).map fun lem =>
-        mkAppN (mkConst ``valid_attr_nonUrl) #[args[0]!, args[1]!, args[2]!, args[3]!, args[4]!, mkConst lem]
-    | _, 2 => qedAttrWrapperMap[fn]?.map fun (comb, key, lem) => mkApp4 (mkConst comb) msgTy (toExpr key) args[1]! (mkConst lem)
-    | _, sz => fastAttrCtorMap[fn]?.bind fun (arity, keyIdx, nonUrl, thm) =>
-        if sz != arity then none else (strLitVal? args[keyIdx]! >>= ((if nonUrl then safeNonUrlAttrMap else safeAttrMap)[·]?)).map fun lem =>
-          mkAppN (mkConst thm) (#[msgTy] ++ args.extract 1 arity ++ #[mkConst lem])
-
-end Qed.ValidLemmas
+end ValidLemmas
+end Qed

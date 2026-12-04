@@ -200,4 +200,35 @@ theorem instLawfulBEq : @LawfulBEq α c.instBEq := @LawfulBEq.mk α c.instBEq (@
 @[reducible] def instDecidableEq : DecidableEq α := @decidableEqOfLawfulBEq α c.instBEq c.instLawfulBEq
 end StructBeqCodec
 
+theorem structMaxLeMax {a b c d : Nat} (h1 : a ≤ c) (h2 : b ≤ d) : Nat.max a b ≤ Nat.max c d :=
+  Nat.max_le.2 ⟨Nat.le_trans h1 (Nat.le_max_left c d), Nat.le_trans h2 (Nat.le_max_right c d)⟩
+theorem exceptBind_eq {ε α β : Type} {a : Except ε α} {v : α} {k : α → Except ε β} {r : Except ε β} (ha : a = .ok v) (hk : k v = r) : (a >>= k) = r := by
+  subst ha; exact hk
+def ProtoPrefix (k : Nat) (fs tail : List (Nat × Qed.Proto.WireVal)) : Prop :=
+  ∃ pre, fs = pre ++ tail ∧ Qed.Proto.AllTagsLe k pre
+theorem protoPrefix_zero (fs : List (Nat × Qed.Proto.WireVal)) : ProtoPrefix 0 fs fs :=
+  ⟨[], rfl, fun _ h => nomatch h⟩
+theorem protoPrefix_step {α β : Type} [Qed.LawfulProtoField α] {k : Nat} (v : α)
+    {fs tail : List (Nat × Qed.Proto.WireVal)} {cont : α → Except String β} {res : Except String β}
+    (hpre : ProtoPrefix k fs (Qed.ToProtoField.encodeProtoField (k + 1) v ++ tail))
+    (hgt : Qed.Proto.AllTagsGt (k + 1) tail)
+    (hk : ProtoPrefix (k + 1) fs tail → cont v = res) :
+    (Qed.FromProtoField.decodeProtoField (k + 1) fs >>= cont) = res := by
+  rcases hpre with ⟨pre, heq, hle⟩
+  exact exceptBind_eq (Qed.Proto.decodeProtoField_mid v heq hle hgt)
+    (hk ⟨pre ++ Qed.ToProtoField.encodeProtoField (k + 1) v, Qed.Proto.split_step (k + 1) v heq, Qed.Proto.allTagsLe_append_step hle v⟩)
+theorem protoPrefix_step_map {α γ β : Type} [Qed.LawfulProtoField α] {k : Nat} (v : α) (w : γ)
+    {dec : Except String γ} {fs tail : List (Nat × Qed.Proto.WireVal)} {cont : γ → Except String β} {res : Except String β}
+    (hpre : ProtoPrefix k fs (Qed.ToProtoField.encodeProtoField (k + 1) v ++ tail))
+    (hgt : Qed.Proto.AllTagsGt (k + 1) tail)
+    (hmap : Qed.FromProtoField.decodeProtoField (k + 1) fs = .ok v → dec = .ok w)
+    (hk : ProtoPrefix (k + 1) fs tail → cont w = res) :
+    (dec >>= cont) = res := by
+  rcases hpre with ⟨pre, heq, hle⟩
+  exact exceptBind_eq (hmap (Qed.Proto.decodeProtoField_mid v heq hle hgt))
+    (hk ⟨pre ++ Qed.ToProtoField.encodeProtoField (k + 1) v, Qed.Proto.split_step (k + 1) v heq, Qed.Proto.allTagsLe_append_step hle v⟩)
+theorem optionBind_pure_isSome_iff {α β : Type} (o : Option α) (f : α → β) : (o >>= fun a => pure (f a)).isSome = true ↔ o.isSome = true := by cases o <;> rfl
+theorem optionBind_isSome_iff {α β : Type} (o : Option α) (f : α → Option β) {Q : Prop} (hf : ∀ a, (f a).isSome = true ↔ Q) :
+    (o >>= f).isSome = true ↔ (o.isSome = true ∧ Q) := by cases o with | none => simp [bind, Option.bind] | some a => simpa [bind, Option.bind] using hf a
+
 end Qed

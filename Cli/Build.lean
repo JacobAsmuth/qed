@@ -1,7 +1,7 @@
 import Cli.Common
 import Cli.Watch
-import Std.Data.HashMap
-import Std.Data.HashSet
+import Std.Data.HashMap.Basic
+import Std.Data.HashSet.Basic
 import Qed.Deploy
 import Qed.Server.Native
 open System (FilePath)

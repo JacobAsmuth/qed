@@ -79,6 +79,9 @@ abbrev Ensured (α : Type) (p : α → Prop) := Field (α := α) p
 @[match_pattern] abbrev Ensured.mk {α : Type} {p : α → Prop} (val : α) (ok : p val) : Ensured α p :=
   Field.mk val ok
 
+@[simp] theorem QedVal.val_ensured {α : Type} {p : α → Prop} (e : Ensured α p) :
+    Qed.Lang.QedVal.val e = Field.val e := rfl
+
 abbrev Ensured.val {α : Type} {p : α → Prop} (e : Ensured α p) : α := Field.val e
 abbrev Ensured.ok {α : Type} {p : α → Prop} (e : Ensured α p) : p (Field.val e) := Field.ok e
 

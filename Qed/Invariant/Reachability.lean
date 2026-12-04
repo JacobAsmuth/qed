@@ -1,4 +1,4 @@
-import Qed.Verify.Core
+import Qed.Verify.Lemmas
 import Qed.Runtime.Cmd
 
 namespace Qed
@@ -63,65 +63,4 @@ theorem inv_nonvacuous_of_reachable {update : State → Msg → Out} {init : Sta
     (hreach : Reachable update init target) (hinit : Inv init) (hstep : ∀ s m, Inv s → Inv (InvTarget.proj (update s m))) :
     ∃ s, Inv s ∧ target s := let ⟨tr, ht⟩ := hreach; ⟨runTrace update init tr, inv_holds_on_runTrace hinit hstep tr, ht⟩
 end
-
-private def reachBaseSimpNames : Array Lean.Name :=
-  #[``Qed.runTrace, ``Qed.runTrace_nil, ``Qed.runTrace_cons, ``Qed.runTraceEmits, ``Qed.optSat,
-    ``Qed.InvTarget.proj_id, ``Qed.InvTarget.proj_fst, ``Qed.InvOut.projOut, ``Qed.InvCmd.projCmd,
-    ``Qed.Lang.QedVal.val_id] ++ Qed.Verify.Core.dictSimpNames
-private def reachBoolSimpNames : Array Lean.Name := Qed.Verify.Core.boolSimpNames ++ #[``decide_eq_false_iff_not]
-
-private partial def extractHeadIdent? (stx : Lean.Syntax) : Option Lean.Syntax :=
-  if stx.isIdent then some stx
-  else if stx.getKind == ``Lean.Parser.Term.paren then extractHeadIdent? (stx.getArg 1)
-  else if stx.getKind == ``Lean.Parser.Term.app then extractHeadIdent? (stx.getArg 0)
-  else none
-
-section ReachabilityTactic
-open Lean Meta Elab Tactic Qed.Verify.Core
-
-@[noinline] private def runReachPass (allDynNames unfoldDyn : Array Name) (projSt? : Option SimpTheorems) : TacticM Unit := do
-  if let g :: rest ← getGoals then
-    let closedRfl ← if projSt?.isNone then tryReflGoal g else pure false
-    if closedRfl then setGoals rest
-    else
-      let baseCtx ← mkDynamicSimpCtx unfoldDyn (some ("reachBase", reachBaseSimpNames)) (withEqns := false)
-      let g2? ← match projSt? with
-        | some st => simpGoalOnly g (← Simp.mkContext baseCtx.config (baseCtx.simpTheorems.push st) baseCtx.congrTheorems)
-        | none => match ← simpGoalOnly g baseCtx (dsimpOnly := true) with | none => pure none | some g1 => simpGoalOnly g1 baseCtx
-      let g3? ← match g2? with
-        | none => pure none
-        | some g2 => if ← tryCloseBasic g2 (reducibleOnly := true) then pure none else if projSt?.isSome then pure (some g2) else trySimpAll g2 (← mkSimpCtxWithBase) #[← Meta.Simp.getSimprocs]
-      setGoals (match g3? with | none => rest | some g' => g' :: rest)
-  if !(← getGoals).isEmpty then
-    let (bCtx, _) ← mkCachedSimpCtx "reachBool" reachBoolSimpNames; let dCtx ← mkEmptyDsimpCtx
-    let splitSimp : TacticM Unit := do setGoals (← splitTargetsRec 16 (← (← getGoals).filterMapM (simpGoalAllHyps · bCtx)) (some dCtx))
-    splitSimp; if !(← getGoals).isEmpty && projSt?.isNone then runUnfoldPresent #[] allDynNames; splitSimp
-    let closeLeaf (g : MVarId) : MetaM Bool := do if ← tryCloseBasic g then pure true else tryCloseGroundKernel g (check := true)
-    forEachGoal fun g => do
-      if ← closeLeaf g then setGoals []; return
-      let some g' ← trySimpAll g (← mkSimpCtxWithBase) #[← Meta.Simp.getSimprocs] | setGoals []; return
-      if ← closeLeaf g' then setGoals [] else setGoals [g']; discard <| tryTac (requireClosed := true) (Qed.Lang.runPQTactic `(tactic| qedAutoClose))
-
-@[noinline] private def runDischargeReachable (upd initT : Term) (nm : Ident) (labelLit : StrLit) : TacticM Unit := withFreshHeartbeatsT do
-  if let g0 :: _ ← getGoals then
-    if (← g0.withContext (Lean.instantiateMVars (← g0.getType))).getUsedConstants.contains ``Qed.optSat then
-      if ← tryCloseGroundKernel g0 (check := true) then replaceMainGoal []; return
-  let dynNames ← foldlMeta #[upd, initT] #[] fun acc raw =>
-    match extractHeadIdent? raw.raw with
-    | none => pure acc
-    | some idStx => return (← resolveCompUpdateUnfolds idStx).foldl (fun a n => if a.contains n then a else a.push n) acc
-  try
-    let solvedFast ← match ← getGoals with
-      | g0 :: _ => match ← buildFastReconThms? g0 (dynNames.filter (·.getString! == "_reconcileHoisted")) with
-          | some projSt => tryRestoreM false id (do runReachPass dynNames (dynNames.filter (·.getString! != "_reconcileHoisted")) (some projSt); return (← getGoals).isEmpty)
-          | none => pure false
-      | [] => pure false
-    unless solvedFast do runReachPass dynNames dynNames none
-  catch _ => pure ()
-  let lbl := labelLit.getString
-  Qed.Diag.throwUnsolvedGoals m!"Example `{nm.getId}` failed to prove `{lbl}`:"
-    m!"\n\nHint: Verify the action sequence reaches a state satisfying `{lbl}` (or strengthen the `where` preconditions for parametric examples)." (ref? := some nm)
-
-elab "qedDischargeReachable" upd:term:max initT:term:max nm:ident labelLit:str : tactic => runDischargeReachable upd initT nm labelLit
-end ReachabilityTactic
 end Qed

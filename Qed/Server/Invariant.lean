@@ -4,14 +4,7 @@ import Qed.Server.Core
 import Qed.Server.Syntax
 import Qed.Server.Registry
 
-namespace Qed.Crypto
-theorem sha256Bytes_rfc6234_abc : Qed.Proto.encodeHex (sha256Bytes "abc".toUTF8) = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" := by decide +kernel
-theorem hmacSha256Bytes_rfc4231_tc2 : Qed.Proto.encodeHex (hmacSha256Bytes "Jefe".toUTF8 "what do ya want for nothing?".toUTF8) = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" := by decide +kernel
-end Qed.Crypto
-
 namespace Qed.Server
-theorem srvDiteFalse_eq_true {P : Prop} [Decidable P] (t : P → Bool) : ((if h : P then t h else false) = true) ↔ ∃ h : P, t h = true := by by_cases hP : P <;> simp [hP]
-theorem srvDiteFalse_eq_false {P : Prop} [Decidable P] (t : P → Bool) : ((if h : P then t h else false) = false) ↔ ∀ h : P, t h = false := by by_cases hP : P <;> simp [hP]
 
 /-! ## Cached `Simp.Context` Rule Sets & Pipeline Combinators -/
 
@@ -389,9 +382,6 @@ private def boundsSkipSet : NameSet := mkNameSet #[``srvGetAt, ``RequestCtx, ``A
     let some g := g? | return none
     let (g, prog2) ← if (← goalType g).containsFVar fv then match ← rewriteTargetByFVar g eqFv with | some g' => pure (g', true) | none => pure (g, false) else pure (g, false)
     if prog1 || prog2 then simpGoalOnly g postRwCtx else return some g
-
-private theorem srv_forall_push {α : Type} {P : α → Prop} {xs : Array α} {v : α}
-    (hxs : ∀ x ∈ xs, P x) (hv : P v) : ∀ x ∈ xs.push v, P x := (Array.forall_push (P := P) (xs := xs) (v := v)).2 ⟨hxs, hv⟩
 
 @[noinline] private def peelArrayForallGoal (g0 : MVarId) (allowDeepFallback : Bool := true) : TacticM (List MVarId) := do
   let rec loop : Nat → MVarId → TacticM (List MVarId)

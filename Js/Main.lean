@@ -403,6 +403,7 @@ private def discoverAndImportModules (modNames : Array Name)
   let mut modPubRoots : Array Name := #[]
   let mut nonModRoots : Array Name := #[]
   let mut needTcPriv := false
+  let mut needFwPriv := false
   for i in [:n] do
     let m := mNames[i]!
     if !Js.isToolchainModule m && (wantElab || m.getRoot != `QedElab) then
@@ -412,6 +413,8 @@ private def discoverAndImportModules (modNames : Array Name)
           modAllRoots := modAllRoots.push m
           if !needTcPriv && md.imports.any (fun imp => imp.importAll && Js.isToolchainModule imp.module) then
             needTcPriv := true
+          if !needFwPriv && md.imports.any (fun imp => imp.importAll && Js.isFrameworkModule imp.module) then
+            needFwPriv := true; needTcPriv := true
         else if modNames.contains m then
           modPubRoots := modPubRoots.push m
       else nonModRoots := nonModRoots.push m
@@ -419,7 +422,7 @@ private def discoverAndImportModules (modNames : Array Name)
   if !wantElab then
     if let some stubArt := stubAll.find? `Lean then
       arts := arts.insert `QedElab stubArt
-  if skipQed then
+  if skipQed && !needFwPriv then
     for i in [:n] do
       let m := mNames[i]!
       if Js.isFrameworkModule m && m.getRoot != `QedElab && mData[i]!.isModule then

@@ -2129,6 +2129,7 @@ structure VerifyHints where
   verifiedFwMods    : Array Bool := #[]
   checkedPrivTcMods : Std.HashSet Name := {}
   privTcPartials    : Std.HashSet Name := {}
+  skipFramework     : Bool := false
 
 private inductive DfsMode where
   | partials (declName : Name) (checkedPrivTcMods privTcPartials : Std.HashSet Name)
@@ -2159,7 +2160,7 @@ private def envDfsAux (mode : DfsMode) (env : Environment) :
                   else match firstCi?.orElse fun _ => env.find? n with
                   | some (.axiomInfo ax) =>
                       if allowedKernelAxioms.contains ax.name && !ax.isUnsafe then envDfsAux mode env fuel visited stack none strLits
-                      else if isToolchainModule (definingModule env n) && Lean.getOriginalConstKind? env n != some .axiom then
+                      else if (let dm := definingModule env n; isToolchainModule dm || isFrameworkModule dm) && Lean.getOriginalConstKind? env n != some .axiom then
                         match (pureCollectAxioms env n).find? (!allowedKernelAxioms.contains ·) with
                         | none => envDfsAux mode env fuel visited stack none strLits
                         | some bad => .error s!"kernel gate: `{d}` depends on disallowed axiom `{bad}` (only {allowedKernelAxioms} are permitted)"
@@ -2266,11 +2267,13 @@ private structure VerifyCache where
     Except String (Std.HashSet Name × Std.HashSet Name × Array Name) := do
   if isRuntimeLoopConst n then throw s!"kernel gate: unbounded `while`/`repeat`/`partial_fixpoint` loop (`{n}`) is reachable at runtime"
   let (clean, tcOk, seeds) := st
-  let modName := definingModule env n; let isTc := isToolchainModule modName; let ci? := if isTc then none else env.find? n
-  let fwMeta := !isTc && isFrameworkModule modName && ci?.any (isCompileTimeMetaDecl env n ·)
+  let modName := definingModule env n; let isTc := isToolchainModule modName; let isFw := isFrameworkModule modName
+  let ci? := if isTc then none else env.find? n
+  let fwMeta := !isTc && isFw && ci?.any (isCompileTimeMetaDecl env n ·)
+  let skipFwNode := hints.skipFramework && isFw
   let tcUnsafeImpl := isTc && (env.find? n).any (·.isUnsafe)
-  let clean ← if (!envVerifiedAll || isTc || fwMeta) && !tcUnsafeImpl then dfsClean (.axioms n hints.cleanAxiomMods) env n clean ci? else pure clean
-  if !isTc && (!envVerifiedAll || fwMeta) then verifyUserDecl env modName n ci? true hints.checkedPrivTcMods hints.privTcPartials
+  let clean ← if (!envVerifiedAll || isTc || fwMeta) && !tcUnsafeImpl && !skipFwNode then dfsClean (.axioms n hints.cleanAxiomMods) env n clean ci? else pure clean
+  if !isTc && !skipFwNode && (!envVerifiedAll || fwMeta) then verifyUserDecl env modName n ci? true hints.checkedPrivTcMods hints.privTcPartials
   let owner := (owningKernelConst? env n).getD n
   let tcOk ← if tcOk.contains owner then pure tcOk
     else if let some pm := missingPrivateTcMod? env hints.checkedPrivTcMods owner then
@@ -2280,9 +2283,11 @@ private structure VerifyCache where
     else pure (tcOk.insert owner)
   return (clean, tcOk, if !isToolchainModule (definingModule env owner) && env.contains owner then seeds.push owner else seeds)
 
-@[noinline] private def verifyReachableKernelEntry (env : Environment) (envVerifiedAll : Bool) (c : VerifyCache) (k : Name) : Except String VerifyCache := do
+@[noinline] private def verifyReachableKernelEntry (env : Environment) (envVerifiedAll skipFramework : Bool) (c : VerifyCache) (k : Name) : Except String VerifyCache := do
   let modName := definingModule env k; if isToolchainModule modName then return c
-  let ci? := env.find? k; let isFw := isFrameworkModule modName
+  let isFw := isFrameworkModule modName
+  if skipFramework && isFw then return c
+  let ci? := env.find? k
   if envVerifiedAll then
     if isFw then
       let isMeta := ci?.any (isCompileTimeMetaDecl env k ·)
@@ -2301,7 +2306,7 @@ def verifyReachableWithCSimp (env : Environment) (reachable : Array Name) (roots
   let (clean, _, kernelSeeds) ← reachable.foldlM (verifyReachableEntry env envVerifiedAll hints)
     (Std.HashSet.emptyWithCapacity (if envVerifiedAll then 64 else 1024), Std.HashSet.emptyWithCapacity 512, roots.toArray)
   let (kernelClosure, _) ← walkKernelClosure env csimpRepls false kernelSeeds (Std.HashSet.emptyWithCapacity 4096)
-  discard <| kernelClosure.foldM (verifyReachableKernelEntry env envVerifiedAll)
+  discard <| kernelClosure.foldM (verifyReachableKernelEntry env envVerifiedAll hints.skipFramework)
     { axioms := clean, partials := Std.HashSet.emptyWithCapacity 4096, mutRefs := Std.HashSet.emptyWithCapacity (if envVerifiedAll then 64 else 4096),
       cleanAxiomMods := hints.cleanAxiomMods, checkedPrivTcMods := hints.checkedPrivTcMods, privTcPartials := hints.privTcPartials }
   return csimpRepls

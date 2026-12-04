@@ -499,6 +499,10 @@ private def linuxWrapSyms (trimInit436 : Bool) : List String := ("initialize_Ini
   "static bool _G_qed_rt_initialized = false;\nLEAN_EXPORT lean_object* initialize_qed_Qed(uint8_t builtin) {\n  lean_object* res; if (_G_qed_rt_initialized) return lean_io_result_mk_ok(lean_box(0)); _G_qed_rt_initialized = true;\n  lean_initialize(); res = initialize_Init(builtin); if (lean_io_result_is_error(res)) return res; lean_dec_ref(res);\n" ++
   "\n".intercalate (syms.map callLine) ++ extraInits ++ "\n  return lean_io_result_mk_ok(lean_box(0));\n}\nLEAN_EXPORT lean_object* runtime_initialize_qed_Qed(uint8_t b) { return initialize_qed_Qed(b); }\nLEAN_EXPORT lean_object* meta_initialize_qed_Qed(uint8_t b) { (void)b; return lean_io_result_mk_ok(lean_box(0)); }\n#ifdef __cplusplus\n}\n#endif\n"
 
+private def resolveQedLibDir (linkInputs : Array String) (fwRoot : FilePath) : FilePath :=
+  (linkInputs.find? (·.endsWith "libqed_QedRuntime.a")).bind (fun p => (FilePath.mk p).parent)
+    |>.getD (fwRoot / ".lake" / "build" / "lib")
+
 @[noinline] private def buildQedRuntimeInitC (srvC : FilePath) (rtLocalMods metaLocalMods linkInputs : Array String)
     (fwRoot : FilePath) (prod trimInit436 : Bool) : IO String := do
   let archivePaths := linkInputs.filterMap fun p =>
@@ -517,8 +521,7 @@ private def linuxWrapSyms (trimInit436 : Bool) : List String := ("initialize_Ini
   for sym in extNonInit do
     if isUnlinkedCandidateSym (!metaLocalMods.isEmpty) sym && !rtSyms.contains sym && !localDefs.contains sym then
       missingSyms := missingSyms.push sym
-  let qedIrDir := (linkInputs.find? (·.endsWith "libqed_QedRuntime.a")).bind (fun p => (FilePath.mk p).parent.bind FilePath.parent)
-    |>.map (· / "ir") |>.getD (fwRoot / ".lake" / "build" / "ir")
+  let qedIrDir := (resolveQedLibDir linkInputs fwRoot).parent.map (· / "ir") |>.getD (fwRoot / ".lake" / "build" / "ir")
   let metaCFiles ← metaLocalMods.foldlM (init := #[]) fun acc m => do
     let p := modCPath m; return if ← p.pathExists then acc.push p else acc
   let (specShimC, specInitLines) ← extractSpecShimsC (missingSyms.qsort (· < ·)) rtSyms localDefs qedIrDir metaCFiles
@@ -623,15 +626,20 @@ private def classifyQedjsError (out : String) : BuildStatus :=
   let trimInit436 ← andB (!System.Platform.isOSX && prod) (return (← readTrimmed? "lean-toolchain").any (·.contains "v4.36."))
   let srvChanged ← writeIfChanged srvLean serverMainSrc
   let some linkInputs ← resolveLinkMeta genDir cObjTargets inRepo | return (false, false)
-  let nativeOlean := fwRoot / ".lake" / "build" / "lib" / "lean" / "Qed" / "Server" / "Native.olean"
+  let qedLibDir := resolveQedLibDir linkInputs fwRoot
+  let fwLibDir := fwRoot / ".lake" / "build" / "lib"
+  let nativeOlean := qedLibDir / "lean" / "Qed" / "Server" / "Native.olean"
   let srvCDeps := #[srvLean, modOlean] ++ (if ← nativeOlean.pathExists then #[nativeOlean] else #[])
   if ← orB srvChanged ((!·) <$> isUpToDate srvC srvCDeps) then
     let shExt := if System.Platform.isOSX then "dylib" else "so"
-    let fwLibDir := fwRoot / ".lake" / "build" / "lib"
-    let (rtSh, elabSh) := (fwLibDir / s!"libqed_QedRuntime.{shExt}", fwLibDir / s!"libqed_QedElab.{shExt}")
+    let findSh (base : String) : IO (Option FilePath) := do
+      let p1 := qedLibDir / s!"{base}.{shExt}"
+      if ← p1.pathExists then return some p1
+      let p2 := fwLibDir / s!"{base}.{shExt}"
+      if ← p2.pathExists then return some p2 else return none
     let mut pluginArgs : Array String := #[]
-    if ← rtSh.pathExists then pluginArgs := pluginArgs.push s!"--load-dynlib={rtSh}"
-    if ← elabSh.pathExists then pluginArgs := pluginArgs.push s!"--plugin={elabSh}"
+    if let some rtSh ← findSh "libqed_QedRuntime" then pluginArgs := pluginArgs.push s!"--load-dynlib={rtSh}"
+    if let some elabSh ← findSh "libqed_QedElab" then pluginArgs := pluginArgs.push s!"--plugin={elabSh}"
     if (← shLean q.leanPath (pluginArgs ++ #["-R", genDir.toString, srvLean.toString, "-c", srvC.toString])) != 0 then return (false, false)
   let rtInitChanged ← writeIfChanged rtInitC (← buildQedRuntimeInitC srvC rtLocalMods metaLocalMods linkInputs fwRoot prod trimInit436)
   if !(← orB (!sameServer || rtInitChanged) ((!·) <$> isUpToDate srvBin (#[srvC, rtInitC] ++ linkInputs.map FilePath.mk))) then return (true, false)

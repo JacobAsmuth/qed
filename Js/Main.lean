@@ -271,36 +271,45 @@ private def ensureEmptyStubOlean : IO System.FilePath := do
   return p
 
 private partial def collectToolchainArtsDir (dir : System.FilePath) (pfx : Name)
-    (stubArt? : Option ImportArtifacts) (acc : NameMap ImportArtifacts) : IO (NameMap ImportArtifacts) := do
+    (stubArt? : Option ImportArtifacts)
+    (acc : NameMap ImportArtifacts × NameMap ImportArtifacts) :
+    IO (NameMap ImportArtifacts × NameMap ImportArtifacts) := do
   if !(← dir.isDir) then return acc
   let entries ← dir.readDir
   let mut fileNames : Std.HashSet String := Std.HashSet.emptyWithCapacity entries.size
   for e in entries do fileNames := fileNames.insert e.fileName
-  let mut acc := acc
+  let mut (accExp, accPriv) := acc
   for e in entries do
     let fn := e.fileName
     let p := e.path
     if fn.endsWith ".olean" then
       let stem := (fn.dropEnd 6).toString
       let modName := Name.str pfx stem
-      let art := match stubArt? with
-        | some s => s
-        | none =>
-            let oleanParts := if fileNames.contains (stem ++ ".olean.server") && fileNames.contains (stem ++ ".olean.private") then
-                #[p, p.withExtension "olean.server", p.withExtension "olean.private"]
-              else #[p]
-            let hasIr := fileNames.contains (stem ++ ".ir.sig") && fileNames.contains (stem ++ ".ir")
-            ImportArtifacts.ofArrays #[oleanParts, if hasIr then #[p.withExtension "ir.sig", p.withExtension "ir"] else #[]]
-      acc := acc.insert modName art
+      match stubArt? with
+      | some s =>
+          accExp := accExp.insert modName s
+          accPriv := accPriv.insert modName s
+      | none =>
+          let irParts := if fileNames.contains (stem ++ ".ir.sig") && fileNames.contains (stem ++ ".ir") then
+              #[p.withExtension "ir.sig", p.withExtension "ir"]
+            else #[]
+          let expArt := ImportArtifacts.ofArrays #[#[p], irParts]
+          let privArt := if fileNames.contains (stem ++ ".olean.server") && fileNames.contains (stem ++ ".olean.private") then
+              ImportArtifacts.ofArrays #[#[p, p.withExtension "olean.server", p.withExtension "olean.private"], irParts]
+            else expArt
+          accExp := accExp.insert modName expArt
+          accPriv := accPriv.insert modName privArt
     else if !fn.contains '.' then
       if ← p.isDir then
-        acc ← collectToolchainArtsDir p (Name.str pfx fn) stubArt? acc
-  return acc
+        (accExp, accPriv) ← collectToolchainArtsDir p (Name.str pfx fn) stubArt? (accExp, accPriv)
+  return (accExp, accPriv)
 
-private def exportedOleanArt (olean : System.FilePath) : IO ImportArtifacts := do
-  let srv := olean.withExtension "olean.server"; let priv := olean.withExtension "olean.private"
-  let hasPriv ← if ← srv.pathExists then priv.pathExists else pure false
-  let oleanParts := if hasPriv then #[olean, srv, priv] else #[olean]
+private def exportedOleanArt (olean : System.FilePath) (withPriv : Bool := false) : IO ImportArtifacts := do
+  let oleanParts ← if withPriv then
+      let srv := olean.withExtension "olean.server"; let priv := olean.withExtension "olean.private"
+      let hasPriv ← if ← srv.pathExists then priv.pathExists else pure false
+      pure (if hasPriv then #[olean, srv, priv] else #[olean])
+    else pure #[olean]
   let irSig := olean.withExtension "ir.sig"; let ir := olean.withExtension "ir"
   let hasIr ← if ← irSig.pathExists then ir.pathExists else pure false
   return ImportArtifacts.ofArrays #[oleanParts, if hasIr then #[irSig, ir] else #[]]
@@ -310,29 +319,37 @@ private def importExportedCore (rootImps : Array Import) (arts : NameMap ImportA
   finalizeImport st rootImps {} (trustLevel := 1024) (leakEnv := true) (loadExts := false) (level := .exported) (isModule := false)
 
 private def insertRootToolchainArt (sysLib : System.FilePath) (root : Name)
-    (stubArt? : Option ImportArtifacts) (acc : NameMap ImportArtifacts) : IO (NameMap ImportArtifacts) := do
+    (stubArt? : Option ImportArtifacts)
+    (acc : NameMap ImportArtifacts × NameMap ImportArtifacts) :
+    IO (NameMap ImportArtifacts × NameMap ImportArtifacts) := do
   let stem := root.toString; let olean := sysLib / (stem ++ ".olean")
-  let mut acc := acc
+  let mut (accExp, accPriv) := acc
   if ← olean.pathExists then
-    let art ← match stubArt? with | some s => pure s | none => exportedOleanArt olean
-    acc := acc.insert root art
-  collectToolchainArtsDir (sysLib / stem) root stubArt? acc
+    match stubArt? with
+    | some s =>
+        accExp := accExp.insert root s
+        accPriv := accPriv.insert root s
+    | none =>
+        accExp := accExp.insert root (← exportedOleanArt olean false)
+        accPriv := accPriv.insert root (← exportedOleanArt olean true)
+  collectToolchainArtsDir (sysLib / stem) root stubArt? (accExp, accPriv)
 
-initialize toolchainArtsCacheRef : IO.Ref (Option (NameMap ImportArtifacts × NameMap ImportArtifacts)) ← IO.mkRef none
+initialize toolchainArtsCacheRef : IO.Ref (Option (NameMap ImportArtifacts × NameMap ImportArtifacts × NameMap ImportArtifacts)) ← IO.mkRef none
 
-private def getToolchainArts : IO (NameMap ImportArtifacts × NameMap ImportArtifacts) := do
+private def getToolchainArts : IO (NameMap ImportArtifacts × NameMap ImportArtifacts × NameMap ImportArtifacts) := do
   if let some cached ← toolchainArtsCacheRef.get then return cached
   let sysLib := (← Lean.findSysroot) / "lib" / "lean"
   let emptyStub ← ensureEmptyStubOlean
   let stubArt := ImportArtifacts.ofArrays #[#[emptyStub], #[emptyStub]]
-  let mut arts : NameMap ImportArtifacts := {}
-  arts ← insertRootToolchainArt sysLib `Lean (some stubArt) arts
-  arts ← insertRootToolchainArt sysLib `Lake (some stubArt) arts
-  arts ← insertRootToolchainArt sysLib `Init none arts
-  arts ← insertRootToolchainArt sysLib `Std none arts
-  let stubAll := arts.foldl (init := ({} : NameMap ImportArtifacts)) fun acc m _ => acc.insert m stubArt
-  toolchainArtsCacheRef.set (some (arts, stubAll))
-  return (arts, stubAll)
+  let mut pair : NameMap ImportArtifacts × NameMap ImportArtifacts := ({}, {})
+  pair ← insertRootToolchainArt sysLib `Lean (some stubArt) pair
+  pair ← insertRootToolchainArt sysLib `Lake (some stubArt) pair
+  pair ← insertRootToolchainArt sysLib `Init none pair
+  pair ← insertRootToolchainArt sysLib `Std none pair
+  let stubAll := pair.1.foldl (init := ({} : NameMap ImportArtifacts)) fun acc m _ => acc.insert m stubArt
+  let res := (pair.1, pair.2, stubAll)
+  toolchainArtsCacheRef.set (some res)
+  return res
 
 private def initExportedAxiomsExt (env : Environment) : IO Environment := do
   let pExts ← Lean.persistentEnvExtensionsRef.get
@@ -352,8 +369,11 @@ private def anyRootIsModule (modNames : Array Name) : IO Bool := do
     if ← (OLeanLevel.private.adjustFileName olean).pathExists then return true
   return false
 
-private def importWithRootWrapper (arts : NameMap ImportArtifacts) (modRoots nonModRoots : Array Name) : IO Environment := do
-  let modImps := modRoots.map fun m => ({ module := m, isExported := true, isMeta := true, importAll := true } : Import)
+private def importWithRootWrapper (arts : NameMap ImportArtifacts)
+    (modAllRoots modPubRoots nonModRoots : Array Name) : IO Environment := do
+  let modImps :=
+    (modAllRoots.map fun m => ({ module := m, isExported := true, isMeta := true, importAll := true } : Import)) ++
+    (modPubRoots.map fun m => ({ module := m, isExported := true, isMeta := true, importAll := false } : Import))
   if nonModRoots.isEmpty then
     return ← importExportedCore modImps arts
   let rootPath := (← stubDirPath) / s!"qed_root_{← IO.monoNanosNow}.olean"
@@ -371,21 +391,41 @@ private def importWithRootWrapper (arts : NameMap ImportArtifacts) (modRoots non
     try IO.FS.removeFile rootPath catch _ => pure ()
     throw e
 
-private def discoverAndImportModules (modNames : Array Name) (arts stubAll : NameMap ImportArtifacts) : IO Environment := do
-  let discImps := modNames.map fun m => ({ module := m } : Import)
+private def discoverAndImportModules (modNames : Array Name)
+    (artsExp artsPriv stubAll : NameMap ImportArtifacts) (skipQed : Bool) : IO Environment := do
+  let wantElab := modNames.any (·.getRoot == `QedElab)
+  let discImps := modNames.map fun m => ({ module := m, isMeta := wantElab } : Import)
   let (_, stDisc) ← (importModulesCore discImps (globalLevel := .private) (arts := stubAll)).run
   let envDisc ← finalizeImport stDisc discImps {} (trustLevel := 1024) (leakEnv := false) (loadExts := false)
   let (mNames, mData) := (envDisc.header.moduleNames, envDisc.header.moduleData)
   let n := min mNames.size mData.size
-  let wantElab := modNames.any (·.getRoot == `QedElab)
-  let mut modRoots : Array Name := #[]
+  let mut modAllRoots : Array Name := #[]
+  let mut modPubRoots : Array Name := #[]
   let mut nonModRoots : Array Name := #[]
+  let mut needTcPriv := false
   for i in [:n] do
     let m := mNames[i]!
     if !Js.isToolchainModule m && (wantElab || m.getRoot != `QedElab) then
-      if mData[i]!.isModule then modRoots := modRoots.push m
+      let md := mData[i]!
+      if md.isModule then
+        if !skipQed || !Js.isFrameworkModule m then
+          modAllRoots := modAllRoots.push m
+          if !needTcPriv && md.imports.any (fun imp => imp.importAll && Js.isToolchainModule imp.module) then
+            needTcPriv := true
+        else if modNames.contains m then
+          modPubRoots := modPubRoots.push m
       else nonModRoots := nonModRoots.push m
-  importWithRootWrapper arts modRoots nonModRoots
+  let mut arts := if needTcPriv then artsPriv else artsExp
+  if !wantElab then
+    if let some stubArt := stubAll.find? `Lean then
+      arts := arts.insert `QedElab stubArt
+  if skipQed then
+    for i in [:n] do
+      let m := mNames[i]!
+      if Js.isFrameworkModule m && m.getRoot != `QedElab && mData[i]!.isModule then
+        let ol ← Lean.findOLean m
+        arts := arts.insert m (← exportedOleanArt ol false)
+  importWithRootWrapper arts modAllRoots modPubRoots nonModRoots
 
 private def hasUnupgradedNonTcModule (env : Environment) : Bool :=
   let (mNames, mData) := (env.header.moduleNames, env.header.moduleData)
@@ -393,26 +433,28 @@ private def hasUnupgradedNonTcModule (env : Environment) : Bool :=
     let m := mNames[i]!
     m != `__qed_root && !Js.isToolchainModule m && mData[i]!.isModule
 
-private def importRaw (mods : List String) : IO Environment := do
+private def importRaw (mods : List String) (skipQed : Bool := false) : IO Environment := do
   let modNames := (mods.map String.toName).toArray
   if modNames.any fun m => let r := m.getRoot; r == `Lean || r == `Lake then
     return ← importModules (modNames.map fun m => ({ module := m } : Import)) {} (trustLevel := 1024) (leakEnv := true) (loadExts := false)
-  let (arts, stubAll) ← getToolchainArts
+  let (artsExp, artsPriv, stubAll) ← getToolchainArts
+  let wantElab := modNames.any (·.getRoot == `QedElab)
   let env ← if ← anyRootIsModule modNames then
-      discoverAndImportModules modNames arts stubAll
+      discoverAndImportModules modNames artsExp artsPriv stubAll skipQed
     else
-      let fastEnv ← importWithRootWrapper arts #[] modNames
-      if hasUnupgradedNonTcModule fastEnv then discoverAndImportModules modNames arts stubAll else pure fastEnv
+      let fastArts := if !wantElab then (stubAll.find? `Lean).elim artsExp (artsExp.insert `QedElab ·) else artsExp
+      let fastEnv ← importWithRootWrapper fastArts #[] #[] modNames
+      if hasUnupgradedNonTcModule fastEnv then discoverAndImportModules modNames artsExp artsPriv stubAll skipQed else pure fastEnv
   initExportedAxiomsExt env
 
-private def loadEnvWithCache (mods : List String) : IO (Environment × VerifyCacheCtx) := do
-  let env ← importRaw mods
+private def loadEnvWithCache (mods : List String) (skipQed : Bool := false) : IO (Environment × VerifyCacheCtx) := do
+  let env ← importRaw mods skipQed
   let stamps ← verifyModuleProvenance env
   let ctx ← loadVerifyCacheCtx env stamps
   return (env, ctx)
 
-private def loadEnv (mods : List String) : IO Environment := do
-  let env ← importRaw mods; discard <| verifyModuleProvenance env; return env
+private def loadEnv (mods : List String) (skipQed : Bool := false) : IO Environment := do
+  let env ← importRaw mods skipQed; discard <| verifyModuleProvenance env; return env
 
 private structure JsCliFlags where
   min : Bool := false
@@ -539,7 +581,7 @@ private def savePrivTcCache (st : PrivTcCache) : IO Unit := do
   catch _ => pure ()
 
 private def inspectToolchainPrivatePartials (pm : Name) : IO (Array Name) := do
-  let (_, stubAll) ← getToolchainArts
+  let (_, _, stubAll) ← getToolchainArts
   let olean ← Lean.findOLean pm
   let sFile := OLeanLevel.server.adjustFileName olean
   let pFile := OLeanLevel.private.adjustFileName olean
@@ -593,7 +635,7 @@ private def runWithVerifyFallback {α : Type} (env : Environment) (baseHints : J
       if (extractNeedTcPriv? firstErr).isNone && (extractMissingIrDecl? firstErr).isNone then
         return (env, .error firstErr)
       let sysLib := (← Lean.findSysroot) / "lib" / "lean"
-      let (_, stubAll) ← getToolchainArts
+      let (_, _, stubAll) ← getToolchainArts
       let rec go : Nat → Environment → Std.HashSet Name → String → IO (Environment × Except String α)
         | 0, curEnv, _, err => return (curEnv, .error err)
         | fuel + 1, curEnv, loadedIr, err => do
@@ -636,8 +678,8 @@ private def buildJsBundle (env : Environment) (avail? : Option (Std.HashSet Stri
   if let some avail := avail? then orThrow (Js.checkRtExterns avail externs)
   return (js, smJson, mapName)
 
-private def tryImportWithCache (mods : List String) : IO (Option (Environment × VerifyCacheCtx)) := (some <$> loadEnvWithCache mods) <|> pure none
-private def tryImportRaw (mods : List String) : IO (Option Environment) := (some <$> importRaw mods) <|> pure none
+private def tryImportWithCache (mods : List String) (skipQed : Bool := false) : IO (Option (Environment × VerifyCacheCtx)) := (some <$> loadEnvWithCache mods skipQed) <|> pure none
+private def tryImportRaw (mods : List String) (skipQed : Bool := false) : IO (Option Environment) := (some <$> importRaw mods skipQed) <|> pure none
 
 private def verifyLoadedEnv (env : Environment) (ctx : VerifyCacheCtx) (skipFw : Bool) : IO Nat := do
   let (_, res) ← runWithVerifyFallback env ctx.hints fun e h => Js.verifyProjectEnv e skipFw h
@@ -648,8 +690,8 @@ private def verifyLoadedEnv (env : Environment) (ctx : VerifyCacheCtx) (skipFw :
 private partial def verifyModBatch (mods : List String) (skipFw : Bool) : IO Nat := do
   match mods with
   | [] => pure 0
-  | [m] => let (env, ctx) ← loadEnvWithCache [m]; verifyLoadedEnv env ctx skipFw
-  | _ => if let some (env, ctx) ← tryImportWithCache mods then verifyLoadedEnv env ctx skipFw
+  | [m] => let (env, ctx) ← loadEnvWithCache [m] skipFw; verifyLoadedEnv env ctx skipFw
+  | _ => if let some (env, ctx) ← tryImportWithCache mods skipFw then verifyLoadedEnv env ctx skipFw
          else let mid := mods.length / 2; pure ((← verifyModBatch (mods.take mid) skipFw) + (← verifyModBatch (mods.drop mid) skipFw))
 
 private unsafe def evalCssForAppUnsafe (env : Environment) (appName : Name) : IO (String × List String) := do
@@ -777,14 +819,14 @@ private def buildDeployManifest (env : Environment) (rootMod : String) (deployNa
 private def prepareDeployManifest (rootMod : String) (rest : List String) (initSkipQed : Bool := false) :
     IO (Nat × Qed.Deploy.DeployManifest × Option Qed.Cloud.DeploySpec × Option String) := do
   let (flags, mods) ← orThrow (parseJsFlags rest { skipQed := initSkipQed })
-  let (env, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods)
+  let (env, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods) flags.skipQed
   let verifiedDecls ← verifyLoadedEnv env ctx (skipFw := flags.skipQed)
   let (manifest, deploy?) ← buildDeployManifest env rootMod flags.deployName? flags.assetsDir?
   return (verifiedDecls, manifest, deploy?, flags.deployOut?.map (·.1))
 
 private def extractDbSchemaBaseline (rootMod : String) (rest : List String) (initSkipQed : Bool := false) : IO Qed.Server.Db.Migrate.SchemaBaseline := do
   let (flags, mods) ← orThrow (parseJsFlags rest { skipQed := initSkipQed })
-  let (env, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods)
+  let (env, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods) (flags.skipQed || flags.skipVerify)
   if !flags.skipVerify then discard <| verifyLoadedEnv env ctx (skipFw := flags.skipQed)
   let srvReg := readNameMapExt Qed.serverRegistry (·.serverName) env
   let dbReg := readNameMapExt Qed.Server.databaseRegistry (·.dbName) env
@@ -816,7 +858,7 @@ private def extractDbSchemaBaseline (rootMod : String) (rest : List String) (ini
   return Qed.Server.Db.Migrate.SchemaBaseline.mkChecked rootMod snaps
 
 private def verifyModsAuto (mods : List String) (skipFw : Bool) : IO Nat := do
-  if let some (env, ctx) ← tryImportWithCache mods then verifyLoadedEnv env ctx skipFw
+  if let some (env, ctx) ← tryImportWithCache mods skipFw then verifyLoadedEnv env ctx skipFw
   else let (fw, usr) := mods.partition (Js.isFrameworkModule ·.toName); pure ((← verifyModBatch fw skipFw) + (← verifyModBatch usr skipFw))
 
 private def writeOrPrint (outPath rendered summary : String) : IO Unit := do
@@ -858,7 +900,7 @@ def main (args : List String) : IO Unit := do
     orThrow (Js.checkRtExterns (Js.rtExports (← IO.FS.readFile rtPath)) externs)
   | "--check-leak-each" :: rest =>
     let (mod, decls) ← parseModDecls "usage: qedjs --check-leak-each <module> <decl1> [<decl2> ...]" rest
-    let mut env ← loadEnv [mod]; let mut failed := 0
+    let mut env ← loadEnv [mod] preSkip; let mut failed := 0
     for decl in decls do
       let (env', res) ← runWithVerifyFallback env {} fun e h => Js.collectProgramExterns e [(parseEntry decl).1] false h
       env := env'
@@ -871,7 +913,7 @@ def main (args : List String) : IO Unit := do
     if failed > 0 then fail s!"leak gate check failed for {failed}/{decls.length} declaration(s) in `{mod}`"
   | "--verify-decl-each" :: rest =>
     let (mod, decls) ← parseModDecls "usage: qedjs --verify-decl-each <module> [--] <decl1> [<decl2> ...]" rest
-    let env ← loadEnv [mod]
+    let env ← loadEnv [mod] preSkip
     let (_, res) ← runWithVerifyFallback env {} fun e h => do
       let items ← Js.verifyDeclsInModule e mod.toName (decls.map String.toName) h
       if let some needErr := items.findSome? fun | (_, .error err) => if err.startsWith Js.needTcPrivPrefix then some err else none | _ => none then
@@ -884,9 +926,10 @@ def main (args : List String) : IO Unit := do
     match splitDashes cleanArgs with
     | (out :: mods, rest) =>
       let extraMods := flags.verifyMods.filter (!mods.contains ·)
-      let (env, extraInEnv) ← if extraMods.isEmpty then pure (← importRaw mods, true)
-        else if let some combined ← tryImportRaw (mods ++ extraMods) then pure (combined, true) else pure (← importRaw mods, false)
       let doVerify := flags.css?.isSome || flags.deployOut?.isSome || !flags.verifyMods.isEmpty
+      let skipQedImp := flags.skipQed || (!doVerify && flags.skipVerify)
+      let (env, extraInEnv) ← if extraMods.isEmpty then pure (← importRaw mods skipQedImp, true)
+        else if let some combined ← tryImportRaw (mods ++ extraMods) skipQedImp then pure (combined, true) else pure (← importRaw mods skipQedImp, false)
       let stamps ← verifyModuleProvenance env
       let avail? ← flags.rt?.mapM fun rtPath => Js.rtExports <$> IO.FS.readFile rtPath
       let runApp? := flags.runApp?.map (parseEntry · |>.1)
@@ -900,7 +943,7 @@ def main (args : List String) : IO Unit := do
           | some (_, rootMod) => some <$> (·.1) <$> buildDeployManifest env rootMod flags.deployName? none
           | none => pure none
         else pure none
-      let (js, smJson, mapName) ← buildJsBundle env avail? out rest flags.min flags.sourceMap runApp? (envVerifiedAll := doVerify && !flags.skipQed) cacheCtx.hints
+      let (js, smJson, mapName) ← buildJsBundle env avail? out rest flags.min flags.sourceMap runApp? (envVerifiedAll := doVerify && !flags.skipQed) { cacheCtx.hints with skipFramework := skipQedImp }
       let cssRes? ← match flags.css? with
         | some (_, appDecl) => try pure (some (← evalCssForApp env (parseEntry appDecl).1)) catch _ => pure none
         | none => pure none

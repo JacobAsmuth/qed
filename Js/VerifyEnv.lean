@@ -32,7 +32,22 @@ private def rootTwoAux : Name → Option String → Option (String × Option Str
   | .str .anonymous r, second => some (r, second) | .str p s, _ => rootTwoAux p (some s) | .num p _, _ => rootTwoAux p none | .anonymous, _ => none
 private def metaLeanPrefixes : Array String := #["Syntax", "TSyntax", "Macro", "Elab", "Meta", "Parser", "PrettyPrinter", "Environment", "IR"]
 private def isMetaNamespaceConst (env : Environment) (n : Name) : Bool :=
-  match rootTwoAux n none with | some ("Lean", some s) => metaLeanPrefixes.any (s.startsWith ·) && isToolchainModule (definingModule env n) | _ => false
+  match rootTwoAux n none with
+  | some ("Lean", some s) =>
+      let dm := definingModule env n
+      metaLeanPrefixes.any (s.startsWith ·) && (isToolchainModule dm || dm.isAnonymous)
+  | _ => false
+
+private instance : MonadEnv (ReaderM Environment) where
+  getEnv := read
+  modifyEnv _ := pure ()
+
+@[inline] private def pureCollectAxioms (env : Environment) (n : Name) : Array Name :=
+  (Lean.collectAxioms (m := ReaderM Environment) n).run env
+
+@[inline] def moduleIrEntries (env : Environment) (modIdx : Nat) : Array Lean.IR.Decl :=
+  let ir := Lean.IR.declMapExt.getModuleIREntries env modIdx
+  if ir.isEmpty then Lean.IR.declMapExt.getModuleEntries env modIdx else ir
 
 @[noinline] private def mkNameSet (s : String) : Std.HashSet Name :=
   ((s.replace "\n" " ").splitOn " ").foldl (init := {}) fun acc w =>
@@ -184,18 +199,54 @@ private def pushConstDeps (ci : ConstantInfo) (clean : Std.HashSet Name) (stack 
   match ci with
   | .defnInfo v | .thmInfo v | .opaqueInfo v => pushExprDeps v.value clean s | .inductInfo v => v.ctors.foldl (pushUnseen clean) s
   | .ctorInfo v => if withRecAll then pushUnseen clean s v.name else s | .recInfo v => if withRecAll then v.all.foldl (pushUnseen clean) s else s | _ => s
+mutual
+def callees : Lean.IR.FnBody → Array Name → Array Name
+  | .vdecl _ _ e b, acc => callees b (match e with | .fap c _ | .pap c _ => acc.push c | _ => acc)
+  | .jdecl _ _ v b, acc => callees b (callees v acc)
+  | .case _ _ _ alts, acc => calleesAlts alts.toList acc
+  | .set _ _ _ b, acc | .setTag _ _ b, acc | .uset _ _ _ b, acc | .sset _ _ _ _ _ b, acc
+  | .inc _ _ _ _ b, acc | .dec _ _ _ _ b, acc | .del _ b, acc => callees b acc
+  | .ret _, acc | .jmp _ _, acc | .unreachable, acc => acc
+
+def calleesAlts : List Lean.IR.Alt → Array Name → Array Name
+  | [], acc => acc | .ctor _ b :: rest, acc | .default b :: rest, acc => calleesAlts rest (callees b acc)
+end
+
+private def pushIrCallees (env : Environment) (n : Name) (clean : Std.HashSet Name) (stack : Array Name) : Array Name :=
+  match Lean.IR.findEnvDecl env n with
+  | some (.fdecl (body := b) ..) => (callees b #[]).foldl (pushUnseen clean) stack
+  | _ => stack
 private def pushValAndImplDeps (env : Environment) (n : Name) (ci? : Option ConstantInfo) (clean : Std.HashSet Name) (stack : Array Name) : Array Name :=
   let s := (Compiler.getImplementedBy? env n).elim stack (pushUnseen clean stack)
-  match ci? with | some (.defnInfo v) | some (.opaqueInfo v) => pushExprDeps v.value clean s | _ => s
+  match ci? with
+  | some (.defnInfo v) | some (.opaqueInfo v) => pushExprDeps v.value clean s
+  | some (.axiomInfo _) =>
+      if isToolchainModule (definingModule env n) then
+        pushIrCallees env (Name.str n "_redArg") clean (pushIrCallees env n clean s)
+      else s
+  | _ => s
 
 private def isAllowedToolchainPartialBase (c : Name) : Bool :=
   let base := match c with | .str p "_unsafe_rec" => p | n => n
   base == `Nat.toSubDigitsAux || base == `Nat.toSuperDigitsAux || base == `Lean.Name.needsNoEscapeAsciiRest || isWfFixLeaf false base
 def isForbiddenToolchainPartial (env : Environment) (c : Name) : Bool :=
-  isToolchainModule (definingModule env c) && !withPriv isAllowedToolchainPartialBase c &&
-  match env.find? c with
-  | some (.opaqueInfo _) => !Lean.isExtern env c && env.contains (Name.str c "_unsafe_rec")
-  | some (.defnInfo dv) => dv.safety == .partial && !isTotalCompilerAux env c | _ => false
+  let dm := definingModule env c
+  if dm.isAnonymous then
+    let r := c.getRoot
+    (r == `Lean || r == `Lake) && !isMetaNamespaceConst env c
+  else
+    isToolchainModule dm && !withPriv isAllowedToolchainPartialBase c &&
+    match env.find? c with
+    | some (.opaqueInfo _) => !Lean.isExtern env c && env.contains (Name.str c "_unsafe_rec")
+    | some (.defnInfo dv) => dv.safety == .partial && !isTotalCompilerAux env c
+    | some (.axiomInfo _) =>
+        !Lean.isExtern env c &&
+        match Lean.getOriginalConstKind? env c with
+        | some .opaque => env.contains (Name.str c "_unsafe_rec")
+        | _ => match c with
+            | .str root "_unsafe_rec" => Lean.getOriginalConstKind? env root == some .opaque
+            | _ => false
+    | _ => false
 private def forbiddenCustomClass (c : Name) : Bool := c == `Std.Iterator || c == `Std.IteratorLoop || c == `Std.Stream || c == `Std.PRange.UpwardEnumerable
 private def metaAliasAllowlist : Std.HashSet Name := mkNameSet "
   Lean.MacroM Lean.Macro Lean.CoreM Lean.Meta.MetaM Lean.Elab.Command.CommandElabM Lean.Elab.Command.CommandElab
@@ -229,19 +280,6 @@ private def verifyCSimpClean (env : Environment) : Except String (Std.HashMap Na
   let (bad?, repls) := collectCSimpData env; bad?.elim (.ok repls) fun (modName, declName) => .error (csimpErr declName modName)
 private def owningKernelConst? (env : Environment) : Name → Option Name
   | .anonymous => none | n => if env.contains n then some n else match n with | .str p _ | .num p _ => owningKernelConst? env p | .anonymous => none
-
-mutual
-def callees : Lean.IR.FnBody → Array Name → Array Name
-  | .vdecl _ _ e b, acc => callees b (match e with | .fap c _ | .pap c _ => acc.push c | _ => acc)
-  | .jdecl _ _ v b, acc => callees b (callees v acc)
-  | .case _ _ _ alts, acc => calleesAlts alts.toList acc
-  | .set _ _ _ b, acc | .setTag _ _ b, acc | .uset _ _ _ b, acc | .sset _ _ _ _ _ b, acc
-  | .inc _ _ _ _ b, acc | .dec _ _ _ _ b, acc | .del _ b, acc => callees b acc
-  | .ret _, acc | .jmp _ _, acc | .unreachable, acc => acc
-
-def calleesAlts : List Lean.IR.Alt → Array Name → Array Name
-  | [], acc => acc | .ctor _ b :: rest, acc | .default b :: rest, acc => calleesAlts rest (callees b acc)
-end
 
 @[inline] private def hasOwnerMarker (env : Environment) (owner marker : Name) : Bool := !owner.isAnonymous && env.contains (owner ++ marker)
 
@@ -2048,6 +2086,10 @@ private def envDfsAux (mode : DfsMode) (env : Environment) :
                   else match firstCi?.orElse fun _ => env.find? n with
                   | some (.axiomInfo ax) =>
                       if allowedKernelAxioms.contains ax.name && !ax.isUnsafe then envDfsAux mode env fuel visited stack none strLits
+                      else if isToolchainModule (definingModule env n) && Lean.getOriginalConstKind? env n != some .axiom then
+                        match (pureCollectAxioms env n).find? (!allowedKernelAxioms.contains ·) with
+                        | none => envDfsAux mode env fuel visited stack none strLits
+                        | some bad => .error s!"kernel gate: `{d}` depends on disallowed axiom `{bad}` (only {allowedKernelAxioms} are permitted)"
                       else .error s!"kernel gate: `{d}` depends on disallowed axiom `{ax.name}` (only {allowedKernelAxioms} are permitted)"
                   | some ci => envDfsAux mode env fuel visited (pushConstDeps ci visited stack) none strLits
                   | none => envDfsAux mode env fuel visited stack none strLits
@@ -2279,7 +2321,7 @@ private def verifySlices (env : Environment) (slices : Array VerifySlice) (initC
       verifyRangeAux consts sl.cEnd (verifyConstEntry env modName isNonFw csimpThms) (sl.cEnd - sl.cStart) sl.cStart c
     else pure c
     let c ← if sl.irStart < sl.irEnd then
-      let irEntries := Lean.IR.declMapExt.getModuleEntries env sl.modIdx
+      let irEntries := moduleIrEntries env sl.modIdx
       verifyRangeAux irEntries sl.irEnd (verifyIrDeclEntry env sl.modIr modName isNonFw) (sl.irEnd - sl.irStart) sl.irStart c
     else pure c
     return (c, cnt + (sl.cEnd - sl.cStart))
@@ -2313,9 +2355,13 @@ private def sanitizeVerifiedFwMods (env : Environment) (verifiedFwMods : Array B
 def isAxiomCacheTarget (m : Name) (fwVerified : Bool) : Bool :=
   fwVerified || m.getRoot == `Init || m.getRoot == `Std
 
-private def constHitsDirty (dirty : Std.HashSet Name) (ci : ConstantInfo) : Bool :=
+private def constHitsDirty (env : Environment) (isExportedTc : Bool) (dirty : Std.HashSet Name) (ci : ConstantInfo) : Bool :=
   match ci with
-  | .axiomInfo ax => !(allowedKernelAxioms.contains ax.name && !ax.isUnsafe)
+  | .axiomInfo ax =>
+      if allowedKernelAxioms.contains ax.name && !ax.isUnsafe then false
+      else if isExportedTc && Lean.getOriginalConstKind? env ax.name != some .axiom then
+        (pureCollectAxioms env ax.name).any (!allowedKernelAxioms.contains ·)
+      else true
   | .defnInfo v | .thmInfo v | .opaqueInfo v =>
       !dirty.isEmpty && (exprHasConst dirty.contains ci.type || exprHasConst dirty.contains v.value)
   | .inductInfo v => !dirty.isEmpty && (exprHasConst dirty.contains ci.type || v.ctors.any dirty.contains)
@@ -2323,32 +2369,32 @@ private def constHitsDirty (dirty : Std.HashSet Name) (ci : ConstantInfo) : Bool
   | .recInfo v    => !dirty.isEmpty && (exprHasConst dirty.contains ci.type || v.all.any dirty.contains)
   | _             => !dirty.isEmpty && exprHasConst dirty.contains ci.type
 
-private def scanModDirtyFixpoint (consts : Array ConstantInfo) :
+private def scanModDirtyFixpoint (env : Environment) (isExportedTc : Bool) (consts : Array ConstantInfo) :
     Nat → Std.HashSet Name → Bool → Std.HashSet Name × Bool
   | 0, dirty, anyDirty => (dirty, anyDirty)
   | fuel + 1, dirty, anyDirty =>
       let (dirty', added) := consts.foldl (init := (dirty, false)) fun (d, ch) ci =>
         if d.contains ci.name then (d, ch)
-        else if constHitsDirty d ci then (d.insert ci.name, true)
+        else if constHitsDirty env isExportedTc d ci then (d.insert ci.name, true)
         else (d, ch)
-      if added then scanModDirtyFixpoint consts fuel dirty' true else (dirty', anyDirty)
+      if added then scanModDirtyFixpoint env isExportedTc consts fuel dirty' true else (dirty', anyDirty)
 
-private def scanModNewlyDirty (consts : Array ConstantInfo) (baseDirty : Std.HashSet Name) : Bool × Array Name :=
-  let (d', anyDirty) := scanModDirtyFixpoint consts (consts.size + 1) baseDirty false
+private def scanModNewlyDirty (env : Environment) (isExportedTc : Bool) (consts : Array ConstantInfo) (baseDirty : Std.HashSet Name) : Bool × Array Name :=
+  let (d', anyDirty) := scanModDirtyFixpoint env isExportedTc consts (consts.size + 1) baseDirty false
   if !anyDirty then (false, #[])
   else (true, consts.foldl (init := #[]) fun acc ci => if !baseDirty.contains ci.name && d'.contains ci.name then acc.push ci.name else acc)
 
-private def computeDirtyFixpoint (modData : Array ModuleData) (idxMap : Std.HashMap Name Nat) (n : Nat) :
+private def computeDirtyFixpoint (env : Environment) (modNames : Array Name) (modData : Array ModuleData) (idxMap : Std.HashMap Name Nat) (n : Nat) :
     Nat → Array Nat → Std.HashSet Name → Array Bool → Array Bool
   | 0, _, _, _ => Array.replicate n true
   | fuel + 1, cands, dirty, dirtyMod =>
       if cands.isEmpty then dirtyMod
       else
-        let nW := min 8 cands.size
+        let nW := min 4 cands.size
         let chunk := (cands.size + nW - 1) / nW
         let tasks := nW.fold (init := #[]) fun w _ acc =>
           let s := w * chunk; let e := min cands.size (s + chunk)
-          if s < e then acc.push (Task.spawn fun _ => (cands.extract s e).map fun i => (i, scanModNewlyDirty modData[i]!.constants dirty)) else acc
+          if s < e then acc.push (Task.spawn fun _ => (cands.extract s e).map fun i => (i, scanModNewlyDirty env (modData[i]!.isModule && isToolchainModule modNames[i]!) modData[i]!.constants dirty)) else acc
         let (dirty', dirtyMod', newDirtyMod, grew) := tasks.foldl (init := (dirty, dirtyMod, Array.replicate n false, false)) fun st t =>
           t.get.foldl (init := st) fun (d, dm, ndm, g) (i, (anyD, added)) =>
             if !anyD then (d, dm, ndm, g)
@@ -2362,7 +2408,7 @@ private def computeDirtyFixpoint (modData : Array ModuleData) (idxMap : Std.Hash
               match idxMap.get? imp.module with | some j => newDirtyMod.getD j false || aff.getD j false | none => false
             aff.push hit
           let nextCands := cands.filter fun i => impAffected[i]!
-          computeDirtyFixpoint modData idxMap n fuel nextCands dirty' dirtyMod'
+          computeDirtyFixpoint env modNames modData idxMap n fuel nextCands dirty' dirtyMod'
 
 def computeCleanAxiomMods (env : Environment) (initClean : Array Bool) (verifiedFw : Array Bool) : Array Bool :=
   let (modNames, modData) := (env.header.moduleNames, env.header.moduleData)
@@ -2378,10 +2424,10 @@ def computeCleanAxiomMods (env : Environment) (initClean : Array Bool) (verified
   let (dirty0, dirtyMod0, cands0) := n.fold (init := (Std.HashSet.emptyWithCapacity 64, Array.replicate n false, Array.mkEmpty n)) fun i _ (d, dm, cs) =>
     if init[i]! || !tracked[i]! then (d, dm, cs)
     else if modNames[i]! == `Init.Prelude then
-      let (d', anyD) := scanModDirtyFixpoint modData[i]!.constants (modData[i]!.constants.size + 1) d false
+      let (d', anyD) := scanModDirtyFixpoint env (modData[i]!.isModule && isToolchainModule modNames[i]!) modData[i]!.constants (modData[i]!.constants.size + 1) d false
       (d', if anyD then dm.set! i true else dm, cs)
     else (d, dm, cs.push i)
-  let dirtyMod := computeDirtyFixpoint modData idxMap n (n + 1) cands0 dirty0 dirtyMod0
+  let dirtyMod := computeDirtyFixpoint env modNames modData idxMap n (n + 1) cands0 dirty0 dirtyMod0
   n.fold (init := init) fun i _ acc => if tracked[i]! && !dirtyMod[i]! then acc.set! i true else acc
 
 def verifyProjectEnv (env : Environment) (skipFramework : Bool := false) (hints : VerifyHints := {}) : Except String Nat := do
@@ -2396,7 +2442,7 @@ def verifyProjectEnv (env : Environment) (skipFramework : Bool := false) (hints 
       let cSz := modData[i]!.constants.size
       if isFrameworkModule m && fwOk.getD i false then (sls, wTot, cCnt + cSz)
       else
-        let irEntries := Lean.IR.declMapExt.getModuleEntries env i; let irSz := irEntries.size
+        let irEntries := moduleIrEntries env i; let irSz := irEntries.size
         if cSz == 0 && irSz == 0 then (sls, wTot, cCnt)
         else
           let isNonFw := !isFrameworkModule m
@@ -2413,12 +2459,12 @@ def verifyProjectEnv (env : Environment) (skipFramework : Bool := false) (hints 
   if slices.isEmpty then return cachedCnt
   if totalWeight < 3500 || slices.size < 4 then
     return cachedCnt + (← verifySlices env (slices.map Prod.fst) (max 2048 (totalWeight * 2)) cleanMods)
-  let nWorkers := min 8 slices.size
+  let nWorkers := min 4 slices.size
   let (buckets, _) := (slices.qsort (·.2 > ·.2)).foldl (init := (Array.replicate nWorkers #[], Array.replicate nWorkers 0))
     fun (bs, ls) (sl, w) =>
       let bestW := nWorkers.fold (init := 0) fun wi _ best => if ls[wi]! < ls[best]! then wi else best
       (bs.set! bestW (bs[bestW]!.push sl), ls.set! bestW (ls[bestW]! + w))
-  let tasks := buckets.map fun b => Task.spawn fun _ => verifySlices env b 8192 cleanMods
+  let tasks := buckets.map fun b => Task.spawn fun _ => verifySlices env b 2048 cleanMods
   tasks.foldlM (init := cachedCnt) fun acc t => return acc + (← t.get)
 
 def verifyDeclsInModule (env : Environment) (modName : Name) (declNames : List Name) :
@@ -2427,7 +2473,7 @@ def verifyDeclsInModule (env : Environment) (modName : Name) (declNames : List N
     | throw s!"module `{modName}` not loaded in environment"
   let isNonFw := !isFrameworkModule modName
   let csimpThms := (Lean.Compiler.CSimp.ext.getState env).thmNames
-  let irEntries := Lean.IR.declMapExt.getModuleEntries env modIdx
+  let irEntries := moduleIrEntries env modIdx
   let modIrMap := if !isNonFw then {} else irEntries.foldl (init := ({} : Std.HashMap Name Lean.IR.FnBody)) fun m d =>
     match d with | .fdecl (f := irName) (body := b) .. => m.insert irName b | _ => m
   return declNames.map fun declName => (declName, do

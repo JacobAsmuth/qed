@@ -136,8 +136,8 @@ def run : IO Bool := do
     let appDir := FilePath.mk s!"{scratch}/app"
     runCli "qed new succeeds" root #["new", appDir.toString]
     c.checkEq "lean-toolchain matches repo" (← IO.FS.readFile (appDir / "lean-toolchain")) (← IO.FS.readFile (root / "lean-toolchain"))
-    let lfPath := appDir / "lakefile.lean"
-    IO.FS.writeFile lfPath ((← IO.FS.readFile lfPath).replace "from git \"https://github.com/JacobAsmuth/qed\" @ \"main\"" s!"from \"{root.toString}\"")
+    let lfPath := appDir / "lakefile.toml"
+    IO.FS.writeFile lfPath ((← IO.FS.readFile lfPath).replace "git = \"https://github.com/JacobAsmuth/qed\"\nrev = \"main\"" s!"path = \"{root.toString}\"")
     runCli "qed build succeeds" appDir #["build"]
     let distDir := appDir / "dist"; let manifestRaw ← IO.FS.readFile (distDir / "qed_manifest.json")
     let (hostPath, appPath) := (Qed.Json.pathStr manifestRaw "host", Qed.Json.pathStr manifestRaw "app")

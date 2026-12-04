@@ -1,0 +1,87 @@
+name = "qed"
+defaultTargets = ["Qed"]
+
+[[input_file]]
+name = "libqed_server"
+path = ".lake/build/lib/libqed_server.a"
+
+[[lean_lib]]
+name = "Qed"
+
+[[lean_lib]]
+name = "QedRuntime"
+roots = [
+  "Qed.Auth.Core", "Qed.Base64", "Qed.Cloud.Env", "Qed.Cloud.Gcp", "Qed.Collection",
+  "Qed.Date", "Qed.Dict", "Qed.Diff", "Qed.Field", "Qed.Html", "Qed.Json", "Qed.Json.Basic",
+  "Qed.Json.Lawful", "Qed.Json.Proofs", "Qed.Notation", "Qed.Proto.Basic", "Qed.Proto.Lawful",
+  "Qed.Proto.Proofs", "Qed.Render", "Qed.Resource", "Qed.Resource.Basic", "Qed.Router.Basic",
+  "Qed.Runtime.AppCore", "Qed.Runtime.Cmd", "Qed.Runtime.LocalCore",
+  "Qed.Schema.Codec", "Qed.Server.Core", "Qed.Server.Db.Core", "Qed.Server.Db.Runtime",
+  "Qed.Server.Eval", "Qed.Server.ExternalCore", "Qed.Socket", "Qed.Socket.Basic",
+  "Qed.Speculative.Core", "Qed.Ssr", "Qed.Style.Contrast", "Qed.Style.Core", "Qed.View.Core"
+]
+moreLeancArgs = ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
+
+[[lean_lib]]
+name = "QedServer"
+roots = [
+  "Qed.Server.Net", "Qed.Server.Http", "Qed.Server.Prim",
+  "Qed.Server.Db.PgWire", "Qed.Server.Db.Migrate", "Qed.Server.Db.MigrateExec",
+  "Qed.Auth.Oidc", "Qed.Server.Native", "Qed.Cloud.Protocol", "Qed.Cloud.Executor"
+]
+moreLinkArgs = ["-pthread"]
+moreLeancArgs = ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
+
+[[lean_lib]]
+name = "QedProofs"
+roots = ["Qed.Proofs.DomArena", "Qed.Proofs.ViewPatch", "Qed.Proofs.KeyedReconcile", "Qed.Proofs.Hydration"]
+
+[[lean_lib]]
+name = "JsProofs"
+roots = ["Js.Proofs"]
+
+[[lean_lib]]
+name = "Js"
+roots = ["Js.Backend", "Js.VerifyEnv"]
+
+[[lean_exe]]
+name = "qedjs"
+root = "Js.Main"
+supportInterpreter = true
+moreLinkObjs = ["libqed_server"]
+moreLinkArgs = ["-pthread"]
+
+[[lean_lib]]
+name = "Examples"
+globs = ["Examples.+"]
+moreLeancArgs = ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
+
+[[lean_lib]]
+name = "QedTests"
+globs = ["QedTests.+"]
+moreLeancArgs = ["-Oz", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
+
+[[lean_lib]]
+name = "Bench"
+globs = ["Bench.+"]
+
+[[lean_lib]]
+name = "Cli"
+globs = ["Cli.+"]
+moreLeancArgs = ["-Oz", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
+
+[[lean_exe]]
+name = "qed"
+root = "Cli"
+moreLinkObjs = ["libqed_server"]
+moreLinkArgs = ["-pthread"]
+
+[[lean_exe]]
+name = "qedtest"
+root = "QedTests.Runner"
+moreLinkObjs = ["libqed_server"]
+moreLinkArgs = ["-pthread"]
+
+[[lean_exe]]
+name = "bench"
+root = "Bench.Pipeline"

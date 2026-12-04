@@ -16,9 +16,26 @@ export PATH="${HOME}/.elan/bin:${PATH}"
 export QED_HOME="${QED_HOME:-${PWD}}"
 export QED_WEB_ROOT="${QED_WEB_ROOT:-Examples.Counter}"
 
+ensure_rust_lib() {
+  local lib=".lake/build/lib/libqed_server.a"
+  local crate="rust/qed_server"
+  [ -f "$crate/Cargo.toml" ] || return 0
+  if [ ! -f "$lib" ] || \
+     [ -n "$(find "$crate/Cargo.toml" "$crate/Cargo.lock" "$crate/build.rs" "$crate/src" -type f -newer "$lib" 2>/dev/null | head -1)" ]; then
+    local inc_dir
+    inc_dir="$(lean --print-prefix)/include"
+    LEAN_INCLUDE_DIR="$inc_dir" cargo build --release --manifest-path "$crate/Cargo.toml"
+    mkdir -p .lake/build/lib
+    cp "$crate/target/release/libqed_server.a" "$lib"
+    strip -S "$lib" 2>/dev/null || true
+  fi
+}
+
+ensure_rust_lib
+
 # Build the CLI (skip `lake` altogether when `.lake/build/bin/qed` is newer than CLI sources).
 if [ ! -x .lake/build/bin/qed ] || \
-   [ -n "$(find Cli.lean Cli Qed/Cloud Qed/Server/Db/Core.lean Qed/Server/Db/PgWire.lean Qed/Server/Db/Migrate.lean Qed/Server/Db/MigrateExec.lean Qed/Server/Native.lean rust/qed_server/src/watch.rs lakefile.lean lean-toolchain -newer .lake/build/bin/qed 2>/dev/null | head -1)" ]; then
+   [ -n "$(find Cli.lean Cli Qed/Cloud Qed/Server/Db/Core.lean Qed/Server/Db/PgWire.lean Qed/Server/Db/Migrate.lean Qed/Server/Db/MigrateExec.lean Qed/Server/Native.lean .lake/build/lib/libqed_server.a lakefile.toml lean-toolchain -newer .lake/build/bin/qed 2>/dev/null | head -1)" ]; then
   if ! lake build qed >/dev/null 2>&1; then
     echo "qed: failed to build the CLI" >&2
     lake build qed   # re-run to show the error

@@ -251,9 +251,9 @@ private def testRoadmapRuntimeFeatures (c : TestChecker) : IO Unit := do
     c.checkOkBy "[gcp-metadata] OAuth2 token matches mock" (← Native.fetchGcpMetadataToken (some cache) none (some base)) id "mock-adc-access-tok"
     c.checkOkBy "[gcp-metadata] OIDC id token matches mock" (← Native.fetchGcpMetadataToken (some cache) (some "https://svc.run.app") (some base)) id "mock-oidc-id-jwt"
     c.check "[gcp-metadata] Metadata-Flavor: Google header sent" (← flavorOkRef.get)
-  c.expectOk "[stage-sdk] renderStagedLakefile succeeds" (Qed.Cli.renderStagedLakefile (← IO.FS.readFile "lakefile.lean")) fun staged =>
-    c.checkAll [("[stage-sdk] uses inputBinFile for libqed_server", staged.contains "inputBinFile (pkg.staticLibDir / nameToStaticLib \"qed_server\")"),
-      ("[stage-sdk] preserves QedServer roots", staged.contains "lean_lib QedServer" && staged.contains "`Qed.Cloud.Executor")]
+  c.expectOk "[stage-sdk] renderStagedLakefile succeeds" (Qed.Cli.renderStagedLakefile (← IO.FS.readFile "lakefile.toml")) fun staged =>
+    c.checkAll [("[stage-sdk] uses input_file for libqed_server", staged.contains "name = \"libqed_server\"" && staged.contains "libqed_server.a"),
+      ("[stage-sdk] preserves QedServer roots", staged.contains "name = \"QedServer\"" && staged.contains "\"Qed.Cloud.Executor\"")]
   let (code, _, err) ← runCmd (← qedjsBinPath) #["--verify-env", "QedTests.SyntaxChecks"]
   c.check "[js-verify-env] QedTests.SyntaxChecks (Qed.Str + Qed.Time + Track 2/5) passes qedjs --verify-env" (code == 0) err
 

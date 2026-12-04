@@ -362,16 +362,55 @@ private def mixFp (h : UInt64 × UInt64) (s : String) : UInt64 × UInt64 :=
   s.toUTF8.data.foldl (init := (h.1 ^^^ 0x9e3779b97f4a7c15, h.2 ^^^ 0xbf58476d1ce4e5b9)) fun (a, b) c =>
     ((a ^^^ c.toUInt64) * 1099511628211, (b ^^^ (c.toUInt64 + 131)) * 6364136223846793005 + 1442695040888963407)
 
+def findLakefile? (dir : FilePath := ".") : IO (Option FilePath) := do
+  let toml := dir / "lakefile.toml"
+  if ← toml.pathExists then return some toml
+  let lean := dir / "lakefile.lean"
+  if ← lean.pathExists then return some lean
+  return none
+
+private def splitTomlBlocks (src : String) : List (List String) :=
+  let rec go (cur : List String) (acc : List (List String)) : List String → List (List String)
+    | [] => (if cur.isEmpty then acc else cur.reverse :: acc).reverse
+    | ln :: rest =>
+        let t := ln.cliTrim
+        if t.startsWith "[[" || (t.startsWith "[" && t.endsWith "]") then
+          go [ln] (if cur.isEmpty then acc else cur.reverse :: acc) rest
+        else if t.isEmpty then
+          go [] (if cur.isEmpty then acc else cur.reverse :: acc) rest
+        else go (ln :: cur) acc rest
+  go [] [] (src.splitOn "\n")
+
+private def hasNonQedRequire (lakePath : FilePath) (src : String) : Bool :=
+  if lakePath.extension == some "toml" then
+    (splitTomlBlocks src).any fun blk =>
+      blk.head?.any (·.cliTrim == "[[require]]") &&
+      !blk.any fun l => l.cliTrim == "name = \"qed\""
+  else
+    (src.splitOn "\n").any fun l => let t := l.cliTrim; t.startsWith "require " && !t.startsWith "require qed "
+
 def extractLakeLibLines (lakeSrc libName : String) : List String :=
-  ((lakeSrc.splitOn "\n").dropWhile (!·.startsWith s!"lean_lib {libName}")).takeWhile (!·.cliTrim.isEmpty)
+  match (splitTomlBlocks lakeSrc).find? fun blk =>
+      blk.head?.any (·.cliTrim == "[[lean_lib]]") &&
+      blk.any fun l => l.cliTrim == s!"name = \"{libName}\"" with
+  | some blk => blk
+  | none => ((lakeSrc.splitOn "\n").dropWhile (!·.startsWith s!"lean_lib {libName}")).takeWhile (!·.cliTrim.isEmpty)
 
 private def parseLakeLibRoots (lakeSrc libName : String) : Array String :=
-  match (" ".intercalate ((extractLakeLibLines lakeSrc libName).drop 1)).splitOn "roots := #[" with
-  | _ :: rest :: _ =>
+  let joined := " ".intercalate ((extractLakeLibLines lakeSrc libName).drop 1)
+  let after? := match joined.splitOn "roots = [" with
+    | _ :: rest :: _ => some rest
+    | _ => match joined.splitOn "roots := #[" with
+      | _ :: rest :: _ => some rest
+      | _ => none
+  match after? with
+  | some rest =>
       (((rest.splitOn "]").headD "").splitOn ",").foldl (init := #[]) fun acc raw =>
-        let t := raw.cliTrim; let m := if t.startsWith "`" then takeIdentChars (t.drop 1).toString else takeIdentChars t
+        let t := raw.cliTrim
+        let t' := if t.startsWith "\"" || t.startsWith "`" then (t.drop 1).toString else t
+        let m := takeIdentChars t'
         if m.isEmpty then acc else acc.push m
-  | _ => #[]
+  | none => #[]
 
 private structure LakeScan where
   memo : Std.HashMap String Bool := {}
@@ -441,19 +480,21 @@ private def scanExe (inRepo : Bool) (qedPkgDir : FilePath) (exeName rootMod : St
   if (← env "QED_NO_FAST_LAKE") == some "1" || targets.isEmpty then return none
   let inRepo ← isInRepo
   let qedPkgDir : FilePath ← if inRepo then pure "."
-    else if ← (FilePath.mk ".lake" / "packages" / "qed" / "lakefile.lean").pathExists then pure (".lake" / "packages" / "qed") else return none
-  if !(← andB (← (FilePath.mk "lakefile.lean").pathExists) (FilePath.mk "lean-toolchain").pathExists) then return none
+    else if (← findLakefile? (".lake" / "packages" / "qed")).isSome then pure (".lake" / "packages" / "qed") else return none
+  let some userLakePath ← findLakefile? "." | return none
+  if !(← (FilePath.mk "lean-toolchain").pathExists) then return none
   if !inRepo then
-    let userLake ← IO.FS.readFile "lakefile.lean"
-    if (userLake.splitOn "\n").any fun l => let t := l.cliTrim; (t.startsWith "require " && !t.startsWith "require qed ") || t.contains "globs" then return none
-  let cfgFiles : Array FilePath := #[FilePath.mk "lakefile.lean", "lakefile.toml", "lean-toolchain", "lake-manifest.json"] ++
-    (if inRepo then #[] else #[qedPkgDir / "lakefile.lean", qedPkgDir / "lean-toolchain"])
+    let userLake ← IO.FS.readFile userLakePath
+    if hasNonQedRequire userLakePath userLake || userLake.contains "globs" then return none
+  let cfgFiles : Array FilePath := #[FilePath.mk "lakefile.toml", "lakefile.lean", "lean-toolchain", "lake-manifest.json"] ++
+    (if inRepo then #[] else #[qedPkgDir / "lakefile.toml", qedPkgDir / "lakefile.lean", qedPkgDir / "lean-toolchain"])
   let mut st : LakeScan := {}
   for f in cfgFiles do
     match ← fileStamp f with
     | some (mt, sz) => let bs ← IO.FS.readBinFile f; st := st.mix s!"c|{f}|{sz}|{mt}|{shortContentHash bs}"
     | none => st := st.mix s!"c|{f}|-"
-  let some lakeSrc ← readTrimmed? (qedPkgDir / "lakefile.lean") | return none
+  let some qedLakePath ← findLakefile? qedPkgDir | return none
+  let some lakeSrc ← readTrimmed? qedLakePath | return none
   for t in targets do
     let next? : Option LakeScan ←
       if t == "qed/libqed_server" then scanRustLib qedPkgDir st
@@ -492,13 +533,6 @@ private def writeLakeStamp (targets : Array String) : IO Unit := do
   let some (key, fp) ← scanLakeState targets | return false
   readLakeStampMatch key fp
 
-@[noinline] def shLakeBuildFast (targets : Array String) : IO UInt32 := do
-  if targets.isEmpty then return 0
-  if ← lakeBuildUpToDate targets then return 0
-  let rc ← shLakeBuild (#["build"] ++ targets)
-  if rc == 0 then writeLakeStamp targets
-  return rc
-
 def singlePathQedDir? : IO (Option FilePath) := do
   let some raw ← readTrimmed? "lake-manifest.json" | return none
   let .ok (.obj fs) := Qed.Json.parse raw | return none
@@ -508,15 +542,65 @@ def singlePathQedDir? : IO (Option FilePath) := do
   let some (.str "qed") := pfs.lookup "name" | return none
   let some (.str dir) := pfs.lookup "dir" | return none
   if dir.isEmpty then return none
-  if let some lf ← readTrimmed? "lakefile.lean" then
-    if lf.contains "buildDir" || lf.contains "leanLibDir" then return none
-    if (lf.splitOn "\n").any fun l => let t := l.cliTrim; t.startsWith "require " && !t.startsWith "require qed " then return none
-  else if ← (FilePath.mk "lakefile.toml").pathExists then
-    return none
+  if let some lfPath ← findLakefile? "." then
+    if let some lf ← readTrimmed? lfPath then
+      if lf.contains "buildDir" || lf.contains "leanLibDir" || hasNonQedRequire lfPath lf then return none
   let some qedReal ← realPath? (FilePath.mk dir) | return none
   if ← andB (← (qedReal / ".lake" / "build" / "lib" / "lean").pathExists) (FilePath.mk ".lake" / "build" / "lib" / "lean").pathExists then
     return some qedReal
   return none
+
+private def targetsNeedRustLib (targets : Array String) : Bool :=
+  targets.any fun t =>
+    t == "qed/libqed_server" || t == "libqed_server" || t == "qedtest" || t == "qed" || t == "qedjs" ||
+    t == "QedServer" || t == "qed/QedServer:static" || t == "QedServer:static"
+
+@[noinline] def ensureRustServerLib (qedPkgDir? : Option FilePath := none) : IO UInt32 := do
+  let qedPkgDir ← match qedPkgDir? with
+    | some d => pure d
+    | none =>
+        if ← isInRepo then pure (FilePath.mk ".")
+        else
+          let pkg := FilePath.mk ".lake" / "packages" / "qed"
+          if ← pkg.pathExists then pure pkg
+          else match ← singlePathQedDir? with
+            | some d => pure d
+            | none => frameworkHome
+  let crateDir := qedPkgDir / "rust" / "qed_server"
+  if !(← (crateDir / "Cargo.toml").pathExists) then return 0
+  let libFile := qedPkgDir / ".lake" / "build" / "lib" / "libqed_server.a"
+  let rs := (← collect (crateDir / "src") "rs") ++ (← collect (crateDir / "src") "c")
+  let deps := #[crateDir / "Cargo.toml", crateDir / "Cargo.lock", crateDir / "build.rs"] ++ rs
+  if ← isUpToDate libFile deps then return 0
+  let some (pfx, _) ← resolveToolchainPrefixAndLibdir | do IO.eprintln (red "✗ could not resolve Lean toolchain prefix"); return 1
+  let rc ← shCapture true "cargo" #["build", "--release", "--manifest-path", (crateDir / "Cargo.toml").toString]
+    #[("LEAN_INCLUDE_DIR", some (FilePath.mk pfx / "include").toString)]
+  if rc != 0 then return rc
+  if let some parent := libFile.parent then IO.FS.createDirAll parent
+  IO.FS.writeBinFile libFile (← IO.FS.readBinFile (crateDir / "target" / "release" / "libqed_server.a"))
+  discard <| IO.Process.output { cmd := "strip", args := #["-S", libFile.toString] }
+  return 0
+
+@[noinline] def shLakeBuildFast (targets : Array String) : IO UInt32 := do
+  if targets.isEmpty then return 0
+  let needRust := targetsNeedRustLib targets
+  if needRust then
+    let rrc ← ensureRustServerLib
+    if rrc != 0 then return rrc
+  if ← lakeBuildUpToDate targets then return 0
+  let rc ← shLakeBuild (#["build"] ++ targets)
+  if rc != 0 && needRust then
+    let pkg := FilePath.mk ".lake" / "packages" / "qed"
+    let hasCrate ← (pkg / "rust" / "qed_server" / "Cargo.toml").pathExists
+    let hasLib ← (pkg / ".lake" / "build" / "lib" / "libqed_server.a").pathExists
+    if hasCrate && !hasLib then
+      let rrc ← ensureRustServerLib (some pkg)
+      if rrc != 0 then return rrc
+      let rc2 ← shLakeBuild (#["build"] ++ targets)
+      if rc2 == 0 then writeLakeStamp targets
+      return rc2
+  if rc == 0 then writeLakeStamp targets
+  return rc
 
 @[noinline] def lakeEnvLeanPath : IO (Option String) := do
   if let some lp ← leanPathCache.get then return some lp

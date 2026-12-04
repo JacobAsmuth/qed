@@ -5,6 +5,8 @@ open Qed.Server Qed.Server.Db
 
 namespace QedTests.Native.Database
 
+@[noinline] private def hasSubstr (hay needle : String) : Bool := hay.contains needle
+
 private def runMovedDbChecks (c : TestChecker) : IO Unit := do
   let mk (p1 p2 i1 i2 : String) := SqlQuery.select (sql!"items") [sql!"id"]
     (.binOp .and (.startsWith (.col (sql!"title")) (.param (.text p1))) (.binOp .and (.contains (.col (sql!"title")) (.param (.text p2))) (.inList (.col (sql!"id")) [.text i1, .text i2])))
@@ -27,7 +29,7 @@ private def runMovedDbChecks (c : TestChecker) : IO Unit := do
         "\"slug\" TEXT NOT NULL PRIMARY KEY", "\"port\" BIGINT NOT NULL CHECK (\"port\" >= 0)", "\"altPort\" BIGINT", "CONSTRAINT \"qed_chk_scaling_0\" CHECK (\"minInstances\" <= \"maxInstances\")",
         "CONSTRAINT \"qed_chk_scaling_1\" CHECK ((((\"plan\" = 'pro' OR \"plan\" = 'enterprise')) OR ((\"minInstances\" = 0 AND \"maxInstances\" <= 1))))"] &&
       hasAll (renderDatabaseCheckDdl DbChecks.RoadmapDb.config.tables) ["ADD CONSTRAINT \"qed_chk_scaling_1\" CHECK", "NOT VALID"] &&
-      (DbChecks.RoadmapDb.config.backfills[0]?.map fun q => q.compile.1.contains "UPDATE \"projects\" SET \"note\" = $1 WHERE (\"note\" IS NULL)") == some true),
+      (DbChecks.RoadmapDb.config.backfills[0]?.map fun q => hasSubstr q.compile.1 "UPDATE \"projects\" SET \"note\" = $1 WHERE (\"note\" IS NULL)") == some true),
     ("[ddl] MultiTenantDb cross-table EXISTS RLS DDL",
       hasAll DbChecks.MultiTenantDb.rlsDdl ["EXISTS (SELECT 1 FROM \"app_members\" AS \"m\" WHERE", "\"apps\".\"id\"", "EXISTS (SELECT 1 FROM \"org_members\" AS \"om\" WHERE", "\"m\".\"role\" IN ('owner', 'admin')"]),
     ("[ddl] CompositeIdxDb composite PK + partial/expression/unique/search DDL",
@@ -39,11 +41,11 @@ private def runMovedDbChecks (c : TestChecker) : IO Unit := do
         "CREATE INDEX IF NOT EXISTS \"idx_memberships_3\" ON \"memberships\" (LOWER(\"email\"))",
         "CREATE INDEX IF NOT EXISTS \"idx_articles_0\" ON \"articles\" USING GIN (to_tsvector('english', COALESCE(\"title\", '') || ' ' || COALESCE(\"body\", '')))",
         "CREATE INDEX IF NOT EXISTS \"idx_articles_1\" ON \"articles\" USING GIN (to_tsvector('simple', COALESCE(\"title\", '')))"] &&
-      !(DbChecks.CompositeIdxDb.ddl.contains "\"orgId\" TEXT NOT NULL PRIMARY KEY")),
+      !(hasSubstr DbChecks.CompositeIdxDb.ddl "\"orgId\" TEXT NOT NULL PRIMARY KEY")),
     ("[ddl] TxLeaseDb RLS DDL", hasAll DbChecks.TxLeaseDb.rlsDdl ["ENABLE ROW LEVEL SECURITY", "current_setting('qed.user_id', true)"]),
     ("[ddl] VerifiedExamplesDb & ClaimsRlsDb claim-based RLS DDL",
       hasAll DbChecks.VerifiedExamplesDb.rlsDdl ["current_setting('qed.claims', true)", "IS NOT DISTINCT FROM 'admin'"] &&
-      !(DbChecks.VerifiedExamplesDb.rlsDdl.contains "FOR SELECT USING (TRUE)") &&
+      !(hasSubstr DbChecks.VerifiedExamplesDb.rlsDdl "FOR SELECT USING (TRUE)") &&
       hasAll DbChecks.ClaimsRlsDb.rlsDdl [
         "current_setting('qed.claims', true)", "->> 'tenant') IS NOT DISTINCT FROM \"tenant_docs\".\"tenantId\"",
         "->> 'email_verified') IS NOT DISTINCT FROM 'true'", "->> 'suspended') IS NULL",
@@ -70,7 +72,7 @@ private def runMovedDbChecks (c : TestChecker) : IO Unit := do
       !(DbChecks.centsToDollars 1000100).isOk && !DbChecks.EncVaultDb.secrets.contains "QED_TEST_ENC_KEY" &&
       (match d?.map fun d => FromSql.fromSql (α := Qed.Date) (ToSql.toSql d) with | some (.ok d') => some d' == d? | _ => false) &&
       DbChecks.RoadmapDb.config.backfills.length == 1 && FromSql.fromSql (α := Int) (.text "-42") == .ok (-42) && !(FromSql.fromSql (α := Int) (.text "not_int")).isOk &&
-      !emptySel.1.contains "*" && emptySel.1.contains "0 = 1" && (SqlQuery.selectAll tbl .litTrue).compile.1 == "SELECT * FROM \"projects\" WHERE TRUE" &&
+      !hasSubstr emptySel.1 "*" && hasSubstr emptySel.1 "0 = 1" && (SqlQuery.selectAll tbl .litTrue).compile.1 == "SELECT * FROM \"projects\" WHERE TRUE" &&
       (SqlQuery.insertOrIgnore tbl [(col, .text "a")] [] [col]).compile.1 == "INSERT INTO \"projects\" (\"owner_id\") VALUES ($1) ON CONFLICT DO NOTHING RETURNING \"owner_id\"" &&
       (let g := SqlExpr.existsSubquery (sql!"app_members") (sql!"m") (.binOp .eq (.col (sql!"appId")) (.param (.text "app1")))
        let gBad := SqlExpr.existsSubquery (sql!"app_members") (sql!"m") (.binOp .eq (.col (sql!"appId")) (.param (.text "'; DROP TABLE apps; --")))
@@ -193,8 +195,8 @@ private def runShopDirectSuite (c : TestChecker) (label : String) (dbUrl : Strin
       let rExt ← @PgHandle.queryReadOnly IO _ rawInst (PgHandle.connect extUrl (ssrfGuard := false)) (SqlQuery.count (sql!"ext_items") .litTrue) rfl
       let rExtTbls ← @PgHandle.listTables IO _ rawInst (PgHandle.connect extUrl (ssrfGuard := false)) "public"
       c.checkAll [
-        ("[pg-app-lock] Db.postgres/PgHandle targeting app DB rejected with 403", match rSelf with | .error e => e.code == 403 && e.message.contains "application-owned database" | .ok _ => false),
-        ("[pg-app-lock] Db.postgres/PgHandle localhost alias to app DB rejected with 403", match rLocalhost with | .error e => e.code == 403 && e.message.contains "application-owned database" | .ok _ => false),
+        ("[pg-app-lock] Db.postgres/PgHandle targeting app DB rejected with 403", match rSelf with | .error e => e.code == 403 && hasSubstr e.message "application-owned database" | .ok _ => false),
+        ("[pg-app-lock] Db.postgres/PgHandle localhost alias to app DB rejected with 403", match rLocalhost with | .error e => e.code == 403 && hasSubstr e.message "application-owned database" | .ok _ => false),
         ("[pg-app-lock] Db.postgres/PgHandle targeting separate external DB succeeds", rExt.isOk),
         ("[pg-app-lock] PgHandle.listTables reads real pg_catalog.pg_tables", match rExtTbls with | .ok ts => ts.any (·.name == "ext_items") | .error _ => false)]
 
@@ -319,7 +321,7 @@ private def runProdMigrationPureChecks (c : TestChecker) : IO Unit := do
       longName.length <= 63 && longName2.length <= 63 && longName != longName2),
     ("[prod-mig-pure] SchemaBaseline merge preserves untouched DBs and redacts URLs & encryption fallbacks",
       rtOk && mergedBase.databases.length == 2 &&
-      !baseJson.contains "supersecret" && !baseJson.contains "migrate-test-aead-key-32bytes!!!"),
+      !hasSubstr baseJson "supersecret" && !hasSubstr baseJson "migrate-test-aead-key-32bytes!!!"),
     ("[prod-mig-pure] parseRenameSpec & validateRenames reject SQLi and unmatched renames",
       (Migrate.parseRenameSpec "items.old_col=new_col").isOk &&
       !(Migrate.parseRenameSpec "items.a;DROP=b").isOk &&
@@ -336,7 +338,7 @@ private def runProdMigrationPureChecks (c : TestChecker) : IO Unit := do
       match bfIdx, nnIdx with | some bi, some ni => bi < ni | _, _ => false),
     ("[prod-mig-pure] online SQL scopes SET LOCAL lock_timeout per tx (never global before CONCURRENTLY/VALIDATE)",
       hasAll onlineSql ["SET LOCAL lock_timeout = '5000ms'", "qed_nn_items_summary", "VALIDATE CONSTRAINT", "RENAME COLUMN \"secret\" TO \"secret_v2\""] &&
-      !onlineSql.contains "\nSET lock_timeout ="),
+      !hasSubstr onlineSql "\nSET lock_timeout ="),
     ("[prod-mig-pure] atomic SQL wraps plan in BEGIN/COMMIT",
       hasAll atomicSql ["BEGIN;", "COMMIT;", "SET LOCAL lock_timeout", "SET NOT NULL"]),
     ("[prod-mig-pure] splitSqlStatements splits multi-statement scripts respecting quotes, comments, and dollar tags",
@@ -346,10 +348,10 @@ private def runProdMigrationPureChecks (c : TestChecker) : IO Unit := do
       splitStmts[4]!.startsWith "CREATE INDEX CONCURRENTLY"),
     ("[prod-mig-pure] verifyRuntimeCompat passes on matching catalog and catches both nullability directions, extra NOT NULL, stale RLS, and missing auth_users",
       compatSame.isEmpty && !compatMiss.isEmpty &&
-      compatStrictErrs.any (·.contains "NOT NULL in DB, expected nullable") &&
-      compatStrictErrs.any (·.contains "extra column `items.extra_req`") &&
-      compatStrictErrs.any (·.contains "stale Qed RLS policies") &&
-      compatStrictErrs.any (·.contains "_qed_auth_users"))]
+      compatStrictErrs.any (hasSubstr · "NOT NULL in DB, expected nullable") &&
+      compatStrictErrs.any (hasSubstr · "extra column `items.extra_req`") &&
+      compatStrictErrs.any (hasSubstr · "stale Qed RLS policies") &&
+      compatStrictErrs.any (hasSubstr · "_qed_auth_users"))]
 
 private def runProdMigrationHardeningSuite (c : TestChecker) (tmpDir : String) : IO Unit := do
   -- 1. Real --emit-sql -> --file roundtrip with CREATE INDEX CONCURRENTLY, CHECK, RLS & verify 0-op after!
@@ -368,7 +370,7 @@ private def runProdMigrationHardeningSuite (c : TestChecker) (tmpDir : String) :
     c.expectOk "[prod-mig-hard] introspect empty ArtDb" (← MigrateExec.introspectPgCatalog artUrl false (some "ArtDb")) fun live0 => do
       let plan := Migrate.planMigration live0 snapArt []
       let emitted := plan.renderSql .online 5000 0
-      c.check "[prod-mig-hard] emitted SQL contains CREATE INDEX CONCURRENTLY" (emitted.contains "CREATE INDEX CONCURRENTLY")
+      c.check "[prod-mig-hard] emitted SQL contains CREATE INDEX CONCURRENTLY" (hasSubstr emitted "CREATE INDEX CONCURRENTLY")
       c.expectOk "[prod-mig-hard] executeSqlFile runs emitted online SQL with CONCURRENTLY cleanly"
         (← MigrateExec.executeSqlFile artUrl snapArt emitted [] { lockTimeoutMs := 5000 }) fun rem => do
           c.checkEq "[prod-mig-hard] post---file remaining plan is 0 ops" rem.ops.length 0
@@ -593,8 +595,8 @@ private def runProdMigrationHardeningSuite (c : TestChecker) (tmpDir : String) :
   let (c1, _, e1) ← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build", "--baseline", multiSnap] (cwd := some cwd) (env := cliEnv)
   let (c2, _, e2) ← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecks", "--db", "EncVaultDb", "--skip-build", "--baseline", multiSnap] (cwd := some cwd) (env := cliEnv)
   let multiTxt ← IO.FS.readFile multiSnap
-  let hasBoth := multiTxt.contains "\"VaultDb\"" && multiTxt.contains "\"EncVaultDb\""
-  let noFallbackSecret := !multiTxt.contains "dev-enc-vault-key"
+  let hasBoth := hasSubstr multiTxt "\"VaultDb\"" && hasSubstr multiTxt "\"EncVaultDb\""
+  let noFallbackSecret := !hasSubstr multiTxt "dev-enc-vault-key"
   c.check "[cli-migrate-hard] --snapshot --db merges without wiping other DBs and redacts encryption fallbacks"
     (c1 == 0 && c2 == 0 && hasBoth && noFallbackSecret) (e1 ++ e2)
 
@@ -772,10 +774,10 @@ private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Uni
     let snapExists ← System.FilePath.pathExists snapFile
     c.check "[cli-migrate] --snapshot writes qed_schema.json" (snCode == 0 && snapExists) (snOut ++ snErr)
     let (rstCode, _, rstErr) ← runCmd qedBin #["migrate", "--reset", "--env", "prod", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
-    c.check "[cli-migrate] --reset strictly rejected on --env prod" (rstCode != 0 && rstErr.contains "strictly restricted to `--env dev`") rstErr
+    c.check "[cli-migrate] --reset strictly rejected on --env prod" (rstCode != 0 && hasSubstr rstErr "strictly restricted to `--env dev`") rstErr
     withTestPgDb c "[cli-migrate] provision VaultDb live DB" "cli_vault_1" fun v1Url => do
       let (dryCode, dryOut, dryErr) ← runCmd qedBin #["migrate", "--dry-run", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
-      c.check "[cli-migrate] --dry-run prints plan & SQL" (dryCode == 0 && dryOut.contains "CREATE TABLE IF NOT EXISTS \"notes\"") (dryOut ++ dryErr)
+      c.check "[cli-migrate] --dry-run prints plan & SQL" (dryCode == 0 && hasSubstr dryOut "CREATE TABLE IF NOT EXISTS \"notes\"") (dryOut ++ dryErr)
       let (chkPreCode, _, _) ← runCmd qedBin #["migrate", "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
       c.check "[cli-migrate] --check exits 1 before migration" (chkPreCode != 0)
       let (emCode, _, emErr) ← runCmd qedBin #["migrate", "--emit-sql", sqlFile, "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
@@ -783,11 +785,11 @@ private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Uni
       c.check "[cli-migrate] --emit-sql writes SQL file" (emCode == 0 && sqlExists) emErr
       -- Apply the emitted SQL file directly via `--file` (real end-to-end roundtrip with CREATE INDEX CONCURRENTLY!)
       let (fEmCode, fEmOut, fEmErr) ← runCmd qedBin #["migrate", "--file", sqlFile, "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
-      c.check "[cli-migrate] --emit-sql -> --file roundtrip succeeds on VaultDb with CONCURRENTLY" (fEmCode == 0 && fEmOut.contains "matches compiled schema") (fEmOut ++ fEmErr)
+      c.check "[cli-migrate] --emit-sql -> --file roundtrip succeeds on VaultDb with CONCURRENTLY" (fEmCode == 0 && hasSubstr fEmOut "matches compiled schema") (fEmOut ++ fEmErr)
       let (chkPostCode, chkPostOut, chkPostErr) ← runCmd qedBin #["migrate", "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
-      c.check "[cli-migrate] --check exits 0 after --file migration" (chkPostCode == 0 && chkPostOut.contains "up to date") (chkPostOut ++ chkPostErr)
+      c.check "[cli-migrate] --check exits 0 after --file migration" (chkPostCode == 0 && hasSubstr chkPostOut "up to date") (chkPostOut ++ chkPostErr)
       let (noopCode, noopOut, noopErr) ← runCmd qedBin #["migrate", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
-      c.check "[cli-migrate] second run is clean no-op" (noopCode == 0 && noopOut.contains "no migration needed") (noopOut ++ noopErr)
+      c.check "[cli-migrate] second run is clean no-op" (noopCode == 0 && hasSubstr noopOut "no migration needed") (noopOut ++ noopErr)
       -- Seed 1 note and test CLI `--from` -> `--to` with `--check` (before & after) into a fresh DB!
       discard <| PgWire.execParameterizedWithSession v1Url
         "INSERT INTO \"notes\" (\"id\", \"ownerId\", \"body\", \"version\", \"status\") VALUES (1, 'alice', 'cli-copied-note', 0, 'draft')" #[] "alice" "user:alice"
@@ -795,7 +797,7 @@ private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Uni
         let (cpChkPre, _, _) ← runCmd qedBin #["migrate", "--from", v1Url, "--to", v2Url, "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
         c.check "[cli-migrate] --from/--to --check exits 1 before copy (read-only)" (cpChkPre != 0)
         let (cpCode, cpOut, cpErr) ← runCmd qedBin #["migrate", "--from", v1Url, "--to", v2Url, "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
-        c.check "[cli-migrate] --from -> --to migrates live VaultDb via CLI" (cpCode == 0 && cpOut.contains "migrated `VaultDb` to new DB") (cpOut ++ cpErr)
+        c.check "[cli-migrate] --from -> --to migrates live VaultDb via CLI" (cpCode == 0 && hasSubstr cpOut "migrated `VaultDb` to new DB") (cpOut ++ cpErr)
         let (cpChkPost, _, cpChkPostErr) ← runCmd qedBin #["migrate", "--from", v1Url, "--to", v2Url, "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
         c.check "[cli-migrate] --from/--to --check exits 0 after copy" (cpChkPost == 0) cpChkPostErr
         c.checkOkBy "[cli-migrate] copied VaultDb note readable under FORCE RLS"
@@ -808,7 +810,7 @@ private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Uni
       let staleFile := s!"{tmpDir}/stale_schema.json"
       IO.FS.writeFile staleFile staleSnap
       let (offBadCode, _, offBadErr) ← runCmd qedBin #["migrate", "--offline", "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build", "--baseline", staleFile] (cwd := some cwd) (env := cliEnv)
-      c.check "[cli-migrate] --offline --check exits 1 on breaking baseline drift" (offBadCode != 0 && offBadErr.contains "migration required") offBadErr
+      c.check "[cli-migrate] --offline --check exits 1 on breaking baseline drift" (offBadCode != 0 && hasSubstr offBadErr "migration required") offBadErr
 
 @[noinline, nospecialize]
 private def runEncryptedColumnSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
@@ -830,7 +832,7 @@ private def runEncryptedColumnSuite (c : TestChecker) (dbUrl : String) : IO Unit
       c.check "[enc-db] 2 raw rows stored" (res.rows.size == 2)
       match res.rows[0]?.bind (·[1]?), res.rows[1]?.bind (·[1]?) with
       | some (SqlVal.text ct1), some (SqlVal.text ct2) =>
-          c.checkAll [("[enc-db] ciphertext hides plaintext", !ct1.contains "top-secret" && !ct2.contains "top-secret"),
+          c.checkAll [("[enc-db] ciphertext hides plaintext", !hasSubstr ct1 "top-secret" && !hasSubstr ct2 "top-secret"),
             ("[enc-db] ciphertext satisfies derived CHECK bounds", 40 <= ct1.length && ct1.length <= 304 && 40 <= ct2.length && ct2.length <= 304),
             ("[enc-db] randomized AES-GCM nonces differ", ct1 != ct2)]
       | _, _ => c.check "[enc-db] raw body cells are TEXT" false
@@ -980,11 +982,11 @@ private def runCloudPolicySuite (c : TestChecker) (dbUrl : String) : IO Unit := 
     c.checkProtoBy (α := Array DbChecks.CloudPolicyDb.accounts) "[cloud-pol] non-operator lists 0 accounts" (← asUser "dave" "listAllAccountsAsOp") (·.size) 0
     let accReadLine := ((DbChecks.CloudPolicyDb.rlsDdl.splitOn "\n").find? (·.startsWith "CREATE POLICY \"qed_read_accounts\"")).getD ""
     c.checkAll [
-      ("[cloud-pol] rlsDdl expands database fn into SQL EXISTS", DbChecks.CloudPolicyDb.rlsDdl.contains "EXISTS (SELECT 1 FROM \"app_members\" AS \"m_f"),
+      ("[cloud-pol] rlsDdl expands database fn into SQL EXISTS", hasSubstr DbChecks.CloudPolicyDb.rlsDdl "EXISTS (SELECT 1 FROM \"app_members\" AS \"m_f"),
       ("[cloud-pol] rlsDdl emits BEFORE UPDATE PL/pgSQL trigger for two-state apps.update policy",
         hasAll DbChecks.CloudPolicyDb.rlsDdl ["CREATE OR REPLACE FUNCTION \"qed_rls_upd_apps\"()", "BEFORE UPDATE ON \"apps\" FOR EACH ROW", "ERRCODE = '42501'", "OLD.\"ownerId\"", "NEW.\"ownerId\""]),
       ("[cloud-pol] accounts read policy queries Layer-0 operators and never self-references accounts",
-        accReadLine.contains "FROM \"operators\"" && !(accReadLine.contains "FROM \"accounts\""))]
+        hasSubstr accReadLine "FROM \"operators\"" && !(hasSubstr accReadLine "FROM \"accounts\""))]
 
 private def runPrincipalSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
   let envRef ← IO.mkRef ([] : List (String × String))
@@ -1017,10 +1019,10 @@ private def runPrincipalSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
     c.checkOkBy "[principal] BuildJobSrv.poll returns false when queue empty" (← ioPoll.runWorkOnce) id false
     c.checkErrCode "[principal] cron/reap 401 on wrong bearer" (← postRoute "/cron/reap" "" [("authorization", "Bearer wrong")]) 401
     c.expectOk "[principal] cron/reap 200 marks building -> stale" (← postRoute "/cron/reap" "" [("authorization", s!"Bearer {bearerSec}")]) fun resp? =>
-      c.check "[principal] cron/reap returned reaped:true" (resp?.any fun r => r.status == 200 && ((String.fromUTF8? r.body).getD "").contains "true")
+      c.check "[principal] cron/reap returned reaped:true" (resp?.any fun r => r.status == 200 && hasSubstr ((String.fromUTF8? r.body).getD "") "true")
     c.checkErrCode "[principal] cron/cleanup 401 on wrong header secret" (← postRoute "/cron/cleanup" "" [("x-qed-cron-secret", "wrong")]) 401
     c.expectOk "[principal] cron/cleanup 200 deletes stale deployment" (← postRoute "/cron/cleanup" "" [("x-qed-cron-secret", cronSec)]) fun resp? =>
-      c.check "[principal] cron/cleanup returned deleted:1" (resp?.any fun r => r.status == 200 && ((String.fromUTF8? r.body).getD "").contains "\"deleted\":1")
+      c.check "[principal] cron/cleanup returned deleted:1" (resp?.any fun r => r.status == 200 && hasSubstr ((String.fromUTF8? r.body).getD "") "\"deleted\":1")
     let rls := DbChecks.PrincipalDb.rlsDdl
     let onceRc ←
       if !(← Native.initDatabases #[DbChecks.PrincipalDb.config]) then pure (1 : UInt32)
@@ -1028,8 +1030,8 @@ private def runPrincipalSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
     c.checkAll [
       ("[principal] runServerJobsOnly --once exits 0 on LocalPg", onceRc == 0),
       ("[principal] Principal.toSqlTag matches RLS format", Principal.anonymous.toSqlTag == "" && (Principal.system "stripe").toSqlTag == "system:stripe" && (Principal.system "BuildJobSrv.poll").toSqlTag == "system:BuildJobSrv.poll"),
-      ("[principal] rlsDdl renders ctx.principal == .system(\"stripe\")", rls.contains "(current_setting('qed.principal', true) = 'system:stripe')"),
-      ("[principal] rlsDdl renders ctx.principal in [.system(...), ...]", rls.contains "(current_setting('qed.principal', true) IN ('system:BuildJobSrv.poll', 'system:reap-and-sweep'))")]
+      ("[principal] rlsDdl renders ctx.principal == .system(\"stripe\")", hasSubstr rls "(current_setting('qed.principal', true) = 'system:stripe')"),
+      ("[principal] rlsDdl renders ctx.principal in [.system(...), ...]", hasSubstr rls "(current_setting('qed.principal', true) IN ('system:BuildJobSrv.poll', 'system:reap-and-sweep'))")]
 
 private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Unit := do
   let t0 ← IO.monoMsNow
@@ -1162,7 +1164,7 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
   forList attacks fun (tag, _, wantErr) => do
     let dn := s!"atk_{tag}"
     match rows.find? (·.1 == dn) with
-    | some (_, st, msg) => c.check s!"[rls-gate] rejects `{tag}`" (vc == 0 && st == "REJECT" && msg.contains wantErr) s!"exit={vc}, status={st}, out={msg.take 240}"
+    | some (_, st, msg) => c.check s!"[rls-gate] rejects `{tag}`" (vc == 0 && st == "REJECT" && hasSubstr msg wantErr) s!"exit={vc}, status={st}, out={msg.take 240}"
     | none => c.check s!"[rls-gate] rejects `{tag}`" false s!"exit={vc}, missing result line: {(vout ++ verr).take 240}"
   logTiming "database: runRlsGateNegativeSuite" t0
 
@@ -1371,14 +1373,14 @@ private def runRichTypesPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
     ("[pg-rich-mem] filterRegexAndCoalesce in-memory", memDec (α := Array DbChecks.RichTypesDb.docs) (memCall mr2.state "filterRegexAndCoalesce" (Qed.Proto.encode "^postgres")) (fun hs => hs.size == 1 && hs[0]!.title == "Postgres Vectors"))]
   let ddl := DbChecks.RichTypesDb.ddl
   c.checkAll [
-    ("[pg-rich] DDL declares vector extension", ddl.contains "CREATE EXTENSION IF NOT EXISTS \"vector\""),
-    ("[pg-rich] DDL declares pg_trgm extension", ddl.contains "CREATE EXTENSION IF NOT EXISTS \"pg_trgm\""),
+    ("[pg-rich] DDL declares vector extension", hasSubstr ddl "CREATE EXTENSION IF NOT EXISTS \"vector\""),
+    ("[pg-rich] DDL declares pg_trgm extension", hasSubstr ddl "CREATE EXTENSION IF NOT EXISTS \"pg_trgm\""),
     ("[pg-rich] DDL declares native UUID/TIMESTAMPTZ/JSONB/TEXT[]/BIGINT[]/DOUBLE PRECISION/VECTOR(3)",
-      ddl.contains "\"id\" UUID" && ddl.contains "\"createdAt\" TIMESTAMPTZ" && ddl.contains "\"props\" JSONB" &&
-      ddl.contains "\"tags\" TEXT[]" && ddl.contains "\"scores\" BIGINT[]" && ddl.contains "\"rating\" DOUBLE PRECISION" &&
-      ddl.contains "\"embedding\" VECTOR(3)"),
+      hasSubstr ddl "\"id\" UUID" && hasSubstr ddl "\"createdAt\" TIMESTAMPTZ" && hasSubstr ddl "\"props\" JSONB" &&
+      hasSubstr ddl "\"tags\" TEXT[]" && hasSubstr ddl "\"scores\" BIGINT[]" && hasSubstr ddl "\"rating\" DOUBLE PRECISION" &&
+      hasSubstr ddl "\"embedding\" VECTOR(3)"),
     ("[pg-rich] DDL declares HNSW vector_cosine_ops & trgm & search GIN indexes",
-      ddl.contains "USING hnsw (\"embedding\" vector_cosine_ops)" && ddl.contains "gin_trgm_ops" && ddl.contains "to_tsvector")]
+      hasSubstr ddl "USING hnsw (\"embedding\" vector_cosine_ops)" && hasSubstr ddl "gin_trgm_ops" && hasSubstr ddl "to_tsvector")]
   let cfg : DbConfig := {
     DbChecks.RichTypesDb.config with
     endpoint := .postgresUrl dbUrl false, devFallback? := none, envEndpoints? := none }
@@ -1785,9 +1787,9 @@ private def runPipelineRttSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
             c.expectOk "[pg-pipe] aborted-q1 tx begin" (← @MonadServer.dbTxBegin IO srvInst cfg (AuthToken.ofUser "alice")) fun tid => do
               let badIns := SqlQuery.insert (sql!"pipe_items") [(sql!"id", .text "txbad"), (sql!"owner", .text "bob"), (sql!"val", .int 1)] []
               let q1Res ← @MonadServer.dbTxExec IO srvInst cfg tid badIns
-              c.check "[pg-pipe] tx q1 RLS violation fails (42501)" (match q1Res with | .error e => e.message.contains "42501" | .ok _ => false)
+              c.check "[pg-pipe] tx q1 RLS violation fails (42501)" (match q1Res with | .error e => hasSubstr e.message "42501" | .ok _ => false)
               let cmRes ← @MonadServer.dbTxCommit IO srvInst cfg tid
-              c.check "[pg-pipe] tx commit after aborted q1 rejected (25P02)" (match cmRes with | .error e => e.message.contains "25P02" | .ok _ => false)
+              c.check "[pg-pipe] tx commit after aborted q1 rejected (25P02)" (match cmRes with | .error e => hasSubstr e.message "25P02" | .ok _ => false)
             withRtt "post-aborted-tx query" 1 do
               checkRows "[pg-pipe] pool still healthy after aborted tx commit"
                 (← runSess "alice" "SELECT COUNT(*) FROM \"pipe_items\"" #[] true) #[#[.int 3]]
@@ -1815,7 +1817,7 @@ private def runPipelineRttSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
         (match PgWire.parsePgUrl "postgresql://localhost/app?sslmode=disable" with | .ok p => p.user == "postgres" && p.port == 5432 && p.sslMode == .disable | .error _ => false) &&
         (match PgWire.parsePgUrl "postgres://h/d?sslmode=verify-full" with | .ok p => p.sslMode == .require | .error _ => false) &&
         !(PgWire.parsePgUrl "mysql://h/d").isOk)]
-    let reqTlsUrl := (dbUrl.replace "sslmode=disable" "sslmode=require") |> fun u => if u.contains "sslmode=require" then u else u ++ (if u.contains "?" then "&" else "?") ++ "sslmode=require"
+    let reqTlsUrl := (dbUrl.replace "sslmode=disable" "sslmode=require") |> fun u => if hasSubstr u "sslmode=require" then u else u ++ (if hasSubstr u "?" then "&" else "?") ++ "sslmode=require"
     c.checkErrContains "[pg-pool] sslmode=require rejects non-TLS local Postgres ('N')"
       (← PgWire.execParameterized reqTlsUrl "SELECT 1" #[]) "rejected TLS"
     let countFor (uid : String) : IO (Except String Int) := do
@@ -1869,7 +1871,7 @@ private def runTwoRoleSecDefPgSuite (c : TestChecker) : IO Unit := do
     ("[two-role-ddl] emits ENABLE + NO FORCE ROW LEVEL SECURITY",
       hasAll ddl ["ENABLE ROW LEVEL SECURITY", "NO FORCE ROW LEVEL SECURITY"]),
     ("[two-role-ddl] single-role CloudPolicyDb still enforces FORCE ROW LEVEL SECURITY",
-      DbChecks.CloudPolicyDb.rlsDdl.contains "FORCE ROW LEVEL SECURITY" && !(DbChecks.CloudPolicyDb.rlsDdl.contains "NO FORCE ROW LEVEL SECURITY"))]
+      hasSubstr DbChecks.CloudPolicyDb.rlsDdl "FORCE ROW LEVEL SECURITY" && !(hasSubstr DbChecks.CloudPolicyDb.rlsDdl "NO FORCE ROW LEVEL SECURITY"))]
   let rand ← Prim.randomHex 4
   c.expectOk "[two-role-pg] provision two-role local DB (qed_migrator + qed_app)"
     (← PgWire.LocalPg.resolveLocalTwoRoleUrls s!"two_role_{rand}") fun (migUrl, appUrl) => do
@@ -1986,8 +1988,8 @@ def run : IO Bool := do
           let resFallback ← Native.resolveDbConfigCore (some "dev") false devFallbackCfg
           let resExplicit ← Native.resolveDbConfigCore (some "dev") false { devFallbackCfg with endpoint := .urlEnv "HOME" }
           c.checkAll [
-            ("[db-resolve] QED_DEPLOY_ENV=dev uses dev local Postgres when primary env unset", match resFallback with | .ok tr => tr.url.startsWith "postgres://" && tr.url.contains "/fallback_dev" | _ => false),
-            ("[db-resolve] QED_DEPLOY_ENV=dev honors explicitly set primary env var over dev local Postgres", match resExplicit with | .error e => e.message.contains "unrecognized database URL scheme" | _ => false)]]
+            ("[db-resolve] QED_DEPLOY_ENV=dev uses dev local Postgres when primary env unset", match resFallback with | .ok tr => tr.url.startsWith "postgres://" && hasSubstr tr.url "/fallback_dev" | _ => false),
+            ("[db-resolve] QED_DEPLOY_ENV=dev honors explicitly set primary env var over dev local Postgres", match resExplicit with | .error e => hasSubstr e.message "unrecognized database URL scheme" | _ => false)]]
   c.finish
 
 end QedTests.Native.Database

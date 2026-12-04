@@ -342,10 +342,10 @@ private def runCloudBooksSuite (c : TestChecker) : IO Unit := do
               ("HTTP/1.1 duplicate Host rejected 400", "GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
               ("whitespace before colon rejected 400", "GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length : 0\r\nConnection: close\r\n\r\n")] fun (lbl, raw) =>
             c.checkRaw400 srv.port lbl raw
-          c.checkRawNoLeak srv.port "path traversal never leaks lakefile.lean" "/../lakefile.lean" "lean_lib Qed"
+          c.checkRawNoLeak srv.port "path traversal never leaks lakefile.toml" "/../lakefile.toml" "name = \"Qed\""
           c.checkHttp "missing static asset" (← httpReq srv.port "GET" "/does-not-exist.js") (status? := some 404) (headers := [("x-content-type-options", some "nosniff")])
-          withSymlink ((← IO.currentDir) / "lakefile.lean").toString s!"{dir}/escape.txt" do
-            c.checkHttp "symlink escape check" (← httpReq srv.port "GET" "/escape.txt") (status? := some 404) (notContains := ["lean_lib Qed"])
+          withSymlink ((← IO.currentDir) / "lakefile.toml").toString s!"{dir}/escape.txt" do
+            c.checkHttp "symlink escape check" (← httpReq srv.port "GET" "/escape.txt") (status? := some 404) (notContains := ["name = \"Qed\""])
           let postRpc (m : String) (body : ByteArray) (tok? : Option String := none) := httpRpc srv.port "Catalog" m body tok?
           let validV2 ← Qed.Auth.Oidc.signSessionCookieV2 authSecret { userId := "alice", claims := [("email_verified", "true")] } 3600
           let (ckHdr, sameOrig, orderReq) := (("Cookie", s!"qed_session={validV2}"), ("Origin", s!"http://127.0.0.1:{srv.port}"), fun idx qty : Nat => Qed.Proto.encode (idx, qty))

@@ -528,8 +528,7 @@ private def resolveDirectLinkInputs (qedDir : FilePath) (cObjTargets : Array Str
   if let some qedDir := directQedDir? then
     if let some direct ← resolveDirectLinkInputs qedDir cObjTargets then fullstackLinkCache.set (some (cObjTargets, direct)); return some direct
   let (cacheKey, metaFile) := (" ".intercalate cObjTargets.toList, genDir / "link_meta.txt")
-  let lakeDep ← if ← (FilePath.mk "lakefile.lean").pathExists then pure #[FilePath.mk "lakefile.lean"]
-    else if ← (FilePath.mk "lakefile.toml").pathExists then pure #[FilePath.mk "lakefile.toml"] else pure #[]
+  let lakeDep ← match ← findLakefile? "." with | some p => pure #[p] | none => pure #[]
   if ← isUpToDate metaFile lakeDep then
     if let k :: rest := nonEmptyLines (← IO.FS.readFile metaFile) then
       if ← andB (k == cacheKey && !rest.isEmpty) (allExist rest.toArray) then fullstackLinkCache.set (some (cObjTargets, rest.toArray)); return some rest.toArray

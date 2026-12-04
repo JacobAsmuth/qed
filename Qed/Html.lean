@@ -46,11 +46,64 @@ def toChars (s : String) : List Char := decodeUtf8Bytes s.toByteArray.data.toLis
 /-- Kernel-fast character count of `s` (logically equal to `s.length`, `@[csimp]`'d to `String.length`). -/
 def charLen (s : String) : Nat := countUtf8Chars s.toByteArray.data.toList
 
-/-- Kernel-fast UTF-8 validation and decoding over `b.data.toList`, `@[csimp]`'d to `String.fromUTF8?`. -/
+theorem isValidUTF8_ofList_bytes (cs : List Char) :
+    (ByteArray.mk (cs.flatMap String.utf8EncodeChar).toArray).IsValidUTF8 := by
+  have h : ByteArray.mk (cs.flatMap String.utf8EncodeChar).toArray = (String.ofList cs).toByteArray := by
+    apply ByteArray.ext; apply Array.ext'
+    rw [String.toByteArray_ofList, List.utf8Encode, List.data_toByteArray, List.toList_toArray]
+  exact h ▸ (String.ofList cs).isValidUTF8
+
+/-- Kernel-fast O(n) string construction from `List Char` (avoids `String.ofList`'s
+    `O(n^2)` `List.toByteArray.loop`), `@[csimp]`'d to `String.ofList` at runtime. -/
+def ofListFast (cs : List Char) : String :=
+  String.ofByteArray ⟨(cs.flatMap String.utf8EncodeChar).toArray⟩ (isValidUTF8_ofList_bytes cs)
+
+theorem ofListFast_eq (cs : List Char) : ofListFast cs = String.ofList cs := by
+  apply String.toByteArray_inj.1; apply ByteArray.ext; apply Array.ext'
+  rw [ofListFast, String.toByteArray_ofList, List.utf8Encode, List.data_toByteArray, List.toList_toArray]
+
+@[csimp] theorem ofListFast_eq_ofList : @ofListFast = @String.ofList := funext ofListFast_eq
+
+private theorem flatMap_utf8_ascii_bytes : ∀ (bs : List UInt8), (∀ b ∈ bs, b.toNat ≤ 127) →
+    (bs.map fun b => Char.ofNat b.toNat).flatMap String.utf8EncodeChar = bs
+  | [], _ => rfl
+  | b :: rest, h => by
+      have hb := h b (.head _)
+      have hv : Nat.isValidChar b.toNat := Or.inl (by omega)
+      have hcn : (Char.ofNat b.toNat).val.toNat = b.toNat := by simp only [Char.ofNat, hv, ↓reduceDIte, Char.ofNatAux]; rfl
+      have henc : String.utf8EncodeChar (Char.ofNat b.toNat) = [b] := by
+        unfold String.utf8EncodeChar; simp only [hcn, hb, ↓reduceIte, UInt8.ofNat_toNat]
+      rw [List.map_cons, List.flatMap_cons, henc, List.singleton_append,
+        flatMap_utf8_ascii_bytes rest (fun x hx => h x (.tail _ hx))]
+
+theorem isValidUTF8_ascii_bytes (bs : List UInt8) (h : ∀ b ∈ bs, b.toNat ≤ 127) :
+    (ByteArray.mk bs.toArray).IsValidUTF8 :=
+  flatMap_utf8_ascii_bytes bs h ▸ isValidUTF8_ofList_bytes (bs.map fun b => Char.ofNat b.toNat)
+
+/-- Kernel-fast O(n) string construction from validated ASCII bytes (avoids `List Char`
+    and `utf8EncodeChar` altogether in kernel reduction). -/
+def ofAsciiBytes (bs : List UInt8) (h : ∀ b ∈ bs, b.toNat ≤ 127) : String :=
+  String.ofByteArray ⟨bs.toArray⟩ (isValidUTF8_ascii_bytes bs h)
+
+theorem ofAsciiBytes_eq_ofList (bs : List UInt8) (h : ∀ b ∈ bs, b.toNat ≤ 127) :
+    ofAsciiBytes bs h = String.ofList (bs.map fun b => Char.ofNat b.toNat) := by
+  apply String.toByteArray_inj.1; apply ByteArray.ext; apply Array.ext'
+  rw [ofAsciiBytes, String.toByteArray_ofList, List.utf8Encode, List.data_toByteArray,
+    List.toList_toArray, List.toList_toArray, flatMap_utf8_ascii_bytes bs h]
+
+/-- Kernel-fast UTF-8 validation and zero-copy decoding over `b.data.toList`,
+    `@[csimp]`'d to `String.fromUTF8?`. -/
 def fromUtf8? (b : ByteArray) : Option String :=
   let bs := b.data.toList
   let cs := decodeUtf8Bytes bs
-  if cs.flatMap String.utf8EncodeChar == bs then some (String.ofList cs) else none
+  if h : (cs.flatMap String.utf8EncodeChar == bs) = true then
+    some (String.ofByteArray b (by
+      have h1 : (String.ofList cs).toByteArray = b :=
+        ByteArray.ext (Array.ext' (by
+          rw [String.toByteArray_ofList, List.utf8Encode, List.data_toByteArray, List.toList_toArray]
+          exact beq_iff_eq.1 h))
+      exact h1 ▸ (String.ofList cs).isValidUTF8))
+  else none
 
 def intercalateLoop (sep acc : String) : List String → String
   | [] => acc
@@ -61,13 +114,98 @@ def intercalate (sep : String) : List String → String
   | [] => ""
   | s :: ss => intercalateLoop sep s ss
 
+def natDigitsBytesAux : Nat → Nat → List UInt8 → List UInt8
+  | 0, _, acc => acc
+  | fuel + 1, n, acc =>
+      let acc' := UInt8.ofNat (48 + n % 10) :: acc
+      if n < 10 then acc' else natDigitsBytesAux fuel (n / 10) acc'
+
+theorem natDigitsBytesAux_ascii : ∀ fuel n acc, (∀ b ∈ acc, b.toNat ≤ 127) →
+    ∀ b ∈ natDigitsBytesAux fuel n acc, b.toNat ≤ 127
+  | 0, _, _, hacc, b, hb => hacc b hb
+  | fuel + 1, n, acc, hacc, b, hb => by
+      have hd : (UInt8.ofNat (48 + n % 10)).toNat ≤ 127 := by
+        rw [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]; omega
+      unfold natDigitsBytesAux at hb; dsimp only at hb
+      split at hb
+      · exact (List.mem_cons.1 hb).elim (· ▸ hd) (hacc b)
+      · exact natDigitsBytesAux_ascii fuel (n / 10) _ (fun x hx => (List.mem_cons.1 hx).elim (· ▸ hd) (hacc x)) b hb
+
+private theorem natDigitsBytesAux_toChars : ∀ fuel n acc,
+    (natDigitsBytesAux fuel n acc).map (fun b => Char.ofNat b.toNat) =
+      Nat.toDigitsCore 10 fuel n (acc.map fun b => Char.ofNat b.toNat)
+  | 0, _, _ => rfl
+  | fuel + 1, n, acc => by
+      have hd : Char.ofNat (UInt8.ofNat (48 + n % 10)).toNat = Nat.digitChar (n % 10) := by
+        have hlt : n % 10 < 10 := Nat.mod_lt n (by decide)
+        exact (by decide : ∀ k : Fin 10, Char.ofNat (UInt8.ofNat (48 + k.1)).toNat = Nat.digitChar k.1) ⟨n % 10, hlt⟩
+      have hdiv : (n / 10 = 0) ↔ (n < 10) := ⟨fun h => by omega, fun h => Nat.div_eq_of_lt h⟩
+      unfold natDigitsBytesAux Nat.toDigitsCore; dsimp only
+      by_cases hlt : n < 10
+      · rw [ite_eq_left hlt, ite_eq_left (hdiv.2 hlt), List.map_cons, hd]
+      · rw [ite_eq_right hlt, ite_eq_right (fun h => hlt (hdiv.1 h)), natDigitsBytesAux_toChars fuel (n / 10), List.map_cons, hd]
+
+/-- Exposed, kernel-reducible `Nat -> String` formatter (`@[csimp]`'d to `Nat.repr`).
+    Avoids Lean 4.36's non-exposed `Nat.repr` under `module`. -/
+def natToString (n : Nat) : String :=
+  ofAsciiBytes (natDigitsBytesAux (n + 1) n []) (natDigitsBytesAux_ascii (n + 1) n [] nofun)
+
+theorem natToString_eq_repr (n : Nat) : natToString n = Nat.repr n := by
+  rw [natToString, ofAsciiBytes_eq_ofList, natDigitsBytesAux_toChars]; rfl
+
+@[csimp] theorem natToString_eq_repr_csimp : @natToString = @Nat.repr := funext natToString_eq_repr
+
 end Qed.Str
 
 -- Avoids `String.Slice` from Lean ≥ 4.30 `trimAscii` so JS bundles stay free of `Slice` primitives.
 def String.trimmed (s : String) : String :=
-  String.ofList (((Qed.Str.toChars s |>.dropWhile Char.isWhitespace).reverse.dropWhile Char.isWhitespace).reverse)
+  Qed.Str.ofListFast (((Qed.Str.toChars s |>.dropWhile Char.isWhitespace).reverse.dropWhile Char.isWhitespace).reverse)
 
 namespace Qed
+
+/-- Kernel-fast O(n) `ByteArray` equality over `List UInt8` (avoids `ByteArray.beq` ->
+    `Array.isEqvAux` `Nat.brecOn` + `O(n^2)` `List.getElem`), `@[csimp]`'d to `BEq.beq`. -/
+def bytesEqSpec (a b : ByteArray) : Bool := a.data.toList == b.data.toList
+@[inline] def bytesBeqRuntime (a b : ByteArray) : Bool := a == b
+
+theorem bytesEqSpec_eq_beq (a b : ByteArray) : bytesEqSpec a b = (a == b) := by
+  apply Bool.eq_iff_iff.2
+  rw [bytesEqSpec, beq_iff_eq, beq_iff_eq]
+  exact ⟨fun h => ByteArray.ext (Array.ext' h), fun h => congrArg (fun x => x.data.toList) h⟩
+
+@[csimp] theorem bytesEqSpec_eq_runtime : @bytesEqSpec = @bytesBeqRuntime := by
+  funext a b; exact bytesEqSpec_eq_beq a b
+
+/-- Kernel-fast O(n) `Array` equality over `List` (avoids `Array.isEqvAux` `Nat.brecOn`),
+    `@[csimp]`'d to `BEq.beq`. -/
+def arrayEqSpec {α : Type u} [BEq α] (a b : Array α) : Bool := a.toList == b.toList
+@[inline] def arrayBeqRuntime {α : Type u} [BEq α] (a b : Array α) : Bool := a == b
+
+theorem arrayEqSpec_eq_beq {α : Type u} [BEq α] (a b : Array α) : arrayEqSpec a b = (a == b) := by
+  change (a.toList == b.toList) = a.isEqv b (· == ·)
+  rw [Array.isEqv_eq_decide]
+  cases a with | mk la => cases b with | mk lb =>
+    have hgo : ∀ (xs ys : List α), (xs == ys) = true ↔ ∃ h : xs.length = ys.length, ∀ i (hi : i < xs.length), (xs[i] == ys[i]'(h ▸ hi)) = true := by
+      intro xs; induction xs with
+      | nil => intro ys; cases ys <;> simp
+      | cons x xs ih =>
+          intro ys; cases ys with
+          | nil => simp
+          | cons y ys =>
+              change List.beq (x :: xs) (y :: ys) = true ↔ _
+              cases hxy : (x == y) <;> simp only [List.beq, hxy, Bool.false_and, Bool.true_and, List.length_cons, Nat.add_right_cancel_iff]
+              · simp only [Bool.false_eq_true, false_iff, not_exists]
+                intro hlen hall; have := hall 0 (Nat.zero_lt_succ _); rw [List.getElem_cons_zero, List.getElem_cons_zero, hxy] at this; cases this
+              · rw [show xs.beq ys = (xs == ys) from rfl, ih ys]
+                exact ⟨fun ⟨hlen, hall⟩ => ⟨hlen, fun i hi => match i with | 0 => hxy | i' + 1 => hall i' (Nat.lt_of_succ_lt_succ hi)⟩,
+                       fun ⟨hlen, hall⟩ => ⟨hlen, fun i hi => hall (i + 1) (Nat.succ_lt_succ hi)⟩⟩
+    apply Bool.eq_iff_iff.2
+    split
+    · rename_i hlen; rw [decide_eq_true_iff, hgo]; exact ⟨fun ⟨_, hall⟩ => hall, fun hall => ⟨hlen, hall⟩⟩
+    · rename_i hne; simp only [Bool.false_eq_true, iff_false]; intro heq; exact hne (hgo la lb |>.1 heq).1
+
+@[csimp] theorem arrayEqSpec_eq_runtime : @arrayEqSpec = @arrayBeqRuntime := by
+  funext α _ a b; exact arrayEqSpec_eq_beq a b
 
 @[inline] def isSafeUrlChar (c : Char) : Bool := c.toNat > 0x20 && c.toNat != 0x7F
 
@@ -349,14 +487,14 @@ theorem fromUtf8?_eq (b : ByteArray) : fromUtf8? b = String.fromUTF8? b := by
       simpa [String.fromUTF8] using h1
     have hdec : decodeUtf8Bytes b.data.toList = (String.fromUTF8 b hv).toList := by
       rw [hcs, decodeUtf8Bytes_flatMap]
-    rw [hdec, ← hcs, beq_self_eq_true, ite_eq_left rfl, String.ofList_toList]
+    rw [dite_eq_left (by rw [hdec, ← hcs, beq_self_eq_true])]; rfl
   · rw [dite_eq_right hv]
-    cases heq : ((decodeUtf8Bytes b.data.toList).flatMap String.utf8EncodeChar == b.data.toList)
-    · rfl
-    · exfalso; apply hv
+    split
+    · rename_i heq; exfalso; apply hv
       have h1 : (String.ofList (decodeUtf8Bytes b.data.toList)).toByteArray = b :=
         ByteArray.ext (Array.ext' (by rw [str_toByteArray_ofList_mk]; exact beq_iff_eq.1 heq))
       exact h1 ▸ (String.ofList (decodeUtf8Bytes b.data.toList)).isValidUTF8
+    · rfl
 
 @[csimp] theorem fromUtf8?_eq_fromUTF8? : @fromUtf8? = @String.fromUTF8? :=
   funext fromUtf8?_eq
@@ -782,7 +920,7 @@ def escapeCloseSeqLoop (afterLt : Bool) : List Char → List Char
   | c :: cs => if afterLt && c == '/' then '\\' :: '/' :: escapeCloseSeqLoop false cs else c :: escapeCloseSeqLoop (c == '<') cs
 
 def escapeRawText (s : String) : String :=
-  if !containsCloseSeq (Str.toChars s) then s else String.ofList (escapeCloseSeqLoop false (Str.toChars s))
+  if !containsCloseSeq (Str.toChars s) then s else Str.ofListFast (escapeCloseSeqLoop false (Str.toChars s))
 
 def escapeCloseSeqBytesSpec (afterLt : Bool) : List UInt8 → List UInt8
   | [] => []
@@ -891,12 +1029,12 @@ def Html.prefixSignalsList (pfx : String) : List (Html msg) → List (Html msg) 
 
 @[inline] def isKeyChar (c : Char) : Bool := c.isAlphanum || c == '-' || c == '_' || c == ':' || c == '.'
 def asciiLowerChar (c : Char) : Char := if 'A' ≤ c && c ≤ 'Z' then Char.ofNat (c.toNat + 32) else c
-def asciiLower (s : String) : String := String.ofList ((Str.toChars s).map asciiLowerChar)
+def asciiLower (s : String) : String := Str.ofListFast ((Str.toChars s).map asciiLowerChar)
 def hasOnPrefix : List Char → Bool | 'o' :: 'n' :: _ => true | _ => false
 def isSrcdocChars (cs : List Char) : Bool := cs == ['s', 'r', 'c', 'd', 'o', 'c']
 @[simp] theorem isSrcdocChars_of_asciiLower {k : String} (h : asciiLower k = "srcdoc") :
     isSrcdocChars (k.toList.map asciiLowerChar) = true := by
-  have := congrArg String.toList h; rw [asciiLower, String.toList_ofList, Str.toChars_eq_toList] at this; rw [this]; rfl
+  have := congrArg String.toList h; rw [asciiLower, Str.ofListFast_eq, String.toList_ofList, Str.toChars_eq_toList] at this; rw [this]; rfl
 def isSafeRenderedKey (k : String) : Bool :=
   let low := (Str.toChars k).map asciiLowerChar
   !low.isEmpty && !hasOnPrefix low && !isSrcdocChars low
@@ -1208,7 +1346,7 @@ theorem Bool.not_false_or (a b : Bool) (ha : a = false) : (!a || b) = true := by
 theorem containsCloseSeqLoop_escapeCloseSeqLoop (cs : List Char) : ∀ (b : Bool), containsCloseSeqLoop b (escapeCloseSeqLoop b cs) = false := by
   induction cs with | nil => intro _; rfl | cons c _ ih => intro b; simp only [escapeCloseSeqLoop]; cases h : (b && c == '/') <;> simpa [containsCloseSeqLoop, h] using ih _
 @[simp] theorem containsCloseSeq_escapeRawText (s : String) : containsCloseSeq (escapeRawText s).toList = false := by
-  unfold escapeRawText containsCloseSeq; rw [Str.toChars_eq_toList]; by_cases h : containsCloseSeqLoop false s.toList <;> simp [h, containsCloseSeqLoop_escapeCloseSeqLoop]
+  unfold escapeRawText containsCloseSeq; rw [Str.toChars_eq_toList, Str.ofListFast_eq]; by_cases h : containsCloseSeqLoop false s.toList <;> simp [h, containsCloseSeqLoop_escapeCloseSeqLoop]
 theorem validTextIn_rawStyle_escape (inP inter inForm : Bool) (s : String) : validTextIn ⟨.rawStyle, inP, inter, inForm⟩ (escapeRawText s) = true := by simp [validTextIn, Str.toChars_eq_toList, containsCloseSeq_escapeRawText]
 
 theorem Html.validIn_element_intro {msg : Type} (ctx childCtx : HtmlCtx) (tag : String) (attrs : List (Attr msg)) (children : List (Html msg))
@@ -1381,7 +1519,7 @@ def escapeRawTextFast (s : String) : String :=
   else String.fromUTF8 (escapeRawBytesLoop s.toUTF8 0 0 false (ByteArray.emptyWithCapacity (s.utf8ByteSize + 8))) (by rw [escapeRawBytes_eq_spec]; exact (String.ofList _).isValidUTF8)
 
 @[csimp] theorem escapeRawText_eq_fast : @escapeRawText = @escapeRawTextFast := by
-  funext s; rw [show escapeRawText s = String.ofList (escapeCloseSeqLoop false s.toList) by unfold escapeRawText containsCloseSeq; rw [Str.toChars_eq_toList]; cases h : containsCloseSeqLoop false s.toList <;> simp [escapeCloseSeqLoop_noop s.toList false, *]]
+  funext s; rw [show escapeRawText s = String.ofList (escapeCloseSeqLoop false s.toList) by unfold escapeRawText containsCloseSeq; rw [Str.toChars_eq_toList, Str.ofListFast_eq]; cases h : containsCloseSeqLoop false s.toList <;> simp [escapeCloseSeqLoop_noop s.toList false, *]]
   unfold escapeRawTextFast; cases h : hasCloseSeqStrLoop s 0 false
   · simp only [Bool.not_false, ↓reduceIte]; apply String.toByteArray_inj.1; apply ByteArray.ext; apply Array.ext'; rw [escapeCloseSeq_utf8]; simpa only [List.drop_zero] using hasCloseSeqStrLoop_false_eq s 0 false h
   · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]; exact String.toByteArray_inj.1 (escapeRawBytes_eq_spec s).symm
@@ -1665,8 +1803,8 @@ abbrev a11yValid {msg : Type} : Html msg → Bool := Html.a11yValid
 namespace Str
 
 def splitCharAux (sep : Char) (cur : List Char) (acc : List String) : List Char → List String
-  | [] => (String.ofList cur.reverse :: acc).reverse
-  | c :: cs => if c == sep then splitCharAux sep [] (String.ofList cur.reverse :: acc) cs else splitCharAux sep (c :: cur) acc cs
+  | [] => (ofListFast cur.reverse :: acc).reverse
+  | c :: cs => if c == sep then splitCharAux sep [] (ofListFast cur.reverse :: acc) cs else splitCharAux sep (c :: cur) acc cs
 def splitChar (s : String) (sep : Char) : List String := splitCharAux sep [] [] (toChars s)
 
 theorem splitCharAux_acc (sep : Char) : ∀ (xs cur : List Char) (acc : List String), splitCharAux sep cur acc xs = acc.reverse ++ splitCharAux sep cur [] xs
@@ -1674,13 +1812,13 @@ theorem splitCharAux_acc (sep : Char) : ∀ (xs cur : List Char) (acc : List Str
   | c :: cs, cur, acc => by simp only [splitCharAux]; split; (rw [splitCharAux_acc sep cs [] (_ :: acc), splitCharAux_acc sep cs [] [_], List.reverse_cons, List.reverse_singleton, List.append_assoc]); exact splitCharAux_acc sep cs (c :: cur) acc
 
 theorem splitCharAux_append_not_mem (sep : Char) : ∀ (xs ys cur : List Char) (acc : List String), sep ∉ xs → splitCharAux sep cur acc (xs ++ sep :: ys) = splitCharAux sep [] (String.ofList (cur.reverse ++ xs) :: acc) ys
-  | [], _, _, _, _ => by simp only [List.nil_append, splitCharAux, beq_self_eq_true, ↓reduceIte, List.append_nil]
+  | [], _, _, _, _ => by simp only [List.nil_append, splitCharAux, beq_self_eq_true, ↓reduceIte, List.append_nil, ofListFast_eq]
   | c :: xs, ys, cur, acc, hnd => by
       simp only [List.cons_append, splitCharAux, beq_false_of_ne (fun h : c = sep => hnd (h ▸ .head _)), Bool.false_eq_true, ↓reduceIte]
       rw [splitCharAux_append_not_mem sep xs ys (c :: cur) acc (fun hm => hnd (.tail _ hm)), List.reverse_cons, List.append_assoc, List.singleton_append]
 
 theorem splitCharAux_not_mem (sep : Char) : ∀ (xs cur : List Char) (acc : List String), sep ∉ xs → splitCharAux sep cur acc xs = (String.ofList (cur.reverse ++ xs) :: acc).reverse
-  | [], _, _, _ => by simp only [splitCharAux, List.append_nil]
+  | [], _, _, _ => by simp only [splitCharAux, List.append_nil, ofListFast_eq]
   | c :: xs, cur, acc, hnd => by
       simp only [splitCharAux, beq_false_of_ne (fun h : c = sep => hnd (h ▸ .head _)), Bool.false_eq_true, ↓reduceIte]
       rw [splitCharAux_not_mem sep xs (c :: cur) acc (fun hm => hnd (.tail _ hm))]; simp only [List.reverse_cons, List.append_assoc, List.singleton_append]

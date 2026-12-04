@@ -37,10 +37,6 @@ abbrev strNotContainsChar (d : Char) (x : String) : Bool := !x.toList.contains d
 @[cbv_eval] theorem cbv_str_map (f : Char → Char) (s : String) :
     String.map f s = String.ofList (s.toList.map f) :=
   String.toList_injective (by simp only [String.toList_map, String.toList_ofList])
-private theorem intercalateLoop_toList (sep acc : String) : ∀ (ss : List String),
-    (Qed.Str.intercalateLoop sep acc ss).toList = acc.toList ++ (ss.flatMap fun s => sep.toList ++ s.toList)
-  | [] => by simp [Qed.Str.intercalateLoop]
-  | s :: ss => by simp [Qed.Str.intercalateLoop, intercalateLoop_toList, String.toList_append, List.append_assoc]
 
 private theorem list_intercalate_cons (sep x : List Char) : ∀ (xs : List (List Char)),
     List.intercalate sep (x :: xs) = x ++ xs.flatMap (fun s => sep ++ s)
@@ -50,14 +46,74 @@ private theorem list_intercalate_cons (sep x : List Char) : ∀ (xs : List (List
       simp only [List.intercalate, List.intersperse, List.flatten_cons, List.flatMap_cons, List.append_assoc] at ih ⊢
       rw [ih]
 
-@[cbv_eval] theorem cbv_str_intercalate (sep : String) (ss : List String) :
-    sep.intercalate ss = Qed.Str.intercalate sep ss := by
+def matchPrefixChars : List Char → List Char → Option (List Char)
+  | [], rest => some rest
+  | c :: cs, r :: rs => if c == r then matchPrefixChars cs rs else none
+  | _ :: _, [] => none
+
+private theorem matchPrefixChars_eq : ∀ (pre xs rem : List Char),
+    matchPrefixChars pre xs = some rem → xs = pre ++ rem
+  | [], _, _, h => by cases h; rfl
+  | _ :: _, [], _, h => by cases h
+  | c :: cs, r :: rs, rem, h => by
+      unfold matchPrefixChars at h; split at h
+      · rename_i heq; rw [beq_iff_eq.1 heq, matchPrefixChars_eq cs rs rem h]; rfl
+      · cases h
+
+def matchIntercalateCharsAux (sep : List Char) : List (List Char) → List Char → Bool
+  | [], rem => rem.isEmpty
+  | s :: ss, rem =>
+      match matchPrefixChars sep rem with
+      | some rem1 =>
+          match matchPrefixChars s rem1 with
+          | some rem2 => matchIntercalateCharsAux sep ss rem2
+          | none => false
+      | none => false
+
+private theorem matchIntercalateCharsAux_eq (sep : List Char) :
+    ∀ (ss : List (List Char)) (rem : List Char),
+      matchIntercalateCharsAux sep ss rem = true →
+      rem = ss.flatMap (fun s => sep ++ s)
+  | [], rem, h => by cases rem with | nil => rfl | cons _ _ => cases h
+  | s :: ss, rem, h => by
+      unfold matchIntercalateCharsAux at h
+      cases h1 : matchPrefixChars sep rem with
+      | none => simp only [h1] at h; cases h
+      | some rem1 =>
+          simp only [h1] at h
+          cases h2 : matchPrefixChars s rem1 with
+          | none => simp only [h2] at h; cases h
+          | some rem2 =>
+              simp only [h2] at h
+              rw [matchPrefixChars_eq _ _ _ h1, matchPrefixChars_eq _ _ _ h2,
+                  matchIntercalateCharsAux_eq sep ss rem2 h, List.flatMap_cons, List.append_assoc]
+
+def matchIntercalateChars (sep : List Char) (ss : List (List Char)) (res : List Char) : Bool :=
+  match ss with
+  | [] => res.isEmpty
+  | s :: ss =>
+      match matchPrefixChars s res with
+      | some rem => matchIntercalateCharsAux sep ss rem
+      | none => false
+
+theorem cbv_str_intercalate_ofList (sep : List Char) (ss : List (List Char)) (res : List Char)
+    (h : matchIntercalateChars sep ss res = true) :
+    String.intercalate (String.ofList sep) (ss.map String.ofList) = String.ofList res := by
   apply String.toList_injective
+  rw [String.toList_intercalate, String.toList_ofList, String.toList_ofList, List.map_map]
+  have hmap : (String.toList ∘ String.ofList) = id := funext fun _ => String.toList_ofList
+  rw [hmap, List.map_id]
   cases ss with
-  | nil => simp [Qed.Str.intercalate]
+  | nil =>
+      unfold matchIntercalateChars at h
+      cases res with | nil => rfl | cons _ _ => cases h
   | cons s ss =>
-      simp only [String.toList_intercalate, Qed.Str.intercalate, intercalateLoop_toList, List.map_cons,
-        list_intercalate_cons, List.flatMap_map]
+      unfold matchIntercalateChars at h; dsimp only at h
+      cases h1 : matchPrefixChars s res with
+      | none => simp only [h1] at h; cases h
+      | some rem =>
+          simp only [h1] at h
+          rw [list_intercalate_cons, matchPrefixChars_eq _ _ _ h1, matchIntercalateCharsAux_eq sep ss rem h]
 @[cbv_eval] theorem cbv_str_raw_extract (s : String) (b e : String.Pos.Raw) :
     String.Pos.Raw.extract s b e = if b.byteIdx ≥ e.byteIdx then "" else String.ofList (String.Pos.Raw.extract.go₁ s.toList 0 b e) := rfl
 @[cbv_eval] theorem cbv_array_range (n : Nat) :
@@ -122,35 +178,40 @@ private theorem list_foldl_push_filter {α : Type u} (p : α → Bool) :
     a.extract b e = ByteArray.mk (Array.mk ((a.data.toList.drop b).take (e - b))) := by
   apply ByteArray.ext; apply Array.ext'
   simp only [ByteArray.data_extract, Array.toList_extract, List.take_drop]
-
-def cbvDigitChar : Nat → Char
-  | 0 => '0' | 1 => '1' | 2 => '2' | 3 => '3' | 4 => '4'
-  | 5 => '5' | 6 => '6' | 7 => '7' | 8 => '8' | _ => '9'
-
-def cbvNatToDigits : Nat → Nat → List Char → List Char
-  | 0, _, acc => acc
-  | fuel + 1, n, acc =>
-      let acc' := cbvDigitChar (n % 10) :: acc
-      let n' := n / 10
-      if n' = 0 then acc' else cbvNatToDigits fuel n' acc'
-
-private theorem cbvDigitChar_eq (d : Nat) (h : d < 10) : cbvDigitChar d = d.digitChar := by
-  match d with | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => rfl
-
-private theorem cbvNatToDigits_eq (fuel n : Nat) (acc : List Char) :
-    cbvNatToDigits fuel n acc = Nat.toDigitsCore 10 fuel n acc := by
-  induction fuel generalizing n acc with
-  | zero => rfl
-  | succ f ih =>
-      unfold cbvNatToDigits Nat.toDigitsCore
-      rw [cbvDigitChar_eq (n % 10) (Nat.mod_lt n (by decide))]
-      by_cases h : n / 10 = 0
-      · simp [h]
-      · simp [h, ih]
+@[cbv_eval] theorem cbv_byteArray_beq (a b : ByteArray) :
+    (a == b) = Qed.bytesEqSpec a b := (Qed.bytesEqSpec_eq_beq a b).symm
+@[cbv_eval] theorem cbv_array_beq {α : Type u} [BEq α] (a b : Array α) :
+    (a == b) = Qed.arrayEqSpec a b := (Qed.arrayEqSpec_eq_beq a b).symm
 
 @[cbv_eval] theorem cbv_nat_repr (n : Nat) :
-    Nat.repr n = String.ofList (cbvNatToDigits (n + 1) n []) := by
-  rw [cbvNatToDigits_eq]; rfl
+    Nat.repr n = Qed.Str.natToString n := (Qed.Str.natToString_eq_repr n).symm
+
+theorem cbv_toString_nat (n : Nat) :
+    toString n = Qed.Str.natToString n := (Qed.Str.natToString_eq_repr n).symm
+
+theorem str_length_eq_charLen (s : String) :
+    s.length = Qed.Str.charLen s := (Qed.Str.charLen_eq_length s).symm
+
+theorem cbv_ofAsciiBytes_ofList_cast (bs0 bs1 : List UInt8) (h0 : ∀ b ∈ bs0, b.toNat ≤ 127)
+    (heqArg : bs0 = bs1) :
+    Qed.Str.ofAsciiBytes bs0 h0 = String.ofList (bs1.map fun b => Char.ofNat b.toNat) := by
+  subst heqArg; exact Qed.Str.ofAsciiBytes_eq_ofList bs0 h0
+
+theorem cbv_nat_repr_ofList (n : Nat) :
+    Nat.repr n = String.ofList ((Qed.Str.natDigitsBytesAux (n + 1) n []).map fun b => Char.ofNat b.toNat) := by
+  rw [← Qed.Str.natToString_eq_repr, Qed.Str.natToString, Qed.Str.ofAsciiBytes_eq_ofList]
+
+theorem cbv_natToString_ofList (n : Nat) :
+    Qed.Str.natToString n = String.ofList ((Qed.Str.natDigitsBytesAux (n + 1) n []).map fun b => Char.ofNat b.toNat) := by
+  rw [Qed.Str.natToString, Qed.Str.ofAsciiBytes_eq_ofList]
+
+theorem cbv_str_fromUtf8?_ofList (cs : List Char) :
+    Qed.Str.fromUtf8? ⟨⟨cs.flatMap String.utf8EncodeChar⟩⟩ = some (String.ofList cs) := by
+  rw [Qed.Str.fromUtf8?_eq]
+  have h : (⟨⟨cs.flatMap String.utf8EncodeChar⟩⟩ : ByteArray) = (String.ofList cs).toByteArray := by
+    apply ByteArray.ext; apply Array.ext'
+    rw [String.toByteArray_ofList, List.utf8Encode, List.data_toByteArray, List.toList_toArray]
+  rw [h]; unfold String.fromUTF8?; rw [dite_eq_left (String.ofList cs).isValidUTF8]; rfl
 
 @[cbv_eval] theorem cbv_string_startsWith (s pat : String) :
     s.startsWith pat = (Qed.Str.toChars pat).isPrefixOf (Qed.Str.toChars s) := by

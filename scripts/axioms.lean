@@ -1,4 +1,5 @@
 module
+prelude
 import Qed
 import Qed.Style.Proofs
 import Qed.Ui
@@ -20,7 +21,6 @@ import Examples.Bookshelf
 import Examples.CloudBooks
 import Examples.LiveRoom
 meta import Lean.Util.CollectAxioms
-meta import Lean.Elab.Command
 
 private meta def manifest : String := "
 Counter: counterSafe app_view_eq
@@ -59,7 +59,7 @@ Qed: diff_apply diffChildren_apply applyChildrenTR_toList renderNode_eq_renderNo
   rpcQueryKey_injective wsTopicKey_injective safeCanonicalHref_no_markup_or_quote
   escapeHeadMetaValue_no_markup_or_quote renderHeadMeta_empty
 Qed.View: render_showIf collectDyn_showIf renderSig_showIf DomClean_forEach
-Qed.Str: toChars_eq_toList charLen_eq_length toChars_eq_toListImpl charLen_eq_lengthImpl str_append_ofList str_push_ofList_char str_toByteArray_ofList_mk str_utf8ByteSize_ofList str_map_ofList str_toLower_ofList str_toUpper_ofList str_fromUTF8?_ofList_bytes str_intercalate_eq
+Qed.Str: toChars_eq_toList charLen_eq_length toChars_eq_toListImpl charLen_eq_lengthImpl ofListFast_eq ofAsciiBytes_eq_ofList natToString_eq_repr str_append_ofList str_push_ofList_char str_toByteArray_ofList_mk str_utf8ByteSize_ofList str_map_ofList str_toLower_ofList str_toUpper_ofList str_fromUTF8?_ofList_bytes str_intercalate_eq
 Qed.Route: round_trip
 Qed.TypedRoute: round_trip
 Qed.Demo.Signup: canSubmit_iff instLawfulBEq
@@ -228,7 +228,7 @@ Qed.Timestamp: toDateTimeParts_bounds
 Qed.Attr: opt_map opt_isLocalCell opt_nonUrl
 Qed: toString_field fromUTF8?_toUTF8 isSafeUrl_eq_fast isSafeRenderedKey_eq_fast isSafeAttrName_eq_fast
   isUrlAttrName_eq_fast parse_eq_parseFast attrValue_opt_ne attrValue_opt_eq attrsValidAriaRoles_opt_ne collectIdOpt_eq
-  scanByteUntil_eq_fast hasAsciiByte_eq_fast
+  scanByteUntil_eq_fast hasAsciiByte_eq_fast bytesEqSpec_eq_beq arrayEqSpec_eq_beq
 Array: sumBy_eq_fast sumByInt_eq_fast
 Qed.Server: sanitizeHeader_eq_fast sanitizeCookieName_eq_fast sanitizeCookieVal_eq_fast
 Qed.Server.Db: escapePgArrayStr_eq_fast escapeLikePattern_eq_fast
@@ -268,6 +268,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 635 do
-    throwError "expected 635 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 640 do
+    throwError "expected 640 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

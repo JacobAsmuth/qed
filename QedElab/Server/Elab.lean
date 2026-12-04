@@ -626,17 +626,20 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
   let some hRes ← elabSrvCallable fnIdent fnStr rawStmts payloadTerm errTyTerm {
     isUnit := isUnitPayload, allowUnwrap := retTy.isFallible || innerOpt?.isSome, hasFallible := retTy.isFallible, innerOpt?, domainErrTy? := domainErrTyTerm?,
     locals := paramNames, paramIds := pIdents, extraBinderIds := synthPIds, extraBinderTys := pTyTerms, extraCallArgs := projs, reqs? := some reqs, ensSpec?, contracts? := some contracts, declaredReadOnly, usedEnvs := rpcEnvs } | return none
-  let (arm, wireRespTy, directExecLam) ← runSrvPQ do
+  let (arm, wireRespTy, directExecCmd?, directExecRef) ← runSrvPQ do
     let guarded := (← wrapWithEnvDeclsPure hRes.usedEnvs (← wrapAuthAndReqsPure reqs (← mapHandlerRunPure c hRes (mkCIdent ``Qed.Proto.encode) (isDomainErr := errTypeId?.isSome)))).1
     let dec ← mkProtoDecodeBindPure (mkIdent `reqBytes) reqVar reqTupleTy pIdents projs guarded
     let wrt ← mkWireRespTyPure errTypeId? payloadTerm
-    let execLam : Term ← if !emitDirectExec then pure (mkCIdent ``Unit.unit) else do
+    let (execCmd?, execRef) : Option (TSyntax `command) × Term ← if !emitDirectExec then pure (none, mkCIdent ``Unit.unit) else do
       let stTy : Term := if c.hasState then (c.stateId : Term) else mkCIdent ``Unit
       let directGuarded := (← wrapWithEnvDeclsPure hRes.usedEnvs (← wrapAuthAndReqsPure reqs (← mapHandlerRunPure c hRes (mkCIdent ``id) (isDomainErr := errTypeId?.isSome)))).1
       let boundBody ← if pIdents.isEmpty then pure directGuarded else foldrPQ (pIdents.zip projs) directGuarded fun (pid, prj) acc => `(let $pid:ident := $prj; $acc)
       let execBody ← wrapWithBeforePure (beforeInfo?.map Prod.fst) boundBody
-      `((fun ($(c.ctxId):ident : Qed.Server.RequestCtx) ($reqVar:ident : $reqTupleTy) => ($execBody : Qed.Server.ThreadProg $stTy (Except Qed.Server.ApiError $wrt))))
-    return (← `(Lean.Parser.Term.matchAltExpr| | $(Syntax.mkStrLit fnStr) => $(← wrapWithBeforePure (beforeInfo?.map Prod.fst) dec)), wrt, execLam)
+      let execId := c.subId (Name.mkSimple s!"_rpc_{fnStr}_exec") fnIdent
+      let cmd ← `(command| private def $execId:ident ($(c.ctxId):ident : Qed.Server.RequestCtx) ($reqVar:ident : $reqTupleTy) : Qed.Server.ThreadProg $stTy (Except Qed.Server.ApiError $wrt) := $execBody)
+      pure (some cmd, ⟨execId.raw⟩)
+    return (← `(Lean.Parser.Term.matchAltExpr| | $(Syntax.mkStrLit fnStr) => $(← wrapWithBeforePure (beforeInfo?.map Prod.fst) dec)), wrt, execCmd?, execRef)
+  if let some cmd := directExecCmd? then withSrvNoInfo (elabSrvCmd cmd)
   let paramTypeConsts ← elabFnClientStubs fnIdent fnStr pIdents pTyTerms reqTupleTy payloadTerm innerOpt? errTypeId? ensSpec? reqs doc?
   return some ({
     name := fnStr, paramNames := pIdents.map (·.getId), paramCount := pIdents.size, isReadOnly := hRes.isReadOnly,
@@ -644,7 +647,7 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
     hasClientReq := reqs.clientReqId?.isSome, requiresAuth := reqs.requiresAuth, hasCookieOp := hRes.hasCookieOp || beforeInfo?.any (·.2.2),
     clientReqConst := reqs.clientReqConst?, clientReqLabel := reqs.clientReqLabel, hasEnsures := ensSpec?.isSome, ensPredConst := ensRes?.map (·.2.1),
     domainErrTags := domainTagIdents.map (·.getId.toString), rawRpcConst := c.fullSrvName ++ Name.mkSimple s!"_rpc_{fnStr}",
-    outcomeConst := c.fullSrvName ++ fnIdent.getId.appendAfter "_Outcome", paramTypeConsts }, (reqTupleTy, wireRespTy, errTypeId?, directExecLam), arm)
+    outcomeConst := c.fullSrvName ++ fnIdent.getId.appendAfter "_Outcome", paramTypeConsts }, (reqTupleTy, wireRespTy, errTypeId?, directExecRef), arm)
 
 @[noinline] private def elabServerHttpRouteClause (routeIdx : Nat) (existingRoutes : Array (String × String × Bool)) (hc : Syntax) (beforeInfo? : Option (Term × Bool × Bool) := none) :
     SrvElabM (Option ((String × String × Bool) × TSyntax ``Lean.Parser.Term.matchAltExpr × Bool × Bool × Bool)) := do
@@ -875,7 +878,7 @@ private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
     if c.hasState then return (⟨c.stateId.raw⟩, ⟨(c.subId `initState).raw⟩) else return (← `(Unit), ← `(()))
   let (envId, stId, ctxId) := (mkIdent `_env, mkIdent `_st, mkIdent `_ctx)
   let (savedLog0, savedTasks0) := ((← get).messages, (← get).snapshotTasks)
-  let (_, launched) ← foldlSrv exampleClauses (({} : Std.HashSet Name), (#[] : Array (Ident × Nat × Nat × Nat × Nat × Term))) fun (seen, acc) rawExStx => do
+  let (_, launched) ← foldlSrv exampleClauses (({} : Std.HashSet Name), (#[] : Array (Ident × Nat × Nat × Nat × Nat × Nat × Nat × Term))) fun (seen, acc) rawExStx => do
     let (doc?, exStx) := unwrapDocClause rawExStx; let exId : Ident := ⟨exStx.getArg 1⟩; let exNm := exId.getId.eraseMacroScopes
     if seen.contains exNm then srvErrAt exId s!"duplicate `example {exNm}` in `{c.srvName}`"
     let exCtx : SrvExCtx := { c, isService, serviceMethods, rpcWireMap, jobMap, stateTy, exNm }
@@ -887,18 +890,36 @@ private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
     let thmId := c.subId (Name.mkSimple s!"example_{exNm}") exId
     let (fullProp, cmdFast) ← runSrvPQ do
       let bodyProp ← foldrPQ steps (← `(True)) (compileOneSrvExStepPure exCtx envId stId ctxId)
-      let fp ← `(let $envId:ident : Qed.Server.Eval.EvalEnv := {}; let $stId:ident : Qed.Server.Eval.EvalState $stateTy := { shared := $initShared }; let $ctxId:ident : Qed.Server.RequestCtx := {}; $bodyProp)
-      return (fp, ← noUnusedVarsPure (← `(command| $[$doc?:docComment]? theorem $thmId:ident : $fp:term := by qedCloseServerExample)))
+      let fp ← if termMentionsRoot "_ctx" bodyProp then `(let $ctxId:ident : Qed.Server.RequestCtx := {}; $bodyProp) else pure bodyProp
+      let fp ← if termMentionsRoot "_st" fp then `(let $stId:ident : Qed.Server.Eval.EvalState $stateTy := { shared := $initShared }; $fp) else pure fp
+      let fp ← if termMentionsRoot "_env" fp then `(let $envId:ident : Qed.Server.Eval.EvalEnv := {}; $fp) else pure fp
+      return (fp, ← noUnusedVarsPure (← `(command| $[$doc?:docComment]? private theorem $thmId:ident : $fp:term := by qedCloseServerExample)))
     let stBefore ← get; withSrvNoInfo (withRef exId <| elabSrvCmd cmdFast); liftM (liftTermElabM Meta.resetCache); let stAfter ← get
-    return (seen.insert exNm, acc.push (exId, stBefore.messages.reported.size, stBefore.messages.unreported.size, stBefore.snapshotTasks.size, stAfter.snapshotTasks.size, fullProp))
+    return (seen.insert exNm, acc.push (exId, stBefore.messages.reported.size, stAfter.messages.reported.size, stBefore.messages.unreported.size, stAfter.messages.unreported.size, stBefore.snapshotTasks.size, stAfter.snapshotTasks.size, fullProp))
   deferSrvProof do
     let cur ← get
-    let failed := launched.filter fun (_, pR, pU, t0, t1, _) =>
-      hasNewErrors cur.messages pR pU || (cur.snapshotTasks.extract t0 t1).any (Qed.Diag.snapshotTreeHasErrors 64 ·.get)
+    let hasSliceErr (arr : PersistentArray Message) (lo hi : Nat) : Bool :=
+      Id.run do
+        for i in [lo:min hi arr.size] do
+          if arr[i]!.severity == .error then return true
+        return false
+    let failed := launched.filter fun (_, r0, r1, u0, u1, t0, t1, _) =>
+      hasSliceErr cur.messages.reported r0 r1 || hasSliceErr cur.messages.unreported u0 u1 ||
+      (cur.snapshotTasks.extract t0 t1).any (Qed.Diag.snapshotTreeHasErrors 64 ·.get)
     if failed.isEmpty then return true
     modify fun s => { s with messages := savedLog0, snapshotTasks := savedTasks0 }
-    foldlCmd failed () fun _ (exId, _, _, _, _, fp) =>
+    foldlCmd failed () fun _ (exId, r0, r1, u0, u1, _, _, fp) => do
+      let beforeR := (← get).messages.reported.size; let beforeU := (← get).messages.unreported.size
       Elab.withEnableInfoTree false <| withRef exId <| elabPureCmd do noUnusedVarsPure (← `(command| example : $fp:term := by qedDiagnoseServerExample))
+      if !hasNewErrors (← get).messages beforeR beforeU then
+        let mut replayed := false
+        for i in [r0:min r1 cur.messages.reported.size] do
+          let m := cur.messages.reported[i]!
+          if m.severity == .error then logErrorAt exId m.data; replayed := true
+        for i in [u0:min u1 cur.messages.unreported.size] do
+          let m := cur.messages.unreported[i]!
+          if m.severity == .error then logErrorAt exId m.data; replayed := true
+        if !replayed then logErrorAt exId m!"example proof failed kernel verification; check for opaque primitives or private constructors"
     return false
 
 /-! ## Unified `server` & `service` Command Elaborator -/

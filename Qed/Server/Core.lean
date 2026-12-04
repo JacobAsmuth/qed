@@ -22,13 +22,19 @@ namespace Qed.Server.Net
 @[inline] def isAsciiWsByte (b : UInt8) : Bool := b == 32 || b == 9 || b == 10 || b == 13
 @[inline] def asciiLowerByte (b : UInt8) : UInt8 := if b >= 65 && b <= 90 then b ||| 32 else b
 
-@[specialize 1] def rtrimPos (p : UInt8 → Bool) (s : String) (lo j : Nat) (hj : j ≤ s.utf8ByteSize) : Nat :=
-  if _ : lo < j then if p (s.getUTF8Byte ⟨j - 1⟩ (show j - 1 < s.utf8ByteSize by omega)) then rtrimPos p s lo (j - 1) (by omega) else j else j
-termination_by j
+@[specialize 1] def rtrimPosGo (p : UInt8 → Bool) (s : String) (lo j : Nat) (hj : j ≤ s.utf8ByteSize) : Nat → Nat
+  | 0 => j
+  | rem + 1 => if _ : lo < j then if p (s.getUTF8Byte ⟨j - 1⟩ (show j - 1 < s.utf8ByteSize by omega)) then rtrimPosGo p s lo (j - 1) (by omega) rem else j else j
 
-@[specialize 1] def ltrimPos (p : UInt8 → Bool) (s : String) (i hiCap : Nat) (hhi : hiCap ≤ s.utf8ByteSize) : Nat :=
-  if h : i < hiCap then if p (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h hhi)) then ltrimPos p s (i + 1) hiCap hhi else i else i
-termination_by hiCap - i
+@[inline] def rtrimPos (p : UInt8 → Bool) (s : String) (lo j : Nat) (hj : j ≤ s.utf8ByteSize) : Nat :=
+  rtrimPosGo p s lo j hj (j - lo)
+
+@[specialize 1] def ltrimPosGo (p : UInt8 → Bool) (s : String) (i hiCap : Nat) (hhi : hiCap ≤ s.utf8ByteSize) : Nat → Nat
+  | 0 => i
+  | rem + 1 => if h : i < hiCap then if p (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h hhi)) then ltrimPosGo p s (i + 1) hiCap hhi rem else i else i
+
+@[inline] def ltrimPos (p : UInt8 → Bool) (s : String) (i hiCap : Nat) (hhi : hiCap ≤ s.utf8ByteSize) : Nat :=
+  ltrimPosGo p s i hiCap hhi (hiCap - i)
 
 @[inline] def trimRangeBytes (p : UInt8 → Bool) (s : String) (lo0 hi0 : Nat) : Nat × Nat :=
   let hiCap := min hi0 s.utf8ByteSize
@@ -44,11 +50,13 @@ termination_by hiCap - i
 def trimWs  (s : String) : String := trimBy isAsciiWsByte s
 def trimOws (s : String) : String := trimBy isOwsByte s
 
+def findByteInRangeGo (s : String) (hiCap : Nat) (hhi : hiCap ≤ s.utf8ByteSize) (target : UInt8) (i : Nat) : Nat → Option Nat
+  | 0 => none
+  | rem + 1 => if h : i < hiCap then if s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h hhi) == target then some i else findByteInRangeGo s hiCap hhi target (i + 1) rem else none
+
 @[inline] def findByteInRange (s : String) (start hi : Nat) (target : UInt8) : Option Nat :=
   let hiCap := min hi s.utf8ByteSize
-  let rec go (i : Nat) : Option Nat := if h : i < hiCap then if s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _)) == target then some i else go (i + 1) else none
-  termination_by min hi s.utf8ByteSize - i
-  go start
+  findByteInRangeGo s hiCap (Nat.min_le_right _ _) target start (hiCap - start)
 @[inline] def findByte (s : String) (start : Nat) (target : UInt8) : Option Nat := findByteInRange s start s.utf8ByteSize target
 
 @[specialize 1] def allBytesInRangeGo (p : UInt8 → Bool) (s : String) (i : Nat) : Nat → Bool
@@ -81,16 +89,18 @@ def eqRangeGo (ci : Bool) (a : String) (aLo : Nat) (b : String) (bLo : Nat) (k :
 def merklePad64 (msg : ByteArray) : ByteArray :=
   let (bitLen, rem) : UInt64 × Nat := ((UInt64.ofNat msg.size) * 8, (msg.size + 1) % 64)
   pushU32BE (pushU32BE (ByteArray.mk (msg.data.push 0x80 ++ Array.replicate (if rem ≤ 56 then 56 - rem else 120 - rem) 0)) (bitLen >>> 32).toNat) bitLen.toNat
+def parseStrictU64RangeGo (s : String) (hi : Nat) (hhi : hi ≤ s.utf8ByteSize) (maxVal : UInt64) (i : Nat) (acc : UInt64) : Nat → Option Nat
+  | 0 => some acc.toNat
+  | rem + 1 =>
+      if h : i < hi then
+        let b := s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h hhi)
+        if b >= 48 && b <= 57 then let d : UInt64 := (b - 48).toUInt64; if d > maxVal || acc > (maxVal - d) / 10 then none else parseStrictU64RangeGo s hi hhi maxVal (i + 1) (acc * 10 + d) rem else none
+      else some acc.toNat
+
 def parseStrictU64Range (s : String) (lo0 hi0 : Nat) (maxVal : UInt64) : Option Nat :=
   let (lo, hi0') := trimRangeBytes isOwsByte s lo0 hi0; let hi := min hi0' s.utf8ByteSize
   if lo >= hi then none
-  else
-    let rec go (i : Nat) (acc : UInt64) : Option Nat :=
-      if h : i < hi then
-        let b := s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _))
-        if b >= 48 && b <= 57 then let d : UInt64 := (b - 48).toUInt64; if d > maxVal || acc > (maxVal - d) / 10 then none else go (i + 1) (acc * 10 + d) else none
-      else some acc.toNat
-    termination_by min hi0' s.utf8ByteSize - i; go lo 0
+  else parseStrictU64RangeGo s hi (Nat.min_le_right _ _) maxVal lo 0 (hi - lo)
 def extractBearer (authHdr : String) : Option String :=
   let (lo, hi) := trimWsRange authHdr 0 authHdr.utf8ByteSize
   if hi - lo >= 7 && eqCIRange authHdr lo (lo + 7) "bearer " 0 7 then
@@ -710,10 +720,10 @@ def hmacSha256Pure (key msg : ByteArray) : ByteArray :=
 /-- Pure RFC 4231 HMAC-SHA256 backed by native Rust `ring` at runtime and kernel-reducible in proofs/`example`s. -/
 @[extern "qed_server_hmac_sha256_pure"] def hmacSha256Bytes (key msg : @& ByteArray) : ByteArray := hmacSha256Pure key msg
 /-- Pure constant-time byte-slice equality backed by native Rust `ct_eq` at runtime and `a == b` in proofs/`example`s. -/
-@[extern "qed_server_const_eq_pure"] def constEqBytes (a b : @& ByteArray) : Bool := a == b
+@[extern "qed_server_const_eq_pure"] def constEqBytes (a b : @& ByteArray) : Bool := Qed.bytesEqSpec a b
 theorem sha256Bytes_size (data : ByteArray) : (sha256Bytes data).size = 32 := by
   unfold sha256Bytes sha256Pure sha256PureList; simp only [ByteArray.size, List.size_toArray, u32BytesBE]; rfl
-theorem constEqBytes_eq_beq (a b : ByteArray) : constEqBytes a b = (a == b) := rfl
+theorem constEqBytes_eq_beq (a b : ByteArray) : constEqBytes a b = (a == b) := Qed.bytesEqSpec_eq_beq a b
 end Qed.Crypto
 
 namespace Qed.Server
@@ -1256,6 +1266,9 @@ namespace Secret
 @[inline] def expose (s : Secret) : String := s.raw
 @[inline] def toUTF8 (s : Secret) : ByteArray := s.raw.toUTF8
 @[inline] def isEmpty (s : Secret) : Bool := s.raw.isEmpty
+@[simp, cbv_eval] theorem expose_ofString (s : String) : (ofString s).expose = s := by unfold ofString expose; rfl
+@[simp, cbv_eval] theorem toUTF8_ofString (s : String) : (ofString s).toUTF8 = s.toUTF8 := by unfold ofString toUTF8; rfl
+@[simp, cbv_eval] theorem isEmpty_ofString (s : String) : (ofString s).isEmpty = s.isEmpty := by unfold ofString isEmpty; rfl
 instance : ToString Secret := ⟨fun _ => "<redacted>"⟩
 instance : Repr Secret := ⟨fun _ _ => "<redacted>"⟩
 end Secret
@@ -1276,6 +1289,22 @@ def hmacSha256Hex {α β : Type} [ToBytes α] [ToBytes β] (key : α) (msg : β)
 def constEq       {α β : Type} [ToBytes α] [ToBytes β] (a : α) (b : β) : Bool := constEqBytes (ToBytes.toBytes a) (ToBytes.toBytes b)
 def sha256        {α : Type} [ToBytes α] (data : α) : ByteArray := sha256Bytes (ToBytes.toBytes data)
 def sha256Hex     {α : Type} [ToBytes α] (data : α) : String := Proto.encodeHex (sha256 data)
+@[simp, cbv_eval] theorem hmacSha256_secret {β : Type} [ToBytes β] (s : String) (msg : β) :
+    hmacSha256 (Secret.ofString s) msg = hmacSha256 s msg := by
+  unfold hmacSha256; change hmacSha256Bytes (Secret.ofString s).toUTF8 _ = hmacSha256Bytes s.toUTF8 _; rw [Secret.toUTF8_ofString]
+@[simp, cbv_eval] theorem hmacSha256Hex_secret {β : Type} [ToBytes β] (s : String) (msg : β) :
+    hmacSha256Hex (Secret.ofString s) msg = hmacSha256Hex s msg := by
+  unfold hmacSha256Hex; rw [hmacSha256_secret]
+@[simp, cbv_eval] theorem sha256_secret (s : String) : sha256 (Secret.ofString s) = sha256 s := by
+  unfold sha256; change sha256Bytes (Secret.ofString s).toUTF8 = sha256Bytes s.toUTF8; rw [Secret.toUTF8_ofString]
+@[simp, cbv_eval] theorem sha256Hex_secret (s : String) : sha256Hex (Secret.ofString s) = sha256Hex s := by
+  unfold sha256Hex; rw [sha256_secret]
+@[simp, cbv_eval] theorem constEq_secret_left {β : Type} [ToBytes β] (s : String) (b : β) :
+    constEq (Secret.ofString s) b = constEq s b := by
+  unfold constEq; change constEqBytes (Secret.ofString s).toUTF8 _ = constEqBytes s.toUTF8 _; rw [Secret.toUTF8_ofString]
+@[simp, cbv_eval] theorem constEq_secret_right {α : Type} [ToBytes α] (a : α) (s : String) :
+    constEq a (Secret.ofString s) = constEq a s := by
+  unfold constEq; change constEqBytes _ (Secret.ofString s).toUTF8 = constEqBytes _ s.toUTF8; rw [Secret.toUTF8_ofString]
 end Crypto
 
 section SafeIntrinsics
@@ -1408,6 +1437,9 @@ open Qed.Server.Net
 class ToSecretStr (α : Type) where toSecretStr : α → String
 @[inline] instance : ToSecretStr String := ⟨id⟩
 @[inline] instance : ToSecretStr Qed.Secret := ⟨Qed.Secret.expose⟩
+@[simp, cbv_eval] theorem ToSecretStr.toSecretStr_ofString (s : String) :
+    ToSecretStr.toSecretStr (Qed.Secret.ofString s) = s := by
+  change (Qed.Secret.ofString s).expose = s; exact Qed.Secret.expose_ofString s
 
 inductive RouteAuthSpec where
   | hmacSha256 (headerName sigPrefix secretVal : String) | stripe (headerName : String) (toleranceSec : Nat) (secretVal : String)
@@ -1415,64 +1447,145 @@ inductive RouteAuthSpec where
 deriving Inhabited
 
 @[inline] def isHexSigByte (b : UInt8) : Bool := (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
-@[inline] def isHexSigRange (s : String) (lo hi : Nat) : Bool := lo < min hi s.utf8ByteSize && allBytesInRange isHexSigByte s lo hi
 
-def extractLowerAsciiRange (s : String) (lo hi : Nat) : String :=
-  let hiCap := min hi s.utf8ByteSize
-  if allBytesInRange (fun b => b < 65 || b > 90) s lo hiCap then
-    Qed.Str.sliceBytes s lo hiCap
+def trimBytesBy (p : UInt8 → Bool) (bs : List UInt8) : List UInt8 :=
+  ((bs.dropWhile p).reverse.dropWhile p).reverse
+
+def stripPrefixBytes : List UInt8 → List UInt8 → Option (List UInt8)
+  | [], rest => some rest
+  | p :: ps, b :: bs => if p == b then stripPrefixBytes ps bs else none
+  | _ :: _, [] => none
+
+def splitFirstByteGo (sep : UInt8) (acc : List UInt8) : List UInt8 → Option (List UInt8 × List UInt8)
+  | [] => none
+  | b :: bs => if b == sep then some (acc.reverse, bs) else splitFirstByteGo sep (b :: acc) bs
+
+def lowerHexBytesGo (acc : List UInt8) : List UInt8 → Option (List UInt8)
+  | [] => some acc.reverse
+  | b :: bs => if isHexSigByte b then lowerHexBytesGo (asciiLowerByte b :: acc) bs else none
+
+def lowerHexBytes? : List UInt8 → Option (List UInt8)
+  | [] => none
+  | bs => lowerHexBytesGo [] bs
+
+def parseStrictU64BytesGo (maxVal : UInt64) (acc : UInt64) : List UInt8 → Option Nat
+  | [] => some acc.toNat
+  | b :: bs =>
+      if b >= 48 && b <= 57 then
+        let d : UInt64 := (b - 48).toUInt64
+        if d > maxVal || acc > (maxVal - d) / 10 then none
+        else parseStrictU64BytesGo maxVal (acc * 10 + d) bs
+      else none
+
+def parseStrictU64Bytes (bs : List UInt8) (maxVal : UInt64) : Option Nat :=
+  match trimBytesBy isOwsByte bs with
+  | [] => none
+  | digits => parseStrictU64BytesGo maxVal 0 digits
+
+def splitBytesGo (sep : UInt8) (cur : List UInt8) (acc : List (List UInt8)) : List UInt8 → List (List UInt8)
+  | [] => (cur.reverse :: acc).reverse
+  | b :: bs => if b == sep then splitBytesGo sep [] (cur.reverse :: acc) bs else splitBytesGo sep (b :: cur) acc bs
+
+def parseStripeSegs (ts? : Option Nat) (v1s : List ByteArray) : List (List UInt8) → Option (Nat × List ByteArray)
+  | [] => match ts?, v1s with | some ts, v1 :: rest => some (ts, (v1 :: rest).reverse) | _, _ => none
+  | seg :: rest =>
+      let trimmed := trimBytesBy isAsciiWsByte seg
+      if trimmed.isEmpty then parseStripeSegs ts? v1s rest
+      else match splitFirstByteGo 61 [] trimmed with
+        | none => none
+        | some (kRaw, vRaw) =>
+            let (k, v) := (trimBytesBy isAsciiWsByte kRaw, trimBytesBy isAsciiWsByte vRaw)
+            if k == [116] then
+              match ts?, parseStrictU64Bytes v 18446744073709551615 with
+              | none, some ts => parseStripeSegs (some ts) v1s rest
+              | _, _ => none
+            else if k == [118, 49] then
+              match lowerHexBytes? v with
+              | some hb => parseStripeSegs ts? (ByteArray.mk hb.toArray :: v1s) rest
+              | none => none
+            else parseStripeSegs ts? v1s rest
+
+/-- Parses a Stripe `Stripe-Signature` header (`t=<unix_sec>,v1=<hex>,...`) into `(tsSec, v1HexBytesList)`. -/
+def parseStripeSigHdr (hdr : String) : Option (Nat × List ByteArray) :=
+  parseStripeSegs none [] (splitBytesGo 44 [] [] hdr.toByteArray.data.toList)
+
+def anyConstEqHex (sigs : List ByteArray) (expBytes : ByteArray) (acc : Bool := false) : Bool :=
+  match sigs with | [] => acc | s :: rest => anyConstEqHex rest expBytes (acc || Qed.Crypto.constEqBytes s expBytes)
+
+@[noinline, nospecialize] def verifyRouteAuthCheck {m : Type → Type} [Monad m] [MonadServer m] (spec : RouteAuthSpec) (ctx : RequestCtx) :
+    m (Except ApiError Unit) :=
+  let keyBytes := trimBytesBy isAsciiWsByte (match spec with | .hmacSha256 _ _ s | .stripe _ _ s | .headerSecret _ s | .bearerSecret s => s).toByteArray.data.toList
+  let checkEqBytes (msg : String) (got exp : ByteArray) : Except ApiError Unit :=
+    if Qed.Crypto.constEqBytes got exp then .ok () else .error (ApiError.unauthorized msg)
+  if keyBytes.isEmpty then Pure.pure (.error (ApiError.internal "missing required authentication secret"))
   else
-    let bs := ((s.toByteArray.data.toList.drop lo).take (hiCap - lo)).map asciiLowerByte
-    (Qed.Str.fromUtf8? (ByteArray.mk bs.toArray)).getD ""
-
-def parseStripePartsLoop (hdr : String) (pos : Nat) (ts? : Option Nat) (v1s : List String) : Nat → Option (Nat × List String)
-  | 0 => none
-  | fuel + 1 =>
-      let n := hdr.utf8ByteSize
-      if pos > n then match ts?, v1s with | some ts, v1 :: rest => some (ts, (v1 :: rest).reverse) | _, _ => none
-      else
-        let (segEnd, nextPos) := match findByteInRange hdr pos n 44 with | some c => (c, c + 1) | none => (n, n + 1)
-        let (pLo, pHi) := trimWsRange hdr pos segEnd
-        if pLo >= pHi then parseStripePartsLoop hdr nextPos ts? v1s fuel
-        else (findByteInRange hdr pLo pHi 61).bind fun eqPos =>
-          let ((kLo, kHi), (vLo, vHi)) := (trimWsRange hdr pLo eqPos, trimWsRange hdr (eqPos + 1) pHi)
-          if kHi - kLo == 1 && eqBytesAt hdr kLo "t" then
-            match ts?, parseStrictU64Range hdr vLo vHi 18446744073709551615 with | none, some ts => parseStripePartsLoop hdr nextPos (some ts) v1s fuel | _, _ => none
-          else if kHi - kLo == 2 && eqBytesAt hdr kLo "v1" then
-            if isHexSigRange hdr vLo vHi then parseStripePartsLoop hdr nextPos ts? (extractLowerAsciiRange hdr vLo vHi :: v1s) fuel else none
-          else parseStripePartsLoop hdr nextPos ts? v1s fuel
-
-/-- Parses a Stripe `Stripe-Signature` header (`t=<unix_sec>,v1=<hex>,...`) into `(tsSec, v1HexList)`. -/
-def parseStripeSigHdr (hdr : String) : Option (Nat × List String) := parseStripePartsLoop hdr 0 none [] (hdr.utf8ByteSize + 2)
-def anyConstEqHex (sigs : List String) (expBytes : ByteArray) (acc : Bool := false) : Bool :=
-  match sigs with | [] => acc | s :: rest => anyConstEqHex rest expBytes (acc || Qed.Crypto.constEqBytes s.toUTF8 expBytes)
-@[noinline, nospecialize] def verifyRouteAuth {m : Type → Type} [Monad m] [MonadServer m] (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
-    m (Except ApiError { c : RequestCtx // c.principal = p }) :=
-  let key := trimWs (match spec with | .hmacSha256 _ _ s | .stripe _ _ s | .headerSecret _ s | .bearerSecret s => s)
-  let checkEq (msg got exp : String) : Except ApiError { c : RequestCtx // c.principal = p } :=
-    if Qed.Crypto.constEqBytes got.toUTF8 exp.toUTF8 then .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.principal_withAuth, AuthToken.ofPrincipal]⟩ else .error (ApiError.unauthorized msg)
-  if key.isEmpty then Pure.pure (.error (ApiError.internal "missing required authentication secret"))
-  else match spec with
-    | .headerSecret hdrName _ => Pure.pure <| (ctx.header hdrName).elim (.error (ApiError.unauthorized "unauthorized")) fun got => checkEq "unauthorized" (trimWs got) key
-    | .bearerSecret _ => Pure.pure <| (ctx.bearerToken.orElse fun _ => (ctx.header "authorization").bind extractBearer).elim (.error (ApiError.unauthorized "unauthorized")) (checkEq "unauthorized" · key)
+    let keyBa : ByteArray := ⟨keyBytes.toArray⟩
+    match spec with
+    | .headerSecret hdrName _ => Pure.pure <| (ctx.header hdrName).elim (.error (ApiError.unauthorized "unauthorized")) fun got =>
+        checkEqBytes "unauthorized" ⟨(trimBytesBy isAsciiWsByte got.toByteArray.data.toList).toArray⟩ keyBa
+    | .bearerSecret _ => Pure.pure <| (ctx.bearerToken.orElse fun _ => (ctx.header "authorization").bind extractBearer).elim (.error (ApiError.unauthorized "unauthorized")) fun tok =>
+        checkEqBytes "unauthorized" tok.toUTF8 keyBa
     | .hmacSha256 hdrName sigPfx _ => Pure.pure <| (ctx.header hdrName).elim (.error (ApiError.unauthorized "invalid webhook signature")) fun hdr =>
-        let (trimmed, pfxLen) := (trimWs hdr, sigPfx.utf8ByteSize)
-        if !trimmed.startsWith sigPfx || trimmed.utf8ByteSize - pfxLen != 64 || !isHexSigRange trimmed pfxLen trimmed.utf8ByteSize then .error (ApiError.unauthorized "invalid webhook signature")
-        else checkEq "invalid webhook signature" (extractLowerAsciiRange trimmed pfxLen trimmed.utf8ByteSize) (Qed.Crypto.hmacSha256Hex key ctx.body)
+        match stripPrefixBytes sigPfx.toByteArray.data.toList (trimBytesBy isAsciiWsByte hdr.toByteArray.data.toList) with
+        | none => .error (ApiError.unauthorized "invalid webhook signature")
+        | some sigRaw =>
+            match lowerHexBytes? sigRaw with
+            | some hb =>
+                if hb.length != 64 then .error (ApiError.unauthorized "invalid webhook signature")
+                else checkEqBytes "invalid webhook signature" ⟨hb.toArray⟩ (Qed.Proto.encodeHex (Qed.Crypto.hmacSha256Bytes keyBa ctx.body.toUTF8)).toUTF8
+            | none => .error (ApiError.unauthorized "invalid webhook signature")
     | .stripe hdrName toleranceSec _ =>
         match (ctx.header hdrName).bind parseStripeSigHdr with
         | none => Pure.pure (.error (ApiError.unauthorized "invalid Stripe signature"))
         | some (ts, v1s) => MonadServer.nowMs >>= fun nowMs => Pure.pure <|
             let nowSec := nowMs.toNat / 1000
             if (if nowSec >= ts then nowSec - ts else ts - nowSec) > toleranceSec then .error (ApiError.unauthorized "expired Stripe signature")
-            else if anyConstEqHex v1s (Qed.Proto.encodeHex (Qed.Crypto.hmacSha256Bytes key.toUTF8 ((toString ts ++ ".").toUTF8 ++ ctx.body.toUTF8))).toUTF8 then
-              .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.principal_withAuth, AuthToken.ofPrincipal]⟩
+            else if anyConstEqHex v1s (Qed.Proto.encodeHex (Qed.Crypto.hmacSha256Bytes keyBa ⟨(Qed.Str.natDigitsBytesAux (ts + 1) ts (46 :: ctx.body.toByteArray.data.toList)).toArray⟩)).toUTF8 then
+              .ok ()
             else .error (ApiError.unauthorized "invalid Stripe signature")
 
-instance {σ : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) : SafeIO (verifyRouteAuth (m := ThreadProg σ) p spec ctx) := ⟨by
-  unfold verifyRouteAuth; cases spec with
+@[noinline, nospecialize] def verifyRouteAuth {m : Type → Type} [Monad m] [MonadServer m] (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
+    m (Except ApiError { c : RequestCtx // c.principal = p }) :=
+  verifyRouteAuthCheck spec ctx >>= fun r => Pure.pure (match r with
+    | .error e => .error e
+    | .ok () => .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.principal_withAuth, AuthToken.ofPrincipal]⟩)
+
+theorem verifyRouteAuth_bind {σ β : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx)
+    (k : Except ApiError { c : RequestCtx // c.principal = p } → ThreadProg σ β) :
+    (verifyRouteAuth p spec ctx >>= k) =
+      (verifyRouteAuthCheck spec ctx >>= fun r => match r with
+        | .error e => k (.error e)
+        | .ok () => k (.ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.principal_withAuth, AuthToken.ofPrincipal]⟩)) := by
+  unfold verifyRouteAuth
+  have h : ∀ (prog : ThreadProg σ (Except ApiError Unit)),
+      ((prog >>= fun r => Pure.pure (match r with
+        | .error e => .error e
+        | .ok () => .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.principal_withAuth, AuthToken.ofPrincipal]⟩)) >>= k) =
+      (prog >>= fun r => match r with
+        | .error e => k (.error e)
+        | .ok () => k (.ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.principal_withAuth, AuthToken.ofPrincipal]⟩)) := by
+    intro prog; induction prog with
+    | pure a => cases a <;> rfl
+    | io eff next ih => exact congrArg (ThreadProg.io eff) (funext fun x => ih x)
+    | atomic step next ih => exact congrArg (ThreadProg.atomic step) (funext fun x => ih x)
+  exact h _
+
+theorem verifyRouteAuth_bind_auth {σ β : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx)
+    (k : Except ApiError { c : RequestCtx // c.auth.principal = p } → ThreadProg σ β) :
+    (verifyRouteAuth p spec ctx >>= k) =
+      (verifyRouteAuthCheck spec ctx >>= fun r => match r with
+        | .error e => k (.error e)
+        | .ok () => k (.ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.withAuth, AuthToken.ofPrincipal]⟩)) :=
+  verifyRouteAuth_bind p spec ctx k
+
+private theorem noAtomic_verifyRouteAuthCheck {σ : Type} (spec : RouteAuthSpec) (ctx : RequestCtx) :
+    NoAtomic (verifyRouteAuthCheck (m := ThreadProg σ) spec ctx) := by
+  unfold verifyRouteAuthCheck; cases spec with
   | headerSecret _ _ | bearerSecret _ | hmacSha256 _ _ _ => dsimp only; split <;> exact .pure _
-  | stripe _ _ _ => dsimp only; split <;> first | exact .pure _ | (split <;> first | exact .pure _ | exact noAtomic_exec_map _ _)⟩
+  | stripe _ _ _ => dsimp only; split <;> first | exact .pure _ | (split <;> first | exact .pure _ | exact noAtomic_exec_map _ _)
+
+instance {σ : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) : SafeIO (verifyRouteAuth (m := ThreadProg σ) p spec ctx) :=
+  ⟨noAtomic_bind (noAtomic_verifyRouteAuthCheck spec ctx) fun _ => .pure _⟩
 
 theorem verifyRouteAuth_nonUser_userId_system (ctx : RequestCtx) (name : String) :
     (ctx.withAuth (AuthToken.ofPrincipal (.system name))).userId = none := by

@@ -154,21 +154,6 @@ termination_by cbns.size - i
           let fieldTy ← if isRefined then mkAppM ``Qed.Field #[← checkRefinementDecidable "schema" f α predTerm] else pure α
           mkResolvedField rawSpec rawSpec predTerm isRefined false α fieldTy (checkBaseInhab := true)
 
-@[noinline] private def mkStructBeqCmdsPure (tId : Name) (cbns : Array Ident) (cbts : Array Term) (tApp : Term) (fs : Array Ident) (allLawfulBEq : Bool) : PureQuotM (Array (TSyntax `command)) := do
-  let (beqFnId, bcId) := (mkIdent (tId ++ `beq), mkIdent (tId ++ `_beqCodec))
-  let appTo (head : Term) : PureQuotM Term := mkAppTermsPure head (cbns.map (⟨·.raw⟩))
-  let (beqApp, bcApp) := (← appTo ⟨beqFnId.raw⟩, ← appTo ⟨bcId.raw⟩)
-  let beqExpr ← if fs.isEmpty then `(true) else Lang.foldlPQ (fs.extract 1 fs.size) (← `(a.$(fs[0]!):ident == b.$(fs[0]!):ident)) fun acc fi => `($acc && (a.$fi:ident == b.$fi:ident))
-  let defCmd ← `(command| def $beqFnId $[($cbns:ident : $cbts:term)]* (a b : $tApp) : Bool := $beqExpr)
-  if !allLawfulBEq then return #[defCmd, ← `(command| instance $(mkIdent (tId ++ `instBEq)):ident $[($cbns:ident : $cbts:term)]* : BEq $tApp := ⟨$beqApp⟩)]
-  return #[defCmd,
-    ← `(command| def $bcId $[($cbns:ident : $cbts:term)]* : Qed.StructBeqCodec $tApp where
-          beq := $beqApp; eq_of_beq {a b} h := by cases a; cases b; dsimp only [$beqFnId:ident] at h; simp only [Bool.and_eq_true, beq_iff_eq] at h; simp_all only
-          beq_rfl {a} := by cases a; dsimp only [$beqFnId:ident]; simp only [beq_self_eq_true, Bool.and_self]),
-    ← `(command| instance $(mkIdent (tId ++ `instBEq)):ident $[($cbns:ident : $cbts:term)]* : BEq $tApp := ($bcApp).instBEq),
-    ← `(command| instance $(mkIdent (tId ++ `instLawfulBEq)):ident $[($cbns:ident : $cbts:term)]* : LawfulBEq $tApp := ($bcApp).instLawfulBEq),
-    ← `(command| instance (priority := low) $(mkIdent (tId ++ `instDecidableEq)):ident $[($cbns:ident : $cbts:term)]* : DecidableEq $tApp := ($bcApp).instDecidableEq)]
-
 @[noinline] private def mkAutoDeriveCmdsPure (sc : SchemaCtx) (resolved : Array ResolvedField) (defaultMasks : Array Bool) (allDefsSatInv : Bool := false) : PureQuotM (Array (TSyntax `command)) := do
   let mut out : Array (TSyntax `command) ← if sc.cbns.isEmpty && resolved.all (·.hasRepr) then pure #[← `(command| deriving instance Repr for $(sc.t))] else pure #[]
   if sc.cbns.isEmpty then
@@ -200,7 +185,7 @@ termination_by cbns.size - i
         ← `(command| theorem $(mkIdent (tId ++ `canSubmit_iff)) $[($cbns:ident : $cbts:term)]* (d : $draftId) : $canApp d = true ↔ ∃ _x : $tApp, $parseApp d = some _x := Option.isSome_iff_exists))
   return #[← `(command| structure $draftId where $[$fs:ident : String := ""]* deriving Inhabited, Repr),
            ← `(command| def $(mkIdent (tId ++ `Draft ++ `empty)) : $draftId := {})] ++
-           (← mkStructBeqCmdsPure draftId.getId #[] #[] ⟨draftId.raw⟩ fs true) ++
+           (← mkStructBeqCmdsPure draftId.getId #[] #[] ⟨draftId.raw⟩ fs false) ++
            (← mkStructJsonCmdsPure draftId draftFields { fixedDepthBound := some 1 }) ++ #[
     ← `(command| def $parseId $[($cbns:ident : $cbts:term)]* (d : $draftId) : Option $tApp := $parseBody),
     ← `(command| def $canId $[($cbns:ident : $cbts:term)]* (d : $draftId) : Bool := ($parseApp d).isSome), canSubmitCmd,

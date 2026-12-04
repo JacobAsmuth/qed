@@ -345,7 +345,9 @@ def LoweredRequires.extraLocals (r : LoweredRequires) : Array String :=
     | none => pure body
     | some hLen => do
       let lenErr ← mkPureErr ``Qed.Server.ApiError.unauthorized (Syntax.mkStrLit "invalid user id length") pureWrap
-      `(if $hLen:ident : 1 ≤ ($uidExpr).length ∧ ($uidExpr).length ≤ 128 then $body else $lenErr)
+      `(if $hLen:ident : 1 ≤ Qed.Str.charLen ($uidExpr) ∧ Qed.Str.charLen ($uidExpr) ≤ 128 then
+          have $hLen:ident : 1 ≤ ($uidExpr).length ∧ ($uidExpr).length ≤ 128 := Qed.Str.charLen_eq_length ($uidExpr) ▸ $hLen:ident
+          $body else $lenErr)
   match authInfo? with
   | some ai =>
     let hFrom := mkIdent `_hFromCtx

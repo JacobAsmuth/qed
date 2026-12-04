@@ -176,8 +176,67 @@ theorem decodeHexList_nil : decodeHexList [] = some [] := rfl
 theorem decodeHexList_singleton (c : Char) : decodeHexList [c] = none := rfl
 theorem decodeHexList_cons2 (hi lo : Char) (rest : List Char) :
     decodeHexList (hi :: lo :: rest) = (unhexByte hi lo).bind fun b => (decodeHexList rest).map (b :: ·) := rfl
-def encodeHex (b : ByteArray) : String := String.ofList (encodeHexList (bytesToList b))
-def decodeHex (s : String) : Except String ByteArray := (decodeHexList (Str.toChars s)).elim (.error "invalid hex byte string") (.ok ∘ bytesOfList)
+
+@[inline] def hexNibbleByte (d : Nat) : UInt8 := UInt8.ofNat (if d < 10 then 48 + d else 87 + d)
+
+def encodeHexBytesList : List UInt8 → List UInt8
+  | [] => []
+  | b :: bs =>
+      let n := b.toNat
+      hexNibbleByte (n / 16) :: hexNibbleByte (n % 16) :: encodeHexBytesList bs
+
+private theorem hexNibbleByte_le_127 (d : Nat) (hd : d < 16) : (hexNibbleByte d).toNat ≤ 127 := by
+  unfold hexNibbleByte; split <;> (rw [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]; omega)
+
+theorem encodeHexBytesList_ascii : ∀ bs : List UInt8, ∀ x ∈ encodeHexBytesList bs, x.toNat ≤ 127
+  | [], _, h => nomatch h
+  | b :: bs, x, hx => by
+      have hb := b.toNat_lt
+      simp only [encodeHexBytesList, List.mem_cons] at hx
+      rcases hx with rfl | rfl | hx
+      · exact hexNibbleByte_le_127 (b.toNat / 16) (by omega)
+      · exact hexNibbleByte_le_127 (b.toNat % 16) (by omega)
+      · exact encodeHexBytesList_ascii bs x hx
+
+theorem encodeHexBytesList_toChars : ∀ bs : List UInt8,
+    (encodeHexBytesList bs).map (fun x => Char.ofNat x.toNat) = encodeHexList bs
+  | [] => rfl
+  | b :: bs => by
+      have hb := b.toNat_lt
+      have hchar (d : Nat) (hd : d < 16) : Char.ofNat (hexNibbleByte d).toNat = hexDigitLower d := by
+        unfold hexNibbleByte hexDigitLower; dsimp only; rw [Nat.mod_eq_of_lt hd]
+        split <;> rw [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+      simp only [encodeHexBytesList, encodeHexList, List.map_cons,
+        hchar (b.toNat / 16) (by omega), hchar (b.toNat % 16) (by omega),
+        encodeHexBytesList_toChars bs]
+
+@[inline] def unhexNibbleByte (b : UInt8) : Option Nat :=
+  let n := b.toNat
+  if 48 ≤ n && n ≤ 57 then some (n - 48)
+  else if 97 ≤ n && n ≤ 102 then some (n - 87)
+  else if 65 ≤ n && n ≤ 70 then some (n - 55)
+  else none
+
+def decodeHexBytesAux : Option Nat → List UInt8 → Option (List UInt8)
+  | none, [] => some []
+  | some _, [] => none
+  | none, b :: rest =>
+      match unhexNibbleByte b with
+      | some hi => decodeHexBytesAux (some hi) rest
+      | none => none
+  | some hi, b :: rest =>
+      match unhexNibbleByte b with
+      | some lo => (decodeHexBytesAux none rest).map (UInt8.ofNat (hi * 16 + lo) :: ·)
+      | none => none
+
+def encodeHex (b : ByteArray) : String :=
+  Str.ofAsciiBytes (encodeHexBytesList (bytesToList b)) (encodeHexBytesList_ascii (bytesToList b))
+
+theorem encodeHex_eq_ofList (b : ByteArray) : encodeHex b = String.ofList (encodeHexList (bytesToList b)) := by
+  rw [encodeHex, Str.ofAsciiBytes_eq_ofList, encodeHexBytesList_toChars]
+
+def decodeHex (s : String) : Except String ByteArray :=
+  (decodeHexBytesAux none s.toByteArray.data.toList).elim (.error "invalid hex byte string") (.ok ∘ bytesOfList)
 
 abbrev hexByteLower : UInt8 → UInt8 := Qed.hexByteLower
 abbrev unhexByteVal : UInt8 → UInt8 := Qed.unhexByteVal
@@ -205,7 +264,7 @@ theorem encodeHexBytesLoop_data (b : ByteArray) (i : Nat) (acc : ByteArray) :
 
 theorem encodeHexBytes_eq_toByteArray (b : ByteArray) : encodeHexBytesLoop b 0 (ByteArray.emptyWithCapacity (b.size * 2)) = (encodeHex b).toByteArray := by
   apply ByteArray.ext; apply Array.ext'
-  rw [encodeHexBytesLoop_data, show (ByteArray.emptyWithCapacity (b.size * 2)).data.toList = [] from rfl, List.nil_append, List.drop_zero, encodeHex, String.toByteArray_ofList, List.utf8Encode, List.data_toByteArray, List.toList_toArray]
+  rw [encodeHexBytesLoop_data, show (ByteArray.emptyWithCapacity (b.size * 2)).data.toList = [] from rfl, List.nil_append, List.drop_zero, encodeHex_eq_ofList, String.toByteArray_ofList, List.utf8Encode, List.data_toByteArray, List.toList_toArray]
 
 def encodeHexFast (b : ByteArray) : String :=
   String.fromUTF8 (encodeHexBytesLoop b 0 (ByteArray.emptyWithCapacity (b.size * 2))) (by rw [encodeHexBytes_eq_toByteArray]; exact (encodeHex b).isValidUTF8)

@@ -20,6 +20,8 @@ def JsonNumber.toInt? (n : JsonNumber) : Option Int :=
 
 inductive Json where | null | bool (b : Bool) | num (n : JsonNumber) | str (s : String) | arr (elems : List Json) | obj (members : List (String × Json)) deriving Inhabited
 
+theorem Json.obj_ne_null (ms : List (String × Json)) : Json.obj ms ≠ .null := nofun
+
 namespace Json
 mutual
   def depth : Json → Nat | .arr es => 1 + maxArr es | .obj ms => 1 + maxObj ms | _ => 0
@@ -52,7 +54,7 @@ def parseStrStep (st accHex : Nat) (hexOk : Bool) (acc : List Char) :
       | _ => .error "invalid escape"
   | c :: rest => match st with
       | 0 =>
-          if c == '"' then .ok (String.ofList acc.reverse, rest)
+          if c == '"' then .ok (Str.ofListFast acc.reverse, rest)
           else if c == '\\' then parseStrStep 1 0 true acc rest
           else parseStrStep 0 0 true (c :: acc) rest
       | 1 =>
@@ -71,7 +73,8 @@ def parseStrAux (acc : List Char) (cs : List Char) : Except String (String × Li
 def parseStr (cs : List Char) : Except String (String × List Char) := parseStrAux [] cs
 
 theorem parseStrAux_quote (acc rest : List Char) :
-    parseStrAux acc ('"' :: rest) = .ok (String.ofList acc.reverse, rest) := rfl
+    parseStrAux acc ('"' :: rest) = .ok (String.ofList acc.reverse, rest) := by
+  simp only [parseStrAux, parseStrStep, beq_self_eq_true, ↓reduceIte, Str.ofListFast_eq]
 
 theorem parseStrAux_plain_char (acc : List Char) (c : Char) (rest : List Char) (h1 : c ≠ '"') (h2 : c ≠ '\\') :
     parseStrAux acc (c :: rest) = parseStrAux (c :: acc) rest := by
@@ -195,7 +198,7 @@ mutual
     | [] => []
     | (k, v) :: ms => match ms with | [] => renderStrL k ++ ':' :: renderL v | _ :: _ => renderStrL k ++ ':' :: (renderL v ++ ',' :: renderMembersL ms)
 end
-def render (j : Json) : String := String.ofList (renderL j)
+def render (j : Json) : String := Str.ofListFast (renderL j)
 
 /-! ### High-Throughput Direct UTF-8 JSON Renderer (`@[csimp]`) -/
 
@@ -311,7 +314,8 @@ mutual
     | [(k, v)] => by dsimp only [renderMembersAcc, renderMembersL]; rw [renderAcc_eq, renderStrAcc_eq, str_push_ofList, str_append_ofList]
     | (k, v) :: m :: ms => by rw [renderMembersAcc.eq_3, renderMembersL.eq_3]; rw [renderMembersAcc_eq, renderAcc_eq, renderStrAcc_eq, str_push_ofList, str_push_ofList, str_append_ofList, str_append_ofList, List.cons_append]
 end
-@[csimp] theorem render_eq_renderFast : @Json.render = @Json.renderFast := by funext j; symm; unfold render renderFast; rw [renderAcc_eq, String.empty_append]
+@[csimp] theorem render_eq_renderFast : @Json.render = @Json.renderFast := by funext j; symm; unfold render renderFast; rw [Str.ofListFast_eq, renderAcc_eq, String.empty_append]
+@[cbv_eval] theorem renderFast_eq (j : Json) : j.renderFast = j.render := (congrFun render_eq_renderFast j).symm
 
 /-! ### High-Throughput Direct UTF-8 Byte-Cursor JSON Parser (`@[csimp]`) -/
 
@@ -564,7 +568,7 @@ private theorem parseStrEscLoop_sound (s : String) (pos : Nat) (cs accL : List C
       rw [hacc1] at h; have hstep1 := splitAt_step_ascii_one hsRest hcle; have hplain := parseStrAux_plain mid (c :: tl) accL hmidNo
       split at h
       · rename_i h34; cases h; obtain rfl : c = '"' := beq_iff_eq.1 ((asciiByte_beq_char c hcle '"' (by decide)).symm.trans h34)
-        exact ⟨tl, hstep1, by rw [← hlen, hcsEq, List.length_append, List.length_cons]; omega, by rw [hcsEq, hplain, parseStrAux, parseStrStep]; simp⟩
+        exact ⟨tl, hstep1, by rw [← hlen, hcsEq, List.length_append, List.length_cons]; omega, by rw [hcsEq, hplain, parseStrAux, parseStrStep]; simp [Str.ofListFast_eq]⟩
       · rename_i h34; obtain rfl : c = '\\' := by have h2 : (c == '"') = false := Bool.eq_false_iff.2 fun ht => h34 ((asciiByte_beq_char c hcle '"' (by decide)).trans ht); simp only [isStrStopChar, h2, Bool.false_or] at hqc; exact beq_iff_eq.1 hqc
         split at h
         · rename_i h117; split at h; rotate_left; · cases h
@@ -583,7 +587,7 @@ private theorem parseStrFast_sound (s : String) (pos : Nat) (cs : List Char) (re
     ∃ rest, SplitAt s pos' rest ∧ rest.length + 1 ≤ cs.length ∧ parseStr cs = .ok (res, rest) := by
   unfold parseStrFast at h; dsimp only at h; have ⟨mid, rest, hcsEq, hmidNo, hscan, hsRest, hextr, _⟩ := scanByteUntil_spec s isStrStopByte isStrStopChar isStrStopByte_hi isStrStopByte_lo isStrStopChar_hi cs pos hs; rw [hscan] at h; split at h
   · cases h; obtain ⟨tl, rfl, hs1⟩ := stepAsc '"' hsRest ‹_›
-    exact ⟨tl, hs1, by rw [hcsEq, List.length_append, List.length_cons]; omega, by rw [parseStr, hcsEq, parseStrAux_plain mid ('"' :: tl) [] hmidNo, parseStrAux, parseStrStep, List.append_nil, List.reverse_reverse, hextr]; simp⟩
+    exact ⟨tl, hs1, by rw [hcsEq, List.length_append, List.length_cons]; omega, by rw [parseStr, hcsEq, parseStrAux_plain mid ('"' :: tl) [] hmidNo, parseStrAux, parseStrStep, List.append_nil, List.reverse_reverse, hextr]; simp [Str.ofListFast_eq]⟩
   · split at h; exact parseStrEscLoop_sound s pos cs [] res pos' hs h; cases h
 
 private theorem step4 {s : String} {p : Nat} {cs : List Char} (c0 c1 c2 c3 : Char) (hs : SplitAt s p cs)
@@ -707,6 +711,8 @@ abbrev parseFast (s : String) (maxDepth : Nat := 64) : Except String Json := Jso
     rename_i hend; have ⟨rest, hsRest, _, hspec⟩ := (Json.parseFast_sound_all s (s.utf8ByteSize + 1)).1 maxDepth 0 s.toList j pos' (splitAt_zero s) h
     have hnil := (splitAt_nil_iff (Json.skipWsFast_spec s pos' rest hsRest)).2 (beq_iff_eq.1 hend)
     unfold parse; dsimp only; rw [Str.toChars_eq_toList, show parseVal (s.toList.length + 1) maxDepth s.toList = _ from hspec (s.toList.length + 1) (by omega)]; dsimp only [Except.bind]; rw [hnil]; rfl
+@[cbv_eval] theorem Json.parseFast_eq (s : String) (maxDepth : Nat) : Json.parseFast s maxDepth = Json.parse s maxDepth :=
+  (congrFun (congrFun parse_eq_parseFast s) maxDepth).symm
 
 instance : Repr Json where reprPrec j _ := Std.Format.text j.render
 

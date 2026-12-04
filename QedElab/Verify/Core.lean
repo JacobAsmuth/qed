@@ -624,6 +624,53 @@ builtin_cbv_simproc ↓ qedCbvStringOfList (String.ofList _) := fun e => do
       | none => pure base
       | some ap => mkEqTrans (← mkCongrArg (mkConst ``String.ofList) ap) base
     return .step resE pf
+builtin_cbv_simproc ↓ qedCbvStrOfListFast (Qed.Str.ofListFast _) := fun e => do
+  unless e.isAppOfArity ``Qed.Str.ofListFast 1 do return .rfl
+  let (argE, argPf?) ← cbvEvalWith (getLitListAux Sym.getCharValue? [] · |>.isSome) e.appArg!
+  let some cs := getLitListAux Sym.getCharValue? [] argE | return .rfl
+  withBumpRecDepth do
+    let resE ← Sym.share (toExpr (String.ofList cs))
+    let base := mkApp (mkConst ``Qed.Str.ofListFast_eq) argE
+    let pf ← match argPf? with
+      | none => pure base
+      | some ap => mkEqTrans (← mkCongrArg (mkConst ``Qed.Str.ofListFast) ap) base
+    return .step resE pf
+builtin_cbv_simproc ↓ qedCbvStrOfAsciiBytes (Qed.Str.ofAsciiBytes _ _) := fun e => do
+  unless e.isAppOfArity ``Qed.Str.ofAsciiBytes 2 do return .rfl
+  let origArgE := e.appFn!.appArg!
+  let (argE, argPf?) ← cbvEvalWith (getLitListAux Sym.getUInt8Value? [] · |>.isSome) origArgE
+  let some bs := getLitListAux Sym.getUInt8Value? [] argE | return .rfl
+  let some s := String.fromUTF8? (ByteArray.mk bs.toArray) | return .rfl
+  withBumpRecDepth do
+    let resE ← Sym.share (toExpr s)
+    let hE := e.appArg!
+    let pf := match argPf? with
+      | none => mkApp2 (mkConst ``Qed.Str.ofAsciiBytes_eq_ofList) argE hE
+      | some ap => mkApp4 (mkConst ``Qed.cbv_ofAsciiBytes_ofList_cast) origArgE argE hE ap
+    return .step resE pf
+builtin_cbv_simproc ↓ qedCbvStrFromUtf8 (Qed.Str.fromUtf8? _) := fun e => do
+  unless e.isAppOfArity ``Qed.Str.fromUtf8? 1 do return .rfl
+  let (argE, argPf?) ← cbvEvalWith (getByteArrayLit? · |>.isSome) e.appArg!
+  let some bs := getByteArrayLit? argE | return .rfl
+  let some s := String.fromUTF8? bs | return .rfl
+  withBumpRecDepth do
+    let csE ← Sym.share (toExpr s.toList)
+    let resE ← Sym.share (mkApp2 (mkConst ``Option.some [Level.zero]) (mkConst ``String) (toExpr s))
+    let (_, pf) ← mkUnaryStrProof ``Qed.Str.fromUtf8? ``Qed.cbv_str_fromUtf8?_ofList resE csE argPf?
+    return .step resE pf
+@[noinline] private def runCbvNatToStr (fnConst thmName : Name) : Sym.Simp.Simproc := fun e => do
+  unless e.isAppOfArity fnConst 1 do return .rfl
+  let (nE, nPf?) ← cbvEvalWith (Sym.getNatValue? · |>.isSome) e.appArg!
+  let some n := Sym.getNatValue? nE | return .rfl
+  withBumpRecDepth do
+    let resE ← Sym.share (toExpr (Nat.repr n))
+    let base := mkApp (mkConst thmName) nE
+    let pf ← match nPf? with
+      | none => pure base
+      | some np => mkEqTrans (← mkCongrArg (mkConst fnConst) np) base
+    return .step resE pf
+builtin_cbv_simproc ↓ qedCbvNatRepr (Nat.repr _) := runCbvNatToStr ``Nat.repr ``Qed.cbv_nat_repr_ofList
+builtin_cbv_simproc ↓ qedCbvStrNatToString (Qed.Str.natToString _) := runCbvNatToStr ``Qed.Str.natToString ``Qed.cbv_natToString_ofList
 builtin_cbv_simproc ↓ qedCbvStringAppend (@HAppend.hAppend String String String _ _ _) :=
   runCbvBinStr ``HAppend.hAppend 6 mkStrAppendResPf
 builtin_cbv_simproc ↓ qedCbvStringBEq (@BEq.beq String _ _ _) :=
@@ -639,6 +686,20 @@ builtin_cbv_simproc ↓ qedCbvStringPush (String.push _ _) := fun e => do
   withBumpRecDepth do
     let (resE, pf) ← mkStrPushResPf e.appFn!.appFn! s c sE cE sPf? cPf?
     return .step (← Sym.share resE) pf
+builtin_cbv_simproc ↓ qedCbvStringIntercalate (String.intercalate _ _) := fun e => do
+  unless e.isAppOfArity ``String.intercalate 2 do return .rfl
+  let (sepE, sepPf?) ← cbvEvalWith (Sym.getStringValue? · |>.isSome) e.appFn!.appArg!
+  let some sep := Sym.getStringValue? sepE | return .rfl
+  let (ssE, ssPf?) ← cbvEvalWith (getLitListAux Sym.getStringValue? [] · |>.isSome) e.appArg!
+  let some ss := getLitListAux Sym.getStringValue? [] ssE | return .rfl
+  withBumpRecDepth do
+    let res := sep.intercalate ss
+    let resE ← Sym.share (toExpr res)
+    let sepCsE ← Sym.share (toExpr sep.toList)
+    let ssCsE ← Sym.share (toExpr (ss.map String.toList))
+    let resCsE ← Sym.share (toExpr res.toList)
+    let base := mkApp4 (mkConst ``Qed.cbv_str_intercalate_ofList) sepCsE ssCsE resCsE rflBoolTrue
+    return .step resE (← mkBinCongr (mkConst ``String.intercalate) sepE ssE sepPf? ssPf? base)
 
 @[noinline] private def runCbvBinNatBool (fnConst : Name) (op : Nat → Nat → Bool) : Sym.Simp.Simproc := fun e => do
   unless e.isAppOfArity fnConst 2 do return .rfl
@@ -681,7 +742,8 @@ private def isSlowKernelArrPrim (c : Name) : Bool :=
   c == ``Array.range || c == ``Array.eraseIdx
 
 private def isSlowKernelByteArrPrim (c : Name) : Bool :=
-  c == ``ByteArray.extract || c == ``ByteArray.copySlice
+  c == ``ByteArray.extract || c == ``ByteArray.copySlice ||
+  c == ``ByteArray.beq || c == ``ByteArray.instBEq
 
 private def isByteKernelStrPrim (c : Name) : Bool :=
   c == ``String.toByteArray || c == ``String.decEq || c == ``String.Internal.append ||
@@ -775,7 +837,8 @@ private def collectCompConsts (e : Expr) : Array Name :=
     | .const c _ => acc.push c
     | .app f a =>
         let fn := e.getAppFn
-        if fn.isConstOf ``of_decide_eq_true || fn.isConstOf ``Eq.refl then acc
+        if fn.isConstOf ``of_decide_eq_true || fn.isConstOf ``Eq.refl ||
+           fn.isConstOf ``Eq.ndrec || fn.isConstOf ``Eq.rec || fn.isConstOf ``Eq.mp || fn.isConstOf ``Eq.mpr then acc
         else if (fn.isConstOf ``Subtype.mk || fn.isConstOf `Qed.Field.mk) && e.getAppNumArgs == 4 then
           match f with | .app _ val => go val acc | _ => acc
         else go a (go f acc)
@@ -787,7 +850,8 @@ private def collectCompConsts (e : Expr) : Array Name :=
 
 /-- Bounded true queue-BFS over `env` returning the first `(rootConst, targetPrim)` pair reachable from `e`
     satisfying `isTarget`, skipping non-offending toolchain roots for expansion. -/
-@[noinline] private def findReachableConstPair (env : Environment) (e : Expr) (isTarget : Name → Bool) : Option (Name × Name) :=
+@[noinline] private def findReachableConstPair (env : Environment) (e : Expr) (isTarget : Name → Bool)
+    (skipExpand : Name → Bool := fun _ => false) : Option (Name × Name) :=
   let rec bfs (fuel : Nat) (visited : Std.HashSet Name) (front back : List (Name × Name)) : Option (Name × Name) :=
     match fuel with
     | 0 => none
@@ -802,7 +866,7 @@ private def collectCompConsts (e : Expr) : Array Name :=
             else if isTarget cur then some (root, cur)
             else
               let visited' := visited.insert cur
-              if isSkipBfsRoot cur then bfs fuel' visited' rest back
+              if isSkipBfsRoot cur || skipExpand cur then bfs fuel' visited' rest back
               else match env.find? cur with
                 | some (.defnInfo d) =>
                     let back' := (collectCompConsts d.value).foldl (init := back) fun acc c =>
@@ -810,20 +874,22 @@ private def collectCompConsts (e : Expr) : Array Name :=
                     bfs fuel' visited' rest back'
                 | _ => bfs fuel' visited' rest back
   let seeds := (collectCompConsts e).foldl (init := ([] : List (Name × Name))) fun acc c => (c, c) :: acc
-  bfs 448 {} seeds.reverse []
+  bfs 1024 {} seeds.reverse []
 
 /-- Check if evaluating `e` in the kernel would hit a super-quadratic / `O(n²)` `String`, `Array`,
     or `ByteArray` primitive. Returns the offending `(rootConst, targetPrim)` when found. -/
 @[noinline] def findKernelBlowupCause (env : Environment) (e : Expr)
-    (includeByteOps : Bool := false) (minLongBytes : Nat := 256) (minArrSize : Nat := 32) (minSlowStrBytes : Nat := 0) : Option (Name × Name) :=
+    (includeByteOps : Bool := false) (minLongBytes : Nat := 256) (minArrSize : Nat := 32)
+    (minSlowStrBytes : Nat := 0) (minLenBytes : Nat := 0) : Option (Name × Name) :=
   let strBytes := maxStrLitBytes env e
   let arrSize := maxArrLitSize env e
   let slowStr := strBytes ≥ minSlowStrBytes
+  let slowLen := strBytes ≥ max minSlowStrBytes minLenBytes
   let longStr := includeByteOps && strBytes ≥ minLongBytes
   let largeArr := arrSize ≥ minArrSize
   let largeByteArr := strBytes ≥ minArrSize || arrSize ≥ minArrSize
   findReachableConstPair env e fun c =>
-    (slowStr && isSlowKernelStrPrim c) ||
+    (if c == ``String.length then slowLen else slowStr && isSlowKernelStrPrim c) ||
     (c == ``String.intercalate && arrSize ≥ 16) ||
     (longStr && isByteKernelStrPrim c) ||
     (largeArr && isSlowKernelArrPrim c) || (largeByteArr && isSlowKernelByteArrPrim c)
@@ -960,7 +1026,7 @@ private def bridgeCbvMatcherEq (env : Environment) : Nat → Expr → MetaM Expr
 def tryDirectDecide (g : MVarId) : MetaM Bool := do
   let tgt ← g.withContext do instantiateMVars (← g.getType)
   if tgt.hasFVar || tgt.hasMVar then return false
-  if (findKernelBlowupCause (← getEnv) tgt (includeByteOps := true) (minSlowStrBytes := 32)).isSome then
+  if (findKernelBlowupCause (← getEnv) tgt (includeByteOps := true) (minSlowStrBytes := 32) (minLenBytes := 64)).isSome then
     match ← tryCloseGroundCbv g with
     | some ok => return ok
     | none => pure ()
@@ -1080,22 +1146,213 @@ def elabQedNonlinearClose : Tactic := fun _ => do
           return none
 
 private def arrToListRewriteNames : Array Name := #[
-  ``cbv_array_range, ``cbv_array_map, ``cbv_array_filter, ``cbv_array_foldl,
-  ``cbv_array_any, ``cbv_array_all, ``cbv_array_contains, ``cbv_array_reverse,
-  ``cbv_array_eraseIdx, ``cbv_array_extract, ``cbv_byteArray_extract]
+  ``cbv_array_range, ``cbv_array_map, ``cbv_array_filter, ``cbv_array_filter_start_stop,
+  ``cbv_array_foldl, ``cbv_array_foldl_start_stop, ``cbv_array_any, ``cbv_array_any_start_stop,
+  ``cbv_array_all, ``cbv_array_all_start_stop, ``cbv_array_contains, ``cbv_array_reverse,
+  ``cbv_array_eraseIdx, ``cbv_array_extract, ``cbv_byteArray_extract,
+  ``cbv_byteArray_beq, ``cbv_array_beq, ``cbv_nat_repr, ``cbv_toString_nat, ``str_length_eq_charLen,
+  ``cbv_string_startsWith, ``cbv_string_all_bool,
+  `Qed.Json.parseFast_eq, `Qed.Json.renderFast_eq,
+  `Qed.Proto.encodeFieldsFast_eq, `Qed.Proto.decodeFieldsFast_eq,
+  `Qed.Proto.encodeHexFast_eq, `Qed.Proto.decodeHexFast_eq,
+  `Qed.Base64.encodeFast_eq, `Qed.Base64.decodeFast_eq,
+  `Qed.Base64.encodeUrlFast_eq, `Qed.Base64.decodeUrlFast_eq]
 
-/-- Rewrite slow kernel `Array`/`ByteArray` combinators (`Array.range`, `foldl`, `filter`, `map`, ...)
-    to structural `List` equivalents in O(1) rewrite steps before deciding whether `cbv` is still needed. -/
-@[noinline] private def tryRewriteSlowArrayPrims (g : MVarId) : MetaM (Option MVarId) := do
-  let (ctx, _) ← mkCachedSimpCtx "arrToListGround" arrToListRewriteNames (cfg := { decide := false })
-  simpGoalOnly g ctx
+private def isFastCodecConst (c : Name) : Bool :=
+  c == `Qed.Json.parseFast || c == `Qed.parseFast || c == `Qed.Json.renderFast ||
+  c == `Qed.Proto.encodeFieldsFast || c == `Qed.Proto.decodeFieldsFast ||
+  c == `Qed.Proto.encodeHexFast || c == `Qed.Proto.decodeHexFast ||
+  c == `Qed.Base64.encodeFast || c == `Qed.Base64.decodeFast ||
+  c == `Qed.Base64.encodeUrlFast || c == `Qed.Base64.decodeUrlFast
+
+private def isKernelNormTarget (c : Name) : Bool :=
+  c == ``ByteArray.instBEq || c == ``ByteArray.beq || c == ``Array.instBEq ||
+  isFastCodecConst c || isSlowKernelArrPrim c || c == ``ByteArray.extract ||
+  c == ``String.length || c == ``Nat.repr || c == ``String.startsWith || c == ``String.all
+
+private def isDeepKernelNormTarget (c : Name) : Bool :=
+  c == ``ByteArray.instBEq || c == ``ByteArray.beq || isFastCodecConst c
+
+private def isModuleOpaqueEvalConst (c : Name) : Bool :=
+  c == `Qed.Fs.mktempDir || c == `Qed.Server.Effect.fsMktempDir ||
+  c == `Qed.Server.MonadServer.fsMktempDir ||
+  c == `Qed.Server.Db.SqlQuery.joinSelect || c == `Qed.Server.Db.SqlQuery.windowSelect ||
+  c == `Qed.instRouteParamNat || c == `Qed.instRouteParamInt ||
+  c == ``String.startsWith || c == ``String.all ||
+  c == ``Nat.repr || c == ``instToStringNat || c == ``Int.repr || c == ``instToStringInt ||
+  c == ``instToStringUInt32 || c == ``instToStringUInt64
+
+private def isEvalRuntimeStepConst (c : Name) : Bool :=
+  c == `Qed.Server.Eval.evalProg || c == `Qed.Server.Eval.stepEffect ||
+  c == `Qed.Server.Eval.evalDbQuery || c == `Qed.Server.Eval.DbVal.toText?
 
 private def isPrivateCtorOpaqueConst (c : Name) : Bool :=
   c == `Qed.Server.AuthToken.anonymous || c == `Qed.Server.AuthToken.ofRaw ||
-  c == `Qed.Server.AuthToken.ofUser || c == `Qed.Server.AuthToken.ofSystem ||
+  c == `Qed.Server.AuthToken.ofUser || c == `Qed.Server.AuthToken.ofPrincipal ||
   c == `Qed.Server.RequestCtx.forUser || c == `Qed.Server.RequestCtx.forPrincipal ||
   c == `Qed.Server.RequestCtx.withAuth || c == `Qed.Server.RequestCtx.empty ||
-  c == `Qed.Server.Db.PgHandle.connect || c == `Qed.Server.Secret.ofEnv
+  c == `Qed.Server.Db.PgHandle.connect || c == `Qed.Secret.ofString
+
+private def privateCtorSimpNames : Array Name := #[
+  `Qed.Server.Eval.setUser, `Qed.Server.Eval.setRole, `Qed.Server.Eval.setSession,
+  `Qed.Server.Eval.setPrincipal, `Qed.Server.Eval.setQuery, `Qed.Server.Eval.setBody,
+  `Qed.Server.Eval.setHeader,
+  `Qed.Server.RequestCtx.withAuth, `Qed.Server.RequestCtx.forUser, `Qed.Server.RequestCtx.forPrincipal,
+  `Qed.Server.RequestCtx.principal, `Qed.Server.RequestCtx.userId, `Qed.Server.RequestCtx.claims,
+  `Qed.Server.RequestCtx.authMethod, `Qed.Server.RequestCtx.claim, `Qed.Server.RequestCtx.hasClaim,
+  `Qed.Server.RequestCtx.isAuthenticated, `Qed.Server.RequestCtx.isSession, `Qed.Server.RequestCtx.emailVerified,
+  `Qed.Server.RequestCtx.header, `Qed.Server.RequestCtx.cookie, `Qed.Server.RequestCtx.queryParams,
+  `Qed.Server.RequestCtx.queryParam, `Qed.Server.RequestCtx.parseJson,
+  `Qed.Server.AuthToken.anonymous_principal, `Qed.Server.AuthToken.anonymous_claims, `Qed.Server.AuthToken.anonymous_authMethod,
+  `Qed.Server.AuthToken.ofRaw_principal, `Qed.Server.AuthToken.ofRaw_claims, `Qed.Server.AuthToken.ofRaw_authMethod,
+  `Qed.Server.AuthToken.ofUser_principal, `Qed.Server.AuthToken.ofUser_claims, `Qed.Server.AuthToken.ofUser_authMethod,
+  `Qed.Server.AuthToken.ofPrincipal_principal, `Qed.Server.AuthToken.ofPrincipal_claims, `Qed.Server.AuthToken.ofPrincipal_authMethod,
+  `Qed.Secret.expose_ofString, `Qed.Secret.toUTF8_ofString, `Qed.Secret.isEmpty_ofString,
+  `Qed.Server.ToSecretStr.toSecretStr_ofString, `Qed.Server.verifyRouteAuth_bind,
+  `Qed.Server.verifyRouteAuth_bind_auth,
+  `Qed.Crypto.hmacSha256_secret, `Qed.Crypto.hmacSha256Hex_secret,
+  `Qed.Crypto.sha256_secret, `Qed.Crypto.sha256Hex_secret,
+  `Qed.Crypto.constEq_secret_left, `Qed.Crypto.constEq_secret_right,
+  `Qed.Server.Db.PgHandle.connect_url, ``cbv_nat_repr, ``cbv_toString_nat,
+  ``Option.map_some, ``Option.map_none, ``Option.bind_some, ``Option.bind_none,
+  ``Option.getD_some, ``Option.getD_none, ``Option.isSome_some, ``Option.isSome_none,
+  ``Bool.and_true, ``Bool.true_and, ``Bool.and_false, ``Bool.false_and,
+  ``ite_true, ``ite_false, ``beq_self_eq_true]
+
+/-- Reduce `Qed.Server.matchOptEq x onNone onSome` inside `tryElimPrivateCtors` so dependent
+    `onSome : (a : α) → x = some a → β` does not block `simp` from rewriting `x` (`ctx.userId`). -/
+@[noinline] private def simpMatchOptEq : Simp.Simproc := fun e => do
+  unless e.isAppOfArity `Qed.Server.matchOptEq 5 do return .continue
+  let args := e.getAppArgs
+  let (α, β, x, onNone, onSome) := (args[0]!, args[1]!, args[2]!, args[3]!, args[4]!)
+  let r ← Simp.simp x
+  if r.expr.isAppOfArity ``Option.none 1 then
+    let pf := match r.proof? with
+      | some h => mkAppN (mkConst `Qed.Server.matchOptEq_of_eq_none) #[α, β, x, h, onNone, onSome]
+      | none => mkAppN (mkConst `Qed.Server.matchOptEq_none) #[α, β, onNone, onSome]
+    return .visit { expr := onNone, proof? := some pf }
+  else if r.expr.isAppOfArity ``Option.some 2 then
+    let val := r.expr.appArg!
+    let (h, pf) ← match r.proof? with
+      | some h => pure (h, mkAppN (mkConst `Qed.Server.matchOptEq_of_eq_some) #[α, β, x, val, h, onNone, onSome])
+      | none => pure (← Meta.mkEqRefl r.expr, mkAppN (mkConst `Qed.Server.matchOptEq_some) #[α, β, val, onNone, onSome])
+    return .visit { expr := mkApp2 onSome val h, proof? := some pf }
+  return .continue
+
+private def privCtorSimprocs : Simp.Simprocs :=
+  ({} : Simp.Simprocs).addCore #[.const `Qed.Server.matchOptEq 5, .star, .star, .star, .star, .star]
+    `Qed.Verify.simpMatchOptEq (post := false) (.inl simpMatchOptEq)
+
+private def mentionsPrivOrNatRepr (d : DefinitionVal) : Bool :=
+  let has (e : Expr) := e.getUsedConstants.any fun u =>
+    u == `Qed.Server.RequestCtx || u == `Qed.Server.AuthToken || u == `Qed.Secret ||
+    u == ``Nat.repr || u == ``instToStringNat
+  has d.type || has d.value
+
+private def hasDirectConst (e : Expr) (p : Name → Bool) : Bool :=
+  (e.find? fun sub => match sub with | .const c _ => p c | _ => false).isSome
+
+private def collectPrivUnfolds (env : Environment) (e : Expr) : Array Name :=
+  let rec go : Nat → Array Name → Std.HashSet Name → Array Name → Std.HashSet Name × Array Name
+    | 0, _, seen, out => (seen, out)
+    | depth' + 1, cs, seen, out =>
+        if out.size >= 32 then (seen, out)
+        else cs.foldl (init := (seen, out)) fun (seen, acc) c =>
+          let isAuthHelper := match c with | .str _ "fromCtx" | .str _ "fromLookup" => true | _ => false
+          if acc.size >= 32 || seen.contains c || (!isAuthHelper && (env.getModuleIdxFor? c).isSome) then (seen, acc)
+          else
+            let seen' := seen.insert c
+            match env.find? c with
+            | some (.defnInfo d) =>
+                let s := c.toString
+                if isAuthHelper || s.endsWith "_exec" || s.endsWith "_handler" || mentionsPrivOrNatRepr d then
+                  go depth' (collectCompConsts d.value) seen' (acc.push c)
+                else (seen', acc)
+            | _ => (seen', acc)
+  (go 4 (collectCompConsts e) {} #[]).2
+
+/-- Substitute `_ctx` and `Qed.Secret` `let`-bindings so private `AuthToken`/`Secret` projections
+    can be eliminated by `simp` without duplicating `_env`, `_st`, `_ev`, or `result` `let`-bindings. -/
+private partial def zetaCtxOnly : Expr → Expr
+  | .letE n t v b nd =>
+      let v' := zetaCtxOnly v
+      if n.eraseMacroScopes == `_ctx || t.isConstOf `Qed.Secret then zetaCtxOnly (b.instantiate1 v')
+      else .letE n (zetaCtxOnly t) v' (zetaCtxOnly b) nd
+  | .app f a => .app (zetaCtxOnly f) (zetaCtxOnly a)
+  | .lam n t b bi => .lam n (zetaCtxOnly t) (zetaCtxOnly b) bi
+  | .forallE n t b bi => .forallE n (zetaCtxOnly t) (zetaCtxOnly b) bi
+  | .mdata d b => .mdata d (zetaCtxOnly b)
+  | .proj s i b => .proj s i (zetaCtxOnly b)
+  | e => e
+
+private def isLocalPureWrapper (env : Environment) (c : Name) : Option ConstantInfo :=
+  if env.getModuleIdxFor? c |>.isSome then none
+  else match env.find? c with
+    | some ci@(.defnInfo d) =>
+        if d.value.approxDepth ≥ 64 then none
+        else if (d.type.getUsedConstants.any fun u => u == `Qed.Server.ThreadProg || u == `Qed.Server.Eval.evalProg) then none
+        else if (d.value.getUsedConstants.any fun u => u == `Qed.Server.ThreadProg || u == `Qed.Server.Eval.evalProg) then none
+        else some ci
+    | _ => none
+
+/-- Collect up to 6 small pure local-module definitions along the path from `e` to a
+    `ByteArray.beq` or `*Fast` codec so `tryNormKernelGround` can rewrite them before kernel check. -/
+private def collectLocalNormUnfolds (env : Environment) (e : Expr) : Array Name :=
+  let rec go : Nat → Array Name → Std.HashSet Name → Array Name → Std.HashSet Name × Array Name
+    | 0, _, seen, out => (seen, out)
+    | depth' + 1, cs, seen, out =>
+        if out.size >= 8 then (seen, out)
+        else cs.foldl (init := (seen, out)) fun (seen, acc) c =>
+          if acc.size >= 8 || seen.contains c then (seen, acc)
+          else
+            let seen' := seen.insert c
+            match isLocalPureWrapper env c with
+            | some (.defnInfo d) =>
+                if (findReachableConstPair env d.value isDeepKernelNormTarget).isSome then
+                  go depth' (collectCompConsts d.value) seen' (acc.push c)
+                else (seen', acc)
+            | _ => (seen', acc)
+  (go 3 (collectCompConsts e) {} #[]).2
+
+initialize normKernelSimpCache : IO.Ref (Std.HashMap (Name × Bool × Bool × Bool) SimpTheorems) ← IO.mkRef {}
+
+@[noinline] private def getNormKernelSimpThms : MetaM SimpTheorems := do
+  let env ← getEnv
+  let key := (env.header.mainModule, env.contains `Qed.Json.renderFast, env.contains `Qed.Proto.encodeHexFast, env.contains `Qed.Base64.encodeFast)
+  if let some st := (← normKernelSimpCache.get).get? key then return st
+  let st ← withDefault <| addSimpNamesWithEqns {} arrToListRewriteNames (dsimpOnly := false) (withEqns := false)
+  normKernelSimpCache.modify (·.insert key st)
+  return st
+
+/-- Rewrite private-constructor projections (`AuthToken.*`, `Secret.*_ofString`, `PgHandle.connect_url`)
+    and `_rpc_*_exec` wrappers before C++ kernel `Eq.refl` so `module` files avoid `cbv` bloat. -/
+@[noinline] private def tryElimPrivateCtors (g : MVarId) : MetaM (Option MVarId) := do
+  let env ← getEnv
+  let tgt0 ← g.withContext do instantiateMVars (← g.getType)
+  let tgtZ := zetaCtxOnly tgt0
+  let g1 ← if tgtZ != tgt0 then g.replaceTargetDefEq tgtZ else pure g
+  let stBase ← getCachedSimpThms "privCtorGround" privateCtorSimpNames (withEqns := true)
+  let unfolds := collectPrivUnfolds env tgtZ
+  let st ← foldlMeta unfolds stBase fun s c => try s.addDeclToUnfold c catch _ => pure s
+  let ctx ← Simp.mkContext (config := { decide := false, zeta := false, zetaDelta := false, beta := true, iota := true, proj := true })
+    (simpTheorems := #[st]) (congrTheorems := ← getSimpCongrTheorems)
+  match ← simpGoalOnly g1 ctx #[privCtorSimprocs] with
+  | none => return none
+  | some g2 =>
+      let tgt2 ← g2.withContext do instantiateMVars (← g2.getType)
+      let tgt2Z := zetaCtxOnly tgt2
+      if tgt2Z == tgt2 then return some g2
+      let g3 ← g2.replaceTargetDefEq tgt2Z
+      simpGoalOnly g3 ctx #[privCtorSimprocs]
+
+/-- Rewrite slow kernel `Array`/`ByteArray`/`String.length`/`Nat.repr`/`*Fast` codecs to
+    structural `O(n)` equivalents before deciding whether `cbv` is still needed. -/
+@[noinline] private def tryNormKernelGround (g : MVarId) (unfolds : Array Name := #[]) : MetaM (Option MVarId) := do
+  let stBase ← getNormKernelSimpThms
+  let st ← foldlMeta unfolds stBase fun s c => try s.addDeclToUnfold c catch _ => pure s
+  let ctx ← Simp.mkContext (config := { decide := false, zeta := false, zetaDelta := false, beta := true })
+    (simpTheorems := #[st]) (congrTheorems := ← getSimpCongrTheorems)
+  simpGoalOnly g ctx
 
 /-- Close a ground goal quickly without blowing elaborator `maxRecDepth`.
     Returns `some true` if proved, `some false` if refuted via `cbv`, or `none` if undecided. -/
@@ -1107,28 +1364,40 @@ def tryCloseGroundKernelCore (g : MVarId) (check : Bool := true) : MetaM (Option
     let mut gCur := g
     let mut tgt := tgt0
     let mut saved? : Option Meta.SavedState := none
-    if (findReachableConstPair env tgt isPrivateCtorOpaqueConst).isSome then
-      return ← tryCloseGroundCbv gCur (allowHeavy := true)
+    let isModule := env.header.isModule
+    let hasPriv := isModule && (findReachableConstPair env tgt isPrivateCtorOpaqueConst).isSome
+    if hasPriv then
+      saved? := some (← saveState)
+      match ← tryElimPrivateCtors gCur with
+      | none => return some true
+      | some g' =>
+          gCur := g'
+          tgt ← gCur.withContext do instantiateMVars (← gCur.getType)
+    let directNorm := (collectCompConsts tgt).any isKernelNormTarget
+    let localUnfolds := if directNorm then #[] else collectLocalNormUnfolds env tgt
+    if directNorm || !localUnfolds.isEmpty then
+      if saved?.isNone then saved? := some (← saveState)
+      match ← tryNormKernelGround gCur localUnfolds with
+      | none => return some true
+      | some g' =>
+          gCur := g'
+          tgt ← gCur.withContext do instantiateMVars (← gCur.getType)
+    let isHeavy := (findReachableConstPair env tgt isHeavyBitwiseLoop).isSome
     let mut triedCbv := false
-    if let some (_, prim) := findKernelBlowupCause env tgt (includeByteOps := true) (minSlowStrBytes := 32) then
-      if isSlowKernelArrPrim prim || isSlowKernelByteArrPrim prim then
-        saved? := some (← saveState)
-        match ← tryRewriteSlowArrayPrims gCur with
-        | none => return some true
-        | some g' =>
-            gCur := g'
-            tgt ← gCur.withContext do instantiateMVars (← gCur.getType)
-      if (findKernelBlowupCause env tgt (includeByteOps := true) (minSlowStrBytes := 32)).isSome &&
-          (findReachableConstPair env tgt isHeavyBitwiseLoop).isNone then
-        triedCbv := true
-        match ← tryCloseGroundCbv gCur (allowHeavy := true) with
-        | some true => return some true
-        | some false =>
-            if let some saved := saved? then restoreState saved
-            return some false
-        | none => pure ()
-    if let some pf ← withLCtx {} {} (buildGroundKernelProof check tgt) then gCur.assign pf; return some true
-    if !triedCbv then
+    if !isHeavy && (findKernelBlowupCause env tgt (includeByteOps := true) (minSlowStrBytes := 32) (minLenBytes := 64)).isSome then
+      triedCbv := true
+      match ← tryCloseGroundCbv gCur (allowHeavy := true) with
+      | some true => return some true
+      | some false =>
+          if let some saved := saved? then restoreState saved
+          return some false
+      | none => pure ()
+    let stillPriv := isModule && (hasDirectConst tgt isPrivateCtorOpaqueConst ||
+      (findReachableConstPair env tgt isPrivateCtorOpaqueConst).isSome)
+    let hasModOpaque := isModule && !stillPriv &&
+      (findReachableConstPair env tgt isModuleOpaqueEvalConst isEvalRuntimeStepConst).isSome
+    if let some pf ← withLCtx {} {} (buildGroundKernelProof (check || stillPriv || hasModOpaque) tgt) then gCur.assign pf; return some true
+    if !triedCbv && !isHeavy then
       match ← tryCloseGroundCbv gCur (allowHeavy := true) with
       | some true => return some true
       | some false =>
@@ -1176,8 +1445,9 @@ def elabQedDiagnoseServerExample : Tactic := fun _ => do
   let tgt ← g.withContext do instantiateMVars (← g.getType)
   if !tgt.hasFVar && !tgt.hasMVar && !tgt.hasLevelMVar then
     let env ← getEnv
-    if (findReachableConstPair env tgt isPrivateCtorOpaqueConst).isSome ||
-       (findKernelBlowupCause env tgt (includeByteOps := true) (minSlowStrBytes := 32)).isSome then
+    if (env.header.isModule && ((findReachableConstPair env tgt isPrivateCtorOpaqueConst).isSome ||
+        (findReachableConstPair env tgt isModuleOpaqueEvalConst isEvalRuntimeStepConst).isSome)) ||
+       (findKernelBlowupCause env tgt (includeByteOps := true) (minSlowStrBytes := 32) (minLenBytes := 64)).isSome then
       match ← tryCloseGroundCbv g (allowHeavy := true) with
       | some true  => replaceMainGoal []; return
       | some false => throwError serverExampleFalseMsg

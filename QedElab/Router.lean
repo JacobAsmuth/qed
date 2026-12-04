@@ -60,13 +60,21 @@ private structure RouteAltInfo where mk ::
       pure params
   return .mk c finalParams segs marked
 
-@[noinline] private def mkRouterRowPure (tName : Name) (a : RouteAltInfo) : PureQuotM (Term × Term × Term × Term) := do
+@[noinline] private def mkRouterRowPure (tName : Name) (a : RouteAltInfo) : PureQuotM (Term × Term × Term × Option Term × Term) := do
   let bs := a.params.map (·.1); let ctorId := mkIdent (tName ++ a.ctor.getId)
   let printSeg ← Lang.mapPQ a.segments fun | .inl s => pure (quote s : Term) | .inr b => `(RouteParam.toSeg $(⟨b.raw⟩))
-  let parseSeg : Array Term := a.segments.map fun | .inl s => quote s | .inr b => ⟨b.raw⟩
+  let (patVars, litConds) ← Lang.foldlPQ a.segments.zipIdx ((#[] : Array Term), (#[] : Array Term)) fun (pvs, lcs) (seg, i) => do
+    match seg with
+    | .inl s =>
+        let pv := mkIdent (Name.mkSimple s!"_seg{i}")
+        let sLit : Term := quote s
+        pure (pvs.push ⟨pv.raw⟩, lcs.push (← `($pv == $sLit)))
+    | .inr b => pure (pvs.push ⟨b.raw⟩, lcs)
+  let cond? : Option Term ← if litConds.isEmpty then pure none
+    else some <$> Lang.foldlPQ (litConds.extract 1 litConds.size) litConds[0]! fun acc c => `($acc && $c)
   let parseBody ← Lang.foldrPQ a.params (← `(some ($ctorId $bs*))) fun (b, bt) body =>
     let bT : Term := ⟨b.raw⟩; `(match (RouteParam.fromSeg $bT : Option $bt) with | some $bT => $body | none => none)
-  return (← `($ctorId $bs*), ← `([$printSeg,*]), ← `([$parseSeg,*]), parseBody)
+  return (← `($ctorId $bs*), ← `([$printSeg,*]), ← `([$patVars,*]), cond?, parseBody)
 
 @[noinline] private def mkRouterCmdsPure (doc? : Option (TSyntax ``Lean.Parser.Command.docComment)) (t : Ident)
     (alts : Array RouteAltInfo) (markedCtor : Option Ident) : PureQuotM (Array (TSyntax `command)) := do
@@ -75,16 +83,19 @@ private structure RouteAltInfo where mk ::
   let (ctorNames, ctorBs, ctorBts) := (alts.map (·.ctor), alts.map (·.params.map (·.1)), alts.map (·.params.map (·.2)))
   let rows ← Lang.mapPQ alts (mkRouterRowPure t.getId)
   let (printPats, printRhss) := (rows.map (·.1), rows.map (·.2.1))
-  let (parsePatsAll, parseRhssAll) := ((rows.map (·.2.2.1)).push (← `(_)), (rows.map (·.2.2.2)).push (← `(none)))
+  let parseChain ← Lang.foldrPQ rows (← `(none)) fun (_, _, patList, cond?, body) rest => do
+    let armBody ← match cond? with | none => pure body | some c => `(if $c then $body else $rest)
+    `(match p with | $patList => $armBody | _ => $rest)
   let inhCmd : TSyntax `command ← markedCtor.elim `(command| deriving instance Inhabited for $t) fun mc => `(command| instance : Inhabited $t := ⟨$(mkIdent (t.getId ++ mc.getId))⟩)
   return #[
     ← `(command| $[$doc?:docComment]? inductive $t:ident where $[| $ctorNames:ident $[($ctorBs:ident : $ctorBts:term)]*]* deriving Repr, DecidableEq),
     inhCmd,
     ← `(command| def $printId:ident (r : $t) : List String := match r with $[| $printPats:term => $printRhss:term]*),
-    ← `(command| def $parseId:ident (p : List String) : Option $t := match p with $[| $parsePatsAll:term => $parseRhssAll:term]*),
+    ← `(command| def $parseId:ident (p : List String) : Option $t := $parseChain),
     ← `(command| theorem $rtId:ident : ∀ a, $parseId:ident ($printId:ident a) = some a := by
       intro a; cases a <;>
-        (try simp only [$printId:ident, $parseId:ident, RouteParam.round_trip, RouteParam.toSeg_string, RouteParam.fromSeg_string]) <;>
+        (try simp only [$printId:ident, $parseId:ident, beq_self_eq_true, Bool.and_true, Bool.true_and,
+          Bool.and_false, Bool.false_and, ite_true, ite_false, RouteParam.round_trip, RouteParam.toSeg_string, RouteParam.fromSeg_string]) <;>
         (try simp [$printId:ident, $parseId:ident, RouteParam.round_trip])),
     ← `(command| instance : Router $t:ident := ⟨$printId, $parseId, $rtId⟩),
     ← `(command| @[inline, simp] def $toPathId:ident (r : $t) : String := Router.toURL r),

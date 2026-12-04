@@ -108,6 +108,21 @@ private def mkIdxId (pfx : String) (i : Nat) : Ident := mkIdent (Name.mkSimple s
   if emitNonNull then cmds := cmds.push (← mkInstCmd tId `instNonNullJson ``Qed.NonNullJson t (← `(⟨$nonNullPf⟩)))
   return cmds
 
+@[noinline] def mkStructBeqCmdsPure (tId : Name) (cbns : Array Ident) (cbts : Array Term) (tApp : Term) (fs : Array Ident) (allLawfulBEq : Bool) : PureQuotM (Array (TSyntax `command)) := do
+  let (beqFnId, bcId) := (mkIdent (tId ++ `beq), mkIdent (tId ++ `_beqCodec))
+  let appTo (head : Term) : PureQuotM Term := Lang.mkAppTermsPure head (cbns.map (⟨·.raw⟩))
+  let (beqApp, bcApp) := (← appTo ⟨beqFnId.raw⟩, ← appTo ⟨bcId.raw⟩)
+  let beqExpr ← if fs.isEmpty then `(true) else Lang.foldlPQ (fs.extract 1 fs.size) (← `(a.$(fs[0]!):ident == b.$(fs[0]!):ident)) fun acc fi => `($acc && (a.$fi:ident == b.$fi:ident))
+  let defCmd ← `(command| def $beqFnId $[($cbns:ident : $cbts:term)]* (a b : $tApp) : Bool := $beqExpr)
+  if !allLawfulBEq then return #[defCmd, ← `(command| instance $(mkIdent (tId ++ `instBEq)):ident $[($cbns:ident : $cbts:term)]* : BEq $tApp := ⟨$beqApp⟩)]
+  return #[defCmd,
+    ← `(command| def $bcId $[($cbns:ident : $cbts:term)]* : Qed.StructBeqCodec $tApp where
+          beq := $beqApp; eq_of_beq {a b} h := by cases a; cases b; dsimp only [$beqFnId:ident] at h; simp only [Bool.and_eq_true, beq_iff_eq] at h; simp_all only
+          beq_rfl {a} := by cases a; dsimp only [$beqFnId:ident]; simp only [beq_self_eq_true, Bool.and_self]),
+    ← `(command| instance $(mkIdent (tId ++ `instBEq)):ident $[($cbns:ident : $cbts:term)]* : BEq $tApp := ($bcApp).instBEq),
+    ← `(command| instance $(mkIdent (tId ++ `instLawfulBEq)):ident $[($cbns:ident : $cbts:term)]* : LawfulBEq $tApp := ($bcApp).instLawfulBEq),
+    ← `(command| instance (priority := low) $(mkIdent (tId ++ `instDecidableEq)):ident $[($cbns:ident : $cbts:term)]* : DecidableEq $tApp := ($bcApp).instDecidableEq)]
+
 @[noinline] def mkStructJsonCmdsPure (t : Ident) (fields : Array StructFieldSpec) (opts : StructJsonOpts := {}) : PureQuotM (Array (TSyntax `command)) := do
   let (tId, jId) := (t.getId, mkIdent `j)
   let (cbns, cbts, xId, tApp, appTo, fs, reads) ← mkStructCodecCtx t fields opts.ctxBinders
@@ -118,7 +133,7 @@ private def mkIdxId (pfx : String) (i : Nat) : Ident := mkIdent (Name.mkSimple s
   let (toId, fromId) := (mkIdent (tId ++ `toJson), mkIdent (tId ++ `fromJson))
   let cmds : Array (TSyntax `command) := #[← `(command| def $toId $[($cbns:ident : $cbts:term)]* ($xId:ident : $tApp) : Qed.Json := $toBody),
     ← `(command| def $fromId $[($cbns:ident : $cbts:term)]* ($jId:ident : Qed.Json) : Except String $tApp := $fromBody)] ++
-    (← emitJsonCodecWrappers t toId fromId cbns cbts tApp (← appTo ⟨toId.raw⟩) (← appTo ⟨fromId.raw⟩) opts.emitStringCodec opts.emitNonNull (← `(fun _ => nofun)))
+    (← emitJsonCodecWrappers t toId fromId cbns cbts tApp (← appTo ⟨toId.raw⟩) (← appTo ⟨fromId.raw⟩) opts.emitStringCodec opts.emitNonNull (← `(fun _ => Qed.Json.obj_ne_null _)))
   if !cbns.isEmpty || !opts.emitLawful then return cmds
   let depthBoundExpr ← match opts.fixedDepthBound with | some d => `(term| $(numLit d)) | none => `(term| 1 + $(← Lang.foldrPQ fields (← `(term| (0 : Nat))) fun f acc => `(term| Nat.max (Qed.LawfulJson.depthBound $(f.valTy)) $acc)))
   let depthProofExpr ← Lang.foldrPQ reads (← `(term| Nat.le_refl 0)) fun rd acc => `(term| Qed.structMaxLeMax (Qed.LawfulJson.depth_toJson $rd) $acc)

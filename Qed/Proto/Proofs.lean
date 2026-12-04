@@ -116,6 +116,7 @@ private theorem writeFieldsLoop_toList : ∀ (fields : List (Nat × WireVal)) (b
 
 @[csimp] theorem encodeFieldsSpec_eq_fast : @encodeFieldsSpec = @encodeFieldsFast := by
   funext fields; apply bytesToList_inj; simp [encodeFieldsSpec, encodeFieldsFast, writeFieldsLoop_toList, show bytesToList (ByteArray.emptyWithCapacity 64) = [] from rfl]
+@[cbv_eval] theorem encodeFieldsFast_eq (fs : List (Nat × WireVal)) : encodeFieldsFast fs = encodeFieldsSpec fs := (congrFun encodeFieldsSpec_eq_fast fs).symm
 
 theorem sliceList_eq_nil {buf : ByteArray} {pos limit : Nat} (h : limit ≤ pos) : sliceList buf pos limit = [] := List.drop_eq_nil_of_le (Nat.le_trans (List.length_take_le limit _) h)
 theorem sliceList_full (buf : ByteArray) : sliceList buf 0 buf.size = bytesToList buf := by unfold sliceList; rw [show buf.size = (bytesToList buf).length from rfl, List.take_length, List.drop_zero]
@@ -221,8 +222,66 @@ private theorem readFieldsLoop_eq_spec (buf : ByteArray) (fuel pos limit : Nat) 
 
 @[csimp] theorem decodeFieldsSpec_eq_fast : @decodeFieldsSpec = @decodeFieldsFast := by
   funext buf; unfold decodeFieldsSpec decodeFieldsFast; rw [readFieldsLoop_eq_spec buf buf.size 0 buf.size [] (Nat.zero_le _) (Nat.le_refl _), sliceList_full]
+@[cbv_eval] theorem decodeFieldsFast_eq (buf : ByteArray) : decodeFieldsFast buf = decodeFieldsSpec buf := (congrFun decodeFieldsSpec_eq_fast buf).symm
 
 /-! ## 4. Hex `ByteArray` Round-Trip Theorem -/
+
+private theorem unhex_gt127 {c : Char} (h : c.toNat > 127) : unhexNat? c = none := by
+  simp only [unhexNat?, show (48 ≤ c.toNat && c.toNat ≤ 57) = false by simp; omega, show (97 ≤ c.toNat && c.toNat ≤ 102) = false by simp; omega, show (65 ≤ c.toNat && c.toNat ≤ 70) = false by simp; omega, Bool.false_eq_true, ↓reduceIte]
+
+private theorem unhexNibbleByte_gt127 {b : UInt8} (hb : b.toNat ≥ 128) : unhexNibbleByte b = none := by
+  simp only [unhexNibbleByte, show (48 ≤ b.toNat && b.toNat ≤ 57) = false by simp; omega,
+    show (97 ≤ b.toNat && b.toNat ≤ 102) = false by simp; omega,
+    show (65 ≤ b.toNat && b.toNat ≤ 70) = false by simp; omega, Bool.false_eq_true, ↓reduceIte]
+
+private theorem unhexNibbleByte_ascii {c : Char} (hc : c.toNat ≤ 127) :
+    unhexNibbleByte (UInt8.ofNat c.toNat) = unhexNat? c := by
+  unfold unhexNibbleByte unhexNat?; rw [u8_ofNat_toNat_le_127 hc]
+
+private theorem decodeHexBytesAux_flatMap : ∀ cs : List Char,
+    decodeHexBytesAux none (cs.flatMap String.utf8EncodeChar) = decodeHexList cs
+  | [] => rfl
+  | [c] => by
+      simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, decodeHexList_singleton]
+      by_cases hc : c.toNat ≤ 127
+      · rw [utf8EncodeChar_le_127 c hc]; unfold decodeHexBytesAux; cases unhexNibbleByte _ <;> rfl
+      · cases he : String.utf8EncodeChar c with
+        | nil => exact absurd he (utf8EncodeChar_ne_nil c)
+        | cons b _ =>
+            unfold decodeHexBytesAux
+            rw [unhexNibbleByte_gt127 (utf8EncodeChar_gt_127 c (by omega) b (he ▸ .head _))]
+  | hi :: lo :: rest => by
+      rw [List.flatMap_cons, List.flatMap_cons, decodeHexList_cons2]
+      by_cases hhi : hi.toNat ≤ 127
+      · rw [utf8EncodeChar_le_127 hi hhi, List.singleton_append]
+        conv => lhs; unfold decodeHexBytesAux
+        rw [unhexNibbleByte_ascii hhi]
+        cases h1 : unhexNat? hi with
+        | none => simp [unhexByte, h1]
+        | some dhi =>
+            by_cases hlo : lo.toNat ≤ 127
+            · rw [utf8EncodeChar_le_127 lo hlo, List.singleton_append]
+              conv => lhs; unfold decodeHexBytesAux
+              rw [unhexNibbleByte_ascii hlo]
+              cases h2 : unhexNat? lo with
+              | none => simp [unhexByte, h1, h2]
+              | some dlo => simp [unhexByte, h1, h2, decodeHexBytesAux_flatMap rest]
+            · cases he : String.utf8EncodeChar lo with
+              | nil => exact absurd he (utf8EncodeChar_ne_nil lo)
+              | cons b _ =>
+                  rw [List.cons_append]; conv => lhs; unfold decodeHexBytesAux
+                  rw [unhexNibbleByte_gt127 (utf8EncodeChar_gt_127 lo (by omega) b (he ▸ .head _))]
+                  simp [unhexByte, h1, unhex_gt127 (c := lo) (by omega)]
+      · cases he : String.utf8EncodeChar hi with
+        | nil => exact absurd he (utf8EncodeChar_ne_nil hi)
+        | cons b _ =>
+            rw [List.cons_append]; conv => lhs; unfold decodeHexBytesAux
+            rw [unhexNibbleByte_gt127 (utf8EncodeChar_gt_127 hi (by omega) b (he ▸ .head _))]
+            simp [unhexByte, unhex_gt127 (c := hi) (by omega)]
+
+theorem decodeHex_eq_list (s : String) :
+    decodeHex s = (decodeHexList s.toList).elim (.error "invalid hex byte string") (.ok ∘ bytesOfList) := by
+  unfold decodeHex; rw [string_toByteArray_data, decodeHexBytesAux_flatMap]
 
 private theorem decodeHexList_encodeHexList : ∀ (xs : List UInt8), decodeHexList (encodeHexList xs) = some xs
   | [] => rfl
@@ -230,7 +289,8 @@ private theorem decodeHexList_encodeHexList : ∀ (xs : List UInt8), decodeHexLi
       have hb : b.toNat < 256 := b.toBitVec.isLt
       simp only [encodeHexList, decodeHexList_cons2, unhexByte, unhexNat?_hexDigitLower (show b.toNat / 16 < 16 by omega), unhexNat?_hexDigitLower (show b.toNat % 16 < 16 by omega), Option.bind_some, Option.map_some, show UInt8.ofNat (b.toNat / 16 * 16 + b.toNat % 16) = b by rw [show b.toNat / 16 * 16 + b.toNat % 16 = b.toNat by omega]; exact UInt8.ofNat_toNat, decodeHexList_encodeHexList bs]
 
-theorem decodeHex_encodeHex (b : ByteArray) : decodeHex (encodeHex b) = .ok b := by simp [encodeHex, decodeHex, Str.toChars_ofList, decodeHexList_encodeHexList]
+theorem decodeHex_encodeHex (b : ByteArray) : decodeHex (encodeHex b) = .ok b := by
+  rw [decodeHex_eq_list, encodeHex_eq_ofList, String.toList_ofList, decodeHexList_encodeHexList]; simp
 
 theorem encodeHex_encode_injective {α : Type} {p : String} (enc : α → ByteArray) (dec : ByteArray → Except String α) (hinv : ∀ x, dec (enc x) = .ok x)
     {a b : α} (h : p ++ encodeHex (enc a) = p ++ encodeHex (enc b)) : a = b := by
@@ -238,9 +298,8 @@ theorem encodeHex_encode_injective {α : Type} {p : String} (enc : α → ByteAr
   simpa [hinv] using congrArg dec (by simpa [decodeHex_encodeHex] using congrArg decodeHex heq : enc a = enc b)
 
 @[csimp] theorem encodeHex_eq_fast : @encodeHex = @encodeHexFast := by funext b; apply String.toByteArray_inj.1; exact (encodeHexBytes_eq_toByteArray b).symm
+@[cbv_eval] theorem encodeHexFast_eq (b : ByteArray) : encodeHexFast b = encodeHex b := (congrFun encodeHex_eq_fast b).symm
 
-private theorem unhex_gt127 {c : Char} (h : c.toNat > 127) : unhexNat? c = none := by
-  simp only [unhexNat?, show (48 ≤ c.toNat && c.toNat ≤ 57) = false by simp; omega, show (97 ≤ c.toNat && c.toNat ≤ 102) = false by simp; omega, show (65 ≤ c.toNat && c.toNat ≤ 70) = false by simp; omega, Bool.false_eq_true, ↓reduceIte]
 private theorem unhexByte_hi_ge128 {b : UInt8} (hb : b.toNat ≥ 128) : ¬ unhexByteVal b < 16 := fun h => by have := (unhexByteVal_spec b).1 h; omega
 
 private theorem splitAt_head_byte_eq {s : String} {pos : Nat} {c : Char} {rest : List Char} (hs : SplitAt s pos (c :: rest)) (hlt : pos < s.utf8ByteSize) :
@@ -286,7 +345,7 @@ private theorem decodeHexBytesLoop_even (s : String) (i : Nat) (out res : ByteAr
   | case1 _ _ _ _ _ _ ih => have := ih res h; omega | case3 _ _ _ heq => have := beq_iff_eq.1 heq; omega | case2 | case4 => cases h
 
 @[csimp] theorem decodeHex_eq_fast : @decodeHex = @decodeHexFast := by
-  funext s; unfold decodeHex decodeHexFast; dsimp only; rw [Str.toChars_eq_toList]
+  funext s; rw [decodeHex_eq_list]; unfold decodeHexFast; dsimp only
   have hloop := decodeHexBytesLoop_eq s s.toList 0 (ByteArray.emptyWithCapacity (s.utf8ByteSize >>> 1)) (splitAt_zero s)
   simp only [show (ByteArray.emptyWithCapacity (s.utf8ByteSize >>> 1)).data = #[] from rfl, Array.empty_append] at hloop
   split
@@ -294,6 +353,7 @@ private theorem decodeHexBytesLoop_even (s : String) (i : Nat) (out res : ByteAr
   · rename_i hodd; cases h : decodeHexList s.toList with | none => rfl | some xs =>
       have hev := decodeHexBytesLoop_even s 0 _ ⟨xs.toArray⟩ (by rw [hloop, h]; rfl)
       exact absurd (beq_iff_eq.2 (by rw [show (1 : Nat) = 2 ^ 1 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; omega)) hodd
+@[cbv_eval] theorem decodeHexFast_eq (s : String) : decodeHexFast s = decodeHex s := (congrFun decodeHex_eq_fast s).symm
 
 end Qed.Proto
 

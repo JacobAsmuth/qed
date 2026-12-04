@@ -102,16 +102,95 @@ theorem decodeList_encodeList : ∀ bs : List UInt8, decodeList (encodeListWith 
       simp only [Except.bind, Except.map, enc_ne_pad (b2.toNat % 64) (by omega), Bool.and_false, Bool.false_eq_true, ↓reduceIte, decodeList_encodeList rest, List.cons_append, List.nil_append, Except.ok.injEq, List.cons.injEq, and_true]
       exact ⟨u8_eq b0 (by omega), u8_eq b1 (by omega), u8_eq b2 (by omega)⟩
 
-def encode (bs : ByteArray) : String := String.ofList (encodeListWith encodeChar true bs.data.toList)
-def decode (s : String) : Except String ByteArray := (decodeList (Str.toChars s)).map fun xs => ByteArray.mk xs.toArray
-theorem decode_encode (bs : ByteArray) : decode (encode bs) = .ok bs := by unfold decode encode; rw [Str.toChars_ofList, decodeList_encodeList]; cases bs; rfl
+@[inline] def encodeB64Byte (url : Bool) (n : Nat) : UInt8 :=
+  if n < 26 then UInt8.ofNat (65 + n) else if n < 52 then UInt8.ofNat (71 + n)
+  else if n < 62 then UInt8.ofNat (n - 4) else if n == 62 then (if url then 45 else 43) else (if url then 95 else 47)
 
-def encodeUrl (bs : ByteArray) : String := String.ofList (encodeListWith (fun n => toUrlChar (encodeChar n)) false bs.data.toList)
+def encodeBytesListAux (url pad : Bool) : B64EncSt → List UInt8 → List UInt8
+  | .s0, [] => []
+  | .s1 b0, [] =>
+      let n0 := b0.toNat; let cs := [encodeB64Byte url (n0 / 4), encodeB64Byte url ((n0 % 4) * 16)]; if pad then cs ++ [61, 61] else cs
+  | .s2 b0 b1, [] =>
+      let n0 := b0.toNat; let n1 := b1.toNat
+      let cs := [encodeB64Byte url (n0 / 4), encodeB64Byte url ((n0 % 4) * 16 + n1 / 16), encodeB64Byte url ((n1 % 16) * 4)]
+      if pad then cs ++ [61] else cs
+  | .s0, b0 :: rest => encodeBytesListAux url pad (.s1 b0) rest
+  | .s1 b0, b1 :: rest => encodeBytesListAux url pad (.s2 b0 b1) rest
+  | .s2 b0 b1, b2 :: rest =>
+      let n0 := b0.toNat; let n1 := b1.toNat; let n2 := b2.toNat
+      encodeB64Byte url (n0 / 4) :: encodeB64Byte url ((n0 % 4) * 16 + n1 / 16) ::
+        encodeB64Byte url ((n1 % 16) * 4 + n2 / 64) :: encodeB64Byte url (n2 % 64) :: encodeBytesListAux url pad .s0 rest
+
+def encodeBytesList (url pad : Bool) (bs : List UInt8) : List UInt8 := encodeBytesListAux url pad .s0 bs
+
+private theorem encodeB64Byte_spec (url : Bool) (n : Nat) (hn : n < 64) :
+    (encodeB64Byte url n).toNat ≤ 127 ∧
+    Char.ofNat (encodeB64Byte url n).toNat = (if url then fun k => toUrlChar (encodeChar k) else encodeChar) n :=
+  (by decide : ∀ (u : Bool) (k : Fin 64), (encodeB64Byte u k.1).toNat ≤ 127 ∧
+    Char.ofNat (encodeB64Byte u k.1).toNat = (if u then fun m => toUrlChar (encodeChar m) else encodeChar) k.1) url ⟨n, hn⟩
+
+theorem encodeBytesList_spec (url pad : Bool) : ∀ bs : List UInt8,
+    (∀ b ∈ encodeBytesList url pad bs, b.toNat ≤ 127) ∧
+    (encodeBytesList url pad bs).map (fun b => Char.ofNat b.toNat) =
+      encodeListWith (if url then fun n => toUrlChar (encodeChar n) else encodeChar) pad bs
+  | [] => ⟨nofun, rfl⟩
+  | [b0] => by
+      have := b0.toNat_lt
+      have h0 := encodeB64Byte_spec url (b0.toNat / 4) (by omega)
+      have h1 := encodeB64Byte_spec url ((b0.toNat % 4) * 16) (by omega)
+      cases pad <;> refine ⟨fun b hb => ?_, ?_⟩
+      · simp only [encodeBytesList, encodeBytesListAux, Bool.false_eq_true, ↓reduceIte, List.mem_cons, List.not_mem_nil, or_false] at hb
+        rcases hb with rfl | rfl; exact h0.1; exact h1.1
+      · simp only [encodeBytesList, encodeBytesListAux, encodeListWith_one, Bool.false_eq_true, ↓reduceIte, List.map_cons, List.map_nil, h0.2, h1.2]
+      · simp only [encodeBytesList, encodeBytesListAux, ↓reduceIte, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hb
+        rcases hb with rfl | rfl | rfl | rfl <;> first | exact h0.1 | exact h1.1 | decide
+      · simp only [encodeBytesList, encodeBytesListAux, encodeListWith_one, ↓reduceIte, List.cons_append, List.nil_append, List.map_cons, List.map_nil, h0.2, h1.2]; rfl
+  | [b0, b1] => by
+      have := b0.toNat_lt; have := b1.toNat_lt
+      have h0 := encodeB64Byte_spec url (b0.toNat / 4) (by omega)
+      have h1 := encodeB64Byte_spec url ((b0.toNat % 4) * 16 + b1.toNat / 16) (by omega)
+      have h2 := encodeB64Byte_spec url ((b1.toNat % 16) * 4) (by omega)
+      cases pad <;> refine ⟨fun b hb => ?_, ?_⟩
+      · simp only [encodeBytesList, encodeBytesListAux, Bool.false_eq_true, ↓reduceIte, List.mem_cons, List.not_mem_nil, or_false] at hb
+        rcases hb with rfl | rfl | rfl; exact h0.1; exact h1.1; exact h2.1
+      · simp only [encodeBytesList, encodeBytesListAux, encodeListWith_two, Bool.false_eq_true, ↓reduceIte, List.map_cons, List.map_nil, h0.2, h1.2, h2.2]
+      · simp only [encodeBytesList, encodeBytesListAux, ↓reduceIte, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hb
+        rcases hb with rfl | rfl | rfl | rfl <;> first | exact h0.1 | exact h1.1 | exact h2.1 | decide
+      · simp only [encodeBytesList, encodeBytesListAux, encodeListWith_two, ↓reduceIte, List.cons_append, List.nil_append, List.map_cons, List.map_nil, h0.2, h1.2, h2.2]; rfl
+  | b0 :: b1 :: b2 :: rest => by
+      have := b0.toNat_lt; have := b1.toNat_lt; have := b2.toNat_lt
+      have h0 := encodeB64Byte_spec url (b0.toNat / 4) (by omega)
+      have h1 := encodeB64Byte_spec url ((b0.toNat % 4) * 16 + b1.toNat / 16) (by omega)
+      have h2 := encodeB64Byte_spec url ((b1.toNat % 16) * 4 + b2.toNat / 64) (by omega)
+      have h3 := encodeB64Byte_spec url (b2.toNat % 64) (by omega)
+      have ih := encodeBytesList_spec url pad rest
+      refine ⟨fun b hb => ?_, ?_⟩
+      · change b ∈ encodeB64Byte url _ :: encodeB64Byte url _ :: encodeB64Byte url _ :: encodeB64Byte url _ :: encodeBytesList url pad rest at hb
+        simp only [List.mem_cons] at hb
+        rcases hb with rfl | rfl | rfl | rfl | hb <;> first | exact h0.1 | exact h1.1 | exact h2.1 | exact h3.1 | exact ih.1 b hb
+      · change (encodeB64Byte url _ :: encodeB64Byte url _ :: encodeB64Byte url _ :: encodeB64Byte url _ :: encodeBytesList url pad rest).map _ = _
+        simp only [encodeListWith_three, List.map_cons, h0.2, h1.2, h2.2, h3.2, ih.2]
+
+def encode (bs : ByteArray) : String :=
+  Str.ofAsciiBytes (encodeBytesList false true bs.data.toList) (encodeBytesList_spec false true bs.data.toList).1
+
+theorem encode_eq_ofList (bs : ByteArray) : encode bs = String.ofList (encodeListWith encodeChar true bs.data.toList) := by
+  rw [encode, Str.ofAsciiBytes_eq_ofList, (encodeBytesList_spec false true bs.data.toList).2]; rfl
+
+def decode (s : String) : Except String ByteArray := (decodeList (Str.toChars s)).map fun xs => ByteArray.mk xs.toArray
+theorem decode_encode (bs : ByteArray) : decode (encode bs) = .ok bs := by unfold decode; rw [encode_eq_ofList, Str.toChars_ofList, decodeList_encodeList]; cases bs; rfl
+
+def encodeUrl (bs : ByteArray) : String :=
+  Str.ofAsciiBytes (encodeBytesList true false bs.data.toList) (encodeBytesList_spec true false bs.data.toList).1
+
+theorem encodeUrl_eq_ofList (bs : ByteArray) : encodeUrl bs = String.ofList (encodeListWith (fun n => toUrlChar (encodeChar n)) false bs.data.toList) := by
+  rw [encodeUrl, Str.ofAsciiBytes_eq_ofList, (encodeBytesList_spec true false bs.data.toList).2]; rfl
+
 def decodeUrlSlow (s : String) : Except String ByteArray :=
   let cs := Str.toChars s; let stripped := if cs.isEmpty then [] else (cs.reverse.dropWhile (· == '=')).reverse
   if stripped.length % 4 == 1 then .error "base64url: invalid length"
   else if stripped.any (fun c => c == '+' || c == '/' || c == '=') then .error "base64url: invalid character"
-  else let m := stripped.map fromUrlChar; decode (String.ofList (m ++ match m.length % 4 with | 2 => ['=', '='] | 3 => ['='] | _ => []))
+  else let m := stripped.map fromUrlChar; (decodeList (m ++ match m.length % 4 with | 2 => ['=', '='] | 3 => ['='] | _ => [])).map fun xs => ByteArray.mk xs.toArray
 def decodeUrl (s : String) : Except String ByteArray := decodeUrlSlow s
 
 private theorem encodeListWith_all (f : Nat → Char) (p : Char → Bool) (hf : ∀ {n}, n < 64 → p (f n) = true) : ∀ bs : List UInt8, (encodeListWith f false bs).all p = true
@@ -121,7 +200,7 @@ private theorem encodeListWith_all (f : Nat → Char) (p : Char → Bool) (hf : 
   | b0 :: b1 :: b2 :: rest => by have := b0.toNat_lt; have := b1.toNat_lt; have := b2.toNat_lt; simp only [encodeListWith_three, List.all_cons, encodeListWith_all f p hf rest, Bool.and_true]; rw [hf (by omega), hf (by omega), hf (by omega), hf (by omega)]; rfl
 
 theorem encodeUrl_safe (bs : ByteArray) : (encodeUrl bs).toList.all isUrlChar = true := by
-  unfold encodeUrl; rw [String.toList_ofList]; exact encodeListWith_all (fun n => toUrlChar (encodeChar n)) isUrlChar (fun h => (char_spec _ h).2) bs.data.toList
+  rw [encodeUrl_eq_ofList, String.toList_ofList]; exact encodeListWith_all (fun n => toUrlChar (encodeChar n)) isUrlChar (fun h => (char_spec _ h).2) bs.data.toList
 
 abbrev encodedLength (n : Nat) : Nat := 4 * ((n + 2) / 3)
 abbrev encodedUrlLength (n : Nat) : Nat := (4 * n + 2) / 3
@@ -135,8 +214,8 @@ private theorem encodeListWith_length (f : Nat → Char) (pad : Bool) :
       have ih := encodeListWith_length f pad rest
       cases pad <;> simp only [encodeListWith_three, List.length_cons, encodedLength, encodedUrlLength, ↓reduceIte, Bool.false_eq_true] at ih ⊢ <;> omega
 
-theorem encode_length (bs : ByteArray) : (encode bs).length = encodedLength bs.size := by unfold encode; rw [String.length_ofList, encodeListWith_length]; rfl
-theorem encodeUrl_length (bs : ByteArray) : (encodeUrl bs).length = encodedUrlLength bs.size := by unfold encodeUrl; rw [String.length_ofList, encodeListWith_length]; rfl
+theorem encode_length (bs : ByteArray) : (encode bs).length = encodedLength bs.size := by rw [encode_eq_ofList, String.length_ofList, encodeListWith_length]; rfl
+theorem encodeUrl_length (bs : ByteArray) : (encodeUrl bs).length = encodedUrlLength bs.size := by rw [encodeUrl_eq_ofList, String.length_ofList, encodeListWith_length]; rfl
 
 /-! ## Direct `ByteArray` UTF-8 Fast Implementations (`@[csimp]`) -/
 
@@ -211,11 +290,13 @@ private theorem encodeBytes_eq_toByteArray (url : Bool) (bs : ByteArray) (cap : 
 
 def encodeFast (bs : ByteArray) : String :=
   String.fromUTF8 (encodeBytesLoop false bs 0 (ByteArray.emptyWithCapacity (encodedLength bs.size))) (by rw [encodeBytes_eq_toByteArray]; exact (String.ofList _).isValidUTF8)
-@[csimp] theorem encode_eq_fast : @encode = @encodeFast := by funext bs; apply String.toByteArray_inj.1; exact (encodeBytes_eq_toByteArray false bs (encodedLength bs.size)).symm
+@[csimp] theorem encode_eq_fast : @encode = @encodeFast := by funext bs; rw [encode_eq_ofList]; apply String.toByteArray_inj.1; exact (encodeBytes_eq_toByteArray false bs (encodedLength bs.size)).symm
+@[cbv_eval] theorem encodeFast_eq (bs : ByteArray) : encodeFast bs = encode bs := (congrFun encode_eq_fast bs).symm
 
 def encodeUrlFast (bs : ByteArray) : String :=
   String.fromUTF8 (encodeBytesLoop true bs 0 (ByteArray.emptyWithCapacity (encodedUrlLength bs.size))) (by rw [encodeBytes_eq_toByteArray]; exact (String.ofList _).isValidUTF8)
-@[csimp] theorem encodeUrl_eq_fast : @encodeUrl = @encodeUrlFast := by funext bs; apply String.toByteArray_inj.1; exact (encodeBytes_eq_toByteArray true bs (encodedUrlLength bs.size)).symm
+@[csimp] theorem encodeUrl_eq_fast : @encodeUrl = @encodeUrlFast := by funext bs; rw [encodeUrl_eq_ofList]; apply String.toByteArray_inj.1; exact (encodeBytes_eq_toByteArray true bs (encodedUrlLength bs.size)).symm
+@[cbv_eval] theorem encodeUrlFast_eq (bs : ByteArray) : encodeUrlFast bs = encodeUrl bs := (congrFun encodeUrl_eq_fast bs).symm
 
 def stripTrailingEqFrom (s : @& String) (lo : Nat) : (n : Nat) → lo ≤ n → n ≤ s.utf8ByteSize → { k : Nat // lo ≤ k ∧ k ≤ s.utf8ByteSize }
   | 0, hlo, hn => ⟨0, hlo, hn⟩
@@ -376,6 +457,7 @@ private theorem byteArray_of_empty_res {cap : Nat} {out : ByteArray} {tail : Lis
     have ht : s.toByteArray.data.toList.take s.utf8ByteSize = s.toByteArray.data.toList := List.take_of_length_le (string_bytes_len s ▸ Nat.le_refl _)
     simp only [ht, List.drop_zero, b64Pad, Bool.false_eq_true, ↓reduceIte, List.append_nil] at hdec
     unfold decode; rw [Str.toChars_eq_toList, utf8_ascii_toList_of_bytes fun j hj => (hall j (Nat.zero_le _) hj).1, show (fun b : UInt8 => Char.ofNat b.toNat) = b64Char false from rfl, hdec]; exact congrArg Except.ok (byteArray_of_empty_res hres)
+@[cbv_eval] theorem decodeFast_eq (s : String) : decodeFast s = decode s := (congrFun decode_eq_fast s).symm
 
 private theorem stripTrailingEqFrom_spec (s : String) (lo n : Nat) (hlo : lo ≤ n) (hn : n ≤ s.utf8ByteSize) :
     let r := stripTrailingEqFrom s lo n hlo hn; r.val ≤ n ∧ ∀ j, r.val ≤ j → (hj : j < n) → strByteAt s j (Nat.lt_of_lt_of_le hj hn) = 61 := by
@@ -413,7 +495,7 @@ private theorem decodeUrl_of_strip (s : String) (len : Nat) (hlen : len ≤ s.ut
     | nil => rw [hsl] at hsplit; exact (List.append_eq_nil_iff.1 hsplit.symm).1.symm
     | cons _ _ => simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte]; rw [← hsl, hsplit]; exact dropWhile_eq_trail pre suf hsufEq fun c hc heq => by have := hpreOk c hc; rw [heq] at this; cases this
   unfold decodeUrlSlow; dsimp only; rw [Str.toChars_eq_toList, hstripped, show pre.length = len by rw [List.length_map, htakeLen], beq_false_of_ne (by omega : len % 4 ≠ 1), List.any_eq_false.2 fun c hc => Bool.eq_false_iff.1 (hpreOk c hc)]
-  simp only [Bool.false_eq_true, ↓reduceIte, decode, Str.toChars_ofList]; simp only [b64Pad, ↓reduceIte, List.drop_zero] at hdec
+  simp only [Bool.false_eq_true, ↓reduceIte]; simp only [b64Pad, ↓reduceIte, List.drop_zero] at hdec
   rw [show pre.map fromUrlChar = (s.toByteArray.data.toList.take len).map (b64Char true) by rw [List.map_map]; rfl, hdec]; exact congrArg Except.ok (byteArray_of_empty_res hres)
 
 @[csimp] theorem decodeUrl_eq_fast : @decodeUrl = @decodeUrlFast := by
@@ -429,6 +511,7 @@ private theorem decodeUrl_of_strip (s : String) (len : Nat) (hlen : len ≤ s.ut
     | ⟨len, _, hlen⟩ =>
         rw [hs] at hst h; simp only [Nat.sub_zero] at h; split at h; · cases h
         exact decodeUrl_of_strip s len hlen out (fun j hj1 hj2 => if hjm : j < s.utf8ByteSize - 1 then hst.2 j hj1 hjm else by simp only [show j = s.utf8ByteSize - 1 by omega]; exact beq_iff_eq.1 heq) h
+@[cbv_eval] theorem decodeUrlFast_eq (s : String) : decodeUrlFast s = decodeUrl s := (congrFun decodeUrl_eq_fast s).symm
 
 def encodeString (s : String) : String := encode s.toUTF8
 def decode? (s : String) : Option ByteArray := (decode s).toOption

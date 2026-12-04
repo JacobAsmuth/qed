@@ -194,7 +194,7 @@ private theorem rt_all (fuel : Nat) :
 
 theorem parse_render {j : Json} {maxDepth : Nat} (h : j.depth ≤ maxDepth) : parse (Json.render j) maxDepth = .ok j := by
   have hv := (rt_all ((Json.renderL j).length + 1)).1 j maxDepth [] h (by omega) rfl
-  simp only [List.append_nil] at hv; simp only [parse, Json.render, Str.toChars_ofList, hv, Except.bind, skipWs, List.isEmpty_nil, ↓reduceIte]
+  simp only [List.append_nil] at hv; simp only [parse, Json.render, Str.ofListFast_eq, Str.toChars_ofList, hv, Except.bind, skipWs, List.isEmpty_nil, ↓reduceIte]
 
 end Qed
 

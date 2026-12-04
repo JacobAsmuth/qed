@@ -1,4 +1,6 @@
-import Qed
+module
+prelude
+public import Qed
 import Qed.Server.Native
 import Cli.Common
 import QedTests.Native.Harness
@@ -356,7 +358,7 @@ server JobRunnerDemo:
   every 15ms heartbeat: if ticks < 50: ticks += 1
   every 40ms markReset: atomic: resets += 1
 
-def run : IO Bool := do
+public def run : IO Bool := do
   let c ← mkChecker "verification-and-jobs"
   runTasks [runLocalDomJsTest c, runMovedCssAndSyntaxChecks c, (do
     let big := ByteArray.mk ((List.range 65536).toArray.map fun i => UInt8.ofNat ((i * 37 + 13) % 256)); let bigEnc := Base64.encode big

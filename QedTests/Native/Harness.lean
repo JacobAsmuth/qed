@@ -1,9 +1,15 @@
-import Qed.Server.Prim
-import Qed.Server.Http
-import Qed.Server.Net
-import Qed.Server.Db.PgWire
-import Qed.Proto.Lawful
-import Qed.Json.Lawful
+module
+prelude
+public import Qed.Server.Prim
+public import Qed.Server.Http
+public import Qed.Server.Net
+public import Qed.Server.Db.PgWire
+public import Qed.Proto.Lawful
+public import Qed.Json.Lawful
+public import Init.System.Platform
+public import Init.Data.Range
+
+public section
 open System (FilePath)
 open Qed.Server Qed.Server.Http
 
@@ -334,3 +340,4 @@ def runTasks (acts : List (IO Unit)) : IO Unit := do
   ts.forM fun t => do if let .error e ← IO.wait t then throw e
 
 end QedTests.Native
+end

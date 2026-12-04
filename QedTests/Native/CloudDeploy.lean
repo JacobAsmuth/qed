@@ -1,3 +1,6 @@
+module
+prelude
+public import Qed.Prelude
 import Qed.Cloud.Executor
 import Qed.Cloud.Protocol
 import Qed.Auth.Oidc
@@ -682,7 +685,7 @@ private def testCloudProtocolAndCli (c : TestChecker) : IO Unit := do
           wantTok?.all (fun t => reqs.any fun r => r.1 == "POST" && r.2.1 == "/api/v1/tokens/revoke-current" && r.2.2.1 == some s!"Bearer {t}") &&
           noTok?.all (fun t => !reqs.any fun r => r.2.2.1 == some s!"Bearer {t}") && (!lbl.contains "mismatched" || reqs.isEmpty)) out
 
-def run : IO Bool := do
+public def run : IO Bool := do
   let c ← mkChecker "cloud-deploy"
   if System.Platform.isOSX then
     testCloudDeployEndToEnd c; testCloudProtocolAndCli c

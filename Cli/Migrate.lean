@@ -1,5 +1,9 @@
-import Cli.Common
-import Qed.Server.Native
+module
+prelude
+public import Cli.Common
+public import Qed.Server.Native
+
+public section
 open System (FilePath)
 open Qed Qed.Server.Net Qed.Server.Db Qed.Server.Db.Migrate Qed.Server.Db.MigrateExec
 
@@ -434,3 +438,4 @@ private def checkRenamesMatchAnyDb (dbs : List DbSchemaSnap) (renames : List Ren
 def cmdMigrate (args : List String) : IO UInt32 := runExceptCmd (runMigrate args)
 
 end Qed.Cli
+end

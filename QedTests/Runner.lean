@@ -1,3 +1,7 @@
+module
+prelude
+public import Qed.Prelude
+import Init.System.Platform
 import Std.Sync.Mutex
 import Qed.Server.Db.PgWire
 import QedTests.Native.CliScaffold
@@ -43,7 +47,7 @@ private def runSuites (suites : Array (String × IO Bool)) : IO UInt32 := do
   (← IO.getStderr).flush
   return 1
 
-def main (args : List String) : IO UInt32 := do
+public def main (args : List String) : IO UInt32 := do
   -- Longest-first order so bounded worker pools start heavy suites immediately.
   let allSuites : Array (String × IO Bool) := #[
     ("cli-scaffold", QedTests.Native.CliScaffold.run),

@@ -1,5 +1,9 @@
-import Cli.Cloud
+module
+prelude
+public import Cli.Cloud
 import Qed.Cloud.Executor
+
+public section
 open System (FilePath)
 open Qed.Cloud Qed.Server.Net
 
@@ -170,3 +174,4 @@ def cmdDeploy (args : List String) (buildProd : String → FilePath → IO UInt3
   if ← isLocalGcpDeployInvocation args then runExceptCmd (runDeploy (args.filter (· != "--local-gcp")) buildProd) else cmdHostedDeploy args
 
 end Qed.Cli
+end

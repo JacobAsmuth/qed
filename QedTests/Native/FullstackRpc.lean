@@ -1,3 +1,6 @@
+module
+prelude
+public import Qed.Prelude
 import QedTests.Native.Harness
 import Examples.CloudBooks
 import QedTests.ServerChecks
@@ -395,7 +398,7 @@ private def runCloudBooksSuite (c : TestChecker) : IO Unit := do
             ("429 response includes Retry-After header", rlResps.any fun r => r.status == 429 && (r.header? "retry-after").isSome)]]
     if let .error e ← IO.wait tLeak then throw e
 
-def run : IO Bool := do
+public def run : IO Bool := do
   let c ← mkChecker "fullstack-rpc"
   if System.Platform.isOSX then
     runTasks [(do runCloudBooksSuite c; runWebEssentialsSuite c), runServiceAndExternalSuite c, runMovedServerChecks c]

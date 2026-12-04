@@ -1,3 +1,8 @@
+module
+prelude
+public import Qed.Prelude
+
+public section
 namespace Qed.Cli.Watch
 
 /-! ## OS-Native File Watcher & Dev-Event SSE Push Server (`Cli.Watch`) -/
@@ -41,3 +46,4 @@ def DevSseServer.publish (s : DevSseServer) (jsonPayload : String) : IO Unit := 
 def DevSseServer.stop (s : DevSseServer) : IO Unit := sseStopRaw s.handle
 
 end Qed.Cli.Watch
+end

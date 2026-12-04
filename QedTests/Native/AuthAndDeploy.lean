@@ -1,3 +1,6 @@
+module
+prelude
+public import Qed.Prelude
 import Qed.Auth.Oidc
 import Qed.Server.Native
 import Qed.Deploy
@@ -258,7 +261,7 @@ private def testRoadmapRuntimeFeatures (c : TestChecker) : IO Unit := do
   let (code, _, err) ← runCmd (← qedjsBinPath) #["--verify-env", "QedTests.SyntaxChecks"]
   c.check "[js-verify-env] QedTests.SyntaxChecks (Qed.Str + Qed.Time + Track 2/5) passes qedjs --verify-env" (code == 0) err
 
-def run : IO Bool := do
+public def run : IO Bool := do
   let c ← mkChecker "auth-and-deploy"
   runTasks [testCryptoAndJwtCore c, testOidcFlowAndDeployManifest c, testRoadmapRuntimeFeatures c]
   c.finish

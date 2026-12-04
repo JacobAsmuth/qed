@@ -1,5 +1,11 @@
-import Std.Data.HashMap.Basic
-import Qed.Json.Basic
+module
+prelude
+public import Std.Data.HashMap.Basic
+public import Qed.Json.Basic
+public import Init.Data.Array.QSort
+public import Init.System.Platform
+
+public section
 open System (FilePath)
 
 def String.cliTrim (s : String) : String := s.trimAscii.toString
@@ -729,3 +735,4 @@ def QedjsEnv.runOut (q : QedjsEnv) (args : Array String) (quiet : Bool := false)
   return (code == 0, out)
 
 end Qed.Cli
+end

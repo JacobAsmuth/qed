@@ -1,3 +1,6 @@
+module
+prelude
+public import Qed.Prelude
 import QedTests.Native.Harness
 import Cli.Build
 import Cli.Watch
@@ -121,7 +124,7 @@ private def runPureVlqAndWatcherChecks (c : TestChecker) (root : FilePath) (scra
             c.check "DevSseServer pushes live building event to connected client" (pushed.contains "data: {\"id\":\"43\",\"status\":\"building\"") pushed
         finally sse.stop)]
 
-def run : IO Bool := do
+public def run : IO Bool := do
   let c ← mkChecker "cli-scaffold"
   let (root, cli, qedjs) := (← IO.currentDir, ← qedBinPath, ← qedjsBinPath)
   let cleanEnv : Array (String × Option String) := #[("QED_HOME", some root.toString), ("QED_WEB_ROOT", none), ("QED_JS_ROOT", none),

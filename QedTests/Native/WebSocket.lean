@@ -1,3 +1,6 @@
+module
+prelude
+public import Qed.Prelude
 import QedTests.Native.Harness
 import Examples.LiveRoom
 open Qed Qed.Server Qed.Server.Http
@@ -72,7 +75,7 @@ private def withWsConn (c : TestChecker) (who : String) (port : UInt16) (origin 
   c.expectOk s!"{who} WS connect" (← connectWs port "/_qed/ws/Hub" (some origin) extraHdrs) fun
     | (st, _, none) => c.checkEq s!"{who} WS upgrade returns 101" st 101 | (st, acc, some ws) => try c.checkEq s!"{who} WS upgrade returns 101" st 101; k acc ws finally ws.close
 
-def run : IO Bool := do
+public def run : IO Bool := do
   let c ← mkChecker "websockets"
   withDevApp c "Examples.LiveRoom" fun dir => do
     let authSecret := "ws-test-secret-key"; let (aliceTok, bobTok) := (← signSessionToken authSecret "alice", ← signSessionToken authSecret "bob")

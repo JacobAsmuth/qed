@@ -1,3 +1,6 @@
+module
+prelude
+public import Qed.Prelude
 import Cli.Common
 import Cli.Verify
 import Cli.Build
@@ -42,7 +45,7 @@ private def cmdDevAuth (args : List String) : IO UInt32 := do
   IO.println (green s!"qed dev-auth → http://127.0.0.1:{port}   (local ES256 OIDC IdP)")
   DevAuth.runDevAuthServer port
 
-def main (args : List String) : IO UInt32 := do
+public def main (args : List String) : IO UInt32 := do
   let unknown : IO UInt32 := do IO.eprintln s!"unknown command: {" ".intercalate args}"; discard usage; return 1
   match args with
   | [] | ["help"] | ["--help"] | ["-h"] => usage

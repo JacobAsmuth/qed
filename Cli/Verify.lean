@@ -1,7 +1,10 @@
-import Cli.Common
+module
+prelude
+public import Cli.Common
 import Std.Data.HashMap.Basic
 import Std.Data.HashSet.Basic
 
+public section
 open System (FilePath)
 
 namespace Qed.Cli
@@ -697,3 +700,4 @@ private def spawnIf (cond : Bool) (act : IO Bool) : IO (Task (Except IO.Error Bo
   return (← waitAllOk postTasks) && okKernel
 
 end Qed.Cli
+end

@@ -1,4 +1,8 @@
-import Cli.Common
+module
+prelude
+public import Cli.Common
+
+public section
 open System (FilePath)
 
 namespace Qed.Cli
@@ -102,3 +106,4 @@ def usage : IO UInt32 := do
   return 0
 
 end Qed.Cli
+end

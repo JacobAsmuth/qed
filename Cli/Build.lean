@@ -1,9 +1,14 @@
-import Cli.Common
-import Cli.Watch
+module
+prelude
+public import Cli.Common
+public import Cli.Watch
 import Std.Data.HashMap.Basic
-import Std.Data.HashSet.Basic
+public import Std.Data.HashSet.Basic
 import Qed.Deploy
 import Qed.Server.Native
+import Init.Data.Nat.Fold
+
+public section
 open System (FilePath)
 
 namespace Qed.Cli
@@ -867,3 +872,4 @@ private structure DevWatchState where
   devWatchLoop hooks qh port sseUrl (parsePort port) sse? devEnv st
 
 end Qed.Cli
+end

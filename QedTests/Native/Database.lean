@@ -1,6 +1,11 @@
+module
+prelude
+public import Qed
+import QedTests.CheckHelper
 import QedTests.Native.Harness
 import QedTests.DbChecks
-import Qed.Server.Native
+public import QedTests.DbChecksPolicies
+public import Qed.Server.Native
 open Qed.Server Qed.Server.Db
 
 namespace QedTests.Native.Database
@@ -1959,7 +1964,7 @@ private def runTwoRoleSecDefPgSuite (c : TestChecker) : IO Unit := do
 rollback_env qedServerMain DbChecks.BuildJobSrv
 rollback_env qedServerMain DbChecks.PrincipalApi
 
-def run : IO Bool := do
+public def run : IO Bool := do
   let c ← mkChecker "database"
   withDevApp c "QedTests.DbChecks" fun dir => do
     let authSecret := "db-test-hmac-secret-key"; let (aliceTok, bobTok) := (← signSessionToken authSecret "alice", ← signSessionToken authSecret "bob")

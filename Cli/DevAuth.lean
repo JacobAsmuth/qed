@@ -1,7 +1,11 @@
-import Qed.Auth.Core
+module
+prelude
+public import Qed.Auth.Core
 import Qed.Render
-import Qed.Server.Http
+public import Qed.Server.Http
 import Qed.Server.Prim
+
+public section
 namespace Qed.Cli.DevAuth
 open Qed.Auth Qed.Server Qed.Server.Http
 
@@ -105,3 +109,4 @@ def runDevAuthServer (port : UInt16) : IO UInt32 := do
     (fun _ rx frag _ => pure { consumed := rx.size, outWire := ByteArray.empty, closeFlag := 1, fragState := frag, subOps := #[] : Prim.WsStepOut Unit }) (fun _ _ _ => pure ()) none
 
 end Qed.Cli.DevAuth
+end

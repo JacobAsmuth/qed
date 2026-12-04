@@ -1,8 +1,12 @@
-import Std.Data.HashSet.Basic
-import Cli.Common
+module
+prelude
+public import Cli.Common
+public import Std.Data.HashSet.Basic
 import Qed.Router.Basic
-import Qed.Cloud.Protocol
+public import Qed.Cloud.Protocol
 import Qed.Server.Native
+
+public section
 open System (FilePath)
 open Qed Qed.Cloud Qed.Cloud.Protocol Qed.Server.Net Qed.Server.Native
 
@@ -512,3 +516,4 @@ def cloudCmds : List (String × (List String → ExceptT String IO UInt32)) := [
   ("logs", runLogs), ("cancel", runCancel), ("secrets", runSecrets), ("rollback", runRollback)]
 
 end Qed.Cli
+end

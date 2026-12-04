@@ -278,9 +278,6 @@ def isDirectBadTcPartialInMod (env : Environment) (c : Name) : Bool :=
         | _ => false)
   | _ => false
 
-def isPrivateTcPartialInMod (env : Environment) (c : Name) : Bool :=
-  Lean.isPrivateName c && isDirectBadTcPartialInMod env c
-
 private def owningKernelConst? (env : Environment) : Name → Option Name
   | .anonymous => none | n => if env.contains n then some n else match n with | .str p _ | .num p _ => owningKernelConst? env p | .anonymous => none
 

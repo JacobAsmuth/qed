@@ -237,10 +237,17 @@ def getLastBuildError : IO String := lastBuildErrorRef.get
   let formatted := "\n".intercalate out.toList
   return if formatted.cliTrim.isEmpty then raw else formatted ++ "\n"
 
+def withMimallocDefaults (extraEnv : Array (String × Option String) := #[]) : IO (Array (String × Option String)) := do
+  let mut e := extraEnv
+  for (k, v) in #[("MIMALLOC_PURGE_DELAY", "0"), ("MIMALLOC_ARENA_EAGER_COMMIT", "0")] do
+    if !e.any (·.1 == k) then
+      if (← IO.getEnv k).isNone then e := e.push (k, some v)
+  return e
+
 def sh (cmd : String) (args : Array String) (extraEnv : Array (String × Option String) := #[]) : IO UInt32 := do
-  (← IO.Process.spawn { cmd, args, env := extraEnv, stdin := .inherit, stdout := .inherit, stderr := .inherit }).wait
+  (← IO.Process.spawn { cmd, args, env := ← withMimallocDefaults extraEnv, stdin := .inherit, stdout := .inherit, stderr := .inherit }).wait
 def shOut (cmd : String) (args : Array String) (extraEnv : Array (String × Option String) := #[]) : IO (UInt32 × String) := do
-  let o ← IO.Process.output { cmd, args, env := extraEnv }; return (o.exitCode, o.stdout ++ o.stderr)
+  let o ← IO.Process.output { cmd, args, env := ← withMimallocDefaults extraEnv }; return (o.exitCode, o.stdout ++ o.stderr)
 private def shCapture (diag : Bool) (cmd : String) (args : Array String) (extraEnv : Array (String × Option String) := #[]) : IO UInt32 := do
   let (code, out) ← shOut cmd args extraEnv
   if code != 0 then
@@ -679,12 +686,12 @@ private def targetsNeedRustLib (targets : Array String) : Bool :=
   else if let some qedReal ← singlePathQedDir? then
     if let some (_, sysLib) ← resolveToolchainPrefixAndLibdir then
       return ← cache s!"{qedReal / ".lake" / "build" / "lib" / "lean"}:{(← IO.currentDir) / ".lake" / "build" / "lib" / "lean"}:{sysLib}"
-  let o ← IO.Process.output { cmd := "lake", args := #["env", "printenv", "LEAN_PATH"] }
+  let o ← IO.Process.output { cmd := "lake", args := #["env", "printenv", "LEAN_PATH"], env := ← withMimallocDefaults }
   if o.exitCode != 0 then IO.eprint (o.stdout ++ o.stderr); return none
   cache o.stdout.cliTrim
 
 def lakeQueryPaths (targets : Array String) : IO (Option (Array String)) := do
-  let o ← IO.Process.output { cmd := "lake", args := #["query"] ++ targets }
+  let o ← IO.Process.output { cmd := "lake", args := #["query"] ++ targets, env := ← withMimallocDefaults }
   if o.exitCode != 0 then IO.eprint (o.stdout ++ o.stderr); return none
   return some (nonEmptyLines o.stdout).toArray
 

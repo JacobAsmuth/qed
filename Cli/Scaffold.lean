@@ -18,7 +18,7 @@ def cmdNew (dir : String) : IO UInt32 := do
   IO.FS.writeFile (root / "lakefile.toml")
     "name = \"app\"\ndefaultTargets = [\"App\"]\n\n[[require]]\nname = \"qed\"\ngit = \"https://github.com/JacobAsmuth/qed\"\nrev = \"main\"\n\n[[lean_lib]]\nname = \"App\"\n"
   IO.FS.writeFile (root / "App.lean")
-    "module\nprelude\npublic import Qed\nopen Qed\n\ncomponent Quantity:\n  state quantity = 1\n  action increase:\n    if quantity < 10: quantity += 1\n  action decrease:\n    if quantity > 1: quantity -= 1\n  invariant inRange: 1 <= quantity <= 10\n  view:\n    <div>\n      <button onClick={.decrease}>−</button>\n      <span>{quantity}</span>\n      <button onClick={.increase}>+</button>\n    </div>\n"
+    "module\nprelude\npublic import Qed.Client\nopen Qed\n\ncomponent Quantity:\n  state quantity = 1\n  action increase:\n    if quantity < 10: quantity += 1\n  action decrease:\n    if quantity > 1: quantity -= 1\n  invariant inRange: 1 <= quantity <= 10\n  view:\n    <div>\n      <button onClick={.decrease}>−</button>\n      <span>{quantity}</span>\n      <button onClick={.increase}>+</button>\n    </div>\n"
   IO.println (green s!"✓ created {dir}/"); IO.println s!"  next:  cd {dir} && qed dev"; return 0
 
 private def copyFileRaw (src dst : FilePath) (exec : Bool := false) : IO Unit := do

@@ -3,6 +3,7 @@ import Qed.Deploy
 import QedElab.Cloud.Elab
 import Qed.Cloud.GcpApi
 import Qed.Server.Db.Migrate
+import Qed.Runtime.AppCore
 open Lean
 
 def parseEntry (s : String) : Name × String :=
@@ -144,13 +145,17 @@ private structure VerifyCacheCtx where
   testedAxiomMods : Array Bool := #[]
   hints           : Js.VerifyHints := {}
 
+private def cacheDir? : IO (Option System.FilePath) := do
+  let lb : System.FilePath := ".lake" / "build"
+  if ← lb.pathExists then return some lb
+  let qd : System.FilePath := ".qed"
+  if ← qd.pathExists then return some qd
+  return none
+
 private def resolveVerifyCachePath : IO (Option System.FilePath) := do
   if (← IO.getEnv "QED_NO_VERIFY_CACHE") == some "1" then return none
-  let lakeBuild : System.FilePath := ".lake" / "build"
-  if ← lakeBuild.pathExists then return some (lakeBuild / "qed_verify_cache.v1")
-  let qedDir : System.FilePath := ".qed"
-  if ← qedDir.pathExists then return some (qedDir / "verify_cache.v1")
-  return none
+  let some d ← cacheDir? | return none
+  return some (d / if d.toString == ".qed" then "verify_cache.v1" else "qed_verify_cache.v1")
 
 private def loadVerifyCacheCtx (env : Environment) (stamps : Array (Option ModuleStamp)) : IO VerifyCacheCtx := do
   let some cachePath ← resolveVerifyCachePath | return {}
@@ -226,7 +231,8 @@ private def saveVerifyCacheCtx (env : Environment) (ctx : VerifyCacheCtx) (verif
     let curFw := ctx.hints.verifiedFwMods.getD i false
     let nowFw := isFw && (verifiedFwAll || curFw)
     fwNow := fwNow.push nowFw
-    if ctx.merkleKeys[i]!.isSome then
+    let isStubTc := Js.isToolchainModule m && env.header.moduleData[i]!.constants.isEmpty
+    if ctx.merkleKeys[i]!.isSome && !isStubTc then
       if nowFw && !curFw then needFwSave := true
       if populateCleanAxioms && !ctx.testedAxiomMods.getD i false && Js.isAxiomCacheTarget m nowFw then needAxCompute := true
   if !needFwSave && !needAxCompute then return
@@ -234,13 +240,15 @@ private def saveVerifyCacheCtx (env : Environment) (ctx : VerifyCacheCtx) (verif
   let mut mp := ctx.diskMap
   let mut changed := false
   for i in [:n] do
-    if let some h128 := ctx.merkleKeys[i]! then
-      let m := modNames[i]!
-      let tested := ctx.testedAxiomMods.getD i false || (needAxCompute && Js.isAxiomCacheTarget m fwNow[i]!)
-      let fl := (if fwNow[i]! then 1 else 0) ||| (if cleanAxNow.getD i false then 2 else 0) ||| (if tested then 4 else 0)
-      if fl != 0 then
-        let mn := m.toString
-        if mp.get? mn != some (h128, fl) then mp := mp.insert mn (h128, fl); changed := true
+    let m := modNames[i]!
+    let isStubTc := Js.isToolchainModule m && env.header.moduleData[i]!.constants.isEmpty
+    if !isStubTc then
+      if let some h128 := ctx.merkleKeys[i]! then
+        let tested := ctx.testedAxiomMods.getD i false || (needAxCompute && Js.isAxiomCacheTarget m fwNow[i]!)
+        let fl := (if fwNow[i]! then 1 else 0) ||| (if cleanAxNow.getD i false then 2 else 0) ||| (if tested then 4 else 0)
+        if fl != 0 then
+          let mn := m.toString
+          if mp.get? mn != some (h128, fl) then mp := mp.insert mn (h128, fl); changed := true
   if !changed then return
   try
     let mut lines : Array String := Array.mkEmpty (mp.size + 1)
@@ -252,10 +260,7 @@ private def saveVerifyCacheCtx (env : Environment) (ctx : VerifyCacheCtx) (verif
   catch _ => pure ()
 
 private def stubDirPath : IO System.FilePath := do
-  let lb : System.FilePath := ".lake" / "build"
-  if ← lb.pathExists then return lb
-  let qd : System.FilePath := ".qed"
-  if ← qd.pathExists then return qd
+  if let some d ← cacheDir? then return d
   return System.FilePath.mk ((← IO.getEnv "TMPDIR").getD "/tmp")
 
 private def ensureEmptyStubOlean : IO System.FilePath := do
@@ -270,41 +275,99 @@ private def ensureEmptyStubOlean : IO System.FilePath := do
   try IO.FS.rename tmp p catch _ => try IO.FS.removeFile tmp catch _ => pure ()
   return p
 
-private partial def collectToolchainArtsDir (dir : System.FilePath) (pfx : Name)
-    (stubArt? : Option ImportArtifacts)
-    (acc : NameMap ImportArtifacts × NameMap ImportArtifacts) :
-    IO (NameMap ImportArtifacts × NameMap ImportArtifacts) := do
-  if !(← dir.isDir) then return acc
-  let entries ← dir.readDir
-  let mut fileNames : Std.HashSet String := Std.HashSet.emptyWithCapacity entries.size
-  for e in entries do fileNames := fileNames.insert e.fileName
-  let mut (accExp, accPriv) := acc
-  for e in entries do
-    let fn := e.fileName
-    let p := e.path
-    if fn.endsWith ".olean" then
-      let stem := (fn.dropEnd 6).toString
-      let modName := Name.str pfx stem
-      match stubArt? with
-      | some s =>
-          accExp := accExp.insert modName s
-          accPriv := accPriv.insert modName s
-      | none =>
-          let irParts := if fileNames.contains (stem ++ ".ir.sig") && fileNames.contains (stem ++ ".ir") then
-              #[p.withExtension "ir.sig", p.withExtension "ir"]
-            else #[]
-          let expArt := ImportArtifacts.ofArrays #[#[p], irParts]
-          let privArt := if fileNames.contains (stem ++ ".olean.server") && fileNames.contains (stem ++ ".olean.private") then
-              ImportArtifacts.ofArrays #[#[p, p.withExtension "olean.server", p.withExtension "olean.private"], irParts]
-            else expArt
-          accExp := accExp.insert modName expArt
-          accPriv := accPriv.insert modName privArt
-    else if !fn.contains '.' then
-      if ← p.isDir then
-        (accExp, accPriv) ← collectToolchainArtsDir p (Name.str pfx fn) stubArt? (accExp, accPriv)
-  return (accExp, accPriv)
+private def cloneStr (s : String) : String :=
+  if s.isEmpty then "" else s.foldl (init := "") String.push
 
-private def exportedOleanArt (olean : System.FilePath) (withPriv : Bool := false) : IO ImportArtifacts := do
+private def cloneName : Name → Name
+  | .anonymous => .anonymous
+  | .str p s   => .str (cloneName p) (cloneStr s)
+  | .num p k   => .num (cloneName p) (if k < 1000000000 then k else (toString k).toNat!)
+
+private def flushOLeanRootCache : IO Unit := do
+  -- `Lean.findOLean` caches `(mod.getRoot, rootDir)` in a global `IO.Ref`. When `importModulesCore`
+  -- probes an imported module name, `mod.getRoot` points into that `.olean`'s compacted region.
+  -- Resetting the cache with static literal `` `Init.Prelude `` before `freeRegions` prevents dangling refs.
+  let sp ← Lean.searchPathRef.get
+  Lean.searchPathRef.set (sp ++ [⟨".qed_flush"⟩])
+  try discard <| Lean.findOLean `Init.Prelude catch _ => pure ()
+  Lean.searchPathRef.set sp
+  try discard <| Lean.findOLean `Init.Prelude catch _ => pure ()
+
+@[noinline] private unsafe def withTempEnvUnsafe {α : Type} (mk : IO Environment) (f : Environment → IO α) : IO α := do
+  let env ← mk
+  let res ← f env
+  flushOLeanRootCache
+  env.freeRegions
+  return res
+
+@[implemented_by withTempEnvUnsafe]
+private opaque withTempEnv {α : Type} (mk : IO Environment) (f : Environment → IO α) : IO α
+
+@[noinline] private unsafe def readPartsAndExtract (ol : System.FilePath) (withPriv : Bool) :
+    IO ((Bool × Array (Name × Bool)) × Array CompactedRegion) := do
+  let main ← CompactedRegion.read (α := ModuleData) ol #[]
+  let parts ← if withPriv && main.1.isModule then
+      let srv := ol.withExtension "olean.server"; let priv := ol.withExtension "olean.private"
+      let hasPriv ← if ← srv.pathExists then priv.pathExists else pure false
+      if hasPriv then
+        let s ← CompactedRegion.read (α := ModuleData) srv #[main.2]
+        let p ← CompactedRegion.read (α := ModuleData) priv #[main.2, s.2]
+        pure #[main, s, p]
+      else pure #[main]
+    else pure #[main]
+  let isMod := main.1.isModule
+  let mut idxMap : Std.HashMap Name Nat := {}
+  let mut imps : Array (Name × Bool) := #[]
+  for (md, _) in parts do
+    for imp in md.imports do
+      let dm := cloneName imp.module
+      match idxMap.get? dm with
+      | some idx => if imp.importAll && !imps[idx]!.2 then imps := imps.set! idx (dm, true)
+      | none => idxMap := idxMap.insert dm imps.size; imps := imps.push (dm, imp.importAll)
+  return ((isMod, imps), parts.map Prod.snd)
+
+@[noinline] private unsafe def readModMetaOnlyUnsafe (ol : System.FilePath) (withPriv : Bool) :
+    IO (Bool × Array (Name × Bool)) := do
+  let (res, regions) ← readPartsAndExtract ol withPriv
+  regions.reverse.forM CompactedRegion.free
+  return res
+
+@[implemented_by readModMetaOnlyUnsafe]
+private opaque readModMetaOnly (ol : System.FilePath) (withPriv : Bool) : IO (Bool × Array (Name × Bool))
+
+private def initJsRuntimeMods : Array Name := #[
+  `Init.Prelude, `Init.Control.Except, `Init.Data.Repr, `Init.System.IO, `Init.System.ST,
+  `Init.Data.Array.Basic, `Init.Data.Array.Set, `Init.Data.ByteArray.Basic,
+  `Init.Data.Int.Basic, `Init.Data.Int.DivMod.Basic,
+  `Init.Data.List.Basic, `Init.Data.List.Control, `Init.Data.List.Impl,
+  `Init.Data.Nat.Bitwise.Basic,
+  `Init.Data.String.Basic, `Init.Data.String.Bootstrap, `Init.Data.String.Csimp,
+  `Init.Data.String.Defs, `Init.Data.String.FindPos, `Init.Data.String.Iterate,
+  `Init.Data.String.Legacy, `Init.Data.String.Length, `Init.Data.String.Modify, `Init.Data.String.PosRaw,
+  `Init.Data.String.Slice, `Init.Data.String.Pattern.Basic,
+  `Init.Data.Sum.Basic, `Init.Data.UInt.Basic, `Init.Data.UInt.BasicAux]
+
+private structure ToolchainIndex where
+  emptyStub : System.FilePath
+  stubArt   : ImportArtifacts
+  stubAll   : NameMap ImportArtifacts
+  tcPaths   : NameMap System.FilePath
+
+private partial def collectTcPathsDir (dir : System.FilePath) (pfx : Name)
+    (stubArt : ImportArtifacts) (acc : NameMap System.FilePath × NameMap ImportArtifacts) :
+    IO (NameMap System.FilePath × NameMap ImportArtifacts) := do
+  if !(← dir.isDir) then return acc
+  let mut (paths, stubs) := acc
+  for e in ← dir.readDir do
+    let fn := e.fileName; let p := e.path
+    if fn.endsWith ".olean" then
+      let m := Name.str pfx (fn.dropEnd 6).toString
+      paths := paths.insert m p; stubs := stubs.insert m stubArt
+    else if !fn.contains '.' then
+      if ← p.isDir then (paths, stubs) ← collectTcPathsDir p (Name.str pfx fn) stubArt (paths, stubs)
+  return (paths, stubs)
+
+private def oleanArtFor (emptyStub olean : System.FilePath) (withPriv : Bool := false) (withIr : Bool := true) : IO ImportArtifacts := do
   let oleanParts ← if withPriv then
       let srv := olean.withExtension "olean.server"; let priv := olean.withExtension "olean.private"
       let hasPriv ← if ← srv.pathExists then priv.pathExists else pure false
@@ -312,44 +375,262 @@ private def exportedOleanArt (olean : System.FilePath) (withPriv : Bool := false
     else pure #[olean]
   let irSig := olean.withExtension "ir.sig"; let ir := olean.withExtension "ir"
   let hasIr ← if ← irSig.pathExists then ir.pathExists else pure false
-  return ImportArtifacts.ofArrays #[oleanParts, if hasIr then #[irSig, ir] else #[]]
+  let irParts := if !hasIr then #[] else if withIr then #[irSig, ir] else #[emptyStub]
+  return ImportArtifacts.ofArrays #[oleanParts, irParts]
 
 private def importExportedCore (rootImps : Array Import) (arts : NameMap ImportArtifacts) : IO Environment := do
   let (_, st) ← (importModulesCore rootImps (globalLevel := .exported) (arts := arts) (isExported := false)).run
   finalizeImport st rootImps {} (trustLevel := 1024) (leakEnv := true) (loadExts := false) (level := .exported) (isModule := false)
 
-private def insertRootToolchainArt (sysLib : System.FilePath) (root : Name)
-    (stubArt? : Option ImportArtifacts)
-    (acc : NameMap ImportArtifacts × NameMap ImportArtifacts) :
-    IO (NameMap ImportArtifacts × NameMap ImportArtifacts) := do
-  let stem := root.toString; let olean := sysLib / (stem ++ ".olean")
-  let mut (accExp, accPriv) := acc
-  if ← olean.pathExists then
-    match stubArt? with
-    | some s =>
-        accExp := accExp.insert root s
-        accPriv := accPriv.insert root s
-    | none =>
-        accExp := accExp.insert root (← exportedOleanArt olean false)
-        accPriv := accPriv.insert root (← exportedOleanArt olean true)
-  collectToolchainArtsDir (sysLib / stem) root stubArt? (accExp, accPriv)
+initialize toolchainIndexRef : IO.Ref (Option ToolchainIndex) ← IO.mkRef none
 
-initialize toolchainArtsCacheRef : IO.Ref (Option (NameMap ImportArtifacts × NameMap ImportArtifacts × NameMap ImportArtifacts)) ← IO.mkRef none
-
-private def getToolchainArts : IO (NameMap ImportArtifacts × NameMap ImportArtifacts × NameMap ImportArtifacts) := do
-  if let some cached ← toolchainArtsCacheRef.get then return cached
+private def getToolchainIndex : IO ToolchainIndex := do
+  if let some cached ← toolchainIndexRef.get then return cached
   let sysLib := (← Lean.findSysroot) / "lib" / "lean"
   let emptyStub ← ensureEmptyStubOlean
   let stubArt := ImportArtifacts.ofArrays #[#[emptyStub], #[emptyStub]]
-  let mut pair : NameMap ImportArtifacts × NameMap ImportArtifacts := ({}, {})
-  pair ← insertRootToolchainArt sysLib `Lean (some stubArt) pair
-  pair ← insertRootToolchainArt sysLib `Lake (some stubArt) pair
-  pair ← insertRootToolchainArt sysLib `Init none pair
-  pair ← insertRootToolchainArt sysLib `Std none pair
-  let stubAll := pair.1.foldl (init := ({} : NameMap ImportArtifacts)) fun acc m _ => acc.insert m stubArt
-  let res := (pair.1, pair.2, stubAll)
-  toolchainArtsCacheRef.set (some res)
+  let mut paths : NameMap System.FilePath := {}
+  let mut stubs : NameMap ImportArtifacts := {}
+  for root in #[`Lean, `Lake, `Init, `Std] do
+    let stem := root.toString; let ol := sysLib / (stem ++ ".olean")
+    if ← ol.pathExists then paths := paths.insert root ol; stubs := stubs.insert root stubArt
+    (paths, stubs) ← collectTcPathsDir (sysLib / stem) root stubArt (paths, stubs)
+  let res : ToolchainIndex := { emptyStub, stubArt, stubAll := stubs, tcPaths := paths }
+  toolchainIndexRef.set (some res)
   return res
+
+private def escField (s : String) : String :=
+  s.foldl (init := "") fun acc c =>
+    match c with
+    | '%' => acc ++ "%25" | '\t' => acc ++ "%09" | '\n' => acc ++ "%0A"
+    | ',' => acc ++ "%2C" | '=' => acc ++ "%3D" | _ => acc.push c
+
+private def unescField (s : String) : String :=
+  let rec go : List Char → List Char → String
+    | [], acc => String.ofList acc.reverse
+    | '%' :: a :: b :: rest, acc =>
+        let ch? : Option Char := match a, b with
+          | '2', '5' => some '%' | '0', '9' => some '\t' | '0', 'A' => some '\n'
+          | '2', 'C' => some ',' | '3', 'D' => some '=' | _, _ => none
+        match ch? with
+        | some ch => go rest (ch :: acc)
+        | none => go (a :: b :: rest) ('%' :: acc)
+    | c :: rest, acc => go rest (c :: acc)
+  go s.toList []
+
+private structure TcModSummary where
+  tcImports      : Array Name := #[]
+  badAxioms      : Array (Name × Name) := #[]
+  badPartials    : Array Name := #[]
+  badMutRefs     : Array Name := #[]
+  tcUnsafe       : Array Name := #[]
+  csimps         : Array (Name × Name) := #[]
+  initLeanConsts : Array Name := #[]
+
+private structure TcSummaryCache where
+  loaded         : Bool := false
+  byMod          : Std.HashMap Name TcModSummary := {}
+  badAxioms      : Std.HashMap Name Name := {}
+  badPartials    : Std.HashSet Name := {}
+  badMutRefs     : Std.HashSet Name := {}
+  tcUnsafe       : Std.HashSet Name := {}
+  csimps         : Std.HashMap Name (Array Name) := {}
+  initLeanConsts : Std.HashSet Name := {}
+  deriving Inhabited
+
+initialize tcSummaryCacheRef : IO.Ref TcSummaryCache ← IO.mkRef {}
+
+private def resolveTcSummaryCachePath : IO (Option System.FilePath) := do
+  if (← IO.getEnv "QED_NO_VERIFY_CACHE") == some "1" then return none
+  return (← cacheDir?).map (· / s!"qed_tc_summary_{Lean.githash}.v2")
+
+private def insertTcModSummary (st : TcSummaryCache) (m : Name) (ent : TcModSummary) : TcSummaryCache :=
+  let badAx := ent.badAxioms.foldl (init := st.badAxioms) fun a (k, v) => a.insert k v
+  let badPart := ent.badPartials.foldl (init := st.badPartials) fun a k => a.insert k
+  let badMut := ent.badMutRefs.foldl (init := st.badMutRefs) fun a k => a.insert k
+  let tcU := ent.tcUnsafe.foldl (init := st.tcUnsafe) fun a k => a.insert k
+  let cs := ent.csimps.foldl (init := st.csimps) fun a (f, t) =>
+    let cur := a.getD f #[]; if cur.contains t then a else a.insert f (cur.push t)
+  let initL := ent.initLeanConsts.foldl (init := st.initLeanConsts) fun a k => a.insert k
+  { st with
+    byMod := st.byMod.insert m ent, badAxioms := badAx, badPartials := badPart,
+    badMutRefs := badMut, tcUnsafe := tcU, csimps := cs, initLeanConsts := initL }
+
+private def parseNameList (s : String) : Array Name :=
+  if s.isEmpty then #[] else ((s.splitOn ",").filter (!·.isEmpty)).foldl (init := #[]) fun a t => a.push (unescField t).toName
+
+private def parseNamePairList (s : String) : Array (Name × Name) :=
+  if s.isEmpty then #[] else ((s.splitOn ",").filter (!·.isEmpty)).foldl (init := #[]) fun a t =>
+    match t.splitOn "=" with | [k, v] => a.push ((unescField k).toName, (unescField v).toName) | _ => a
+
+private def getTcSummaryCache : IO TcSummaryCache := do
+  let cur ← tcSummaryCacheRef.get
+  if cur.loaded then return cur
+  let mut st : TcSummaryCache := { loaded := true }
+  if let some cp ← resolveTcSummaryCachePath then
+    try
+      if ← cp.pathExists then
+        for ln in (← IO.FS.readFile cp).splitOn "\n" do
+          match ln.splitOn "\t" with
+          | [ms, impsS, axS, partS, mutS, unsS, csS, leanS] =>
+              if !ms.isEmpty then
+                let m := (unescField ms).toName
+                let ent : TcModSummary := {
+                  tcImports := parseNameList impsS, badAxioms := parseNamePairList axS,
+                  badPartials := parseNameList partS, badMutRefs := parseNameList mutS,
+                  tcUnsafe := parseNameList unsS, csimps := parseNamePairList csS,
+                  initLeanConsts := parseNameList leanS }
+                st := insertTcModSummary st m ent
+          | _ => pure ()
+    catch _ => pure ()
+  tcSummaryCacheRef.set st
+  return st
+
+private def saveTcSummaryCache (st : TcSummaryCache) : IO Unit := do
+  let some cp ← resolveTcSummaryCachePath | return
+  try
+    let fmtNs (xs : Array Name) := ",".intercalate (xs.toList.map fun n => escField n.toString)
+    let fmtPs (xs : Array (Name × Name)) := ",".intercalate (xs.toList.map fun (a, b) => s!"{escField a.toString}={escField b.toString}")
+    let mut lines : Array String := Array.mkEmpty st.byMod.size
+    for (m, e) in st.byMod.toList do
+      lines := lines.push s!"{escField m.toString}\t{fmtNs e.tcImports}\t{fmtPs e.badAxioms}\t{fmtNs e.badPartials}\t{fmtNs e.badMutRefs}\t{fmtNs e.tcUnsafe}\t{fmtPs e.csimps}\t{fmtNs e.initLeanConsts}"
+    let tmp : System.FilePath := cp.toString ++ s!".{← IO.monoNanosNow}.tmp"
+    IO.FS.writeFile tmp ("\n".intercalate lines.toList ++ "\n")
+    IO.FS.rename tmp cp
+  catch _ => pure ()
+
+private partial def collectUncachedTcTopo (tcIdx : ToolchainIndex) (byMod : Std.HashMap Name TcModSummary)
+    (visRef : IO.Ref (Std.HashSet Name)) (topoRef : IO.Ref (Array (Name × Array Name))) (m : Name) : IO Unit := do
+  if (← visRef.get).contains m then return
+  visRef.modify (·.insert m)
+  match byMod.get? m with
+  | some ent =>
+      for d in ent.tcImports do collectUncachedTcTopo tcIdx byMod visRef topoRef d
+  | none =>
+      if let some ol := tcIdx.tcPaths.find? m then
+        let (_, allImps) ← readModMetaOnly ol true
+        let deps := allImps.foldl (init := #[]) fun acc (im, _) =>
+          let r := im.getRoot; if r == `Init || r == `Std then acc.push im else acc
+        for d in deps do collectUncachedTcTopo tcIdx byMod visRef topoRef d
+        topoRef.modify (·.push (m, deps))
+
+private def scanSingleTcMod (tcIdx : ToolchainIndex) (st : TcSummaryCache) (m : Name) (deps : Array Name) : IO TcModSummary := do
+  let some ol := tcIdx.tcPaths.find? m | return { tcImports := deps }
+  let art ← oleanArtFor tcIdx.emptyStub ol (withPriv := true) (withIr := true)
+  let imps := #[({ module := m, isExported := true, isMeta := true, importAll := true } : Import)]
+  let mkEnv : IO Environment := do
+    let (_, impSt) ← (importModulesCore imps (globalLevel := .private) (arts := tcIdx.stubAll.insert m art)).run
+    finalizeImport impSt imps {} (trustLevel := 1024) (leakEnv := false) (loadExts := false) (level := .private) (isModule := false)
+  withTempEnv mkEnv fun env => do
+    let isInitLean (n : Name) : Bool :=
+      n.getRoot == `Lean && n != `Lean.ofReduceBool && n != `Lean.trustCompiler
+    let mut locAx : Std.HashMap Name Name := {}
+    let mut locPart : Std.HashSet Name := {}
+    let mut locMut : Std.HashSet Name := {}
+    let mut locUnsafe : Array Name := #[]
+    let mut locCsimps : Array (Name × Name) := #[]
+    let mut locLean : Std.HashSet Name := {}
+    let mut csMap := st.csimps
+    if let some idx := env.header.moduleNames.idxOf? m then
+      let consts := env.header.moduleData[idx]!.constants
+      for sc in Lean.Compiler.CSimp.ext.ext.getModuleEntries env idx do
+        let e := match sc with | .global e | .scoped _ e => e
+        let f := cloneName e.fromDeclName; let t := cloneName e.toDeclName
+        locCsimps := locCsimps.push (f, t)
+        let cur := csMap.getD f #[]; if !cur.contains t then csMap := csMap.insert f (cur.push t)
+      let irEntries := Js.moduleIrEntries env idx
+      let mut irBodies : Std.HashMap Name Lean.IR.FnBody := Std.HashMap.emptyWithCapacity irEntries.size
+      for d in irEntries do
+        if let .fdecl (f := irN) (body := b) .. := d then
+          irBodies := irBodies.insert irN b
+          if Js.isMutableRefConst irN then locMut := locMut.insert (cloneName irN)
+          if isInitLean irN then locLean := locLean.insert (cloneName irN)
+      for ci in consts do
+        if ci.isUnsafe then locUnsafe := locUnsafe.push (cloneName ci.name)
+        if isInitLean ci.name then locLean := locLean.insert (cloneName ci.name)
+        match ci with
+        | .axiomInfo ax =>
+            if !(Js.allowedKernelAxioms.contains ax.name && !ax.isUnsafe) then
+              locAx := locAx.insert (cloneName ci.name) (cloneName ax.name)
+        | _ => pure ()
+        if Js.isDirectBadTcPartialInMod env ci.name then locPart := locPart.insert (cloneName ci.name)
+        if Js.isMutableRefConst ci.name then locMut := locMut.insert (cloneName ci.name)
+      -- Fixpoint 1: bad axioms
+      let mut axCh := true
+      while axCh do
+        axCh := false
+        for ci in consts do
+          if !locAx.contains ci.name && !st.badAxioms.contains ci.name then
+            let findBad (e : Expr) : Option Name :=
+              e.foldConsts none fun c acc => acc.orElse fun _ =>
+                if c == `Lean.ofReduceBool || c == `Lean.trustCompiler then some (cloneName c)
+                else (locAx.get? c).orElse fun _ => st.badAxioms.get? c
+            let hit? := (findBad ci.type).orElse fun _ => match ci with
+              | .defnInfo v | .thmInfo v | .opaqueInfo v => findBad v.value
+              | .inductInfo v => v.ctors.findSome? fun c => (locAx.get? c).orElse fun _ => st.badAxioms.get? c
+              | .ctorInfo v => (locAx.get? v.name).orElse fun _ => st.badAxioms.get? v.name
+              | .recInfo v => v.all.findSome? fun c => (locAx.get? c).orElse fun _ => st.badAxioms.get? c
+              | _ => none
+            if let some ax := hit? then locAx := locAx.insert (cloneName ci.name) ax; axCh := true
+      -- Fixpoint 2 & 3: bad partials and bad mutRefs (kernel value + implementedBy + csimp + IR callees)
+      let mut pmCh := true
+      while pmCh do
+        pmCh := false
+        let isPart (c : Name) := locPart.contains c || st.badPartials.contains c
+        let isMut (c : Name) := locMut.contains c || st.badMutRefs.contains c || Js.isMutableRefConst c
+        let irHits (irN : Name) (pred : Name → Bool) : Bool :=
+          match irBodies.get? irN with
+          | some b => (Js.callees b #[]).any pred
+          | none => false
+        for (f, t) in locCsimps do
+          if !isPart f && isPart t then locPart := locPart.insert f; pmCh := true
+          if !isMut f && isMut t then locMut := locMut.insert f; pmCh := true
+        let constHits (ci : ConstantInfo) (pred : Name → Bool) : Bool :=
+          let c := ci.name
+          (Compiler.getImplementedBy? env c).any pred || (csMap.getD c #[]).any pred ||
+          (match ci with
+            | .defnInfo v | .opaqueInfo v => v.value.foldConsts false fun d a => a || pred d
+            | _ => false) ||
+          (match ci with
+            | .opaqueInfo _ | .axiomInfo _ => irHits c pred || irHits (Name.str c "_redArg") pred
+            | _ => false)
+        for ci in consts do
+          let c := ci.name
+          if !isPart c && constHits ci isPart then locPart := locPart.insert (cloneName c); pmCh := true
+          if !isMut c && constHits ci isMut then locMut := locMut.insert (cloneName c); pmCh := true
+        for d in irEntries do
+          if let .fdecl (f := irN) (body := b) .. := d then
+            let cs := Js.callees b #[]
+            if !isPart irN && cs.any isPart then locPart := locPart.insert (cloneName irN); pmCh := true
+            if !isMut irN && cs.any isMut then locMut := locMut.insert (cloneName irN); pmCh := true
+    return {
+      tcImports := deps,
+      badAxioms := locAx.toList.toArray,
+      badPartials := locPart.toList.toArray,
+      badMutRefs := locMut.toList.toArray,
+      tcUnsafe := locUnsafe,
+      csimps := locCsimps,
+      initLeanConsts := locLean.toList.toArray }
+
+private def ensureTcSummaryForRoots (tcIdx : ToolchainIndex) (tcRoots : Array Name) : IO Js.TcSummaryHints := do
+  let mut st ← getTcSummaryCache
+  let visRef ← IO.mkRef ({} : Std.HashSet Name)
+  let topoRef ← IO.mkRef (#[] : Array (Name × Array Name))
+  for r in tcRoots do collectUncachedTcTopo tcIdx st.byMod visRef topoRef r
+  let toScan ← topoRef.get
+  if !toScan.isEmpty then
+    for (m, deps) in toScan do
+      let ent ← scanSingleTcMod tcIdx st m deps
+      st := insertTcModSummary st m ent
+    tcSummaryCacheRef.set st
+    saveTcSummaryCache st
+  return {
+    scanned := true,
+    badAxioms := st.badAxioms,
+    badPartials := st.badPartials,
+    badMutRefs := st.badMutRefs,
+    tcUnsafe := st.tcUnsafe,
+    initLeanConsts := st.initLeanConsts }
 
 private def initExportedAxiomsExt (env : Environment) : IO Environment := do
   let pExts ← Lean.persistentEnvExtensionsRef.get
@@ -362,12 +643,6 @@ private def initExportedAxiomsExt (env : Environment) : IO Environment := do
         env := extDescr.toEnvExtension.setState (asyncMode := .sync) (log := .unlogged) env { s with state := newState }
     | _ => pure ()
   return env
-
-private def anyRootIsModule (modNames : Array Name) : IO Bool := do
-  for m in modNames do
-    let olean ← Lean.findOLean m
-    if ← (OLeanLevel.private.adjustFileName olean).pathExists then return true
-  return false
 
 private def importWithRootWrapper (arts : NameMap ImportArtifacts)
     (modAllRoots modPubRoots nonModRoots : Array Name) : IO Environment := do
@@ -391,73 +666,122 @@ private def importWithRootWrapper (arts : NameMap ImportArtifacts)
     try IO.FS.removeFile rootPath catch _ => pure ()
     throw e
 
-private def discoverAndImportModules (modNames : Array Name)
-    (artsExp artsPriv stubAll : NameMap ImportArtifacts) (skipQed : Bool) : IO Environment := do
+private structure LoadedEnv where
+  env     : Environment
+  tcHints : Js.TcSummaryHints := {}
+  tcRoots : Array Name := #[]
+
+private def discoverAndImportModules (modNames : Array Name) (tcIdx : ToolchainIndex)
+    (skipQed needJsIr : Bool) : IO LoadedEnv := do
   let wantElab := modNames.any (·.getRoot == `QedElab)
-  let discImps := modNames.map fun m => ({ module := m, isMeta := wantElab } : Import)
-  let (_, stDisc) ← (importModulesCore discImps (globalLevel := .private) (arts := stubAll)).run
-  let envDisc ← finalizeImport stDisc discImps {} (trustLevel := 1024) (leakEnv := false) (loadExts := false)
-  let (mNames, mData) := (envDisc.header.moduleNames, envDisc.header.moduleData)
-  let n := min mNames.size mData.size
+  let mut visited : Std.HashSet Name := {}
+  let mut visitedPriv : Std.HashSet Name := {}
+  let mut stack : Array Name := modNames.map cloneName
   let mut modAllRoots : Array Name := #[]
+  let mut modAllSet : Std.HashSet Name := {}
   let mut modPubRoots : Array Name := #[]
   let mut nonModRoots : Array Name := #[]
-  let mut needTcPriv := false
+  let mut fwOleans : Array (Name × System.FilePath) := #[]
+  let mut stubElabMods : Std.HashSet Name := {}
+  let mut tcPrivMods : Std.HashSet Name := {}
+  let mut tcRootsSet : Std.HashSet Name := {}
+  let mut tcRoots : Array Name := #[]
   let mut needFwPriv := false
-  for i in [:n] do
-    let m := mNames[i]!
-    if !Js.isToolchainModule m && (wantElab || m.getRoot != `QedElab) then
-      let md := mData[i]!
-      if md.isModule then
-        if !skipQed || !Js.isFrameworkModule m then
-          modAllRoots := modAllRoots.push m
-          if !needTcPriv && md.imports.any (fun imp => imp.importAll && Js.isToolchainModule imp.module) then
-            needTcPriv := true
-          if !needFwPriv && md.imports.any (fun imp => imp.importAll && Js.isFrameworkModule imp.module) then
-            needFwPriv := true; needTcPriv := true
-        else if modNames.contains m then
-          modPubRoots := modPubRoots.push m
-      else nonModRoots := nonModRoots.push m
-  let mut arts := if needTcPriv then artsPriv else artsExp
-  if !wantElab then
-    if let some stubArt := stubAll.find? `Lean then
-      arts := arts.insert `QedElab stubArt
-  if skipQed && !needFwPriv then
-    for i in [:n] do
-      let m := mNames[i]!
-      if Js.isFrameworkModule m && m.getRoot != `QedElab && mData[i]!.isModule then
+  let mut pass := 0
+  while pass < 2 do
+    let forceFwPriv := pass == 1
+    while !stack.isEmpty do
+      let m := stack.back!; stack := stack.pop
+      let isFw := Js.isFrameworkModule m
+      let wantPriv := !skipQed || !isFw || forceFwPriv
+      let already := if wantPriv then visitedPriv.contains m else visited.contains m
+      if !already && !Js.isToolchainModule m && (wantElab || m.getRoot != `QedElab) then
+        visited := visited.insert m
+        if wantPriv then visitedPriv := visitedPriv.insert m
         let ol ← Lean.findOLean m
-        arts := arts.insert m (← exportedOleanArt ol false)
-  importWithRootWrapper arts modAllRoots modPubRoots nonModRoots
+        let (isMod, imps) ← readModMetaOnly ol wantPriv
+        for (im, impAll) in imps do
+          let r := im.getRoot
+          if r == `Init || r == `Std then
+            if !tcRootsSet.contains im then tcRootsSet := tcRootsSet.insert im; tcRoots := tcRoots.push im
+            if impAll && wantPriv then tcPrivMods := tcPrivMods.insert im
+          else if Js.isToolchainModule im then pure ()
+          else if !wantElab && r == `QedElab then stubElabMods := stubElabMods.insert im
+          else
+            if impAll && !isFw && Js.isFrameworkModule im then needFwPriv := true
+            let nextAlready := if forceFwPriv then visitedPriv.contains im else visited.contains im
+            if !nextAlready then stack := stack.push im
+        if isMod then
+          if wantPriv then
+            if !modAllSet.contains m then modAllSet := modAllSet.insert m; modAllRoots := modAllRoots.push m
+          else
+            fwOleans := fwOleans.push (m, ol)
+            if modNames.contains m then modPubRoots := modPubRoots.push m
+        else
+          if !nonModRoots.contains m then nonModRoots := nonModRoots.push m
+    if pass == 0 && skipQed && needFwPriv then
+      modPubRoots := #[]
+      for (fm, _) in fwOleans do stack := stack.push fm
+      pass := 1
+    else
+      pass := 2
+  let mut loadedTcSet : Std.HashSet Name := ({} : Std.HashSet Name).insert `Init.Prelude
+  if needJsIr then
+    for tm in initJsRuntimeMods do loadedTcSet := loadedTcSet.insert tm
+  let mut privWork : Array Name := #[]
+  let mut loadedTcPriv : Std.HashSet Name := {}
+  for tm in tcPrivMods.toList do
+    if loadedTcSet.contains tm && !loadedTcPriv.contains tm then
+      loadedTcPriv := loadedTcPriv.insert tm; privWork := privWork.push tm
+  while !privWork.isEmpty do
+    let tm := privWork.back!; privWork := privWork.pop
+    if let some ol := tcIdx.tcPaths.find? tm then
+      let (_, imps) ← readModMetaOnly ol true
+      for (im, impAll) in imps do
+        if impAll && loadedTcSet.contains im && !loadedTcPriv.contains im then
+          loadedTcPriv := loadedTcPriv.insert im; privWork := privWork.push im
+  let mut arts := tcIdx.stubAll
+  let loadTcMod (arts : NameMap ImportArtifacts) (tm : Name) (withPriv withIr : Bool) : IO (NameMap ImportArtifacts) := do
+    match tcIdx.tcPaths.find? tm with
+    | some ol => return arts.insert tm (← oleanArtFor tcIdx.emptyStub ol withPriv withIr)
+    | none => return arts
+  arts ← loadTcMod arts `Init.Prelude (loadedTcPriv.contains `Init.Prelude) needJsIr
+  if needJsIr then
+    for tm in initJsRuntimeMods do
+      if tcIdx.tcPaths.contains tm then
+        arts ← loadTcMod arts tm (loadedTcPriv.contains tm) true
+        if loadedTcPriv.contains tm then
+          if !modAllSet.contains tm then modAllSet := modAllSet.insert tm; modAllRoots := modAllRoots.push tm
+        else if !modPubRoots.contains tm then
+          modPubRoots := modPubRoots.push tm
+  if !wantElab then
+    arts := arts.insert `QedElab tcIdx.stubArt
+    for em in stubElabMods.toList do arts := arts.insert em tcIdx.stubArt
+  if skipQed && !needFwPriv then
+    for (fm, ol) in fwOleans do
+      arts := arts.insert fm (← oleanArtFor tcIdx.emptyStub ol (withPriv := false) (withIr := needJsIr))
+  let env ← importWithRootWrapper arts modAllRoots modPubRoots nonModRoots
+  let env ← initExportedAxiomsExt env
+  let tcHints ← ensureTcSummaryForRoots tcIdx tcRoots
+  return { env, tcHints, tcRoots }
 
-private def hasUnupgradedNonTcModule (env : Environment) : Bool :=
-  let (mNames, mData) := (env.header.moduleNames, env.header.moduleData)
-  (min mNames.size mData.size).any fun i _ =>
-    let m := mNames[i]!
-    m != `__qed_root && !Js.isToolchainModule m && mData[i]!.isModule
-
-private def importRaw (mods : List String) (skipQed : Bool := false) : IO Environment := do
+private def importRaw (mods : List String) (skipQed : Bool := false) (needJsIr : Bool := false) : IO LoadedEnv := do
   let modNames := (mods.map String.toName).toArray
   if modNames.any fun m => let r := m.getRoot; r == `Lean || r == `Lake then
-    return ← importModules (modNames.map fun m => ({ module := m } : Import)) {} (trustLevel := 1024) (leakEnv := true) (loadExts := false)
-  let (artsExp, artsPriv, stubAll) ← getToolchainArts
-  let wantElab := modNames.any (·.getRoot == `QedElab)
-  let env ← if ← anyRootIsModule modNames then
-      discoverAndImportModules modNames artsExp artsPriv stubAll skipQed
-    else
-      let fastArts := if !wantElab then (stubAll.find? `Lean).elim artsExp (artsExp.insert `QedElab ·) else artsExp
-      let fastEnv ← importWithRootWrapper fastArts #[] #[] modNames
-      if hasUnupgradedNonTcModule fastEnv then discoverAndImportModules modNames artsExp artsPriv stubAll skipQed else pure fastEnv
-  initExportedAxiomsExt env
+    let env ← importModules (modNames.map fun m => ({ module := m } : Import)) {} (trustLevel := 1024) (leakEnv := true) (loadExts := false)
+    return { env }
+  let tcIdx ← getToolchainIndex
+  discoverAndImportModules modNames tcIdx skipQed needJsIr
 
-private def loadEnvWithCache (mods : List String) (skipQed : Bool := false) : IO (Environment × VerifyCacheCtx) := do
-  let env ← importRaw mods skipQed
-  let stamps ← verifyModuleProvenance env
-  let ctx ← loadVerifyCacheCtx env stamps
-  return (env, ctx)
+private def loadEnvWithCache (mods : List String) (skipQed : Bool := false) (needJsIr : Bool := false) : IO (LoadedEnv × VerifyCacheCtx) := do
+  let loaded ← importRaw mods skipQed needJsIr
+  let stamps ← verifyModuleProvenance loaded.env
+  let ctx ← loadVerifyCacheCtx loaded.env stamps
+  let ctx := { ctx with hints := { ctx.hints with tcSummary := loaded.tcHints } }
+  return (loaded, ctx)
 
-private def loadEnv (mods : List String) (skipQed : Bool := false) : IO Environment := do
-  let env ← importRaw mods skipQed; discard <| verifyModuleProvenance env; return env
+private def loadEnv (mods : List String) (skipQed : Bool := false) (needJsIr : Bool := false) : IO LoadedEnv := do
+  let loaded ← importRaw mods skipQed needJsIr; discard <| verifyModuleProvenance loaded.env; return loaded
 
 private structure JsCliFlags where
   min : Bool := false
@@ -535,189 +859,143 @@ private def candidateLeanModsForDecl (sysLib : System.FilePath) (declStr : Strin
         go (k + 1)
   go segs.size
 
-private structure PrivTcCache where
-  loaded  : Bool := false
-  checked : Std.HashSet Name := {}
-  partials : Std.HashSet Name := {}
-  byMod   : Std.HashMap Name (Array Name) := {}
-  deriving Inhabited
-
-initialize privTcCacheRef : IO.Ref PrivTcCache ← IO.mkRef {}
-
-private def resolvePrivTcCachePath : IO (Option System.FilePath) := do
-  if (← IO.getEnv "QED_NO_VERIFY_CACHE") == some "1" then return none
-  let lb : System.FilePath := ".lake" / "build"
-  if ← lb.pathExists then return some (lb / s!"qed_tc_partials_{Lean.githash}.v1")
-  let qd : System.FilePath := ".qed"
-  if ← qd.pathExists then return some (qd / s!"qed_tc_partials_{Lean.githash}.v1")
-  return none
-
-private def getPrivTcCache : IO PrivTcCache := do
-  let cur ← privTcCacheRef.get
-  if cur.loaded then return cur
-  let mut st : PrivTcCache := { loaded := true }
-  if let some cp ← resolvePrivTcCachePath then
-    try
-      if ← cp.pathExists then
-        for ln in (← IO.FS.readFile cp).splitOn "\n" do
-          match ln.splitOn "\t" with
-          | [modStr, rest] =>
-              if !modStr.isEmpty then
-                let m := modStr.toName
-                let ps := if rest.isEmpty then #[] else (((rest.splitOn ",").filter (!·.isEmpty)).map String.toName).toArray
-                let pSet := ps.foldl (init := st.partials) fun s n => s.insert n
-                st := { st with checked := st.checked.insert m, byMod := st.byMod.insert m ps, partials := pSet }
-          | _ => pure ()
-    catch _ => pure ()
-  privTcCacheRef.set st
-  return st
-
-private def savePrivTcCache (st : PrivTcCache) : IO Unit := do
-  let some cp ← resolvePrivTcCachePath | return
-  try
-    let mut lines : Array String := Array.mkEmpty st.byMod.size
-    for (m, ps) in st.byMod.toList do
-      lines := lines.push s!"{m}\t{",".intercalate (ps.toList.map Name.toString)}"
-    let tmp : System.FilePath := cp.toString ++ s!".{← IO.monoNanosNow}.tmp"
-    IO.FS.writeFile tmp ("\n".intercalate lines.toList ++ "\n")
-    IO.FS.rename tmp cp
-  catch _ => pure ()
-
-private def inspectToolchainPrivatePartials (pm : Name) : IO (Array Name) := do
-  let (_, _, stubAll) ← getToolchainArts
-  let olean ← Lean.findOLean pm
-  let sFile := OLeanLevel.server.adjustFileName olean
-  let pFile := OLeanLevel.private.adjustFileName olean
-  let hasPriv ← if ← sFile.pathExists then pFile.pathExists else pure false
-  if !hasPriv then return #[]
-  let privArt := ImportArtifacts.ofArrays #[#[olean, sFile, pFile], #[]]
-  let imps := #[({ module := pm, importAll := true } : Import)]
-  let (_, st) ← (importModulesCore imps (globalLevel := .private) (arts := stubAll.insert pm privArt)).run
-  let envPriv ← finalizeImport st imps {} (trustLevel := 1024) (leakEnv := false) (loadExts := false)
-  let some idx := envPriv.header.moduleNames.idxOf? pm | return #[]
-  let mut out : Array Name := #[]
-  for ci in envPriv.header.moduleData[idx]!.constants do
-    if Js.isPrivateTcPartialInMod envPriv ci.name then out := out.push ci.name
-  return out
-
-private def ensurePrivTcModInspected (pm : Name) : IO PrivTcCache := do
-  let st ← getPrivTcCache
-  if st.checked.contains pm then return st
-  let ps ← inspectToolchainPrivatePartials pm
-  let st' : PrivTcCache := {
-    loaded := true, checked := st.checked.insert pm, byMod := st.byMod.insert pm ps,
-    partials := ps.foldl (init := st.partials) fun s n => s.insert n }
-  privTcCacheRef.set st'
-  savePrivTcCache st'
-  return st'
-
-private def withPrivTcHints (base : Js.VerifyHints) : IO Js.VerifyHints := do
-  let st ← getPrivTcCache
-  return { base with checkedPrivTcMods := st.checked, privTcPartials := st.partials }
-
-private def extractNeedTcPriv? (err : String) : Option Name :=
-  if err.startsWith Js.needTcPrivPrefix then
-    let m := (err.drop Js.needTcPrivPrefix.length).toString.trimAscii.toString
-    if m.isEmpty then none else some m.toName
-  else none
-
-private def loadLeanModIrIntoEnv (env : Environment) (leanMod : Name) (olean : System.FilePath)
-    (stubAll : NameMap ImportArtifacts) : IO Environment := do
-  let art ← exportedOleanArt olean
+private def loadTcModIrIntoEnv (tcIdx : ToolchainIndex) (env : Environment) (tcMod : Name) (olean : System.FilePath) : IO Environment := do
+  let art ← oleanArtFor tcIdx.emptyStub olean (withPriv := false) (withIr := true)
   if art.irParts.isEmpty then return env
-  let envOne ← importExportedCore #[{ module := leanMod, isExported := true, isMeta := true, importAll := false }] (stubAll.insert leanMod art)
-  let some idx := envOne.header.moduleNames.idxOf? leanMod | return env
+  let envOne ← importExportedCore #[{ module := tcMod, isExported := true, isMeta := true, importAll := false }] (tcIdx.stubAll.insert tcMod art)
+  let some idx := envOne.header.moduleNames.idxOf? tcMod | return env
   return (Js.moduleIrEntries envOne idx).foldl (init := env) Lean.IR.declMapExt.addEntry
 
+private def findTcModWithIrDecl (tcIdx : ToolchainIndex) (tcRoots : Array Name)
+    (loadedIr : Std.HashSet Name) (targetName : Name) : IO (Option (Name × System.FilePath)) := do
+  let st ← getTcSummaryCache
+  let mut vis : Std.HashSet Name := {}
+  let mut stack := tcRoots
+  while !stack.isEmpty do
+    let m := stack.back!; stack := stack.pop
+    if !vis.contains m then
+      vis := vis.insert m
+      if let some ent := st.byMod.get? m then
+        for d in ent.tcImports do
+          if !vis.contains d then stack := stack.push d
+      if !loadedIr.contains m then
+        if let some ol := tcIdx.tcPaths.find? m then
+          let irSig := ol.withExtension "ir.sig"; let ir := ol.withExtension "ir"
+          let hasIr ← if ← irSig.pathExists then ir.pathExists else pure false
+          if hasIr then
+            let art := ImportArtifacts.ofArrays #[#[ol], #[irSig, ir]]
+            let imps := #[({ module := m, isExported := true, isMeta := true, importAll := false } : Import)]
+            let mkOne : IO Environment := do
+              let (_, ist) ← (importModulesCore imps (globalLevel := .exported) (arts := tcIdx.stubAll.insert m art) (isExported := false)).run
+              finalizeImport ist imps {} (trustLevel := 1024) (leakEnv := false) (loadExts := false) (level := .exported) (isModule := false)
+            let found ← withTempEnv mkOne fun envOne => pure (Lean.IR.findEnvDecl envOne targetName).isSome
+            if found then return some (m, ol)
+  return none
+
 private def runWithVerifyFallback {α : Type} (env : Environment) (baseHints : Js.VerifyHints)
-    (f : Environment → Js.VerifyHints → Except String α) : IO (Environment × Except String α) := do
-  let hints0 ← withPrivTcHints baseHints
-  match f env hints0 with
+    (f : Environment → Js.VerifyHints → Except String α) (tcRoots : Array Name := #[]) : IO (Environment × Except String α) := do
+  match f env baseHints with
   | .ok v => return (env, .ok v)
   | .error firstErr =>
-      if (extractNeedTcPriv? firstErr).isNone && (extractMissingIrDecl? firstErr).isNone then
+      if (extractMissingIrDecl? firstErr).isNone then
         return (env, .error firstErr)
       let sysLib := (← Lean.findSysroot) / "lib" / "lean"
-      let (_, _, stubAll) ← getToolchainArts
+      let tcIdx ← getToolchainIndex
       let rec go : Nat → Environment → Std.HashSet Name → String → IO (Environment × Except String α)
         | 0, curEnv, _, err => return (curEnv, .error err)
         | fuel + 1, curEnv, loadedIr, err => do
-            if let some pm := extractNeedTcPriv? err then
-              let st ← ensurePrivTcModInspected pm
-              let h := { baseHints with checkedPrivTcMods := st.checked, privTcPartials := st.partials }
-              match f curEnv h with
-              | .ok v => return (curEnv, .ok v)
-              | .error err' => go fuel curEnv loadedIr err'
-            else
-              let some declStr := extractMissingIrDecl? err | return (curEnv, .error err)
-              let targetName := declStr.toName
-              let cands ← candidateLeanModsForDecl sysLib declStr
-              let mut nextEnv := curEnv
-              let mut nextLoaded := loadedIr
-              let mut addedAny := false
-              for (m, ol) in cands do
-                if !nextLoaded.contains m then
-                  nextLoaded := nextLoaded.insert m
-                  nextEnv ← loadLeanModIrIntoEnv nextEnv m ol stubAll
-                  addedAny := true
-                  if (Lean.IR.findEnvDecl nextEnv targetName).isSome then break
-              if !addedAny then return (nextEnv, .error err)
-              let h ← withPrivTcHints baseHints
-              match f nextEnv h with
-              | .ok v => return (nextEnv, .ok v)
-              | .error err' => go fuel nextEnv nextLoaded err'
+            let some declStr := extractMissingIrDecl? err | return (curEnv, .error err)
+            let targetName := declStr.toName
+            let cands ← candidateLeanModsForDecl sysLib declStr
+            let mut nextEnv := curEnv
+            let mut nextLoaded := loadedIr
+            let mut addedAny := false
+            for (m, ol) in cands do
+              if !nextLoaded.contains m then
+                nextLoaded := nextLoaded.insert m
+                nextEnv ← loadTcModIrIntoEnv tcIdx nextEnv m ol
+                addedAny := true
+                if (Lean.IR.findEnvDecl nextEnv targetName).isSome then break
+            if (Lean.IR.findEnvDecl nextEnv targetName).isNone && !tcRoots.isEmpty then
+              if let some (m, ol) ← findTcModWithIrDecl tcIdx tcRoots nextLoaded targetName then
+                nextLoaded := nextLoaded.insert m
+                nextEnv ← loadTcModIrIntoEnv tcIdx nextEnv m ol
+                addedAny := true
+            if !addedAny then return (nextEnv, .error err)
+            match f nextEnv baseHints with
+            | .ok v => return (nextEnv, .ok v)
+            | .error err' => go fuel nextEnv nextLoaded err'
       go 64 env {} firstErr
 
 private def buildJsBundle (env : Environment) (avail? : Option (Std.HashSet String))
     (outPath : String) (entryArgs : List String) (min sourceMap : Bool)
-    (runApp? : Option Name := none) (envVerifiedAll : Bool := false) (hints : Js.VerifyHints := {}) : IO (String × String × String) := do
+    (runApp? : Option Name := none) (envVerifiedAll : Bool := false) (hints : Js.VerifyHints := {})
+    (tcRoots : Array Name := #[]) : IO (String × String × String) := do
   let entries := entryArgs.map parseEntry
   if entries.isEmpty && runApp?.isNone then fail "no entry decls given (after `--`)"
   let p : System.FilePath := outPath; let fileName := p.fileName.getD "app.mjs"; let mapName := fileName ++ ".map"
-  let (_, res) ← runWithVerifyFallback env hints fun e h =>
+  let (_, res) ← runWithVerifyFallback env hints (fun e h =>
     Js.emitProgramWithSourceMap e entries min
-      (if sourceMap then fileName else "") (if sourceMap then some mapName else none) runApp? envVerifiedAll h
+      (if sourceMap then fileName else "") (if sourceMap then some mapName else none) runApp? envVerifiedAll h) tcRoots
   let (js, smJson, externs) ← orThrow res
   if let some avail := avail? then orThrow (Js.checkRtExterns avail externs)
   return (js, smJson, mapName)
 
-private def tryImportWithCache (mods : List String) (skipQed : Bool := false) : IO (Option (Environment × VerifyCacheCtx)) := (some <$> loadEnvWithCache mods skipQed) <|> pure none
-private def tryImportRaw (mods : List String) (skipQed : Bool := false) : IO (Option Environment) := (some <$> importRaw mods skipQed) <|> pure none
+private def tryImportWithCache (mods : List String) (skipQed : Bool := false) (needJsIr : Bool := false) :
+    IO (Option (LoadedEnv × VerifyCacheCtx)) := (some <$> loadEnvWithCache mods skipQed needJsIr) <|> pure none
+private def tryImportRaw (mods : List String) (skipQed : Bool := false) (needJsIr : Bool := false) :
+    IO (Option LoadedEnv) := (some <$> importRaw mods skipQed needJsIr) <|> pure none
 
-private def verifyLoadedEnv (env : Environment) (ctx : VerifyCacheCtx) (skipFw : Bool) : IO Nat := do
-  let (_, res) ← runWithVerifyFallback env ctx.hints fun e h => Js.verifyProjectEnv e skipFw h
+private def verifyLoadedEnv (loaded : LoadedEnv) (ctx : VerifyCacheCtx) (skipFw : Bool) : IO Nat := do
+  let (_, res) ← runWithVerifyFallback loaded.env ctx.hints (fun e h => Js.verifyProjectEnv e skipFw h) loaded.tcRoots
   let cnt ← orThrow res
-  saveVerifyCacheCtx env ctx (!skipFw)
+  saveVerifyCacheCtx loaded.env ctx (!skipFw)
   return cnt
 
 private partial def verifyModBatch (mods : List String) (skipFw : Bool) : IO Nat := do
   match mods with
   | [] => pure 0
-  | [m] => let (env, ctx) ← loadEnvWithCache [m] skipFw; verifyLoadedEnv env ctx skipFw
-  | _ => if let some (env, ctx) ← tryImportWithCache mods skipFw then verifyLoadedEnv env ctx skipFw
+  | [m] => let (loaded, ctx) ← loadEnvWithCache [m] skipFw; verifyLoadedEnv loaded ctx skipFw
+  | _ => if let some (loaded, ctx) ← tryImportWithCache mods skipFw then verifyLoadedEnv loaded ctx skipFw
          else let mid := mods.length / 2; pure ((← verifyModBatch (mods.take mid) skipFw) + (← verifyModBatch (mods.drop mid) skipFw))
 
-private unsafe def evalCssForAppUnsafe (env : Environment) (appName : Name) : IO (String × List String) := do
-  let m : MetaM (String × List String) := do
-    let appExpr := Lean.mkConst appName
-    let cssStr ← Meta.evalExpr String (Lean.mkConst ``String) (← Meta.mkAppM `Qed.renderStyleSheet #[← Meta.mkProjection appExpr `styles])
-    let sheets ← try
-        Meta.evalExpr (List String) (Lean.mkApp (Lean.mkConst ``List [Level.zero]) (Lean.mkConst ``String))
-          (← Meta.mkProjection appExpr `stylesheets)
-      catch _ => pure []
-    return (cssStr, sheets)
-  return (← m.toIO { fileName := "<qedjs>", fileMap := default } { env }).1
+private def isQedAppTypeExpr (env : Environment) (e : Expr) : Nat → Bool
+  | 0 => false
+  | f + 1 =>
+      let e := e.consumeMData
+      let fn := e.getAppFn.consumeMData
+      if fn.isConstOf ``Qed.App && e.getAppNumArgs == 2 then true
+      else match fn with
+        | .const c _ => match env.find? c with
+            | some (.defnInfo dv) => isQedAppTypeExpr env (dv.value.beta e.getAppArgs) f
+            | _ => false
+        | _ => false
+
+private unsafe def evalConstFallbackUnsafe (α : Type) (env : Environment) (constName : Name) (mods : List String) : IO α := do
+  match env.evalConst α {} constName with
+  | .ok v => return v
+  | .error firstErr =>
+      if mods.isEmpty then fail firstErr
+      let imps := (mods.map fun m => ({ module := m.toName } : Import)).toArray
+      let envFull ← importModules imps {} (trustLevel := 1024) (leakEnv := true) (loadExts := false)
+      match envFull.evalConst α {} constName with
+      | .ok v => return v
+      | .error e => fail e
+
+private unsafe def evalCssForAppUnsafe (env : Environment) (appName : Name) (mods : List String) : IO (Option (String × List String)) := do
+  let some ci := env.find? appName | return none
+  if !isQedAppTypeExpr env ci.type 16 then return none
+  let app ← evalConstFallbackUnsafe (Qed.App PUnit PUnit) env appName mods
+  return some (Qed.renderStyleSheet app.styles, app.stylesheets)
 
 @[implemented_by evalCssForAppUnsafe]
-private opaque evalCssForApp (env : Environment) (appName : Name) : IO (String × List String)
+private opaque evalCssForApp (env : Environment) (appName : Name) (mods : List String) : IO (Option (String × List String))
 
-private unsafe def evalDbConfigUnsafe (env : Environment) (cfgConst : Name) : IO Qed.Server.Db.DbConfig := do
-  let m : MetaM Qed.Server.Db.DbConfig :=
-    Meta.evalExpr Qed.Server.Db.DbConfig (Lean.mkConst ``Qed.Server.Db.DbConfig) (Lean.mkConst cfgConst)
-  return (← m.toIO { fileName := "<qedjs>", fileMap := default } { env }).1
+private unsafe def evalDbConfigUnsafe (env : Environment) (cfgConst : Name) (mods : List String) : IO Qed.Server.Db.DbConfig :=
+  evalConstFallbackUnsafe Qed.Server.Db.DbConfig env cfgConst mods
 
 @[implemented_by evalDbConfigUnsafe]
-private opaque evalDbConfig (env : Environment) (cfgConst : Name) : IO Qed.Server.Db.DbConfig
+private opaque evalDbConfig (env : Environment) (cfgConst : Name) (mods : List String) : IO Qed.Server.Db.DbConfig
 
 private def writeCssOutput (outPath cssStr : String) (sheets : List String) : IO Unit := do
   let p : System.FilePath := outPath
@@ -822,15 +1100,16 @@ private def buildDeployManifest (env : Environment) (rootMod : String) (deployNa
 private def prepareDeployManifest (rootMod : String) (rest : List String) (initSkipQed : Bool := false) :
     IO (Nat × Qed.Deploy.DeployManifest × Option Qed.Cloud.DeploySpec × Option String) := do
   let (flags, mods) ← orThrow (parseJsFlags rest { skipQed := initSkipQed })
-  let (env, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods) flags.skipQed
-  let verifiedDecls ← verifyLoadedEnv env ctx (skipFw := flags.skipQed)
-  let (manifest, deploy?) ← buildDeployManifest env rootMod flags.deployName? flags.assetsDir?
+  let (loaded, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods) flags.skipQed
+  let verifiedDecls ← verifyLoadedEnv loaded ctx (skipFw := flags.skipQed)
+  let (manifest, deploy?) ← buildDeployManifest loaded.env rootMod flags.deployName? flags.assetsDir?
   return (verifiedDecls, manifest, deploy?, flags.deployOut?.map (·.1))
 
 private def extractDbSchemaBaseline (rootMod : String) (rest : List String) (initSkipQed : Bool := false) : IO Qed.Server.Db.Migrate.SchemaBaseline := do
   let (flags, mods) ← orThrow (parseJsFlags rest { skipQed := initSkipQed })
-  let (env, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods) (flags.skipQed || flags.skipVerify)
-  if !flags.skipVerify then discard <| verifyLoadedEnv env ctx (skipFw := flags.skipQed)
+  let (loaded, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods) (flags.skipQed || flags.skipVerify)
+  if !flags.skipVerify then discard <| verifyLoadedEnv loaded ctx (skipFw := flags.skipQed)
+  let env := loaded.env
   let srvReg := readNameMapExt Qed.serverRegistry (·.serverName) env
   let dbReg := readNameMapExt Qed.Server.databaseRegistry (·.dbName) env
   let isUserConst (c : Name) : Bool := (env.getModuleIdxFor? c).elim true fun idx =>
@@ -857,11 +1136,11 @@ private def extractDbSchemaBaseline (rootMod : String) (rest : List String) (ini
     let encCols := di.tables.toList.filterMap fun t =>
       let ems := t.columns.toList.filterMap fun c => c.encKey?.map fun ek => { colName := c.name, keyEnv := ek.keyEnv, fallback? := ek.fallback?, prevKeys := ek.prevKeys : Qed.Server.Db.Migrate.EncColMeta }
       if ems.isEmpty then none else some (t.tableName, ems)
-    return Qed.Server.Db.Migrate.DbSchemaSnap.ofDbConfig (← evalDbConfig env di.configConst) encCols (authPrimary.contains di.configConst)
+    return Qed.Server.Db.Migrate.DbSchemaSnap.ofDbConfig (← evalDbConfig env di.configConst (if mods.isEmpty then [rootMod] else mods)) encCols (authPrimary.contains di.configConst)
   return Qed.Server.Db.Migrate.SchemaBaseline.mkChecked rootMod snaps
 
 private def verifyModsAuto (mods : List String) (skipFw : Bool) : IO Nat := do
-  if let some (env, ctx) ← tryImportWithCache mods skipFw then verifyLoadedEnv env ctx skipFw
+  if let some (loaded, ctx) ← tryImportWithCache mods skipFw then verifyLoadedEnv loaded ctx skipFw
   else let (fw, usr) := mods.partition (Js.isFrameworkModule ·.toName); pure ((← verifyModBatch fw skipFw) + (← verifyModBatch usr skipFw))
 
 private def writeOrPrint (outPath rendered summary : String) : IO Unit := do
@@ -897,15 +1176,17 @@ def main (args : List String) : IO Unit := do
   | "--check-externs" :: rtPath :: rest =>
     let (mods, entryArgs) := splitDashes rest
     if mods.isEmpty || entryArgs.isEmpty then fail "usage: qedjs --check-externs <rt.mjs> <module>… -- <decl>[:<export>]…"
-    let (env, ctx) ← loadEnvWithCache mods
-    let (_, res) ← runWithVerifyFallback env ctx.hints fun e h => Js.collectProgramExterns e (entryArgs.map (parseEntry · |>.1)) false h
+    let (loaded, ctx) ← loadEnvWithCache mods false (needJsIr := true)
+    let (_, res) ← runWithVerifyFallback loaded.env ctx.hints (fun e h => Js.collectProgramExterns e (entryArgs.map (parseEntry · |>.1)) false h) loaded.tcRoots
     let (_, externs) ← orThrow res
     orThrow (Js.checkRtExterns (Js.rtExports (← IO.FS.readFile rtPath)) externs)
   | "--check-leak-each" :: rest =>
     let (mod, decls) ← parseModDecls "usage: qedjs --check-leak-each <module> <decl1> [<decl2> ...]" rest
-    let mut env ← loadEnv [mod] preSkip; let mut failed := 0
+    let loaded ← loadEnv [mod] preSkip (needJsIr := true)
+    let mut env := loaded.env; let mut failed := 0
+    let baseHints : Js.VerifyHints := { tcSummary := loaded.tcHints }
     for decl in decls do
-      let (env', res) ← runWithVerifyFallback env {} fun e h => Js.collectProgramExterns e [(parseEntry decl).1] false h
+      let (env', res) ← runWithVerifyFallback env baseHints (fun e h => Js.collectProgramExterns e [(parseEntry decl).1] false h) loaded.tcRoots
       env := env'
       match res with
       | .error err =>
@@ -916,12 +1197,10 @@ def main (args : List String) : IO Unit := do
     if failed > 0 then fail s!"leak gate check failed for {failed}/{decls.length} declaration(s) in `{mod}`"
   | "--verify-decl-each" :: rest =>
     let (mod, decls) ← parseModDecls "usage: qedjs --verify-decl-each <module> [--] <decl1> [<decl2> ...]" rest
-    let env ← loadEnv [mod] preSkip
-    let (_, res) ← runWithVerifyFallback env {} fun e h => do
-      let items ← Js.verifyDeclsInModule e mod.toName (decls.map String.toName) h
-      if let some needErr := items.findSome? fun | (_, .error err) => if err.startsWith Js.needTcPrivPrefix then some err else none | _ => none then
-        throw needErr
-      return items
+    let loaded ← loadEnv [mod] preSkip
+    let baseHints : Js.VerifyHints := { tcSummary := loaded.tcHints }
+    let (_, res) ← runWithVerifyFallback loaded.env baseHints (fun e h =>
+      Js.verifyDeclsInModule e mod.toName (decls.map String.toName) h) loaded.tcRoots
     for (decl, res) in ← orThrow res do
       match res with | .error err => IO.println s!"REJECT\t{decl}\t{err.replace "\n" " "}" | .ok () => IO.println s!"ALLOW\t{decl}\tok"
   | _ =>
@@ -931,14 +1210,17 @@ def main (args : List String) : IO Unit := do
       let extraMods := flags.verifyMods.filter (!mods.contains ·)
       let doVerify := flags.css?.isSome || flags.deployOut?.isSome || !flags.verifyMods.isEmpty
       let skipQedImp := flags.skipQed || (!doVerify && flags.skipVerify)
-      let (env, extraInEnv) ← if extraMods.isEmpty then pure (← importRaw mods skipQedImp, true)
-        else if let some combined ← tryImportRaw (mods ++ extraMods) skipQedImp then pure (combined, true) else pure (← importRaw mods skipQedImp, false)
+      let (loaded, extraInEnv) ← if extraMods.isEmpty then pure (← importRaw mods skipQedImp (needJsIr := true), true)
+        else if let some combined ← tryImportRaw (mods ++ extraMods) skipQedImp (needJsIr := true) then pure (combined, true)
+        else pure (← importRaw mods skipQedImp (needJsIr := true), false)
+      let env := loaded.env
       let stamps ← verifyModuleProvenance env
       let avail? ← flags.rt?.mapM fun rtPath => Js.rtExports <$> IO.FS.readFile rtPath
       let runApp? := flags.runApp?.map (parseEntry · |>.1)
       let cacheCtx ← loadVerifyCacheCtx env stamps
+      let cacheCtx := { cacheCtx with hints := { cacheCtx.hints with tcSummary := loaded.tcHints } }
       if doVerify then
-        let (_, vRes) ← runWithVerifyFallback env cacheCtx.hints fun e h => Js.verifyProjectEnv e (skipFramework := flags.skipQed) h
+        let (_, vRes) ← runWithVerifyFallback env cacheCtx.hints (fun e h => Js.verifyProjectEnv e (skipFramework := flags.skipQed) h) loaded.tcRoots
         discard <| orThrow vRes
         if !extraInEnv then discard <| verifyModsAuto extraMods flags.skipQed
       let preDeploy? ← if flags.assetsDir?.isNone then
@@ -946,9 +1228,9 @@ def main (args : List String) : IO Unit := do
           | some (_, rootMod) => some <$> (·.1) <$> buildDeployManifest env rootMod flags.deployName? none
           | none => pure none
         else pure none
-      let (js, smJson, mapName) ← buildJsBundle env avail? out rest flags.min flags.sourceMap runApp? (envVerifiedAll := doVerify && !flags.skipQed) { cacheCtx.hints with skipFramework := skipQedImp }
+      let (js, smJson, mapName) ← buildJsBundle env avail? out rest flags.min flags.sourceMap runApp? (envVerifiedAll := doVerify && !flags.skipQed) { cacheCtx.hints with skipFramework := skipQedImp } loaded.tcRoots
       let cssRes? ← match flags.css? with
-        | some (_, appDecl) => try pure (some (← evalCssForApp env (parseEntry appDecl).1)) catch _ => pure none
+        | some (_, appDecl) => evalCssForApp env (parseEntry appDecl).1 mods
         | none => pure none
       if let (some (deployOut, _), some m) := (flags.deployOut?, preDeploy?) then writeFileMkdir deployOut (m.render ++ "\n")
       writeFileMkdir out js

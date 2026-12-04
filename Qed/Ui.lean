@@ -1,6 +1,6 @@
 module
 prelude
-public import Qed
+public import Qed.Client
 
 @[expose] public section
 

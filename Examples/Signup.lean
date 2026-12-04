@@ -1,6 +1,6 @@
 module
 prelude
-public import Qed
+public import Qed.Client
 public import Qed.Ui
 open Qed
 

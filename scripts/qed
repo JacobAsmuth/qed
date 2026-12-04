@@ -10,6 +10,8 @@ set -euo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)"
 
 export PATH="${HOME}/.elan/bin:${PATH}"
+export MIMALLOC_PURGE_DELAY="${MIMALLOC_PURGE_DELAY:-0}"
+export MIMALLOC_ARENA_EAGER_COMMIT="${MIMALLOC_ARENA_EAGER_COMMIT:-0}"
 # In-repo development: the framework is the current directory, and the demo's
 # web entry is Examples.Counter (installed apps default to `Web`). Both are
 # overridable, e.g. `QED_WEB_ROOT=Examples.Chat ./scripts/qed build --dev`.

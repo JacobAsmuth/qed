@@ -145,8 +145,11 @@ private partial def hasCustomTokSpecial (cs : Array Char) (n k : Nat) (hasSp : B
       hasCustomTokSpecial cs n (k + 1) sp
 private partial def trimEndHashes (cs : Array Char) (m : Nat) : Nat := if m > 0 && cs[m - 1]! == '#' then trimEndHashes cs (m - 1) else m
 
+private def strToChars (s : String) : Array Char :=
+  s.foldl (init := Array.mkEmpty s.utf8ByteSize) Array.push
+
 private def isLexerCustomToken (tok : String) : Bool :=
-  let cs := tok.toList.toArray; let n := cs.size
+  let cs := strToChars tok; let n := cs.size
   if n == 0 || tok == "/-" || (rawStrHashesAt cs n 0).isSome then false
   else let c0 := cs[0]!; if c0 == '"' || c0 == '\'' || c0 == '«' then false
   else match hasCustomTokSpecial cs n 0 false with
@@ -155,7 +158,7 @@ private def isLexerCustomToken (tok : String) : Bool :=
 
 private def prepareCustomTokens (toks : Array String) : CustomTokenMap :=
   (toks.qsort (·.length > ·.length)).foldl (init := { pairMask := Array.replicate 256 0 }) fun st s =>
-    let arr := s.toList.toArray
+    let arr := strToChars s
     if arr.size == 1 && arr[0]! == '»' then { st with hasSingleCloseGuillemet := true }
     else if arr.size >= 2 then
       let (c0, c1) := (arr[0]!, arr[1]!)
@@ -252,7 +255,7 @@ private def recordStr (fl : UInt32) (acc : ExtractAcc) (s : String) : UInt32 × 
   let trimmed := s.cliTrim; let inHdr := (fl &&& 4) != 0
   let (al1, as1) := pushDedup s acc.allLexerStrings acc.allLexerSet
   let (al', as') := if trimmed.length >= 2 && trimmed.startsWith "\"" && trimmed.endsWith "\"" then
-      let tcs := trimmed.toList.toArray; pushDedup (decodeLeanStrLoop tcs (tcs.size - 1) false 1 0 "").1 al1 as1
+      let tcs := strToChars trimmed; pushDedup (decodeLeanStrLoop tcs (tcs.size - 1) false 1 0 "").1 al1 as1
     else (al1, as1)
   let (ht', hs') := if inHdr then pushDedup s acc.headerTokens acc.headerSet else (acc.headerTokens, acc.headerSet)
   let fl' := fl ||| (if trimmed == "{" || trimmed == "}" then 8192 else 0) |||
@@ -490,37 +493,35 @@ private def isBuiltinQedFStrOnly (inRepo : Bool) (f : FilePath) (info : SyntaxSc
 private def addAllUnique (src arr : Array String) (seen : Std.HashSet String) : Array String × Std.HashSet String × Bool :=
   src.foldl (init := (arr, seen, false)) fun (a, s, ch) t => if s.contains t then (a, s, ch) else (a.push t, s.insert t, true)
 
-private def parMap {α β : Type} (xs : Array α) (f : α → β) : Array β :=
-  if xs.size < 16 then xs.map f else
-    let nW := min 8 xs.size; let chunk := (xs.size + nW - 1) / nW
-    (nW.fold (init := #[]) fun w _ acc => let s := w * chunk; let e := min xs.size (s + chunk); if s < e then acc.push (Task.spawn fun _ => (xs.extract s e).map f) else acc).foldl
-      (init := Array.mkEmpty xs.size) fun acc t => acc ++ t.get
-
-@[noinline] private def scanFixpoint (filesCs : Array (FilePath × String × Array Char)) (inRepo : Bool) :
+@[noinline] private def scanFixpoint (fileSrcs : Array (FilePath × String)) (inRepo : Bool) :
     Nat → Array String → Std.HashSet String → CustomTokenMap → Bool → Bool → Bool → Bool →
-    Array (FilePath × String × Array Char × SyntaxScanInfo) →
-    (Array (FilePath × String × Array Char × SyntaxScanInfo) × CustomTokenMap × Bool × Bool)
+    Array (FilePath × String × SyntaxScanInfo) →
+    (Array (FilePath × String × SyntaxScanInfo) × CustomTokenMap × Bool × Bool)
   | 0, _, _, prepared, projInterp, _, projUB, _, loaded => (loaded, prepared, projInterp, projUB)
   | fuel + 1, known, knownSet, prepared, _, projSynGen, projUB, projUD, _ =>
-      let extracted := parMap filesCs fun (f, src, cs) => (f, src, cs, extractLoop { cs, n := cs.size, known := prepared, ignoreDelim := projUD } 0 0 0 0 0 0 0 24 #[] {})
-      let (allHdr, _, allLex, _, hasInterp, hasSynGen, hasUB, hasUD) :=
-        extracted.foldl (init := (#[], ({} : Std.HashSet String), #[], ({} : Std.HashSet String), false, projSynGen, projUB, projUD))
-          fun (ah, hs, al, ls, hi, hsg, hub, hud) (f, _, _, info) =>
-            let (ah', hs', _) := addAllUnique info.headerTokens ah hs; let (al', ls', _) := addAllUnique info.allLexerStrings al ls
-            (ah', hs', al', ls', hi || (info.interpCount > 0 && !isBuiltinQedFStrOnly inRepo f info), hsg || info.hasSyntaxGen, hub || info.hasUnbalancedBrace, hud || info.hasUnbalancedDelim)
+      let (extracted, allHdr, _, allLex, _, hasInterp, hasSynGen, hasUB, hasUD) :=
+        fileSrcs.foldl
+          (init := (Array.mkEmpty fileSrcs.size, #[], ({} : Std.HashSet String), #[], ({} : Std.HashSet String), false, projSynGen, projUB, projUD))
+          fun (ex, ah, hs, al, ls, hi, hsg, hub, hud) (f, src) =>
+            let cs := strToChars src
+            let info := extractLoop { cs, n := cs.size, known := prepared, ignoreDelim := projUD } 0 0 0 0 0 0 0 24 #[] {}
+            let (ah', hs', _) := addAllUnique info.headerTokens ah hs
+            let (al', ls', _) := addAllUnique info.allLexerStrings al ls
+            (ex.push (f, src, info), ah', hs', al', ls', hi || (info.interpCount > 0 && !isBuiltinQedFStrOnly inRepo f info), hsg || info.hasSyntaxGen, hub || info.hasUnbalancedBrace, hud || info.hasUnbalancedDelim)
       let (k', ks', added) := addAllUnique (if hasSynGen then allLex else allHdr) known knownSet
       if !added && !(!projUD && hasUD) then (extracted, prepared, hasInterp, hasUB)
-      else scanFixpoint filesCs inRepo fuel k' ks' (if added then prepareCustomTokens k' else prepared) hasInterp hasSynGen hasUB hasUD extracted
+      else scanFixpoint fileSrcs inRepo fuel k' ks' (if added then prepareCustomTokens k' else prepared) hasInterp hasSynGen hasUB hasUD extracted
 
 @[noinline] private def scanFilesForbidden (fileSrcs : Array (FilePath × String)) (inRepo : Bool) : Array (FilePath × Nat × String) :=
   if !fileSrcs.any (fun (_, s) => hasForbiddenSubstr s) then #[]
   else
-    let filesCs := parMap fileSrcs fun (f, s) => (f, s, s.toList.toArray)
     let maxIters := max 64 (max (fileSrcs.size * 8) ((fileSrcs.foldl (init := 0) fun a (_, s) => a + s.length) / 8))
-    let (loaded, prepared, projInterp, projUB) := scanFixpoint filesCs inRepo maxIters #[] {} {} false false false false #[]
-    (parMap (loaded.filter fun (_, src, _, _) => hasForbiddenSubstr src) fun (f, _, cs, info) =>
-      let useAllInterp := projInterp || info.hasAtInterpMacro || (info.interpCount > 0 && !isBuiltinQedFStrOnly inRepo f info)
-      (findForbiddenTokensWith cs prepared useAllInterp projUB).map fun (ln, tok) => (f, ln, tok)).foldl (init := #[]) (· ++ ·)
+    let (loaded, prepared, projInterp, projUB) := scanFixpoint fileSrcs inRepo maxIters #[] {} {} false false false false #[]
+    loaded.foldl (init := #[]) fun acc (f, src, info) =>
+      if !hasForbiddenSubstr src then acc
+      else
+        let useAllInterp := projInterp || info.hasAtInterpMacro || (info.interpCount > 0 && !isBuiltinQedFStrOnly inRepo f info)
+        (findForbiddenTokensWith (strToChars src) prepared useAllInterp projUB).foldl (init := acc) fun a (ln, tok) => a.push (f, ln, tok)
 
 def findForbiddenTokens (src : String) : Array (Nat × String) :=
   (scanFilesForbidden #[(⟨""⟩, src)] false).map fun (_, ln, tok) => (ln, tok)

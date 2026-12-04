@@ -469,10 +469,10 @@ example : (Array.range 40).size = 40 := by decide
 expect_warn "Use `Qed.Str.ofListFast` or `Qed.Str.ofAsciiBytes`" in
 private def warnSpecOfList (cs : List Char) : String := String.ofList cs
 
-expect_warn "Use `Qed.Str.bytesEqSpec`" in
+expect_warn "Use `Qed.bytesEqSpec`" in
 private def warnSpecBytesEq (a b : ByteArray) : Bool := a == b
 
-expect_warn "Use `Qed.Str.arrayEqSpec`" in
+expect_warn "Use `Qed.arrayEqSpec`" in
 private def warnSpecArrEq (a b : Array Nat) : Bool := a == b
 
 expect_warn "Use `Qed.Str.natToString`" in

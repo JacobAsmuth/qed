@@ -809,9 +809,9 @@ private def formatRlsCycleErr (dbName : Name) (cycleDesc : String) (twoRole : Bo
   let (allDecEq, allInhab, allRepr, allLawfulProto) ← liftTermElabM (checkColInstances fTys (!cols.any (·.isBytes)))
   let derives := #[mkIdent (if allDecEq then `DecidableEq else `BEq)] ++ (if allInhab then #[mkIdent `Inhabited] else #[]) ++ (if allRepr then #[mkIdent `Repr] else #[])
   let specs : Array Qed.StructFieldSpec := cols.map fun c => { ident := c.ident, wireKey := c.colName, valTy := c.tyTerm }
-  Lang.elabPureCmds do
-    return #[← `(command| structure $tyId where $[$fIds:ident : $fTys:term]* deriving $[$derives:ident],*)] ++
-      (← Qed.mkStructJsonCmdsPure tyId specs { emitNamedDefs := false }) ++
+  Lang.elabPureCmd `(command| structure $tyId where $[$fIds:ident : $fTys:term]* deriving $[$derives:ident],*)
+  Elab.withEnableInfoTree false <| Lang.elabPureCmds do
+    return (← Qed.mkStructJsonCmdsPure tyId specs { emitNamedDefs := false }) ++
       (← Qed.mkStructProtoCmdsPure tyId specs { emitBytesCodec := false, emitLawful := allLawfulProto })
 
 @[noinline] private def mkDecodeRowCmdPure (decFnId tyId : Ident) (cols : Array ParsedCol) : PureQuotM (TSyntax `command) := do
@@ -829,10 +829,16 @@ private def formatRlsCycleErr (dbName : Name) (cycleDesc : String) (twoRole : Bo
     ← Lang.noUnusedVarsPure (← `(command| @[simp] abbrev $rowInvId ($rowVar:ident : $rowTypeId) : Prop := $rowInvBody)),
     ← Lang.noUnusedVarsPure (← `(command| def $rowInvBoolId ($rowVar:ident : $rowTypeId) : Bool := $rowInvBoolBody)),
     ← Lang.noUnusedVarsPure (← `(command| theorem $rowInvSoundId ($rowVar:ident : $rowTypeId) (h : $rowInvBoolId $rowVar = true) : $rowInvId $rowVar := by
-        unfold $rowInvBoolId at h; simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', beq_iff_eq, bne_iff_ne, decide_eq_true_eq, Qed.Lang.QedVal.val_id] at h
-        try exact trivial
-        try exact h
-        try simp_all)),
+        unfold $rowInvBoolId at h; unfold $rowInvId
+        simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', beq_iff_eq, bne_iff_ne,
+          decide_eq_true_eq, decide_eq_false_iff_not, Qed.Lang.QedVal.val_id, Qed.Lang.qedInList, Qed.Lang.qedInListProp,
+          Qed.Lang.QedMem.mem_list, Qed.Lang.QedMemProp.memProp_list, Qed.Lang.QedMem.mem_array, Qed.Lang.QedMemProp.memProp_array,
+          Qed.Lang.QedMem.mem_string, Qed.Lang.QedMemProp.memProp_string, List.contains_iff_mem, Array.contains_iff_mem] at h ⊢
+        first
+        | exact trivial
+        | exact h
+        | (simp_all only [Bool.false_eq_true, Bool.true_eq_false, not_false_eq_true, ne_eq, not_le, not_lt, true_and, and_true, and_self, or_false, false_or]; try omega)
+        | (try simp_all; try omega))),
     ← Lang.noUnusedVarsPure (← `(command| @[simp] abbrev $(mkSub `TransInv) ($oldVar:ident $rowVar:ident : $rowTypeId) : Prop := $transInvBody)),
     ← mkDecodeRowCmdPure (mkSub `decodeRow) rowTypeId cols,
     ← `(command| def $(mkSub `encodeRow) ($rowVar:ident : $rowTypeId) : List (Qed.Server.Db.SqlIdent × Qed.Server.Db.SqlVal) := $(← mkListTerm encPairs))]
@@ -881,25 +887,26 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
     return acc.push <| qctx.runPure do Lang.foldlPQ edgePairs (← `($newTgt = $oldTgt)) fun d (ci, ci1) => `($d ∨ ($oldTgt = $ci ∧ $newTgt = $ci1))
   let rowPropTs ← Lang.mapCmd allRowExprs (lowerDbExpr qctx colNames rowVar none none true)
   let rowBoolTs ← Lang.mapCmd allRowExprs (lowerDbExpr qctx colNames rowVar none none false)
-  Lang.elabPureCmds do
+  Elab.withEnableInfoTree false <| Lang.elabPureCmds do
     mkTableCoreCmdsPure rowTypeId mkSub t.cols (← Qed.mkConjBody rowPropTs (ascribeProp := false)) (← mkBoolConj rowBoolTs) (← Qed.mkConjBody transProps (ascribeProp := false))
   let metaCols := t.cols.filter (·.encKey?.isNone); let hasMeta := t.cols.any (·.encKey?.isSome) && !metaCols.isEmpty
-  Lang.elabPureCmds do return #[
+  Elab.withEnableInfoTree false <| Lang.elabPureCmds do return #[
     ← `(command| def $(mkSub `metaColNames) : List String := $(← mkStrListPure (metaCols.map (·.colName)))),
     ← `(command| def $(mkSub `policies) : List String := $(← mkStrListPure (tablePolicyNames t)))]
   if hasMeta then
     let metaTyId := mkSub `Meta; elabRowStructAndCodecs metaTyId metaCols
-    Lang.elabPureCmds do return #[
+    Elab.withEnableInfoTree false <| Lang.elabPureCmds do return #[
       ← `(command| def $(mkSub `metaColumns) : List Qed.Server.Db.SqlIdent := $(← mkSqlIdListPure (metaCols.map (·.colName)))),
       ← mkDecodeRowCmdPure (mkSub `decodeMetaRow) metaTyId metaCols]
   if !t.readMetaPols.isEmpty && !hasMeta then mkDbErr t.ident s!"`policy read_meta` on `table {t.tableName}` requires both encrypted and non-encrypted columns"
   let tblFull := fullDbName ++ t.ident.getId
   Lang.foldlCmd t.metaInvs () fun _ (invId, exprs) =>
-    Qed.Verify.Core.elabStaticMetaInv s!"{dbName}.{t.tableName}" (tblFull ++ invId.getId.eraseMacroScopes)
+    Elab.withEnableInfoTree false <| Qed.Verify.Core.elabStaticMetaInv s!"{dbName}.{t.tableName}" (tblFull ++ invId.getId.eraseMacroScopes)
       #[("metaColNames", mkSub `metaColNames), ("policies", mkSub `policies)] #[tblFull ++ `metaColNames, tblFull ++ `policies] invId exprs
   let rlsExpandFns := if twoRole then fns.filter (·.sqlName?.isNone) else fns
   let elabPol (suf : Name) (es : Array Syntax) (allowOld : Bool := false) : CommandElabM ElabPolRes := do
-    let r ← elabTablePolicy qctx dbShort fns rlsExpandFns twoRole t tables colNames rowTypeId mkSub snapTyId? suf es allowOld; elabCommand r.cmd; return r
+    let r ← elabTablePolicy qctx dbShort fns rlsExpandFns twoRole t tables colNames rowTypeId mkSub snapTyId? suf es allowOld
+    Elab.withEnableInfoTree false (elabCommand r.cmd); return r
   let (readPol, insPol, updPol, delPol) := (← elabPol `ReadPolicy t.readPols, ← elabPol `InsertPolicy t.insertPols, ← elabPol `UpdatePolicy t.updatePols true, ← elabPol `DeletePolicy t.deletePols)
   let elabOptPol (suf : Name) (es : Array Syntax) : CommandElabM (Bool × Bool × String × Array Syntax) :=
     if es.isEmpty then pure (false, false, "", #[]) else do let r ← elabPol suf es; pure (true, r.isCross, r.label, r.rlsEs)
@@ -915,7 +922,7 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
   let (colReadInfos, colReadPolsRls) ← Lang.foldlCmd t.colReadPols.zipIdx ((#[] : Array DbColReadPolicyInfo), (#[] : Array (Array Syntax))) fun (acc, rlsAcc) (crp, idx) => do
     let cols ← checkPolCols "policy read(...)" false crp.cols; let byCols ← checkPolCols "policy read(...) by ..." true crp.byCols
     let suf := Name.mkSimple s!"ColReadPolicy_{idx}"; let r ← elabPol suf crp.exprs
-    Lang.elabPureCmds do return #[
+    Elab.withEnableInfoTree false <| Lang.elabPureCmds do return #[
       ← `(command| def $(mkSub (Name.mkSimple s!"ColReadPolicy_{idx}_cols")) : List String := $(← mkStrListPure cols)),
       ← `(command| def $(mkSub (Name.mkSimple s!"ColReadPolicy_{idx}_byCols")) : List String := $(← mkStrListPure byCols))]
     return (acc.push { policyConst := tblFull ++ suf, cols, byCols, hasCross := r.isCross, label := r.label }, rlsAcc.push r.rlsEs)
@@ -923,7 +930,7 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
     let (sch, uq?) ← resolveTableIndex t idx; return (idxs.push sch, uq?.elim uqs uqs.push)
   let (schemaCmd, schemaTerm, gNode) ← mkTableSchemaCmd qctx dbShort t tables rowTypeName colNames resolvedIdxs definerFns
     readPol.rlsEs insPol.rlsEs updPol.rlsEs delPol.rlsEs countPolsRls readMetaPolsRls colReadPolsRls updPol.hasOld
-  elabCommand schemaCmd
+  Elab.withEnableInfoTree false (elabCommand schemaCmd)
   let colInfos : Array DbColumnInfo := t.cols.map fun c =>
     { name := c.colName, isPrimaryKey := c.isPrimaryKey, isImmutable := c.isImmutable, isUnique := c.isUnique,
       isNullable := c.isNullable, isNat := c.isNat, isInt := c.sqlColType == .int && !c.isNat,
@@ -985,8 +992,8 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
   `({ ($baseT : $tyId) with $[$fIds:ident := $fVals:term],* })
 
 @[noinline] private def elabTableCheckThm (qctx : PureQuotCtx) (ref : Syntax) (thmId : Ident) (goal : Term) (simpIds : Array Ident) (errMsg : String) : CommandElabM Unit :=
-  withRef ref <| elabCommand <| qctx.runPure `(command| theorem $thmId : $goal := by
-    (try simp only [$[$simpIds:ident],*, Qed.Lang.QedVal.val_id]); all_goals (first | qedCloseGround | trivial | rfl | decide | omega | fail $(Syntax.mkStrLit errMsg)))
+  Elab.withEnableInfoTree false <| withRef ref <| elabCommand <| qctx.runPure `(command| theorem $thmId : $goal := by
+    (try simp only [$[$simpIds:ident],*, Qed.Lang.QedVal.val_id]); all_goals (first | exact True.intro | qedCloseGround | decide | omega | fail $(Syntax.mkStrLit errMsg)))
 
 @[noinline] private def elabOneTableEx (qctx : PureQuotCtx) (dbName : Name) (tables : Array ParsedTable) (t : ParsedTable) (tInfo : DbTableInfo)
     (allEx : Std.HashMap String (Array Name)) (snapTyId? : Option Ident) (hasInhab : Bool) (stx : Syntax) : CommandElabM Unit := do
@@ -1099,7 +1106,9 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
   let zipped := (tables.zip tableInfos).zip hasInhabs
   for pass in #[true, false] do
     Lang.foldlCmd zipped () fun _ ((t, tInfo), hasInhab) =>
-      Lang.foldlCmd (if pass then t.examples else t.otherExs) () fun _ s => elabOneTableEx qctx dbName tables t tInfo allEx snapTyId? hasInhab s
+      Lang.foldlCmd (if pass then t.examples else t.otherExs) () fun _ s => do
+        elabOneTableEx qctx dbName tables t tInfo allEx snapTyId? hasInhab s
+        liftTermElabM Meta.resetCache
 
 @[noinline] private def mkRlsFnSchemaTermPure (fn : RlsFnSchema) : PureQuotM Term := do
   let pTs ← Lang.mapPQ fn.paramTypes.toArray mkSqlColTypeTermPure
@@ -1263,13 +1272,13 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
       return (fis.push fi, rFns.push rFn, dFns.push (f.name, sqlName, f.params.size))
     else
       return (fis.push { name := f.name, params := f.params.map (·.2.1), bodyStx := expBody, isCross }, rFns, dFns)
-  Lang.elabPureCmd (Lang.mkMarkerThmPure (mkIdentFrom dbIdent (dbName ++ `_qed_database_marker)))
+  Elab.withEnableInfoTree false <| Lang.elabPureCmd (Lang.mkMarkerThmPure (mkIdentFrom dbIdent (dbName ++ `_qed_database_marker)))
   Lang.foldlCmd st.tables () fun _ t => elabRowStructAndCodecs (mkIdentFrom t.ident (dbName ++ t.ident.getId)) t.cols
   let anyPolicyCross := resolvedFnInfos.any (·.isCross) || st.tables.any fun t =>
     (t.readPols ++ t.insertPols ++ t.updatePols ++ t.deletePols ++ t.countPols ++ t.readMetaPols ++ t.colReadPols.flatMap (·.exprs)).any exprHasAnyIn
   let (snapTyId?, snapConst?) ← if st.tables.size >= 2 || anyPolicyCross then do
       let snapId := mkIdentFrom dbIdent (dbName ++ `Snap); let sFIds := st.tables.map (·.ident)
-      Lang.elabPureCmd do
+      Elab.withEnableInfoTree false <| Lang.elabPureCmd do
         let sFTys ← Lang.mapPQ st.tables fun t => mkAppC ``List #[mkIdentFrom t.ident (dbName ++ t.ident.getId)]
         `(command| structure $snapId where $[$sFIds:ident : $sFTys:term]*)
       pure (some snapId, some (fullDbName ++ `Snap))
@@ -1280,23 +1289,24 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
     let fnDeclId := mkIdentFrom f.ident (dbName ++ f.ident.getId)
     let pIds := (if fi.isCross then #[snapVar] else #[]) ++ #[ctxVar] ++ f.params.map (·.1)
     let pTys : Array Term := (if fi.isCross then #[snapTyId?.get!] else #[]) ++ #[mkCIdent ``Qed.Server.RequestCtx] ++ f.params.map (·.2.2.1)
-    elabCommand <| qctx.runPure do Lang.noUnusedVarsPure (← `(command| @[simp] abbrev $fnDeclId $[($pIds:ident : $pTys:term)]* : Prop := $lowered))
+    Elab.withEnableInfoTree false <| elabCommand <| qctx.runPure do Lang.noUnusedVarsPure (← `(command| @[simp] abbrev $fnDeclId $[($pIds:ident : $pTys:term)]* : Prop := $lowered))
     if fi.sqlName?.isSome then
       let loweredBool ← lowerDbExpr qctx #[] dummyRow none (some ctxVar) false fi.bodyStx st.tables (snapTyId?.map (fun _ => snapVar)) (initLocals := fi.params) (allowRow := false)
       let fnBoolId := mkIdentFrom f.ident (dbName ++ Name.mkSimple s!"{f.name}_rlsBool")
-      elabCommand <| qctx.runPure do Lang.noUnusedVarsPure (← `(command| def $fnBoolId $[($pIds:ident : $pTys:term)]* : Bool := $loweredBool))
+      Elab.withEnableInfoTree false <| elabCommand <| qctx.runPure do Lang.noUnusedVarsPure (← `(command| def $fnBoolId $[($pIds:ident : $pTys:term)]* : Bool := $loweredBool))
   let (tableInfos, tableSchemaTerms, rlsGraphNodes) ← Lang.foldlCmd st.tables (#[], #[], #[]) fun (infos, schTs, gNodes) t => do
     let (info, schT, gNode) ← elabTableBody qctx dbName fullDbName dbShort resolvedFnInfos twoRole definerFns st.tables snapTyId? t
+    liftTermElabM Meta.resetCache
     return (infos.push info, schTs.push schT, gNodes.push gNode)
   validatePostgresRlsGraph dbName rlsGraphNodes twoRole
   elabAllTableExamples qctx dbName st.tables tableInfos snapTyId?
   let backfillTerms ← Lang.mapCmd st.backfillClauses (elabBackfillClause qctx dbName tableInfos)
-  Lang.elabPureCmds (mkDbTailCmdsPure dbIdent dbName fullDbName dbShort st.tables resolved (st.envSlots.dev.map Prod.fst) st.hasExplicitEnv st.isManaged st.secrets migEp? migEnvMap? rlsFns tableSchemaTerms backfillTerms)
+  Elab.withEnableInfoTree false <| Lang.elabPureCmds (mkDbTailCmdsPure dbIdent dbName fullDbName dbShort st.tables resolved (st.envSlots.dev.map Prod.fst) st.hasExplicitEnv st.isManaged st.secrets migEp? migEnvMap? rlsFns tableSchemaTerms backfillTerms)
   let mkDb (s : Name) := mkIdentFrom dbIdent (dbName ++ s)
   let dbUnfolds : Array Name := #[fullDbName ++ `secrets, fullDbName ++ `tables] ++
     st.tables.flatMap fun t => #[fullDbName ++ t.ident.getId ++ `metaColNames, fullDbName ++ t.ident.getId ++ `policies]
   Lang.foldlCmd st.invs () fun _ (invId, exprs) =>
-    Qed.Verify.Core.elabStaticMetaInv dbShort (fullDbName ++ invId.getId.eraseMacroScopes) #[("secrets", mkDb `secrets), ("tables", mkDb `tables)] dbUnfolds invId exprs
+    Elab.withEnableInfoTree false <| Qed.Verify.Core.elabStaticMetaInv dbShort (fullDbName ++ invId.getId.eraseMacroScopes) #[("secrets", mkDb `secrets), ("tables", mkDb `tables)] dbUnfolds invId exprs
   modifyEnv fun env => databaseRegistry.addEntry env {
     dbName := fullDbName, shortName := dbShort, configConst := fullDbName ++ `config, ensureSchemaConst := fullDbName ++ `ensureSchema,
     snapTypeConst? := snapConst?, secrets := st.secrets, hasDevFallback := st.envSlots.dev.isSome, isManaged := st.isManaged, usesTwoRoleRls := twoRole,

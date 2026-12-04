@@ -475,7 +475,10 @@ private def exprHasSplittable (e : Expr) : Bool := hasAnyConst e fun c => c == `
 
 @[noinline] private def runProveStepOnGoals (gs : List MVarId) (userNames : Array Name) (fnStr lbl : String) (throwOnRem : Bool := true) : TacticM Unit := do
   let allStepCtx ← mkDynamicSimpCtx userNames (some ("stepFixed", unwrapOkSimpNames ++ stepCombSimpNames ++ stepLetEqSimpNames ++ ensPostSimpNames ++ valUnwrapSimpNames ++ liftOptSimpNames))
-  let rem ← flatMapGoalsTactic (proveStepSingleGoal · allStepCtx) gs
+  let resetEach := gs.length > 1
+  let rem ← flatMapGoalsTactic (fun g => do
+    if resetEach then Meta.resetCache
+    proveStepSingleGoal g allStepCtx) gs
   setGoals rem
   if throwOnRem && !rem.isEmpty then
     let (hdr, hint) : MessageData × String :=

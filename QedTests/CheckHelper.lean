@@ -5,7 +5,7 @@ abbrev strHasAll := Qed.Str.containsAllBytes
 abbrev strHasNone := Qed.Str.containsNoneBytes
 
 open Lean in
-elab "rollback_env " cmd:command : command => withoutModifyingEnv (Elab.Command.elabCommand cmd)
+elab "rollback_env " cmd:command : command => Elab.withEnableInfoTree false (withoutModifyingEnv (Elab.Command.elabCommand cmd))
 
 @[noinline] private def mkGuardDoc (msg : Lean.TSyntax `str) : Lean.TSyntax `Lean.Parser.Command.docComment :=
   .mk (.node .none ``Lean.Parser.Command.docComment #[Lean.mkAtom "/--", .node .none ``Lean.Parser.Command.commentBody #[Lean.mkAtom msg.getString, Lean.mkAtom "-/"]])

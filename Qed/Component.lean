@@ -18,6 +18,8 @@ open Lean Elab Command Term Qed.Lang
 
 private def elabCmds (cs : Array CmdStx) : CommandElabM Unit :=
   Lang.foldlCmd cs () fun _ c => elabCommand c
+private def elabCmdsNoInfo (cs : Array CmdStx) : CommandElabM Unit :=
+  Elab.withEnableInfoTree false (elabCmds cs)
 
 @[noinline] private def elabPureComponent (spec : ComponentSpec) (body' : Term) : CommandElabM Unit := do
   Lang.foldlCmd spec.mutFns () fun _ f =>
@@ -62,6 +64,7 @@ private def elabCmds (cs : Array CmdStx) : CommandElabM Unit :=
       let rhs ← pf?.getDM `(by let _qed_hv := fun (_ : Unit) => $vCall; suffices ∀ u, ($vPred) (_qed_hv u) = true from this (); qedDischargeStyling _qed_hv $invId $(Syntax.mkStrLit predStr))
       `(command| set_option linter.unusedSimpArgs false in theorem $invId:ident $[$viewBinders:bracketedBinder]* : ($vPred) $vCall = true := $rhs))
   let info ← mkBaseCompInfo spec .pureView needsProps
+  tryEmitStatelessValidView info.fullName needsProps info.rootTag? spec.t
   modifyEnv fun env => componentRegistry.addEntry env info
 
 private def canSynthJson (fromCls : Name) (tyTerm : Term) : CommandElabM Bool :=
@@ -352,12 +355,12 @@ private def withOpenNs {α : Type} (ns : Name) (k : CommandElabM α) : CommandEl
   Lang.elabPureCmds (mkViewCmdsPure spec rw.body msgAndUpd)
   if (← getErrorCount) > errsBefore then return
   let (mountCmds, hasStart, hasLocalDef) ← mkCodecAndMountCmds spec rw.starts (Syntax.mkStrLit compNs.toString)
-  elabCmds mountCmds
+  elabCmdsNoInfo mountCmds
   let isTopMount := spec.mountable && spec.outTy?.isNone && !spec.hasProps && !spec.hasSlotsOrKids
-  elabCmds (← mkCompQueriesAndSubsCmds spec isTopMount)
+  elabCmdsNoInfo (← mkCompQueriesAndSubsCmds spec isTopMount)
   if isTopMount then
     if let some c ← mkCompHeadCmd? spec then elabCommand c
-    elabCmds (← mkSpecClassifyCmds spec)
+    elabCmdsNoInfo (← mkSpecClassifyCmds spec)
   let stateInvEntries ← withOpenNs compNs (elabInlineInvariantsPhase spec false)
   let activeInvEntries := if (← getErrorCount) == errsBefore then stateInvEntries else #[]
   if (← getErrorCount) == errsBefore then withOpenNs compNs (elabCompReachableAndWitnesses spec)
@@ -365,10 +368,10 @@ private def withOpenNs {α : Type} (ns : Name) (k : CommandElabM α) : CommandEl
   if isTopMount then
     if (← getErrorCount) == errsBefore then
       let (appCmds, eqCmd) ← mkCompAppCmds spec rw.body hasStart activeInvEntries
-      elabCmds appCmds
-      if (← getErrorCount) == errsBefore then elabCommand eqCmd
+      elabCmdsNoInfo appCmds
+      if (← getErrorCount) == errsBefore then Elab.withEnableInfoTree false (elabCommand eqCmd)
   let _ ← withOpenNs compNs (elabInlineInvariantsPhase spec true)
-  Lang.elabPureCmds do Lang.mapPQ #[(`usedRpcs, allUsedRpcs), (`usedChannels, allUsedChannels)] fun (defName, pairs) => do
+  Elab.withEnableInfoTree false <| Lang.elabPureCmds do Lang.mapPQ #[(`usedRpcs, allUsedRpcs), (`usedChannels, allUsedChannels)] fun (defName, pairs) => do
     let ts ← Lang.mapPQ pairs fun (a, b) => `((($(Syntax.mkStrLit a), $(Syntax.mkStrLit b)) : String × String))
     `(command| def $(spec.id defName) : List (String × String) := [$[$ts],*])
   let baseInfo ← mkBaseCompInfo spec .stateful spec.hasProps

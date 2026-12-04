@@ -7,7 +7,7 @@ open Lean Parser Elab Command Term Meta Qed.Verify.Core Qed.Lang
 
 structure StyleMetaInfo where mk ::
   (fullName : Name) (items : List Qed.Item) (usedTokens extraRules : List String)
-  (depStyles : List Name := []) (hasGlobal : Bool := false)
+  (depStyles : List Name := []) (hasGlobal : Bool := false) (palette : List Qed.ThemeColorEntry := [])
 deriving Inhabited
 
 structure TokenMetaInfo where mk ::
@@ -265,21 +265,22 @@ local instance : ToExpr Qed.Item := ⟨toItemExpr, mkConst ``Qed.Item⟩
 local instance : ToExpr Qed.ThemeColorEntry := ⟨fun e => mkApp3 (mkConst ``Qed.ThemeColorEntry.mk) (toExpr e.cssName) (toExpr e.lightRgb) (toExpr e.darkRgb?), mkConst ``Qed.ThemeColorEntry⟩
 local instance : ToExpr Qed.StyleColorCheck := ⟨fun c => mkAppN (mkConst ``Qed.StyleColorCheck.mk) #[toExpr c.scope, toExpr c.fgCss, toExpr c.bgCss, toExpr c.fgRgb?, toExpr c.bgRgb?, toExpr c.fgTok?, toExpr c.bgTok?, toExpr c.forcedDark], mkConst ``Qed.StyleColorCheck⟩
 local instance : ToExpr Qed.ContrastFallbackBg := ⟨fun fb => mkApp3 (mkConst ``Qed.ContrastFallbackBg.mk) (toExpr fb.css) (toExpr fb.rgb?) (toExpr fb.tok?), mkConst ``Qed.ContrastFallbackBg⟩
-private def toStyleExpr (s : Qed.Style) : Expr :=
+private def toStyleExpr (s : Qed.Style) (palExpr? : Option Expr := none) : Expr :=
   mkAppN (mkConst ``Qed.Style.mk) #[
     toExpr s.className, toChunkedStrExpr s.raw, toExpr s.items, toExpr s.usedTokens, toExpr s.extraRules,
-    toExpr s.isGlobal, toExpr s.colorChecks, toExpr s.themePalette, toExpr s.definedTokens, toExpr s.darkTokens
+    toExpr s.isGlobal, toExpr s.colorChecks, palExpr?.getD (toExpr s.themePalette), toExpr s.definedTokens, toExpr s.darkTokens
   ]
 
 @[noinline] private def addClosedDef (doc? : Option (TSyntax ``Lean.Parser.Command.docComment)) (nameId : Ident) (ty val : Expr) : CommandElabM Unit := do
   let declName := (← getCurrNamespace) ++ nameId.getId
-  liftTermElabM do
+  Elab.withEnableInfoTree false <| liftTermElabM do
     addAndCompile (.defnDecl { name := declName, levelParams := [], type := ty, value := val, hints := .regular 0, safety := .safe })
     enableRealizationsForConst declName; addDeclarationRangesFromSyntax declName nameId; addDocString' declName Syntax.missing doc?
 
-@[noinline] private def addBoolTrueThm (ref : Syntax) (declName : Name) (boolExpr : Expr) : CommandElabM Unit := liftTermElabM do
-  addDecl (.thmDecl { name := declName, levelParams := [], type := mkBoolEqTrue boolExpr, value := rflBoolTrue })
-  addDeclarationRangesFromSyntax declName ref
+@[noinline] private def addBoolTrueThm (ref : Syntax) (declName : Name) (boolExpr : Expr) : CommandElabM Unit :=
+  Elab.withEnableInfoTree false <| liftTermElabM do
+    addDecl (.thmDecl { name := declName, levelParams := [], type := mkBoolEqTrue boolExpr, value := rflBoolTrue })
+    addDeclarationRangesFromSyntax declName ref
 
 private def parseDecimalX100 (s : String) : Option Nat := match s.trimmed.splitOn "." with
   | [w] => w.toNat?.map (· * 100)
@@ -359,25 +360,6 @@ private def resolveColorArg (ctx : CssCtx) (ref : Syntax) (whereDesc raw0 : Stri
       if isIdentLike raw && !raw0.startsWith "\"" then throwErrorAt ref s!"unknown color token `{raw}` in {whereDesc}"
       else throwErrorAt ref s!"in {whereDesc}: {msg}"
 
-@[noinline] private partial def reduceEvalStr (e : Expr) : MetaM String := do
-  match ← whnf e with
-  | .lit (.strVal s) => return s
-  | w =>
-      if w.isAppOfArity ``String.ofByteArray 2 then
-        let rec evalBytes (b : Expr) : MetaM ByteArray := do
-          let b := b.consumeMData; let a := b.getAppArgs
-          if b.isAppOfArity ``HAppend.hAppend 6 then return (← evalBytes a[4]!) ++ (← evalBytes a[5]!)
-          if b.isAppOfArity ``ByteArray.append 2 then return (← evalBytes a[0]!) ++ (← evalBytes a[1]!)
-          if b.isAppOfArity ``String.toByteArray 1 || b.isAppOfArity ``String.toUTF8 1 then return (← reduceEvalStr b.appArg!).toUTF8
-          throwError "failed to evaluate ByteArray"
-        return String.fromUTF8! (← evalBytes w.getAppArgs[0]!)
-      Lean.Meta.reduceEval w
-
-@[noinline] private partial def reduceEvalList {α : Type} (elem : Expr → MetaM α) (e : Expr) : MetaM (List α) := do
-  let w ← whnf e; if w.isAppOfArity ``List.nil 1 then return []
-  if w.isAppOfArity ``List.cons 3 then let a := w.getAppArgs; return (← elem a[1]!) :: (← reduceEvalList elem a[2]!)
-  throwError "expected List"
-
 @[noinline] private def verifySelfContrast (ctx : CssCtx) (ref : Syntax) (minX100 : Nat) (bgRaw? : Option String) (depStyles : List Name)
     (styleDecl thmDecl : Name) (baked : Qed.Style) (nameId : Ident) : CommandElabM Unit := do
   let (bgOpt?, extraDep?) ← liftCoreM do match bgRaw? with
@@ -387,19 +369,20 @@ private def resolveColorArg (ctx : CssCtx) (ref : Syntax) (whereDesc raw0 : Stri
         | .inr (raw, rgb) => pure (some { css := raw, rgb? := some rgb, tok? := none }, none)
   unless baked.hasContrastPair bgOpt? do
     throwErrorAt ref s!"`contrast >= {Qed.formatContrastX100 minX100}` on style `{nameId.getId}` requires both `color` and `background-color` (or `on <bg>`)."
-  let entryTy := Lean.mkConst ``Qed.ThemeColorEntry
+  let (env, styleReg, entryTy) := (ctx.env, styleMetaRegistry.getState ctx.env, Lean.mkConst ``Qed.ThemeColorEntry)
   let palStyles := ((if baked.themePalette.isEmpty then [] else [styleDecl]) ++ depStyles ++ extraDep?.toList).eraseDups
+  let inMemPal := palStyles.flatMap fun n =>
+    if n == styleDecl then baked.themePalette else (styleReg.find? n).map (·.palette) |>.getD []
+  let errStr := Qed.formatContrastViolations minX100 (baked.contrastViolations minX100 inMemPal bgOpt?)
+  unless errStr.isEmpty do throwErrorAt ref errStr
+  let palOf (n : Name) : Expr :=
+    let pDecl := n ++ `_palette
+    if env.contains pDecl then Lean.mkConst pDecl else mkApp (Lean.mkConst ``Qed.Style.themePalette) (Lean.mkConst n)
   let palE := match palStyles with
     | [] => mkApp (Lean.mkConst ``List.nil [Level.zero]) entryTy
-    | c :: rest => rest.foldl (init := mkApp (Lean.mkConst ``Qed.Style.themePalette) (Lean.mkConst c)) fun acc n =>
-        mkApp3 (Lean.mkConst ``List.append [Level.zero]) entryTy acc (mkApp (Lean.mkConst ``Qed.Style.themePalette) (Lean.mkConst n))
-  let (minE, bgE, targetE) := (toExpr minX100, toExpr bgOpt?, Lean.mkConst styleDecl)
-  let (violsExpr, checkExpr) := (mkApp4 (mkConst ``Qed.Style.contrastViolations) minE palE bgE targetE, mkApp4 (mkConst ``Qed.Style.contrastOk) minE palE bgE targetE)
-  let parseViol (e : Expr) : MetaM Qed.ContrastViolation := do
-    let v ← whnf e; unless v.isAppOfArity ``Qed.ContrastViolation.mk 5 do throwError "expected ContrastViolation"
-    let f := v.getAppArgs; return ⟨← reduceEvalStr f[0]!, ← reduceEvalStr f[1]!, ← reduceEvalStr f[2]!, ← reduceEvalStr f[3]!, ← Lean.Meta.reduceEval f[4]!⟩
-  let errStr ← liftTermElabM do try return Qed.formatContrastViolations minX100 (← reduceEvalList parseViol violsExpr) catch _ => pure ""
-  unless errStr.isEmpty do throwErrorAt ref errStr
+    | c :: rest => rest.foldl (init := palOf c) fun acc n =>
+        mkApp3 (Lean.mkConst ``List.append [Level.zero]) entryTy acc (palOf n)
+  let checkExpr := mkApp4 (mkConst ``Qed.Style.contrastOk) (toExpr minX100) palE (toExpr bgOpt?) (Lean.mkConst styleDecl)
   addBoolTrueThm ref thmDecl checkExpr
 
 @[noinline] private def verifyPairContrast (ctx : CssCtx) (ref : Syntax) (thmDecl : Name) (invLabel fgRaw bgRaw : String) (minX100 : Nat) : CommandElabM Unit := do
@@ -526,8 +509,12 @@ private def applyDarkOverrides (tokens : Array StyleTokEntry) (darkStxs : Array 
     isGlobal, colorChecks := Qed.collectStyleColorChecks none none false "" finalItems,
     themePalette := palette, definedTokens := esL.map (·.cssName), darkTokens := darkEs.map (·.cssName)
   }
-  addClosedDef doc? nameId (mkConst ``Qed.Style) (toStyleExpr baked)
-  modifyEnv fun e => styleMetaRegistry.addEntry e (.mk styleDecl finalItems allToks allExtra allDeps (!globalParts.isEmpty || !palette.isEmpty))
+  let palExpr? ← if palette.isEmpty then pure none else do
+    let palId := mkIdentFrom nameId (styleNm ++ `_palette)
+    addClosedDef none palId (mkApp (mkConst ``List [Level.zero]) (mkConst ``Qed.ThemeColorEntry)) (toExpr palette)
+    pure (some (Lean.mkConst (styleDecl ++ `_palette)))
+  addClosedDef doc? nameId (mkConst ``Qed.Style) (toStyleExpr baked palExpr?)
+  modifyEnv fun e => styleMetaRegistry.addEntry e (.mk styleDecl finalItems allToks allExtra allDeps (!globalParts.isEmpty || !palette.isEmpty) palette)
   let ctx3 : CssCtx := { env := ← getEnv, currNs, openDecls, localToks }
   let _ ← Qed.Lang.foldlCmd parsed.invs (0 : Nat) fun unnamedIdx inv => do
     let mkThmName (invName? : Option String) : Name × String × Nat := match invName? with

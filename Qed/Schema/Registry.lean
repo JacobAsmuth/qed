@@ -41,6 +41,29 @@ theorem structMaxLeMax {a b c d : Nat} (h1 : a ≤ c) (h2 : b ≤ d) : Nat.max a
   Nat.max_le.2 ⟨Nat.le_trans h1 (Nat.le_max_left c d), Nat.le_trans h2 (Nat.le_max_right c d)⟩
 theorem exceptBind_eq {ε α β : Type} {a : Except ε α} {v : α} {k : α → Except ε β} {r : Except ε β} (ha : a = .ok v) (hk : k v = r) : (a >>= k) = r := by
   subst ha; exact hk
+def ProtoPrefix (k : Nat) (fs tail : List (Nat × Qed.Proto.WireVal)) : Prop :=
+  ∃ pre, fs = pre ++ tail ∧ Qed.Proto.AllTagsLe k pre
+theorem protoPrefix_zero (fs : List (Nat × Qed.Proto.WireVal)) : ProtoPrefix 0 fs fs :=
+  ⟨[], rfl, fun _ h => nomatch h⟩
+theorem protoPrefix_step {α β : Type} [Qed.LawfulProtoField α] {k : Nat} (v : α)
+    {fs tail : List (Nat × Qed.Proto.WireVal)} {cont : α → Except String β} {res : Except String β}
+    (hpre : ProtoPrefix k fs (Qed.ToProtoField.encodeProtoField (k + 1) v ++ tail))
+    (hgt : Qed.Proto.AllTagsGt (k + 1) tail)
+    (hk : ProtoPrefix (k + 1) fs tail → cont v = res) :
+    (Qed.FromProtoField.decodeProtoField (k + 1) fs >>= cont) = res := by
+  rcases hpre with ⟨pre, heq, hle⟩
+  exact exceptBind_eq (Qed.Proto.decodeProtoField_mid v heq hle hgt)
+    (hk ⟨pre ++ Qed.ToProtoField.encodeProtoField (k + 1) v, Qed.Proto.split_step (k + 1) v heq, Qed.Proto.allTagsLe_append_step hle v⟩)
+theorem protoPrefix_step_map {α γ β : Type} [Qed.LawfulProtoField α] {k : Nat} (v : α) (w : γ)
+    {dec : Except String γ} {fs tail : List (Nat × Qed.Proto.WireVal)} {cont : γ → Except String β} {res : Except String β}
+    (hpre : ProtoPrefix k fs (Qed.ToProtoField.encodeProtoField (k + 1) v ++ tail))
+    (hgt : Qed.Proto.AllTagsGt (k + 1) tail)
+    (hmap : Qed.FromProtoField.decodeProtoField (k + 1) fs = .ok v → dec = .ok w)
+    (hk : ProtoPrefix (k + 1) fs tail → cont w = res) :
+    (dec >>= cont) = res := by
+  rcases hpre with ⟨pre, heq, hle⟩
+  exact exceptBind_eq (hmap (Qed.Proto.decodeProtoField_mid v heq hle hgt))
+    (hk ⟨pre ++ Qed.ToProtoField.encodeProtoField (k + 1) v, Qed.Proto.split_step (k + 1) v heq, Qed.Proto.allTagsLe_append_step hle v⟩)
 theorem optionBind_pure_isSome_iff {α β : Type} (o : Option α) (f : α → β) : (o >>= fun a => pure (f a)).isSome = true ↔ o.isSome = true := by cases o <;> rfl
 theorem optionBind_isSome_iff {α β : Type} (o : Option α) (f : α → Option β) {Q : Prop} (hf : ∀ a, (f a).isSome = true ↔ Q) :
     (o >>= f).isSome = true ↔ (o.isSome = true ∧ Q) := by cases o with | none => simp [bind, Option.bind] | some a => simpa [bind, Option.bind] using hf a
@@ -74,7 +97,6 @@ private def mkIdxId (pfx : String) (i : Nat) : Ident := mkIdent (Name.mkSimple s
 @[noinline] private def mkInstCmd (tId leaf cls : Name) (t : Ident) (rhs : Term) : PureQuotM (TSyntax `command) := `(command| instance $(mkIdent (tId ++ leaf)):ident : $(mkCIdent cls) $t := $rhs)
 @[noinline] private def mkMatchAlt1 (pat rhs : Term) : PureQuotM (TSyntax ``Lean.Parser.Term.matchAltExpr) := `(Lean.Parser.Term.matchAltExpr| | $pat => $rhs)
 @[noinline] private def mkHaveTac (id : Ident) (ty? : Option Term) (pf : Term) : PureQuotM (TSyntax `tactic) := match ty? with | some ty => `(tactic| have $id:ident : $ty := $pf) | none => `(tactic| have $id:ident := $pf)
-@[noinline] private def mkLetTac (id : Ident) (ty? : Option Term) (rhs : Term) : PureQuotM (TSyntax `tactic) := match ty? with | some ty => `(tactic| let $id:ident : $ty := $rhs) | none => `(tactic| let $id:ident := $rhs)
 @[noinline] private def mkMatchDef (id : Ident) (inTy outTy : Term) (alts : Array (TSyntax ``Lean.Parser.Term.matchAltExpr)) : PureQuotM (TSyntax `command) := `(command| def $id : $inTy → $outTy $[$alts:matchAlt]*)
 
 @[noinline] private def mkStructCodecCtx (t : Ident) (fields : Array StructFieldSpec) (ctxBinders : Array (Ident × Term)) :
@@ -142,26 +164,24 @@ private def mkIdxId (pfx : String) (i : Nat) : Ident := mkIdent (Name.mkSimple s
     return (← `(term| Qed.ToProtoField.encodeProtoField $(numLit (i + 1)) $rd ++ $body),
             ← if needTagsPf then `(term| Qed.Proto.msg_tags_pos_encodeAppend (Nat.zero_lt_succ $(numLit i)) $rd $tags) else pure tags)
 
-@[noinline] def mkProtoFieldRoundtripTacsPure (fields : Array StructFieldSpec) (reads : Array Term) (xId? : Option Ident := none) : PureQuotM (Array Ident × Array (TSyntax `tactic)) := do
-  let n := fields.size; if n == 0 then return (#[], #[])
-  let (tailIds, gtIds) := ((Array.range (n + 1)).map (mkIdxId "_pt"), (Array.range (n + 1)).map (mkIdxId "_hgt"))
-  let t1 ← Lang.foldrPQ reads.zipIdx #[← mkLetTac tailIds[n]! (some (← `(term| List (Nat × Qed.Proto.WireVal)))) (← `(term| []))] fun (rd, i) acc => do
-    return acc.push (← mkLetTac tailIds[i]! none (← `(term| Qed.ToProtoField.encodeProtoField $(numLit (i + 1)) $rd ++ $(tailIds[i + 1]!))))
-  let t3 ← Lang.foldrPQ ((Array.range n).extract 1 n) (t1.push (← mkHaveTac gtIds[n]! (some (← `(term| Qed.Proto.AllTagsGt $(numLit n) $(tailIds[n]!)))) (← `(term| Qed.Proto.allTagsGt_nil $(numLit n))))) fun j acc => do
-    return acc.push (← mkHaveTac gtIds[j]! (some (← `(term| Qed.Proto.AllTagsGt $(numLit j) $(tailIds[j]!)))) (← `(term| Qed.Proto.allTagsGt_step $(reads[j]!) $(gtIds[j + 1]!))))
-  Lang.foldlPQ (Array.range n) (#[], t3) fun (pIdents, tacs) i => do
-    let (f, rd, kLit, hId) := (fields[i]!, reads[i]!, numLit (i + 1), mkIdxId "_hp" i)
-    let rawEq ← if i == 0 then `(term| Qed.Proto.decodeProtoField_hit 1 $rd $(tailIds[1]!) $(gtIds[1]!))
-      else `(term| Qed.Proto.decodeProtoField_mid $rd $(mkIdxId "_heq" i) $(mkIdxId "_hle" i) $(gtIds[i + 1]!))
-    let wrappedEq ← match f.codecTerm?, xId? with
-      | some inp, some xId => `(term| $(mkIdent `Qed.Codec.fromProtoField_of_field) $inp $kLit $(tailIds[0]!) ($xId.$(f.ident):ident) $rawEq)
-      | _, _ => pure rawEq
-    let tacs := tacs.push (← mkHaveTac hId none wrappedEq)
-    if i + 1 >= n then return (pIdents.push hId, tacs)
-    let (ppRhs, eqPf, lePf) ← if i == 0 then pure (← `(term| Qed.ToProtoField.encodeProtoField 1 $rd), ← `(term| rfl), ← `(term| Qed.Proto.allTagsLe_single 1 $rd))
-      else pure (← `(term| $(mkIdxId "_pp" i) ++ Qed.ToProtoField.encodeProtoField $kLit $rd), ← `(term| Qed.Proto.split_step $kLit $rd $(mkIdxId "_heq" i)), ← `(term| Qed.Proto.allTagsLe_append_step $(mkIdxId "_hle" i) $rd))
-    let ppNext := mkIdxId "_pp" (i + 1)
-    return (pIdents.push hId, tacs ++ #[← mkLetTac ppNext none ppRhs, ← mkHaveTac (mkIdxId "_heq" (i + 1)) (some (← `(term| $(tailIds[0]!) = $ppNext ++ $(tailIds[i + 1]!)))) eqPf, ← mkHaveTac (mkIdxId "_hle" (i + 1)) none lePf])
+@[noinline] def mkProtoFieldRoundtripPure (fields : Array StructFieldSpec) (reads : Array Term) (leafPf : Term) (xId? : Option Ident := none) : PureQuotM Term := do
+  let n := fields.size; if n == 0 then return leafPf
+  let (tailIds, gtIds, hpId) := ((Array.range (n + 1)).map (mkIdxId "_pt"), (Array.range (n + 1)).map (mkIdxId "_hgt"), mkIdent `_hp)
+  let body ← Lang.foldrPQ (Array.range n) leafPf fun i acc => do
+    let (f, rd, kLit) := (fields[i]!, reads[i]!, numLit (i + 1))
+    let hpreArg ← if i == 0 then `(term| Qed.protoPrefix_zero $(tailIds[0]!)) else `(term| $hpId)
+    let contLam ← if i + 1 == n then `(term| fun _ => $acc) else `(term| fun $hpId:ident => $acc)
+    match f.codecTerm?, xId? with
+    | some inp, some xId =>
+        `(term| Qed.protoPrefix_step_map $rd ($xId.$(f.ident):ident) $hpreArg $(gtIds[i + 1]!) ($(mkIdent `Qed.Codec.fromProtoField_of_field) $inp $kLit $(tailIds[0]!) ($xId.$(f.ident):ident)) $contLam)
+    | _, _ =>
+        `(term| Qed.protoPrefix_step $rd $hpreArg $(gtIds[i + 1]!) $contLam)
+  let body ← Lang.foldlPQ ((Array.range n).extract 1 n) body fun acc j =>
+    `(term| have $(gtIds[j]!):ident : Qed.Proto.AllTagsGt $(numLit j) $(tailIds[j]!) := Qed.Proto.allTagsGt_step $(reads[j]!) $(gtIds[j + 1]!); $acc)
+  let body ← `(term| have $(gtIds[n]!):ident : Qed.Proto.AllTagsGt $(numLit n) $(tailIds[n]!) := Qed.Proto.allTagsGt_nil $(numLit n); $body)
+  let body ← Lang.foldlPQ (Array.range n) body fun acc i =>
+    `(term| let $(tailIds[i]!):ident := Qed.ToProtoField.encodeProtoField $(numLit (i + 1)) $(reads[i]!) ++ $(tailIds[i + 1]!); $acc)
+  `(term| let $(tailIds[n]!):ident : List (Nat × Qed.Proto.WireVal) := []; $body)
 
 @[noinline] def mkStructProtoCmdsPure (t : Ident) (fields : Array StructFieldSpec) (opts : StructProtoOpts := {}) : PureQuotM (Array (TSyntax `command)) := do
   let (tId, fsId) := (t.getId, mkIdent `fs)
@@ -174,9 +194,8 @@ private def mkIdxId (pfx : String) (i : Nat) : Ident := mkIdent (Name.mkSimple s
     ← `(command| def $fromId $[($cbns:ident : $cbts:term)]* ($fsId:ident : List (Nat × Qed.Proto.WireVal)) : Except String $tApp := $(← mkStructFromBody fs protoDecodes opts.invCheck?))] ++
     (← mkProtoWrapCmdsPure t toId fromId cbns cbts tApp (← appTo ⟨toId.raw⟩) (← appTo ⟨fromId.raw⟩) opts.emitBytesCodec)
   if !cbns.isEmpty || !opts.emitLawful then return cmds
-  let (pIdents, pHaveTacs) ← mkProtoFieldRoundtripTacsPure fields reads (some xId)
-  let (roundtripPf, thmId) := (← Lang.foldrPQ pIdents (← mkStructLeafPf xId opts.invCheck?) fun hp acc => `(term| Qed.exceptBind_eq $hp $acc), mkIdent (tId ++ `_fromProto_toProto))
-  return cmds ++ #[← `(command| private theorem $thmId ($xId:ident : $t) : $fromId ($toId $xId) = Except.ok $xId := by $[$pHaveTacs:tactic]*; unfold $fromId $toId; exact $roundtripPf),
+  let (roundtripPf, thmId) := (← mkProtoFieldRoundtripPure fields reads (← mkStructLeafPf xId opts.invCheck?) (some xId), mkIdent (tId ++ `_fromProto_toProto))
+  return cmds ++ #[← `(command| private theorem $thmId ($xId:ident : $t) : $fromId ($toId $xId) = Except.ok $xId := by unfold $fromId $toId; exact $roundtripPf),
     ← mkInstCmd tId `instLawfulProto ``Qed.LawfulProto t (← `(.ofFields $toId $fromId (fun $xId => $tagsPosPf) $thmId))]
 
 structure TaggedVariantSpec where mk :: (ctorName : Name) (wireTag : String) (fields : Array (Ident × String × Term)) deriving Inhabited

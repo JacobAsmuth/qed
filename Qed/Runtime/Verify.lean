@@ -341,6 +341,36 @@ mutual
         match ← try m.mvarId!.withContext do Meta.splitTarget? m.mvarId! catch _ => pure none with
         | some sgs => sgs.forM (proveGoalMVar fuel env); instantiateMVars m | none => modify (·.push m.mvarId!); return m
 
+  @[noinline] private partial def tryApplyStatelessValidLem (fuel : Nat) (env : Environment) (lem : Name) (lemTy : Expr)
+      (ctxV : HtmlCtx) (msgTy : Expr) (propsArg? : Option Expr) : ProveValidM (Option Expr) := do
+    match fuel with
+    | 0 => return none
+    | fuel + 1 =>
+        let baseArgs : Array Expr := match propsArg? with | some p => #[msgTy, p] | none => #[msgTy]
+        let instTy ← Meta.instantiateForall lemTy baseArgs
+        let (hyps, concl) ← Meta.forallTelescopeReducing instTy fun fvs body => do
+          return (← fvs.mapM (fun fv => do instantiateMVars (← Meta.inferType fv)), ← instantiateMVars body)
+        let some (_, lhsRaw, rhs) := concl.consumeMData.headBeta.eq? | return none
+        unless rhs.consumeMData.isConstOf ``Bool.true do return none
+        let lhs := lhsRaw.consumeMData.headBeta
+        unless lhs.isAppOfArity ``Html.validIn 3 do return none
+        let some lemCtxV ← htmlCtxVal? lhs.getAppArgs[1]! | return none
+        unless lemCtxV == ctxV do return none
+        let mut hProofs : Array Expr := #[]
+        for hTy in hyps do
+          let some (_, hLhsRaw, hRhs) := hTy.consumeMData.headBeta.eq? | return none
+          unless hRhs.consumeMData.isConstOf ``Bool.true do return none
+          let hLhs := hLhsRaw.consumeMData.headBeta; let ha := hLhs.getAppArgs
+          if hLhs.isAppOfArity ``Html.validIn 3 then
+            let some hcV ← htmlCtxVal? ha[1]! | return none
+            hProofs := hProofs.push (← proveNode fuel env .html hcV ha[1]! ha[0]! ha[2]!)
+          else if hLhs.isAppOfArity ``Html.validListIn 3 then
+            let some hcV ← htmlCtxVal? ha[1]! | return none
+            hProofs := hProofs.push (← proveNodeList fuel env .html hcV ha[1]! ha[0]! ha[2]!)
+          else return none
+        let pf := mkAppNode lem (baseArgs ++ hProofs)
+        return some pf
+
   @[noinline] private partial def proveHtmlNode (fuel : Nat) (env : Environment) (ctxV : HtmlCtx) (ctxE msgTy node goalTy : Expr) : ProveValidM (Option Expr) := do
     let a := node.getAppArgs; let fn? := node.getAppFn.constName?; let recH := proveNode fuel env .html ctxV ctxE msgTy
     if let some pf ← proveWrapper? htmlNodeWrappers fn? a ctxE msgTy (proveNode fuel env .html ctxV ctxE) then return some pf
@@ -370,6 +400,11 @@ mutual
           if env.contains lem then
             let k := sz - 3; let pf := mkAppNode lem (a.extract 0 k ++ #[toExpr ctxV.inForm] ++ a.extract k sz)
             if ← Meta.isTypeCorrect pf then return some pf
+        if fn.getString! == "view" && (sz == 1 || sz == 2) then
+          let lem := fn.getPrefix ++ `_validIn_view
+          if let some (.thmInfo ti) := env.find? lem then
+            if let some pf ← tryApplyStatelessValidLem fuel env lem ti.type ctxV msgTy (if sz == 2 then some a[1]! else none) then
+              return some pf
         if ← isUnfoldableUserDef env true fn then
           if let some (.defnInfo d) := env.find? fn then
             if !d.value.getUsedConstants.any fun c => c == fn || c == ``WellFounded.fix then
@@ -403,11 +438,13 @@ mutual
     | _, _ => pure none
 
   @[noinline] private partial def proveNode (fuel : Nat) (env : Environment) (kind : TargetKind) (ctxV : HtmlCtx) (ctxE msgTy node : Expr) : ProveValidM Expr := do
-    let goalTy := mkBoolEqTrue <| mkApp3 (mkConst ``Html.validIn) msgTy ctxE <| match kind with | .html => node | .view σ s => mkApp4 (mkConst ``View.render) σ msgTy node s
     match fuel with
-    | 0 => emitValidMVar goalTy
+    | 0 =>
+        let goalTy := mkBoolEqTrue <| mkApp3 (mkConst ``Html.validIn) msgTy ctxE <| match kind with | .html => node | .view σ s => mkApp4 (mkConst ``View.render) σ msgTy node s
+        emitValidMVar goalTy
     | fuel + 1 =>
         let node ← stripLetProj stripLetFuel node; let a := node.getAppArgs
+        let goalTy := mkBoolEqTrue <| mkApp3 (mkConst ``Html.validIn) msgTy ctxE <| match kind with | .html => node | .view σ s => mkApp4 (mkConst ``View.render) σ msgTy node s
         let elemArgs? := match kind with
           | .html => if node.isAppOfArity ``Html.element 4 || node.isAppOfArity ``Qed.el 4 then some (a[1]!, a[2]!, a[3]!) else none
           | .view _ _ => if node.isAppOfArity ``View.element 5 || node.isAppOfArity ``V.el 5 then some (a[2]!, a[3]!, a[4]!) else none
@@ -429,11 +466,13 @@ mutual
         emitValidMVar goalTy
 
   @[noinline] private partial def proveNodeList (fuel : Nat) (env : Environment) (kind : TargetKind) (ctxV : HtmlCtx) (ctxE msgTy cs : Expr) : ProveValidM Expr := do
-    let goalTy := mkBoolEqTrue <| mkApp3 (mkConst ``Html.validListIn) msgTy ctxE <| match kind with | .html => cs | .view σ s => mkApp4 (mkConst ``View.renderEach) σ msgTy cs s
     match fuel with
-    | 0 => emitValidMVar goalTy
+    | 0 =>
+        let goalTy := mkBoolEqTrue <| mkApp3 (mkConst ``Html.validListIn) msgTy ctxE <| match kind with | .html => cs | .view σ s => mkApp4 (mkConst ``View.renderEach) σ msgTy cs s
+        emitValidMVar goalTy
     | fuel + 1 =>
         let cs ← stripLetProj stripLetFuel cs; let a := cs.getAppArgs; let fn? := cs.getAppFn.constName?
+        let goalTy := mkBoolEqTrue <| mkApp3 (mkConst ``Html.validListIn) msgTy ctxE <| match kind with | .html => cs | .view σ s => mkApp4 (mkConst ``View.renderEach) σ msgTy cs s
         if fn? == some `Qed.ForEachItems.toList || fn? == some ``Qed.mapList then
           if let some csUnf ← Meta.unfoldDefinition? cs then return ← proveNodeList fuel env kind ctxV ctxE msgTy csUnf
         let listSpec : ListCombinatorSpec := match kind with
@@ -648,5 +687,71 @@ elab "qedProveValidHtml" : tactic => runProveValidHtml
 elab "qedProveDehydrateView" : tactic => runProveDehydrate false
 elab "qedProveDehydrateInv" : tactic => runProveDehydrate true
 elab "qedProveViewEquiv" appId:ident viewId:ident : tactic => runProveViewEquiv appId viewId
+
+private def rootCtxForTag : Option String → HtmlCtx
+  | some "li" => { mode := .ulOl }
+  | some "dt" | some "dd" => { mode := .dl }
+  | some "tr" => { mode := .tableSection }
+  | some "td" | some "th" => { mode := .tableRow }
+  | some "option" | some "optgroup" => { mode := .select }
+  | _ => {}
+
+@[noinline] def tryEmitStatelessValidView (compFullName : Name) (needsProps : Bool) (rootTag? : Option String) (ref : Syntax) : Command.CommandElabM Unit := do
+  let viewName := compFullName ++ `view
+  let propsName := compFullName ++ `Props
+  let thmName := compFullName ++ `_validIn_view
+  let env ← getEnv
+  unless env.contains viewName && (!needsProps || env.contains propsName) do return
+  let rootCtx := rootCtxForTag rootTag?; let rootCtxE := htmlCtxExpr rootCtx
+  Elab.withEnableInfoTree false <| Command.liftTermElabM do
+    let saved ← saveState
+    try
+      let thmOpt? ← withLocalDecl `msg .implicit (mkSort Level.one) fun msgFv => do
+        let runWith (baseFvs : Array Expr) (viewApp : Expr) : MetaM (Option (Expr × Expr)) := do
+          let some viewUnf ← Meta.unfoldDefinition? viewApp | return none
+          let (pf0, residuals) ← (proveNode 2048 env .html rootCtx rootCtxE msgFv viewUnf).run #[]
+          let mut pf ← instantiateMVars pf0
+          let mut hypPairs : Array (Expr × Array MVarId) := #[]
+          let allowedFvs : Std.HashSet FVarId := baseFvs.foldl (fun s fv => s.insert fv.fvarId!) {}
+          for mv in residuals do
+            if ← mv.isAssigned then continue
+            let rTy ← mv.withContext do instantiateMVars (← mv.getType)
+            if rTy.hasMVar then return none
+            let some (_, rLhsRaw, rRhs) := rTy.consumeMData.headBeta.eq? | return none
+            unless rRhs.consumeMData.isConstOf ``Bool.true do return none
+            let rLhs := rLhsRaw.consumeMData.headBeta
+            unless rLhs.isAppOfArity ``Html.validIn 3 || rLhs.isAppOfArity ``Html.validListIn 3 do return none
+            if (← htmlCtxVal? rLhs.getAppArgs[1]!).isNone then return none
+            let usedFvs := (Lean.collectFVars {} rTy).fvarSet
+            if usedFvs.any (!allowedFvs.contains ·) then return none
+            match hypPairs.findIdx? (·.1 == rTy) with
+            | some idx => let (t, ms) := hypPairs[idx]!; hypPairs := hypPairs.set! idx (t, ms.push mv)
+            | none => hypPairs := hypPairs.push (rTy, #[mv])
+          let rec bindHyps (i : Nat) (hFvs : Array Expr) (pfCur : Expr) : MetaM (Option (Expr × Expr)) := do
+            if h : i < hypPairs.size then
+              let (hTy, mvs) := hypPairs[i]
+              withLocalDeclD (Name.mkSimple s!"_hv{i}") hTy fun hFv => do
+                let pfNext := pfCur.replace fun e => match e with
+                  | .mvar mid => if mvs.contains mid then some hFv else none
+                  | _ => none
+                bindHyps (i + 1) (hFvs.push hFv) pfNext
+            else
+              let allFvs := baseFvs ++ hFvs
+              let goalTy := mkBoolEqTrue (mkApp3 (mkConst ``Html.validIn) msgFv rootCtxE viewApp)
+              let fullTy ← mkForallFVars allFvs goalTy
+              let fullPf ← mkLambdaFVars allFvs pfCur
+              if fullTy.hasMVar || fullPf.hasMVar || fullPf.hasSorry then return none
+              return some (fullTy, fullPf)
+          bindHyps 0 #[] pf
+        if needsProps then
+          withLocalDeclD `p (mkApp (mkConst propsName) msgFv) fun pFv =>
+            runWith #[msgFv, pFv] (mkApp2 (mkConst viewName) msgFv pFv)
+        else
+          runWith #[msgFv] (mkApp (mkConst viewName) msgFv)
+      if let some (ty, pf) := thmOpt? then
+        addDecl (.thmDecl { name := thmName, levelParams := [], type := ty, value := pf })
+        addDeclarationRangesFromSyntax thmName ref
+      else restoreState saved
+    catch _ => restoreState saved
 
 end Qed

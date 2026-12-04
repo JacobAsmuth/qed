@@ -1744,6 +1744,7 @@ end
   if (← getGoals).isEmpty then return
   let (fnSimpCtx, fnSimpSP) ← mkCachedSimpCtx "fnContract" fnContractSimpNames { zetaDelta := false } #[``fnReduceStrLen]
   forEachGoal fun g => do
+    Meta.resetCache
     if ← tryCloseFnAtom g then setGoals []; return
     runUnfoldPresent #[]
     if let g1 :: rest1 ← getGoals then
@@ -1760,6 +1761,7 @@ end
     else
       restoreState savedFail
       forEachGoal fun g => do
+        Meta.resetCache
         let saved ← saveState
         let rem ← closePropGoalTactic g extra (allowUserUnfold := true)
         if rem.isEmpty then setGoals [] else restoreState saved
@@ -1773,6 +1775,7 @@ end
   let ctx ← mkLoopProveCtx loopTacs true diagRef
   setGoals gs
   forEachGoal fun g => do
+    Meta.resetCache
     if ← proveForLoopsInGoal ctx 8 g then setGoals []
     else if ← tryCloseLoopInvCheck g then setGoals []
   if !(← getGoals).isEmpty then

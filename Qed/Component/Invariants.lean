@@ -14,7 +14,7 @@ def resolveInvIdent (invStx : Syntax) (compId : Name) : Ident :=
     so large component definitions do not starve their `invariant` or `example` clauses. -/
 def elabIsolatedTheorem (cmd : CmdStx) : CommandElabM Unit := do
   let saved ← IO.getNumHeartbeats; IO.setNumHeartbeats 0
-  try elabCommand cmd finally IO.setNumHeartbeats saved
+  try Elab.withEnableInfoTree false (elabCommand cmd) finally IO.setNumHeartbeats saved
 
 @[noinline] private def lowerCompExprs (mode : ExprMode) (xs : Array Syntax) : CommandElabM (Array Term) :=
   Lang.mapCmd xs (lowerCompExpr mode)

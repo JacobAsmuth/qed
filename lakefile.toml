@@ -9,17 +9,21 @@ path = ".lake/build/lib/libqed_server.a"
 name = "Qed"
 
 [[lean_lib]]
+name = "QedElab"
+precompileModules = true
+
+[[lean_lib]]
 name = "QedRuntime"
 roots = [
   "Qed.Auth.Core", "Qed.Base64", "Qed.Cloud.Env", "Qed.Cloud.Gcp", "Qed.Collection",
   "Qed.Date", "Qed.Dict", "Qed.Diff", "Qed.Field", "Qed.Html", "Qed.Invariant.Predicates",
   "Qed.Invariant.Reachability", "Qed.Json", "Qed.Json.Basic",
-  "Qed.Json.Lawful", "Qed.Json.Proofs", "Qed.Notation", "Qed.Proto.Basic", "Qed.Proto.Lawful",
+  "Qed.Json.Lawful", "Qed.Json.Proofs", "Qed.Notation", "Qed.Prelude", "Qed.Proto.Basic", "Qed.Proto.Lawful",
   "Qed.Proto.Proofs", "Qed.Render", "Qed.Resource", "Qed.Resource.Basic", "Qed.Router.Basic",
-  "Qed.Runtime.AppCore", "Qed.Runtime.Cmd", "Qed.Runtime.LocalCore", "Qed.Runtime.ValidLemmas",
+  "Qed.Runtime.App", "Qed.Runtime.AppCore", "Qed.Runtime.Cmd", "Qed.Runtime.LocalCore", "Qed.Runtime.ValidLemmas",
   "Qed.Schema.Codec", "Qed.Server.Core", "Qed.Server.Db.Core", "Qed.Server.Db.Runtime",
   "Qed.Server.Eval", "Qed.Server.ExternalCore", "Qed.Socket", "Qed.Socket.Basic",
-  "Qed.Speculative.Core", "Qed.Ssr", "Qed.Style.Contrast", "Qed.Style.Core", "Qed.Verify.Lemmas", "Qed.View.Core"
+  "Qed.Speculative.Core", "Qed.Speculative.Proofs", "Qed.Ssr", "Qed.Style.Contrast", "Qed.Style.Core", "Qed.Syntax", "Qed.Verify.Lemmas", "Qed.View.Core"
 ]
 moreLeancArgs = ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 

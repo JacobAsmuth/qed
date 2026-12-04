@@ -1,7 +1,12 @@
-import Qed.Json.Basic
-import Qed.Cloud.Gcp
-import Qed.Auth.Core
-import Qed.Server.Core
+module
+prelude
+public import Qed.Prelude
+public import Qed.Json.Basic
+public import Qed.Cloud.Gcp
+public import Qed.Auth.Core
+public import Qed.Server.Core
+
+@[expose] public section
 
 namespace Qed.Deploy
 open Qed.Cloud
@@ -50,7 +55,7 @@ structure EnvFootprint where
   (ephemeralDbs : List String := []) (authTarget? : Option AuthEnvTarget := none)
 deriving Inhabited, DecidableEq
 
-private def dedupSecretsByEnvVar (xs : List SecretRef) : List SecretRef :=
+def dedupSecretsByEnvVar (xs : List SecretRef) : List SecretRef :=
   xs.foldl (init := []) fun acc s => if acc.any (·.envVar == s.envVar) then acc else acc ++ [s]
 
 def DeployManifest.footprintFor (m : DeployManifest) (env : DeployEnv) : EnvFootprint :=
@@ -74,7 +79,7 @@ def DeployManifest.envs (m : DeployManifest) : EnvMap EnvFootprint :=
 
 abbrev isValidEnvKey : String → Bool := Qed.Server.isValidEnvVarName
 
-private def isPrivateOrMetadataHost (host : String) : Bool :=
+def isPrivateOrMetadataHost (host : String) : Bool :=
   let low := Qed.Str.toLower host
   low == "metadata.google.internal" || [".internal", ".localdomain", ".home.arpa"].any (Qed.Str.endsWith low ·) ||
   (parseIpv4UInt32 low).any fun ip =>
@@ -100,9 +105,9 @@ def isValidAssetPath (p : String) : Bool :=
       let lastOk := (segs.getLast?.map fun last => let low := last.map asciiToLower; low != Qed.Str.toChars "qed_deploy.json" && low != Qed.Str.toChars "qed_manifest.json").getD false
       lastOk && segs.all fun seg => !seg.isEmpty && seg != ['.'] && seg != ['.', '.']
 
-private def checkAll (xs : List (Bool × String)) : Except String Unit :=
+def checkAll (xs : List (Bool × String)) : Except String Unit :=
   xs.forM fun (bad, msg) => if bad then .error s!"deploy manifest: {msg}" else .ok ()
-private def checkEach {α : Type} (xs : List α) (ok : α → Bool) (err : α → String) : Except String Unit :=
+def checkEach {α : Type} (xs : List α) (ok : α → Bool) (err : α → String) : Except String Unit :=
   xs.forM fun x => if ok x then .ok () else .error s!"deploy manifest: {err x}"
 
 def validateAuthManifest (a : DeployAuthManifest) : Except String Unit :=
@@ -151,12 +156,12 @@ theorem validate_default_ok : ({} : DeployManifest).validate = .ok () := rfl
 
 /-! ### Deterministic JSON Serialization -/
 
-private def optJson {α : Type} (o : Option α) (f : α → Json) : Json := (o.map f).getD .null
-private def jArr {α : Type} (xs : List α) (f : α → Json) : Json := .arr (xs.map f)
-private def strObj (fs : List (String × String)) : Json := .obj (fs.map fun (k, v) => (k, .str v))
-private def boolFs (fs : List (String × Bool)) : List (String × Json) := fs.map fun (k, v) => (k, .bool v)
+def optJson {α : Type} (o : Option α) (f : α → Json) : Json := (o.map f).getD .null
+def jArr {α : Type} (xs : List α) (f : α → Json) : Json := .arr (xs.map f)
+def strObj (fs : List (String × String)) : Json := .obj (fs.map fun (k, v) => (k, .str v))
+def boolFs (fs : List (String × Bool)) : List (String × Json) := fs.map fun (k, v) => (k, .bool v)
 
-private def footprintToJson (fp : EnvFootprint) : Json := .obj [
+def footprintToJson (fp : EnvFootprint) : Json := .obj [
   ("secrets", toJson (fp.secrets.map (·.envVar))), ("egress", toJson fp.egress),
   ("managedDbs", jArr fp.managedDbs fun (nm, cl) => strObj [("name", nm), ("cluster", match cl with | .prodCluster => "prod" | .nonProdCluster => "nonProd")]),
   ("ephemeralDbs", toJson fp.ephemeralDbs),
@@ -197,3 +202,5 @@ def DeployManifest.toJson (m : DeployManifest) : Json :=
 def DeployManifest.render (m : DeployManifest) : String := Json.render m.toJson
 
 end Qed.Deploy
+
+end

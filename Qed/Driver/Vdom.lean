@@ -1,7 +1,12 @@
-import Qed.Render
-import Qed.Diff
-import Qed.Dom
-import Qed.View.Core
+module
+prelude
+public import Qed.Prelude
+public import Qed.Render
+public import Qed.Diff
+public import Qed.Dom
+public import Qed.View.Core
+
+public section
 
 namespace Qed
 
@@ -108,13 +113,13 @@ def registerHandler {α : Type} (tbl : IO.Ref (Array α)) (node : Dom.Node) (key
       if i < ts.size then tbl.set (ts.set! i v); return
   tbl.set (ts.push v); Dom.setAttribute node key next
 
-@[inline] private def listenEv (e : String) : IO Unit := Dom.effect "event.listen" e "" ""
+@[inline] def listenEv (e : String) : IO Unit := Dom.effect "event.listen" e "" ""
 private def allocSigSlot (h : Handlers msg) (name : String) (m : msg) : IO Nat := do
   let ts ← h.click.get; let i := ts.size; h.click.set (ts.push m); Dom.setSigSlot name (UInt32.ofNat (i + 1)); pure i
 
 abbrev DomM (msg : Type) := ReaderT (Handlers msg) IO
 
-@[instance_reducible] private def domMBase : MonadDom msg (DomM msg) :=
+@[instance_reducible] def domMBase : MonadDom msg (DomM msg) :=
   { createElement := fun a b => Dom.createElement a b, createText := fun a => Dom.createText a, createFragment := Dom.createFragment,
     childNamespace := fun a => Dom.childNamespace a, setAttribute := fun a b c => Dom.setAttribute a b c,
     removeAttribute := fun a b => Dom.removeAttribute a b, retainAttributes := fun a b => Dom.retainAttributes a b,
@@ -218,3 +223,5 @@ def patchHtmlSubtreeM [MonadDom msg m] (parent : Dom.Node) (index : UInt32) (nod
 @[noinline] def patchHtmlSubtree (h : Handlers msg) (parent : Dom.Node) (index : UInt32) (node : Dom.Node) (oldHtml newHtml : Html msg) : IO Dom.Node :=
   ReaderT.run (patchHtmlSubtreeM (m := DomM msg) parent index node oldHtml newHtml) h
 end Qed
+
+end

@@ -1,5 +1,10 @@
-import Qed.Server.Core
-import Qed.Base64
+module
+prelude
+public import Qed.Prelude
+public import Qed.Server.Core
+public import Qed.Base64
+
+public section
 
 namespace Qed.Server.Prim
 
@@ -180,3 +185,5 @@ def serveNative {Req Ctx Frag : Type} (host : String) (port : UInt16) (numWorker
     (fun r b ip => return (← onBody r b ip, ByteArray.empty)) (fun ctx rx frag subs _ => onWsBytes ctx rx frag subs) onWsLeave onWsProject
 
 end Qed.Server.Prim
+
+end

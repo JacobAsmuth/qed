@@ -1,6 +1,13 @@
-import Qed.Driver.Template
-import Qed.Runtime.AppCore
-import Qed.Ssr
+module
+public import Qed.Driver.Template
+import all Qed.Driver.Vdom
+import all Qed.Driver.Template
+public import Qed.Runtime.AppCore
+import all Qed.Runtime.AppCore
+public import Qed.Ssr
+import all Qed.Ssr
+
+@[expose] public section
 
 namespace Qed
 variable {msg : Type}
@@ -453,7 +460,9 @@ private theorem ofManagedName?_lit {s : String} {ls : List Char} {r : Option Att
 private theorem ofManagedName?_val : AttrSlot.ofManagedName? "value" = some .val := ofManagedName?_lit rfl (by rintro ⟨_, h⟩; cases h) (by rintro ⟨_, h⟩; cases h) rfl
 private theorem ofManagedName?_chk : AttrSlot.ofManagedName? "checked" = some .chk := ofManagedName?_lit rfl (by rintro ⟨_, h⟩; cases h) (by rintro ⟨_, h⟩; cases h) rfl
 private theorem ofManagedName?_signal : AttrSlot.ofManagedName? "data-qed-signal" = none := ofManagedName?_lit (ls := ['d','a','t','a','-','q','e','d','-','s','i','g','n','a','l']) rfl (by rintro ⟨_, h⟩; cases h) (by rintro ⟨_, h⟩; cases h) rfl
-private theorem isSpec_class : isSpecialManagedKey "class" = false := by decide
+private theorem isSpec_class : isSpecialManagedKey "class" = false := by
+  have hl : "class".toList = ['c','l','a','s','s'] := rfl
+  simp only [isSpecialManagedKey, Bool.or_eq_false_iff, not_sw_of_toList hl on_toList (by rintro ⟨_, h⟩; cases h), not_sw_of_toList hl onv_toList (by rintro ⟨_, h⟩; cases h)]; exact ⟨⟨⟨⟨by decide, by decide⟩, trivial⟩, trivial⟩, by decide⟩
 private theorem isSpec_local : isSpecialManagedKey "data-qed-local" = false := by
   have hl : "data-qed-local".toList = ['d','a','t','a','-','q','e','d','-','l','o','c','a','l'] := rfl
   simp only [isSpecialManagedKey, Bool.or_eq_false_iff, not_sw_of_toList hl on_toList (by rintro ⟨_, h⟩; cases h), not_sw_of_toList hl onv_toList (by rintro ⟨_, h⟩; cases h)]; exact ⟨⟨⟨⟨by decide, by decide⟩, trivial⟩, trivial⟩, by decide⟩
@@ -681,7 +690,7 @@ theorem buildDomListM_step (childNs : String) (parent : Dom.Node) (c : Html msg)
 private abbrev BuildDomPost (ns : String) (h : Html msg) (a : DomArena msg) (f : Nat) : Prop :=
   let (root, a') := (buildDomM (m := ArenaM msg) ns h).run a
   a.nextId ≤ root.toNat ∧ root.toNat < a'.nextId ∧ ArenaExt a a' (fun _ => False) (htmlNodeCount h) ∧ SubtreeInRange f a' a.nextId a'.nextId root ∧ readDomTree f a' root = specDom ns h ∧ (h.DomClean = true → CleanDomSubtree f ns h a' (fun k => a.nextId ≤ k ∧ k < a'.nextId) root)
-private abbrev BuildDomListPost (childNs : String) (cs : List (Html msg)) (aBase : DomArena msg) (parent : Dom.Node) (mkPar : List Dom.Node → ArenaEntry msg) (acc : List Dom.Node) (f : Nat) : Prop :=
+abbrev BuildDomListPost (childNs : String) (cs : List (Html msg)) (aBase : DomArena msg) (parent : Dom.Node) (mkPar : List Dom.Node → ArenaEntry msg) (acc : List Dom.Node) (f : Nat) : Prop :=
   let aIn := aBase.set parent (mkPar acc); let aOut := ((buildDomListM (m := ArenaM msg) childNs parent cs).run aIn).2
   ∃ (csNew : List Dom.Node) (aBase' : DomArena msg), aOut = aBase'.set parent (mkPar (acc ++ csNew)) ∧ ArenaExt aBase aOut (· = parent.toNat) (htmlListNodeCount cs) ∧
     ((∀ c ∈ acc, SubtreeInRange f aIn (parent.toNat + 1) aBase.nextId c) → (∀ c ∈ acc ++ csNew, SubtreeInRange f aOut (parent.toNat + 1) aOut.nextId c) ∧ (acc ++ csNew).map (readDomTree f aOut) = acc.map (readDomTree f aIn) ++ specDomList childNs cs) ∧
@@ -801,3 +810,5 @@ theorem buildDomListM_sameDom (ns : String) (parent : Dom.Node) (cs : List (Html
     (buildDomListM (m := ArenaM msg) ns parent cs a₁).2.SameDom (buildDomListM (m := ArenaM msg) ns parent cs a₂).2 := (buildDomListM_metaIndep ns parent cs).sameDom hs
 
 end Qed
+
+end

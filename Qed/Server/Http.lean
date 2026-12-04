@@ -1,4 +1,13 @@
-import Qed.Server.Net
+module
+prelude
+public import Qed.Prelude
+public import Qed.Server.Net
+import all Qed.Server.Net
+import Init.Data.String.Lemmas
+import Init.Data.UInt.Lemmas
+
+public section
+
 namespace Qed.Server.Http
 open Qed.Server.Net
 
@@ -15,7 +24,7 @@ structure ReqHdrMeta where
 
 structure ParsedReqHead extends ReqHdrMeta where
   (method target : String) (isHttp11 : Bool) (contentLen : Nat) (pathOnly : String := target) (query : String := "")
-private structure HdrFoldState extends ReqHdrMeta where (contentLen? : Option Nat) (hostCount : Nat)
+structure HdrFoldState extends ReqHdrMeta where (contentLen? : Option Nat) (hostCount : Nat)
 
 @[inline] private def isHostHeader (k : String) : Bool := k.utf8ByteSize == 4 && (k == "Host" || k == "host" || k.toLower == "host")
 private theorem isHostHeader_imp_toLower (k : String) (h : isHostHeader k = true) : (k.toLower == "host") = true := by
@@ -538,3 +547,5 @@ theorem decodeWsFrame_rejects_unmasked (b0 b1 : UInt8) (rest : Array UInt8) (hun
 theorem decodeWsFrame_rejects_rsv (b0 b1 : UInt8) (rest : Array UInt8) (hrsv : ((b0 >>> 4) &&& 0x07) ≠ 0) :
     decodeWsFrame (ByteArray.mk (#[b0, b1] ++ rest)) 0 = .protocolErr 1002 := by simp only [decodeWsFrame, ByteArray.getElem_eq_getElem_data]; simp [ByteArray.size, -ByteArray.size_data, hrsv]
 end Qed.Server.Http
+
+end

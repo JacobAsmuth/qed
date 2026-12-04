@@ -1,4 +1,9 @@
-import Qed.Driver.Vdom
+module
+prelude
+public import Qed.Prelude
+public import Qed.Driver.Vdom
+
+public section
 
 namespace Qed
 
@@ -373,3 +378,5 @@ end
 @[noinline] def patchView (h : Handlers msg) (parent : Dom.Node) (index : UInt32) (v : View σ msg) (s : σ) (st : VState σ msg) : IO (VState σ msg) := ReaderT.run (patchViewM (m := DomM msg) parent index v s st) h
 @[noinline] def hydrateView (h : Handlers msg) (v : View σ msg) (s : σ) (node : Dom.Node) : IO (VState σ msg) := ReaderT.run (hydrateViewM (m := DomM msg) v s node) h
 end Qed
+
+end

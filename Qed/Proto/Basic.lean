@@ -1,4 +1,12 @@
-import Qed.Html
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+import Init.Data.UInt.Lemmas
+import Init.Data.Nat.Bitwise.Lemmas
+import Init.Data.String.Lemmas
+
+@[expose] public section
 
 namespace Qed
 
@@ -14,11 +22,11 @@ def zigzagEncode : Int → Nat | .ofNat n => 2 * n | .negSucc n => 2 * n + 1
 def zigzagDecode (n : Nat) : Int := if n % 2 == 0 then .ofNat (n / 2) else .negSucc (n / 2)
 theorem zigzagDecode_zigzagEncode (i : Int) : zigzagDecode (zigzagEncode i) = i := by cases i <;> simp [zigzagEncode, zigzagDecode] <;> omega
 
-private def encodeVarintWF (n : Nat) : List UInt8 :=
+def encodeVarintWF (n : Nat) : List UInt8 :=
   if n < 128 then [UInt8.ofNat n] else UInt8.ofNat (n % 128 + 128) :: encodeVarintWF (n / 128)
 termination_by n
 
-private def encodeVarintFuel : Nat → Nat → List UInt8 :=
+def encodeVarintFuel : Nat → Nat → List UInt8 :=
   Nat.rec encodeVarintWF fun _ ih n =>
     if n < 128 then [UInt8.ofNat n] else UInt8.ofNat (n % 128 + 128) :: ih (n / 128)
 
@@ -157,7 +165,7 @@ def decodeFrameList (bs : List UInt8) : Except String (List UInt8 × List UInt8)
 
 @[inline] def unhexByte (hi lo : Char) : Option UInt8 := (unhexNat? hi).bind fun h => (unhexNat? lo).map fun l => UInt8.ofNat (h * 16 + l)
 def encodeHexList : List UInt8 → List Char | [] => [] | b :: bs => hexDigitLower (b.toNat / 16) :: hexDigitLower (b.toNat % 16) :: encodeHexList bs
-private def decodeHexAux : Option Char → List Char → Option (List UInt8)
+def decodeHexAux : Option Char → List Char → Option (List UInt8)
   | none, [] => some []
   | some _, [] => none
   | none, c :: rest => decodeHexAux (some c) rest
@@ -216,3 +224,5 @@ def decodeHexFast (s : String) : Except String ByteArray :=
 
 end Proto
 end Qed
+
+end

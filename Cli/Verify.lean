@@ -30,7 +30,7 @@ private def kwFlags : Std.HashMap String UInt32 :=
   ].foldl (init := {}) fun m (bit, ws) => ws.foldl (init := m) fun acc w => acc.insert w ((acc.getD w 0) ||| bit)
 
 private def builtinQedFStrLine : String :=
-  "@[qedExpr_parser] def qedFStr        : Parser := leading_parser:maxPrec atomic (kw \"f\" >> checkNoWsBefore \"\") >> interpolatedStr (categoryParser `qedExpr 0)"
+  "def qedFStr        : Parser := leading_parser:maxPrec atomic (kw \"f\" >> checkNoWsBefore \"\") >> interpolatedStr (categoryParser `qedExpr 0)"
 
 private structure DelimBalance where (seen : Bool := false) (cur minD : Int := 0)
 
@@ -485,7 +485,7 @@ private def findForbiddenTokensWith (cs : Array Char) (toks : CustomTokenMap)
   if toks.hasExactDocOpener then mergeHits base (runForDoc true) else base
 
 private def isBuiltinQedFStrOnly (inRepo : Bool) (f : FilePath) (info : SyntaxScanInfo) : Bool :=
-  inRepo && (f.toString == "Qed/Lang.lean" || f.toString == "./Qed/Lang.lean") && info.interpCount == 1 && info.qedFStrInterpMatches == 1
+  inRepo && (f.toString == "QedElab/Lang.lean" || f.toString == "./QedElab/Lang.lean") && info.interpCount == 1 && info.qedFStrInterpMatches == 1
 
 private def addAllUnique (src arr : Array String) (seen : Std.HashSet String) : Array String × Std.HashSet String × Bool :=
   src.foldl (init := (arr, seen, false)) fun (a, s, ch) t => if s.contains t then (a, s, ch) else (a.push t, s.insert t, true)
@@ -570,32 +570,39 @@ private partial def reachesGraph (adj : Std.HashMap String (Array String)) (targ
           let vis' := vis.insert cur
           reachesGraph adj target (deps.foldl (init := rest) fun s dep => if !vis'.contains dep && adj.contains dep then dep :: s else s) vis'
 
+private def parsePublicImports (src : String) : Array String :=
+  (src.splitOn "\n").foldl (init := #[]) fun imps raw =>
+    match tokenizeCodeLine raw with
+    | "meta" :: "import" :: _ | "private" :: "meta" :: "import" :: _ => imps
+    | _ => imps ++ parseLeanImports raw
+
 @[noinline] def buildGraphClean : IO Bool := do
-  let qh ← frameworkHome; let qedDir := qh / "Qed"
+  let qh ← frameworkHome; let (qedDir, elabDir) := (qh / "Qed", qh / "QedElab")
   unless ← qedDir.pathExists do return true
-  let baseFiles ← collect qedDir "lean"
-  let files := if ← (qh / "Qed.lean").pathExists then baseFiles.push (qh / "Qed.lean") else baseFiles
+  let mut files ← collect qedDir "lean"
+  if ← (qh / "Qed.lean").pathExists then files := files.push (qh / "Qed.lean")
+  if ← elabDir.pathExists then files := files ++ (← collect elabDir "lean")
+  if ← (qh / "QedElab.lean").pathExists then files := files.push (qh / "QedElab.lean")
   let adj ← files.foldlM (init := ({} : Std.HashMap String (Array String))) fun m f => do
-    match pathToModule qh f with | some mod => return m.insert mod (parseLeanImports (← IO.FS.readFile f)) | none => return m
+    match pathToModule qh f with
+    | some mod =>
+        let src ← IO.FS.readFile f
+        let imps := if mod == "QedElab" then parsePublicImports src else parseLeanImports src
+        return m.insert mod imps
+    | none => return m
   let reaches (start target : String) : Bool := reachesGraph adj target [start] {}
-  let pureExact := #["Qed.Html", "Qed.Notation", "Qed.Router.Basic", "Qed.Diff", "Qed.Render", "Qed.View.Core", "Qed.Ssr", "Qed.Style.Contrast", "Qed.Auth.Core", "Qed.Resource", "Qed.Socket", "Qed.Driver",
-    "Qed.Invariant.Predicates", "Qed.Invariant.Reachability", "Qed.Verify.Lemmas", "Qed.Runtime.ValidLemmas",
-    "Qed.Schema.Codec", "Qed.Runtime.AppCore", "Qed.Runtime.LocalCore", "Qed.Runtime.Cmd", "Qed.Server.Core", "Qed.Server.ExternalCore", "Qed.Server.Eval", "Qed.Server.Http", "Qed.Server.Net",
-    "Qed.Server.Prim", "Qed.Server.Native", "Qed.Server.Db.Core", "Qed.Server.Db.Runtime", "Qed.Server.Db.PgWire",
-    "Qed.Server.Db.Migrate", "Qed.Server.Db.MigrateExec",
-    "Qed.Deploy", "Qed.Cloud.Env", "Qed.Cloud.Gcp", "Qed.Cloud.Protocol", "Qed.Cloud.Compile", "Qed.Cloud.Proofs", "Qed.Cloud.GcpApi", "Qed.Cloud.Executor"]
   let ok1 ← adj.toList.foldlM (init := true) fun ok (mod, _) => do
-    if (pureExact.contains mod || #["Qed.Driver.", "Qed.Socket.", "Qed.Speculative.", "Qed.Proofs."].any (mod.startsWith ·)) && reaches mod "Lean" then
+    if (mod == "Qed" || mod == "QedElab" || mod.startsWith "Qed.") && reaches mod "Lean" then
       IO.eprintln (red s!"  build-graph regression: pure module `{mod}` transitively imports `Lean`"); return false
     else return ok
   let ok2 ← #[
-      ("Qed.Style.Syntax", "Qed.Style.Proofs"), ("Qed.Component.Speculative", "Qed.Speculative.Proofs"),
+      ("QedElab.Style.Syntax", "Qed.Style.Proofs"), ("QedElab.Component.Speculative", "Qed.Speculative.Proofs"),
       ("Qed.Server.Core", "Qed.Json.Proofs"), ("Qed.Socket.Basic", "Qed.Json.Proofs"),
-      ("Qed.Server.Syntax", "Qed.Server.Core"), ("Qed.Server.FnElab", "Qed.Server.Invariant"),
-      ("Qed.Server.FnElab", "Qed.Server.External"), ("Qed.Invariant.State", "Qed.Runtime.App"),
-      ("Qed.Invariant.View", "Qed.Runtime.App"), ("Qed.Invariant.ForEach", "Qed.Runtime.App"),
-      ("Qed.Invariant.View", "Qed.Invariant.State"), ("Qed.Schema", "Qed.Runtime.Verify"),
-      ("Qed.Component.Rewrite", "Qed.Runtime.Verify")].foldlM (init := ok1) fun ok (src, dst) => do
+      ("QedElab.Server.Syntax", "Qed.Server.Core"), ("QedElab.Server.FnElab", "QedElab.Server.Invariant"),
+      ("QedElab.Server.FnElab", "QedElab.Server.External"), ("QedElab.Invariant.State", "Qed.Runtime.App"),
+      ("QedElab.Invariant.View", "Qed.Runtime.App"), ("QedElab.Invariant.ForEach", "Qed.Runtime.App"),
+      ("QedElab.Invariant.View", "QedElab.Invariant.State"), ("QedElab.Schema", "QedElab.Runtime.Verify"),
+      ("QedElab.Component.Rewrite", "QedElab.Runtime.Verify")].foldlM (init := ok1) fun ok (src, dst) => do
     if adj.contains src && reaches src dst then
       IO.eprintln (red s!"  build-graph regression: `{src}` reaches forbidden dependency `{dst}`"); return false
     else return ok
@@ -615,7 +622,7 @@ def kernelVerifyTarget (targetMod? : Option String := none) : IO (Array String �
   let (root, hasExamples) := (← webRoot, ← isInRepo)
   if hasExamples then
     let mods := targetMod?.elim id (fun tm ms => addUniq ms tm) (addUniq #[
-      "Qed", "Qed.Ui", "Qed.Driver", "Qed.Server.Native", "Qed.Server.Db.Migrate", "Qed.Server.Db.MigrateExec", "Qed.Cloud.Proofs", "Qed.Cloud.GcpApi", "Qed.Cloud.Executor",
+      "Qed", "Qed.Style.Proofs", "Qed.Ui", "Qed.Driver", "Qed.Server.Native", "Qed.Server.Db.Migrate", "Qed.Server.Db.MigrateExec", "Qed.Cloud.Proofs", "Qed.Cloud.GcpApi", "Qed.Cloud.Executor",
       "Qed.Proofs.DomArena", "Qed.Proofs.ViewPatch", "Qed.Proofs.KeyedReconcile", "Qed.Proofs.Hydration", "Js.Backend", "Js.Proofs",
       "Examples.Counter", "Examples.Todo", "Examples.Signup", "Examples.Chat", "Examples.Bookshelf", "Examples.CloudBooks", "Examples.LiveRoom",
       "QedTests.ServerChecks", "QedTests.DbChecks", "QedTests.SpeculativeChecks", "QedTests.JsGate", "QedTests.VerificationChecks", "QedTests.CloudChecks"] root)
@@ -663,7 +670,7 @@ private def spawnIf (cond : Bool) (act : IO Bool) : IO (Task (Except IO.Error Bo
   let hasExamples ← isInRepo
   let tGrep ← IO.asTask grepForbidden; let tEff ← spawnIf hasExamples effectsCovered
   let tGraph ← spawnIf hasExamples buildGraphClean; let tLp ← IO.asTask (if hasExamples then lakeEnvLeanPath else pure none)
-  let base ← if hasExamples then pure #["Qed", "Qed.Ui", "Qed.Driver", "QedServer", "QedProofs", "JsProofs", "qedjs", "Examples", "QedTests"]
+  let base ← if hasExamples then pure #["QedElab", "Qed", "Qed.Style.Proofs", "Qed.Ui", "Qed.Driver", "QedServer", "QedProofs", "JsProofs", "qedjs", "Examples", "QedTests"]
     else match targetMod? with
       | some tm => pure #[tm]
       | none => do let (root, jsMod) := (← webRoot, ← jsRoot); pure (if checkExterns && jsMod != root then #[root, jsMod] else #[root])

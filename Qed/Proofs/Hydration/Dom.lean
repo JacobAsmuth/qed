@@ -1,4 +1,8 @@
-import Qed.Proofs.DomSubtree
+module
+public import Qed.Proofs.DomSubtree
+import all Qed.Proofs.DomSubtree
+
+@[expose] public section
 
 namespace Qed
 variable {msg : Type}
@@ -78,7 +82,7 @@ theorem HydratableDomList_frame (f : Nat) (ns : String) (ds : List (Html msg)) (
     (hle : a.nextId ≤ a'.nextId) (hfr : ∀ m : Dom.Node, lo ≤ m.toNat → m.toNat < hi → a'.get m = a.get m) (h : HydratableDomList f ns ds a lo hi ns') : HydratableDomList f ns ds a' lo hi ns' :=
   HydratableDomListAux.imp hle (fun _ _ _ _ => HydratableDom_frame hle) hfr h
 
-private abbrev TextSlotAllocOut (a : DomArena msg) (ep : ElemPar msg) (inTextRun : Bool) (s : String) (moreInRun : Unit → Bool) (pre suf : List Dom.Node) : Prop :=
+abbrev TextSlotAllocOut (a : DomArena msg) (ep : ElemPar msg) (inTextRun : Bool) (s : String) (moreInRun : Unit → Bool) (pre suf : List Dom.Node) : Prop :=
   let tn := UInt32.ofNat a.nextId; let ((outNode, outRun), a') := (hydrateTextSlotM (m := ArenaM msg) ep.parent (UInt32.ofNat pre.length) inTextRun s moreInRun).run a
   outNode = tn ∧ outRun = inTextRun ∧ a'.nextId = a.nextId + 1 ∧ a'.get tn = .text s ∧ a'.get ep.parent = ep.entry (pre ++ tn :: suf) ∧ (∀ m : Dom.Node, m ≠ ep.parent → m ≠ tn → a'.get m = a.get m)
 theorem hydrateTextSlotM_alloc_spec (a : DomArena msg) (ep : ElemPar msg) (inTextRun : Bool) (s : String) (hcond : s = "" ∨ inTextRun = true)
@@ -346,3 +350,5 @@ theorem hydrateDomKidsM_spec (ep : ElemPar msg) (target : List (Html msg)) (inTe
   hydrateDomKidsM_spec_step ep (fun f' _ => hydrateDomM_spec (f := f')) target inTextRun pre domCs lo hi a hlen hbound hdep hparLo hpreSub hpar hdom
 
 end Qed
+
+end

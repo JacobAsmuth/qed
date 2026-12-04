@@ -1,4 +1,8 @@
-import Qed.Cloud.Compile
+module
+public import Qed.Cloud.Compile
+import all Qed.Cloud.Compile
+
+public section
 
 /-! ## Universal Formal Security & Rollout Proofs (`Qed.Cloud.Proofs`) -/
 
@@ -249,3 +253,5 @@ theorem planPreviewTeardown_never_targets_prod (live : GcpObservedState) (a : Gc
 theorem planPreviewTeardown_never_revokes_asset (live : GcpObservedState) (b : GcpIamBinding) (ha : GcpAction.revokeBinding b ∈ planPreviewTeardown live) : b.resource.isAsset = false := (planPreviewTeardown_mem_spec ha).2 b rfl
 
 end Qed.Cloud
+
+end

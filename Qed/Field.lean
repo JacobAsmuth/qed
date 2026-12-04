@@ -1,8 +1,14 @@
-import Qed.Collection
-import Qed.Html
-import Qed.Router.Basic
-import Qed.Json.Lawful
-import Qed.Proto.Lawful
+module
+prelude
+public import Qed.Prelude
+public import Qed.Collection
+public import Qed.Html
+public import Qed.Router.Basic
+public import Qed.Json.Lawful
+public import Qed.Proto.Lawful
+import Init.Data.String.Lemmas
+
+@[expose] public section
 
 namespace Qed
 
@@ -89,3 +95,5 @@ abbrev Ensured.ok {α : Type} {p : α → Prop} (e : Ensured α p) : p (Field.va
     Proto.encode e = Proto.encode e.val := rfl
 
 end Qed
+
+end

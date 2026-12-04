@@ -16,7 +16,7 @@ def indexHtml (dev : Bool) (hasStylesCss : Bool := false) (stylesheets : List St
   (if hasStylesCss then s!"<link rel=\"stylesheet\" data-qed-styles href=\"{Qed.escapeHtml stylesHref}\">" else "") ++
   s!"</head>\n<body><div id=\"app\">loading…</div>\n{if dev then "<script type=\"module\" src=\"/qed_dev.mjs\"></script>\n" else ""}<script type=\"module\" src=\"{Qed.escapeHtml hostScript}\"></script>\n</body>\n</html>\n"
 
-private def isFrameworkOrStdRoot (m : String) : Bool := ["Init", "Std", "Lean", "Lake", "Qed", "Js", "Cli"].contains ((m.splitOn ".").headD m)
+private def isFrameworkOrStdRoot (m : String) : Bool := ["Init", "Std", "Lean", "Lake", "Qed", "QedElab", "Js", "Cli"].contains ((m.splitOn ".").headD m)
 private def runtimeKws : List String := splitWords "def partial unsafe opaque initialize structure inductive class instance component server database service external fullstack schema enum router auth style deploy tokens"
 private def metaKws : List String := ["syntax", "macro", "macro_rules", "elab", "elab_rules"]
 private def metaAttrs : List String := ["command_parser", "term_parser", "parser", "macro", "command_elab", "term_elab", "tactic"]
@@ -33,9 +33,15 @@ private def isCompileTimeOnlyLocalMod (src : String) : Bool :=
             (ts.takeWhile (!String.endsWith · "]") ++ r.take 1, r.drop 1)
         | [] => ([], [])
       if attrs.any fun w => metaAttrs.contains (((w.replace "@[" "").replace "]" "").replace "," "") then (true, hr)
-      else match (match rest with | "noncomputable" :: r | "protected" :: r => r | xs => xs) with
-        | "private" :: _ | [] => (hm, hr)
-        | k :: _ => (hm || metaKws.contains k, hr || runtimeKws.contains k)
+      else
+        let rec stripMods : List String → Bool → List String × Bool
+          | "noncomputable" :: r, m | "protected" :: r, m | "public" :: r, m | "scoped" :: r, m => stripMods r m
+          | "meta" :: r, _ => stripMods r true
+          | xs, m => (xs, m)
+        match stripMods rest false with
+        | ("private" :: _, _) | ("import" :: _, _) | ([], _) => (hm, hr)
+        | (_, true) => (true, hr)
+        | (k :: _, false) => (hm || metaKws.contains k, hr || runtimeKws.contains k)
   hm && !hr
 
 private def readLocalImports (modName : String) : IO (List String × Bool × Bool) := do
@@ -259,6 +265,10 @@ private partial def skipBraceBlock (lines : Array String) (i : Nat) (depth : Int
   if i >= lines.size || depth <= 0 then i else skipBraceBlock lines (i + 1) (depth + braceDelta lines[i]!)
 private def isSkippableCTop (t : String) : Bool :=
   t.isEmpty || t.startsWith "//" || t.startsWith "#" || t.startsWith "}" || t.startsWith "extern \"C\""
+private def isInitFnSym (sym : String) : Bool :=
+  sym.startsWith "initialize_" || sym.startsWith "runtime_initialize_" || sym.startsWith "meta_initialize_"
+private def isQedInitSym (sym : String) : Bool :=
+  sym.startsWith "initialize_qed_" || sym.startsWith "runtime_initialize_qed_" || sym.startsWith "meta_initialize_qed_"
 private def isInitDeclLine (l : String) : Bool :=
   l.startsWith "lean_object* initialize_" || l.startsWith "lean_object* runtime_initialize_" ||
   l.startsWith "lean_object* meta_initialize_" || l.startsWith "void lean_initialize"
@@ -277,7 +287,7 @@ private partial def scanCSymsLoop (lines : Array String) (i : Nat)
     else if l.startsWith "LEAN_EXPORT " then
       scanCSymsLoop lines (i + 1) extNonInit extInit ((declSymName? l).elim localExp localExp.insert)
     else if l.startsWith "static " then scanCSymsLoop lines (i + 1) extNonInit extInit localExp
-    else if l.startsWith "lean_object* initialize_" && t.endsWith "(uint8_t builtin);" then
+    else if (l.startsWith "lean_object* initialize_" || l.startsWith "lean_object* runtime_initialize_" || l.startsWith "lean_object* meta_initialize_") && t.endsWith "(uint8_t builtin);" then
       let sym := ((l.drop 13).toString.splitOn "(").headD ""
       scanCSymsLoop lines (i + 1) extNonInit (if sym.isEmpty then extInit else extInit.insert sym) localExp
     else if t.endsWith ";" && !isInitDeclLine l then
@@ -322,7 +332,7 @@ private partial def indexCFileLoop (lines : Array String) (i : Nat) (idx : CFile
       let idx' := match declSymName? l with
         | none => idx
         | some sym =>
-            if sym.startsWith "initialize_" then { idx with initStmts := parseInitBodyLoop bodyLines 0 idx.initStmts }
+            if isInitFnSym sym then { idx with initStmts := parseInitBodyLoop bodyLines 0 idx.initStmts }
             else { idx with localDefs := idx.localDefs.insert sym (i, "\n".intercalate bodyLines.toList ++ "\n") }
       indexCFileLoop lines endIdx idx'
     else if (l.startsWith "LEAN_EXPORT " || l.startsWith "static ") && t.endsWith ";" then
@@ -344,13 +354,13 @@ private def hintPathsForSym (sym : String) (qedIrDir : FilePath) : IO (Array Fil
   if sym.contains "__private_" then
     for part in (sym.splitOn "__private_").drop 1 do
       let modRaw := (part.splitOn "_0__").headD ""
-      if modRaw.startsWith "Qed_" then
+      if modRaw.startsWith "Qed_" || modRaw.startsWith "QedElab_" then
         let p := qedIrDir / ((modRaw.replace "_" "/") ++ ".c")
         if ← p.pathExists then out := pushUniqPath out p
   let tail := (sym.splitOn "___at___00").getLastD sym
   let cleaned := match tail.splitOn "_0__" with | _ :: rest :: _ => rest | _ => tail
   let segs := (cleaned.splitOn "_").takeWhile isUpperStart
-  if segs.head? == some "Qed" then
+  if segs.head? == some "Qed" || segs.head? == some "QedElab" then
     for k in (List.range segs.length).reverse do
       let rel := "/".intercalate (segs.take (k + 1))
       let fPath := qedIrDir / (rel ++ ".c"); if ← fPath.pathExists then out := pushUniqPath out fPath
@@ -361,7 +371,8 @@ private def hintPathsForSym (sym : String) (qedIrDir : FilePath) : IO (Array Fil
 
 private def qedInitBuiltinDecls : Array String := #[
   "lean_initialize_runtime_module", "initialize_Init", "lean_initialize", "initialize_cadical",
-  "initialize_libuv", "lean_setup_args", "lean_libuv_version", "initialize_qed_Qed", "runtime_initialize_Init"]
+  "initialize_libuv", "lean_setup_args", "lean_libuv_version", "initialize_qed_Qed",
+  "runtime_initialize_qed_Qed", "meta_initialize_qed_Qed", "runtime_initialize_Init"]
 
 private structure ShimCtx where
   (rtSyms localDefs : Std.HashSet String) (qedIrDir : FilePath) (metaModCFiles allQedCFiles : Array FilePath)
@@ -427,15 +438,19 @@ private partial def extractClosureLoop (ctx : ShimCtx) (queue : Array (String ×
 @[noinline] def extractSpecShimsC (missingSyms : Array String) (rtSyms localDefs : Std.HashSet String)
     (qedIrDir : FilePath) (metaModCFiles : Array FilePath := #[]) : IO (String × Array String) := do
   if missingSyms.isEmpty then return ("", #[])
-  let (qedSubDir, qedRootC) := (qedIrDir / "Qed", qedIrDir / "Qed.c")
-  let subFiles ← if ← qedSubDir.pathExists then (·.qsort (·.toString < ·.toString)) <$> collect qedSubDir "c" else pure #[]
-  let allQedCFiles ← if ← qedRootC.pathExists then pure (subFiles.push qedRootC) else pure subFiles
+  let mut allQedCFiles : Array FilePath := #[]
+  for root in #["Qed", "QedElab"] do
+    let subDir := qedIrDir / root
+    if ← subDir.pathExists then
+      allQedCFiles := allQedCFiles ++ ((← collect subDir "c").qsort (·.toString < ·.toString))
+    let rootC := qedIrDir / s!"{root}.c"
+    if ← rootC.pathExists then allQedCFiles := allQedCFiles.push rootC
   let ctx : ShimCtx := { rtSyms, localDefs, qedIrDir, metaModCFiles, allQedCFiles }
   let (parsed, wantByFile, wantExt, initLinesRev) ← extractClosureLoop ctx (missingSyms.map (·, none)) {} {} {} {} #[]
   if wantByFile.isEmpty then return ("", #[])
   let definedAll : Std.HashSet String := wantByFile.fold (init := {}) fun acc _ syms => syms.fold (init := acc) fun a s => a.insert s
   let extPart := String.join <| (wantExt.toArray.qsort (·.1 < ·.1)).toList.filterMap fun (sym, line) =>
-    if definedAll.contains sym || qedInitBuiltinDecls.contains sym || sym.startsWith "initialize_qed_" then none else some line
+    if definedAll.contains sym || qedInitBuiltinDecls.contains sym || isQedInitSym sym then none else some line
   let mut protoParts : Array String := #[]; let mut declParts : Array String := #[]; let mut defParts : Array String := #[]
   for fKey in (wantByFile.toArray.map Prod.fst).qsort (· < ·) do
     let idx := parsed.getD fKey {}
@@ -462,7 +477,7 @@ private def linuxWrapSyms (trimInit436 : Bool) : List String := ("initialize_Ini
 @[noinline] def qedRuntimeInitCSrc (qedSubmodInitSyms metaInitSyms : Array String := #[]) (specShimC : String := "")
     (specInitLines : Array String := #[]) (prod trimInit436 : Bool := false) : String :=
   let callLine (s : String) := s!"  res = {s}(builtin); if (lean_io_result_is_error(res)) return res; lean_dec_ref(res);"
-  let syms := qedRuntimeInitMods.map fun m => "initialize_qed_" ++ m.replace "." "_"
+  let syms := qedRuntimeInitMods.map fun m => "runtime_initialize_qed_" ++ m.replace "." "_"
   let decls := "\n".intercalate (syms.map fun s => s!"lean_object* {s}(uint8_t builtin);")
   let qedSubStubs := "\n".intercalate (qedSubmodInitSyms.toList.map fun s => s!"LEAN_EXPORT lean_object* {s}(uint8_t b) \{ return initialize_qed_Qed(b); }")
   let metaStubs := "\n".intercalate (metaInitSyms.toList.map fun s => s!"LEAN_EXPORT lean_object* {s}(uint8_t b) \{ (void)b; return lean_io_result_mk_ok(lean_box(0)); }")
@@ -482,7 +497,7 @@ private def linuxWrapSyms (trimInit436 : Bool) : List String := ("initialize_Ini
   linuxTrim ++ (if qedSubStubs.isEmpty then "" else qedSubStubs ++ "\n") ++ (if metaStubs.isEmpty then "" else metaStubs ++ "\n") ++
   specShimC ++
   "static bool _G_qed_rt_initialized = false;\nLEAN_EXPORT lean_object* initialize_qed_Qed(uint8_t builtin) {\n  lean_object* res; if (_G_qed_rt_initialized) return lean_io_result_mk_ok(lean_box(0)); _G_qed_rt_initialized = true;\n  lean_initialize(); res = initialize_Init(builtin); if (lean_io_result_is_error(res)) return res; lean_dec_ref(res);\n" ++
-  "\n".intercalate (syms.map callLine) ++ extraInits ++ "\n  return lean_io_result_mk_ok(lean_box(0));\n}\n#ifdef __cplusplus\n}\n#endif\n"
+  "\n".intercalate (syms.map callLine) ++ extraInits ++ "\n  return lean_io_result_mk_ok(lean_box(0));\n}\nLEAN_EXPORT lean_object* runtime_initialize_qed_Qed(uint8_t b) { return initialize_qed_Qed(b); }\nLEAN_EXPORT lean_object* meta_initialize_qed_Qed(uint8_t b) { (void)b; return lean_io_result_mk_ok(lean_box(0)); }\n#ifdef __cplusplus\n}\n#endif\n"
 
 @[noinline] private def buildQedRuntimeInitC (srvC : FilePath) (rtLocalMods metaLocalMods linkInputs : Array String)
     (fwRoot : FilePath) (prod trimInit436 : Bool) : IO String := do
@@ -493,9 +508,12 @@ private def linuxWrapSyms (trimInit436 : Bool) : List String := ("initialize_Ini
   let metaSufs := metaLocalMods.map fun m => "_" ++ (m.replace "_" "__" |>.replace "." "_")
   let mut qedSubInits : Array String := #[]; let mut metaInits : Array String := #[]; let mut missingSyms : Array String := #[]
   for sym in extInit do
-    if sym != "initialize_qed_Qed" && !rtSyms.contains sym && !localDefs.contains sym then
-      if sym.startsWith "initialize_qed_Qed_" then qedSubInits := qedSubInits.push sym
-      else if metaSufs.any (sym.endsWith ·) then metaInits := metaInits.push sym
+    if sym != "initialize_qed_Qed" && sym != "runtime_initialize_qed_Qed" && sym != "meta_initialize_qed_Qed" && !rtSyms.contains sym && !localDefs.contains sym then
+      if sym.startsWith "initialize_qed_Qed_" || sym.startsWith "runtime_initialize_qed_Qed_" ||
+         sym.startsWith "initialize_qed_QedElab" || sym.startsWith "runtime_initialize_qed_QedElab" then
+        qedSubInits := qedSubInits.push sym
+      else if sym.startsWith "meta_initialize_qed_Qed" || metaSufs.any (sym.endsWith ·) then
+        metaInits := metaInits.push sym
   for sym in extNonInit do
     if isUnlinkedCandidateSym (!metaLocalMods.isEmpty) sym && !rtSyms.contains sym && !localDefs.contains sym then
       missingSyms := missingSyms.push sym
@@ -608,7 +626,13 @@ private def classifyQedjsError (out : String) : BuildStatus :=
   let nativeOlean := fwRoot / ".lake" / "build" / "lib" / "lean" / "Qed" / "Server" / "Native.olean"
   let srvCDeps := #[srvLean, modOlean] ++ (if ← nativeOlean.pathExists then #[nativeOlean] else #[])
   if ← orB srvChanged ((!·) <$> isUpToDate srvC srvCDeps) then
-    if (← shLean q.leanPath #["-R", genDir.toString, srvLean.toString, "-c", srvC.toString]) != 0 then return (false, false)
+    let shExt := if System.Platform.isOSX then "dylib" else "so"
+    let fwLibDir := fwRoot / ".lake" / "build" / "lib"
+    let (rtSh, elabSh) := (fwLibDir / s!"libqed_QedRuntime.{shExt}", fwLibDir / s!"libqed_QedElab.{shExt}")
+    let mut pluginArgs : Array String := #[]
+    if ← rtSh.pathExists then pluginArgs := pluginArgs.push s!"--load-dynlib={rtSh}"
+    if ← elabSh.pathExists then pluginArgs := pluginArgs.push s!"--plugin={elabSh}"
+    if (← shLean q.leanPath (pluginArgs ++ #["-R", genDir.toString, srvLean.toString, "-c", srvC.toString])) != 0 then return (false, false)
   let rtInitChanged ← writeIfChanged rtInitC (← buildQedRuntimeInitC srvC rtLocalMods metaLocalMods linkInputs fwRoot prod trimInit436)
   if !(← orB (!sameServer || rtInitChanged) ((!·) <$> isUpToDate srvBin (#[srvC, rtInitC] ++ linkInputs.map FilePath.mk))) then return (true, false)
   let platFlags := if System.Platform.isOSX then #["-Wl,-undefined,dynamic_lookup"] else
@@ -670,15 +694,41 @@ structure BuildHooks where
   if linkedTmp then IO.FS.rename srvTmp srvBin
   discard <| writeIfChanged stampPath (stampVal ++ "\n"); return .ok
 
+private def isModuleFile (mod : String) : IO Bool := do
+  let path := modLeanPath mod; if !(← path.pathExists) then return false
+  let h ← IO.FS.Handle.mk path .read
+  let rec go (depth : Nat) : Nat → IO Bool
+    | 0 => pure false
+    | fuel + 1 => do
+        let raw ← h.getLine
+        if raw.isEmpty then return false
+        let opens := (raw.splitOn "/-").length - 1; let closes := (raw.splitOn "-/").length - 1
+        if depth > 0 then go (depth + opens - closes) fuel
+        else
+          let t := raw.cliTrim
+          if t.isEmpty || t.startsWith "--" then go 0 fuel
+          else if t.startsWith "/-" then go (opens - closes) fuel
+          else return tokenizeCodeLine raw == ["module"]
+  go 0 128
+
 private def buildJsStatus (outDir : FilePath) (prod : Bool) (alreadyBuilt cObjsBuilt fastClientDev sourceMap : Bool := false)
     (sseUrl : String := "") (mod? : Option String := none) (emitDeploy : Bool := false) (verifyTarget? : Option (Array String × Bool) := none)
     (postTasks : List (Task (Except IO.Error Bool)) := []) (qedjs? : Option QedjsEnv := none) : IO BuildStatus := do
   let mod ← mod?.elim jsRoot pure
   let mkStandalone (a : String) : IO (Option String) := do
     if !prod && fastClientDev then return none
-    return some s!"{"\n".intercalate ((← serverImportModules mod).toList.map (s!"import {·}"))}\nimport Qed.Server.Native\n\ndef main (args : List String) : IO UInt32 :=\n  Qed.Server.Native.runStandaloneApp {a} \"{(a.splitOn ".").headD "qed"}\" args\n"
+    let mods ← serverImportModules mod
+    let isMod ← mods.allM isModuleFile
+    let hdr := if isMod then "module\nprelude\npublic import Qed.Prelude\n" else "import Qed.Prelude\n"
+    let impPfx := if isMod then "public import " else "import "
+    let defPfx := if isMod then "public def " else "def "
+    return some s!"{hdr}{"\n".intercalate (mods.toList.map (impPfx ++ ·))}\n{impPfx}Qed.Server.Native\n\n{defPfx}main (args : List String) : IO UInt32 :=\n  Qed.Server.Native.runStandaloneApp {a} \"{(a.splitOn ".").headD "qed"}\" args\n"
   let (cli?, css?, srv?) ← match ← resolveAppMode mod with
-    | .fullstack fs => pure (some s!"{fs}.clientApp", some s!"{fs}.clientApp", some s!"import {mod}\nimport Qed.Server.Native\n\nqedServerMain {fs}\n")
+    | .fullstack fs => do
+        let isMod ← isModuleFile mod
+        let src := if isMod then s!"module\nprelude\npublic import Qed.Prelude\npublic import {mod}\npublic import Qed.Server.Native\n\nqedServerMain {fs}\n"
+          else s!"import Qed.Prelude\nimport {mod}\nimport Qed.Server.Native\n\nqedServerMain {fs}\n"
+        pure (some s!"{fs}.clientApp", some s!"{fs}.clientApp", some src)
     | .component a => pure (some a, some a, ← mkStandalone a) | .ssr a => pure (none, some a, ← mkStandalone a) | .raw => pure (none, none, none)
   buildWithNativeServer mod cli? css? srv? outDir prod alreadyBuilt cObjsBuilt (!prod || sourceMap) sseUrl emitDeploy verifyTarget? postTasks qedjs?
 

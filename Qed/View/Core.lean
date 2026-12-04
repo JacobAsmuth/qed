@@ -1,7 +1,14 @@
-import Qed.Render
-import Qed.Style.Core
-import Qed.Notation
-import Std.Data.HashSet
+module
+prelude
+public import Qed.Prelude
+public import Qed.Render
+public import Qed.Style.Core
+public import Qed.Notation
+public import Std.Data.HashSet.Basic
+import Std.Data.HashSet.Lemmas
+import Init.Data.String.Lemmas
+
+@[expose] public section
 
 namespace Qed
 
@@ -86,10 +93,10 @@ theorem nextPow2Ge_pos (target : Nat) : ∀ (cur fuel : Nat), 0 < cur → 0 < ne
 @[inline] def strBucketIdx (k : String) (mask : USize) (sz : Nat) : Nat := let idx := ((hash k).toUSize &&& mask).toNat; if idx < sz then idx else 0
 theorem strBucketIdx_lt (k : String) (mask : USize) (sz : Nat) (hsz : 0 < sz) : strBucketIdx k mask sz < sz := by unfold strBucketIdx; dsimp only; split <;> assumption
 
-@[inline] private def bucketContains (buckets : @& Array (List String)) (mask : USize) (k : String) : Bool :=
+@[inline] def bucketContains (buckets : @& Array (List String)) (mask : USize) (k : String) : Bool :=
   if h : 0 < buckets.size then (buckets[strBucketIdx k mask buckets.size]'(strBucketIdx_lt k mask buckets.size h)).contains k else false
 
-private def disambiguateKeysFastLoop (keys : @& Array String) (i : Nat)
+def disambiguateKeysFastLoop (keys : @& Array String) (i : Nat)
     (buckets : Array (List String)) (mask : USize) (maxLen : Nat) (acc : Array String) : Array String :=
   if h : i < keys.size then
     let k := keys[i]
@@ -109,7 +116,7 @@ def disambiguateKeysFast (keys : Array String) : Array String :=
   let cap := nextPow2Ge (keys.size * 2) 16 30
   disambiguateKeysFastLoop keys 0 (Array.replicate cap []) (USize.ofNat (cap - 1)) 0 (Array.emptyWithCapacity keys.size)
 
-private def BucketsMatch (buckets : Array (List String)) (mask : USize) (seen : Std.HashSet String) : Prop :=
+def BucketsMatch (buckets : Array (List String)) (mask : USize) (seen : Std.HashSet String) : Prop :=
   0 < buckets.size ∧ ∀ s : String, bucketContains buckets mask s = seen.contains s
 
 private theorem pickFreshKeyLoopWith_congr (k : String) {f g : String → Bool} (hfg : ∀ s, f s = g s) (maxLen : Nat) :
@@ -478,11 +485,11 @@ def dynNode (get : σ → Html msg) : View σ msg := .dynNode get
 def memo {α σ msg : Type} [LawfulKey α] (f : α → Html msg) (proj : σ → α) : View σ msg := .memo (SoundMemo.ofLawful f proj)
 @[simp] theorem render_memo {α σ msg : Type} [LawfulKey α] (f : α → Html msg) (proj : σ → α) (s : σ) : (memo f proj : View σ msg).render s = f (proj s) := rfl
 
-private def isDirectStaticAttr : Attr msg → Bool | .cls _ | .attr _ _ | .flag _ _ | .key _ => true | _ => false
-private def vattrDirectKey? : VAttr α msg → Option String
+def isDirectStaticAttr : Attr msg → Bool | .cls _ | .attr _ _ | .flag _ _ | .key _ => true | _ => false
+def vattrDirectKey? : VAttr α msg → Option String
   | .stat (.cls _) => some "class" | .stat (.attr k _) | .stat (.flag k _) | .dynVal k _ => some k | _ => none
 
-private def directTmplAttrsOk (attrs : List (VAttr α msg)) : Bool :=
+def directTmplAttrsOk (attrs : List (VAttr α msg)) : Bool :=
   let allKeys := attrs.filterMap vattrDirectKey?
   let evNames := attrs.filterMap fun | .dynOn e _ => some e | _ => none
   attrs.all (fun | .stat a => isDirectStaticAttr a | .dynVal k _ => k != "checked" | .dynOn _ _ => true | .bind _ => false) &&
@@ -490,18 +497,18 @@ private def directTmplAttrsOk (attrs : List (VAttr α msg)) : Bool :=
   evNames.all (fun e => (evNames.filter (· == e)).length == 1)
 
 mutual
-  private def isDirectTmplBody : View α msg → Bool
+  def isDirectTmplBody : View α msg → Bool
     | .text s => !s.isEmpty
     | .static h => Html.fold (!·.isEmpty) (fun _ attrs _ r => attrs.all isDirectStaticAttr && r) true (· && ·) h
     | .element _ attrs kids => directTmplAttrsOk attrs && match kids with | [.dyn _] => true | _ => isDirectTmplList kids
     | _ => false
-  private def isDirectTmplList : List (View α msg) → Bool | [] => true | k :: ks => isDirectTmplBody k && isDirectTmplList ks
+  def isDirectTmplList : List (View α msg) → Bool | [] => true | k :: ks => isDirectTmplBody k && isDirectTmplList ks
 end
 
 def isDirectTmpl : View α msg → Bool
   | v@(.element ..) => (!(View.collectDyn v).isEmpty || !(View.collectDynOn v).isEmpty) && isDirectTmplBody v | _ => false
 
-private structure TmplAcc (α msg : Type) where
+structure TmplAcc (α msg : Type) where
   slotPaths : Array (Array UInt32) := #[]
   slotAttrs : Array String := #[]
   slotFns   : Array (α → String) := #[]
@@ -509,25 +516,25 @@ private structure TmplAcc (α msg : Type) where
   evNames   : Array String := #[]
   evFns     : Array (α → msg) := #[]
 
-private def pushSlot (p : Array UInt32) (a : String) (g : α → String) : StateM (TmplAcc α msg) Unit :=
+def pushSlot (p : Array UInt32) (a : String) (g : α → String) : StateM (TmplAcc α msg) Unit :=
   modify fun s => { s with slotPaths := s.slotPaths.push p, slotAttrs := s.slotAttrs.push a, slotFns := s.slotFns.push g }
 
-private def compileTmplAttrs (path : Array UInt32) : List (VAttr α msg) → StateM (TmplAcc α msg) (List (Attr msg))
+def compileTmplAttrs (path : Array UInt32) : List (VAttr α msg) → StateM (TmplAcc α msg) (List (Attr msg))
   | [] => pure [] | .stat a :: r => return a :: (← compileTmplAttrs path r) | .bind _ :: r => compileTmplAttrs path r
   | .dynVal k g :: r => do pushSlot path k g; return .attr k "" :: (← compileTmplAttrs path r)
   | .dynOn e g :: r => do modify fun s => { s with evPaths := s.evPaths.push path, evNames := s.evNames.push e, evFns := s.evFns.push g }; compileTmplAttrs path r
 
 mutual
-  private def compileTmplNode (path : Array UInt32) : View α msg → StateM (TmplAcc α msg) (Html msg)
+  def compileTmplNode (path : Array UInt32) : View α msg → StateM (TmplAcc α msg) (Html msg)
     | .text s => pure (.text s) | .static h => pure h
     | .dyn g => do pushSlot path "" g; pure (.text "")
     | .element tag attrs kids => return .element tag (← compileTmplAttrs path attrs) (← compileTmplKids path 0 kids)
     | _ => pure (.text "")
-  private def compileTmplKids (p : Array UInt32) (i : Nat) : List (View α msg) → StateM (TmplAcc α msg) (List (Html msg))
+  def compileTmplKids (p : Array UInt32) (i : Nat) : List (View α msg) → StateM (TmplAcc α msg) (List (Html msg))
     | [] => pure [] | k :: ks => return (← compileTmplNode (p.push (UInt32.ofNat i)) k) :: (← compileTmplKids p (i + 1) ks)
 end
 
-private def mkRowTmpl {α σ msg : Type} (child : View α msg) (items : σ → Array α) (key : α → String) : RowTmpl σ msg :=
+def mkRowTmpl {α σ msg : Type} (child : View α msg) (items : σ → Array α) (key : α → String) : RowTmpl σ msg :=
   let (proto, c) := (compileTmplNode #[] child).run {}
   let evalRow : α → Array String := match c.slotFns.toList with
     | [] => fun _ => #[] | [f0] => fun a => #[f0 a] | [f0, f1] => fun a => #[f0 a, f1 a]
@@ -649,3 +656,5 @@ class ForEachItems (c : Type) (α : outParam Type) where
 @[simp] theorem mapList_eq {α β : Type} (l : List α) (f : α → β) : mapList l f = l.map f := rfl
 
 end Qed
+
+end

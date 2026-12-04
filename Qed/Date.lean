@@ -1,6 +1,13 @@
-import Qed.Html
-import Qed.Router.Basic
-import Qed.Json.Lawful
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+public import Qed.Router.Basic
+public import Qed.Json.Lawful
+import Init.Data.String.Lemmas
+import all Init.Data.Repr
+
+@[expose] public section
 
 namespace Qed
 
@@ -14,7 +21,7 @@ namespace Str
 
 def isWs (c : Char) : Bool := c == ' ' || c == '\t' || c == '\n' || c == '\r'
 
-private def dropWhileWs : List Char → List Char
+def dropWhileWs : List Char → List Char
   | [] => []
   | c :: cs => if isWs c then dropWhileWs cs else c :: cs
 
@@ -60,7 +67,7 @@ def truncate (s : String) (maxLen : Nat) (ellipsis : String := "...") : String :
   else if maxLen ≤ charLen ellipsis then take s maxLen
   else take s (maxLen - charLen ellipsis) ++ ellipsis
 
-private def splitAux (sep : List Char) (sepLen : Nat) (cur : List Char) (acc : List String) : Nat → List Char → List String
+def splitAux (sep : List Char) (sepLen : Nat) (cur : List Char) (acc : List String) : Nat → List Char → List String
   | 0, xs => (String.ofList (cur.reverse ++ xs) :: acc).reverse
   | _, [] => (String.ofList cur.reverse :: acc).reverse
   | fuel + 1, xs@(c :: cs) =>
@@ -103,12 +110,12 @@ attribute [irreducible] trimLeft trimRight trim toLower toUpper contains contain
 
 end Str
 
-private def padZero (w : Nat) (s : String) : String :=
+def padZero (w : Nat) (s : String) : String :=
   let len := Str.charLen s
   if len < w then String.ofList (List.replicate (w - len) '0') ++ s else s
-private def padNat (w n : Nat) : String := padZero w (Nat.repr n)
-private def pad2 (n : Nat) : String := padNat 2 n
-private def fmtYmd (y : Int) (m d : Nat) : String :=
+def padNat (w n : Nat) : String := padZero w (Nat.repr n)
+def pad2 (n : Nat) : String := padNat 2 n
+def fmtYmd (y : Int) (m d : Nat) : String :=
   (if y < 0 then "-" ++ padNat 4 y.natAbs else padNat 4 y.toNat) ++ "-" ++ pad2 m ++ "-" ++ pad2 d
 
 def isLeapYear (y : Int) : Bool := (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
@@ -293,7 +300,7 @@ def Str.parseFloat? (s : String) : Option Float :=
         some (if n.mantissa < 0 then -mag else mag)
     | _ => none
 
-private def daysFromCivil (y : Int) (m d : Nat) : Int :=
+def daysFromCivil (y : Int) (m d : Nat) : Int :=
   let y' := if m ≤ 2 then y - 1 else y
   let era := Int.ediv y' 400
   let yoe := (y' - era * 400).toNat
@@ -302,7 +309,7 @@ private def daysFromCivil (y : Int) (m d : Nat) : Int :=
   let doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
   era * 146097 + Int.ofNat doe - 719468
 
-private def civilFromDays (days : Int) : Int × Nat × Nat :=
+def civilFromDays (days : Int) : Int × Nat × Nat :=
   let z := days + 719468
   let era := Int.ediv z 146097
   let doe := (z - era * 146097).toNat
@@ -408,7 +415,7 @@ def toIsoString (t : Timestamp) : String :=
   let frac := if micros == 0 then "" else "." ++ padNat 6 micros
   s!"{fmtYmd yr mo dy}T{pad2 hh}:{pad2 mm}:{pad2 ss}{frac}Z"
 
-private def parseTzOffsetSec? (s : String) : Option Int :=
+def parseTzOffsetSec? (s : String) : Option Int :=
   match Str.toChars s with
   | ['Z'] | ['z'] | [] => some 0
   | sgn :: rest =>
@@ -432,14 +439,14 @@ private def parseTzOffsetSec? (s : String) : Option Int :=
             some (mult * Int.ofNat (h * 3600 + m * 60 + sec))
         | _ => none
 
-private def parseFracMicros? (s : String) : Option Nat :=
+def parseFracMicros? (s : String) : Option Nat :=
   if s.isEmpty then some 0
   else
     let len := Str.charLen s
     let six := if len >= 6 then Str.take s 6 else s ++ String.ofList (List.replicate (6 - len) '0')
     Str.parseNat? six
 
-private def splitTimeAndTz (s : String) : String × String :=
+def splitTimeAndTz (s : String) : String × String :=
   let rec go : List Char → List Char → String × String
     | [], acc => (String.ofList acc.reverse, "")
     | c :: rest, acc =>
@@ -540,10 +547,10 @@ def parse? (s : String) : Option Uuid :=
   let norm := Str.toLower (Str.trim s)
   if h : isValidUuid norm = true then some ⟨norm, h⟩ else none
 
-private def byteHex2 (b : UInt8) : List Char :=
+def byteHex2 (b : UInt8) : List Char :=
   [hexDigitLower (b.toNat / 16), hexDigitLower (b.toNat % 16)]
 
-private def formatUuidBytes (bs : List UInt8) : String :=
+def formatUuidBytes (bs : List UInt8) : String :=
   let rec go : Nat → List UInt8 → List Char
     | _, [] => []
     | i, b :: rest =>
@@ -648,9 +655,9 @@ instance (a b : Uuid) : Decidable (a < b) := inferInstanceAs (Decidable (a.raw <
 instance (a b : Uuid) : Decidable (a ≤ b) := inferInstanceAs (Decidable (a.raw ≤ b.raw))
 instance : RouteParam Uuid := ⟨(·.raw), Uuid.parse?, Uuid.parse?_raw⟩
 instance : LawfulKey Uuid := .ofRouteParam
-private def parseUuidJson (s : String) : Except String Uuid :=
+def parseUuidJson (s : String) : Except String Uuid :=
   (Uuid.parse? s).elim (.error s!"invalid UUID '{s}'") .ok
-private theorem parseUuidJson_raw (u : Uuid) : parseUuidJson u.raw = .ok u := by
+theorem parseUuidJson_raw (u : Uuid) : parseUuidJson u.raw = .ok u := by
   simp [parseUuidJson, Uuid.parse?_raw]
 instance : ToJson Uuid := .ofEquiv Uuid.raw
 instance : FromJson Uuid := .ofRetract parseUuidJson
@@ -683,13 +690,13 @@ def parse? {n : Nat} (raw : String) : Option (Vector n) :=
     | some fs => ofArray? fs.toArray
     | none => none
 
-private def dotAux {n : Nat} (a b : Vector n) (i : Nat) (acc : Float) : Float :=
+def dotAux {n : Nat} (a b : Vector n) (i : Nat) (acc : Float) : Float :=
   if h : i < n then
     dotAux a b (i + 1) (acc + a.data[i]'(a.hlen.symm ▸ h) * b.data[i]'(b.hlen.symm ▸ h))
   else acc
 termination_by n - i
 
-private def sqDiffAux {n : Nat} (a b : Vector n) (i : Nat) (acc : Float) : Float :=
+def sqDiffAux {n : Nat} (a b : Vector n) (i : Nat) (acc : Float) : Float :=
   if h : i < n then
     let d := a.data[i]'(a.hlen.symm ▸ h) - b.data[i]'(b.hlen.symm ▸ h)
     sqDiffAux a b (i + 1) (acc + d * d)
@@ -726,7 +733,7 @@ namespace Json
 def getText (j : Json) (key : String) : Option String := j.strAt? key
 def hasKey (j : Json) (key : String) : Bool := (j.get? key).isSome
 
-private def containsAux : Nat → Json → Json → Bool
+def containsAux : Nat → Json → Json → Bool
   | 0, _, _ => false
   | fuel + 1, a, b =>
       match a, b with
@@ -744,7 +751,7 @@ private def containsAux : Nat → Json → Json → Bool
 
 def contains (j sub : Json) : Bool := containsAux 64 j sub
 
-private def beqAux : Nat → Json → Json → Bool
+def beqAux : Nat → Json → Json → Bool
   | 0, _, _ => false
   | _, .null, .null => true
   | _, .bool x, .bool y => x == y
@@ -760,11 +767,11 @@ instance : BEq Json := ⟨beqAux 64⟩
 end Json
 
 namespace Str
-private def isWordChar (c : Char) : Bool :=
+def isWordChar (c : Char) : Bool :=
   let n := c.toNat
   (48 ≤ n && n ≤ 57) || (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122)
 
-private def tokenizeWordsAux : List Char → List Char → List String → List String
+def tokenizeWordsAux : List Char → List Char → List String → List String
   | [], cur, acc => (if cur.isEmpty then acc else String.ofList cur.reverse :: acc).reverse
   | c :: rest, cur, acc =>
       if isWordChar c then tokenizeWordsAux rest (c.toLower :: cur) acc
@@ -790,11 +797,11 @@ def ftsRank (doc query : String) : Float :=
       if dWords.any (fun dw => dw == qw || startsWith dw qw) then acc + 1 else acc
     Float.ofNat hits / Float.ofNat qWords.length
 
-private def trigramsOfWordAux : List Char → List String → List String
+def trigramsOfWordAux : List Char → List String → List String
   | a :: b :: c :: rest, acc => trigramsOfWordAux (b :: c :: rest) (String.ofList [a, b, c] :: acc)
   | _, acc => acc
 
-private def trigramsOf (s : String) : List String :=
+def trigramsOf (s : String) : List String :=
   let raw := (tokenizeWords s).flatMap fun w => trigramsOfWordAux ([' ', ' '] ++ toChars w ++ [' ']) []
   raw.foldl (init := []) fun acc tg => if acc.contains tg then acc else tg :: acc
 
@@ -808,22 +815,22 @@ def similar (a b : String) : Float :=
     let union := ta.length + tb.length - inter
     if union == 0 then 0.0 else Float.ofNat inter / Float.ofNat union
 
-private inductive RxAtom where
+inductive RxAtom where
   | any | lit (c : Char) | digit | word | space | cls (neg : Bool) (ranges : List (Char × Char)) | grp (alts : List (List (RxAtom × Char)))
-private abbrev RxSeq := List (RxAtom × Char)
+abbrev RxSeq := List (RxAtom × Char)
 
-private def isDigitC (c : Char) : Bool := 48 ≤ c.toNat && c.toNat ≤ 57
-private def isSpaceC (c : Char) : Bool := c == ' ' || c == '\t' || c == '\n' || c == '\r'
-private def isWordC (c : Char) : Bool := isWordChar c || c == '_'
+def isDigitC (c : Char) : Bool := 48 ≤ c.toNat && c.toNat ≤ 57
+def isSpaceC (c : Char) : Bool := c == ' ' || c == '\t' || c == '\n' || c == '\r'
+def isWordC (c : Char) : Bool := isWordChar c || c == '_'
 
-private def parseRxCls : List Char → List (Char × Char) → List (Char × Char) × List Char
+def parseRxCls : List Char → List (Char × Char) → List (Char × Char) × List Char
   | [], acc => (acc, [])
   | ']' :: rest, acc => (acc, rest)
   | '\\' :: c :: rest, acc => parseRxCls rest ((c, c) :: acc)
   | a :: '-' :: b :: rest, acc => if b == ']' then ((a, a) :: ('-', '-') :: acc, rest) else parseRxCls rest ((a, b) :: acc)
   | c :: rest, acc => parseRxCls rest ((c, c) :: acc)
 
-private def parseRx (fuel : Nat) (cs : List Char) : List RxSeq × List Char :=
+def parseRx (fuel : Nat) (cs : List Char) : List RxSeq × List Char :=
   match fuel with
   | 0 => ([[]], [])
   | f + 1 =>
@@ -848,7 +855,7 @@ private def parseRx (fuel : Nat) (cs : List Char) : List RxSeq × List Char :=
             goSeq ((atom, q) :: cur) alts g r2
       goSeq [] [] (cs.length + 1) cs
 
-private def atomMatch (ci : Bool) (c : Char) : RxAtom → Bool
+def atomMatch (ci : Bool) (c : Char) : RxAtom → Bool
   | .any => c != '\n'
   | .lit x => if ci then c.toLower == x.toLower else c == x
   | .digit => isDigitC c | .word => isWordC c | .space => isSpaceC c
@@ -860,7 +867,7 @@ private def atomMatch (ci : Bool) (c : Char) : RxAtom → Bool
       if neg then !hit else hit
   | .grp _ => false
 
-private def matchSeq (ci anchorEnd : Bool) : Nat → RxSeq → List Char → Bool
+def matchSeq (ci anchorEnd : Bool) : Nat → RxSeq → List Char → Bool
   | 0, _, _ => false
   | _, [], cs => if anchorEnd then cs.isEmpty else true
   | f + 1, (a, q) :: rest, cs =>
@@ -887,7 +894,7 @@ private def matchSeq (ci anchorEnd : Bool) : Nat → RxSeq → List Char → Boo
       | '+' => (matchOne cs).any fun t => if t.length < cs.length then matchSeq ci anchorEnd f ((a, '*') :: rest) t else false
       | _ => false
 
-private def regexTest (ci : Bool) (s pat : String) : Bool :=
+def regexTest (ci : Bool) (s pat : String) : Bool :=
   let pcs0 := toChars pat
   let (anchorStart, pcs1) := match pcs0 with | '^' :: r => (true, r) | _ => (false, pcs0)
   let (anchorEnd, pcs2) := match pcs1.reverse with | '$' :: r => (true, r.reverse) | _ => (false, pcs1)
@@ -928,3 +935,5 @@ end Qed
 @[inline] abbrev String.similar : String → String → Float := Qed.Str.similar
 @[inline] def Array.containsAll {α : Type} [BEq α] (xs sub : Array α) : Bool := sub.all (xs.contains ·)
 @[inline] def Array.overlaps {α : Type} [BEq α] (xs ys : Array α) : Bool := xs.any (ys.contains ·)
+
+end

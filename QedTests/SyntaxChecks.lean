@@ -1,5 +1,9 @@
-import Qed
+module
+prelude
+public import Qed
 import QedTests.CheckHelper
+
+@[expose] public section
 open Qed
 
 namespace SyntaxChecks
@@ -143,9 +147,10 @@ component PartialFn:
 example : Counter.update { step := 3 } { count := 4, saved := 0 } (.advance 2) = ({ count := 10, saved := 10 }, some (.emitted 10)) ∧
     Counter.update { step := 3 } { count := 4, saved := 0 } (.advance 0) = ({ count := 4, saved := 0 }, none) ∧
     (Owned.update { caption := "Live" } { id := 4, count := 2 } .increment).count = 3 ∧
-    ModernCounter.init.quantity = 1 ∧ ModernCounter.init.draft = "" ∧ AutoStyled.app.styles.length = 2 := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+    ModernCounter.init.quantity = 1 ∧ ModernCounter.init.draft = "" ∧ AutoStyled.app.styles.length = 2 := by
+  simp [AutoStyled.app]; repeat first | constructor | rfl
 example : (let ids := HelperApp.app.locals.map (·.id)
-  ids.length == 3 && ["SyntaxChecks.HelperApp", "SyntaxChecks.LocalNested.Widget", "SyntaxChecks.LocalNested.Tag"].all ids.contains) = true := by decide +kernel
+  ids.length == 3 && ["SyntaxChecks.HelperApp", "SyntaxChecks.LocalNested.Widget", "SyntaxChecks.LocalNested.Tag"].all ids.contains) = true := by cbv
 
 -- Compile-time rejection checks
 expect_err "URL attribute `href` cannot take raw string literal `\"/raw\"`" in def badRawHref : Html Unit := <a href="/raw">bad</a>
@@ -229,7 +234,7 @@ component FineGrainedCheck:
   action bump: count += 1
   view: <div><span class="c">{count}</span>{<p>zero</p> if count == 0 else <p>nonzero</p>}{Qed.lazy(lazyBadge, count)}<ul>{for n in items: <li key={n}>{n}</li>}</ul></div>
 example : ((EarlyReturnCheck.update { x := 5 } (.step 0)).x == 5 && (EarlyReturnCheck.update { x := 5 } (.step 3)).x == 8 &&
-  (match FineGrainedCheck.app.template with | .element "div" _ [.element "span" _ [.dyn _], .ifElse _ _ _, .memo _, .keyedList "ul" _ _ _ _ _ _ (some _)] => true | _ => false)) = true := by decide +kernel
+  (match FineGrainedCheck.app.template with | .element "div" _ [.element "span" _ [.dyn _], .ifElse _ _ _, .memo _, .keyedList "ul" _ _ _ _ _ _ (some _)] => true | _ => false)) = true := by cbv
 bad_comp_inv "Invariant `BadUnguardedDecrease.inRange` failed in `BadUnguardedDecrease.update`:\n  • action `decrease` must satisfy:  1 <= quantity - 1 and quantity - 1 <= 10" BadUnguardedDecrease quantity : Nat = 1 || inRange : 1 <= quantity <= 10 || decrease : quantity -= 1
 bad_comp_act "`qunatity` is not a `state` field of this component (did you mean `quantity`?) (`state` fields: `quantity`)" BadStateFieldTypo quantity : Nat = 1 || inc : qunatity += 1
 style safeBtnStyle:
@@ -744,7 +749,7 @@ example : (let tok := PrivateToken.okTok
   tok.label.val == "alpha" && tok.score.val == 42 && LawfulKey.toKey PrivateStage.running == "in-progress" &&
   (match PrivateMsg.note "ok" with | .note s => s == "ok" | .ping => false) &&
   DEFAULT_STEP == 3 && SECRET_CAP == 100 && ALLOWED_REGIONS == #["us", "eu"] &&
-  OrderRole.admin.isPrivileged && !OrderRole.viewer.isPrivileged) = true := by decide +kernel
+  OrderRole.admin.isPrivileged && !OrderRole.viewer.isPrivileged) = true := by cbv
 bad_fn "`break` can only be used inside a `for` loop" badBreakOutsideFor(n: Nat) -> Nat : break || return n
 bad_fn "`continue` can only be used inside a `for` loop" badContinueOutsideFor(n: Nat) -> Nat : continue || return n
 bad_fn "cannot assign to `x` in pure" badAssignImmutable(n: Nat) -> Nat : let x = n || x = 5 || return x
@@ -1470,14 +1475,14 @@ fn contextualKwParams(schema: String, style: String, theme: String, server: Stri
   example allJoined: contextualKwParams("s", "st", "th", "sv", "db", "rt") == "s:st:th:sv:db:rt"
   return f"{schema}:{style}:{theme}:{server}:{database}:{router}"
 
-private structure OpaquePlainVal where (n : Nat) deriving DecidableEq, Repr, Inhabited
+structure OpaquePlainVal where (n : Nat) deriving DecidableEq, Repr, Inhabited
 
 schema PlainNonCodecSchema:
   tag : String = "ok"
   raw : OpaquePlainVal
 
-private def encStep (n : Nat) : Nat := n + 7
-private def decStep (n : Nat) : Except String Nat := if n >= 7 then .ok (n - 7) else .error "small"
+def encStep (n : Nat) : Nat := n + 7
+def decStep (n : Nat) : Except String Nat := if n >= 7 then .ok (n - 7) else .error "small"
 
 field StepIn  : Nat where x => x <= 50
 field StepOut : Nat where y => y <= 57
@@ -1651,7 +1656,7 @@ fn pureOptUnwrapDemo(a: Nat?, b: Except String Nat, xs: Nat?[]) -> Nat?:
   return some(total)
 
 -- Explicit `Field.make` with harvested `Field.ok` facts
-fn explicitMakeShift(x: PrivateShiftIn) -> PrivateShiftOut?:
+private fn explicitMakeShift(x: PrivateShiftIn) -> PrivateShiftOut?:
   return some(PrivateShiftOut.make(x + 1))
 
 expect_err "operator `?` is only supported in functions returning `T?`, `T!`, or `Except`" in
@@ -1663,7 +1668,7 @@ fn badUnwrapInLam(xs: Nat?[]) -> Nat[]?:
   return some(xs.map(x => (x)?))
 
 expect_err "Invariant `badQuantInv` failed" in
-invariant badQuantInv:
+private invariant badQuantInv:
   all x : PrivateShiftIn: privateShiftEnc(x).val == x.val
 
 /-- Documented private view invariant. -/
@@ -2175,8 +2180,10 @@ example : (match InferredRouteComp.view InferredRouteComp.init with
         .element "ul" [] [.element "li" _ [.text "a"], .element "li" _ [.text "b"]],
         .element "span" [] [.text "2"],
         .element "ul" [] [.element "li" _ [.text "a"], .element "li" _ [.text "b"]]] => true
-    | _ => false) = true := rfl
+    | _ => false) = true := by cbv
 
 check_decls [PureUnitFnComp.view, LoopAndCatchComp.app_view_eq, CachePolicySchema.shortCache, DurationColDb.timers.t1, durationArithmeticOk,
   namedCalcCaller_ensures, InferredRouteComp.app_view_eq, NamedInferredRouteComp.app_view_eq, roughEdgesOk]
 end SyntaxChecks
+
+end

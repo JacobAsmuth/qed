@@ -1,5 +1,11 @@
-import Qed.Cloud.Compile
-import Qed.Json.Basic
+module
+prelude
+public import Qed.Prelude
+public import Qed.Cloud.Compile
+import all Qed.Cloud.Compile
+public import Qed.Json.Basic
+
+public section
 
 /-! ## Pure Verified GCP REST Wire Codecs & Live Drift Verifier (`Qed.Cloud.GcpApi`) -/
 
@@ -123,7 +129,7 @@ def assetMimeType (relPath : String) : String :=
 
 /-! ### 3. Pure ETag-, Condition-, & AuditConfig-Safe IAM Policy Model -/
 
-private def optJsonEq (a b : Option Json) : Bool := a.map Json.render == b.map Json.render
+def optJsonEq (a b : Option Json) : Bool := a.map Json.render == b.map Json.render
 structure IamPolicyEntry where (role : String) (members : List String) (condition? : Option Json := none)
 deriving Inhabited
 instance : BEq IamPolicyEntry := ⟨fun a b => a.role == b.role && a.members == b.members && optJsonEq a.condition? b.condition?⟩
@@ -153,7 +159,7 @@ def IamPolicyDoc.removeBinding (p : IamPolicyDoc) (role member : String) (includ
 theorem IamPolicyDoc.addBinding_preserves_etag (p : IamPolicyDoc) (role member : String) : (p.addBinding role member).etag = p.etag := by
   unfold IamPolicyDoc.addBinding; split <;> rfl
 theorem IamPolicyDoc.removeBinding_preserves_etag (p : IamPolicyDoc) (role member : String) (includeConditional : Bool := false) :
-    (p.removeBinding role member includeConditional).etag = p.etag := rfl
+    (p.removeBinding role member includeConditional).etag = p.etag := by unfold IamPolicyDoc.removeBinding; rfl
 
 def IamPolicyDoc.partitionBindings (p : IamPolicyDoc) (edgeSaEmail builderSaEmail : String) (key : DeployKey) (res : GcpResource) :
     List GcpIamBinding × List (String × String × GcpResource) :=
@@ -438,10 +444,10 @@ deriving Inhabited
 @[instance_reducible] private def mkEnumToJson {α : Type} (f : α → String) : ToJson α := ⟨.str ∘ f⟩
 @[instance_reducible] private def mkEnumFromJson {α : Type} (all : List α) (f : α → String) (lbl : String) : FromJson α := ⟨findEnumJson all f lbl⟩
 
-@[noinline] private def deployKeyToJson (k : DeployKey) : Json := .obj [
+@[noinline] def deployKeyToJson (k : DeployKey) : Json := .obj [
   ("prodProjectId", .str k.shard.prodProjectId), ("nonProdProjectId", .str k.shard.nonProdProjectId), ("tenant", toJson k.tenant.num), ("app", toJson k.app.num),
   ("env", match k.env with | .prod => mkKindObj "prod" | .staging => mkKindObj "staging" | .preview pr => mkKindObj "preview" [("pr", toJson pr.num)])]
-@[noinline] private def deployKeyFromJson (j : Json) : Except String DeployKey := do
+@[noinline] def deployKeyFromJson (j : Json) : Except String DeployKey := do
   let envJ ← j.field "env"
   DeployKey.mkChecked (← fld j "prodProjectId") (← fld j "nonProdProjectId") (← fld j "tenant") (← fld j "app") (← fld envJ "kind") (← fld envJ "pr")
 instance : ToJson DeployKey := ⟨deployKeyToJson⟩
@@ -639,3 +645,5 @@ theorem checkDriftLive_catches_unrecognized_role (snap : GcpLiveSnapshot) (desir
   exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inr ⟨(member, role, res), hmem, rfl⟩))))
 
 end Qed.Cloud
+
+end

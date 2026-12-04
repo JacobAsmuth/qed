@@ -1,8 +1,14 @@
-import Qed.Collection
-import Qed.Resource.Basic
-import Qed.Runtime.AppCore
-import Qed.Field
-import Qed.Socket
+module
+prelude
+public import Qed.Prelude
+public import Qed.Collection
+public import Qed.Resource.Basic
+public import Qed.Runtime.AppCore
+public import Qed.Field
+public import Qed.Socket
+import Init.Data.List.Sublist
+
+@[expose] public section
 
 namespace Qed
 
@@ -118,10 +124,11 @@ def App.withQueries {Model Msg : Type} (qs : List (Query Model Msg)) (app : App 
 defAppProjSimps App.withQueries (qs : List (Query Model Msg)) (app : App Model Msg) =>
     App.withQueries qs app with
   [init := Query.boot qs app.init, update := Query.wrap qs app.update,
-   template := app.template, dehydrate := app.dehydrate, rehydrate := app.rehydrate]
+   template := app.template, dehydrate := app.dehydrate, rehydrate := app.rehydrate,
+   styles := app.styles, locals := app.locals, ssrStatus := app.ssrStatus, headFor := app.headFor]
 end Internal
 
-private def Resource.taggedCodec (α : Type) : Internal.TaggedCodec (Resource α) α where
+def Resource.taggedCodec (α : Type) : Internal.TaggedCodec (Resource α) α where
   typeName := "Resource (tagged object)"; payloadTag := "ok"; payloadField := "v"; payloadPTag := 2; failedPTag := 3
   split | .idle => .unit "idle" 0 | .loading => .unit "loading" 1 | .ok a => .payload a | .failed e => .failed e
   ofUnitJson | "idle" => some .idle | "loading" => some .loading | _ => none
@@ -234,3 +241,5 @@ theorem Query.wrap_noop_when_keys_unchanged (qs : List (Query Model Msg)) (upd :
   unfold Query.wrap; exact KeyedLifecycle.wrap_noop_when_keys_unchanged _ _ _ qs upd old msg fun q hq => (hunchanged q hq).symm
 end QueryProofs
 end Qed
+
+end

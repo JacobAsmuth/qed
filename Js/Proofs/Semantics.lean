@@ -1,4 +1,10 @@
-import Js.Proofs.Core
+module
+public import Js.Proofs.Core
+import all Js.Backend
+import all Js.Proofs.Core
+import all Lean.Compiler.IR.Basic
+
+@[expose] public section
 
 namespace Js.Proofs
 open Lean IR
@@ -767,3 +773,5 @@ theorem evalIrBody_fap_tailRc (ij : List Nat) (fuel : Nat) (x : VarId) (ty : IRT
 end Sim
 end
 end Js.Proofs
+
+end

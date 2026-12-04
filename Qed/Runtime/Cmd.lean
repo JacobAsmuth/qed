@@ -1,9 +1,14 @@
-import Qed.Html
-import Qed.Date
-import Qed.Proto.Lawful
-import Qed.Base64
-import Qed.Router.Basic
-import Qed.Socket.Basic
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+public import Qed.Date
+public import Qed.Proto.Lawful
+public import Qed.Base64
+public import Qed.Router.Basic
+public import Qed.Socket.Basic
+
+@[expose] public section
 
 namespace Qed
 
@@ -66,8 +71,8 @@ end
 @[noinline, nospecialize] def Cmd.postJson [FromJson α] (url body : String) (onOk : α → msg) (onErr : String → msg) : Cmd msg := .request "POST" url body (httpDecode onOk onErr)
 @[noinline, nospecialize] def Cmd.streamJson [ToJson α] (url : String) (body : α) (onChunk : String → msg) (onDone : msg) : Cmd msg := .stream url (Json.render (toJson body)) onChunk onDone
 
-private abbrev fx0 (k : String) : Cmd msg := .fx k "" "" ""
-private abbrev fx1 (k a : String) : Cmd msg := .fx k a "" ""
+abbrev fx0 (k : String) : Cmd msg := .fx k "" "" ""
+abbrev fx1 (k a : String) : Cmd msg := .fx k a "" ""
 
 def Cmd.storageSet (key value : String) : Cmd msg := .fx "storage.set" key value ""
 def Cmd.storageRemove (key : String) : Cmd msg := fx1 "storage.remove" key
@@ -93,7 +98,7 @@ def Cmd.randomInt (lo hi : Int) (onInt : Int → msg) : Cmd msg := .fxResult "ra
 def Cmd.localTzOffset (onOffset : Int → msg) : Cmd msg := .fxResult "tz.offset" "" "" fun s => onOffset ((s.toInt?).getD 0)
 def Cmd.download (filename mime content : String) : Cmd msg := .fx "file.download" filename mime content
 
-private def decodeJson {α : Type} [FromJson α] (s : String) (maxDepth : Nat := 64) : Except String α := (Json.parse s maxDepth).bind fromJson
+def decodeJson {α : Type} [FromJson α] (s : String) (maxDepth : Nat := 64) : Except String α := (Json.parse s maxDepth).bind fromJson
 structure FilePick where (name mime : String) (size : Nat) (text : String)
 instance : FromJson FilePick where fromJson j := return FilePick.mk (← fromField j "name") (← fromField j "mime") (← fromField j "size") (← fromField j "text")
 def FilePick.decode (s : String) (maxDepth : Nat := 64) : Except String FilePick := decodeJson s maxDepth
@@ -107,3 +112,5 @@ def FileBytes.decode (s : String) (maxDepth : Nat := 64) : Except String FileByt
 def Cmd.pickFileBytes (accept : String) (maxBytes : Nat := 10 * 1024 * 1024) (onFile : Except String FileBytes → msg) : Cmd msg := .fxResult "file.pickBytes" accept (toString maxBytes) fun s => onFile (FileBytes.decode s)
 def dispatchPorts (handlers : Array (String × (String → Option msg))) (name payload : String) : Option msg := (handlers.find? (·.1 == name)).bind (·.2 payload)
 end Qed
+
+end

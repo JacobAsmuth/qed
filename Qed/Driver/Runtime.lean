@@ -1,7 +1,13 @@
-import Qed.Driver.Template
-import Qed.Runtime.LocalCore
-import Qed.Runtime.AppCore
-import Std.Data.HashMap.Basic
+module
+prelude
+public import Qed.Prelude
+public import Qed.Driver.Template
+public import Qed.Runtime.LocalCore
+public import Qed.Runtime.AppCore
+public import Std.Data.HashMap.Basic
+import Init.Data.Sum.Basic
+
+public section
 
 namespace Qed
 
@@ -116,6 +122,10 @@ private def parseSseBuffer (buf : String) : Array String × String :=
 private def wsClosedStatus : Reconnect → SocketStatus | .off => .disconnected | _ => .failed "disconnected"
 private def resetSub (sub : WsSub Msg) : WsSub Msg := { sub with attempt := 0, pendingRetry := false, nextAtMs := 0 }
 def defaultHttpTimeoutMs : Nat := 30000
+end Qed
+end
+
+namespace Qed
 private abbrev HttpCb (Msg : Type) := Sum (Except String String → Msg) (Except String ByteArray → Msg)
 
 private structure RuntimeState (Model Msg : Type) where mk ::
@@ -319,6 +329,10 @@ private def handleStream (id : UInt32) (chunk? : Option String) : IO Unit := do
         env.state.modify fun s => { s with streams := s.streams.setIfInBounds n (f, done, "") }
         dispatchMsg env done
 end RuntimeOps
+end Qed
+
+public section
+namespace Qed
 
 def runWithHttpTimeout (app : App Model Msg) (httpTimeoutMs : Nat) : IO Unit := do
   let state ← IO.mkRef ({ model := app.init.1 } : RuntimeState Model Msg)
@@ -359,3 +373,5 @@ def runWithHttpTimeout (app : App Model Msg) (httpTimeoutMs : Nat) : IO Unit := 
 
 def run (app : App Model Msg) : IO Unit := runWithHttpTimeout app defaultHttpTimeoutMs
 end Qed
+
+end

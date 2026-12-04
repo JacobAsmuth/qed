@@ -1,4 +1,11 @@
-import Qed.Json.Basic
+module
+prelude
+public import Qed.Prelude
+public import Qed.Json.Basic
+import Init
+import all Qed.Json.Basic
+
+public section
 
 namespace Qed
 
@@ -190,3 +197,5 @@ theorem parse_render {j : Json} {maxDepth : Nat} (h : j.depth ≤ maxDepth) : pa
   simp only [List.append_nil] at hv; simp only [parse, Json.render, Str.toChars_ofList, hv, Except.bind, skipWs, List.isEmpty_nil, ↓reduceIte]
 
 end Qed
+
+end

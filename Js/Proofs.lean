@@ -1,5 +1,8 @@
-import Js.Proofs.SimIJ
-import Js.Proofs.SimJI
+module
+public import Js.Proofs.SimIJ
+public import Js.Proofs.SimJI
+
+public section
 
 namespace Js.Proofs
 open Lean IR
@@ -30,3 +33,5 @@ theorem projTransfer_prefix_equiv (root cont : FnBody) (x : VarId) (p n id : Nat
    fun m => collectNonArr_sound root ρ hcon ⟨p⟩ (collectProjSrc_subset_collectNonArr root x.idx p hsrc) h m, projRefTransfer_cowHeap_equiv h id n hn⟩
 
 end Js.Proofs
+
+end

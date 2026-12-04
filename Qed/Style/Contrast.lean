@@ -1,8 +1,14 @@
-import Qed.Style.Core
+module
+prelude
+public import Qed.Prelude
+public import Qed.Style.Core
+import Init.Data.String.Lemmas
+
+@[expose] public section
 
 namespace Qed
 
-private def b16 (r a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 : Nat) : Nat :=
+def b16 (r a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 : Nat) : Nat :=
   if r < 8 then
     if r < 4 then if r < 2 then if r < 1 then a0 else a1 else if r < 3 then a2 else a3
     else if r < 6 then if r < 5 then a4 else a5 else if r < 7 then a6 else a7
@@ -124,9 +130,9 @@ def unwrapCssVarName? (raw : String) : Option String :=
       | _ => none
   | _ => none
 
-private def lastDeclValue (prop : String) (items : List Item) : Option String := items.foldl (fun acc it => match it with | .decl p v => if p == prop then some v else acc | .nest _ _ => acc) none
-private def isDarkSelector (sel : String) : Bool := sel.contains "prefers-color-scheme: dark" || sel.contains "data-theme=\"dark\""
-private def mkStyleColorCheck (scope : String) (forcedDark : Bool) (fgCss bgCss : String) : StyleColorCheck :=
+def lastDeclValue (prop : String) (items : List Item) : Option String := items.foldl (fun acc it => match it with | .decl p v => if p == prop then some v else acc | .nest _ _ => acc) none
+def isDarkSelector (sel : String) : Bool := sel.contains "prefers-color-scheme: dark" || sel.contains "data-theme=\"dark\""
+def mkStyleColorCheck (scope : String) (forcedDark : Bool) (fgCss bgCss : String) : StyleColorCheck :=
   { scope, fgCss, bgCss, fgRgb? := parseCssColorRgb? fgCss, bgRgb? := if bgCss.isEmpty then none else parseCssColorRgb? bgCss,
     fgTok? := unwrapCssVarName? fgCss, bgTok? := if bgCss.isEmpty then none else unwrapCssVarName? bgCss, forcedDark }
 
@@ -148,10 +154,10 @@ end
 structure ContrastFallbackBg where mk :: (css : String) (rgb? : Option (Nat × Nat × Nat) := none) (tok? : Option String := none) deriving Inhabited, BEq
 structure ContrastViolation where (styleName scope fgCss bgCss : String) (ratioX100 : Nat) deriving Inhabited, BEq
 
-private def resolveCheckColor (palette : List ThemeColorEntry) (dark : Bool) (rgb? : Option (Nat × Nat × Nat)) (tok? : Option String) : Option (Nat × Nat × Nat) :=
+def resolveCheckColor (palette : List ThemeColorEntry) (dark : Bool) (rgb? : Option (Nat × Nat × Nat)) (tok? : Option String) : Option (Nat × Nat × Nat) :=
   rgb?.orElse fun _ => tok?.bind fun tok => (palette.find? (·.cssName == tok)).map fun e => if dark then e.darkRgb?.getD e.lightRgb else e.lightRgb
 
-private def checkOneColorCheck (styleName : String) (minX100 : Nat) (palette : List ThemeColorEntry) (fallbackBg? : Option ContrastFallbackBg) (chk : StyleColorCheck) : List ContrastViolation :=
+def checkOneColorCheck (styleName : String) (minX100 : Nat) (palette : List ThemeColorEntry) (fallbackBg? : Option ContrastFallbackBg) (chk : StyleColorCheck) : List ContrastViolation :=
   let (bgCss, bgRgb?, bgTok?) := if !chk.bgCss.isEmpty then (chk.bgCss, chk.bgRgb?, chk.bgTok?) else match fallbackBg? with | some fb => (fb.css, fb.rgb?, fb.tok?) | none => ("", none, none)
   if bgCss.isEmpty then [] else
     let runMode (modeLabel : String) (dark : Bool) : List ContrastViolation :=
@@ -178,3 +184,5 @@ def formatContrastViolations (minX100 : Nat) (vs : List ContrastViolation) : Str
   if vs.isEmpty then "" else s!"WCAG contrast check failed (required >= {formatContrastX100 minX100}):\n" ++
     String.intercalate "\n" (vs.map fun v => s!"  • style `{v.styleName}` ({v.scope}): color `{v.fgCss}` on background-color `{v.bgCss}` is {formatContrastX100 v.ratioX100}")
 end Qed
+
+end

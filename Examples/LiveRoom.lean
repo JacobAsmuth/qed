@@ -1,5 +1,7 @@
-import Qed
-import Qed.Ui
+module
+prelude
+public import Qed
+public import Qed.Ui
 open Qed
 
 namespace LiveRoom
@@ -112,14 +114,14 @@ server Hub:
     on_join:
       pass
 
-def statusLabel : Qed.SocketStatus → String
+@[expose] public def statusLabel : Qed.SocketStatus → String
   | .disconnected   => "disconnected"
   | .connecting     => "connecting"
   | .connected      => "connected"
   | .reconnecting n => s!"reconnecting:{n}"
   | .failed e       => s!"failed:{e}"
 
-def statusTone : Qed.SocketStatus → Ui.Tone
+@[expose] public def statusTone : Qed.SocketStatus → Ui.Tone
   | .disconnected   => .neutral
   | .connecting     => .warning
   | .connected      => .success

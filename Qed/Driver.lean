@@ -1,3 +1,12 @@
-import Qed.Driver.Vdom
-import Qed.Driver.Template
-import Qed.Driver.Runtime
+module
+prelude
+public import Qed.Prelude
+public import Qed.Driver.Vdom
+public import Qed.Driver.Template
+public import Qed.Driver.Runtime
+
+public section
+
+
+
+end

@@ -1,16 +1,19 @@
-import Qed
+module
+prelude
+public import Qed
+
+@[expose] public section
 
 abbrev strHas := Qed.Str.containsBytes
 abbrev strHasAll := Qed.Str.containsAllBytes
 abbrev strHasNone := Qed.Str.containsNoneBytes
 
-open Lean in
-elab "rollback_env " cmd:command : command => Elab.withEnableInfoTree false (withoutModifyingEnv (Elab.Command.elabCommand cmd))
+macro "rollback_env " cmd:command : command => `(_qed_rollback_env $cmd)
 
-@[noinline] private def mkGuardDoc (msg : Lean.TSyntax `str) : Lean.TSyntax `Lean.Parser.Command.docComment :=
-  .mk (.node .none ``Lean.Parser.Command.docComment #[Lean.mkAtom "/--", .node .none ``Lean.Parser.Command.commentBody #[Lean.mkAtom msg.getString, Lean.mkAtom "-/"]])
+@[noinline] meta def mkGuardDoc (msg : Lean.TSyntax `str) : Lean.TSyntax `Lean.Parser.Command.docComment :=
+  .mk (.node .none `Lean.Parser.Command.docComment #[Lean.mkAtom "/--", .node .none `Lean.Parser.Command.commentBody #[Lean.mkAtom msg.getString, Lean.mkAtom "-/"]])
 
-@[noinline] private def wrapExpectErr (msg : Lean.TSyntax `str) (cmd : Lean.TSyntax `command) : Lean.MacroM (Lean.TSyntax `command) :=
+@[noinline] meta def wrapExpectErr (msg : Lean.TSyntax `str) (cmd : Lean.TSyntax `command) : Lean.MacroM (Lean.TSyntax `command) :=
   `($(mkGuardDoc msg):docComment #guard_msgs (error, drop warning, substring := true) in rollback_env $cmd)
 
 macro "expect_err " msg:str " in " cmd:command : command => wrapExpectErr msg cmd
@@ -20,11 +23,19 @@ macro "expect_warn " msg:str " in " cmd:command : command =>
 macro "check_decls " "[" ids:ident,* "]" : command => do
   `(example : True := by $[$(← ids.getElems.mapM fun id => `(tactic| have _ := @$id)):tactic];* ; trivial)
 
-@[noinline] private def spliceNode (base : Lean.TSyntax `command) (pred : Lean.Syntax → Bool) (items : Array Lean.Syntax) : Lean.MacroM (Lean.TSyntax `command) :=
-  return ⟨← base.raw.replaceM fun stx =>
-    if stx.isOfKind `null && stx.getNumArgs == 1 && pred (stx.getArg 0) then pure (some (Lean.Syntax.node .none `null items)) else pure none⟩
+meta def replaceSyntax (f : Lean.Syntax → Option Lean.Syntax) : Nat → Lean.Syntax → Lean.Syntax
+  | 0, s => s
+  | fuel + 1, s => match f s with
+    | some s' => s'
+    | none => match s with
+      | .node info k args => .node info k (args.map (replaceSyntax f fuel))
+      | other => other
 
-@[noinline] private def spliceStmts (base : Lean.TSyntax `command) (s0 : Lean.TSyntax `qedStmt) (ss : Array (Lean.TSyntax `qedStmt)) : Lean.MacroM (Lean.TSyntax `command) :=
+@[noinline] meta def spliceNode (base : Lean.TSyntax `command) (pred : Lean.Syntax → Bool) (items : Array Lean.Syntax) : Lean.MacroM (Lean.TSyntax `command) :=
+  return ⟨replaceSyntax (fun stx =>
+    if stx.isOfKind `null && stx.getNumArgs == 1 && pred (stx.getArg 0) then some (Lean.Syntax.node .none `null items) else none) 256 base.raw⟩
+
+@[noinline] meta def spliceStmts (base : Lean.TSyntax `command) (s0 : Lean.TSyntax `qedStmt) (ss : Array (Lean.TSyntax `qedStmt)) : Lean.MacroM (Lean.TSyntax `command) :=
   spliceNode base (· == s0.raw) (ss.map (·.raw))
 
 macro "bad_a11y " rule:ident " : " v:qedExpr : command => do
@@ -209,29 +220,30 @@ macro_rules
           view: <span>{$rem:ident}</span>)
       wrapExpectErr msg (← spliceStmts base s0 ss)
 
-section RawBadCmds
-open Lean Parser Qed.Lang
-@[command_parser] def badSchemaCmd : Parser := leading_parser opaqueP ("bad_schema " >> strLit >> ident >> " : " >> sepBy1 Qed.schemaItemP " || ")
-@[command_parser] def badEnumCmd   : Parser := leading_parser opaqueP ("bad_enum "   >> strLit >> ident >> " : " >> sepBy1 Qed.enumVariantP " || ")
-@[command_parser] def badCompCmd   : Parser := leading_parser opaqueP ("bad_comp "   >> strLit >> ident >> " : " >> sepBy1 Qed.compClause " || " >> " || view: " >> categoryParser `qedExpr 0 >> optional (" || " >> sepBy1 Qed.compInvAny " || "))
+syntax "bad_schema " str ident " : " sepBy1(qedSchemaItem, " || ") : command
+macro_rules
+  | `(bad_schema $msg:str $nm:ident : $[$its:qedSchemaItem]||*) => do
+      let base ← `(command|
+        schema $nm:ident:
+          _d : Nat)
+      wrapExpectErr msg (← spliceNode base (·.isOfKind `Qed.schemaField) (its.map (·.raw)))
 
-@[noinline] private def expandSimpleBad (kind : Name) (mkBase : TSyntax `ident → MacroM (TSyntax `command)) : Macro := fun stx => do
-  wrapExpectErr ⟨stx.getArg 1⟩ (← spliceNode (← mkBase ⟨stx.getArg 2⟩) (·.isOfKind kind) (stx.getArg 4).getSepArgs)
+syntax "bad_enum " str ident " : " sepBy1(qedEnumVariant, " || ") : command
+macro_rules
+  | `(bad_enum $msg:str $nm:ident : $[$its:qedEnumVariant]||*) => do
+      let base ← `(command|
+        enum $nm:ident:
+          _d)
+      wrapExpectErr msg (← spliceNode base (·.isOfKind `Qed.enumVariant) (its.map (·.raw)))
 
-@[macro badSchemaCmd] def expandBadSchema : Macro := expandSimpleBad `Qed.schemaField fun nm => `(command|
-  schema $nm:ident:
-    _d : Nat)
-@[macro badEnumCmd]   def expandBadEnum   : Macro := expandSimpleBad `Qed.enumVariant fun nm => `(command|
-  enum $nm:ident:
-    _d)
+syntax "bad_comp " str ident " : " (qedCompClause " || ")+ &"view" ":" qedExpr (" || " sepBy1(qedCompInvAny, " || "))? : command
+macro_rules
+  | `(bad_comp $msg:str $nm:ident : $[$cls:qedCompClause ||]* view: $v:qedExpr $[|| $[$invs:qedCompInvAny]||*]?) => do
+      let base ← `(command|
+        component $nm:ident:
+          state _d : Nat = 0
+          view: $v:qedExpr
+          invariant _i: true)
+      wrapExpectErr msg (← spliceNode (← spliceNode base (·.isOfKind `Qed.compFieldClause) (cls.map (·.raw))) (·.isOfKind `Qed.compInvariantClause) ((invs.getD #[]).map (·.raw)))
 
-@[macro badCompCmd] def expandBadComp : Macro := fun stx => do
-  let (cls, v, invOpt) := ((stx.getArg 4).getSepArgs, ⟨stx.getArg 6⟩, stx.getArg 7)
-  let invs := if invOpt.getNumArgs == 2 then (invOpt.getArg 1).getSepArgs else #[]
-  let base ← `(command|
-    component $(⟨stx.getArg 2⟩):ident:
-      state _d : Nat = 0
-      view: $v:qedExpr
-      invariant _i: true)
-  wrapExpectErr ⟨stx.getArg 1⟩ (← spliceNode (← spliceNode base (·.isOfKind `Qed.compFieldClause) cls) (·.isOfKind `Qed.compInvariantClause) invs)
-end RawBadCmds
+end

@@ -1,4 +1,12 @@
-import Qed.Speculative.Core
+module
+prelude
+public import Qed.Prelude
+public import Qed.Speculative.Core
+import Init
+import all Qed.Speculative.Core
+import all Qed.Runtime.AppCore
+
+public section
 
 namespace Qed
 namespace SpecEngine
@@ -252,7 +260,8 @@ namespace Internal
 
 defAppProjSimps App.withSpeculative {State Msg : Type} (classify : State → Msg → SpecAction Msg) (app : App State Msg) =>
     App.withSpeculative classify app with
-  [init := (SpecState.pure app.init.1, app.init.2), update := SpecEngine.step app.update classify, template := app.template.mapScope SpecState.visible]
+  [init := (SpecState.pure app.init.1, app.init.2), update := SpecEngine.step app.update classify, template := app.template.mapScope SpecState.visible,
+   styles := app.styles, locals := app.locals, ssrStatus := app.ssrStatus ∘ SpecState.visible, headFor := app.headFor ∘ SpecState.visible]
 
 section
 variable {State Msg : Type} {Inv : State → Prop} (classify : State → Msg → SpecAction Msg) (app : App State Msg)
@@ -261,7 +270,7 @@ variable {State Msg : Type} {Inv : State → Prop} (classify : State → Msg →
 theorem App.withSpeculative_init_inv (hinit : Inv app.init.1) : SpecEngine.SpecInv Inv (App.withSpeculative classify app).init.1 := ⟨hinit, hinit⟩
 theorem App.withSpeculative_step_inv (hupd : ∀ s m, Inv s → Inv (app.update s m).1) (st : SpecState State Msg) (msg : Msg)
     (h : SpecEngine.SpecInv Inv st) : SpecEngine.SpecInv Inv ((App.withSpeculative classify app).update st msg).1 := SpecEngine.step_preserves_inv app.update classify hupd st msg h
-theorem App.withSpeculative_init_coherent : SpecEngine.Coherent (fun s m => (app.update s m).1) (App.withSpeculative classify app).init.1 := rfl
+theorem App.withSpeculative_init_coherent : SpecEngine.Coherent (fun s m => (app.update s m).1) (App.withSpeculative classify app).init.1 := by simp [App.withSpeculative_init]; rfl
 theorem App.withSpeculative_step_coherent (st : SpecState State Msg) (msg : Msg) (hcoh : SpecEngine.Coherent (fun s m => (app.update s m).1) st) :
     SpecEngine.Coherent (fun s m => (app.update s m).1) ((App.withSpeculative classify app).update st msg).1 := SpecEngine.step_preserves_coherent app.update classify st msg hcoh
 theorem App.withSpeculative_init_wellFormedIds : SpecEngine.WellFormedIds (App.withSpeculative classify app).init.1 := ⟨(fun _ h => nomatch h), List.nodup_nil⟩
@@ -278,3 +287,5 @@ theorem App.withSpeculative_dehydrate_inv (hpres : ∀ m m', Inv m → app.rehyd
 end
 end Internal
 end Qed
+
+end

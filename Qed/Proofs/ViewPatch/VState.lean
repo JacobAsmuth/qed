@@ -1,5 +1,10 @@
-import Qed.Proofs.DomSubtree
-import Qed.Proofs.ViewPatch.Attrs
+module
+public import Qed.Proofs.DomSubtree
+import all Qed.Proofs.DomSubtree
+public import Qed.Proofs.ViewPatch.Attrs
+import all Qed.Proofs.ViewPatch.Attrs
+
+@[expose] public section
 
 namespace Qed
 
@@ -85,3 +90,5 @@ abbrev PatchViewPost (ep : ElemPar msg) (v : View σ msg) (s₂ : σ) (pre suf :
 
 end
 end Qed
+
+end

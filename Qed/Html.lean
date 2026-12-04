@@ -1,8 +1,22 @@
+module
+prelude
+public import Qed.Prelude
+import Init.Data.BitVec.Lemmas
+import Init.Data.String.Lemmas
+import Init.Data.UInt.Lemmas
+import Init.Data.UInt.Bitwise
+import Init.Data.Char.Lemmas
+import all Init.Data.Repr
+import all Init.Data.Int.Repr
+import all Init.Data.String.Modify
+
+@[expose] public section
+
 namespace Qed.Str
 
 /-- Single-step structural UTF-8 byte decoder (avoids multi-step `List.brecOn` nested `List.below`
     motives, which blow up exponentially in `Lean.Meta.whnf` / `by decide` on `String.ofList s.toList`). -/
-private def decodeUtf8BytesAux (rem acc : Nat) : List UInt8 → List Char
+def decodeUtf8BytesAux (rem acc : Nat) : List UInt8 → List Char
   | [] => []
   | b :: rest =>
       let n := b.toNat
@@ -15,9 +29,9 @@ private def decodeUtf8BytesAux (rem acc : Nat) : List UInt8 → List Char
       | 1 => Char.ofNat (acc * 64 + (n - 0x80)) :: decodeUtf8BytesAux 0 0 rest
       | r + 2 => decodeUtf8BytesAux (r + 1) (acc * 64 + (n - 0x80)) rest
 
-private def decodeUtf8Bytes (bs : List UInt8) : List Char := decodeUtf8BytesAux 0 0 bs
+def decodeUtf8Bytes (bs : List UInt8) : List Char := decodeUtf8BytesAux 0 0 bs
 
-private def countUtf8Chars : List UInt8 → Nat
+def countUtf8Chars : List UInt8 → Nat
   | [] => 0
   | b :: rest =>
       let n := b.toNat
@@ -38,7 +52,7 @@ def fromUtf8? (b : ByteArray) : Option String :=
   let cs := decodeUtf8Bytes bs
   if cs.flatMap String.utf8EncodeChar == bs then some (String.ofList cs) else none
 
-private def intercalateLoop (sep acc : String) : List String → String
+def intercalateLoop (sep acc : String) : List String → String
   | [] => acc
   | s :: ss => intercalateLoop sep (acc ++ sep ++ s) ss
 
@@ -57,7 +71,7 @@ namespace Qed
 
 @[inline] def isSafeUrlChar (c : Char) : Bool := c.toNat > 0x20 && c.toNat != 0x7F
 
-private def hasSafeAfter : List Char → List Char → Bool
+def hasSafeAfter : List Char → List Char → Bool
   | [], c :: _ => c != '/' && c != '\\'
   | p :: ps, c :: cs => c == p && hasSafeAfter ps cs
   | _, _ => false
@@ -77,7 +91,7 @@ def isSafeUrl (s : String) : Bool := let cs := Str.toChars s; hasSafeUrlPrefix c
 @[inline] def strByteAt (s : String) (i : Nat) (h : i < s.utf8ByteSize) : UInt8 := s.getUTF8Byte ⟨i⟩ h
 @[inline] def nextByte (s : @& String) (pos : Nat) : UInt8 := if h : pos < s.utf8ByteSize then s.getUTF8Byte ⟨pos⟩ h else 0
 
-private def scanByteList (p : UInt8 → Bool) : Nat → List UInt8 → Nat
+def scanByteList (p : UInt8 → Bool) : Nat → List UInt8 → Nat
   | i, [] => i
   | i, b :: bs => if p b then i else scanByteList p (i + 1) bs
 
@@ -134,11 +148,11 @@ decreasing_by exact Nat.sub_succ_lt_self sz i h
 def hasAsciiByte (s : String) (p : UInt8 → Bool) : Bool := s.toByteArray.data.toList.any p
 @[inline] def hasAsciiByteFast (s : String) (p : UInt8 → Bool) : Bool := hasAsciiByteLoop s p s.utf8ByteSize rfl 0
 @[inline] def allAsciiBytes (s : String) (p : UInt8 → Bool) : Bool := !hasAsciiByte s (!p ·)
-@[inline] private def asciiLowerByte (b : UInt8) : UInt8 := if 65 ≤ b && b ≤ 90 then b ||| 32 else b
+@[inline] def asciiLowerByte (b : UInt8) : UInt8 := if 65 ≤ b && b ≤ 90 then b ||| 32 else b
 
 def Str.listStartsWith {α : Type} [BEq α] : List α → List α → Bool | _, [] => true | [], _ :: _ => false | a :: as, b :: bs => a == b && Str.listStartsWith as bs
 
-private def eqLowerBytesFrom (s pat : String) (i : Nat) (hs : s.utf8ByteSize = pat.utf8ByteSize) : Bool :=
+def eqLowerBytesFrom (s pat : String) (i : Nat) (hs : s.utf8ByteSize = pat.utf8ByteSize) : Bool :=
   if h : i < s.utf8ByteSize then
     if asciiLowerByte (strByteAt s i h) == strByteAt pat i (hs ▸ h) then eqLowerBytesFrom s pat (i + 1) hs else false
   else true
@@ -610,16 +624,16 @@ private theorem eqBytesAtLoop_eq_startsWith (h n : String) (off i : Nat) (hle : 
   | case2 i hi hm => rw [List.drop_eq_getElem_cons (l := h.toByteArray.data.toList) (string_bytes_len h ▸ (by omega : off + i < h.utf8ByteSize)), List.drop_eq_getElem_cons (l := n.toByteArray.data.toList) (string_bytes_len n ▸ hi)]; change false = (strByteAt h (off + i) (by omega) == strByteAt n i hi && _); rw [Bool.eq_false_iff.2 hm]; rfl
   | case3 i hi => rw [List.drop_eq_nil_of_le (as := n.toByteArray.data.toList) (Nat.le_of_not_lt (string_bytes_len n ▸ hi))]; simp only [Str.listStartsWith]
 
-@[inline] private def isUnsafeUrlByte (b : UInt8) : Bool := b ≤ 32 || b == 127
+@[inline] def isUnsafeUrlByte (b : UInt8) : Bool := b ≤ 32 || b == 127
 
-@[inline] private def hasSafeAfterAsciiPrefix (s pat : String) : Bool :=
+@[inline] def hasSafeAfterAsciiPrefix (s pat : String) : Bool :=
   if h : pat.utf8ByteSize + 1 ≤ s.utf8ByteSize then
     if eqBytesAtLoop s pat 0 1 (by omega) then
       let b := strByteAt s pat.utf8ByteSize (by omega); b != 47 && b != 92
     else false
   else false
 
-private def hasSafeUrlPrefixFast (s : String) : Bool :=
+def hasSafeUrlPrefixFast (s : String) : Bool :=
   let sz := s.utf8ByteSize
   if h0 : sz = 0 then false
   else
@@ -770,14 +784,14 @@ def escapeCloseSeqLoop (afterLt : Bool) : List Char → List Char
 def escapeRawText (s : String) : String :=
   if !containsCloseSeq (Str.toChars s) then s else String.ofList (escapeCloseSeqLoop false (Str.toChars s))
 
-private def escapeCloseSeqBytesSpec (afterLt : Bool) : List UInt8 → List UInt8
+def escapeCloseSeqBytesSpec (afterLt : Bool) : List UInt8 → List UInt8
   | [] => []
   | b :: bs => if afterLt && b == 47 then 92 :: 47 :: escapeCloseSeqBytesSpec false bs else b :: escapeCloseSeqBytesSpec (b == 60) bs
 
-@[inline] private def copySliceAppend (src : ByteArray) (segStart stop : Nat) (acc : ByteArray) : ByteArray :=
+@[inline] def copySliceAppend (src : ByteArray) (segStart stop : Nat) (acc : ByteArray) : ByteArray :=
   src.copySlice segStart acc acc.size (stop - segStart) false
 
-private def hasCloseSeqStrLoop (s : String) (i : Nat) (afterLt : Bool) : Bool :=
+def hasCloseSeqStrLoop (s : String) (i : Nat) (afterLt : Bool) : Bool :=
   if h : i < s.utf8ByteSize then
     let b := s.getUTF8Byte ⟨i⟩ h
     if afterLt && b == 47 then true else hasCloseSeqStrLoop s (i + 1) (b == 60)
@@ -785,7 +799,7 @@ private def hasCloseSeqStrLoop (s : String) (i : Nat) (afterLt : Bool) : Bool :=
 termination_by s.utf8ByteSize - i
 decreasing_by exact Nat.sub_succ_lt_self s.utf8ByteSize i h
 
-private def escapeRawBytesLoop (ba : ByteArray) (segStart i : Nat) (afterLt : Bool) (acc : ByteArray) : ByteArray :=
+def escapeRawBytesLoop (ba : ByteArray) (segStart i : Nat) (afterLt : Bool) (acc : ByteArray) : ByteArray :=
   if h : i < ba.size then
     let b := ba[i]
     if afterLt && b == 47 then escapeRawBytesLoop ba i (i + 1) false ((copySliceAppend ba segStart i acc).push 92)
@@ -1362,7 +1376,7 @@ private theorem escapeRawBytes_eq_spec (s : String) :
   apply ByteArray.ext; apply Array.ext'; unfold String.toUTF8
   rw [escapeRawBytesLoop_data s.toByteArray 0 0 false _ (Nat.le_refl _) (Nat.zero_le _), show (ByteArray.emptyWithCapacity (s.utf8ByteSize + 8)).data.toList = [] from rfl, escapeCloseSeq_utf8]; simp
 
-private def escapeRawTextFast (s : String) : String :=
+def escapeRawTextFast (s : String) : String :=
   if !hasCloseSeqStrLoop s 0 false then s
   else String.fromUTF8 (escapeRawBytesLoop s.toUTF8 0 0 false (ByteArray.emptyWithCapacity (s.utf8ByteSize + 8))) (by rw [escapeRawBytes_eq_spec]; exact (String.ofList _).isValidUTF8)
 
@@ -1374,7 +1388,7 @@ private def escapeRawTextFast (s : String) : String :=
 
 /-! ## Compile-Time Accessibility (A11y) Predicates & `Html.map` / `Html.canonical` Invariance -/
 
-private def Attr.keyVal? {msg : Type} : Attr msg → Option (String × String) | .attr k v | .signalAttr _ k v => some (k, v) | _ => none
+def Attr.keyVal? {msg : Type} : Attr msg → Option (String × String) | .attr k v | .signalAttr _ k v => some (k, v) | _ => none
 private theorem Attr.keyVal?_map {α β : Type} (f : α → β) (a : Attr α) : (Attr.map f a).keyVal? = a.keyVal? := by cases a <;> rfl
 private theorem Attr.canonical_case {msg : Type} : (a : Attr msg) →
     (a.canonical = none ∧ a.keyVal? = none) ∨ (∃ n, a = .cls n ∧ a.canonical = some (.attr "class" n)) ∨ (∃ a', a.canonical = some a' ∧ a'.keyVal? = a.keyVal?)
@@ -1413,10 +1427,10 @@ theorem hasAttr_canonical {msg : Type} (key : String) (hk : key ≠ "class") (as
 theorem hasNonBlankAttr_canonical {msg : Type} (key : String) (hk : key ≠ "class") (as : List (Attr msg)) : hasNonBlankAttr key (as.filterMap Attr.canonical) = hasNonBlankAttr key as := by simp only [hasNonBlankAttr, attrValue_canonical key hk]
 theorem attrValue_of_onlySignalBind {msg : Type} (key : String) : ∀ as : List (Attr msg), onlySignalBind as = true → attrValue key as = none := onlySignalBind_elim (fun _ => rfl) (fun _ _ _ ih => ih)
 
-@[simp] private def lookupAriaBucket (c : Char) : List (Char × List String) → List String
+@[simp] def lookupAriaBucket (c : Char) : List (Char × List String) → List String
   | [] => [] | (k, vs) :: rest => if k == c then vs else lookupAriaBucket c rest
 
-private abbrev ariaRoleBuckets : List (Char × List String) := [
+abbrev ariaRoleBuckets : List (Char × List String) := [
   ('a', ["alert", "alertdialog", "application", "article"]),
   ('b', ["banner", "blockquote", "button"]),
   ('c', ["caption", "cell", "checkbox", "code", "columnheader", "combobox", "complementary", "contentinfo"]),
@@ -1604,7 +1618,7 @@ html_fold_def Html.containsFormControl Html.containsFormControlList Html.contain
 
 local macro "a11y_all_elem" step:ident full:ident flist:ident tmap:ident tcan:ident tml:ident alias:ident
     " | " pred:term " | " pm:tacticSeq " | " pspan:term " | " pcan:tacticSeq : command =>
-  `(@[simp] private def $step {msg : Type} (tag : String) (attrs : List (Attr msg)) (kids : List (Html msg)) (r : Bool) : Bool := $pred tag attrs kids && r
+  `(@[simp] def $step {msg : Type} (tag : String) (attrs : List (Attr msg)) (kids : List (Html msg)) (r : Bool) : Bool := $pred tag attrs kids && r
     def $full {msg : Type} : Html msg → Bool := Html.fold (fun _ => true) $step true (· && ·)
     abbrev $flist {msg : Type} : List (Html msg) → Bool := Html.foldList (fun _ => true) $step true (· && ·)
     @[simp] theorem $tmap {α β : Type} (f : α → β) (h : Html α) : $full (h.map f) = $full h := Html.allElem_map f (fun _ _ _ => by $pm) h
@@ -1786,7 +1800,7 @@ theorem ite_eq_cases.{u} {α : Sort u} {c : Prop} [Decidable c] {t e v : α} {P 
 theorem eq_ite_cases.{u} {α : Sort u} {c : Prop} [Decidable c] {t e v : α} {P : Prop} (heq : v = (if c then t else e)) (ht : c → v = t → P) (hf : ¬c → v = e → P) : P :=
   ite_eq_cases heq.symm (fun h htv => ht h htv.symm) (fun h hev => hf h hev.symm)
 
-private def splitAsciiLoop (s : @& String) (sepB : UInt8) (pos : Nat) (acc : List String) : List String :=
+def splitAsciiLoop (s : @& String) (sepB : UInt8) (pos : Nat) (acc : List String) : List String :=
   let hit := scanByteUntil s (· == sepB) pos
   if h : hit < s.utf8ByteSize then
     splitAsciiLoop s sepB (hit + 1) (String.Pos.Raw.extract s ⟨pos⟩ ⟨hit⟩ :: acc)
@@ -1825,7 +1839,7 @@ attribute [irreducible] splitChar
 def listContains {α : Type} [BEq α] (needle : List α) : List α → Bool | [] => needle.isEmpty | xs@(_ :: tl) => listStartsWith xs needle || listContains needle tl
 def containsBytes (haystack needle : String) : Bool := if needle.utf8ByteSize == 0 then true else listContains needle.toByteArray.data.toList haystack.toByteArray.data.toList
 
-private def containsBytesLoop (h n : String) (n0 nLast : UInt8) (nSz hSz : Nat)
+def containsBytesLoop (h n : String) (n0 nLast : UInt8) (nSz hSz : Nat)
     (hn : nSz = n.utf8ByteSize) (hh : hSz = h.utf8ByteSize) (hnPos : 0 < nSz) (i : Nat) : Bool :=
   if hi : i + nSz ≤ hSz then
     if strByteAt h i (by omega) == n0 && strByteAt h (i + nSz - 1) (by omega) == nLast &&
@@ -1890,7 +1904,7 @@ end Str
 abbrev Bytes := ByteArray
 
 namespace Bytes
-private def ctXorDiffLoop (a b : ByteArray) : Nat → UInt8 → UInt8
+def ctXorDiffLoop (a b : ByteArray) : Nat → UInt8 → UInt8
   | 0, acc => acc
   | rem + 1, acc => let i := a.size - (rem + 1); ctXorDiffLoop a b rem (acc ||| ((if h : i < a.size then a.data[i] else 0) ^^^ (if h : i < b.size then b.data[i] else 0)))
 
@@ -1934,3 +1948,5 @@ end Str
 @[inline] abbrev _root_.ByteArray.ctEq : ByteArray → ByteArray → Bool := Qed.Bytes.ctEq
 @[inline] abbrev _root_.String.ctEq : String → String → Bool := Qed.Str.ctEq
 end Qed
+
+end

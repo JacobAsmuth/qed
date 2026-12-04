@@ -1,5 +1,10 @@
-import Qed.Html
-import Qed.Json
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+public import Qed.Json
+
+@[expose] public section
 
 namespace Qed
 
@@ -14,7 +19,7 @@ structure LocalDef where
   valid_view : (∀ s, Html.valid (view s) = true) ∧ match viewProps with | none => True | some f => ∀ p s, Html.valid (f p s) = true
 
 def LocalDef.viewForProps (ldef : LocalDef) (props : String) : String → Html LocalMsg := (ldef.viewProps.map (· props)).getD ldef.view
-private def dedupeStep (acc : Array LocalDef) (d : LocalDef) : Array LocalDef := if acc.any (·.id == d.id) then acc else acc.push d
+def dedupeStep (acc : Array LocalDef) (d : LocalDef) : Array LocalDef := if acc.any (·.id == d.id) then acc else acc.push d
 def LocalDef.dedupe (ds : List LocalDef) : List LocalDef := (ds.foldl dedupeStep #[]).toList
 
 @[noinline, nospecialize] def Attr.localProps {msg P : Type} [ToJson P] (a : Attr msg) (props : P) : Attr msg :=
@@ -63,3 +68,5 @@ theorem LocalDef.decode_toJson_eq {S : Type} [LawfulJson S] (s init : S) (hdepth
     ((Json.parse (Json.render (toJson s))).bind FromJson.fromJson).toOption.getD init = s := by rw [LawfulJson.parse_render_toJson s hdepth]; rfl
 
 end Qed
+
+end

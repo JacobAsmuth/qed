@@ -1,4 +1,9 @@
-import Qed.Json.Basic
+module
+prelude
+public import Qed.Prelude
+public import Qed.Json.Basic
+
+@[expose] public section
 
 namespace Qed
 
@@ -121,3 +126,5 @@ class StringEnum (α : Type) where
   ofWire : String → Except String α
 
 end Qed
+
+end

@@ -1,4 +1,8 @@
-import Qed
+module
+prelude
+public import Qed
+
+@[expose] public section
 
 namespace Qed
 router Route:
@@ -75,3 +79,5 @@ component FixtureCompFn:
   view: <span>{label}</span>
 end Demo
 end Qed
+
+end

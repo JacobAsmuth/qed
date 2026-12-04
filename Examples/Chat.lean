@@ -1,5 +1,7 @@
-import Qed
-import Qed.Ui
+module
+prelude
+public import Qed
+public import Qed.Ui
 open Qed
 
 namespace Chat
@@ -44,7 +46,7 @@ style botBubble extends bubbleBase:
   border: 1px solid Ui.Theme.border
   invariant contrast >= 7.0
 
-def bubbleStyle (role : String) : Style :=
+@[expose] public def bubbleStyle (role : String) : Style :=
   if role == "user" then userBubble else botBubble
 
 style composer:

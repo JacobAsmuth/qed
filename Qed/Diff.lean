@@ -1,6 +1,11 @@
-import Qed.Html
-import Std.Data.HashMap.Basic
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+public import Std.Data.HashMap.Basic
 import Std.Data.HashMap.Lemmas
+
+@[expose] public section
 
 namespace Qed
 
@@ -169,3 +174,5 @@ theorem diff_positional_reuses {t : String} {a₁ a₂ : List (Attr msg)} {c₁ 
   exact ⟨_, hdiffEq, hlen, fun i hi => ⟨fun hi1 => by rw [hget i hi]; simp [pick, Array.getD, hi1], fun hge => by rw [hget i hi]; simp [pick, Nat.not_lt_of_ge hge]⟩⟩
 
 end Qed
+
+end

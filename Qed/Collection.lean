@@ -1,4 +1,20 @@
-import Qed.Html
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+public import Init.Data.Array.Sort
+public import Init.Data.Char.Order
+import Init.Grind
+import Init.Data.AC
+import Init.Data.String.Lemmas
+import Init.Data.List.Sublist
+import Init.Data.List.Perm
+import Init.Data.Array.Perm
+import all Init.Data.Array.Erase
+import Init.Data.List.Sort.Basic
+import Init.Data.List.Sort.Lemmas
+
+@[expose] public section
 
 namespace Qed
 
@@ -24,7 +40,7 @@ end SublistMem
 
 section GenericSum
 variable {β : Type} [Add β] [Zero β] [Std.Associative (α := β) (· + ·)]
-private def arraySumBy {α : Type} (xs : Array α) (f : α → β) : β := xs.toList.foldl (fun acc x => acc + f x) 0
+def arraySumBy {α : Type} (xs : Array α) (f : α → β) : β := xs.toList.foldl (fun acc x => acc + f x) 0
 private theorem list_sum_perm [Std.Commutative (α := β) (· + ·)] {a b : List β} (h : a.Perm b) : a.sum = b.sum := by
   induction h with | nil => rfl | cons _ _ ih => simp only [List.sum_cons, ih] | swap _ _ _ => simp only [List.sum_cons]; ac_rfl | trans _ _ ih1 ih2 => exact ih1.trans ih2
 private theorem list_sum_map_set [Std.Commutative (α := β) (· + ·)] {α : Type} (f : α → β) : ∀ (l : List α) (i : Nat) (x : α) (h : i < l.length), ((l.set i x).map f).sum + f l[i] = (l.map f).sum + f x
@@ -142,11 +158,11 @@ private theorem uniqueBy_of_perm {xs ys : Array α} {key : α → β} (hp : xs.t
 @[grind ←] theorem _root_.Array.uniqueBy_map_same_key {xs : Array α} {key : α → β} {g : α → α} (hKey : ∀ y ∈ xs, key (g y) = key y) (h : xs.uniqueBy key) : (xs.map g).uniqueBy key := by
   simp only [Array.uniqueBy, Array.toList_map, List.map_map, Function.comp_def]; rwa [List.map_congr_left fun y hy => hKey y (Array.mem_toList_iff.1 hy)]
 
-private def listIsSortedByBool (key : α → Nat) : List α → Bool
+def listIsSortedByBool (key : α → Nat) : List α → Bool
   | [] | [_] => true
   | a :: b :: rest => decide (key a ≤ key b) && listIsSortedByBool key (b :: rest)
 
-private theorem listIsSortedByBool_iff (key : α → Nat) :
+theorem listIsSortedByBool_iff (key : α → Nat) :
     ∀ l : List α, listIsSortedByBool key l = true ↔ l.Pairwise (fun a b => key a ≤ key b)
   | [] => by simp [listIsSortedByBool]
   | [_] => by simp [listIsSortedByBool]
@@ -610,7 +626,7 @@ def listLeB {α : Type} [QedOrd α] : List α → List α → Bool
   | _ :: _, [] => false
   | a :: as, b :: bs => if QedOrd.leB a b then (if QedOrd.leB b a then listLeB as bs else true) else false
 
-private theorem listLeB_iff {α : Type} [QedOrd α] : ∀ (as bs : List α), listLeB as bs = true ↔ listLe as bs
+theorem listLeB_iff {α : Type} [QedOrd α] : ∀ (as bs : List α), listLeB as bs = true ↔ listLe as bs
   | [], _ => by simp [listLe, listLeB]
   | _ :: _, [] => by simp [listLe, listLeB]
   | a :: as, b :: bs => by
@@ -626,11 +642,11 @@ private theorem listLeB_iff {α : Type} [QedOrd α] : ∀ (as bs : List α), lis
       · simp only [h1, ↓reduceIte, Bool.false_eq_true, false_iff]
         intro ⟨ha, _⟩; exact h1 ((QedOrd.leB_iff _ _).2 ha)
 
-private theorem listLe_refl {α : Type} [QedOrd α] : ∀ (as : List α), listLe as as
+theorem listLe_refl {α : Type} [QedOrd α] : ∀ (as : List α), listLe as as
   | [] => trivial
   | a :: as => ⟨QedOrd.le_refl a, fun _ => listLe_refl as⟩
 
-private theorem listLe_trans {α : Type} [QedOrd α] : ∀ (as bs cs : List α), listLe as bs → listLe bs cs → listLe as cs
+theorem listLe_trans {α : Type} [QedOrd α] : ∀ (as bs cs : List α), listLe as bs → listLe bs cs → listLe as cs
   | [], _, _, _, _ => trivial
   | _ :: _, [], _, h, _ => False.elim h
   | _ :: _, _ :: _, [], _, h => False.elim h
@@ -639,7 +655,7 @@ private theorem listLe_trans {α : Type} [QedOrd α] : ∀ (as bs cs : List α),
         have hab : a = b := QedOrd.le_antisymm _ _ h1 (heq ▸ g1)
         listLe_trans as bs cs (h2 hab) (g2 (hab.symm.trans heq))⟩
 
-private theorem listLe_total {α : Type} [QedOrd α] : ∀ (as bs : List α), listLe as bs ∨ listLe bs as
+theorem listLe_total {α : Type} [QedOrd α] : ∀ (as bs : List α), listLe as bs ∨ listLe bs as
   | [], _ => .inl trivial
   | _ :: _, [] => .inr trivial
   | a :: as, b :: bs => by
@@ -651,7 +667,7 @@ private theorem listLe_total {α : Type} [QedOrd α] : ∀ (as bs : List α), li
       · have hba : QedOrd.le b a := (QedOrd.le_total a b).elim (fun h => False.elim (h1 ((QedOrd.leB_iff _ _).2 h))) id
         exact .inr ⟨hba, fun heq => False.elim (h1 ((QedOrd.leB_iff _ _).2 (heq ▸ QedOrd.le_refl _)))⟩
 
-private theorem listLe_antisymm {α : Type} [QedOrd α] : ∀ (as bs : List α), listLe as bs → listLe bs as → as = bs
+theorem listLe_antisymm {α : Type} [QedOrd α] : ∀ (as bs : List α), listLe as bs → listLe bs as → as = bs
   | [], [], _, _ => rfl
   | [], _ :: _, _, h => False.elim h
   | _ :: _, [], h, _ => False.elim h
@@ -1513,3 +1529,5 @@ theorem forall_modify {i : Nat} {f : α → α} (h : ∀ y ∈ a, P y) (hf : ∀
 end ForEach
 
 end Qed
+
+end

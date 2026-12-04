@@ -1,6 +1,10 @@
-import Qed
-import Qed.Server.Http
+module
+prelude
+public import Qed
+public import Qed.Server.Http
 import QedTests.CheckHelper
+
+@[expose] public section
 open Qed
 
 namespace ServerChecks
@@ -124,7 +128,8 @@ component SimpleHeadPage:
     description "Static head metadata"
     meta        "og:site_name", "Qed"
   view: <main><h1>Hello</h1></main>
-example : (SimpleHeadPage.app.headFor SimpleHeadPage.init).title = some "Simple Page" ∧ SimpleHeadPage.app.ssrStatus SimpleHeadPage.init = 200 := ⟨rfl, rfl⟩
+example : (SimpleHeadPage.app.headFor SimpleHeadPage.init).title = some "Simple Page" ∧ SimpleHeadPage.app.ssrStatus SimpleHeadPage.init = 200 := by
+  simp [SimpleHeadPage.app, SimpleHeadPage.headInfo]
 bad_comp "`case` inside `head:` requires a `route` declaration on `component BadHeadCase`" BadHeadCase :
   head:
     case .home: title "Nope"
@@ -257,8 +262,8 @@ external UnguardedLocalApi:
 bad_ext "`Form(T)` is only supported for HTTP request body parameters, not response types" BadFormRetApi : base "https://api.example.com" || get "/bad" bad() -> Form(StripeCheckoutReq)
 bad_ext "HTTP status code `999` in `ok [...]` must be between 100 and 599" BadOkStatusApi : base "https://api.example.com" || get "/bad" bad() -> String ok [200, 999]
 
-private def doublePlus (n : Nat) : Nat := n + n + 1
-private theorem doublePlus_odd (n : Nat) : doublePlus n % 2 = 1 := by unfold doublePlus; omega
+def doublePlus (n : Nat) : Nat := n + n + 1
+theorem doublePlus_odd (n : Nat) : doublePlus n % 2 = 1 := by unfold doublePlus; omega
 fn checkPureGuardAndProve(opt: (Nat, Nat)?, bonus: Nat = 1) -> Nat:
   ensures result % 2 == 1
     prove:
@@ -536,8 +541,8 @@ structure ErgoQueryPlan where
   orderBy? : Option String
   limit?   : Option Nat
 deriving BEq, Repr
-private def testAlertWebhookUrl : Qed.Server.WebhookUrl := Qed.Server.WebhookUrl.make "https://hooks.example.com/alerts" (by decide +kernel)
-private def testRawWebhookUrl : Qed.Server.WebhookUrl := Qed.Server.WebhookUrl.make "https://hooks.example.com/raw" (by decide +kernel)
+def testAlertWebhookUrl : Qed.Server.WebhookUrl := Qed.Server.WebhookUrl.make "https://hooks.example.com/alerts" (by decide +kernel)
+def testRawWebhookUrl : Qed.Server.WebhookUrl := Qed.Server.WebhookUrl.make "https://hooks.example.com/raw" (by decide +kernel)
 /-- Service exercising external `-> Json`, `Webhook`, trailing `?`, cons patterns, tuple `let`, multiline signatures, doc comments, and type inference. -/
 service ErgoAndKernelSvc:
   /-- Fetch a JSON item from an external endpoint returning `-> Json`. -/
@@ -916,10 +921,10 @@ bad_srv "async service method `BillingSvc.openCheckout` requires `await`" BadMis
 
 /-! ## Codec Fast-Path Regression Tests (JSON, Base64/Base64Url, Proto) -/
 
-private def eqEx [BEq α] : Except String α → Except String α → Bool
+def eqEx [BEq α] : Except String α → Except String α → Bool
   | .ok a, .ok b => a == b | .error e1, .error e2 => e1 == e2 | _, _ => false
 
-private def jsonValidCases : List (String × Json) :=
+def jsonValidCases : List (String × Json) :=
   [ ("null", .null), ("true", .bool true), ("false", .bool false),
     ("0", .num ⟨0, 0⟩), ("-0", .num ⟨0, 0⟩), ("-42", .num ⟨-42, 0⟩),
     ("123456789", .num ⟨123456789, 0⟩), ("0.005", .num ⟨5, -3⟩),
@@ -932,18 +937,18 @@ private def jsonValidCases : List (String × Json) :=
     (" [ 1 , true , false , null , \"x\" ] ", .arr [.num ⟨1, 0⟩, .bool true, .bool false, .null, .str "x"]),
     ("{\"a\":[1,2],\"b\":{\"c\":null}}", .obj [("a", .arr [.num ⟨1, 0⟩, .num ⟨2, 0⟩]), ("b", .obj [("c", .null)])]) ]
 
-private def jsonInvalidCases : List String :=
+def jsonInvalidCases : List String :=
   [ "", "   ", "1 2", "true x", "[1,]", "{1:2}", "\"unterminated", "\"\\x\"",
     "\"\\u12\"", "\"\\u123z\"", "nul", "tru", "fals", "-", ".5", "{\"a\":1" ]
 
-private def jsonRenderCases : List Json :=
+def jsonRenderCases : List Json :=
   [ .null, .bool true, .bool false, .num ⟨0, 0⟩, .num ⟨9, 0⟩, .num ⟨42, 0⟩,
     .num ⟨123456789, 0⟩, .num ⟨-987654321, 0⟩, .num ⟨12, -3⟩,
     .str "", .str "hello café 🚀",
     .str (String.ofList ['"', '\\', '\n', '\r', '\t', Char.ofNat 0, Char.ofNat 7, Char.ofNat 0x1f, 'z']),
     .arr [.num ⟨1, 0⟩, .str "a\"b", .obj [("k", .bool false)]] ]
 
-private def b64Cases : List (List UInt8 × String × String) :=
+def b64Cases : List (List UInt8 × String × String) :=
   [ ([], "", ""),
     ([0x66], "Zg==", "Zg"),
     ([0x66, 0x6f], "Zm8=", "Zm8"),
@@ -954,21 +959,21 @@ private def b64Cases : List (List UInt8 × String × String) :=
     ([0x00, 0xfb, 0xff, 0xfe, 0x80, 0x3f], "APv//oA/", "APv__oA_"),
     ([0xfb, 0xff], "+/8=", "-_8") ]
 
-private def b64BadStd : List String := ["A", "AAAAA", "AB==", "ABC=", "AB$C", "-_==", "éabc", "Zg=a"]
-private def b64BadUrl : List String := ["A", "AAAAA", "AB==", "ABC=", "AB$C", "++//", "éabc", "Zg=a"]
+def b64BadStd : List String := ["A", "AAAAA", "AB==", "ABC=", "AB$C", "-_==", "éabc", "Zg=a"]
+def b64BadUrl : List String := ["A", "AAAAA", "AB==", "ABC=", "AB$C", "++//", "éabc", "Zg=a"]
 
-private def protoHexCases : List (List UInt8 × String) :=
+def protoHexCases : List (List UInt8 × String) :=
   [ ([], ""), ([0x00, 0x0f, 0x10, 0xab, 0xff], "000f10abff") ]
 
-private def protoBadHex : List String := ["a", "abc", "zz", "0g", "éa"]
+def protoBadHex : List String := ["a", "abc", "zz", "0g", "éa"]
 
-private def checkJsonCodecs : Bool :=
+def checkJsonCodecs : Bool :=
   jsonValidCases.all (fun (s, j) => eqEx (Json.parse s) (.ok j)) &&
   jsonInvalidCases.all (fun s => match Json.parse s with | .error _ => true | .ok _ => false) &&
   (match Json.parse "[[[1]]]" 2, Json.parse "[[1]]" 2 with | .error "maximum depth exceeded", .ok _ => true | _, _ => false) &&
   jsonRenderCases.all (fun j => eqEx (Json.parse j.render) (.ok j))
 
-private def checkBase64Codecs : Bool :=
+def checkBase64Codecs : Bool :=
   b64Cases.all (fun (bs, std, url) =>
     let ba := ByteArray.mk bs.toArray
     let eStd := Base64.encode ba; let eUrl := Base64.encodeUrl ba
@@ -979,7 +984,7 @@ private def checkBase64Codecs : Bool :=
   b64BadStd.all (fun s => match Base64.decode s with | .error _ => true | .ok _ => false) &&
   b64BadUrl.all (fun s => match Base64.decodeUrl s with | .error _ => true | .ok _ => false)
 
-private def checkProtoCodecs : Bool :=
+def checkProtoCodecs : Bool :=
   protoHexCases.all (fun (bs, hx) =>
     let ba := ByteArray.mk bs.toArray
     Proto.encodeHex ba == hx &&
@@ -1475,3 +1480,5 @@ server BadInferredForStateMut:
     return total
 
 end ServerChecks
+
+end

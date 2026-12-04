@@ -1,7 +1,15 @@
-import Qed.Proto.Basic
-import Qed.Proto.Proofs
-import Qed.Json.Lawful
-import Qed.Date
+module
+prelude
+public import Qed.Prelude
+public import Qed.Proto.Basic
+public import Qed.Proto.Proofs
+public import Qed.Json.Lawful
+public import Qed.Date
+import Init.Data.UInt.Lemmas
+import Init.Data.Nat.Bitwise.Lemmas
+import Init.Data.String.Lemmas
+
+@[expose] public section
 
 namespace Qed
 open Qed.Proto
@@ -177,8 +185,8 @@ instance [LawfulProto α] : LawfulProto (Option α) := .ofFields (ToProtoField.e
   (fun opt kw h => by rw [LawfulProtoField.encodeProtoField_tag 1 opt kw h]; exact Nat.zero_lt_succ _)
   (fun opt => by simpa using LawfulProtoField.decodeProtoField_hit_raw 1 opt [] (by simp))
 
-@[noinline, nospecialize] private def encodeExceptFields [ToProto ε] [ToProto α] : Except ε α → List (Nat × WireVal) | .ok a => [(1, ToProto.toProtoVal a)] | .error e => [(2, ToProto.toProtoVal e)]
-@[noinline, nospecialize] private def decodeExceptFields [FromProto ε] [FromProto α] (fs : List (Nat × WireVal)) : Except String (Except ε α) :=
+@[noinline, nospecialize] def encodeExceptFields [ToProto ε] [ToProto α] : Except ε α → List (Nat × WireVal) | .ok a => [(1, ToProto.toProtoVal a)] | .error e => [(2, ToProto.toProtoVal e)]
+@[noinline, nospecialize] def decodeExceptFields [FromProto ε] [FromProto α] (fs : List (Nat × WireVal)) : Except String (Except ε α) :=
   match lookupField 1 fs, lookupField 2 fs with | some w, _ => (FromProto.fromProtoVal (α := α) w).map .ok | none, some w => (FromProto.fromProtoVal (α := ε) w).map .error | none, none => .error "protobuf: missing Except branch"
 instance [ToProto ε] [ToProto α] : ToProto (Except ε α) := .ofFields encodeExceptFields
 instance [FromProto ε] [FromProto α] : FromProto (Except ε α) := .ofFields decodeExceptFields
@@ -186,8 +194,8 @@ instance [LawfulProto ε] [LawfulProto α] : LawfulProto (Except ε α) := .ofFi
   (by intro r _ h; cases r <;> (rw [List.mem_singleton.1 h]; exact Nat.zero_lt_succ _))
   (by intro r; cases r <;> simp [encodeExceptFields, decodeExceptFields, lookupField, Except.map])
 
-@[noinline, nospecialize] private def encodeProdFields [ToProto α] [ToProto β] (p : α × β) : List (Nat × WireVal) := [(1, ToProto.toProtoVal p.1), (2, ToProto.toProtoVal p.2)]
-@[noinline, nospecialize] private def decodeProdFields [FromProto α] [FromProto β] (fs : List (Nat × WireVal)) : Except String (α × β) :=
+@[noinline, nospecialize] def encodeProdFields [ToProto α] [ToProto β] (p : α × β) : List (Nat × WireVal) := [(1, ToProto.toProtoVal p.1), (2, ToProto.toProtoVal p.2)]
+@[noinline, nospecialize] def decodeProdFields [FromProto α] [FromProto β] (fs : List (Nat × WireVal)) : Except String (α × β) :=
   (decodeFieldVal 1 fs "protobuf: missing tuple field 1").bind fun a => (decodeFieldVal 2 fs "protobuf: missing tuple field 2").map (a, ·)
 instance [ToProto α] [ToProto β] : ToProto (α × β) := .ofFields encodeProdFields
 instance [FromProto α] [FromProto β] : FromProto (α × β) := .ofFields decodeProdFields
@@ -195,11 +203,11 @@ instance [LawfulProto α] [LawfulProto β] : LawfulProto (α × β) := .ofFields
   (by intro _ _ h; simp only [encodeProdFields, List.mem_cons, List.not_mem_nil, or_false] at h; rcases h with rfl | rfl <;> exact Nat.zero_lt_succ _)
   (by rintro ⟨_, _⟩; simp [encodeProdFields, decodeProdFields, decodeFieldVal, lookupField, Except.bind, Except.map])
 
-@[noinline, nospecialize] private def encodeRepeatedField1 [ToProto α] (xs : List α) : List (Nat × WireVal) := xs.map fun x => (1, ToProto.toProtoVal x)
-private def decodeRepeatedField1Loop [FromProto α] : List (Nat × WireVal) → List α → Except String (List α)
+@[noinline, nospecialize] def encodeRepeatedField1 [ToProto α] (xs : List α) : List (Nat × WireVal) := xs.map fun x => (1, ToProto.toProtoVal x)
+def decodeRepeatedField1Loop [FromProto α] : List (Nat × WireVal) → List α → Except String (List α)
   | [], acc => .ok acc.reverse
   | (k, w) :: rest, acc => if k == 1 then (FromProto.fromProtoVal w).bind fun v => decodeRepeatedField1Loop rest (v :: acc) else decodeRepeatedField1Loop rest acc
-@[noinline, nospecialize] private def decodeRepeatedField1 [FromProto α] (fs : List (Nat × WireVal)) : Except String (List α) := decodeRepeatedField1Loop fs []
+@[noinline, nospecialize] def decodeRepeatedField1 [FromProto α] (fs : List (Nat × WireVal)) : Except String (List α) := decodeRepeatedField1Loop fs []
 private theorem decodeRepeatedField1Loop_enc [LawfulProto α] : ∀ (xs acc : List α), decodeRepeatedField1Loop (encodeRepeatedField1 xs) acc = .ok (acc.reverse ++ xs)
   | [], _ => by simp [encodeRepeatedField1, decodeRepeatedField1Loop]
   | x :: rest, acc => by
@@ -211,13 +219,13 @@ instance [LawfulProto α] : LawfulProto (List α) := .ofFields encodeRepeatedFie
   (by intro _ _ h; rcases List.mem_map.1 h with ⟨_, _, rfl⟩; exact Nat.zero_lt_succ _)
   (fun xs => by simpa [decodeRepeatedField1] using decodeRepeatedField1Loop_enc xs [])
 
-private def encodeArrayBytesLoop [ToProto α] (xs : @& Array α) (i : Nat) (buf : ByteArray) : ByteArray :=
+def encodeArrayBytesLoop [ToProto α] (xs : @& Array α) (i : Nat) (buf : ByteArray) : ByteArray :=
   if h : i < xs.size then let w := ToProto.toProtoVal xs[i]; encodeArrayBytesLoop xs (i + 1) (writePayload (buf.push (UInt8.ofNat (8 + w.wireType))) w) else buf
 termination_by xs.size - i
 decreasing_by omega
-@[noinline, nospecialize] private def encodeArrayBytes [ToProto α] (xs : Array α) : ByteArray := encodeArrayBytesLoop xs 0 (ByteArray.emptyWithCapacity (xs.size * 4))
+@[noinline, nospecialize] def encodeArrayBytes [ToProto α] (xs : Array α) : ByteArray := encodeArrayBytesLoop xs 0 (ByteArray.emptyWithCapacity (xs.size * 4))
 
-private def decodeArrayBytesLoop [FromProto α] (fuel : Nat) (buf : @& ByteArray) (pos limit : Nat) (out : Array α) : Except String (Array α) :=
+def decodeArrayBytesLoop [FromProto α] (fuel : Nat) (buf : @& ByteArray) (pos limit : Nat) (out : Array α) : Except String (Array α) :=
   if pos == limit then .ok out
   else match fuel with
     | 0 => .error "protobuf: field budget exhausted"
@@ -231,7 +239,7 @@ private def decodeArrayBytesLoop [FromProto α] (fuel : Nat) (buf : @& ByteArray
           else if tagB == 8 && b1 < 128 then match FromProto.fromProtoVal (.varint b1.toNat) with | .ok v => decodeArrayBytesLoop fuel' buf (pos + 2) limit (out.push v) | .error e => .error e
           else match readFieldAt buf pos limit with | .error e => .error e | .ok ((k, w), pos') => if k == 1 then match FromProto.fromProtoVal w with | .ok v => decodeArrayBytesLoop fuel' buf pos' limit (out.push v) | .error e => .error e else decodeArrayBytesLoop fuel' buf pos' limit out
         else match readFieldAt buf pos limit with | .error e => .error e | .ok ((k, w), pos') => if k == 1 then match FromProto.fromProtoVal w with | .ok v => decodeArrayBytesLoop fuel' buf pos' limit (out.push v) | .error e => .error e else decodeArrayBytesLoop fuel' buf pos' limit out
-@[noinline, nospecialize] private def decodeArrayBytes [FromProto α] (buf : ByteArray) : Except String (Array α) := decodeArrayBytesLoop buf.size buf 0 buf.size (Array.mkEmpty (buf.size >>> 2))
+@[noinline, nospecialize] def decodeArrayBytes [FromProto α] (buf : ByteArray) : Except String (Array α) := decodeArrayBytesLoop buf.size buf 0 buf.size (Array.mkEmpty (buf.size >>> 2))
 
 private theorem tag1_varint (w : WireVal) : encodeVarintList (8 + w.wireType) = [UInt8.ofNat (8 + w.wireType)] := by
   have hwt : w.wireType < 8 := by cases w <;> dsimp only [WireVal.wireType] <;> decide
@@ -291,13 +299,13 @@ instance [LawfulProto α] : LawfulProto (Array α) where
     rw [decodeArrayBytesLoop_enc _ _ (Nat.le_refl _) xs.toList _ 0 _ (Nat.zero_le _) (by rw [← encodeArrayBytes_toList]; exact Nat.le_refl _) (by rw [sliceList_full, encodeArrayBytes_toList])]; congr 1; apply Array.ext'; simp
 end
 
-private def parseUrlWire (pfx s : String) : Except String Url := (Url.parse? s).elim (.error s!"{pfx}unsafe URL `{s}`") .ok
-private theorem parseUrlWire_raw (pfx : String) (u : Url) : parseUrlWire pfx u.raw = .ok u := by simp [parseUrlWire, Url.parse?, u.safe]
+def parseUrlWire (pfx s : String) : Except String Url := (Url.parse? s).elim (.error s!"{pfx}unsafe URL `{s}`") .ok
+theorem parseUrlWire_raw (pfx : String) (u : Url) : parseUrlWire pfx u.raw = .ok u := by simp [parseUrlWire, Url.parse?, u.safe]
 qed_equiv_codec% jsonR [] (Url, Url.raw, parseUrlWire "", parseUrlWire_raw "")
 qed_equiv_codec% protoR [] (Url, Url.raw, parseUrlWire "protobuf: ", parseUrlWire_raw "protobuf: ")
 qed_equiv_codec% proto [] (Duration, Duration.ms, Duration.mk, fun ⟨_⟩ => rfl)
 qed_equiv_codec% proto [] (Timestamp, Timestamp.epochMicros, Timestamp.mk, fun ⟨_⟩ => rfl)
-private def parseUuidProto (s : String) : Except String Uuid := (Uuid.parse? s).elim (.error s!"protobuf: invalid UUID `{s}`") .ok
+def parseUuidProto (s : String) : Except String Uuid := (Uuid.parse? s).elim (.error s!"protobuf: invalid UUID `{s}`") .ok
 qed_equiv_codec% protoR [] (Uuid, Uuid.raw, parseUuidProto, fun u => by simp [parseUuidProto, Uuid.parse?_raw])
 instance {n : Nat} : ToProto (Vector n) := .ofEquiv (·.data)
 instance {n : Nat} : FromProto (Vector n) := .ofRetract fun (xs : Array Float) => (Vector.ofArray? (n := n) xs).elim (.error s!"protobuf: expected Vector({n}), got length {xs.size}") .ok
@@ -310,3 +318,5 @@ qed_equiv_codec% json [ε] (RpcDomainError ε, fun e => (e.tag, e.message), fun 
 qed_equiv_codec% proto [ε] (RpcDomainError ε, fun e => (e.tag, e.message), fun p : ε × String => RpcDomainError.mk p.1 p.2, fun ⟨_, _⟩ => rfl)
 
 end Qed
+
+end

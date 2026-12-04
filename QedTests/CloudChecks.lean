@@ -1,7 +1,11 @@
-import Qed
-import Qed.Cloud.Protocol
-import Qed.Cloud.Proofs
+module
+prelude
+public import Qed
+public import Qed.Cloud.Protocol
+public import Qed.Cloud.Proofs
 import QedTests.CheckHelper
+
+@[expose] public section
 open Qed Qed.Cloud
 
 namespace CloudChecks
@@ -144,3 +148,5 @@ deploy SpacedUnitDeploy:
     ttl 7 d
 check_decls [SpacedUnitDeploy.spec_valid]
 end CloudChecks
+
+end

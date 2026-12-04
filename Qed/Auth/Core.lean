@@ -1,7 +1,12 @@
-import Qed.Base64
-import Qed.Date
-import Qed.Json.Lawful
-import Qed.Router.Basic
+module
+prelude
+public import Qed.Prelude
+public import Qed.Base64
+public import Qed.Date
+public import Qed.Json.Lawful
+public import Qed.Router.Basic
+
+@[expose] public section
 
 namespace Qed.Auth
 
@@ -49,7 +54,7 @@ def parseCompactJwt (token : String) : Except String CompactJwt := do
   let (hB64, pB64, sB64) ← splitCompactJwt token; let header ← parseJwtHeader (← decodeBase64UrlJson hB64 "jwt header")
   .ok { signingInput := hB64 ++ "." ++ pB64, signature := ← base64UrlDecode sB64, header, payloadJson := ← decodeBase64UrlJson pB64 "jwt payload" }
 
-private def jsonToClaimString : Json → Option String
+def jsonToClaimString : Json → Option String
   | .str s => some s | .bool b => some (if b then "true" else "false") | .num n => some (if n.exponent == 0 then toString n.mantissa else Json.render (.num n)) | _ => none
 
 structure JwtClaims where (iss sub : String) (aud : List String) (exp : Nat) (nbf? iat? : Option Nat := none) (nonce? email? : Option String := none) (emailVerified : Bool := false) (flatClaims : List (String × String) := []) deriving Inhabited
@@ -103,9 +108,9 @@ theorem sanitizeReturnTo_safe (raw? : Option String) : isSafeReturnTo (sanitizeR
 structure SessionPayloadV2 where (userId : String) (claims : List (String × String) := []) deriving Inhabited, BEq
 instance : Repr SessionPayloadV2 where reprPrec p _ := s!"\{ userId := {repr p.userId}, claims := {repr p.claims} }"
 
-@[inline] private def isSessionStrStop (b : UInt8) : Bool := b ≤ 92 && (b < 32 || b == 34 || b == 92)
+@[inline] def isSessionStrStop (b : UInt8) : Bool := b ≤ 92 && (b < 32 || b == 34 || b == 92)
 
-private def parseSessionClaimsFast (s : @& String) (pos : Nat) (acc : List (String × String)) : Option (List (String × String)) :=
+def parseSessionClaimsFast (s : @& String) (pos : Nat) (acc : List (String × String)) : Option (List (String × String)) :=
   if nextByte s pos != 34 then none
   else let kEnd := scanByteUntil s isSessionStrStop (pos + 1)
     if nextByte s kEnd == 34 && nextByte s (kEnd + 1) == 58 && nextByte s (kEnd + 2) == 34 then
@@ -121,7 +126,7 @@ termination_by s.utf8ByteSize - pos
 decreasing_by have := scanByteUntil_ge s isSessionStrStop (pos + 1); have := scanByteUntil_ge s isSessionStrStop (scanByteUntil s isSessionStrStop (pos + 1) + 3); have : scanByteUntil s isSessionStrStop (scanByteUntil s isSessionStrStop (pos + 1) + 3) + 1 < s.utf8ByteSize := h; omega
 
 /-- Zero-AST fast path for canonical `encodeSessionPayloadV2` JSON (`{"sub":"...","claims":{...}}`). -/
-private def parseSessionJsonFast (s : @& String) : Option SessionPayloadV2 :=
+def parseSessionJsonFast (s : @& String) : Option SessionPayloadV2 :=
   if !strEqBytesAt s "{\"sub\":\"" 0 then none
   else let subEnd := scanByteUntil s isSessionStrStop 8
     if subEnd > 8 && strEqBytesAt s "\",\"claims\":{" subEnd then
@@ -130,7 +135,7 @@ private def parseSessionJsonFast (s : @& String) : Option SessionPayloadV2 :=
       else (parseSessionClaimsFast s cPos []).map ({ userId := uid, claims := · })
     else none
 
-private def decodeSessionPayloadV2Raw (raw : String) : Except String SessionPayloadV2 :=
+def decodeSessionPayloadV2Raw (raw : String) : Except String SessionPayloadV2 :=
   match parseSessionJsonFast raw with
   | some p => .ok p
   | none => (Json.parse raw).mapError (s!"session: invalid JSON: {·}") |>.bind fun j =>
@@ -169,3 +174,5 @@ theorem option_map_eq_some_elim {α β : Type} {o : Option α} {f : α → β} {
   cases o with | none => cases h | some a => cases h; exact k a rfl rfl
 
 end Qed.Auth
+
+end

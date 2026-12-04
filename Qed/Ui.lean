@@ -1,6 +1,8 @@
-import Qed.Component
-import Qed.Schema
-import Qed.Invariant.View
+module
+prelude
+public import Qed
+
+@[expose] public section
 
 namespace Qed.Ui
 open Qed
@@ -2306,3 +2308,5 @@ component DateTimePicker:
     </DatePopoverShell>
 
 end Qed.Ui
+
+end

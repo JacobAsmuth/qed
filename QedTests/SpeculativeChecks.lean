@@ -1,5 +1,9 @@
-import Qed
+module
+prelude
+public import Qed
 import QedTests.CheckHelper
+
+@[expose] public section
 open Qed
 
 namespace SpeculativeChecks
@@ -111,8 +115,9 @@ component CheckoutSpec:
   view: <div><span class="rem">{remaining}</span><span class="status">{status}</span><span class="note">{note}</span><span class="confirmed">{confirmedCount}</span><span class="clicks">{clicks}</span></div>
 theorem checkoutSpec_spec_inv :
     ∀ st msg, Qed.SpecEngine.SpecInv (fun s : CheckoutSpec.State => s.remaining ≤ 10000) st →
-      Qed.SpecEngine.SpecInv (fun s : CheckoutSpec.State => s.remaining ≤ 10000) (CheckoutSpec.app.update st msg).1 := fun st msg h =>
-  Qed.SpecEngine.step_preserves_inv CheckoutSpec.update CheckoutSpec._specClassify (fun s m hs => CheckoutSpec.validRemaining.2 s m hs) st msg h
+      Qed.SpecEngine.SpecInv (fun s : CheckoutSpec.State => s.remaining ≤ 10000) (CheckoutSpec.app.update st msg).1 := fun st msg h => by
+  simpa [CheckoutSpec.app, CheckoutSpec._baseApp] using
+    Qed.SpecEngine.step_preserves_inv CheckoutSpec.update CheckoutSpec._specClassify (fun s m hs => CheckoutSpec.validRemaining.2 s m hs) st msg h
 component ClaimSpec:
   state owned     : Nat[]  = []
   state status    : String = ""
@@ -186,7 +191,7 @@ example : (
   (clHit.visible.owned, clHit.visible.confirmed, clHit.visible.status, clHit.log.isEmpty) == (#[7], 1, "Claimed", true) &&
   catUnpred.log.isEmpty && catUnpred.visible.lastOrdered.isNone && (catPred.log.length, catPred.visible.lastOrdered.map (·.stock.val), catPred.visible.statusMsg) == (1, some 9, "Ordered Lean 4") &&
   (catReconciled.log.isEmpty, catReconciled.visible.lastOrdered.map (·.stock.val)) == (true, some 6) &&
-  rs1.log.length == 1 && rs1.visible.items.get? == some #[1, 2, 3] && rs2.log.isEmpty && rs2.visible.items.get? == some #[10, 20] && rs4.log.isEmpty && (match rs4.visible.items with | .failed "boom" => true | _ => false)) = true := by decide +kernel
+  rs1.log.length == 1 && rs1.visible.items.get? == some #[1, 2, 3] && rs2.log.isEmpty && rs2.visible.items.get? == some #[10, 20] && rs4.log.isEmpty && (match rs4.visible.items with | .failed "boom" => true | _ => false)) = true := by cbv
 
 /-! ## 3. Kernel-Enforced Soundness Checks -/
 example : PProd (LawfulBEq SpecBook ∧ LawfulBEq Date) (SpecEq SpecBook × SpecEq Date) := ⟨⟨inferInstance, inferInstance⟩, (inferInstance, inferInstance)⟩
@@ -202,3 +207,5 @@ fullstack SpecMain:
   client CheckoutSpec
   title "Speculative Check"
 end SpeculativeChecks
+
+end

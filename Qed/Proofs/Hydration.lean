@@ -1,5 +1,10 @@
-import Qed.Proofs.Hydration.View
-import Qed.Proofs.ViewPatch
+module
+public import Qed.Proofs.Hydration.View
+import all Qed.Proofs.Hydration.View
+public import Qed.Proofs.ViewPatch
+import all Qed.Proofs.ViewPatch
+
+@[expose] public section
 
 namespace Qed
 
@@ -31,3 +36,5 @@ theorem App.ssr_hydrate_patch_equiv {Model Msg : Type} (app : App Model Msg) (m 
   exact ⟨by rw [← hview, hroot]; exact hEquivHyd, hVstPatch, hEquivPatch⟩
 
 end Qed
+
+end

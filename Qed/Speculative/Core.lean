@@ -1,4 +1,9 @@
-import Qed.Runtime.AppCore
+module
+prelude
+public import Qed.Prelude
+public import Qed.Runtime.AppCore
+
+@[expose] public section
 
 namespace Qed
 
@@ -108,3 +113,5 @@ def App.withSpeculative {State Msg : Type} (classify : State → Msg → SpecAct
 end Internal
 
 end Qed
+
+end

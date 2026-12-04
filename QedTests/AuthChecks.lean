@@ -1,5 +1,9 @@
-import Qed
+module
+prelude
+public import Qed
 import QedTests.CheckHelper
+
+@[expose] public section
 open Qed
 
 namespace AuthChecks
@@ -101,3 +105,5 @@ server BadBareAuthUser:
     requires auth
     return user.id
 end AuthChecks
+
+end

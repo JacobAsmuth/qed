@@ -1,5 +1,21 @@
-import Qed
+module
+prelude
+public import Qed
 import QedTests.CheckHelper
+import Init.Simproc
+meta import Lean.Meta.Tactic.Simp.Simproc
+import all Init.WF
+import all Init.Data.String.Basic
+import all Init.Data.String.Defs
+import all Init.Data.String.Termination
+import all Init.Data.String.PosRaw
+import all Init.Data.String.Modify
+import all Init.Data.ByteArray.Basic
+import all Init.Data.Char.Basic
+import all Init.Data.Array.Basic
+import all Init.Data.Array.Range
+
+@[expose] public section
 open Qed
 
 namespace VerificationChecks
@@ -376,9 +392,9 @@ component BadCompExWithAfterStep:
 private def placeholderMaskLike (s : String) : Nat :=
   s.toList.foldl (fun acc c => if c == 'A' then acc + 1 else acc) 0
 
-private def longUtf8HalfA : String :=
+def longUtf8HalfA : String :=
   "éBCDEFGHIJ語LMNOPQRST🚀VWXYZABCDéFGHIJKLMN語PQRSTUVWX🚀ZABCDEFGHéJKLMNOPQR語TUVWXYZAB🚀DEFGHIJKLéNOPQRSTUV語XYZABCDEF🚀HIJKLMNOPéRSTUVWXYZ語BCDEFGHIJ🚀LMNOPQRSTéVWXYZABCD語FGHIJKLMN🚀PQRSTUVWXéZABCDEFGH語JKLMNOPQR"
-private def longUtf8HalfB : String :=
+def longUtf8HalfB : String :=
   "🚀TUVWXYZABéDEFGHIJKL語NOPQRSTUV🚀XYZABCDEFéHIJKLMNOP語RSTUVWXYZ🚀BCDEFGHIJéLMNOPQRST語VWXYZABCD🚀FGHIJKLMNéPQRSTUVWX語ZABCDEFGH🚀JKLMNOPQRéTUVWXYZAB語DEFGHIJKL🚀NOPQRSTUVéXYZABCDEF語HIJKLMNOP🚀RSTUVWXYZéBCDEFGHIJ"
 
 private theorem strToChars_utf8_ok : Qed.Str.toChars "hé語🚀!" = ['h', 'é', '語', '🚀', '!'] := rfl
@@ -446,9 +462,6 @@ example : "A TWENTY CHARACTER STRING".toLower.isEmpty = false := by decide +kern
 expect_warn "evaluates `Array.range` on a large collection" in
 example : (Array.range 40).size = 40 := by decide
 
-expect_warn "`dsimproc` relies on definitional kernel reduction" in
-local dsimproc warnBadDsimproc (String.toList _) := fun _ => return .continue
-
 check_decls [strToChars_utf8_ok, strCharLen_utf8_ok, placeholderMask_long_ground, placeholderMask_long_srv,
   longStr_simp_len, longStr_simp_beq, longStr_simp_bne, countStrCharsDemo_example_longOk,
   longStr_toLower_ground, longStr_fromUTF8_ground, longStr_rawExtract_ground, longStr_intercalate_ground,
@@ -457,3 +470,8 @@ check_decls [strToChars_utf8_ok, strCharLen_utf8_ok, placeholderMask_long_ground
   toChars_ofList_toList_decide, parseStrAux_toList_decide, fromUtf8_long_ground]
 
 end VerificationChecks
+
+end
+
+expect_warn "`dsimproc` relies on definitional kernel reduction" in
+local dsimproc warnBadDsimproc (String.toList _) := fun _ => return .continue

@@ -1,5 +1,11 @@
-import Qed.Style.Core
-import Qed.View.Core
+module
+prelude
+public import Qed.Prelude
+public import Qed.Style.Core
+public import Qed.View.Core
+import Init.Data.String.Lemmas
+
+@[expose] public section
 
 namespace Qed
 section
@@ -27,9 +33,9 @@ private theorem everyElementL_eq_fold (p : String → List (Attr msg) → Bool) 
     everyElementL p cs = Html.foldList (fun _ => true) (fun t a _ r => p t a && r) true (· && ·) cs :=
   Html.fold_eq_list (everyElement p) (everyElementL p) _ _ _ _ (fun _ => rfl) (fun _ _ _ => rfl) rfl (fun _ _ => rfl) cs
 
-private abbrev countStyles (styles : List Style) (cs : List String) : Nat := (cs.filter fun c => (styles.map (·.className)).contains c).length
-private abbrev matchRole (r : String) (p : List String → Bool) : Html msg → Bool := everyElement fun _ a => !(attrRole a == some r) || p (attrClasses a)
-private abbrev matchTag (tag : String) (p : List String → Bool) : Html msg → Bool := everyElement fun t a => !(t == tag) || p (attrClasses a)
+abbrev countStyles (styles : List Style) (cs : List String) : Nat := (cs.filter fun c => (styles.map (·.className)).contains c).length
+abbrev matchRole (r : String) (p : List String → Bool) : Html msg → Bool := everyElement fun _ a => !(attrRole a == some r) || p (attrClasses a)
+abbrev matchTag (tag : String) (p : List String → Bool) : Html msg → Bool := everyElement fun t a => !(t == tag) || p (attrClasses a)
 
 def hasRole (r : String) (h : Html msg) : Bool := !everyElement (fun _ a => !(attrRole a == some r)) h
 def hasTag (tag : String) (h : Html msg) : Bool := !everyElement (fun t _ => !(t == tag)) h
@@ -233,3 +239,5 @@ theorem Html.liftA11yPlain {α β msg : Type} {P : ∀ {m : Type}, Html m → Bo
   (hML _ _).2 fun c _ => (hMap (f c) (v c)).trans (hc c)
 
 end Qed
+
+end

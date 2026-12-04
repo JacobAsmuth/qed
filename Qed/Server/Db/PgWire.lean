@@ -1,9 +1,14 @@
-import Std.Data.HashMap.Basic
-import Std.Sync.Mutex
-import Qed.Server.Core
-import Qed.Server.Db.Core
-import Qed.Server.Net
-import Qed.Server.Prim
+module
+prelude
+public import Qed.Prelude
+public import Std.Data.HashMap.Basic
+public import Std.Sync.Mutex
+public import Qed.Server.Core
+public import Qed.Server.Db.Core
+public import Qed.Server.Net
+public import Qed.Server.Prim
+
+public section
 
 namespace Qed.Server.Db.PgWire
 
@@ -199,7 +204,7 @@ private def pgStmtZeroSync : Array ByteArray :=
 private def pgStmtZeroCommitSync : Array ByteArray :=
   pgStmtNames.map fun nm => appendBytes (appendBytes (pushBindNamedInto ByteArray.empty nm #[]) executePortalBytes) commitBindExecSyncBytes
 
-private structure PgStmtEntry where (sql name : String) (slot : Nat) (colKinds : ByteArray)
+structure PgStmtEntry where (sql name : String) (slot : Nat) (colKinds : ByteArray)
 structure PgStmtCache where (rlsReady : Bool := false) (nextEvict : Nat := 0) (entries : Array PgStmtEntry := #[])
 private structure StmtMiss where (initRls : Bool) (sql stmtName : String) (slot : Nat) (needClose needParse needDescribe : Bool)
 
@@ -712,15 +717,15 @@ private def collectQueryResultLoop (handle : UInt64) (buf : ByteArray) (off capt
 def PgConnParams.poolKey (cfg : PgConnParams) : String :=
   s!"{cfg.user}:{cfg.password}@{cfg.host.toLower}:{cfg.port}/{cfg.database}?ssl={match cfg.sslMode with | .disable => "disable" | .prefer => "prefer" | .require => "require"}&ssrf={if cfg.ssrfGuard then "1" else "0"}"
 
-private structure CachedPgUrl where (rawUrl : String) (cfgNoSsr : PgConnParams) (keyNoSsr : String) (cfgSsrf : PgConnParams) (keySsrf : String)
+structure CachedPgUrl where (rawUrl : String) (cfgNoSsr : PgConnParams) (keyNoSsr : String) (cfgSsrf : PgConnParams) (keySsrf : String)
 private def pgUrlCacheMax : Nat := 128
 
 structure PgConn where
   (poolKey : String) (handle : UInt64) (buf : ByteArray) (off : Nat)
   (txStatus : UInt8 := 0x49) (healthy : Bool := true) (stmts : PgStmtCache := {}) (closeOnRelease : Bool := false)
-private structure PooledPgEntry where (handle : UInt64) (idleAtMs : Nat) (stmts : PgStmtCache)
-private structure PoolBucket where (key : String) (entries : Array PooledPgEntry)
-private structure PgPoolState where (urls : Array CachedPgUrl := #[]) (buckets : Array PoolBucket := #[]) deriving Inhabited
+structure PooledPgEntry where (handle : UInt64) (idleAtMs : Nat) (stmts : PgStmtCache)
+structure PoolBucket where (key : String) (entries : Array PooledPgEntry)
+structure PgPoolState where (urls : Array CachedPgUrl := #[]) (buckets : Array PoolBucket := #[]) deriving Inhabited
 
 private def pgPoolMaxIdlePerDsn : Nat := 64
 private def pgPoolIdleTimeoutMs : Nat := 60000
@@ -1195,3 +1200,5 @@ def resolveLocalTwoRoleAppUrl (dbName : String) : IO (Except String String) := (
 end LocalPg
 
 end Qed.Server.Db.PgWire
+
+end

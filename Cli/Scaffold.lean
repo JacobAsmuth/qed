@@ -18,7 +18,7 @@ def cmdNew (dir : String) : IO UInt32 := do
   IO.FS.writeFile (root / "lakefile.toml")
     "name = \"app\"\ndefaultTargets = [\"App\"]\n\n[[require]]\nname = \"qed\"\ngit = \"https://github.com/JacobAsmuth/qed\"\nrev = \"main\"\n\n[[lean_lib]]\nname = \"App\"\n"
   IO.FS.writeFile (root / "App.lean")
-    "import Qed\nopen Qed\n\ncomponent Quantity:\n  state quantity = 1\n  action increase:\n    if quantity < 10: quantity += 1\n  action decrease:\n    if quantity > 1: quantity -= 1\n  invariant inRange: 1 <= quantity <= 10\n  view:\n    <div>\n      <button onClick={.decrease}>−</button>\n      <span>{quantity}</span>\n      <button onClick={.increase}>+</button>\n    </div>\n"
+    "module\nprelude\npublic import Qed\nopen Qed\n\ncomponent Quantity:\n  state quantity = 1\n  action increase:\n    if quantity < 10: quantity += 1\n  action decrease:\n    if quantity > 1: quantity -= 1\n  invariant inRange: 1 <= quantity <= 10\n  view:\n    <div>\n      <button onClick={.decrease}>−</button>\n      <span>{quantity}</span>\n      <button onClick={.increase}>+</button>\n    </div>\n"
   IO.println (green s!"✓ created {dir}/"); IO.println s!"  next:  cd {dir} && qed dev"; return 0
 
 private def copyFileRaw (src dst : FilePath) (exec : Bool := false) : IO Unit := do
@@ -45,9 +45,10 @@ private def extractLeanLibBlock (lakeSrc libName : String) : Except String Strin
   else .ok ("\n".intercalate block)
 
 def renderStagedLakefile (lakeSrc : String) : Except String String := do
+  let elabBlock ← extractLeanLibBlock lakeSrc "QedElab"
   let rtBlock ← extractLeanLibBlock lakeSrc "QedRuntime"
   let srvBlock ← extractLeanLibBlock lakeSrc "QedServer"
-  pure <| "name = \"qed\"\ndefaultTargets = [\"Qed\"]\n\n[[input_file]]\nname = \"libqed_server\"\npath = \".lake/build/lib/libqed_server.a\"\n\n[[lean_lib]]\nname = \"Qed\"\n\n" ++ rtBlock ++ "\n\n" ++ srvBlock ++ "\n"
+  pure <| "name = \"qed\"\ndefaultTargets = [\"Qed\"]\n\n[[input_file]]\nname = \"libqed_server\"\npath = \".lake/build/lib/libqed_server.a\"\n\n[[lean_lib]]\nname = \"Qed\"\n\n" ++ elabBlock ++ "\n\n" ++ rtBlock ++ "\n\n" ++ srvBlock ++ "\n"
 
 def cmdStageSdk (args : List String) : IO UInt32 := do
   let (flags, pos) := args.partition (·.startsWith "-")
@@ -55,18 +56,24 @@ def cmdStageSdk (args : List String) : IO UInt32 := do
   let (dst, home) := (FilePath.mk pos[0]!, ← frameworkHome)
   let some lakePath ← findLakefile? home | do IO.eprintln (red s!"cannot find Qed framework lakefile.toml at `{home}` (set QED_HOME)"); return 1
   let libDir := home / ".lake" / "build" / "lib"
-  for req in [libDir / "libqed_server.a", libDir / "libqed_QedRuntime.a", libDir / "libqed_QedServer.a", libDir / "lean" / "Qed.olean"] do
+  let shExt := if System.Platform.isOSX then "dylib" else "so"
+  for req in [libDir / "libqed_server.a", libDir / "libqed_QedRuntime.a", libDir / "libqed_QedServer.a",
+      libDir / s!"libqed_QedRuntime.{shExt}", libDir / s!"libqed_QedElab.{shExt}",
+      libDir / "lean" / "Qed.olean", libDir / "lean" / "QedElab.olean"] do
     unless ← req.pathExists do IO.eprintln (red s!"missing prebuilt artifact `{req}`; run `./scripts/qed check && lake build QedRuntime:static QedServer:static` first"); return 1
   let stagedLake ← match renderStagedLakefile (← IO.FS.readFile lakePath) with | .ok s => pure s | .error e => IO.eprintln (red e); return 1
   step s!"staging prebuilt Qed SDK into {dst}"; IO.FS.createDirAll dst; IO.FS.writeFile (dst / "lakefile.toml") stagedLake
-  for rel in [FilePath.mk "lean-toolchain", "Qed.lean", FilePath.mk "scripts" / "axioms.lean"] do copyFileIfExists (home / rel) (dst / rel)
-  for dir in ["Qed", "runtime"] do copyTreeIfExists (home / dir) (dst / dir)
+  for rel in [FilePath.mk "lean-toolchain", "Qed.lean", "QedElab.lean", FilePath.mk "scripts" / "axioms.lean"] do copyFileIfExists (home / rel) (dst / rel)
+  for dir in ["Qed", "QedElab", "runtime"] do copyTreeIfExists (home / dir) (dst / dir)
   let dstLib := dst / ".lake" / "build" / "lib"
-  for base in ["libqed_server.a", "libqed_Qed.a", "libqed_QedRuntime.a", "libqed_QedServer.a"] do copyWithSufs libDir dstLib base ["", ".hash", ".rsp", ".trace"]
+  for base in ["libqed_server.a", "libqed_Qed.a", "libqed_QedRuntime.a", "libqed_QedServer.a",
+      s!"libqed_Qed.{shExt}", s!"libqed_QedRuntime.{shExt}", s!"libqed_QedElab.{shExt}"] do
+    copyWithSufs libDir dstLib base ["", ".hash", ".rsp", ".trace"]
   for (sub, sufs) in [(FilePath.mk "lib" / "lean", [".olean", ".olean.private", ".olean.server", ".ir", ".ir.sig", ".ilean", ".trace"]),
       (FilePath.mk "ir", [".c", ".c.o", ".c.o.export", ".c.o.noexport", ".setup.json", ".trace", ".c.trace"])] do
     let (sDir, dDir) := (home / ".lake" / "build" / sub, dst / ".lake" / "build" / sub)
-    copyWithSufs sDir dDir "Qed" sufs; copyTreeIfExists (sDir / "Qed") (dDir / "Qed")
+    for root in ["Qed", "QedElab"] do
+      copyWithSufs sDir dDir root sufs; copyTreeIfExists (sDir / root) (dDir / root)
   if !flags.contains "--no-bins" then
     for b in ["qed", "qedjs"] do copyFileIfExists (home / ".lake" / "build" / "bin" / b) (dst / ".lake" / "build" / "bin" / b) (exec := true)
   IO.println (green s!"✓ staged prebuilt Qed SDK at {dst}/"); return 0

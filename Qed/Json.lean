@@ -1,6 +1,11 @@
-import Qed.Json.Basic
-import Qed.Json.Proofs
-import Qed.Json.Lawful
+module
+prelude
+public import Qed.Prelude
+public import Qed.Json.Basic
+public import Qed.Json.Proofs
+public import Qed.Json.Lawful
+
+@[expose] public section
 
 namespace Qed
 
@@ -12,3 +17,5 @@ theorem LawfulJson.parse_render_toJson {α : Type} [LawfulJson α] (a : α)
   exact LawfulJson.fromJson_toJson a
 
 end Qed
+
+end

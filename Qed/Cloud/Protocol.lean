@@ -1,7 +1,12 @@
-import Qed.Base64
-import Qed.Json.Basic
-import Qed.Cloud.Env
-import Qed.Date
+module
+prelude
+public import Qed.Prelude
+public import Qed.Base64
+public import Qed.Json.Basic
+public import Qed.Cloud.Env
+public import Qed.Date
+
+public section
 
 /-! ## Hosted Qed Cloud Wire Protocol (`Qed.Cloud.Protocol`) -/
 
@@ -187,3 +192,5 @@ structure TokenRevokeResp where revoked : Bool deriving Inhabited, BEq
 json_obj_codec% TokenRevokeResp [revoked]
 
 end Qed.Cloud.Protocol
+
+end

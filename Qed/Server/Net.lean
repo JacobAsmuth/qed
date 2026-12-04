@@ -1,5 +1,13 @@
-import Qed.Base64
-import Qed.Server.Core
+module
+prelude
+public import Qed.Prelude
+public import Qed.Base64
+public import Qed.Server.Core
+import Init.Data.String.Lemmas
+import Init.Data.UInt.Lemmas
+
+public section
+
 namespace Qed.Server.Net
 
 /-! ## Shared Byte, ASCII & HTTP/1.1 Framing Primitives -/
@@ -106,7 +114,7 @@ theorem scanCrlfLineEnd_nul (s : String) (i k : Nat) (hle : i ≤ k) (hk : k < s
   | case6 i hi b hb0 _ _ ih => have hne0 : k ≠ i := fun heq => hb0 (by subst heq; simp [b, hz]); exact ih (by omega)
   | case7 i hge => exact absurd (Nat.lt_of_le_of_lt hle hk) hge
 
-theorem byteArrayContains_go_eq (ba : ByteArray) (target : UInt8) (i : Nat) :
+private theorem byteArrayContains_go_eq (ba : ByteArray) (target : UInt8) (i : Nat) :
     byteArrayContains.go ba target i = true → ∃ k, i ≤ k ∧ ∃ (hk : k < ba.size), ba[k]'hk = target := by
   fun_induction byteArrayContains.go ba target i with
   | case1 i h hhit => exact fun _ => ⟨i, Nat.le_refl _, h, beq_iff_eq.1 hhit⟩
@@ -147,12 +155,12 @@ theorem isBlockedIpBytes_metadata_v4 (b2 b3 : UInt8) : isBlockedIpBytes (ByteArr
 theorem isBlockedIpBytes_rfc1918_10 (b1 b2 b3 : UInt8) : isBlockedIpBytes (ByteArray.mk #[10, b1, b2, b3]) = true := by rw [isBlockedIpBytes_v4]; simp [isBlockedIpv4]
 theorem isBlockedIpBytes_testnet_v4 (b3 : UInt8) : isBlockedIpBytes (ByteArray.mk #[192, 0, 2, b3]) = true := by rw [isBlockedIpBytes_v4]; simp [isBlockedIpv4]
 theorem isBlockedIpBytes_benchmark_v4 (b2 b3 : UInt8) : isBlockedIpBytes (ByteArray.mk #[198, 18, b2, b3]) = true := by rw [isBlockedIpBytes_v4]; simp [isBlockedIpv4]
-theorem isBlockedIpBytes_loopback_v6 : isBlockedIpBytes (ByteArray.mk #[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]) = true := rfl
-theorem isBlockedIpBytes_v4mapped_metadata : isBlockedIpBytes (ByteArray.mk #[0,0,0,0,0,0,0,0,0,0,0xFF,0xFF,169,254,169,254]) = true := rfl
-theorem isBlockedIpBytes_nat64_metadata : isBlockedIpBytes (ByteArray.mk #[0,0x64,0xFF,0x9B,0,0,0,0,0,0,0,0,169,254,169,254]) = true := rfl
-theorem isBlockedIpBytes_nat64_local_v6 : isBlockedIpBytes (ByteArray.mk #[0,0x64,0xFF,0x9B,0,1,0,0,0,0,0,0,10,0,0,1]) = true := rfl
-theorem isBlockedIpBytes_6to4_v6 : isBlockedIpBytes (ByteArray.mk #[0x20,0x02,169,254,169,254,0,0,0,0,0,0,0,0,0,1]) = true := rfl
-theorem isBlockedIpBytes_teredo_v6 : isBlockedIpBytes (ByteArray.mk #[0x20,0x01,0,0,0,0,0,0,0,0,0,0,0,0,0,1]) = true := rfl
+theorem isBlockedIpBytes_loopback_v6 : isBlockedIpBytes (ByteArray.mk #[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]) = true := by decide
+theorem isBlockedIpBytes_v4mapped_metadata : isBlockedIpBytes (ByteArray.mk #[0,0,0,0,0,0,0,0,0,0,0xFF,0xFF,169,254,169,254]) = true := by decide
+theorem isBlockedIpBytes_nat64_metadata : isBlockedIpBytes (ByteArray.mk #[0,0x64,0xFF,0x9B,0,0,0,0,0,0,0,0,169,254,169,254]) = true := by decide
+theorem isBlockedIpBytes_nat64_local_v6 : isBlockedIpBytes (ByteArray.mk #[0,0x64,0xFF,0x9B,0,1,0,0,0,0,0,0,10,0,0,1]) = true := by decide
+theorem isBlockedIpBytes_6to4_v6 : isBlockedIpBytes (ByteArray.mk #[0x20,0x02,169,254,169,254,0,0,0,0,0,0,0,0,0,1]) = true := by decide
+theorem isBlockedIpBytes_teredo_v6 : isBlockedIpBytes (ByteArray.mk #[0x20,0x01,0,0,0,0,0,0,0,0,0,0,0,0,0,1]) = true := by decide
 theorem isBlockedIpBytes_badLen (addr : ByteArray) (h4 : addr.size ≠ 4) (h16 : addr.size ≠ 16) : isBlockedIpBytes addr = true := by simp [isBlockedIpBytes, h4, h16]
 
 abbrev base64Encode : ByteArray → String := Qed.Base64.encode
@@ -269,3 +277,5 @@ def parseHttpResponseHead (headBytes : ByteArray) : Except String ParsedRespHead
 @[inline] def liftP  {ε α : Type} (x : Except ε α)      : ExceptT ε IO α := ExceptT.mk (pure x)
 @[inline] def liftIO {ε α : Type} (x : IO α)            : ExceptT ε IO α := liftM x
 end Qed.Server.Net
+
+end

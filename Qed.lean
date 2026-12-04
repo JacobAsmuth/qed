@@ -1,50 +1,39 @@
-import Qed.Lang
-import Qed.Verify.Lemmas
-import Qed.Html
-import Qed.Notation
-import Qed.Render
-import Qed.Runtime
-import Qed.Diff
-import Qed.Invariant.Predicates
-import Qed.Invariant.State
-import Qed.Invariant.View
-import Qed.Invariant.ForEach
-import Qed.Invariant.Reachability
-import Qed.Json
-import Qed.Proto.Lawful
-import Qed.Dict
-import Qed.Router
-import Qed.Date
-import Qed.Schema.Codec
-import Qed.Schema
-import Qed.Component
-import Qed.Collection
-import Qed.View
-import Qed.Jsx
-import Qed.Resource
-import Qed.Speculative.Core
-import Qed.Speculative.Proofs
-import Qed.Socket
-import Qed.Ssr
-import Qed.Style.Core
-import Qed.Style.Contrast
-import Qed.Style.Proofs
-import Qed.Style.Syntax
-import Qed.Auth.Core
-import Qed.Auth.Elab
-import Qed.Server.Core
-import Qed.Server.Eval
-import Qed.Server.Syntax
-import Qed.Server.Db.Core
-import Qed.Server.Db.Runtime
-import Qed.Server.Db.Elab
-import Qed.Server.Db.QueryLower
-import Qed.Server.ExternalCore
-import Qed.Server.External
-import Qed.Server.Invariant
-import Qed.Server.Elab
-import Qed.Cloud.Env
-import Qed.Cloud.Gcp
-import Qed.Cloud.Elab
--- `Qed.Dom`, `Qed.Driver`, `Qed.Server.Native`, `Qed.Deploy`, `Qed.Cloud.Compile`, and `Qed.Cloud.Proofs`
--- are omitted so pure app modules compile cleanly to both JS and native SSR/RPC targets.
+module
+prelude
+public import Qed.Prelude
+public import Init.While
+public import QedElab
+public import Qed.Verify.Lemmas
+public import Qed.Html
+public import Qed.Notation
+public import Qed.Render
+public import Qed.Runtime.App
+public import Qed.Runtime.ValidLemmas
+public import Qed.Diff
+public import Qed.Invariant.Predicates
+public import Qed.Invariant.Reachability
+public import Qed.Json
+public import Qed.Proto.Lawful
+public import Qed.Dict
+public import Qed.Router.Basic
+public import Qed.Date
+public import Qed.Schema.Codec
+public import Qed.Collection
+public import Qed.View.Core
+public import Qed.Resource
+public import Qed.Speculative.Core
+public import Qed.Speculative.Proofs
+public import Qed.Socket
+public import Qed.Ssr
+public import Qed.Style.Core
+public import Qed.Style.Contrast
+public import Qed.Auth.Core
+public import Qed.Server.Core
+public import Qed.Server.Eval
+public import Qed.Server.Db.Core
+public import Qed.Server.Db.Runtime
+public import Qed.Server.ExternalCore
+public import Qed.Cloud.Env
+public import Qed.Cloud.Gcp
+-- `Qed.Dom`, `Qed.Driver`, `Qed.Server.Native`, `Qed.Deploy`, `Qed.Cloud.Compile`, `Qed.Cloud.Proofs`,
+-- and `Qed.Style.Proofs` are omitted so pure app modules compile cleanly to both JS and native SSR/RPC targets.

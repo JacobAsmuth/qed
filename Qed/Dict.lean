@@ -1,6 +1,11 @@
-import Qed.Collection
-import Qed.Json.Lawful
-import Qed.Proto.Lawful
+module
+prelude
+public import Qed.Prelude
+public import Qed.Collection
+public import Qed.Json.Lawful
+public import Qed.Proto.Lawful
+
+@[expose] public section
 
 namespace Qed
 
@@ -13,10 +18,10 @@ section Ops
 variable {K V : Type}
 
 def empty : Dict K V := ⟨[]⟩
-private def getAux [BEq K] (k : K) : List (K × V) → Option V | [] => none | (k', v) :: xs => if k' == k then some v else getAux k xs
+def getAux [BEq K] (k : K) : List (K × V) → Option V | [] => none | (k', v) :: xs => if k' == k then some v else getAux k xs
 def get [BEq K] (d : Dict K V) (k : K) : Option V := getAux k d.entriesList
 def contains [BEq K] (d : Dict K V) (k : K) : Bool := (d.get k).isSome
-private def setAux [BEq K] (k : K) (v : V) : List (K × V) → List (K × V)
+def setAux [BEq K] (k : K) (v : V) : List (K × V) → List (K × V)
   | [] => [(k, v)] | (k', v') :: xs => if k' == k then (k, v) :: xs else (k', v') :: setAux k v xs
 def set [BEq K] (d : Dict K V) (k : K) (v : V) : Dict K V := ⟨setAux k v d.entriesList⟩
 def remove [BEq K] (d : Dict K V) (k : K) : Dict K V := ⟨d.entriesList.filter fun p => !(p.1 == k)⟩
@@ -113,3 +118,5 @@ instance {K V : Type} [BEq K] (k : K) (d : Qed.Dict K V) : Decidable (QedMemProp
 end Lang
 
 end Qed
+
+end

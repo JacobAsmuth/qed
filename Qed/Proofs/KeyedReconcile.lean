@@ -1,4 +1,8 @@
-import Qed.Proofs.DomSubtree
+module
+public import Qed.Proofs.DomSubtree
+import all Qed.Proofs.DomSubtree
+
+@[expose] public section
 
 namespace Qed
 variable {msg : Type}
@@ -388,3 +392,5 @@ theorem patchHtmlSubtreeM_spec (ep : ElemPar msg) (oldH newH : Html msg) (node :
       dsimp only; rw [ArenaM.bind_eq, ArenaM.pure_eq]; exact ⟨hext, hpar', hnd', hnodes', hcl', CleanDomSubtree_equiv hcl'⟩
 
 end Qed
+
+end

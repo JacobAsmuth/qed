@@ -1,4 +1,10 @@
-import Qed.Html
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+import Init.Data.String.Lemmas
+
+@[expose] public section
 
 /-! ## Qed Cloud Environment & Target Primitives (`Qed.Cloud.Env`) -/
 
@@ -112,7 +118,7 @@ def isDnsLabelChar (c : Char) : Bool := isDnsAlnum c || c == '-'
 def isAsciiAlpha (c : Char) : Bool := ('A' ≤ c && c ≤ 'Z') || ('a' ≤ c && c ≤ 'z')
 def isAsciiAlnum (c : Char) : Bool := isAsciiAlpha c || ('0' ≤ c && c ≤ '9')
 def asciiToLower (c : Char) : Char := if 'A' ≤ c && c ≤ 'Z' then Char.ofNat (c.toNat + 32) else c
-private def isAsciiDigit (c : Char) : Bool := '0' ≤ c && c ≤ '9'
+def isAsciiDigit (c : Char) : Bool := '0' ≤ c && c ≤ '9'
 
 /-- Validate a bounded ASCII identifier with head/body character predicates and optional tail guard. -/
 def checkAsciiIdent (minLen maxLen : Nat) (headOk bodyOk : Char → Bool)
@@ -141,7 +147,7 @@ def splitCharAux (sep : Char) : List Char → List Char → List (List Char)
   | [],      cur => [cur.reverse]
   | c :: cs, cur => if c == sep then cur.reverse :: splitCharAux sep cs [] else splitCharAux sep cs (c :: cur)
 
-private def parseBaseAux (base maxVal acc : Nat) : List Char → Option Nat
+def parseBaseAux (base maxVal acc : Nat) : List Char → Option Nat
   | [] => some acc
   | c :: cs =>
       let ok := if base == 8 then '0' ≤ c && c ≤ '7' else if base == 10 then isAsciiDigit c else isAsciiDigit c || ('a' ≤ c && c ≤ 'f')
@@ -152,13 +158,13 @@ private def parseBaseAux (base maxVal acc : Nat) : List Char → Option Nat
 def parsePort? (cs : List Char) : Option Nat :=
   if cs.isEmpty || cs.length > 5 then none else (parseBaseAux 10 65535 0 cs).bind fun p => if p ≥ 1 then some p else none
 
-private def parseIpv4Strict4 (cs : List Char) : Option Nat :=
+def parseIpv4Strict4 (cs : List Char) : Option Nat :=
   let oct (x : List Char) := if x.isEmpty || x.length > 3 then none else parseBaseAux 10 255 0 x
   match splitCharAux '.' cs [] with
   | [a, b, c, d] => do return ((← oct a) <<< 24) ||| ((← oct b) <<< 16) ||| ((← oct c) <<< 8) ||| (← oct d)
   | _ => none
 
-private def parseIpv4Part (maxVal : Nat) : List Char → Option Nat
+def parseIpv4Part (maxVal : Nat) : List Char → Option Nat
   | [] => none
   | '0' :: 'x' :: rest => if rest.isEmpty then none else parseBaseAux 16 maxVal 0 rest
   | '0' :: rest        => if rest.isEmpty then some 0 else parseBaseAux 8 maxVal 0 rest
@@ -219,7 +225,7 @@ theorem derivePreviewHost_disjoint (prodHost subLabel : String) : (derivePreview
   unfold derivePreviewHost HostPattern.matches
   exact ite_eq_left (by simp [Qed.Str.toChars_append]; omega)
 
-private def findAfterScheme : List Char → Option (List Char)
+def findAfterScheme : List Char → Option (List Char)
   | ':' :: '/' :: '/' :: rest => some rest
   | c :: cs => if c == '/' || c == '?' || c == '#' || c == '\\' then none else findAfterScheme cs
   | [] => none
@@ -232,20 +238,20 @@ def extractUrlHost (raw : String) : String :=
     | cs => cs.takeWhile (· != ':')
   String.ofList (hostChars.reverse.dropWhile (· == '.')).reverse
 
-private def parseIpv6HexGroup (cs : List Char) : Option Nat := if cs.isEmpty || cs.length > 4 then none else parseBaseAux 16 0xFFFF 0 cs
+def parseIpv6HexGroup (cs : List Char) : Option Nat := if cs.isEmpty || cs.length > 4 then none else parseBaseAux 16 0xFFFF 0 cs
 
-private def parseIpv6Side (allowIpv4Tail : Bool) : List (List Char) → Option (List Nat)
+def parseIpv6Side (allowIpv4Tail : Bool) : List (List Char) → Option (List Nat)
   | [] => some []
   | [last] => if allowIpv4Tail && last.contains '.' then (parseIpv4Strict4 last).map fun ip => [ip >>> 16, ip &&& 0xFFFF]
               else (parseIpv6HexGroup last).map (· :: [])
   | g :: gs => do return (← parseIpv6HexGroup g) :: (← parseIpv6Side allowIpv4Tail gs)
 
-private def splitDoubleColonAux (acc : List Char) : List Char → Option (Option (List Char × List Char))
+def splitDoubleColonAux (acc : List Char) : List Char → Option (Option (List Char × List Char))
   | [] => some none
   | ':' :: ':' :: rest => if rest.head? == some ':' then none else match splitDoubleColonAux [] rest with | some none => some (some (acc.reverse, rest)) | _ => none
   | c :: cs => splitDoubleColonAux (c :: acc) cs
 
-private def parseIpv6Groups (host : String) : Option (List Nat) := do
+def parseIpv6Groups (host : String) : Option (List Nat) := do
   let cs := (Qed.Str.toChars host).map asciiToLower; guard (!cs.isEmpty && cs.contains ':')
   match ← splitDoubleColonAux [] cs with
   | none => let gs ← parseIpv6Side true (splitCharAux ':' cs []); guard (gs.length == 8); some gs
@@ -254,9 +260,9 @@ private def parseIpv6Groups (host : String) : Option (List Nat) := do
       let rg ← if rhs.isEmpty then some [] else parseIpv6Side true (splitCharAux ':' rhs [])
       guard (lg.length + rg.length < 8); some (lg ++ List.replicate (8 - lg.length - rg.length) 0 ++ rg)
 
-private def isLoopbackIpv4 (ip : Nat) : Bool := (ip >>> 24) == 127 || ip == 0
+def isLoopbackIpv4 (ip : Nat) : Bool := (ip >>> 24) == 127 || ip == 0
 
-private def isLoopbackIpv6 (host : String) : Bool :=
+def isLoopbackIpv6 (host : String) : Bool :=
   match parseIpv6Groups host with
   | some [0, 0, 0, 0, 0, 0, 0, 1] | some [0, 0, 0, 0, 0, 0, 0, 0] => true
   | some [0, 0, 0, 0, 0, 0, hi, lo] | some [0, 0, 0, 0, 0, 0xFFFF, hi, lo] => isLoopbackIpv4 ((hi <<< 16) ||| lo)
@@ -301,3 +307,5 @@ def parseHttpsHostPort? (raw : String) (allowTrailingSlash : Bool := false)
   | _ => none
 
 end Qed.Cloud
+
+end

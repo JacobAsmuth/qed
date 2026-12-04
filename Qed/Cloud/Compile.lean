@@ -1,5 +1,10 @@
-import Qed.Cloud.Gcp
-import Qed.Deploy
+module
+prelude
+public import Qed.Prelude
+public import Qed.Cloud.Gcp
+public import Qed.Deploy
+
+public section
 
 /-! ## Verified Cloud Run Infrastructure Compiler & 4-Phase Rollout Planner (`Qed.Cloud.Compile`) -/
 
@@ -77,3 +82,5 @@ def planPreviewTeardown (live : GcpObservedState) : List GcpAction :=
     ([.deleteService live.key, .deleteEgressPolicy live.key, .pruneDenyException live.key, .deleteServiceAccount live.key] : List GcpAction)
 
 end Qed.Cloud
+
+end

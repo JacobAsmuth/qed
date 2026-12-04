@@ -1,4 +1,8 @@
-import Qed.Proofs.ViewPatch.VState
+module
+public import Qed.Proofs.ViewPatch.VState
+import all Qed.Proofs.ViewPatch.VState
+
+@[expose] public section
 
 namespace Qed
 
@@ -96,3 +100,5 @@ theorem buildViewM_vstate_spec (ns : String) (v : View σ msg) (s : σ) (a : Dom
 
 end
 end Qed
+
+end

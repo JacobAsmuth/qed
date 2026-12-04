@@ -1,3 +1,9 @@
+module
+prelude
+public import Qed.Prelude
+
+public section
+
 namespace Qed.Dom
 
 abbrev Node := UInt32
@@ -58,3 +64,5 @@ def svgNs : String := "http://www.w3.org/2000/svg"
 @[extern "qed_dom_ws_close"] opaque wsClose (connId : UInt32) : IO Unit
 
 end Qed.Dom
+
+end

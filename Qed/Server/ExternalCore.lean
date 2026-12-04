@@ -1,14 +1,19 @@
-import Qed.Server.Core
+module
+prelude
+public import Qed.Prelude
+public import Qed.Server.Core
+
+@[expose] public section
 
 namespace Qed.Server
 
 /-! ## Runtime Wire Execution Helpers for `external` & `Webhook` -/
 
-private def mergeHeaders (defaults custom : List (String × String)) : List (String × String) :=
+def mergeHeaders (defaults custom : List (String × String)) : List (String × String) :=
   let sc := custom.map fun (k, v) => (sanitizeHeader k, sanitizeHeader v); let cl := sc.map (fun p => Qed.Str.toLower p.1)
   defaults.filter (fun (k, _) => !cl.contains (Qed.Str.toLower k)) ++ sc
 
-private def checkHttpOk (okStatuses : List UInt32 := []) (resp : OutboundResp) : Except ApiError OutboundResp :=
+def checkHttpOk (okStatuses : List UInt32 := []) (resp : OutboundResp) : Except ApiError OutboundResp :=
   if (if okStatuses.isEmpty then 200 ≤ resp.status && resp.status < 300 else okStatuses.contains resp.status) then .ok resp
   else let msg := (Qed.Str.fromUtf8? resp.body).getD "external HTTP error"
        .error { code := resp.status.toNat, message := if msg.isEmpty then s!"HTTP {resp.status}" else msg }
@@ -163,3 +168,5 @@ instance {Payload Resp : Type} [ToJson Payload] [FromJson Resp] (url : WebhookUr
 end HttpSafeIO
 
 end Qed.Http
+
+end

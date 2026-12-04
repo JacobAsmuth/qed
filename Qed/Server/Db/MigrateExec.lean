@@ -1,6 +1,11 @@
-import Qed.Base64
-import Qed.Server.Db.Migrate
-import Qed.Server.Db.PgWire
+module
+prelude
+public import Qed.Prelude
+public import Qed.Base64
+public import Qed.Server.Db.Migrate
+public import Qed.Server.Db.PgWire
+
+public section
 
 /-! ## PostgreSQL Migration Executor, Deep Catalog Introspection & Resumable DB Copy (`Qed.Server.Db.MigrateExec`) -/
 
@@ -798,3 +803,5 @@ def resetDevDatabase (url : String) (ssrfGuard : Bool) (target : DbSchemaSnap) :
   if !drops.isEmpty then liftE (PgWire.execDdl url (";\n".intercalate drops ++ ";\n") ssrfGuard)
 
 end Qed.Server.Db.MigrateExec
+
+end

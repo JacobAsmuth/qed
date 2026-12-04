@@ -1,4 +1,10 @@
-import Qed.View.Core
+module
+prelude
+public import Qed.Prelude
+public import Qed.View.Core
+import Init.Data.String.Lemmas
+
+@[expose] public section
 
 namespace Qed
 
@@ -30,13 +36,13 @@ private theorem mk_nv (t : String) (h : isVoidTagFast t = false) : isVoidTag t =
 private theorem bool_guard_false : ∀ {x req bad : Bool}, (x && !req) = false → (!req || !bad) = true → (x && bad) = false
   | false, _, _, _, _ | true, _, false, _, _ => rfl | true, true, true, _, h | true, false, true, h, _ => nomatch h
 private theorem eq_false_of_sz_ne {t s : String} (h : (t.utf8ByteSize == s.utf8ByteSize) = false) : (t == s) = false := beq_eq_false_iff_ne.2 fun heq => by subst heq; simp at h
-private def tagEqSz (n : Nat) (s t : String) : Bool := t.utf8ByteSize == n && t == s
+def tagEqSz (n : Nat) (s t : String) : Bool := t.utf8ByteSize == n && t == s
 private theorem tagEqSz_eq (n : Nat) (s : String) (hn : s.utf8ByteSize = n) (t : String) : tagEqSz n s t = (t == s) := by
   unfold tagEqSz; cases hsz : (t.utf8ByteSize == n)
   · rw [Bool.false_and, eq_false_of_sz_ne (hn ▸ hsz)]
   · rfl
 
-private def normalStepTagOk (t : String) (m2 : TagMode) (reqNoCloseP reqNonInter wantHead wantInter : Bool) : Bool :=
+def normalStepTagOk (t : String) (m2 : TagMode) (reqNoCloseP reqNonInter wantHead wantInter : Bool) : Bool :=
   isSafeTagBytes t && !isForbiddenTag t && !isContextOnlyTag t &&
   !(tagEqSz 3 "svg" t || tagEqSz 5 "style" t || tagEqSz 2 "dl" t || tagEqSz 4 "form" t) &&
   (!reqNoCloseP || !closesPTag t) && (!reqNonInter || !(isInteractiveTag t || tagEqSz 5 "label" t)) &&
@@ -193,3 +199,5 @@ theorem step_form : stepHtmlCtx { mode := .normal, inP := false, interactive := 
 
 end ValidLemmas
 end Qed
+
+end

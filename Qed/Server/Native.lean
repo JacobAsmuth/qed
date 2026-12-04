@@ -1,12 +1,17 @@
-import Std.Sync.Mutex
-import Qed.Ssr
-import Qed.Server.Core
-import Qed.Server.Net
-import Qed.Server.Http
-import Qed.Server.Prim
-import Qed.Server.Db.PgWire
-import Qed.Server.Db.MigrateExec
-import Qed.Auth.Oidc
+module
+prelude
+public import Qed.Prelude
+public import Std.Sync.Mutex
+public import Qed.Ssr
+public import Qed.Server.Core
+public import Qed.Server.Net
+public import Qed.Server.Http
+public import Qed.Server.Prim
+public import Qed.Server.Db.PgWire
+public import Qed.Server.Db.MigrateExec
+public import Qed.Auth.Oidc
+
+public section
 
 namespace Qed.Server.Native
 open Qed.Server.Net Qed.Server.Http
@@ -317,7 +322,7 @@ private def loadDeployEnvFlags : IO (Option String × Bool) := do
       else (·.isSome) <$> loadNonEmptyEnv "CLOUD_RUN_JOB"
     else pure false
   return (r, onCr)
-private abbrev DbCfgKey := Db.DbEndpoint × Option Db.DbEndpoint × Option (Qed.Cloud.EnvMap Db.DbEndpoint) × Bool
+abbrev DbCfgKey := Db.DbEndpoint × Option Db.DbEndpoint × Option (Qed.Cloud.EnvMap Db.DbEndpoint) × Bool
 private def dbCfgKey (c : Db.DbConfig) : DbCfgKey := (c.endpoint, c.devFallback?, c.envEndpoints?, c.usesTwoRoleRls)
 structure DbResolveCache where
   (rawDeployEnv? : Option String) (onCloudRun : Bool) (primary? : Option (String × DbCfgKey × ResolvedDbTransport))
@@ -340,7 +345,7 @@ private def resolveDbConfig (cfg : Db.DbConfig) (cache? : Option DbResolveCache 
 @[inline] private def withResolvedDb {α : Type} (cfg : Db.DbConfig) (cache? : Option DbResolveCache) (f : ResolvedDbTransport → IO (Except ApiError α)) : IO (Except ApiError α) := do
   match ← resolveDbConfig cfg cache? with | .error e => return .error e | .ok tr => f tr
 
-private inductive PgTxEntry where | pending (conn : Db.PgWire.PgConn) (wasReused : Bool) (cfg : Db.PgWire.PgConnParams) (uid ptag claimsJson : String) | active (conn : Db.PgWire.PgConn)
+inductive PgTxEntry where | pending (conn : Db.PgWire.PgConn) (wasReused : Bool) (cfg : Db.PgWire.PgConnParams) (uid ptag claimsJson : String) | active (conn : Db.PgWire.PgConn)
 initialize pgTxBox : Std.Mutex (UInt64 × Std.HashMap UInt64 PgTxEntry) ← Std.Mutex.new (1, {})
 private def popPgTx (txId : UInt64) : IO (Option PgTxEntry) := pgTxBox.atomically <| modifyGet fun (n, m) => match m[txId]? with | some e => (some e, (n, m.erase txId)) | none => (none, (n, m))
 private def putPgTx (txId : UInt64) (e : PgTxEntry) : IO Unit := pgTxBox.atomically <| modify fun (n, m) => (n, m.insert txId e)
@@ -457,11 +462,11 @@ def NativeOidcHooks.live : NativeOidcHooks := {
 structure NativeSrvEnv where
   (caps : NativeCapabilities := {}) (gcpCache? : Option (Prim.StateBox (Array GcpTokenCacheEntry)) := none) (dbCache? : Option DbResolveCache := none) (ssrfGuard : Bool := true)
 
-private inductive NativeSinkMode where
+inductive NativeSinkMode where
   | none | cookies (ref : IO.Ref (Array SetCookie)) | sse (ref : IO.Ref (Array SseEvent)) | ws (ref : IO.Ref Bool)
   | split (cookieSink? : Option (IO.Ref (Array SetCookie))) (sseSink? : Option (IO.Ref (Array SseEvent)))
 
-private structure LiveProcEntry where
+structure LiveProcEntry where
   child : IO.Process.Child { stdin := .null, stdout := .piped, stderr := .piped }
   stdoutTask : Task (Except IO.Error String)
   stderrTask : Task (Except IO.Error String)
@@ -521,7 +526,7 @@ private def waitLiveProcLoop (e : LiveProcEntry) (deadlineMs stepMs : Nat) : Nat
   markBlocked sink; try .ok <$> act catch e => return .error (ApiError.internal e.toString)
 private def noDbErr : ApiError := ApiError.internal "database capability not enabled for this server"
 
-@[implicit_reducible] private def mkNativeServerInstCore (env : NativeSrvEnv) (sink : NativeSinkMode) : MonadServer IO where
+@[implicit_reducible] def mkNativeServerInstCore (env : NativeSrvEnv) (sink : NativeSinkMode) : MonadServer IO where
   exec
     | .httpCall req => runBlk sink <| match env.caps.outbound? with | some h => h.execHttp env.gcpCache? env.ssrfGuard req | none => pure (.error (ApiError.internal "outbound HTTP capability not enabled for this server"))
     | .dbExec cfg q auth => runBlk sink <| match env.caps.db? with | some h => h.dbExec env.dbCache? cfg q auth | none => pure (.error noDbErr)
@@ -635,9 +640,9 @@ instance : MonadServer IO := mkNativeServerInstCore { caps := NativeCapabilities
 
 /-! ## Full-Stack Native Server Runner (HTTP/1.1 + Static + RFC 6455 WS + SSR) -/
 
-private abbrev WsDispatchFn := RequestCtx → UInt8 → String → ByteArray → ByteArray → IO (Except ApiError ByteArray)
-private abbrev WsDispatchOptBlkFn := Option (IO.Ref Bool) → WsDispatchFn
-private abbrev HttpDispatchFn := RequestCtx → String → String → IO (Except ApiError (Option HttpResponse) × Array SetCookie)
+abbrev WsDispatchFn := RequestCtx → UInt8 → String → ByteArray → ByteArray → IO (Except ApiError ByteArray)
+abbrev WsDispatchOptBlkFn := Option (IO.Ref Bool) → WsDispatchFn
+abbrev HttpDispatchFn := RequestCtx → String → String → IO (Except ApiError (Option HttpResponse) × Array SetCookie)
 private abbrev WsProjectFn := RequestCtx → String → ByteArray → ByteArray → WsProjectOut
 private abbrev WsSubs := Array (Nat × String × ByteArray)
 private abbrev WireParts := ByteArray × ByteArray
@@ -1035,3 +1040,5 @@ def runStaticDir (staticDir : String) (port : UInt16) (devMode : Bool := false) 
     dispatch closedWsBytes (fun _ _ _ => pure ()) none
 
 end Qed.Server.Native
+
+end

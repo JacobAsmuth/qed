@@ -1,5 +1,14 @@
-import Qed.Json.Lawful
-import Qed.Proto.Lawful
+module
+prelude
+public import Qed.Prelude
+public import Qed.Json.Lawful
+public import Qed.Proto.Lawful
+import Init.Data.BitVec.Lemmas
+import Init.Data.String.Lemmas
+import Init.Data.UInt.Lemmas
+import Init.Data.UInt.Bitwise
+
+@[expose] public section
 
 namespace Qed
 
@@ -66,7 +75,7 @@ namespace SocketStatus
 instance : ToString SocketStatus := ⟨fun
   | .disconnected => "disconnected" | .connecting => "connecting" | .connected => "connected"
   | .reconnecting n => s!"reconnecting ({n})" | .failed e => s!"failed: {e}"⟩
-private def codec : Internal.TaggedCodec SocketStatus Nat where
+def codec : Internal.TaggedCodec SocketStatus Nat where
   typeName := "SocketStatus"; payloadTag := "reconnecting"; payloadField := "a"; payloadPTag := 3; failedPTag := 4
   split | .disconnected => .unit "disconnected" 0 | .connecting => .unit "connecting" 1 | .connected => .unit "connected" 2 | .reconnecting n => .payload n | .failed e => .failed e
   ofUnitJson | "disconnected" => some .disconnected | "connecting" => some .connecting | "connected" => some .connected | _ => none
@@ -119,7 +128,7 @@ inductive WsMuxFrame where
 deriving DecidableEq
 
 namespace WsMuxFrame
-private def mkMuxHdr (op : UInt8) (sid : UInt32) : ByteArray :=
+def mkMuxHdr (op : UInt8) (sid : UInt32) : ByteArray :=
   ByteArray.mk #[op, (sid >>> 24).toUInt8, (sid >>> 16).toUInt8, (sid >>> 8).toUInt8, sid.toUInt8]
 def encode : WsMuxFrame → ByteArray
   | .sub sid ch params => let b := ch.toUTF8; let n := UInt16.ofNat b.size
@@ -127,7 +136,7 @@ def encode : WsMuxFrame → ByteArray
   | .unsub sid => mkMuxHdr 0x02 sid | .send sid payload => mkMuxHdr 0x03 sid ++ payload
   | .joinOk sid snap => mkMuxHdr 0x11 sid ++ snap | .event sid payload => mkMuxHdr 0x12 sid ++ payload
   | .err sid msg => mkMuxHdr 0x13 sid ++ msg.toUTF8 | .closed sid reason => mkMuxHdr 0x14 sid ++ reason.toUTF8
-@[inline] private def decodeBody (op : UInt8) (sid : UInt32) (rest : ByteArray) : Except String WsMuxFrame :=
+@[inline] def decodeBody (op : UInt8) (sid : UInt32) (rest : ByteArray) : Except String WsMuxFrame :=
   match op with
   | 0x01 => if h : 2 ≤ rest.size then
       let n := (rest[0]'(by omega)).toNat * 256 + (rest[1]'(by omega)).toNat
@@ -178,3 +187,5 @@ theorem wsTopicKey_injective {Params : Type} [LawfulProto Params] (channel : Str
     (h : wsTopicKey channel a = wsTopicKey channel b) : a = b :=
   Proto.encodeHex_encode_injective Proto.encode Proto.decode Proto.decode_encode h
 end Qed
+
+end

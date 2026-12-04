@@ -1,4 +1,11 @@
-import Qed.Html
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+import Init.Data.UInt.Lemmas
+import Init.Data.String.Lemmas
+
+@[expose] public section
 
 namespace Qed.Base64
 
@@ -13,7 +20,7 @@ def isUrlChar (c : Char) : Bool := ('A' ≤ c && c ≤ 'Z') || ('a' ≤ c && c �
 def toUrlChar : Char → Char | '+' => '-' | '/' => '_' | c => c
 def fromUrlChar : Char → Char | '-' => '+' | '_' => '/' | c => c
 
-private def decChar (c : Char) : Except String Nat := (decodeChar c).elim (.error "base64: invalid character") .ok
+def decChar (c : Char) : Except String Nat := (decodeChar c).elim (.error "base64: invalid character") .ok
 
 private theorem char_spec (n : Nat) (hn : n < 64) : decodeChar (encodeChar n) = some n ∧ isUrlChar (toUrlChar (encodeChar n)) = true :=
   (by decide : ∀ k : Fin 64, decodeChar (encodeChar k.1) = some k.1 ∧ isUrlChar (toUrlChar (encodeChar k.1)) = true) ⟨n, hn⟩
@@ -21,9 +28,9 @@ private theorem dec_enc (n : Nat) (h : n < 64) : decChar (encodeChar n) = .ok n 
 private theorem enc_ne_pad (n : Nat) (h : n < 64) : (encodeChar n == '=') = false :=
   beq_false_of_ne fun heq => by have h1 := (char_spec n h).1; rw [heq] at h1; cases h1
 
-private inductive B64EncSt where | s0 | s1 (b0 : UInt8) | s2 (b0 b1 : UInt8)
+inductive B64EncSt where | s0 | s1 (b0 : UInt8) | s2 (b0 b1 : UInt8)
 
-private def encodeListAux (f : Nat → Char) (pad : Bool) : B64EncSt → List UInt8 → List Char
+def encodeListAux (f : Nat → Char) (pad : Bool) : B64EncSt → List UInt8 → List Char
   | .s0, [] => []
   | .s1 b0, [] =>
       let n0 := b0.toNat; let cs := [f (n0 / 4), f ((n0 % 4) * 16)]; if pad then cs ++ ['=', '='] else cs
@@ -58,9 +65,9 @@ def decodeQuad (c0 c1 c2 c3 : Char) (isLast : Bool) : Except String (List UInt8)
         if v2 % 4 == 0 then .ok [b0, b1] else .error "base64: non-canonical padding bits"
       else (decChar c3).map fun v3 => [b0, b1, UInt8.ofNat ((v2 % 4) * 64 + v3)]
 
-private inductive B64DecSt where | s0 | s1 (c0 : Char) | s2 (c0 c1 : Char) | s3 (c0 c1 c2 : Char)
+inductive B64DecSt where | s0 | s1 (c0 : Char) | s2 (c0 c1 : Char) | s3 (c0 c1 c2 : Char)
 
-private def decodeListAux : B64DecSt → List Char → Except String (List UInt8)
+def decodeListAux : B64DecSt → List Char → Except String (List UInt8)
   | .s0, [] => .ok []
   | .s1 _, [] | .s2 _ _, [] | .s3 _ _ _, [] => .error "base64: invalid length"
   | .s0, c0 :: rest => decodeListAux (.s1 c0) rest
@@ -100,7 +107,7 @@ def decode (s : String) : Except String ByteArray := (decodeList (Str.toChars s)
 theorem decode_encode (bs : ByteArray) : decode (encode bs) = .ok bs := by unfold decode encode; rw [Str.toChars_ofList, decodeList_encodeList]; cases bs; rfl
 
 def encodeUrl (bs : ByteArray) : String := String.ofList (encodeListWith (fun n => toUrlChar (encodeChar n)) false bs.data.toList)
-private def decodeUrlSlow (s : String) : Except String ByteArray :=
+def decodeUrlSlow (s : String) : Except String ByteArray :=
   let cs := Str.toChars s; let stripped := if cs.isEmpty then [] else (cs.reverse.dropWhile (· == '=')).reverse
   if stripped.length % 4 == 1 then .error "base64url: invalid length"
   else if stripped.any (fun c => c == '+' || c == '/' || c == '=') then .error "base64url: invalid character"
@@ -133,17 +140,17 @@ theorem encodeUrl_length (bs : ByteArray) : (encodeUrl bs).length = encodedUrlLe
 
 /-! ## Direct `ByteArray` UTF-8 Fast Implementations (`@[csimp]`) -/
 
-@[inline] private def encodeByte (url : Bool) (n : UInt8) : UInt8 :=
+@[inline] def encodeByte (url : Bool) (n : UInt8) : UInt8 :=
   if n < 26 then (n.toUInt32 + 65).toUInt8 else if n < 52 then (n.toUInt32 + 71).toUInt8
   else if n < 62 then (n.toUInt32 - 4).toUInt8 else if n == 62 then (if url then 45 else 43) else (if url then 95 else 47)
 
-@[inline] private def decodeByte (url : Bool) (b : UInt8) : UInt8 :=
+@[inline] def decodeByte (url : Bool) (b : UInt8) : UInt8 :=
   if 65 ≤ b && b ≤ 90 then (b.toUInt32 - 65).toUInt8 else if 97 ≤ b && b ≤ 122 then (b.toUInt32 - 71).toUInt8
   else if 48 ≤ b && b ≤ 57 then (b.toUInt32 + 4).toUInt8
   else if url then (if b == 45 then 62 else if b == 95 then 63 else 255)
   else (if b == 43 then 62 else if b == 47 then 63 else 255)
 
-@[specialize 1] private def encodeBytesLoop (url : Bool) (bs : @& ByteArray) (i : Nat) (acc : ByteArray) : ByteArray :=
+@[specialize 1] def encodeBytesLoop (url : Bool) (bs : @& ByteArray) (i : Nat) (acc : ByteArray) : ByteArray :=
   if h3 : i + 2 < bs.size then
     let b0 := bs[i]'(by omega); let b1 := bs[i + 1]'(by omega); let b2 := bs[i + 2]
     encodeBytesLoop url bs (i + 3) ((((acc.push (encodeByte url (b0 >>> 2))).push (encodeByte url (((b0 &&& 3) <<< 4) ||| (b1 >>> 4)))).push (encodeByte url (((b1 &&& 15) <<< 2) ||| (b2 >>> 6)))).push (encodeByte url (b2 &&& 63)))
@@ -210,14 +217,14 @@ def encodeUrlFast (bs : ByteArray) : String :=
   String.fromUTF8 (encodeBytesLoop true bs 0 (ByteArray.emptyWithCapacity (encodedUrlLength bs.size))) (by rw [encodeBytes_eq_toByteArray]; exact (String.ofList _).isValidUTF8)
 @[csimp] theorem encodeUrl_eq_fast : @encodeUrl = @encodeUrlFast := by funext bs; apply String.toByteArray_inj.1; exact (encodeBytes_eq_toByteArray true bs (encodedUrlLength bs.size)).symm
 
-private def stripTrailingEqFrom (s : @& String) (lo : Nat) : (n : Nat) → lo ≤ n → n ≤ s.utf8ByteSize → { k : Nat // lo ≤ k ∧ k ≤ s.utf8ByteSize }
+def stripTrailingEqFrom (s : @& String) (lo : Nat) : (n : Nat) → lo ≤ n → n ≤ s.utf8ByteSize → { k : Nat // lo ≤ k ∧ k ≤ s.utf8ByteSize }
   | 0, hlo, hn => ⟨0, hlo, hn⟩
   | m + 1, hlo, hn =>
       if h : lo < m + 1 then
         if strByteAt s m (by omega) == 61 then stripTrailingEqFrom s lo m (by omega) (by omega) else ⟨m + 1, hlo, hn⟩
       else ⟨m + 1, hlo, hn⟩
 
-@[specialize 1] private def decodeBytesLoop (url : Bool) (s : @& String) (i len : Nat) (hlen : len ≤ s.utf8ByteSize) (out : ByteArray) : Option ByteArray :=
+@[specialize 1] def decodeBytesLoop (url : Bool) (s : @& String) (i len : Nat) (hlen : len ≤ s.utf8ByteSize) (out : ByteArray) : Option ByteArray :=
   if h4 : i + 4 ≤ len then
     let b0 := strByteAt s i (by omega); let b1 := strByteAt s (i + 1) (by omega); let b2 := strByteAt s (i + 2) (by omega); let b3 := strByteAt s (i + 3) (by omega)
     let v0 := decodeByte url b0; let v1 := decodeByte url b1
@@ -245,7 +252,7 @@ private def stripTrailingEqFrom (s : @& String) (lo : Nat) : (n : Nat) → lo �
 termination_by len - i
 decreasing_by omega
 
-@[inline] private def decodeUrlRangeCore (s : @& String) (lo hi : Nat) (hlo : lo ≤ hi) (hhi : hi ≤ s.utf8ByteSize) : Option ByteArray :=
+@[inline] def decodeUrlRangeCore (s : @& String) (lo hi : Nat) (hlo : lo ≤ hi) (hhi : hi ≤ s.utf8ByteSize) : Option ByteArray :=
   let ⟨len, _, hlen⟩ := if h1 : lo < hi then if strByteAt s (hi - 1) (by omega) == 61 then stripTrailingEqFrom s lo (hi - 1) (by omega) (by omega) else ⟨hi, hlo, hhi⟩ else ⟨hi, hlo, hhi⟩
   let span := len - lo
   if span &&& 3 == 1 then none else decodeBytesLoop true s lo len hlen (ByteArray.emptyWithCapacity ((span * 3) >>> 2))
@@ -265,9 +272,9 @@ def decodeFast (s : String) : Except String ByteArray :=
 def decodeUrlFast (s : String) : Except String ByteArray :=
   match decodeUrlRangeCore s 0 s.utf8ByteSize (Nat.zero_le _) (Nat.le_refl _) with | some out => .ok out | none => decodeUrlSlow s
 
-private abbrev b64Char (url : Bool) (b : UInt8) : Char := if url then fromUrlChar (Char.ofNat b.toNat) else Char.ofNat b.toNat
-private abbrev b64Pad (url : Bool) (n : Nat) : List Char := if url then match n % 4 with | 2 => ['=', '='] | 3 => ['='] | _ => [] else []
-private abbrev ByteOk (url : Bool) (b : UInt8) : Prop :=
+abbrev b64Char (url : Bool) (b : UInt8) : Char := if url then fromUrlChar (Char.ofNat b.toNat) else Char.ofNat b.toNat
+abbrev b64Pad (url : Bool) (n : Nat) : List Char := if url then match n % 4 with | 2 => ['=', '='] | 3 => ['='] | _ => [] else []
+abbrev ByteOk (url : Bool) (b : UInt8) : Prop :=
   b.toNat ≤ 127 ∧ (url = true → let c := Char.ofNat b.toNat; (c == '+' || c == '/' || c == '=') = false)
 private theorem push_data (out : ByteArray) (b : UInt8) : (out.push b).data.toList = out.data.toList ++ [b] := Array.toList_push ..
 
@@ -430,3 +437,5 @@ def decodeString (s : String) : Except String String := (decode s).bind fun bs =
 def decodeString? (s : String) : Option String := (decodeString s).toOption
 
 end Qed.Base64
+
+end

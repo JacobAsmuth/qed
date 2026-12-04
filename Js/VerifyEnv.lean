@@ -1,4 +1,7 @@
-import Lean
+module
+public import Lean
+
+public section
 
 open Lean
 
@@ -8,7 +11,7 @@ def allowedKernelAxioms : List Name := [``propext, ``Classical.choice, ``Quot.so
 @[inline] def isToolchainModule (modName : Name) : Bool := let r := modName.getRoot; r == `Init || r == `Std || r == `Lean || r == `Lake
 @[inline] def definingModule (env : Environment) (declName : Name) : Name :=
   match env.getModuleIdxFor? declName with | some idx => env.header.moduleNames.getD idx.toNat Name.anonymous | none => Name.anonymous
-@[inline] def isFrameworkModule (modName : Name) : Bool := let r := modName.getRoot; r == `Qed || r == `Js || r == `Cli
+@[inline] def isFrameworkModule (modName : Name) : Bool := let r := modName.getRoot; r == `Qed || r == `QedElab || r == `Js || r == `Cli
 @[inline] private def withPriv (p : Name → Bool) (n : Name) : Bool := p n || (Lean.isPrivateName n && p (Lean.privateToUserName n))
 @[specialize] private def hasNamePrefix (p : Name → Bool) : Name → Bool
   | .anonymous => false | .num parent _ => hasNamePrefix p parent | n@(.str parent _) => p n || hasNamePrefix p parent
@@ -2265,7 +2268,8 @@ private structure VerifyCache where
   let (clean, tcOk, seeds) := st
   let modName := definingModule env n; let isTc := isToolchainModule modName; let ci? := if isTc then none else env.find? n
   let fwMeta := !isTc && isFrameworkModule modName && ci?.any (isCompileTimeMetaDecl env n ·)
-  let clean ← if !envVerifiedAll || isTc || fwMeta then dfsClean (.axioms n hints.cleanAxiomMods) env n clean ci? else pure clean
+  let tcUnsafeImpl := isTc && (env.find? n).any (·.isUnsafe)
+  let clean ← if (!envVerifiedAll || isTc || fwMeta) && !tcUnsafeImpl then dfsClean (.axioms n hints.cleanAxiomMods) env n clean ci? else pure clean
   if !isTc && (!envVerifiedAll || fwMeta) then verifyUserDecl env modName n ci? true hints.checkedPrivTcMods hints.privTcPartials
   let owner := (owningKernelConst? env n).getD n
   let tcOk ← if tcOk.contains owner then pure tcOk
@@ -2579,3 +2583,5 @@ def verifyDeclsInModule (env : Environment) (modName : Name) (declNames : List N
       | _ => pure c)
 
 end Js
+
+end

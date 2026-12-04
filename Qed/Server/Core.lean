@@ -1,10 +1,18 @@
-import Qed.Field
-import Qed.Json.Lawful
-import Qed.Proto.Lawful
-import Qed.Dict
-import Qed.Router.Basic
-import Qed.Collection
-import Qed.Server.Db.Core
+module
+prelude
+public import Qed.Prelude
+public import Qed.Field
+public import Qed.Json.Lawful
+public import Qed.Proto.Lawful
+public import Qed.Dict
+public import Qed.Router.Basic
+public import Qed.Collection
+public import Qed.Server.Db.Core
+import Init.Data.UInt.Lemmas
+import Init.Data.String.Lemmas
+import Init.Data.List.Sublist
+
+@[expose] public section
 
 namespace Qed.Server.Net
 
@@ -18,7 +26,7 @@ namespace Qed.Server.Net
   if _ : lo < j then if p (s.getUTF8Byte ⟨j - 1⟩ (show j - 1 < s.utf8ByteSize by omega)) then rtrimPos p s lo (j - 1) (by omega) else j else j
 termination_by j
 
-@[specialize 1] private def ltrimPos (p : UInt8 → Bool) (s : String) (i hiCap : Nat) (hhi : hiCap ≤ s.utf8ByteSize) : Nat :=
+@[specialize 1] def ltrimPos (p : UInt8 → Bool) (s : String) (i hiCap : Nat) (hhi : hiCap ≤ s.utf8ByteSize) : Nat :=
   if h : i < hiCap then if p (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h hhi)) then ltrimPos p s (i + 1) hiCap hhi else i else i
 termination_by hiCap - i
 
@@ -30,7 +38,7 @@ termination_by hiCap - i
 @[inline] def trimWsRange (s : String) (lo hi : Nat) : Nat × Nat := trimRangeBytes isAsciiWsByte s lo hi
 @[inline] def trimOwsRange (s : String) (lo hi : Nat) : Nat × Nat := trimRangeBytes isOwsByte s lo hi
 
-@[inline] private def trimBy (p : UInt8 → Bool) (s : String) : String :=
+@[inline] def trimBy (p : UInt8 → Bool) (s : String) : String :=
   let (lo, hi) := trimRangeBytes p s 0 s.utf8ByteSize
   Qed.Str.sliceBytes s lo hi
 def trimWs  (s : String) : String := trimBy isAsciiWsByte s
@@ -43,11 +51,11 @@ def trimOws (s : String) : String := trimBy isOwsByte s
   go start
 @[inline] def findByte (s : String) (start : Nat) (target : UInt8) : Option Nat := findByteInRange s start s.utf8ByteSize target
 
-@[specialize 1] private def allBytesInRangeGo (p : UInt8 → Bool) (s : String) (i : Nat) : Nat → Bool
+@[specialize 1] def allBytesInRangeGo (p : UInt8 → Bool) (s : String) (i : Nat) : Nat → Bool
   | 0 => true | rem + 1 => if h : i < s.utf8ByteSize then if p (s.getUTF8Byte ⟨i⟩ h) then allBytesInRangeGo p s (i + 1) rem else false else false
 @[inline] def allBytesInRange (p : UInt8 → Bool) (s : String) (lo hi : Nat) : Bool := allBytesInRangeGo p s lo (min hi s.utf8ByteSize - lo)
 
-private def eqRangeGo (ci : Bool) (a : String) (aLo : Nat) (b : String) (bLo : Nat) (k : Nat) : Nat → Bool
+def eqRangeGo (ci : Bool) (a : String) (aLo : Nat) (b : String) (bLo : Nat) (k : Nat) : Nat → Bool
   | 0 => true
   | rem + 1 =>
       if h : aLo + k < a.utf8ByteSize ∧ bLo + k < b.utf8ByteSize then
@@ -55,7 +63,7 @@ private def eqRangeGo (ci : Bool) (a : String) (aLo : Nat) (b : String) (bLo : N
         if (if ci then asciiLowerByte ba == asciiLowerByte bb else ba == bb) then eqRangeGo ci a aLo b bLo (k + 1) rem else false
       else false
 
-@[inline] private def eqRange (ci : Bool) (a : String) (aLo aHi : Nat) (b : String) (bLo bHi : Nat) : Bool :=
+@[inline] def eqRange (ci : Bool) (a : String) (aLo aHi : Nat) (b : String) (bLo bHi : Nat) : Bool :=
   aLo ≤ aHi && bLo ≤ bHi && aHi - aLo == bHi - bLo && aHi ≤ a.utf8ByteSize && bHi ≤ b.utf8ByteSize && eqRangeGo ci a aLo b bLo 0 (aHi - aLo)
 @[inline] def eqCIRange (a : String) (aLo aHi : Nat) (b : String) (bLo bHi : Nat) : Bool := eqRange true a aLo aHi b bLo bHi
 @[inline] def eqCI (a b : String) : Bool := a.utf8ByteSize == b.utf8ByteSize && eqCIRange a 0 a.utf8ByteSize b 0 b.utf8ByteSize
@@ -122,6 +130,11 @@ inductive AuthMethod where | none | session | bearer | oidcJwt deriving Inhabite
 inductive Principal where | anonymous | user (id : String) | system (name : String) deriving Inhabited, DecidableEq, Repr
 def Principal.toSqlTag : Principal → String | .anonymous => "" | .user id => "user:" ++ id | .system name => "system:" ++ name
 
+end Qed.Server
+end
+public section
+namespace Qed.Server
+
 structure AuthToken where
   private mk ::
   (principal : Principal := .anonymous) (claims : List (String × String) := []) (authMethod : AuthMethod := .none)
@@ -132,14 +145,32 @@ def anonymous : AuthToken := {}
 @[reducible] def ofRaw (principal : Principal := .anonymous) (claims : List (String × String) := []) (authMethod : AuthMethod := .none) : AuthToken := { principal, claims, authMethod }
 @[reducible] def ofUser (id : String) (claims : List (String × String) := []) (method : AuthMethod := .bearer) : AuthToken := { principal := .user id, claims, authMethod := method }
 @[reducible] def ofPrincipal (p : Principal) : AuthToken := { principal := p }
+@[simp, cbv_eval] theorem anonymous_principal : AuthToken.anonymous.principal = .anonymous := by rfl
+@[simp, cbv_eval] theorem anonymous_claims : AuthToken.anonymous.claims = [] := by rfl
+@[simp, cbv_eval] theorem anonymous_authMethod : AuthToken.anonymous.authMethod = .none := by rfl
+@[simp, cbv_eval] theorem ofRaw_principal (p : Principal) (c : List (String × String)) (m : AuthMethod) : (AuthToken.ofRaw p c m).principal = p := by rfl
+@[simp, cbv_eval] theorem ofRaw_claims (p : Principal) (c : List (String × String)) (m : AuthMethod) : (AuthToken.ofRaw p c m).claims = c := by rfl
+@[simp, cbv_eval] theorem ofRaw_authMethod (p : Principal) (c : List (String × String)) (m : AuthMethod) : (AuthToken.ofRaw p c m).authMethod = m := by rfl
+@[simp, cbv_eval] theorem ofUser_principal (id : String) (c : List (String × String)) (m : AuthMethod) : (AuthToken.ofUser id c m).principal = .user id := by rfl
+@[simp, cbv_eval] theorem ofUser_claims (id : String) (c : List (String × String)) (m : AuthMethod) : (AuthToken.ofUser id c m).claims = c := by rfl
+@[simp, cbv_eval] theorem ofUser_authMethod (id : String) (c : List (String × String)) (m : AuthMethod) : (AuthToken.ofUser id c m).authMethod = m := by rfl
+@[simp, cbv_eval] theorem ofPrincipal_principal (p : Principal) : (AuthToken.ofPrincipal p).principal = p := by rfl
+@[simp, cbv_eval] theorem ofPrincipal_claims (p : Principal) : (AuthToken.ofPrincipal p).claims = [] := by rfl
+@[simp, cbv_eval] theorem ofPrincipal_authMethod (p : Principal) : (AuthToken.ofPrincipal p).authMethod = .none := by rfl
 private def dedupClaimsFirst : List (String × String) → List String → List (String × String)
   | [], _ => []
   | (k, v) :: rest, seen => if seen.contains k then dedupClaimsFirst rest seen else (k, v) :: dedupClaimsFirst rest (k :: seen)
 def rlsClaimsJson (tok : AuthToken) : String :=
   if tok.claims.isEmpty then "{}" else Json.render (.obj ((dedupClaimsFirst tok.claims []).map fun (k, v) => (k, .str v)))
 def rlsSessionTriple (tok : AuthToken) : String × String × String := (match tok.principal with | .user id => id | _ => "", tok.principal.toSqlTag, tok.rlsClaimsJson)
-theorem rlsClaimsJson_anonymous : AuthToken.anonymous.rlsClaimsJson = "{}" := rfl
+theorem rlsClaimsJson_anonymous : AuthToken.anonymous.rlsClaimsJson = "{}" := by unfold anonymous rlsClaimsJson; rfl
 end AuthToken
+
+end Qed.Server
+end
+@[expose] public section
+namespace Qed.Server
+open Qed.Server.Net
 
 structure RequestCtx where
   (headers cookies : List (String × String) := []) (bearerToken : Option String := none)
@@ -154,12 +185,12 @@ def authMethod (ctx : RequestCtx) : AuthMethod := ctx.auth.authMethod
 def withAuth (ctx : RequestCtx) (tok : AuthToken) : RequestCtx := { ctx with auth := tok }
 def forPrincipal (p : Principal) : RequestCtx := { auth := AuthToken.ofPrincipal p }
 def forUser (id : String) (claims : List (String × String) := []) (method : AuthMethod := .bearer) : RequestCtx := { auth := AuthToken.ofUser id claims method }
-@[simp] theorem principal_withAuth (ctx : RequestCtx) (tok : AuthToken) : (ctx.withAuth tok).principal = tok.principal := rfl
-@[simp] theorem principal_forPrincipal (p : Principal) : (forPrincipal p).principal = p := rfl
-@[simp] theorem principal_forUser (id : String) (cs : List (String × String)) (m : AuthMethod) : (forUser id cs m).principal = .user id := rfl
-@[simp] theorem userId_forUser (id : String) (cs : List (String × String)) (m : AuthMethod) : (forUser id cs m).userId = some id := rfl
-@[simp] theorem userId_forPrincipal_system (name : String) : (forPrincipal (.system name)).userId = none := rfl
-@[simp] theorem userId_forPrincipal_anonymous : (forPrincipal .anonymous).userId = none := rfl
+@[simp, cbv_eval] theorem principal_withAuth (ctx : RequestCtx) (tok : AuthToken) : (ctx.withAuth tok).principal = tok.principal := by rfl
+@[simp, cbv_eval] theorem principal_forPrincipal (p : Principal) : (forPrincipal p).principal = p := by unfold forPrincipal principal AuthToken.ofPrincipal; rfl
+@[simp, cbv_eval] theorem principal_forUser (id : String) (cs : List (String × String)) (m : AuthMethod) : (forUser id cs m).principal = .user id := by unfold forUser principal AuthToken.ofUser; rfl
+@[simp, cbv_eval] theorem userId_forUser (id : String) (cs : List (String × String)) (m : AuthMethod) : (forUser id cs m).userId = some id := by unfold forUser userId AuthToken.ofUser; rfl
+@[simp, cbv_eval] theorem userId_forPrincipal_system (name : String) : (forPrincipal (.system name)).userId = none := by unfold forPrincipal userId AuthToken.ofPrincipal; rfl
+@[simp, cbv_eval] theorem userId_forPrincipal_anonymous : (forPrincipal .anonymous).userId = none := by unfold forPrincipal userId AuthToken.ofPrincipal; rfl
 def header (ctx : RequestCtx) (name : String) : Option String := (ctx.headers.find? fun (k, _) => eqCI k name).map Prod.snd
 def cookie (ctx : RequestCtx) (name : String) : Option String := ctx.cookies.lookup name
 def claim (ctx : RequestCtx) (name : String) : Option String := Qed.lookupClaim ctx.claims name
@@ -189,22 +220,22 @@ theorem WebhookUrl.isSafeUrl (u : WebhookUrl) : Qed.isSafeUrl u.raw = true := by
 
 instance : Qed.ToHref WebhookUrl := ⟨fun u => ⟨u.raw, u.isSafeUrl⟩⟩
 
-@[inline] private def isSafeHeaderByte (b : UInt8) : Bool := b >= 32 && b != 127
-@[inline] private def isSafeCookieAtomByte (b : UInt8) : Bool := b >= 33 && b != 127 && b != 59 && b != 61 && b != 44 && b != 34
-@[inline] private def isSafeCookieValByte (b : UInt8) : Bool := b >= 32 && b != 127 && b != 59
-@[specialize 1] private def findUnsafeAsciiByte (p : UInt8 → Bool) (s : String) (i : Nat) : Option Nat :=
+@[inline] def isSafeHeaderByte (b : UInt8) : Bool := b >= 32 && b != 127
+@[inline] def isSafeCookieAtomByte (b : UInt8) : Bool := b >= 33 && b != 127 && b != 59 && b != 61 && b != 44 && b != 34
+@[inline] def isSafeCookieValByte (b : UInt8) : Bool := b >= 32 && b != 127 && b != 59
+@[specialize 1] def findUnsafeAsciiByte (p : UInt8 → Bool) (s : String) (i : Nat) : Option Nat :=
   if h : i < s.utf8ByteSize then if p (s.getUTF8Byte ⟨i⟩ h) then findUnsafeAsciiByte p s (i + 1) else some i else none
 termination_by s.utf8ByteSize - i
-@[specialize 1] private def filterAsciiCopy (p : UInt8 → Bool) (src : ByteArray) (i : Nat) (out : ByteArray) : ByteArray :=
+@[specialize 1] def filterAsciiCopy (p : UInt8 → Bool) (src : ByteArray) (i : Nat) (out : ByteArray) : ByteArray :=
   if h : i < src.size then let b := src[i]; filterAsciiCopy p src (i + 1) (if p b then out.push b else out) else out
 termination_by src.size - i
-private def filterAsciiChars (p : UInt8 → Bool) (s : String) : String :=
+def filterAsciiChars (p : UInt8 → Bool) (s : String) : String :=
   String.ofList ((Qed.Str.toChars s).filter fun c => decide (c.toNat ≥ 128) || p (UInt8.ofNat c.toNat))
-@[inline] private def filterAsciiBytesFast (p : UInt8 → Bool) (s : String) : String :=
+@[inline] def filterAsciiBytesFast (p : UInt8 → Bool) (s : String) : String :=
   match findUnsafeAsciiByte p s 0 with
   | none => s
   | some _ => let src := s.toByteArray; (String.fromUTF8? (filterAsciiCopy p src 0 (ByteArray.emptyWithCapacity src.size))).getD ""
-@[inline] private def pushFilteredAscii (p : UInt8 → Bool) (dst : ByteArray) (s : String) : ByteArray :=
+@[inline] def pushFilteredAscii (p : UInt8 → Bool) (dst : ByteArray) (s : String) : ByteArray :=
   match findUnsafeAsciiByte p s 0 with
   | none => appendByteSlice dst s.toByteArray
   | some _ => filterAsciiCopy p s.toByteArray 0 dst
@@ -280,7 +311,7 @@ def sanitizeHeaderFast (s : String) : String := filterAsciiBytesFast isSafeHeade
 
 def defaultCsp : String := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
-private def reservedEnvNames : List String :=
+def reservedEnvNames : List String :=
   ["QED_DEPLOY_ENV", "PORT", "HOST", "PATH", "GOOGLE_APPLICATION_CREDENTIALS", "QED_INSECURE_SKIP_TLS_VERIFY", "QED_CA_CERT_FILE", "QED_GCP_TOKEN_URL", "QED_CSP",
    "QED_PUBLIC_ORIGIN", "QED_RPC_ALLOWED_ORIGINS", "QED_WS_ALLOWED_ORIGINS", "QED_AUTH_SECRET", "QED_AUTH_SECRET_PREV", "QED_AUTH_REQUIRE_EXP", "QED_HOST", "QED_WORKERS", "QED_BLOCKING_THREADS", "QED_RATE_LIMIT_RPS", "QED_RATE_LIMIT_BURST"]
 def isValidEnvVarName (s : String) : Bool :=
@@ -291,7 +322,7 @@ def isValidEnvVarName (s : String) : Bool :=
   | first :: rest => rest.length < 128 && isA first && rest.all (fun c => isA c || ('0' ≤ c && c ≤ '9')) &&
       !(reservedEnvNames.contains u || ["K_", "LD_", "SSL_CERT_", "CLOUD_RUN_", "QED_EXT_"].any (Qed.Str.startsWith u ·))
 
-private def NoCrlf (s : String) : Prop := ∀ c ∈ s.toList, c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00'
+def NoCrlf (s : String) : Prop := ∀ c ∈ s.toList, c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00'
 private theorem noCrlf_of_bytePred (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false) (s : String) (hall : ∀ b ∈ s.toByteArray.data.toList, p b = true) : NoCrlf s :=
   let ofB (b : UInt8) (hb : b.toNat < 128) (hpb : p b = false) := Db.noAsciiChar_of_bytes b hb s (List.all_eq_true.2 fun x hx => bne_iff_ne.2 fun heq => by subst heq; have := hall x hx; rw [hpb] at this; cases this)
   fun c hc => ⟨ofB 13 (by decide) hp.1 c hc, ofB 10 (by decide) hp.2.1 c hc, ofB 0 (by decide) hp.2.2 c hc⟩
@@ -328,7 +359,7 @@ def mkSafe (name value : String) (maxAge? : Option Nat := none) (secure : Bool :
     (httpOnly : Bool := true) (sameSite : SameSite := .lax) (path : String := "/") : SetCookie :=
   { name, value, path, httpOnly, sameSite, secure, maxAge? }
 def clear (name : String) (path : String := "/") : SetCookie := { name, value := "", path, maxAge? := some 0 }
-private abbrev defaultCookieTail : String := "; Path=/; HttpOnly; SameSite=Lax"
+abbrev defaultCookieTail : String := "; Path=/; HttpOnly; SameSite=Lax"
 
 def render (c : SetCookie) : String :=
   let sName := sanitizeCookieName c.name; let sVal := sanitizeCookieVal c.value
@@ -365,8 +396,8 @@ structure SseEvent where (data : String) (event id : Option String := none) (ret
 
 namespace SseEvent
 def msg (data : String) (event : Option String := none) (id : Option String := none) (retry : Option Nat := none) : SseEvent := { data, event, id, retry }
-@[inline] private def isNotCrOrLf (b : UInt8) : Bool := b != 10 && b != 13
-private def pushSseEvent (dst : ByteArray) (ev : SseEvent) : ByteArray :=
+@[inline] def isNotCrOrLf (b : UInt8) : Bool := b != 10 && b != 13
+def pushSseEvent (dst : ByteArray) (ev : SseEvent) : ByteArray :=
   let pushOpt (d : ByteArray) (pfx : String) (v? : Option String) := v?.elim d fun v => (pushStr (pushStr d pfx) v).push 10
   let dst := pushOpt (pushOpt (pushOpt dst "event: " (ev.event.map sanitizeHeader)) "id: " (ev.id.map sanitizeHeader)) "retry: " (ev.retry.map toString)
   if (findUnsafeAsciiByte isNotCrOrLf ev.data 0).isNone then pushStr (pushStr (pushStr dst "data: ") ev.data) "\n\n"
@@ -412,7 +443,7 @@ private theorem safeLitSeg_implies_extSuffix {s : String} (h : s.toList.all isSa
   List.all_eq_true.2 fun c hc => by
     have h' := List.all_eq_true.1 h c hc; simp only [isSafeLitSegChar, isSafeExtSuffixChar, Bool.or_eq_true] at h' ⊢; rcases h' with h1 | h2 <;> simp [*]
 
-private def rawSingleSeg (s : String) : String := if s == "." then "%2E" else if s == ".." then "%2E%2E" else pctEncode s
+def rawSingleSeg (s : String) : String := if s == "." then "%2E" else if s == ".." then "%2E%2E" else pctEncode s
 def encodeSingleSeg (s : String) : Except ApiError String :=
   let enc := rawSingleSeg s
   if enc.isEmpty || enc == "." || enc == ".." then .error (ApiError.badRequest "URL path segment cannot be empty or dot-traversal") else .ok enc
@@ -430,7 +461,7 @@ private theorem list_mapM_except_all {α β ε : Type} {f : α → Except ε β}
     | [], acc, _, hacc, h => by injection h with h; subst h; exact fun y hy => hacc y (List.mem_reverse.1 hy)
     | x :: l, acc, r, hacc, h => let ⟨b, hx, hrest⟩ := except_bind_ok h; go l (b :: acc) r (fun y hy => (List.mem_cons.1 hy).elim (· ▸ hf x b hx) (hacc y)) hrest
   exact go xs [] ys (fun _ hm => nomatch hm) h
-private def joinDelim (sep : Char) : List String → String
+def joinDelim (sep : Char) : List String → String
   | [] => ""
   | s :: ss => match ss with | [] => s | _ :: _ => s ++ String.singleton sep ++ joinDelim sep ss
 private theorem joinDelim_safe {sep : Char} (hsep : isSafeExtSuffixChar sep = true) :
@@ -438,7 +469,7 @@ private theorem joinDelim_safe {sep : Char} (hsep : isSafeExtSuffixChar sep = tr
   | [], _ => rfl | [s], hs => hs s (by simp)
   | s₁ :: s₂ :: rest, hs => by rw [joinDelim.eq_3]; simp [String.toList_append, hs s₁ (by simp), hsep, joinDelim_safe hsep (s₂ :: rest) (fun x hx => hs x (by simp [hx]))]
 
-private def encodeMultiSegElem (seg : String) : Except ApiError String :=
+def encodeMultiSegElem (seg : String) : Except ApiError String :=
   if seg.isEmpty || seg == "." || seg == ".." then .error (ApiError.badRequest "invalid multi-segment URL path component") else encodeSingleSeg seg
 def encodeMultiSeg (s : String) : Except ApiError String := do
   let trimmed := match Qed.Str.toChars s with | '/' :: cs => String.ofList cs | _ => s
@@ -483,7 +514,7 @@ instance : ToFormFields (Qed.Dict String String) := ⟨fun d => d.entriesList⟩
 instance (priority := low) {α : Type} [ToJson α] : ToFormFields α := ⟨fun a => jsonToFormFields "" (toJson a)⟩
 def encodeFormBodyOf {α : Type} [ToFormFields α] (val : α) : ByteArray := (Qed.encodeFormBody (ToFormFields.toFormFields val)).toUTF8
 
-private def hasValidOriginBody (base : String) : Bool :=
+def hasValidOriginBody (base : String) : Bool :=
   let cs := Qed.Str.toChars base
   cs.getLast? != some '/' && cs.all fun c => isSafeUrlChar c && c != '?' && c != '#' && c != '\\' && c != '@' && decide (32 < c.toNat ∧ c.toNat ≠ 127)
 def isValidBaseOrigin (base : String) : Bool := (Qed.Str.startsWith base "https://" || Qed.Str.startsWith base "http://") && hasValidOriginBody base
@@ -493,23 +524,23 @@ def toWsOrigin (base : String) : String :=
   if Qed.Str.startsWith base "https://" then "wss://" ++ Qed.Str.sliceBytes base 8 base.utf8ByteSize
   else if Qed.Str.startsWith base "http://" then "ws://" ++ Qed.Str.sliceBytes base 7 base.utf8ByteSize else base
 
-private def concatStrings : List String → String
+def concatStrings : List String → String
   | [] => "" | s :: ss => s ++ concatStrings ss
 private theorem concatStrings_safe {ss : List String} (hs : ∀ s ∈ ss, s.toList.all isSafeExtSuffixChar = true) :
     (concatStrings ss).toList.all isSafeExtSuffixChar = true := by
   induction ss with
   | nil => rfl
   | cons s rest ih => simp [concatStrings, String.toList_append, hs s (by simp), ih (fun x hx => hs x (by simp [hx]))]
-private def renderSegPiece : SegPiece → Except ApiError String
+def renderSegPiece : SegPiece → Except ApiError String
   | .lit s => if (Qed.Str.toChars s).all isSafeLitSegChar then .ok s else .error (ApiError.internal "invalid static path literal in external endpoint")
   | .param v => encodeSingleSeg v
-private def renderPathPart : PathPart → Except ApiError String
+def renderPathPart : PathPart → Except ApiError String
   | .lit s => if !s.isEmpty && s != "." && s != ".." && (Qed.Str.toChars s).all isSafeLitSegChar then .ok s else .error (ApiError.internal "invalid static path literal in external endpoint")
   | .seg v => encodeSingleSeg v | .multiSeg v => encodeMultiSeg v
   | .compound ps => do
       let joined := concatStrings (← ps.mapM renderSegPiece)
       if joined.isEmpty || joined == "." || joined == ".." then .error (ApiError.badRequest "URL path segment cannot be empty or dot-traversal") else .ok joined
-private def renderQueryPairs : List (String × QueryVal) → List String
+def renderQueryPairs : List (String × QueryVal) → List String
   | [] => []
   | (_, .omit) :: rest => renderQueryPairs rest
   | (k, .lit r) :: rest | (k, .param r) :: rest => (pctEncode k ++ "=" ++ pctEncode r) :: renderQueryPairs rest
@@ -613,13 +644,13 @@ structure RouteMeta where (method path : String) (requiresAuth : Bool) deriving 
 end Qed.Server
 
 namespace Qed.Crypto
-private def rotrN (x p2 p2c : Nat) : Nat := Nat.add (Nat.div x p2) (Nat.mul (Nat.mod x p2) p2c)
-private def sha256KList : List Nat := [
+def rotrN (x p2 p2c : Nat) : Nat := Nat.add (Nat.div x p2) (Nat.mul (Nat.mod x p2) p2c)
+def sha256KList : List Nat := [
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
   0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
   0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
   0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
-private def sha256Rounds16 : List Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat →
+def sha256Rounds16 : List Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat →
     Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat →
     Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat
   | [], a, b, c, d, e, f, g, h, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ => (a, b, c, d, e, f, g, h)
@@ -635,11 +666,11 @@ private def sha256Rounds16 : List Nat → Nat → Nat → Nat → Nat → Nat �
       let wNext := Nat.mod (Nat.add (Nat.add (Nat.add w0 ws0) w9) ws1) 4294967296
       sha256Rounds16 ks (Nat.mod (Nat.add t1 t2) 4294967296) a b c (Nat.mod (Nat.add d t1) 4294967296) e f g
         w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 wNext
-private def sha256ReadU32 : List UInt8 → Nat × List UInt8
+def sha256ReadU32 : List UInt8 → Nat × List UInt8
   | b0 :: b1 :: b2 :: b3 :: rest =>
       (Nat.add (Nat.add (Nat.add (Nat.mul b0.toNat 16777216) (Nat.mul b1.toNat 65536)) (Nat.mul b2.toNat 256)) b3.toNat, rest)
   | _ => (0, [])
-private def sha256PadList (msg : List UInt8) : List UInt8 :=
+def sha256PadList (msg : List UInt8) : List UInt8 :=
   let len := msg.length
   let bitLen := Nat.mul len 8
   let rem := Nat.mod (Nat.add len 1) 64
@@ -649,7 +680,7 @@ private def sha256PadList (msg : List UInt8) : List UInt8 :=
      UInt8.ofNat (Nat.mod (Nat.div bitLen 0x10000000000) 256), UInt8.ofNat (Nat.mod (Nat.div bitLen 0x100000000) 256),
      UInt8.ofNat (Nat.mod (Nat.div bitLen 0x1000000) 256), UInt8.ofNat (Nat.mod (Nat.div bitLen 0x10000) 256),
      UInt8.ofNat (Nat.mod (Nat.div bitLen 0x100) 256), UInt8.ofNat (Nat.mod bitLen 256)]
-private def sha256BlocksList (h0 h1 h2 h3 h4 h5 h6 h7 : Nat) : Nat → List UInt8 → Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat
+def sha256BlocksList (h0 h1 h2 h3 h4 h5 h6 h7 : Nat) : Nat → List UInt8 → Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat
   | 0, _ => (h0, h1, h2, h3, h4, h5, h6, h7)
   | k + 1, bs =>
       let (w0, bs) := sha256ReadU32 bs; let (w1, bs) := sha256ReadU32 bs; let (w2, bs) := sha256ReadU32 bs; let (w3, bs) := sha256ReadU32 bs
@@ -659,15 +690,15 @@ private def sha256BlocksList (h0 h1 h2 h3 h4 h5 h6 h7 : Nat) : Nat → List UInt
       let (a, b, c, d, e, f, g, h) := sha256Rounds16 sha256KList h0 h1 h2 h3 h4 h5 h6 h7 w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15
       sha256BlocksList (Nat.mod (Nat.add h0 a) 4294967296) (Nat.mod (Nat.add h1 b) 4294967296) (Nat.mod (Nat.add h2 c) 4294967296) (Nat.mod (Nat.add h3 d) 4294967296)
         (Nat.mod (Nat.add h4 e) 4294967296) (Nat.mod (Nat.add h5 f) 4294967296) (Nat.mod (Nat.add h6 g) 4294967296) (Nat.mod (Nat.add h7 h) 4294967296) k bs
-private def u32BytesBE (n : Nat) : List UInt8 :=
+def u32BytesBE (n : Nat) : List UInt8 :=
   [UInt8.ofNat (Nat.mod (Nat.div n 16777216) 256), UInt8.ofNat (Nat.mod (Nat.div n 65536) 256),
    UInt8.ofNat (Nat.mod (Nat.div n 256) 256), UInt8.ofNat (Nat.mod n 256)]
-private def sha256PureList (msg : List UInt8) : List UInt8 :=
+def sha256PureList (msg : List UInt8) : List UInt8 :=
   let padded := sha256PadList msg
   let (h0, h1, h2, h3, h4, h5, h6, h7) := sha256BlocksList 0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19 (Nat.div padded.length 64) padded
   u32BytesBE h0 ++ u32BytesBE h1 ++ u32BytesBE h2 ++ u32BytesBE h3 ++ u32BytesBE h4 ++ u32BytesBE h5 ++ u32BytesBE h6 ++ u32BytesBE h7
-private def sha256Pure (msg : ByteArray) : ByteArray := ByteArray.mk (sha256PureList msg.data.toList).toArray
-private def hmacSha256Pure (key msg : ByteArray) : ByteArray :=
+def sha256Pure (msg : ByteArray) : ByteArray := ByteArray.mk (sha256PureList msg.data.toList).toArray
+def hmacSha256Pure (key msg : ByteArray) : ByteArray :=
   let kRaw := key.data.toList
   let k0 := if kRaw.length > 64 then sha256PureList kRaw else kRaw
   let kPad := k0 ++ List.replicate (Nat.sub 64 k0.length) 0
@@ -978,13 +1009,14 @@ structure IoJob extends JobMeta where
 @[noinline] def ServerJob.mkSystem {σ : Type} (srvName jobName : String) (intervalMs : Nat) (intervalPos : 0 < intervalMs)
     (run : JobSysFn σ Unit srvName jobName) (runWork? : Option (JobSysFn σ Bool srvName jobName) := none) : ServerJob σ :=
   let ctx := RequestCtx.forPrincipal (.system (srvName ++ "." ++ jobName))
-  { name := jobName, intervalMs, intervalPos, runM := fun {_m} _ _ _ => run ctx rfl, runWorkM? := runWork?.map fun rw => fun {_m} _ _ _ => rw ctx rfl }
+  { name := jobName, intervalMs, intervalPos, runM := fun {_m} _ _ _ => run ctx (RequestCtx.principal_forPrincipal _),
+    runWorkM? := runWork?.map fun rw => fun {_m} _ _ _ => rw ctx (RequestCtx.principal_forPrincipal _) }
 
 @[noinline] def VerifiedJob.mkSystem {σ : Type} {Inv : σ → Prop} (srvName jobName : String) (intervalMs : Nat) (intervalPos : 0 < intervalMs)
     (run : JobSysFn σ Unit srvName jobName) (runWork? : Option (JobSysFn σ Bool srvName jobName) := none)
     (preserves : ∀ (ctx : RequestCtx) (h : ctx.principal = .system (srvName ++ "." ++ jobName)), ProgPreservesInv Inv (run (m := ThreadProg σ) ctx h)) : VerifiedJob σ Inv :=
   { toServerJob := ServerJob.mkSystem srvName jobName intervalMs intervalPos run runWork?,
-    preserves := preserves (RequestCtx.forPrincipal (.system (srvName ++ "." ++ jobName))) rfl }
+    preserves := preserves (RequestCtx.forPrincipal (.system (srvName ++ "." ++ jobName))) (RequestCtx.principal_forPrincipal _) }
 
 def ServerJob.toIoJob {σ : Type} (srvInst : MonadServer IO) (atomicInst : MonadAtomic σ IO) (j : ServerJob σ) : IoJob :=
   let run := @j.runM IO _ srvInst atomicInst
@@ -1060,6 +1092,17 @@ class SrvRetAwait (E W : Type) (Val : outParam Type) where liftRet : W → Excep
 @[simp] theorem srvUnwrap_opt_ok_iff {E α : Type} [SrvErr E] (x : Option α) (a : α) : (SrvUnwrap.unwrap (E := E) x = Except.ok a) = (x = some a) := propext (by cases x <;> simp [SrvUnwrap.unwrap])
 @[inline] def srvLetEq {α β : Type} (val : α) (k : (x : α) → x = val → β) : β := k val rfl
 theorem srvLetEq_elim {α β : Type} (P : β → Prop) (val : α) (k : (x : α) → x = val → β) (hk : ∀ (x : α) (hx : x = val), P (k x hx)) : P (srvLetEq val k) := hk val rfl
+@[inline] def matchOptEq {α β : Type} : (x : Option α) → β → ((a : α) → x = some a → β) → β
+  | none, onNone, _ => onNone
+  | some a, _, onSome => onSome a rfl
+@[simp, cbv_eval] theorem matchOptEq_none {α β : Type} (onNone : β) (onSome : (a : α) → (none : Option α) = some a → β) :
+    matchOptEq none onNone onSome = onNone := rfl
+@[simp, cbv_eval] theorem matchOptEq_some {α β : Type} (a : α) (onNone : β) (onSome : (x : α) → some a = some x → β) :
+    matchOptEq (some a) onNone onSome = onSome a rfl := rfl
+theorem matchOptEq_of_eq_none {α β : Type} {x : Option α} (h : x = none) (onNone : β) (onSome : (a : α) → x = some a → β) :
+    matchOptEq x onNone onSome = onNone := by subst h; rfl
+theorem matchOptEq_of_eq_some {α β : Type} {x : Option α} {a : α} (h : x = some a) (onNone : β) (onSome : (a' : α) → x = some a' → β) :
+    matchOptEq x onNone onSome = onSome a h := by subst h; rfl
 
 @[inline] def srvEmitSeq {σ ρ : Type} (first : σ × List WsEmit × Option ρ) (next : σ → List WsEmit → σ × List WsEmit × Option ρ) : σ × List WsEmit × Option ρ := match first with | (s', es, none) => next s' es | r => r
 @[inline] def srvSeq {σ ρ : Type} (first : σ × Option ρ) (next : σ → σ × Option ρ) : σ × Option ρ := match first with | (s', none) => next s' | r => r
@@ -1085,6 +1128,23 @@ theorem progEffSpec_srvSeqM_bind {Post : β → Prop} {first : ThreadProg σ (Op
   change ProgEffSpec Inv A Step EffOk Post ((first >>= fun | some r => pure (some r) | none => next ()) >>= k); rw [threadProg_bind_assoc]; exact hFirst.bind fun | some r, hr => hr | none, _ => hNext
 theorem progEffSpec_srvSeqM_triv {first : ThreadProg σ (Option ρ)} {next : Unit → ThreadProg σ (Option ρ)} (hNext : ProgEffSpec Inv A Step EffOk (fun _ => True) (next ())) (hFirst : ProgEffSpec Inv A Step EffOk (fun _ => True) first) : ProgEffSpec Inv A Step EffOk (fun _ => True) (srvSeqM (m := ThreadProg σ) first next) := hFirst.bind fun | some r, _ => .pure (some r) trivial | none, _ => hNext
 theorem noAtomic_srvSeqM {first : ThreadProg σ (Option ρ)} {next : Unit → ThreadProg σ (Option ρ)} (hFirst : NoAtomic first) (hNext : NoAtomic (next ())) : NoAtomic (srvSeqM (m := ThreadProg σ) first next) := progEffSpec_srvSeqM_triv hNext hFirst
+theorem progEffSpec_matchOptEq {Post : β → Prop} {x : Option α} {onNone : ThreadProg σ β} {onSome : (a : α) → x = some a → ThreadProg σ β}
+    (hNone : x = none → ProgEffSpec Inv A Step EffOk Post onNone)
+    (hSome : ∀ (a : α) (h : x = some a), ProgEffSpec Inv A Step EffOk Post (onSome a h)) :
+    ProgEffSpec Inv A Step EffOk Post (matchOptEq x onNone onSome) := by
+  cases x with | none => exact hNone rfl | some a => exact hSome a rfl
+theorem progEffSpec_matchOptEq_bind {Post : γ → Prop} {x : Option α} {onNone : ThreadProg σ β} {onSome : (a : α) → x = some a → ThreadProg σ β}
+    {k : β → ThreadProg σ γ}
+    (hNone : x = none → ProgEffSpec Inv A Step EffOk Post (onNone >>= k))
+    (hSome : ∀ (a : α) (h : x = some a), ProgEffSpec Inv A Step EffOk Post (onSome a h >>= k)) :
+    ProgEffSpec Inv A Step EffOk Post (matchOptEq x onNone onSome >>= k) := by
+  cases x with | none => exact hNone rfl | some a => exact hSome a rfl
+theorem noAtomic_matchOptEq {x : Option α} {onNone : ThreadProg σ β} {onSome : (a : α) → x = some a → ThreadProg σ β}
+    (hNone : x = none → NoAtomic onNone) (hSome : ∀ (a : α) (h : x = some a), NoAtomic (onSome a h)) :
+    NoAtomic (matchOptEq x onNone onSome) := progEffSpec_matchOptEq hNone hSome
+instance {x : Option α} {onNone : ThreadProg σ β} {onSome : (a : α) → x = some a → ThreadProg σ β}
+    [hNone : SafeIO onNone] [hSome : ∀ (a : α) (h : x = some a), SafeIO (onSome a h)] :
+    SafeIO (matchOptEq x onNone onSome) := ⟨noAtomic_matchOptEq (fun _ => hNone.noAtomic) (fun a h => (hSome a h).noAtomic)⟩
 
 def srvForFoldM {m : Type → Type} [Monad m] (xs : List α) (st : σS) (body : σS → α → m (Qed.QedLoopStep σS ρ)) : m (σS × Option ρ) :=
   match xs with | [] => pure (st, none) | x :: rest => body st x >>= fun | .next st' => srvForFoldM rest st' body | .breakLoop st' => pure (st', none) | .ret st' r => pure (st', some r)
@@ -1183,6 +1243,11 @@ end Qed.Server
 
 namespace Qed
 
+end Qed
+end
+public section
+namespace Qed
+
 /-- Redacted secret string wrapper. Intentionally omits `ToJson`, `ToProto`, `ToSql`, and `ToQueryVal`
     instances so secrets cannot accidentally leak into wire responses, SQL queries, or logs. -/
 structure Secret where private mk :: private raw : String deriving DecidableEq
@@ -1194,6 +1259,11 @@ namespace Secret
 instance : ToString Secret := ⟨fun _ => "<redacted>"⟩
 instance : Repr Secret := ⟨fun _ _ => "<redacted>"⟩
 end Secret
+
+end Qed
+end
+@[expose] public section
+namespace Qed
 
 class ToBytes (α : Type) where toBytes : α → ByteArray
 @[inline] instance : ToBytes ByteArray := ⟨id⟩
@@ -1227,7 +1297,7 @@ instance (cmd : String) (args : Array String) (cwd? : Option String) (env : List
 @[reducible] def wait [MonadServer m] (handle : ProcHandle) (timeout : Duration := 0) : m (Except ApiError (Option ProcOutput)) := MonadServer.procWait handle timeout.ms
 @[reducible] def kill [MonadServer m] (handle : ProcHandle) : m (Except ApiError ProcOutput) := MonadServer.procKill handle
 
-private def execWithHeartbeatLoop [Monad m] [MonadServer m] (h : ProcHandle) (intervalMs : Nat)
+def execWithHeartbeatLoop [Monad m] [MonadServer m] (h : ProcHandle) (intervalMs : Nat)
     (onTick : m (Except ApiError Bool)) : Nat → m (Except ApiError ProcRunResult)
   | 0 => MonadServer.procKill h >>= fun r => Pure.pure (r.map .timedOut)
   | rem + 1 =>
@@ -1344,10 +1414,10 @@ inductive RouteAuthSpec where
   | headerSecret (headerName secretVal : String) | bearerSecret (secretVal : String)
 deriving Inhabited
 
-@[inline] private def isHexSigByte (b : UInt8) : Bool := (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
-@[inline] private def isHexSigRange (s : String) (lo hi : Nat) : Bool := lo < min hi s.utf8ByteSize && allBytesInRange isHexSigByte s lo hi
+@[inline] def isHexSigByte (b : UInt8) : Bool := (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+@[inline] def isHexSigRange (s : String) (lo hi : Nat) : Bool := lo < min hi s.utf8ByteSize && allBytesInRange isHexSigByte s lo hi
 
-private def extractLowerAsciiRange (s : String) (lo hi : Nat) : String :=
+def extractLowerAsciiRange (s : String) (lo hi : Nat) : String :=
   let hiCap := min hi s.utf8ByteSize
   if allBytesInRange (fun b => b < 65 || b > 90) s lo hiCap then
     Qed.Str.sliceBytes s lo hiCap
@@ -1355,7 +1425,7 @@ private def extractLowerAsciiRange (s : String) (lo hi : Nat) : String :=
     let bs := ((s.toByteArray.data.toList.drop lo).take (hiCap - lo)).map asciiLowerByte
     (Qed.Str.fromUtf8? (ByteArray.mk bs.toArray)).getD ""
 
-private def parseStripePartsLoop (hdr : String) (pos : Nat) (ts? : Option Nat) (v1s : List String) : Nat → Option (Nat × List String)
+def parseStripePartsLoop (hdr : String) (pos : Nat) (ts? : Option Nat) (v1s : List String) : Nat → Option (Nat × List String)
   | 0 => none
   | fuel + 1 =>
       let n := hdr.utf8ByteSize
@@ -1374,13 +1444,13 @@ private def parseStripePartsLoop (hdr : String) (pos : Nat) (ts? : Option Nat) (
 
 /-- Parses a Stripe `Stripe-Signature` header (`t=<unix_sec>,v1=<hex>,...`) into `(tsSec, v1HexList)`. -/
 def parseStripeSigHdr (hdr : String) : Option (Nat × List String) := parseStripePartsLoop hdr 0 none [] (hdr.utf8ByteSize + 2)
-private def anyConstEqHex (sigs : List String) (expBytes : ByteArray) (acc : Bool := false) : Bool :=
+def anyConstEqHex (sigs : List String) (expBytes : ByteArray) (acc : Bool := false) : Bool :=
   match sigs with | [] => acc | s :: rest => anyConstEqHex rest expBytes (acc || Qed.Crypto.constEqBytes s.toUTF8 expBytes)
 @[noinline, nospecialize] def verifyRouteAuth {m : Type → Type} [Monad m] [MonadServer m] (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
     m (Except ApiError { c : RequestCtx // c.principal = p }) :=
   let key := trimWs (match spec with | .hmacSha256 _ _ s | .stripe _ _ s | .headerSecret _ s | .bearerSecret s => s)
   let checkEq (msg got exp : String) : Except ApiError { c : RequestCtx // c.principal = p } :=
-    if Qed.Crypto.constEqBytes got.toUTF8 exp.toUTF8 then .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), rfl⟩ else .error (ApiError.unauthorized msg)
+    if Qed.Crypto.constEqBytes got.toUTF8 exp.toUTF8 then .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.principal_withAuth, AuthToken.ofPrincipal]⟩ else .error (ApiError.unauthorized msg)
   if key.isEmpty then Pure.pure (.error (ApiError.internal "missing required authentication secret"))
   else match spec with
     | .headerSecret hdrName _ => Pure.pure <| (ctx.header hdrName).elim (.error (ApiError.unauthorized "unauthorized")) fun got => checkEq "unauthorized" (trimWs got) key
@@ -1396,7 +1466,7 @@ private def anyConstEqHex (sigs : List String) (expBytes : ByteArray) (acc : Boo
             let nowSec := nowMs.toNat / 1000
             if (if nowSec >= ts then nowSec - ts else ts - nowSec) > toleranceSec then .error (ApiError.unauthorized "expired Stripe signature")
             else if anyConstEqHex v1s (Qed.Proto.encodeHex (Qed.Crypto.hmacSha256Bytes key.toUTF8 ((toString ts ++ ".").toUTF8 ++ ctx.body.toUTF8))).toUTF8 then
-              .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), rfl⟩
+              .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.principal_withAuth, AuthToken.ofPrincipal]⟩
             else .error (ApiError.unauthorized "invalid Stripe signature")
 
 instance {σ : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) : SafeIO (verifyRouteAuth (m := ThreadProg σ) p spec ctx) := ⟨by
@@ -1405,7 +1475,8 @@ instance {σ : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
   | stripe _ _ _ => dsimp only; split <;> first | exact .pure _ | (split <;> first | exact .pure _ | exact noAtomic_exec_map _ _)⟩
 
 theorem verifyRouteAuth_nonUser_userId_system (ctx : RequestCtx) (name : String) :
-    (ctx.withAuth (AuthToken.ofPrincipal (.system name))).userId = none := rfl
+    (ctx.withAuth (AuthToken.ofPrincipal (.system name))).userId = none := by
+  unfold RequestCtx.withAuth RequestCtx.userId AuthToken.ofPrincipal; rfl
 
 theorem srvDiteFalse_eq_true {P : Prop} [Decidable P] (t : P → Bool) : ((if h : P then t h else false) = true) ↔ ∃ h : P, t h = true := by by_cases hP : P <;> simp [hP]
 theorem srvDiteFalse_eq_false {P : Prop} [Decidable P] (t : P → Bool) : ((if h : P then t h else false) = false) ↔ ∀ h : P, t h = false := by by_cases hP : P <;> simp [hP]
@@ -1418,3 +1489,5 @@ namespace Qed.Crypto
 theorem sha256Bytes_rfc6234_abc : Qed.Proto.encodeHex (sha256Bytes "abc".toUTF8) = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" := by decide +kernel
 theorem hmacSha256Bytes_rfc4231_tc2 : Qed.Proto.encodeHex (hmacSha256Bytes "Jefe".toUTF8 "what do ya want for nothing?".toUTF8) = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" := by decide +kernel
 end Qed.Crypto
+
+end

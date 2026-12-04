@@ -1,4 +1,8 @@
-import Qed.Style.Core
+module
+public import Qed.Style.Core
+import all Qed.Style.Core
+
+public section
 
 namespace Qed
 
@@ -136,3 +140,5 @@ theorem inlineStyleStr_no_closeSeq (items : List Item) : containsCloseSeq (inlin
 @[simp] theorem Style.coversAll_nil (th : Style) : th.coversAll [] = true := rfl
 @[simp] theorem Style.coversAll_cons (th : Style) (s : Style) (ss : List Style) : th.coversAll (s :: ss) = (th.coversStyle s && th.coversAll ss) := rfl
 end Qed
+
+end

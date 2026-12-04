@@ -1,20 +1,25 @@
-import Qed.Server.Core
+module
+prelude
+public import Qed.Prelude
+public import Qed.Server.Core
+
+@[expose] public section
 
 namespace Qed.Server.Eval
 open Qed Qed.Server Qed.Server.Db
 
 /-! ## Pure Kernel-Reducible `ThreadProg` & In-Memory SQL Evaluator (`Qed.Server.Eval`) -/
 
-private def prngBytesAux (seed : Nat) : Nat → List UInt8 → List UInt8
+def prngBytesAux (seed : Nat) : Nat → List UInt8 → List UInt8
   | 0, acc => acc.reverse | n + 1, acc => prngBytesAux (seed + 1) n (UInt8.ofNat ((seed * 31 + n * 17 + 7) % 256) :: acc)
 def mockRandomBytes (counter : Nat) (bytes : UInt32) : ByteArray := ByteArray.mk (prngBytesAux (counter + 1) bytes.toNat []).toArray
 def mockRandomHex (counter : Nat) (bytes : UInt32) : String := Proto.encodeHex (mockRandomBytes counter bytes)
 
-private def encodeLenPrefix (bs : List UInt8) : List UInt8 := [UInt8.ofNat ((bs.length / 256) % 256), UInt8.ofNat (bs.length % 256)] ++ bs
-private def decodeLenPrefix : List UInt8 → Option (List UInt8 × List UInt8)
+def encodeLenPrefix (bs : List UInt8) : List UInt8 := [UInt8.ofNat ((bs.length / 256) % 256), UInt8.ofNat (bs.length % 256)] ++ bs
+def decodeLenPrefix : List UInt8 → Option (List UInt8 × List UInt8)
   | hi :: lo :: rest => let n := hi.toNat * 256 + lo.toNat; if rest.length < n then none else some (rest.take n, rest.drop n)
   | _ => none
-private def resolveMockKey (envVars : List (String × String)) (keyEnv : String) (fallback? : Option String) : Except ApiError String :=
+def resolveMockKey (envVars : List (String × String)) (keyEnv : String) (fallback? : Option String) : Except ApiError String :=
   ((envVars.lookup keyEnv).filter (!·.isEmpty) <|> fallback?.filter (!·.isEmpty)).elim (.error (ApiError.internal s!"missing required encryption key `{keyEnv}`")) .ok
 def mockAeadEncrypt (envVars : List (String × String)) (keyEnv : String) (fallback? : Option String) (aad pt : ByteArray) : Except ApiError ByteArray := do
   let k ← resolveMockKey envVars keyEnv fallback?
@@ -40,7 +45,7 @@ def ensureTables (db : MemDb) (schemas : List TableSchema) : MemDb :=
 def countRows (db : MemDb) (tblName : String) : Nat := (db.findTable tblName).elim 0 (·.rows.length)
 end MemDb
 
-private def buildRowFromPairs (cols : List String) (pairs : List (SqlIdent × SqlVal)) : DbRow :=
+def buildRowFromPairs (cols : List String) (pairs : List (SqlIdent × SqlVal)) : DbRow :=
   (cols.map fun c => (pairs.find? (·.1.raw == c)).map Prod.snd |>.getD .null).toArray
 def MemDb.seedEncoded (db : MemDb) (tblName : String) (cols : List String) (encodedRows : List (List (SqlIdent × SqlVal))) : MemDb :=
   let newRows := encodedRows.map (buildRowFromPairs cols)
@@ -48,29 +53,29 @@ def MemDb.seedEncoded (db : MemDb) (tblName : String) (cols : List String) (enco
   | some existing => db.upsertTable { existing with rows := existing.rows ++ newRows }
   | none => db ++ [{ name := tblName, columns := cols, rows := newRows }]
 
-private def getRowCol (cols : List String) (row : DbRow) (name : String) : SqlVal := (cols.findIdx? (· == name)).bind (row.toList[·]?) |>.getD .null
-private def sqlValToBool : SqlVal → Bool | .bool b => b | .int i => i != 0 | .text s => s == "true" || s == "1" | _ => false
-private def sqlValToInt? : SqlVal → Option Int | .int i => some i | .bool b => some (if b then 1 else 0) | .text s => Qed.Str.parseInt? s | _ => none
-private def intToFloat (i : Int) : Float := if i >= 0 then Float.ofNat i.toNat else -(Float.ofNat (-i).toNat)
-private def sqlValToFloat? : SqlVal → Option Float
+def getRowCol (cols : List String) (row : DbRow) (name : String) : SqlVal := (cols.findIdx? (· == name)).bind (row.toList[·]?) |>.getD .null
+def sqlValToBool : SqlVal → Bool | .bool b => b | .int i => i != 0 | .text s => s == "true" || s == "1" | _ => false
+def sqlValToInt? : SqlVal → Option Int | .int i => some i | .bool b => some (if b then 1 else 0) | .text s => Qed.Str.parseInt? s | _ => none
+def intToFloat (i : Int) : Float := if i >= 0 then Float.ofNat i.toNat else -(Float.ofNat (-i).toNat)
+def sqlValToFloat? : SqlVal → Option Float
   | .float b => some (Float.ofBits b) | .int i => some (intToFloat i) | .text s => Qed.Str.parseFloat? s | _ => none
-private def cmpFloat (a b : Float) : Ordering := if a < b then .lt else if a > b then .gt else .eq
-private def sqlValCmp : SqlVal → SqlVal → Option Ordering
+def cmpFloat (a b : Float) : Ordering := if a < b then .lt else if a > b then .gt else .eq
+def sqlValCmp : SqlVal → SqlVal → Option Ordering
   | .int x, .int y => some (compare x y) | .float x, .float y => some (cmpFloat (Float.ofBits x) (Float.ofBits y))
   | .int x, .float y => some (cmpFloat (intToFloat x) (Float.ofBits y)) | .float x, .int y => some (cmpFloat (Float.ofBits x) (intToFloat y))
   | .text x, .text y => some (compare x y) | .bool x, .bool y => some (compare x y) | _, _ => none
-private def sqlValToArrElem : SqlVal → Option String
+def sqlValToArrElem : SqlVal → Option String
   | .null => none | .int i => some (toString i) | .bool b => some (if b then "t" else "f")
   | .float b => some (toString (Float.ofBits b)) | .text s => some s | .bytes bs => some ("\\x" ++ Proto.encodeHex bs)
 
-private def parseVecFloats? (raw : String) : Option (Array Float) :=
+def parseVecFloats? (raw : String) : Option (Array Float) :=
   let t := Qed.Str.trim raw
   if !(t.startsWith "[" && t.endsWith "]") then none
   else
     let inner := Qed.Str.trim (Qed.Str.drop (Qed.Str.take t (Qed.Str.charLen t - 1)) 1)
     ((if inner.isEmpty then [] else Qed.Str.splitChar inner ',').mapM Qed.Str.parseFloat?).map List.toArray
 
-private def evalVecOp (op : SqlFn2) (a b : Array Float) : Float :=
+def evalVecOp (op : SqlFn2) (a b : Array Float) : Float :=
   if a.size != b.size then 0.0
   else
     let rec go (i : Nat) (dot aa bb sq : Float) : Float × Float × Float × Float :=
@@ -84,10 +89,10 @@ private def evalVecOp (op : SqlFn2) (a b : Array Float) : Float :=
     | .vecCosine => let denom := Float.sqrt aa * Float.sqrt bb; if denom == 0.0 then 1.0 else 1.0 - dot / denom
     | _ => 0.0
 
-private def lookupEnvCol (env : List (String × List String × DbRow)) (tbl? : Option String) (col : String) : SqlVal :=
+def lookupEnvCol (env : List (String × List String × DbRow)) (tbl? : Option String) (col : String) : SqlVal :=
   ((tbl?.bind fun t => env.find? (·.1 == t)) <|> env.head?).elim .null fun (_, cols, row) => getRowCol cols row col
 
-private def evalBinOp (op : SqlBinOp) (lv rv : SqlVal) : SqlVal :=
+def evalBinOp (op : SqlBinOp) (lv rv : SqlVal) : SqlVal :=
   let cmpOk (ok : Ordering → Bool) := .bool ((sqlValCmp lv rv).map ok |>.getD false)
   let numOp (fi : Int → Int → Int) (ff : Float → Float → Float) : SqlVal :=
     match lv, rv with
@@ -98,7 +103,7 @@ private def evalBinOp (op : SqlBinOp) (lv rv : SqlVal) : SqlVal :=
   | .gt => cmpOk (· == .gt) | .ge => cmpOk (· != .lt)
   | .add => numOp (· + ·) (· + ·) | .sub => numOp (· - ·) (· - ·) | .mul => numOp (· * ·) (· * ·) | .and | .or => .bool false
 
-private def evalAggOnRows (k : SqlAggKind) (col? : Option SqlIdent) (sep : SqlVal) (cols : List String) (rows : List DbRow) (sumEmptyZero : Bool := false) : SqlVal :=
+def evalAggOnRows (k : SqlAggKind) (col? : Option SqlIdent) (sep : SqlVal) (cols : List String) (rows : List DbRow) (sumEmptyZero : Bool := false) : SqlVal :=
   let colNonNull := rows.filterMap fun r => col?.bind fun c => match getRowCol cols r c.raw with | .null => none | v => some v
   match k with
   | .count => .int (Int.ofNat (match col? with | none => rows.length | some _ => colNonNull.length))
@@ -118,7 +123,7 @@ private def evalAggOnRows (k : SqlAggKind) (col? : Option SqlIdent) (sep : SqlVa
       let ss := colNonNull.filterMap fun | .text s => some s | _ => none
       if ss.isEmpty then .null else .text (Qed.Str.intercalate sepStr ss)
 
-private def evalSqlExpr (db : MemDb) (env : List (String × List String × DbRow)) (aggVal? : Option SqlVal := none)
+def evalSqlExpr (db : MemDb) (env : List (String × List String × DbRow)) (aggVal? : Option SqlVal := none)
     (grpCtx? : Option (String × List String × List DbRow) := none) : Nat → SqlExpr → SqlVal
   | 0, _ => .bool false
   | fuel + 1, e =>
@@ -164,39 +169,39 @@ private def evalSqlExpr (db : MemDb) (env : List (String × List String × DbRow
       | .binOp .and l r => .bool (sqlValToBool (recEv l) && sqlValToBool (recEv r))
       | .binOp .or l r => .bool (sqlValToBool (recEv l) || sqlValToBool (recEv r)) | .binOp op l r => evalBinOp op (recEv l) (recEv r)
 
-private def evalRow (db : MemDb) (env : List (String × List String × DbRow)) (e : SqlExpr) : SqlVal := evalSqlExpr db env none none 64 e
-private def evalPred (db : MemDb) (env : List (String × List String × DbRow)) (e : SqlExpr) : Bool := sqlValToBool (evalRow db env e)
+def evalRow (db : MemDb) (env : List (String × List String × DbRow)) (e : SqlExpr) : SqlVal := evalSqlExpr db env none none 64 e
+def evalPred (db : MemDb) (env : List (String × List String × DbRow)) (e : SqlExpr) : Bool := sqlValToBool (evalRow db env e)
 
-@[noinline, nospecialize] private def insertSortedBy {α : Type} (lt : α → α → Bool) (x : α) : List α → List α | [] => [x] | y :: ys => if lt x y then x :: y :: ys else y :: insertSortedBy lt x ys
-@[noinline, nospecialize] private def sortBy {α : Type} (lt : α → α → Bool) (xs : List α) : List α := xs.foldl (init := []) fun acc x => insertSortedBy lt x acc
-private def cmpSqlOrderVals (va vb : SqlVal) (dir : SqlOrderDir) (nulls : SqlNullsOrder := .default) : Option Bool :=
+@[noinline, nospecialize] def insertSortedBy {α : Type} (lt : α → α → Bool) (x : α) : List α → List α | [] => [x] | y :: ys => if lt x y then x :: y :: ys else y :: insertSortedBy lt x ys
+@[noinline, nospecialize] def sortBy {α : Type} (lt : α → α → Bool) (xs : List α) : List α := xs.foldl (init := []) fun acc x => insertSortedBy lt x acc
+def cmpSqlOrderVals (va vb : SqlVal) (dir : SqlOrderDir) (nulls : SqlNullsOrder := .default) : Option Bool :=
   match sqlValCmp va vb, dir with
   | some .lt, .asc | some .gt, .desc => some true | some .gt, .asc | some .lt, .desc => some false | some .eq, _ => none
   | none, _ =>
       if va == SqlVal.null && vb == SqlVal.null then none
       else some (if (match nulls with | .first => true | .last => false | .default => dir == SqlOrderDir.desc) then va == SqlVal.null else vb == SqlVal.null)
-@[noinline, nospecialize] private def lexLt {α β : Type} (valOf : α → β → SqlVal) (dirOf : β → SqlOrderDir) (nullsOf : β → SqlNullsOrder) (a b : α) : List β → Bool
+@[noinline, nospecialize] def lexLt {α β : Type} (valOf : α → β → SqlVal) (dirOf : β → SqlOrderDir) (nullsOf : β → SqlNullsOrder) (a b : α) : List β → Bool
   | [] => false
   | s :: rest => match cmpSqlOrderVals (valOf a s) (valOf b s) (dirOf s) (nullsOf s) with | some res => res | none => lexLt valOf dirOf nullsOf a b rest
-private def sortRowsBy (cols : List String) (obs : List (SqlIdent × SqlOrderDir)) (rows : List DbRow) : List DbRow :=
+def sortRowsBy (cols : List String) (obs : List (SqlIdent × SqlOrderDir)) (rows : List DbRow) : List DbRow :=
   if obs.isEmpty then rows else sortBy (fun a b => lexLt (fun r s => getRowCol cols r s.1.raw) (·.2) (fun _ => .default) a b obs) rows
-@[noinline, nospecialize] private def sortBySpecs {α : Type} (evalSpec : α → SqlExpr → SqlVal) (oEs : List SqlOrderSpec) (xs : List α) : List α :=
+@[noinline, nospecialize] def sortBySpecs {α : Type} (evalSpec : α → SqlExpr → SqlVal) (oEs : List SqlOrderSpec) (xs : List α) : List α :=
   if oEs.isEmpty then xs else sortBy (fun a b => lexLt (fun x s => evalSpec x s.expr) (·.dir) (·.nulls) a b oEs) xs
-private def sortRowsBySpecs (db : MemDb) (tn : String) (cols : List String) (oEs : List SqlOrderSpec) (rows : List DbRow) : List DbRow :=
+def sortRowsBySpecs (db : MemDb) (tn : String) (cols : List String) (oEs : List SqlOrderSpec) (rows : List DbRow) : List DbRow :=
   sortBySpecs (fun r e => evalRow db [(tn, cols, r)] e) oEs rows
 
-@[noinline, nospecialize] private def groupByKey {α κ : Type} [BEq κ] (keyOf : α → κ) (xs : List α) : List (κ × List α) :=
+@[noinline, nospecialize] def groupByKey {α κ : Type} [BEq κ] (keyOf : α → κ) (xs : List α) : List (κ × List α) :=
   xs.foldl (init := []) fun acc x =>
     let k := keyOf x
     if acc.any (·.1 == k) then acc.map fun (k', rs) => if k' == k then (k', rs ++ [x]) else (k', rs) else acc ++ [(k, [x])]
-private def dedupeRowsAux : List DbRow → List DbRow → List DbRow
+def dedupeRowsAux : List DbRow → List DbRow → List DbRow
   | [], acc => acc.reverse | r :: rs, acc => if acc.any (· == r) then dedupeRowsAux rs acc else dedupeRowsAux rs (r :: acc)
-private def dedupeRows (rows : List DbRow) : List DbRow := dedupeRowsAux rows []
-private def sliceRows (limit? offset? : Option Nat) (rows : List DbRow) : List DbRow := let a := offset?.elim rows rows.drop; limit?.elim a a.take
-private def projectRow (cols : List String) (proj : List SqlIdent) (row : DbRow) : DbRow := (proj.map (getRowCol cols row ·.raw)).toArray
-private def conflictMatches (cols : List String) (conflictCols : List SqlIdent) (existing candidate : DbRow) : Bool :=
+def dedupeRows (rows : List DbRow) : List DbRow := dedupeRowsAux rows []
+def sliceRows (limit? offset? : Option Nat) (rows : List DbRow) : List DbRow := let a := offset?.elim rows rows.drop; limit?.elim a a.take
+def projectRow (cols : List String) (proj : List SqlIdent) (row : DbRow) : DbRow := (proj.map (getRowCol cols row ·.raw)).toArray
+def conflictMatches (cols : List String) (conflictCols : List SqlIdent) (existing candidate : DbRow) : Bool :=
   !conflictCols.isEmpty && conflictCols.all fun cc => let ev := getRowCol cols existing cc.raw; ev != .null && ev == getRowCol cols candidate cc.raw
-private def transformRows (cols : List String) (ret : List SqlIdent) (step : DbRow → Option (Option DbRow × DbRow)) : List DbRow → List DbRow × List DbRow × Nat
+def transformRows (cols : List String) (ret : List SqlIdent) (step : DbRow → Option (Option DbRow × DbRow)) : List DbRow → List DbRow × List DbRow × Nat
   | [] => ([], [], 0)
   | r :: rs =>
       let (tailRows, tailRet, tailAff) := transformRows cols ret step rs
@@ -204,10 +209,10 @@ private def transformRows (cols : List String) (ret : List SqlIdent) (step : DbR
       | none => (r :: tailRows, tailRet, tailAff)
       | some (kept?, retSrc) => (kept?.elim tailRows (· :: tailRows), if ret.isEmpty then tailRet else projectRow cols ret retSrc :: tailRet, tailAff + 1)
 
-private def tupleEnv (tuple : Array (Option (MemTable × DbRow))) : List (String × List String × DbRow) :=
+def tupleEnv (tuple : Array (Option (MemTable × DbRow))) : List (String × List String × DbRow) :=
   tuple.toList.zipIdx.map fun (entry?, i) => match entry? with | some (t, r) => ("_j" ++ toString i, t.columns, r) | none => ("_j" ++ toString i, [], #[])
 
-private def evalJoinSteps (db : MemDb) (idx : Nat) :
+def evalJoinSteps (db : MemDb) (idx : Nat) :
     List SqlJoinStep → List (Array (Option (MemTable × DbRow))) → Except ApiError (List (Array (Option (MemTable × DbRow))))
   | [], acc => .ok acc
   | st :: rest, acc =>
@@ -228,7 +233,7 @@ private def evalJoinSteps (db : MemDb) (idx : Nat) :
           nextAcc ++ validR.filterMap fun (rr, ri) => if matchedRIdxs.contains ri then none else some (pad.push (some (tR, rr)))
         evalJoinSteps db (idx + 1) rest withUnmatchedR
 
-private def evalMultiAggRows (db : MemDb) (t : MemTable) (tn : SqlIdent) (gCols : List SqlIdent) (aggs : List SqlAggSpec)
+def evalMultiAggRows (db : MemDb) (t : MemTable) (tn : SqlIdent) (gCols : List SqlIdent) (aggs : List SqlAggSpec)
     (w : SqlExpr) (hav? : Option SqlExpr) (oEs : List SqlOrderSpec) (lim off : Option Nat) : List DbRow :=
   let (filtered, gColNames) := (t.rows.filter fun r => evalPred db [(tn.raw, t.columns, r)] w, gCols.map (·.raw))
   let groups := if gCols.isEmpty then [([], filtered)] else groupByKey (fun r => gCols.map (getRowCol t.columns r ·.raw)) filtered
@@ -236,10 +241,10 @@ private def evalMultiAggRows (db : MemDb) (t : MemTable) (tn : SqlIdent) (gCols 
   sliceRows lim off ((sortBySpecs evalGrp oEs (hav?.elim groups fun h => groups.filter fun g => sqlValToBool (evalGrp g h))).map fun (k, grp) =>
     (k ++ aggs.map fun a => evalSqlExpr db [] none (some (tn.raw, t.columns, grp)) 64 a.toSqlExpr).toArray)
 
-private def winKindToAgg? : SqlWinKind → Option SqlAggKind
+def winKindToAgg? : SqlWinKind → Option SqlAggKind
   | .count => some .count | .sum => some .sum | .avg => some .avg | .min => some .min | .max => some .max | _ => none
 
-private def evalWindowRows (db : MemDb) (t : MemTable) (tn : SqlIdent) (cols : List SqlIdent) (wins : List SqlWinSpec)
+def evalWindowRows (db : MemDb) (t : MemTable) (tn : SqlIdent) (cols : List SqlIdent) (wins : List SqlWinSpec)
     (w : SqlExpr) (qualify? : Option SqlExpr) (oEs : List SqlOrderSpec) (lim off : Option Nat) : List DbRow :=
   let indexed := (t.rows.filter fun r => evalPred db [(tn.raw, t.columns, r)] w).zipIdx
   let evalOneWin (win : SqlWinSpec) : Array SqlVal :=
@@ -262,7 +267,7 @@ private def evalWindowRows (db : MemDb) (t : MemTable) (tn : SqlIdent) (cols : L
   let enriched := indexed.map fun (r, idx) => (cols.map (getRowCol t.columns r ·.raw) ++ winCols.map fun arr => arr[idx]?.getD .null).toArray
   sliceRows lim off (sortRowsBySpecs db "_w" outColNames oEs (qualify?.elim enriched fun qE => enriched.filter fun r => evalPred db [("_w", outColNames, r)] qE))
 
-private def evalRecurseAux (db : MemDb) (t : MemTable) (cteCols : List SqlIdent) (cteColNames : List String)
+def evalRecurseAux (db : MemDb) (t : MemTable) (cteCols : List SqlIdent) (cteColNames : List String)
     (joinOn recWhere : SqlExpr) : Nat → List DbRow → List DbRow → List DbRow
   | 0, _, visited => visited
   | rem + 1, frontier, visited =>
@@ -274,7 +279,7 @@ private def evalRecurseAux (db : MemDb) (t : MemTable) (cteCols : List SqlIdent)
             else let proj := projectRow t.columns cteCols nextRow; if visited.any (· == proj) || acc2.any (· == proj) then acc2 else acc2 ++ [proj]
         evalRecurseAux db t cteCols cteColNames joinOn recWhere rem nextFrontier (visited ++ nextFrontier)
 
-private def materializeCtes (db : MemDb) : List SqlCteDef → Except ApiError MemDb
+def materializeCtes (db : MemDb) : List SqlCteDef → Except ApiError MemDb
   | [] => .ok db
   | d :: rest => (db.findTable d.table.raw).elim (.error (ApiError.internal s!"unknown table `{d.table.raw}` in CTE `{d.alias.raw}`")) fun t =>
       let (cteCols, cteRows) := if d.aggs.isEmpty then
@@ -284,12 +289,12 @@ private def materializeCtes (db : MemDb) : List SqlCteDef → Except ApiError Me
               evalMultiAggRows db t d.table d.cols d.aggs d.whereExpr d.having? d.orderBy d.limit? d.offset?)
       materializeCtes (db.upsertTable { name := d.alias.raw, columns := cteCols, rows := cteRows }) rest
 
-private def projectJoinTuple (bCols : List SqlIdent) (joins : List SqlJoinStep) (tuple : Array (Option (MemTable × DbRow))) : DbRow :=
+def projectJoinTuple (bCols : List SqlIdent) (joins : List SqlJoinStep) (tuple : Array (Option (MemTable × DbRow))) : DbRow :=
   let projAt (idx : Nat) (cs : List SqlIdent) : List SqlVal :=
     match tuple[idx]? with | some (some (t, r)) => cs.map (getRowCol t.columns r ·.raw) | _ => cs.map fun _ => .null
   (projAt 0 bCols ++ joins.zipIdx.flatMap fun (st, i) => projAt (i + 1) st.rightCols).toArray
 
-private def evalInsertManyRows (db : MemDb) (t : MemTable) (tn : SqlIdent) (colNames conflictCols ret : List SqlIdent)
+def evalInsertManyRows (db : MemDb) (t : MemTable) (tn : SqlIdent) (colNames conflictCols ret : List SqlIdent)
     (ignoreConflicts : Bool) (guard? : Option SqlExpr) (hasSingle : List DbRow → DbRow → Bool) :
     List (List SqlVal) → List DbRow → List DbRow → Nat → Except ApiError (List DbRow × List DbRow × Nat)
   | [], curRows, retAcc, aff => .ok (curRows, retAcc.reverse, aff)
@@ -302,7 +307,7 @@ private def evalInsertManyRows (db : MemDb) (t : MemTable) (tn : SqlIdent) (colN
         if hit then if ignoreConflicts then go curRows retAcc aff else .error ⟨409, s!"unique constraint violation on `{tn.raw}`"⟩
         else go (curRows ++ [newRow]) (if ret.isEmpty then retAcc else projectRow t.columns ret newRow :: retAcc) (aff + 1)
 
-private def rebuildRow (cols : List String) (r : DbRow) (override : String → Option SqlVal) : DbRow :=
+def rebuildRow (cols : List String) (r : DbRow) (override : String → Option SqlVal) : DbRow :=
   (cols.zipIdx.map fun (c, i) => (override c).getD (r.toList[i]?.getD .null)).toArray
 
 def evalSqlQuery (cfg : DbConfig) (db0 : MemDb) (q : SqlQuery) : MemDb × Except ApiError DbResult :=
@@ -388,7 +393,7 @@ def HttpStub.err (method url : String) (code : Nat := 502) (msg : String := "ups
 
 structure ProcStub where (cmd : String) (argsPrefix : List String := []) (resp : Except ApiError ProcOutput) (once : Bool := false) (pollsBeforeExit : Nat := 0) deriving Inhabited
 
-@[noinline, nospecialize] private def matchStub {α β : Type} (pred : α → Bool) (getResp : α → β) (isOnce : α → Bool) : List α → Option (β × List α)
+@[noinline, nospecialize] def matchStub {α β : Type} (pred : α → Bool) (getResp : α → β) (isOnce : α → Bool) : List α → Option (β × List α)
   | [] => none
   | s :: rest => if pred s then some (getResp s, if isOnce s || rest.any pred then rest else s :: rest) else (matchStub pred getResp isOnce rest).map fun (r, rest') => (r, s :: rest')
 
@@ -410,7 +415,7 @@ deriving Inhabited
 
 structure EvalResult (σ α : Type) where (value : α) (state : EvalState σ) deriving Inhabited
 
-private def stepEffect {σ : Type} (env : EvalEnv) (st : EvalState σ) (eff : ServerEffect) : EvalState σ × eff.Resp :=
+def stepEffect {σ : Type} (env : EvalEnv) (st : EvalState σ) (eff : ServerEffect) : EvalState σ × eff.Resp :=
   let withTr {α : Type} (f : EvalTrace → EvalTrace) (r : α) := ({ st with trace := f st.trace }, r)
   match eff with
   | .httpCall req =>
@@ -502,3 +507,5 @@ def isDomainErrMsg {ε α : Type} (msg : String) : Except ApiError (Except (RpcD
   | .error e => e.message == msg | .ok (.error e) => e.message == msg | .ok (.ok _) => false
 
 end Qed.Server.Eval
+
+end

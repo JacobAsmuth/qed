@@ -1,4 +1,8 @@
-import Qed.Proofs.ViewPatch.VState
+module
+public import Qed.Proofs.ViewPatch.VState
+import all Qed.Proofs.ViewPatch.VState
+
+@[expose] public section
 
 namespace Qed
 
@@ -506,3 +510,5 @@ theorem patchViewM_keyedList_spec {σ : Type} (ep : ElemPar msg) (tag : String) 
 
 end
 end Qed
+
+end

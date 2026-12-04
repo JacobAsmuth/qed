@@ -1,4 +1,6 @@
+module
 import Qed
+import Qed.Style.Proofs
 import Qed.Ui
 import Qed.Deploy
 import Qed.Server.Native
@@ -17,8 +19,10 @@ import Examples.Chat
 import Examples.Bookshelf
 import Examples.CloudBooks
 import Examples.LiveRoom
+meta import Lean.Util.CollectAxioms
+meta import Lean.Elab.Command
 
-private def manifest : String := "
+private meta def manifest : String := "
 Counter: counterSafe app_view_eq
 Todo.Row: rowSafe rowStyled
 Todo: rowsSafe rowsStyled app_view_eq

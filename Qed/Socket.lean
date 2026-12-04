@@ -1,5 +1,10 @@
-import Qed.Socket.Basic
-import Qed.Runtime.AppCore
+module
+prelude
+public import Qed.Prelude
+public import Qed.Socket.Basic
+public import Qed.Runtime.AppCore
+
+@[expose] public section
 
 namespace Qed
 
@@ -92,6 +97,9 @@ def App.withSubscriptions {Model Msg : Type} (subs : List (Subscription Model Ms
 defAppProjSimps App.withSubscriptions (subs : List (Subscription Model Msg)) (app : App Model Msg) =>
     App.withSubscriptions subs app with
   [init := Subscription.boot subs app.init, update := Subscription.wrap subs app.update,
-   template := app.template, dehydrate := app.dehydrate, rehydrate := app.rehydrate]
+   template := app.template, dehydrate := app.dehydrate, rehydrate := app.rehydrate,
+   styles := app.styles, locals := app.locals, ssrStatus := app.ssrStatus, headFor := app.headFor]
 end Internal
 end Qed
+
+end

@@ -1,7 +1,14 @@
-import Qed.Proofs.KeyedReconcile
-import Qed.Proofs.ViewPatch.Build
-import Qed.Proofs.ViewPatch.Keyed
-import Qed.Proofs.ViewPatch.Runtime
+module
+public import Qed.Proofs.KeyedReconcile
+import all Qed.Proofs.KeyedReconcile
+public import Qed.Proofs.ViewPatch.Build
+import all Qed.Proofs.ViewPatch.Build
+public import Qed.Proofs.ViewPatch.Keyed
+import all Qed.Proofs.ViewPatch.Keyed
+public import Qed.Proofs.ViewPatch.Runtime
+import all Qed.Proofs.ViewPatch.Runtime
+
+@[expose] public section
 
 namespace Qed
 
@@ -176,3 +183,5 @@ theorem patchViewKidsM_spec {σ msg : Type} (ep : ElemPar msg) (kids : List (Vie
     targetsDone preC sufC kstates Sdone Srem a plc hclean hdep hbound hnd hSdone hDone hDisj hsufB hCl hVk
 
 end Qed
+
+end

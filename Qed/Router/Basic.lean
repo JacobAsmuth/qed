@@ -1,4 +1,13 @@
-import Qed.Html
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+import Init.Data.BitVec.Lemmas
+import Init.Data.String.Lemmas
+import Init.Data.UInt.Lemmas
+import Init.Data.Char.Lemmas
+
+@[expose] public section
 
 namespace Qed
 
@@ -77,7 +86,7 @@ def decodeSeg (s : String) : String := (String.fromUTF8? (decodeBytes s.toList .
 def urlDecodeComponent (s : String) : String :=
   (String.fromUTF8? (decodeBytes (s.toList.map fun c => if c == '+' then ' ' else c) .empty)).getD s
 
-private def splitFirstEq : List Char → List Char → String × String
+def splitFirstEq : List Char → List Char → String × String
   | [], acc => (String.ofList acc.reverse, "")
   | c :: cs, acc => if c == '=' then (String.ofList acc.reverse, String.ofList cs) else splitFirstEq cs (c :: acc)
 
@@ -258,3 +267,5 @@ theorem Router.fromURL_toURL {α : Type} [Router α] (a : α) (hne : ∀ s ∈ R
 theorem Router.canonical_reparse {α : Type} [Router α] (segs : List String) (a : α) (_h : Router.parse segs = some a) :
     Router.parse (Router.print a) = some a := Router.round_trip a
 end Qed
+
+end

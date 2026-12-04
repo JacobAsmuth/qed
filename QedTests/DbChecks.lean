@@ -1,5 +1,9 @@
-import Qed
+module
+prelude
+public import Qed
 import QedTests.CheckHelper
+
+@[expose] public section
 open Qed
 
 namespace DbChecks
@@ -920,7 +924,7 @@ fn defaultBrowserCols() -> SqlIdent[]:
 example : (Qed.Server.Db.SqlQuery.countSchema sql!"public" sql!"users" .litTrue).compile.1 ==
     "SELECT COUNT(*) FROM \"public\".\"users\" WHERE TRUE" := rfl
 example : (Qed.Server.Db.SqlQuery.selectSchema sql!"public" sql!"users" [sql!"id", sql!"email"] .litTrue [] (some 25) none).compile.1 ==
-    "SELECT \"id\", \"email\" FROM \"public\".\"users\" WHERE TRUE LIMIT 25" := rfl
+    "SELECT \"id\", \"email\" FROM \"public\".\"users\" WHERE TRUE LIMIT 25" := by dsimp only [Qed.Server.Db.SqlQuery.compile]; cbv
 example : (Qed.Server.Db.SqlQuery.selectSchema sql!"public" sql!"users" [] .litTrue [] none none).compile.1 ==
     "SELECT * FROM \"public\".\"users\" WHERE TRUE" := rfl
 example : (Qed.fromJson (α := Qed.Server.Db.SqlIdent) (Qed.toJson sql!"audit_logs")) = .ok sql!"audit_logs" := rfl
@@ -996,29 +1000,36 @@ private def pgBrowserEvalState : Qed.Server.Eval.EvalState Unit :=
 
 example :
     (Qed.Server.Eval.evalProg {} pgBrowserEvalState (PgBrowserApi.listSchemas_handler {} "postgres://localhost/app")).value
-      = .ok #["public"] := rfl
+      = .ok #["public"] := by
+  simp only [PgBrowserApi.listSchemas_handler, Qed.Server.Db.postgres, Qed.Server.Db.PgHandle.listSchemas, Qed.Server.Db.PgHandle.runReadOnly, Qed.Server.Db.PgHandle.connect_config]; rfl
 example :
     (Qed.Server.Eval.evalProg {} pgBrowserEvalState (PgBrowserApi.listPublicTables_handler {} "postgres://localhost/app")).value
-      = .ok #[{ schemaName := "public", name := "users", owner := "postgres" }] := rfl
+      = .ok #[{ schemaName := "public", name := "users", owner := "postgres" }] := by
+  simp only [PgBrowserApi.listPublicTables_handler, Qed.Server.Db.postgres, Qed.Server.Db.PgHandle.listTables, Qed.Server.Db.PgHandle.runReadOnly, Qed.Server.Db.PgHandle.connect_config]; rfl
 example :
     (Qed.Server.Eval.evalProg {} pgBrowserEvalState (PgBrowserApi.inspectTable_handler {} "postgres://localhost/app" "public" "users")).value
       = .ok (#[{ name := "id", dataType := "bigint", nullable := false, defaultExpr := none, ordinalPos := 1 }],
              #[{ name := "users_pkey", definition := "CREATE UNIQUE INDEX users_pkey ON public.users (id)" }],
              #[{ name := "users_pkey", columnName := "id", ordinalPos := 1 }],
              #[{ schemaName := "public", name := "users", liveRows := 2 }],
-             2) := rfl
+             2) := by
+  simp only [PgBrowserApi.inspectTable_handler, Qed.Server.Db.postgres, Qed.Server.Db.PgHandle.listColumns, Qed.Server.Db.PgHandle.listIndexes, Qed.Server.Db.PgHandle.listKeyColumns, Qed.Server.Db.PgHandle.listTableStats, Qed.Server.Db.PgHandle.countRowsInSchema, Qed.Server.Db.PgHandle.runReadOnly, Qed.Server.Db.PgHandle.connect_config]; rfl
 example :
     (Qed.Server.Eval.evalProg {} pgBrowserEvalState (PgBrowserApi.inspectTable_handler {} "postgres://localhost/app" "public; DROP TABLE users" "users")).value
-      = .error (Qed.Server.ApiError.notFound "optional value was empty") := rfl
+      = .error (Qed.Server.ApiError.notFound "optional value was empty") := by
+  simp only [PgBrowserApi.inspectTable_handler, Qed.Server.Db.postgres, Qed.Server.Db.PgHandle.listColumns, Qed.Server.Db.PgHandle.listIndexes, Qed.Server.Db.PgHandle.listKeyColumns, Qed.Server.Db.PgHandle.listTableStats, Qed.Server.Db.PgHandle.countRowsInSchema, Qed.Server.Db.PgHandle.runReadOnly, Qed.Server.Db.PgHandle.connect_config]; rfl
 example :
     (Qed.Server.Eval.evalProg {} pgBrowserEvalState (PgBrowserApi.previewTable_handler {} "postgres://localhost/app" sql!"public" sql!"users")).value
-      = .ok #[#[.int 1, .text "ada@qed.dev"], #[.int 2, .text "grace@qed.dev"]] := rfl
+      = .ok #[#[.int 1, .text "ada@qed.dev"], #[.int 2, .text "grace@qed.dev"]] := by
+  simp only [PgBrowserApi.previewTable_handler, Qed.Server.Db.postgres, Qed.Server.Db.PgHandle.selectSchema, Qed.Server.Db.PgHandle.runReadOnly, Qed.Server.Db.PgHandle.connect_config]; rfl
 example :
     (Qed.Server.Eval.evalProg {} pgBrowserEvalState (PgBrowserSvc.listTablesIn "postgres://localhost/app" "public")).value
-      = .ok #[{ schemaName := "public", name := "users", owner := "postgres" }] := rfl
+      = .ok #[{ schemaName := "public", name := "users", owner := "postgres" }] := by
+  simp only [PgBrowserSvc.listTablesIn, Qed.Server.Db.postgres, Qed.Server.Db.PgHandle.listTables, Qed.Server.Db.PgHandle.runReadOnly, Qed.Server.Db.PgHandle.connect_config]; rfl
 example :
     (Qed.Server.Eval.evalProg {} pgBrowserEvalState (PgBrowserSvc.sampleRows "postgres://localhost/app" sql!"users")).value
-      = .ok (1, #[#[.int 1, .text "ada@qed.dev"]]) := rfl
+      = .ok (1, #[#[.int 1, .text "ada@qed.dev"]]) := by
+  simp only [PgBrowserSvc.sampleRows, Qed.Server.Db.postgres, Qed.Server.Db.PgHandle.countRows, Qed.Server.Db.PgHandle.selectRows, Qed.Server.Db.PgHandle.runReadOnly, Qed.Server.Db.PgHandle.connect_config]; rfl
 
 check_decls [parseDbIdent_ensures, parseDbIdent_example_okIdent, parseDbIdent_example_rejectEmpty,
   parseDbIdent_example_rejectInject, parseDbIdent_example_rejectLeadDigit, parseDbIdent_example_rejectTooLong,
@@ -2503,3 +2514,5 @@ example :
       [("id", .text), ("title", .text), ("score", .int), ("optTag", .text), ("scores", .array .int)] := rfl
 
 end DbChecks
+
+end

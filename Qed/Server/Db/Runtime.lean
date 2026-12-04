@@ -1,6 +1,12 @@
-import Qed.Base64
-import Qed.Server.Core
-import Qed.Server.Db.Core
+module
+prelude
+public import Qed.Prelude
+public import Qed.Base64
+public import Qed.Server.Core
+public import Qed.Server.Db.Core
+import Init.Data.List.Sublist
+
+@[expose] public section
 
 namespace Qed.Server.Db
 
@@ -9,14 +15,14 @@ namespace Qed.Server.Db
 @[noinline] def missingColErr {α : Type} (names : Array String) (sz : Nat) : Except String α :=
   .error s!"missing column `{names.getD sz ""}` in database row"
 
-private def decodeRowErr {Row : Type} (decode : DbRow → Except String Row) (r : DbRow) : Except ApiError Row :=
+def decodeRowErr {Row : Type} (decode : DbRow → Except String Row) (r : DbRow) : Except ApiError Row :=
   (decode r).mapError fun e => ApiError.internal s!"database row decode failed: {e}"
 
 def decodeOptJoinSlice {Row : Type} (decode : DbRow → Except String Row) (slice : DbRow) : Except String (Option Row) :=
   if slice.all (· == .null) then .ok none else (decode slice).map some
 
 @[noinline]
-private def decodeCheckedArrLoop {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool)
+def decodeCheckedArrLoop {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool)
     (errMsg : String) (rows : Array DbRow) (idx : Nat) (acc : Array Row) : Nat → Except ApiError (Array Row)
   | 0 => .ok acc
   | rem + 1 =>
@@ -44,7 +50,7 @@ private theorem decodeCheckedArrLoop_sound {Row : Type} (decode : DbRow → Exce
                   (fun r hr => (List.mem_append.1 (Array.toList_push ▸ hr)).elim (hacc r) fun h1 => (List.mem_singleton.1 h1) ▸ hc) h
       · cases h; exact hacc
 
-private def decodeFirstCell {α β : Type} [FromSql α] (wrap : α → β) (nullAs : Option β) (emptyVal : β) (label : String) (dbRes : DbResult) : Except ApiError β :=
+def decodeFirstCell {α β : Type} [FromSql α] (wrap : α → β) (nullAs : Option β) (emptyVal : β) (label : String) (dbRes : DbResult) : Except ApiError β :=
   match dbRes.rows[0]?.bind (·[0]?) with
   | none => .ok emptyVal
   | some v => match nullAs, v with
@@ -62,27 +68,27 @@ section DbEnc
 variable {m : Type → Type} [Monad m] [MonadServer m]
 
 @[noinline, nospecialize]
-private def dbEncryptVal (spec : EncColSpec) : SqlVal → m (Except ApiError SqlVal)
+def dbEncryptVal (spec : EncColSpec) : SqlVal → m (Except ApiError SqlVal)
   | .null => pure (.ok .null)
   | .text s => (·.map fun ct => .text (Qed.Base64.encode ct)) <$> MonadServer.aeadEncrypt spec.keyEnv spec.fallback? spec.aad s.toUTF8
   | .bytes bs => (·.map fun ct => .text (Qed.Base64.encode ct)) <$> MonadServer.aeadEncrypt spec.keyEnv spec.fallback? spec.aad bs
   | _ => pure (.error (ApiError.internal "encrypted database column expects TEXT, BLOB, or NULL"))
 
 @[noinline, nospecialize]
-private def dbDecryptTryPrev (aad raw : ByteArray) (origErr : ApiError) : List (String × Option String) → m (Except ApiError ByteArray)
+def dbDecryptTryPrev (aad raw : ByteArray) (origErr : ApiError) : List (String × Option String) → m (Except ApiError ByteArray)
   | [] => pure (.error origErr)
   | (kEnv, fb?) :: rest =>
       MonadServer.readEnv kEnv >>= fun envOpt =>
         if !(envOpt.any (!·.isEmpty) || fb?.any (!·.isEmpty)) then dbDecryptTryPrev aad raw origErr rest
         else MonadServer.aeadDecrypt kEnv fb? aad raw >>= fun | .ok pt => pure (.ok pt) | .error _ => dbDecryptTryPrev aad raw origErr rest
 
-private def finishDecryptVal (isBytes : Bool) (res : Except ApiError ByteArray) : Except ApiError SqlVal :=
+def finishDecryptVal (isBytes : Bool) (res : Except ApiError ByteArray) : Except ApiError SqlVal :=
   res.bind fun pt =>
     if isBytes then .ok (.bytes pt)
     else (String.fromUTF8? pt).elim (.error (ApiError.internal "decrypted database column is not valid UTF-8")) (.ok ∘ .text)
 
 @[noinline, nospecialize]
-private def dbDecryptVal (spec : EncColSpec) : SqlVal → m (Except ApiError SqlVal)
+def dbDecryptVal (spec : EncColSpec) : SqlVal → m (Except ApiError SqlVal)
   | .null => pure (.ok .null)
   | .text b64 =>
       match Qed.Base64.decode b64 with
@@ -96,12 +102,12 @@ private def dbDecryptVal (spec : EncColSpec) : SqlVal → m (Except ApiError Sql
   | _ => pure (.error (ApiError.internal "encrypted database column stored value must be TEXT or NULL"))
 
 @[noinline, nospecialize]
-private def mapExceptList {α β : Type} (f : α → m (Except ApiError β)) : List α → m (Except ApiError (List β))
+def mapExceptList {α β : Type} (f : α → m (Except ApiError β)) : List α → m (Except ApiError (List β))
   | [] => pure (.ok [])
   | x :: xs => f x >>= fun | .error e => pure (.error e) | .ok y => (·.map (y :: ·)) <$> mapExceptList f xs
 
 @[noinline, nospecialize]
-private def dbEncryptRowVals : List (Option EncColSpec) → List SqlVal → m (Except ApiError (List SqlVal))
+def dbEncryptRowVals : List (Option EncColSpec) → List SqlVal → m (Except ApiError (List SqlVal))
   | [], vs => pure (.ok vs) | _, [] => pure (.ok [])
   | none :: ss, v :: vs => (·.map (v :: ·)) <$> dbEncryptRowVals ss vs
   | some spec :: ss, v :: vs => dbEncryptVal spec v >>= fun | .error e => pure (.error e) | .ok ev => (·.map (ev :: ·)) <$> dbEncryptRowVals ss vs
@@ -126,7 +132,7 @@ def dbEncryptQuery (encWrite : List (String × EncColSpec)) (q : SqlQuery) : m (
     | _ => pure (.ok q)
 
 @[noinline, nospecialize]
-private def dbDecryptRow : List (Nat × EncColSpec) → DbRow → m (Except ApiError DbRow)
+def dbDecryptRow : List (Nat × EncColSpec) → DbRow → m (Except ApiError DbRow)
   | [], row => pure (.ok row)
   | (idx, spec) :: rest, row =>
       if h : idx < row.size then dbDecryptVal spec row[idx] >>= fun | .error e => pure (.error e) | .ok dv => dbDecryptRow rest (row.set idx dv h)
@@ -138,28 +144,28 @@ def dbDecryptResult (encRead : List (Nat × EncColSpec)) (res : DbResult) : m (E
   else (·.map fun rs => { res with rows := rs.toArray }) <$> mapExceptList (dbDecryptRow encRead) res.rows.toList
 end DbEnc
 
-private abbrev dbArrPost {Row : Type} (P : Row → Prop) : Except ApiError (Array Row) → Prop
+abbrev dbArrPost {Row : Type} (P : Row → Prop) : Except ApiError (Array Row) → Prop
   | .ok rows => ∀ r ∈ rows.toList, P r | .error _ => True
 
-@[inline] private def decodeCheckedArr {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool) (errMsg : String) (dbRes : DbResult) : Except ApiError (Array Row) :=
+@[inline] def decodeCheckedArr {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool) (errMsg : String) (dbRes : DbResult) : Except ApiError (Array Row) :=
   decodeCheckedArrLoop decode check errMsg dbRes.rows 0 (Array.mkEmpty dbRes.rows.size) dbRes.rows.size
 
 def decodeRowsArr {Row : Type} (decode : DbRow → Except String Row) (dbRes : DbResult) : Except ApiError (Array Row) :=
   decodeCheckedArr decode (fun _ => true) "" dbRes
 
-private def decodeCheckedOne {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool) (errMsg : String) (dbRes : DbResult) : Except ApiError (Option Row) :=
+def decodeCheckedOne {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool) (errMsg : String) (dbRes : DbResult) : Except ApiError (Option Row) :=
   match dbRes.rows[0]? with
   | none => .ok none
   | some raw => (decodeRowErr decode raw).bind fun row => if check row then .ok (some row) else .error (ApiError.internal errMsg)
 
-private theorem decodeCheckedArr_post {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool) (errMsg : String)
+theorem decodeCheckedArr_post {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool) (errMsg : String)
     {P : Row → Prop} (hP : ∀ r, check r = true → P r) (dbRes : DbResult) : dbArrPost P (decodeCheckedArr decode check errMsg dbRes) := by
   unfold dbArrPost decodeCheckedArr
   cases hd : decodeCheckedArrLoop decode check errMsg dbRes.rows 0 (Array.mkEmpty dbRes.rows.size) dbRes.rows.size with
   | error _ => trivial
   | ok out => exact fun r hr => hP r (decodeCheckedArrLoop_sound decode check errMsg dbRes.rows dbRes.rows.size 0 _ out (fun _ hm => by simp at hm) hd r hr)
 
-private theorem decodeCheckedOne_post {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool) (errMsg : String)
+theorem decodeCheckedOne_post {Row : Type} (decode : DbRow → Except String Row) (check : Row → Bool) (errMsg : String)
     {P : Row → Prop} (hP : ∀ r, check r = true → P r) (dbRes : DbResult) : srvEnsPostOpt P (decodeCheckedOne decode check errMsg dbRes) := by
   unfold srvEnsPostOpt decodeCheckedOne
   cases dbRes.rows[0]? with
@@ -190,9 +196,9 @@ abbrev dbRun {α : Type} {P : Prop} {m : Type → Type} [Monad m] [MonadServer m
     (auth : AuthToken := AuthToken.anonymous) : m (Except ApiError α) :=
   dbRunChecked (Q := fun _ => True) cfg q txId? post (fun _ => trivial) (fun _ => trivial) pf [] [] auth
 
-private def chunkListAux {α : Type} (n : Nat) : List α → Nat → List (List α)
+def chunkListAux {α : Type} (n : Nat) : List α → Nat → List (List α)
   | [], _ | _, 0 => [] | xs, fuel + 1 => xs.take n :: chunkListAux n (xs.drop n) fuel
-private def chunkList {α : Type} (n : Nat) (xs : List α) : List (List α) := chunkListAux (max 1 n) xs xs.length
+def chunkList {α : Type} (n : Nat) (xs : List α) : List (List α) := chunkListAux (max 1 n) xs xs.length
 
 private theorem mem_chunkListAux {α : Type} (n : Nat) :
     ∀ (xs : List α) (fuel : Nat) (ch : List α), ch ∈ chunkListAux n xs fuel → ∀ r ∈ ch, r ∈ xs
@@ -200,7 +206,7 @@ private theorem mem_chunkListAux {α : Type} (n : Nat) :
   | x :: xs, fuel + 1, ch, h => (List.mem_cons.1 h).elim (fun heq => heq ▸ fun _ => List.mem_of_mem_take)
       (fun htl r hr => List.mem_of_mem_drop (mem_chunkListAux n ((x :: xs).drop n) fuel ch htl r hr))
 
-private def dbInsertManyChunkPost {Row : Type} (ch : List Row) (ignoreConflicts hasGuard : Bool)
+def dbInsertManyChunkPost {Row : Type} (ch : List Row) (ignoreConflicts hasGuard : Bool)
     (decode : DbRow → Except String Row) (rowInvBool : Row → Bool) (dbRes : DbResult) : Except ApiError (List Row) :=
   if ignoreConflicts then (decodeCheckedArr decode rowInvBool "inserted database row violated verified table invariant" dbRes).map Array.toList
   else if hasGuard && dbRes.rows.size != ch.length then .error (ApiError.forbidden "insertMany rejected by policy")
@@ -221,7 +227,7 @@ private theorem dbInsertManyChunkPost_spec {Row : Type} {RowInv : Row → Prop} 
     · intro out h r hr; cases h; exact hCh r hr
 
 @[noinline, nospecialize]
-private def dbInsertManyChunks {Row : Type} {m : Type → Type} [Monad m] [MonadServer m]
+def dbInsertManyChunks {Row : Type} {m : Type → Type} [Monad m] [MonadServer m]
     (cfg : DbConfig) (tbl : SqlIdent) (colNames : List SqlIdent) (encodeRow : Row → List SqlVal)
     (conflictCols : List SqlIdent) (ignoreConflicts : Bool) (guard? : Option SqlExpr) (colTypes : List SqlColType)
     (decode : DbRow → Except String Row) (rowInvBool : Row → Bool)
@@ -538,25 +544,25 @@ theorem leftJoinStepCheck_sound {Row : Type} {RowInv : Row → Prop} {rowInvBool
   | none, _ => trivial | some r, h => joinStepCheck_sound pred hInvSound (fkOk r) r h
 theorem joinTriv_sound (_ : true = true) : True := trivial
 
-private theorem srvEnsPost_err_pf {α : Type} {P : α → Prop} (e : ApiError) : srvEnsPost P (.error e) := trivial
-private theorem srvEnsPostOpt_err_pf {α : Type} {P : α → Prop} (e : ApiError) : srvEnsPostOpt P (.error e) := trivial
+theorem srvEnsPost_err_pf {α : Type} {P : α → Prop} (e : ApiError) : srvEnsPost P (.error e) := trivial
+theorem srvEnsPostOpt_err_pf {α : Type} {P : α → Prop} (e : ApiError) : srvEnsPostOpt P (.error e) := trivial
 
-private def dbInsertPost {Row : Type} (newRow : Row) (requireReturning : Bool) (dbRes : DbResult) : Except ApiError Row :=
+def dbInsertPost {Row : Type} (newRow : Row) (requireReturning : Bool) (dbRes : DbResult) : Except ApiError Row :=
   if requireReturning && dbRes.rows.isEmpty then .error (ApiError.forbidden "insert rejected by policy") else .ok newRow
-private theorem dbInsertPost_spec {Row : Type} {RowInv : Row → Prop} (newRow : Row) (requireReturning : Bool) (hInv : RowInv newRow) (dbRes : DbResult) :
+theorem dbInsertPost_spec {Row : Type} {RowInv : Row → Prop} (newRow : Row) (requireReturning : Bool) (hInv : RowInv newRow) (dbRes : DbResult) :
     srvEnsPost (fun r => r = newRow ∧ RowInv r) (dbInsertPost newRow requireReturning dbRes) := by
   unfold dbInsertPost; split
   · exact trivial
   · exact ⟨rfl, hInv⟩
-private def dbInsertOrIgnorePost {Row : Type} (newRow : Row) (dbRes : DbResult) : Except ApiError (Option Row) :=
+def dbInsertOrIgnorePost {Row : Type} (newRow : Row) (dbRes : DbResult) : Except ApiError (Option Row) :=
   .ok (if dbRes.rows.isEmpty then none else some newRow)
-private theorem dbInsertOrIgnorePost_spec {Row : Type} {RowInv : Row → Prop} (newRow : Row) (hInv : RowInv newRow) (dbRes : DbResult) :
+theorem dbInsertOrIgnorePost_spec {Row : Type} {RowInv : Row → Prop} (newRow : Row) (hInv : RowInv newRow) (dbRes : DbResult) :
     srvEnsPostOpt (fun r => r = newRow ∧ RowInv r) (dbInsertOrIgnorePost newRow dbRes) := by
   unfold dbInsertOrIgnorePost; cases hE : dbRes.rows.isEmpty <;> simp [srvEnsPostOpt, hInv]
-private def dbUpsertPost {Row : Type} (decode : DbRow → Except String Row) (rowInvBool : Row → Bool) (dbRes : DbResult) : Except ApiError Row :=
+def dbUpsertPost {Row : Type} (decode : DbRow → Except String Row) (rowInvBool : Row → Bool) (dbRes : DbResult) : Except ApiError Row :=
   match decodeCheckedOne decode rowInvBool "upserted database row violated verified table invariant" dbRes with
   | .error e => .error e | .ok (some r) => .ok r | .ok none => .error (ApiError.forbidden "upsert conflict rejected by policy")
-private theorem dbUpsertPost_spec {Row : Type} {RowInv : Row → Prop} (decode : DbRow → Except String Row) (rowInvBool : Row → Bool)
+theorem dbUpsertPost_spec {Row : Type} {RowInv : Row → Prop} (decode : DbRow → Except String Row) (rowInvBool : Row → Bool)
     (hInvSound : ∀ r, rowInvBool r = true → RowInv r) (dbRes : DbResult) : srvEnsPost RowInv (dbUpsertPost decode rowInvBool dbRes) := by
   unfold dbUpsertPost
   have h := decodeCheckedOne_post decode rowInvBool "upserted database row violated verified table invariant" hInvSound dbRes
@@ -586,7 +592,7 @@ abbrev dbRunOneRow {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow �
     (decodeCheckedOne decode (fun r => rowInvBool r && pred r) errMsg)
     (decodeCheckedOne_post _ _ _ (and_inv_pred hInvSound)) srvEnsPostOpt_err_pf pf encWrite encRead auth
 
-private def decodeRowOpt {Proj : Type} (decode : DbRow → Except String Proj) (dbRes : DbResult) : Except ApiError (Option Proj) :=
+def decodeRowOpt {Proj : Type} (decode : DbRow → Except String Proj) (dbRes : DbResult) : Except ApiError (Option Proj) :=
   match dbRes.rows[0]? with | none => .ok none | some r => (decodeRowErr decode r).map some
 
 abbrev dbSelectProj {Proj : Type} {P : Prop} (cfg : DbConfig) (q : SqlQuery) (decode : DbRow → Except String Proj)
@@ -697,7 +703,7 @@ qed_equiv_codec% proto [] (PgIndexInfo, fun x => (x.name, x.definition), fun p :
 qed_equiv_codec% proto [] (PgConstraintInfo, fun x => (x.name, x.columnName, x.ordinalPos), fun p : String × String × Nat => ⟨p.1, p.2.1, p.2.2⟩, fun ⟨_, _, _⟩ => rfl)
 qed_equiv_codec% proto [] (PgTableStat, fun s => (s.schemaName, s.name, s.liveRows), fun p : String × String × Int => ⟨p.1, p.2.1, p.2.2⟩, fun ⟨_, _, _⟩ => rfl)
 
-private def pgCatalogQuery (sc tbl : SqlIdent) (cols : List SqlIdent) (scCol : SqlIdent) (schema : String)
+def pgCatalogQuery (sc tbl : SqlIdent) (cols : List SqlIdent) (scCol : SqlIdent) (schema : String)
     (tblFilter? : Option (SqlIdent × String)) (ordCol : SqlIdent) : SqlQuery :=
   let scEq := SqlExpr.binOp .eq (.col scCol) (.param (.text schema))
   let w := match tblFilter? with | none => scEq | some (tc, tn) => .binOp .and scEq (.binOp .eq (.col tc) (.param (.text tn)))
@@ -717,16 +723,21 @@ def pgKeyColumnsQuery (tableName : String) (schema : String := "public") : SqlQu
 def pgTableStatsQuery (schema : String := "public") : SqlQuery :=
   pgCatalogQuery sql!"pg_catalog" sql!"pg_stat_user_tables" [sql!"schemaname", sql!"relname", sql!"n_live_tup"] sql!"schemaname" schema none sql!"relname"
 
-private def pgCell {α : Type} [FromSql α] (r : DbRow) (idx : Nat) (lbl : String) : Except String α :=
+def pgCell {α : Type} [FromSql α] (r : DbRow) (idx : Nat) (lbl : String) : Except String α :=
   (r[idx]?).elim (.error s!"missing column {idx} ({lbl})") FromSql.fromSql
-private def pgOptTextCell (r : DbRow) (idx : Nat) : Option String := match r[idx]? with | some (.text s) => some s | _ => none
-private def pgNullableCell (r : DbRow) (idx : Nat) : Except String Bool :=
+def pgOptTextCell (r : DbRow) (idx : Nat) : Option String := match r[idx]? with | some (.text s) => some s | _ => none
+def pgNullableCell (r : DbRow) (idx : Nat) : Except String Bool :=
   match r[idx]? with
   | some (.bool b) => .ok b
   | some (.text s) => .ok (s == "YES" || s == "yes" || s == "Yes" || s == "TRUE" || s == "true" || s == "True" || s == "T" || s == "t" || s == "1")
   | some (.int i) => .ok (i != 0)
   | some _ => .error "expected boolean or YES/NO text for is_nullable"
   | none => .error s!"missing column {idx} (is_nullable)"
+
+end Qed.Server.Db
+end
+public section
+namespace Qed.Server.Db
 
 structure PgHandle where
   private mk ::
@@ -736,7 +747,16 @@ namespace PgHandle
 
 @[noinline] def connect (url : String) (ssrfGuard : Bool := true) (name : String := "dynamic_pg") : PgHandle :=
   ⟨DbConfig.forPostgresUrl url ssrfGuard name⟩
+@[simp, cbv_eval] theorem connect_config (url : String) (ssrfGuard : Bool) (name : String) :
+    (connect url ssrfGuard name).config = DbConfig.forPostgresUrl url ssrfGuard name := by rfl
 instance : Inhabited PgHandle := ⟨connect ""⟩
+
+end PgHandle
+end Qed.Server.Db
+end
+@[expose] public section
+namespace Qed.Server.Db
+namespace PgHandle
 
 @[noinline, nospecialize]
 def runReadOnly {m : Type → Type} {α : Type} [Monad m] [MonadServer m]
@@ -796,3 +816,5 @@ end PgHandle
   PgHandle.connect url ssrfGuard name
 
 end Qed.Server.Db
+
+end

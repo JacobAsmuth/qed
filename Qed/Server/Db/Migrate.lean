@@ -1,6 +1,12 @@
-import Qed.Server.Db.Core
-import Qed.Json.Basic
-import Qed.Cloud.Env
+module
+prelude
+public import Qed.Prelude
+public import Qed.Server.Db.Core
+public import Qed.Json.Basic
+public import Qed.Cloud.Env
+import Init.Data.Array.QSort.Basic
+
+public section
 
 /-! ## Pure Verified Database Migration Planner, Schema Snapshot & SQL Renderer (`Qed.Server.Db.Migrate`) -/
 
@@ -79,7 +85,7 @@ def EncColMeta.redacted (e : EncColMeta) : EncColMeta := { e with fallback? := n
 structure BackfillSpec where (table sql : String) (setSql whereSql : String := "") (params : List SqlVal := []) deriving Inhabited
 json_obj_codec% BackfillSpec [table, sql, setSql := "", whereSql := "", params := []]
 
-private def optF {α : Type} [FromJson α] (j : Json) (k : String) (d : α) : Except String α := (·.getD d) <$> fromField (α := Option α) j k
+def optF {α : Type} [FromJson α] (j : Json) (k : String) (d : α) : Except String α := (·.getD d) <$> fromField (α := Option α) j k
 
 instance : ToJson SqlColType := ⟨fun t => .str t.render⟩
 instance : FromJson SqlColType := ⟨fun j => (j.str?.elim (.error "expected SQL column type string") fun s => (parsePgType s).elim (.error s!"invalid SQL column type `{s}`") .ok)⟩
@@ -1123,3 +1129,5 @@ theorem validateRenames_sound {live : LiveDbCatalog} {target : DbSchemaSnap} {re
   · exact validateRenameList_sound h
 
 end Qed.Server.Db.Migrate
+
+end

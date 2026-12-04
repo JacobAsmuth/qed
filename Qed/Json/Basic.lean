@@ -1,4 +1,14 @@
-import Qed.Html
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+import Init.Data.BitVec.Lemmas
+import Init.Data.String.Lemmas
+import Init.Data.UInt.Lemmas
+import Init.Data.Char.Lemmas
+public meta import Init.Data.ToString.Name
+
+@[expose] public section
 
 namespace Qed
 
@@ -35,7 +45,7 @@ def unescape : Char → Option Char | '"' => some '"' | '\\' => some '\\' | '/' 
 
 /-- Single-step structural JSON string parser (avoids multi-step `List.brecOn` nested `List.below`
     motives that blow up exponentially under `by decide` on `s.toList`). -/
-private def parseStrStep (st accHex : Nat) (hexOk : Bool) (acc : List Char) :
+def parseStrStep (st accHex : Nat) (hexOk : Bool) (acc : List Char) :
     List Char → Except String (String × List Char)
   | [] => match st with
       | 0 | 1 => .error "unterminated string"
@@ -138,7 +148,7 @@ mutual
     | 0, _, _ => .error "out of fuel" | fuel + 1, budget, cs => parseSep '}' "expected ',' or '}'" (parseMember (parseVal fuel budget)) (parseMembers fuel budget) cs
 end
 
-private def parseSlow (s : String) (maxDepth : Nat := 64) : Except String Json := let cs := Str.toChars s; (parseVal (cs.length + 1) maxDepth cs).bind fun (j, r) => if (skipWs r).isEmpty then .ok j else .error "trailing characters"
+def parseSlow (s : String) (maxDepth : Nat := 64) : Except String Json := let cs := Str.toChars s; (parseVal (cs.length + 1) maxDepth cs).bind fun (j, r) => if (skipWs r).isEmpty then .ok j else .error "trailing characters"
 def parse (s : String) (maxDepth : Nat := 64) : Except String Json := let cs := Str.toChars s; (parseVal (cs.length + 1) maxDepth cs).bind fun (j, r) => if (skipWs r).isEmpty then .ok j else .error "trailing characters"
 abbrev Json.parse (s : String) (maxDepth : Nat := 64) : Except String Json := Qed.parse s maxDepth
 abbrev toHexDigit : Nat → Char := hexDigitLower
@@ -148,12 +158,12 @@ def escapeCharL : Char → List Char
   | c => if c.toNat < 0x20 then hexEscapeL c.toNat else [c]
 def Json.renderStrL (s : String) : List Char := '"' :: ((Str.toChars s).flatMap escapeCharL ++ ['"'])
 
-private def natDigitsWF (n : Nat) (acc : List Char) : List Char :=
+def natDigitsWF (n : Nat) (acc : List Char) : List Char :=
   let acc' := Char.ofNat ('0'.toNat + n % 10) :: acc; if n < 10 then acc' else natDigitsWF (n / 10) acc'
 termination_by n
 decreasing_by omega
 
-private def natDigitsFuel : Nat → Nat → List Char → List Char :=
+def natDigitsFuel : Nat → Nat → List Char → List Char :=
   Nat.rec natDigitsWF fun _ ih n acc =>
     let acc' := Char.ofNat ('0'.toNat + n % 10) :: acc; if n < 10 then acc' else ih (n / 10) acc'
 
@@ -189,17 +199,17 @@ def render (j : Json) : String := String.ofList (renderL j)
 
 /-! ### High-Throughput Direct UTF-8 JSON Renderer (`@[csimp]`) -/
 
-@[inline] private def needsJsonEscape (c : Char) : Bool := c == '"' || c == '\\' || c.toNat < 0x20
-@[inline] private def needsJsonEscapeByte (b : UInt8) : Bool := b ≤ 92 && (b < 32 || b == 34 || b == 92)
-@[inline] private def isStrStopChar (c : Char) : Bool := c == '"' || c == '\\'
-@[inline] private def isStrStopByte (b : UInt8) : Bool := b == 34 || b == 92
+@[inline] def needsJsonEscape (c : Char) : Bool := c == '"' || c == '\\' || c.toNat < 0x20
+@[inline] def needsJsonEscapeByte (b : UInt8) : Bool := b ≤ 92 && (b < 32 || b == 34 || b == 92)
+@[inline] def isStrStopChar (c : Char) : Bool := c == '"' || c == '\\'
+@[inline] def isStrStopByte (b : UInt8) : Bool := b == 34 || b == 92
 
-private def appendEscapedByte (acc : String) (b : UInt8) : String :=
+def appendEscapedByte (acc : String) (b : UInt8) : String :=
   if b == 34 then acc ++ "\\\"" else if b == 92 then acc ++ "\\\\"
   else if b == 10 then acc ++ "\\n" else if b == 13 then acc ++ "\\r" else if b == 9 then acc ++ "\\t"
   else let d := b.toNat; ((acc ++ "\\u00").push (toHexDigit (d / 16))).push (toHexDigit (d % 16))
 
-private def renderStrEscLoop (s : @& String) (pos : Nat) (acc : String) : String :=
+def renderStrEscLoop (s : @& String) (pos : Nat) (acc : String) : String :=
   let hit := scanByteUntil s needsJsonEscapeByte pos
   if h : hit < s.utf8ByteSize then
     renderStrEscLoop s (hit + 1) (appendEscapedByte (if pos < hit then acc ++ String.Pos.Raw.extract s ⟨pos⟩ ⟨hit⟩ else acc) (s.getUTF8Byte ⟨hit⟩ h))
@@ -207,25 +217,25 @@ private def renderStrEscLoop (s : @& String) (pos : Nat) (acc : String) : String
 termination_by s.utf8ByteSize - pos
 decreasing_by have := scanByteUntil_ge s needsJsonEscapeByte pos; omega
 
-@[inline] private def renderStrAcc (s : @& String) (acc : String) : String :=
+@[inline] def renderStrAcc (s : @& String) (acc : String) : String :=
   if s.utf8ByteSize == 0 then acc ++ "\"\"" else (renderStrEscLoop s 0 (acc.push '"')).push '"'
-private def pushNatAcc (n : Nat) (acc : String) : String :=
+def pushNatAcc (n : Nat) (acc : String) : String :=
   if n < 10 then acc.push (Char.ofNat ('0'.toNat + n)) else (pushNatAcc (n / 10) acc).push (Char.ofNat ('0'.toNat + n % 10))
 termination_by n
 decreasing_by omega
-private def pushIntAcc (i : Int) (acc : String) : String := pushNatAcc i.natAbs (if i < 0 then acc.push '-' else acc)
-private def renderNumAcc (n : JsonNumber) (acc : String) : String :=
+def pushIntAcc (i : Int) (acc : String) : String := pushNatAcc i.natAbs (if i < 0 then acc.push '-' else acc)
+def renderNumAcc (n : JsonNumber) (acc : String) : String :=
   let acc1 := pushIntAcc n.mantissa acc; if n.exponent == 0 then acc1 else pushIntAcc n.exponent (acc1.push 'e')
 
 mutual
-  private def renderAcc (acc : String) : Json → String
+  def renderAcc (acc : String) : Json → String
     | .null => acc ++ "null" | .bool true => acc ++ "true" | .bool false => acc ++ "false"
     | .num n => renderNumAcc n acc | .str s => renderStrAcc s acc
     | .arr es => (renderElemsAcc (acc.push '[') es).push ']' | .obj ms => (renderMembersAcc (acc.push '{') ms).push '}'
-  private def renderElemsAcc (acc : String) : List Json → String
+  def renderElemsAcc (acc : String) : List Json → String
     | [] => acc
     | e :: es => match es with | [] => renderAcc acc e | _ :: _ => renderElemsAcc ((renderAcc acc e).push ',') es
-  private def renderMembersAcc (acc : String) : List (String × Json) → String
+  def renderMembersAcc (acc : String) : List (String × Json) → String
     | [] => acc
     | (k, v) :: ms => match ms with | [] => renderAcc ((renderStrAcc k acc).push ':') v | _ :: _ => renderMembersAcc ((renderAcc ((renderStrAcc k acc).push ':') v).push ',') ms
 end
@@ -305,40 +315,40 @@ end
 
 /-! ### High-Throughput Direct UTF-8 Byte-Cursor JSON Parser (`@[csimp]`) -/
 
-@[inline] private def isWsByte (b : UInt8) : Bool := b ≤ 32 && (b == 32 || b == 10 || b == 9 || b == 13)
-@[inline] private def isDigitByte (b : UInt8) : Bool := 48 ≤ b && b ≤ 57
-@[inline] private def unescapeJsonByte : UInt8 → Option Char
+@[inline] def isWsByte (b : UInt8) : Bool := b ≤ 32 && (b == 32 || b == 10 || b == 9 || b == 13)
+@[inline] def isDigitByte (b : UInt8) : Bool := 48 ≤ b && b ≤ 57
+@[inline] def unescapeJsonByte : UInt8 → Option Char
   | 34 => some '"' | 92 => some '\\' | 47 => some '/' | 110 => some '\n'
   | 114 => some '\r' | 116 => some '\t' | 98 => some (Char.ofNat 8) | 102 => some (Char.ofNat 12) | _ => none
 
-private def skipWsLoop (s : @& String) (pos : Nat) : Nat :=
+def skipWsLoop (s : @& String) (pos : Nat) : Nat :=
   if h : pos < s.utf8ByteSize then if isWsByte (strByteAt s pos h) then skipWsLoop s (pos + 1) else pos else pos
 termination_by s.utf8ByteSize - pos
 decreasing_by exact Nat.sub_succ_lt_self s.utf8ByteSize pos h
 
-@[inline] private def skipWsFast (s : @& String) (pos : Nat) : Nat :=
+@[inline] def skipWsFast (s : @& String) (pos : Nat) : Nat :=
   if nextByte s pos > 32 then pos else skipWsLoop s pos
 
-private def parseDigitsFast (s : @& String) (pos val cnt : Nat) : Nat × Nat × Nat :=
+def parseDigitsFast (s : @& String) (pos val cnt : Nat) : Nat × Nat × Nat :=
   if h : pos < s.utf8ByteSize then
     let b := strByteAt s pos h; if isDigitByte b then parseDigitsFast s (pos + 1) (val * 10 + (b.toUInt32 - 48).toNat) (cnt + 1) else (val, cnt, pos)
   else (val, cnt, pos)
 termination_by s.utf8ByteSize - pos
 decreasing_by exact Nat.sub_succ_lt_self s.utf8ByteSize pos h
 
-@[inline] private def parseSignFast (allowPlus : Bool) (s : @& String) (pos : Nat) : Int × Nat :=
+@[inline] def parseSignFast (allowPlus : Bool) (s : @& String) (pos : Nat) : Int × Nat :=
   let b := nextByte s pos; if b == 45 then (-1, pos + 1) else if allowPlus && b == 43 then (1, pos + 1) else (1, pos)
-@[inline] private def parseFracFast (s : @& String) (pos val : Nat) : Nat × Nat × Nat :=
+@[inline] def parseFracFast (s : @& String) (pos val : Nat) : Nat × Nat × Nat :=
   if nextByte s pos == 46 then parseDigitsFast s (pos + 1) val 0 else (val, 0, pos)
-@[inline] private def parseExpFast (s : @& String) (pos : Nat) : Int × Nat :=
+@[inline] def parseExpFast (s : @& String) (pos : Nat) : Int × Nat :=
   let eb := nextByte s pos
   if eb == 101 || eb == 69 then let (eSgn, pE1) := parseSignFast true s (pos + 1); let (eMag, _, pE2) := parseDigitsFast s pE1 0 0; (eSgn * (eMag : Int), pE2) else (0, pos)
-private def parseNumFast (s : @& String) (pos : Nat) : Option (JsonNumber × Nat) :=
+def parseNumFast (s : @& String) (pos : Nat) : Option (JsonNumber × Nat) :=
   let (sgn, pos1) := parseSignFast false s pos; let (val1, cnt1, pos2) := parseDigitsFast s pos1 0 0
   if cnt1 == 0 then none
   else let (val2, fracCnt, pos3) := parseFracFast s pos2 val1; let (expVal, pos4) := parseExpFast s pos3; some (⟨sgn * (val2 : Int), expVal - (fracCnt : Int)⟩, pos4)
 
-private def parseStrEscLoop (s : @& String) (pos : Nat) (acc : String) : Option (String × Nat) :=
+def parseStrEscLoop (s : @& String) (pos : Nat) (acc : String) : Option (String × Nat) :=
   let hit := scanByteUntil s isStrStopByte pos
   if h : hit < s.utf8ByteSize then
     let acc1 := if pos < hit then acc ++ String.Pos.Raw.extract s ⟨pos⟩ ⟨hit⟩ else acc
@@ -355,18 +365,18 @@ private def parseStrEscLoop (s : @& String) (pos : Nat) (acc : String) : Option 
 termination_by s.utf8ByteSize - pos
 decreasing_by all_goals (have := scanByteUntil_ge s isStrStopByte pos; omega)
 
-@[inline] private def parseStrFast (s : @& String) (pos : Nat) : Option (String × Nat) :=
+@[inline] def parseStrFast (s : @& String) (pos : Nat) : Option (String × Nat) :=
   let hit := scanByteUntil s isStrStopByte pos
   if nextByte s hit == 34 then some (String.Pos.Raw.extract s ⟨pos⟩ ⟨hit⟩, hit + 1) else if hit < s.utf8ByteSize then parseStrEscLoop s pos "" else none
 
-private def parseLitFast (s : @& String) (pos : Nat) : Option (Json × Nat) :=
+def parseLitFast (s : @& String) (pos : Nat) : Option (Json × Nat) :=
   let b0 := nextByte s pos
   if b0 == 110 && nextByte s (pos + 1) == 117 && nextByte s (pos + 2) == 108 && nextByte s (pos + 3) == 108 then some (.null, pos + 4)
   else if b0 == 116 && nextByte s (pos + 1) == 114 && nextByte s (pos + 2) == 117 && nextByte s (pos + 3) == 101 then some (.bool true, pos + 4)
   else if b0 == 102 && nextByte s (pos + 1) == 97 && nextByte s (pos + 2) == 108 && nextByte s (pos + 3) == 115 && nextByte s (pos + 4) == 101 then some (.bool false, pos + 5)
   else none
 
-@[inline] private def parseContainerFast {α : Type} (closeB : UInt8) (empty : Json) (wrap : List α → Json)
+@[inline] def parseContainerFast {α : Type} (closeB : UInt8) (empty : Json) (wrap : List α → Json)
     (pItems : Nat → Nat → List α → Option (List α × Nat)) (s : @& String) : Nat → Nat → Option (Json × Nat)
   | 0, _ => none
   | b' + 1, pos =>
@@ -374,13 +384,13 @@ private def parseLitFast (s : @& String) (pos : Nat) : Option (Json × Nat) :=
       if nextByte s p1 == closeB then some (empty, p1 + 1)
       else match pItems b' p1 [] with | some (xs, p2) => some (wrap xs, p2) | none => none
 
-@[inline] private def parseSepTailFast {α : Type} (closeB : UInt8) (rec : Nat → List α → Option (List α × Nat))
+@[inline] def parseSepTailFast {α : Type} (closeB : UInt8) (rec : Nat → List α → Option (List α × Nat))
     (s : @& String) (v : α) (acc : List α) (p1 : Nat) : Option (List α × Nat) :=
   let p2 := skipWsFast s p1; let b := nextByte s p2
   if b == 44 then rec (p2 + 1) (v :: acc) else if b == closeB then some ((v :: acc).reverse, p2 + 1) else none
 
 mutual
-  private def parseValFast (s : @& String) : Nat → Nat → Nat → Option (Json × Nat)
+  def parseValFast (s : @& String) : Nat → Nat → Nat → Option (Json × Nat)
     | 0, _, _ => none
     | fuel + 1, budget, pos =>
         let p0 := skipWsFast s pos; let b := nextByte s p0
@@ -389,11 +399,11 @@ mutual
         else if b == 123 then parseContainerFast 125 (.obj []) .obj (parseMembersFast s fuel) s budget (p0 + 1)
         else if b == 45 || isDigitByte b then match parseNumFast s p0 with | some (n, p1) => some (.num n, p1) | none => none
         else parseLitFast s p0
-  private def parseElemsFast (s : @& String) : Nat → Nat → Nat → List Json → Option (List Json × Nat)
+  def parseElemsFast (s : @& String) : Nat → Nat → Nat → List Json → Option (List Json × Nat)
     | 0, _, _, _ => none
     | fuel + 1, budget, pos, acc => match parseValFast s fuel budget pos with
         | some (v, p1) => parseSepTailFast 93 (parseElemsFast s fuel budget) s v acc p1 | none => none
-  private def parseMembersFast (s : @& String) : Nat → Nat → Nat → List (String × Json) → Option (List (String × Json) × Nat)
+  def parseMembersFast (s : @& String) : Nat → Nat → Nat → List (String × Json) → Option (List (String × Json) × Nat)
     | 0, _, _, _ => none
     | fuel + 1, budget, pos, acc =>
         let p0 := skipWsFast s pos
@@ -591,9 +601,9 @@ private theorem parseLitFast_sound (s : String) (pos : Nat) (cs : List Char) (j 
   split at h; · cases h; rcases Bool.and_eq_true_iff.1 ‹_› with ⟨h4, b4⟩; obtain ⟨_, rfl, s4⟩ := step4 'f' 'a' 'l' 's' hs h4; obtain ⟨r5, rfl, s5⟩ := stepAsc 'e' s4 b4; exact ⟨r5, 'f', _, rfl, .inr (.inr rfl), s5, by simp, rfl⟩
   cases h
 
-private abbrev ValSound {α : Type} (s : String) (cs : List Char) (v : α) (pos' k : Nat) (spec : Nat → List Char → Except String (α × List Char)) : Prop :=
+abbrev ValSound {α : Type} (s : String) (cs : List Char) (v : α) (pos' k : Nat) (spec : Nat → List Char → Except String (α × List Char)) : Prop :=
   ∃ rest, SplitAt s pos' rest ∧ rest.length + k ≤ cs.length ∧ ∀ f, cs.length - rest.length ≤ f → spec f cs = .ok (v, rest)
-private abbrev AccSound {α : Type} (s : String) (cs : List Char) (acc xs : List α) (pos' : Nat) (spec : Nat → List Char → Except String (List α × List Char)) : Prop :=
+abbrev AccSound {α : Type} (s : String) (cs : List Char) (acc xs : List α) (pos' : Nat) (spec : Nat → List Char → Except String (List α × List Char)) : Prop :=
   ∃ tail, xs = acc.reverse ++ tail ∧ ValSound s cs tail pos' 2 spec
 
 private theorem parseContainerFast_sound {α : Type} (s : String) (closeC : Char) (empty : Json) (wrap : List α → Json)
@@ -792,3 +802,5 @@ macro_rules
         ← mkInst (← `(Repr $ty)) (← `(fun (v : $ty) _ => Std.Format.text (Qed.Json.render ($toFnId v)))) (low := true)]
 
 end Qed
+
+end

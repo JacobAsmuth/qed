@@ -1,5 +1,10 @@
-import Qed.Html
-import Qed.Router.Basic
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+public import Qed.Router.Basic
+
+@[expose] public section
 
 namespace Qed
 
@@ -76,3 +81,5 @@ instance {P : Prop} {Q : ¬ P → Prop} [Decidable P] [∀ h, Decidable (Q h)] :
 end Lang
 
 end Qed
+
+end

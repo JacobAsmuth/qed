@@ -1,4 +1,9 @@
-import Qed.Proto.Lawful
+module
+prelude
+public import Qed.Prelude
+public import Qed.Proto.Lawful
+
+@[expose] public section
 
 namespace Qed
 
@@ -31,3 +36,5 @@ instance (priority := low) {ε α β msg : Type} [RpcCallback α msg (Resource �
   ⟨fun | f, .ok (.ok a) => RpcCallback.adapt (α := α) f (.ok a) | f, .ok (.error d) => f (.failed d.message) | f, .error s => f (.failed s)⟩
 instance {α msg : Type} : RpcCallback α msg (Except String α → msg) := ⟨id⟩
 end Qed
+
+end

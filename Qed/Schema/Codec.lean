@@ -1,6 +1,11 @@
-import Qed.Notation
-import Qed.Field
-import Qed.Date
+module
+prelude
+public import Qed.Prelude
+public import Qed.Notation
+public import Qed.Field
+public import Qed.Date
+
+@[expose] public section
 
 namespace Qed
 
@@ -33,12 +38,12 @@ def fromProtoField {α} (c : Codec α) [FromProtoField α] (k : Nat) (fs : List 
 theorem fromProtoField_of_field {α : Type} (c : Codec α) [FromProtoField α] (k : Nat) (fs : List (Nat × Proto.WireVal)) (f : Field c.valid)
     (h : FromProtoField.decodeProtoField k fs = .ok f.val) : c.fromProtoField k fs = .ok f := c.validateField_ok s!"field {k}" f _ h
 
-private theorem av_kv {msg : Type} (k v : String) (hs : isSafeAttrName k = true := by rfl) (hu : isUrlAttrName k = false := by rfl) :
+theorem av_kv {msg : Type} (k v : String) (hs : isSafeAttrName k = true := by rfl) (hu : isUrlAttrName k = false := by rfl) :
     Attr.valid (msg := msg) (.attr k v) = true := by simp only [Attr.valid, Attr.validKeyValue, hs, hu, Bool.not_false, Bool.true_or, Bool.and_self]
-private theorem av_cons {msg : Type} {a : Attr msg} {as : List (Attr msg)} (ha : a.valid = true) (has : Attr.validList as = true := by rfl) :
+theorem av_cons {msg : Type} {a : Attr msg} {as : List (Attr msg)} (ha : a.valid = true) (has : Attr.validList as = true := by rfl) :
     Attr.validList (a :: as) = true := Attr.validList_cons_intro a as ha has
 
-private theorem validIn_el {msg : Type} {ctx next : HtmlCtx} {tag : String} {attrs : List (Attr msg)} {kids : List (Html msg)}
+theorem validIn_el {msg : Type} {ctx next : HtmlCtx} {tag : String} {attrs : List (Attr msg)} {kids : List (Html msg)}
     (hstep : stepHtmlCtx ctx tag = some next) (hvoid : isVoidTag tag = false ∨ kids = [])
     (hv : Attr.validList attrs = true) (hl : Attr.hasLocalCell attrs = false := by rfl)
     (hk : Html.validListIn next kids = true := by rfl) : Html.validIn ctx (el tag attrs kids) = true := by
@@ -46,7 +51,7 @@ private theorem validIn_el {msg : Type} {ctx next : HtmlCtx} {tag : String} {att
   · simp only [el, Html.validIn, hstep, hnv, hv, hl, hk, Bool.not_false, Bool.true_or, Bool.and_self]
   · simp only [el, Html.validIn, hstep, hv, hl, hk, List.isEmpty_nil, Bool.not_false, Bool.or_true, Bool.and_self]
 
-private theorem step_inForm {tag : String} {m : TagMode} {p inter : Bool} (inForm : Bool) (hnf : (tag == "form") = false := by rfl)
+theorem step_inForm {tag : String} {m : TagMode} {p inter : Bool} (inForm : Bool) (hnf : (tag == "form") = false := by rfl)
     (h : stepHtmlCtx ⟨.normal, false, false, false⟩ tag = some ⟨m, p, inter, false⟩) :
     stepHtmlCtx ⟨.normal, false, false, inForm⟩ tag = some ⟨m, p, inter, inForm⟩ := by
   cases inForm with | false => exact h | true =>
@@ -56,20 +61,20 @@ private theorem step_inForm {tag : String} {m : TagMode} {p inter : Bool} (inFor
       unfold stepHtmlCtx; simp only [hnf, Bool.and_false, Bool.or_false, Bool.false_and, Bool.false_or, hite, Option.map_none, Option.map_some]
     rw [← heq, h]; rfl
 
-private theorem validIn_nf {msg : Type} (inForm : Bool) {tag : String} {m : TagMode} {p inter : Bool} {attrs : List (Attr msg)} {kids : List (Html msg)}
+theorem validIn_nf {msg : Type} (inForm : Bool) {tag : String} {m : TagMode} {p inter : Bool} {attrs : List (Attr msg)} {kids : List (Html msg)}
     (hstep : stepHtmlCtx ⟨.normal, false, false, false⟩ tag = some ⟨m, p, inter, false⟩) (hv : Attr.validList attrs = true := by rfl)
     (hk : Html.validListIn ⟨m, p, inter, inForm⟩ kids = true := by rfl) (hvoid : isVoidTag tag = false := by rfl)
     (hnf : (tag == "form") = false := by rfl) (hl : Attr.hasLocalCell attrs = false := by rfl) : Html.validIn ⟨.normal, false, false, inForm⟩ (el tag attrs kids) = true :=
   validIn_el (step_inForm inForm hnf hstep) (.inl hvoid) hv hl hk
 
-private abbrev mkSimpleCodec {α : Type} (parse : String → Option α) (render : {msg : Type} → String → (String → msg) → Html msg)
+abbrev mkSimpleCodec {α : Type} (parse : String → Option α) (render : {msg : Type} → String → (String → msg) → Html msg)
     (render_valid : ∀ {msg : Type} (inForm : Bool) (raw : String) (set : String → msg), Html.validIn ⟨.normal, false, false, inForm⟩ (render raw set) = true)
     (inForm : Bool := true) (wrapLabel : Bool := true) : Codec α :=
   { parse, render, valid := fun _ => True, dec := fun _ => inferInstance, inForm, wrapLabel, render_valid }
 
-private theorem step_input (inForm : Bool) : stepHtmlCtx ⟨.normal, false, false, inForm⟩ "input" = some ⟨.normal, false, false, inForm⟩ := step_inForm inForm rfl rfl
+theorem step_input (inForm : Bool) : stepHtmlCtx ⟨.normal, false, false, inForm⟩ "input" = some ⟨.normal, false, false, inForm⟩ := step_inForm inForm rfl rfl
 
-private abbrev mkInputCodec {α : Type} (parse : String → Option α) (attrs : {msg : Type} → String → (String → msg) → List (Attr msg))
+abbrev mkInputCodec {α : Type} (parse : String → Option α) (attrs : {msg : Type} → String → (String → msg) → List (Attr msg))
     (hv : ∀ {msg : Type} (raw : String) (set : String → msg), Attr.validList (attrs raw set) = true)
     (hl : ∀ {msg : Type} (raw : String) (set : String → msg), Attr.hasLocalCell (attrs raw set) = false := by intros; rfl) : Codec α :=
   mkSimpleCodec parse (fun raw set => el "input" (attrs raw set)) (fun inForm raw set => validIn_el (step_input inForm) (.inr rfl) (hv raw set) (hl raw set))
@@ -232,3 +237,5 @@ theorem optionBind_isSome_iff {α β : Type} (o : Option α) (f : α → Option 
     (o >>= f).isSome = true ↔ (o.isSome = true ∧ Q) := by cases o with | none => simp [bind, Option.bind] | some a => simpa [bind, Option.bind] using hf a
 
 end Qed
+
+end

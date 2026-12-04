@@ -1,5 +1,11 @@
-import Qed.Cloud.Env
-import Qed.Date
+module
+prelude
+public import Qed.Prelude
+public import Qed.Cloud.Env
+import Init.Data.Int.Pow
+public import Qed.Date
+
+@[expose] public section
 
 /-! ## Formal GCP Cloud Run & IAM Model (`Qed.Cloud.Gcp`) -/
 
@@ -339,3 +345,5 @@ def actionsPhaseOrdered : List GcpAction → Prop
   | [] | [_] => True | a :: b :: xs => a.phase.rank ≤ b.phase.rank ∧ actionsPhaseOrdered (b :: xs)
 
 end Qed.Cloud
+
+end

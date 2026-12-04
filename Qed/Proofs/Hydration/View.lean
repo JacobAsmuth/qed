@@ -1,5 +1,10 @@
-import Qed.Proofs.Hydration.Dom
-import Qed.Proofs.ViewPatch.VState
+module
+public import Qed.Proofs.Hydration.Dom
+import all Qed.Proofs.Hydration.Dom
+public import Qed.Proofs.ViewPatch.VState
+import all Qed.Proofs.ViewPatch.VState
+
+@[expose] public section
 
 namespace Qed
 
@@ -149,3 +154,5 @@ theorem hydrateViewM_spec (ns : String) (f : Nat) (v : View σ msg) (s : σ) (ro
 
 end
 end Qed
+
+end

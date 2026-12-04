@@ -1,5 +1,9 @@
-import Qed
-import Qed.Driver
+module
+prelude
+public import Qed
+public import Qed.Driver
+
+public section
 open Qed
 
 namespace JsGate
@@ -142,3 +146,5 @@ def localBugsSsrPage1 : String := LocalBugsApp.app.renderModel { page := 1, bubb
 def localBugsStatePage1 : String := LocalBugsApp.app.dehydrate { page := 1, bubbled := "" }
 
 end JsGate
+
+end

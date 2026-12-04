@@ -1,4 +1,9 @@
-import Qed.Proofs.ViewPatch.VState
+module
+public import Qed.Proofs.ViewPatch.VState
+import all Qed.Proofs.ViewPatch.VState
+import Std.Data.HashMap.Lemmas
+
+@[expose] public section
 
 namespace Qed
 
@@ -84,7 +89,7 @@ theorem gcLocalsSpec_frame (isConn : String → Bool) (st : LocalRuntimeSpec) (k
   exact ⟨fun hc => by have h : k ∉ _ := (fun hd => by rw [(hmem.1 hd).2] at hc; cases hc); simp only [foldl_erase_getElem?, h, ↓reduceIte, and_self],
          fun hv hc => by simp only [foldl_erase_getElem?, hmem.2 ⟨hv, hc⟩, ↓reduceIte, and_self]⟩
 def snapshotLocalsJson (entries : List (String × String)) : String := Json.render (Json.obj (entries.map fun (k, v) => (k, .str v)))
-private def localJsonStep (st : Std.HashMap String String) (kv : String × Json) : Std.HashMap String String := match kv.2 with | .str str => st.insert kv.1 str | _ => st
+def localJsonStep (st : Std.HashMap String String) (kv : String × Json) : Std.HashMap String String := match kv.2 with | .str str => st.insert kv.1 str | _ => st
 def restoreLocalsFromJson (s : String) (base : Std.HashMap String String) : Std.HashMap String String := match Json.parse s with | .ok (.obj members) => members.foldl localJsonStep base | _ => base
 private theorem foldl_localJsonStep_spec : ∀ (rs : List (String × String)) (b : Std.HashMap String String) (k : String),
     (k ∉ rs.map Prod.fst → ((rs.map fun (k, v) => (k, Json.str v)).foldl localJsonStep b)[k]? = b[k]?) ∧
@@ -206,3 +211,5 @@ theorem patchNodeSlotAt_text_root (a : DomArena msg) (n : Dom.Node) (old val : S
 
 end
 end Qed
+
+end

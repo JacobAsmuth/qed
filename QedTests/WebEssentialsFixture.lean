@@ -1,4 +1,8 @@
-import Qed
+module
+prelude
+public import Qed
+
+@[expose] public section
 
 namespace WebEssentialsFixture
 -- Keep client component before `server` so Lean closed-term CSE cannot point client literals at `WebEssentialsSrv.*._closed_*`.
@@ -50,3 +54,5 @@ fullstack WebEssentialsApp:
   title "Fallback Title"
 
 end WebEssentialsFixture
+
+end

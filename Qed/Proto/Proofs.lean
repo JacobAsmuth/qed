@@ -1,4 +1,11 @@
-import Qed.Proto.Basic
+module
+prelude
+public import Qed.Prelude
+public import Qed.Proto.Basic
+import Init
+import all Qed.Proto.Basic
+
+public section
 
 namespace Qed.Proto
 
@@ -289,3 +296,5 @@ private theorem decodeHexBytesLoop_even (s : String) (i : Nat) (out res : ByteAr
       exact absurd (beq_iff_eq.2 (by rw [show (1 : Nat) = 2 ^ 1 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; omega)) hodd
 
 end Qed.Proto
+
+end

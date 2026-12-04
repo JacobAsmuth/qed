@@ -1,5 +1,7 @@
-import Qed
-import Qed.Ui
+module
+prelude
+public import Qed
+public import Qed.Ui
 open Qed
 
 namespace Counter

@@ -1,5 +1,10 @@
-import Qed.Verify.Lemmas
-import Qed.Runtime.Cmd
+module
+prelude
+public import Qed.Prelude
+public import Qed.Verify.Lemmas
+public import Qed.Runtime.Cmd
+
+@[expose] public section
 
 namespace Qed
 section
@@ -29,15 +34,15 @@ def runTraceEmits {Ev : Type} [InvOut Out Ev] (update : State → Msg → Out) :
 inductive TraceStep (Msg : Type) where
   | msg (m : Msg) | rpcReply (urlSuffix : String) (resp : Except String ByteArray)
 
-private def extractPendingRpc {M : Type} (c : Cmd M) : List (String × (Except String ByteArray → M)) :=
+def extractPendingRpc {M : Type} (c : Cmd M) : List (String × (Except String ByteArray → M)) :=
   (Cmd.flatten c).filterMap fun | .requestBytes _ url _ cb => some (url, cb) | _ => none
 
-private def popMatchingRpc {M : Type} (sfx : String) :
+def popMatchingRpc {M : Type} (sfx : String) :
     List (String × (Except String ByteArray → M)) → Option ((Except String ByteArray → M) × List (String × (Except String ByteArray → M)))
   | [] => none
   | (u, cb) :: rest => if Qed.Str.endsWith u sfx then some (cb, rest) else (popMatchingRpc sfx rest).map fun (f, r') => (f, (u, cb) :: r')
 
-private def runTraceAsyncCore {Ev : Type} [InvCmd Out Msg] (getOut : Out → Option Ev) (update : State → Msg → Out)
+def runTraceAsyncCore {Ev : Type} [InvCmd Out Msg] (getOut : Out → Option Ev) (update : State → Msg → Out)
     (s : State) (outs : List Ev) (pending : List (String × (Except String ByteArray → Msg))) :
     List (TraceStep Msg) → Option (State × List Ev)
   | [] => some (s, outs.reverse)
@@ -64,3 +69,5 @@ theorem inv_nonvacuous_of_reachable {update : State → Msg → Out} {init : Sta
     ∃ s, Inv s ∧ target s := let ⟨tr, ht⟩ := hreach; ⟨runTrace update init tr, inv_holds_on_runTrace hinit hstep tr, ht⟩
 end
 end Qed
+
+end

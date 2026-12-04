@@ -62,7 +62,7 @@ info "building the qed CLI"
   mkdir -p .lake/build/lib
   cp rust/qed_server/target/release/libqed_server.a .lake/build/lib/libqed_server.a
   strip -S .lake/build/lib/libqed_server.a 2>/dev/null || true
-  lake build qed qedjs Qed Qed.Ui Qed.Driver QedServer
+  lake build qed qedjs QedElab Qed Qed.Ui Qed.Driver QedServer
 )
 
 # 4. Install the launcher on PATH.

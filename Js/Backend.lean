@@ -2,8 +2,11 @@
 -- Int/Nat/UInt64 → BigInt; UInt8/16/32/USize/Bool/nullary-ctor → Number; String → JS string (UTF-8 byte Pos);
 -- Array → JS Array with refcount `.r`; ctor w/ fields → `{t, f, s, u}`; closure → `{fn, arity, args}`;
 -- BaseIO returns raw values, EIO/IO wraps in single-field `EST.Out` (`{t:0|1, f:[v]}`).
-import Lean
-import Js.VerifyEnv
+module
+public import Lean
+public import Js.VerifyEnv
+
+public section
 open Lean IR
 
 namespace Js
@@ -607,3 +610,5 @@ def checkRtExterns (avail : Std.HashSet String) (externNames : List String) : Ex
   if !missing.isEmpty then throw s!"qed_rt: missing externs: {String.intercalate ", " missing}"
 
 end Js
+
+end

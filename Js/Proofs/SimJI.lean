@@ -1,4 +1,11 @@
-import Js.Proofs.Semantics
+module
+public import Js.Proofs.Semantics
+import all Js.Backend
+import all Js.Proofs.Core
+import all Js.Proofs.Semantics
+import all Lean.Compiler.IR.Basic
+
+public section
 
 namespace Js.Proofs
 open Lean IR
@@ -125,3 +132,5 @@ theorem eval_sim_js_to_ir : ∀ fuel : Nat, CallSimJI E fuel ∧ AppSimJI E fuel
   exact ⟨hCall, hApp, eval_sim_ji_body_step E hprog fuel hCall hApp (fun f' hf' => (ih f' hf').2.2)⟩
 end
 end Js.Proofs
+
+end

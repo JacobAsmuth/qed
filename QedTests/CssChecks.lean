@@ -1,6 +1,10 @@
-import Qed
-import Qed.Ui
+module
+prelude
+public import Qed
+public import Qed.Ui
 import QedTests.CheckHelper
+
+@[expose] public section
 open Qed
 
 namespace CssChecks
@@ -463,3 +467,5 @@ component UiPhase2Showcase:
 invariant uiPhase2Covered: Ui.Theme.coversAll(UiPhase2Showcase.app.styles)
 invariant uiPhase2Contrast: Ui.Theme.checkContrast(UiPhase2Showcase.app.styles)
 end CssChecks
+
+end

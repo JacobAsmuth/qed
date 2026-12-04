@@ -1,4 +1,10 @@
-import Qed.Html
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+import Init.Data.String.Lemmas
+
+@[expose] public section
 
 namespace Qed
 
@@ -34,7 +40,7 @@ mutual
   def Item.renderList : List Item → String | [] => "" | [i] => Item.render i | i :: is => Item.render i ++ " " ++ Item.renderList is
 end
 
-private def takeVarName : List Char → List Char → List String
+def takeVarName : List Char → List Char → List String
   | acc, [] => if acc.isEmpty then [] else [String.ofList acc.reverse]
   | acc, c :: cs => if c == ')' || c == ',' || c.isWhitespace then (if acc.isEmpty then [] else [String.ofList acc.reverse]) ++ extractVarNamesLoop cs else takeVarName (c :: acc) cs
 where
@@ -69,7 +75,7 @@ end
 
 structure CssNum where raw : String deriving Inhabited, BEq
 namespace CssNum
-private def ofMantissaExp (m e : Nat) : String :=
+def ofMantissaExp (m e : Nat) : String :=
   if e == 0 then toString m else
   let ds := (toString m).toList; let ps := List.replicate (e + 1 - ds.length) '0' ++ ds
   let fp := ((ps.drop (ps.length - e)).reverse.dropWhile (· == '0')).reverse
@@ -94,9 +100,9 @@ structure Time where raw : String deriving Inhabited, BEq
 instance : ToString Time := ⟨Time.raw⟩
 
 abbrev hexDigitVal? : Char → Option Nat := unhexNat?
-private def stripHashChars (raw : String) : List Char := match Str.toChars raw with | '#' :: cs => cs | cs => cs
+def stripHashChars (raw : String) : List Char := match Str.toChars raw with | '#' :: cs => cs | cs => cs
 def isValidHexColor (raw : String) : Bool := let cs := stripHashChars raw; [3, 4, 6, 8].contains cs.length && cs.all fun c => (hexDigitVal? c).isSome
-private def hexPair? (c1 c2 : Char) : Option Nat := do pure ((← hexDigitVal? c1) * 16 + (← hexDigitVal? c2))
+def hexPair? (c1 c2 : Char) : Option Nat := do pure ((← hexDigitVal? c1) * 16 + (← hexDigitVal? c2))
 
 def parseHexRgb? (raw : String) : Option (Nat × Nat × Nat) :=
   let rgb r1 r2 g1 g2 b1 b2 : Option (Nat × Nat × Nat) := do pure ((← hexPair? r1 r2), (← hexPair? g1 g2), (← hexPair? b1 b2))
@@ -133,7 +139,7 @@ instance : Coe (TypedToken String) String := ⟨fun t => s!"var(--{t.name})"⟩
 def TypedToken.set {α : Type} [CssValue α] (t : TypedToken α) (value : α) : Item := .decl ("--" ++ t.name) (CssValue.toCss value)
 def cssVar {α : Type} [CssValue α] (t : TypedToken α) (value : α) : Item := t.set value
 
-private abbrev cssDecl {α : Type} [CssValue α] (p : String) (v : α) : Item := .decl p (CssValue.toCss v)
+abbrev cssDecl {α : Type} [CssValue α] (p : String) (v : α) : Item := .decl p (CssValue.toCss v)
 def width (v : Len) : Item := cssDecl "width" v
 def height (v : Len) : Item := cssDecl "height" v
 def padding (v : Len) : Item := cssDecl "padding" v
@@ -216,3 +222,5 @@ def inlineStyleStr : List Item → String
 def inlineStyle (items : List Item) : Attr msg := .attr "style" (inlineStyleStr items)
 def styleVars (vars : List Item) : Attr msg := inlineStyle vars
 end Qed
+
+end

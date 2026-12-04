@@ -253,6 +253,7 @@ private def testRoadmapRuntimeFeatures (c : TestChecker) : IO Unit := do
     c.check "[gcp-metadata] Metadata-Flavor: Google header sent" (← flavorOkRef.get)
   c.expectOk "[stage-sdk] renderStagedLakefile succeeds" (Qed.Cli.renderStagedLakefile (← IO.FS.readFile "lakefile.toml")) fun staged =>
     c.checkAll [("[stage-sdk] uses input_file for libqed_server", staged.contains "name = \"libqed_server\"" && staged.contains "libqed_server.a"),
+      ("[stage-sdk] declares precompiled QedElab lib", staged.contains "name = \"QedElab\"" && staged.contains "precompileModules = true"),
       ("[stage-sdk] preserves QedServer roots", staged.contains "name = \"QedServer\"" && staged.contains "\"Qed.Cloud.Executor\"")]
   let (code, _, err) ← runCmd (← qedjsBinPath) #["--verify-env", "QedTests.SyntaxChecks"]
   c.check "[js-verify-env] QedTests.SyntaxChecks (Qed.Str + Qed.Time + Track 2/5) passes qedjs --verify-env" (code == 0) err

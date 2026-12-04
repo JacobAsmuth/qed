@@ -1,4 +1,9 @@
-import Qed.Proofs.DomArena
+module
+public import Qed.Proofs.DomArena
+import all Qed.Proofs.DomArena
+import all Qed.Dom
+
+@[expose] public section
 
 namespace Qed
 variable {msg : Type}
@@ -146,3 +151,5 @@ theorem not_Sdone_extend {Sdone Sc : Nat → Prop} {n₀ n₁ k : Nat} (hD : ¬S
     ¬(Sdone k ∨ (Sc k ∨ (n₀ ≤ k ∧ k < n₁))) := fun h => h.elim hD fun h2 => h2.elim hSc fun hlo => Nat.not_lt.2 hlo.1 hLt
 
 end Qed
+
+end

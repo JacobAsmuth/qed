@@ -1041,10 +1041,17 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
   let (pCode, pOut, _) ← runCmd "lean" #["--print-prefix"]
   let leanBin := let p := pOut.trimAscii.toString; if pCode == 0 && !p.isEmpty then s!"{p}/bin/lean" else "lean"
   let env := #[("LEAN_PATH", some s!"{gateDir}:{baseLp}")]
+  let shExt := if System.Platform.isOSX then "dylib" else "so"
+  let libDir := (← IO.currentDir) / ".lake" / "build" / "lib"
+  let mut pluginArgs : Array String := #[]
+  let rtSh := libDir / s!"libqed_QedRuntime.{shExt}"
+  let elabSh := libDir / s!"libqed_QedElab.{shExt}"
+  if ← rtSh.pathExists then pluginArgs := pluginArgs.push s!"--load-dynlib={rtSh}"
+  if ← elabSh.pathExists then pluginArgs := pluginArgs.push s!"--plugin={elabSh}"
   let compileMod (modName src : String) : IO (UInt32 × String) := do
     let fPath := s!"{gateDir}/{modName}.lean"
     IO.FS.writeFile fPath src
-    let (code, out, err) ← runCmd leanBin #["-R", gateDir, "-o", s!"{gateDir}/{modName}.olean", fPath] (cwd := some gateDir) (env := env)
+    let (code, out, err) ← runCmd leanBin (pluginArgs ++ #["-R", gateDir, "-o", s!"{gateDir}/{modName}.olean", fPath]) (cwd := some gateDir) (env := env)
     return (code, out ++ err)
   let fixtureSrc :=
     "import Qed\nopen Qed Qed.Server Qed.Server.Db\n" ++

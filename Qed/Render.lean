@@ -1,4 +1,13 @@
-import Qed.Html
+module
+prelude
+public import Qed.Prelude
+public import Qed.Html
+import Init.Data.String.Lemmas
+import all Init.Data.Repr
+import all Init.Data.String.Basic
+import all Init.Data.String.Defs
+
+@[expose] public section
 
 namespace Qed
 
@@ -12,9 +21,9 @@ def escapeHtmlStep (acc : String) : Char → String
 
 def escapeHtml (s : String) : String := let cs := Str.toChars s; if !cs.any isHtmlSpecial then s else cs.foldl escapeHtmlStep ""
 
-@[inline] private def isHtmlSpecialByte (b : UInt8) : Bool := b ≤ 62 && 34 ≤ b && (b == 60 || b == 62 || b == 38 || b == 34 || b == 39)
+@[inline] def isHtmlSpecialByte (b : UInt8) : Bool := b ≤ 62 && 34 ≤ b && (b == 60 || b == 62 || b == 38 || b == 34 || b == 39)
 
-private def escapeHtmlLoop (s : @& String) (pos : Nat) (acc : String) : String :=
+def escapeHtmlLoop (s : @& String) (pos : Nat) (acc : String) : String :=
   let hit := scanByteUntil s isHtmlSpecialByte pos
   if h : hit < s.utf8ByteSize then
     let acc1 := if pos < hit then acc ++ String.Pos.Raw.extract s ⟨pos⟩ ⟨hit⟩ else acc
@@ -173,11 +182,11 @@ mutual
     | [] => ("", hs) | c :: cs => let (s1, hs1) := renderNode hs c; let (s2, hs2) := renderChildren hs1 cs; (s1 ++ s2, hs2)
 end
 
-private def renderSafeAttrAcc (acc k v : String) : String :=
+def renderSafeAttrAcc (acc k v : String) : String :=
   let sk := sanitizeKey k
   if !isSafeRenderedKey sk || (isUrlAttrName sk && !isSafeUrl v) then acc else (escapeHtmlAcc (((acc.push ' ') ++ sk) ++ "=\"") v).push '"'
 
-private def renderPureAttrAcc (acc : String) : Attr msg → String
+def renderPureAttrAcc (acc : String) : Attr msg → String
   | .cls c => (escapeHtmlAcc (acc ++ " class=\"") c).push '"'
   | .attr k v | .signalAttr _ k v => renderSafeAttrAcc acc k v
   | .flag k present => let sk := sanitizeKey k; if !present || !isSafeRenderedKey sk then acc else ((((acc.push ' ') ++ sk) ++ "=\"") ++ sk).push '"'
@@ -186,7 +195,7 @@ private def renderPureAttrAcc (acc : String) : Attr msg → String
   | .signalBind name => (escapeHtmlAcc (acc ++ " data-qed-signal=\"") name).push '"'
   | .on .. | .signalOn .. => acc
 
-@[inline] private def appendSmallNat (acc : String) (n : Nat) : String :=
+@[inline] def appendSmallNat (acc : String) (n : Nat) : String :=
   if n < 10 then acc.push (Char.ofNat (48 + n)) else acc ++ toString n
 
 private theorem appendSmallNat_eq (acc : String) (n : Nat) : appendSmallNat acc n = acc ++ toString n := by
@@ -194,7 +203,7 @@ private theorem appendSmallNat_eq (acc : String) (n : Nat) : appendSmallNat acc 
   | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => rw [appendSmallNat, ite_eq_left (by decide), push_eq_append_r]; rfl
   | k + 10 => rw [appendSmallNat, ite_eq_right (by omega)]
 
-@[inline] private def renderOnAttrAcc (acc event : String) (idx : Nat) : String × Bool :=
+@[inline] def renderOnAttrAcc (acc event : String) (idx : Nat) : String × Bool :=
   let ev := sanitizeKey event
   if ev.isEmpty then (acc, false) else ((appendSmallNat (((acc ++ " data-qed-on-") ++ ev) ++ "=\"") idx).push '"', true)
 
@@ -214,13 +223,13 @@ private theorem renderAttrStrAcc_eq (hs : Array msg) (acc : String) (a : Attr ms
     renderAttrStrAcc hs.size acc a = ((renderAttrAcc hs acc a).1, (renderAttrAcc hs acc a).2.size) := by
   cases a <;> simp only [renderAttrStrAcc, renderAttrAcc, renderOnAttrAcc]; all_goals (split <;> simp)
 
-@[inline] private def appendOptCls (acc : String) (c : @& String) : String :=
+@[inline] def appendOptCls (acc : String) (c : @& String) : String :=
   if c == "" then acc else (escapeHtmlAcc (acc ++ " class=\"") c).push '"'
 
-@[inline] private def Attr.cls? : Attr msg → Option String | .cls c => some c | _ => none
-@[inline] private def Attr.isCls : Attr msg → Bool | .cls _ => true | _ => false
+@[inline] def Attr.cls? : Attr msg → Option String | .cls c => some c | _ => none
+@[inline] def Attr.isCls : Attr msg → Bool | .cls _ => true | _ => false
 
-private def renderAllClassesLoop {msg : Type} (acc : String) (opened : Bool) (attrs : @& List (Attr msg)) : String :=
+def renderAllClassesLoop {msg : Type} (acc : String) (opened : Bool) (attrs : @& List (Attr msg)) : String :=
   match attrs with
   | [] => if opened then acc.push '"' else acc
   | a :: rest => match a.cls? with
@@ -228,10 +237,10 @@ private def renderAllClassesLoop {msg : Type} (acc : String) (opened : Bool) (at
           else renderAllClassesLoop (escapeHtmlAcc (if opened then acc.push ' ' else acc ++ " class=\"") c) true rest
       | none => renderAllClassesLoop acc opened rest
 
-private def hasLaterKey {msg : Type} (k : @& String) (attrs : @& List (Attr msg)) : Bool :=
+def hasLaterKey {msg : Type} (k : @& String) (attrs : @& List (Attr msg)) : Bool :=
   match attrs with | [] => false | a :: rest => (a.key? == some k) || hasLaterKey k rest
 
-@[specialize step] private def renderNonClassAttrsWith {msg σ : Type} (step : σ → String → Attr msg → String × σ)
+@[specialize step] def renderNonClassAttrsWith {msg σ : Type} (step : σ → String → Attr msg → String × σ)
     (st : σ) (acc : String) (attrs : @& List (Attr msg)) : String × σ :=
   match attrs with
   | [] => (acc, st)
@@ -241,11 +250,11 @@ private def hasLaterKey {msg : Type} (k : @& String) (attrs : @& List (Attr msg)
         | some k => if hasLaterKey k rest then renderNonClassAttrsWith step st acc rest else let (acc', st') := step st acc a; renderNonClassAttrsWith step st' acc' rest
         | none => let (acc', st') := step st acc a; renderNonClassAttrsWith step st' acc' rest
 
-@[inline] private def appendTwoCls (acc : String) (c1 c2 : @& String) : String :=
+@[inline] def appendTwoCls (acc : String) (c1 c2 : @& String) : String :=
   if c1 == "" then appendOptCls acc c2 else if c2 == "" then (escapeHtmlAcc (acc ++ " class=\"") c1).push '"'
   else (escapeHtmlAcc ((escapeHtmlAcc (acc ++ " class=\"") c1).push ' ') c2).push '"'
 
-@[inline] private def renderElemAttrsWith {msg σ : Type} (step : σ → String → Attr msg → String × σ)
+@[inline] def renderElemAttrsWith {msg σ : Type} (step : σ → String → Attr msg → String × σ)
     (st : σ) (acc0 : String) (attrs : @& List (Attr msg)) : String × σ :=
   match attrs with
   | [] => (acc0, st)
@@ -324,8 +333,15 @@ private theorem renderNonClassAttrsStr_eq {msg : Type} : ∀ (attrs : List (Attr
 private theorem renderElemAttrsAcc_eq (hs : Array msg) (acc : String) (attrs : List (Attr msg)) :
     renderElemAttrsAcc hs acc attrs = (acc ++ (renderAttrs hs (normalizeAttrs attrs)).1, (renderAttrs hs (normalizeAttrs attrs)).2) := by
   have hgen (as : List (Attr msg)) : renderNonClassAttrsWith renderAttrAcc hs (renderAllClassesLoop acc false as) as = (acc ++ (renderAttrs hs (normalizeAttrs as)).1, (renderAttrs hs (normalizeAttrs as)).2) := by
-    rw [renderNonClassAttrsAcc_eq, renderAllClassesLoop_eq as acc false]; unfold normalizeAttrs
-    rw [show (fun a : Attr msg => match a with | .cls c => some c | _ => none) = Attr.cls? from funext Attr.cls?_eq_filterMap, show (fun a : Attr msg => match a with | .cls _ => false | _ => true) = (!·.isCls) from funext Attr.filter_eq_not_isCls]; dsimp only
+    have hnorm : normalizeAttrs as =
+        (let cs := (as.filterMap Attr.cls?).filter (· != ""); (if cs.isEmpty then [] else [Attr.cls (String.intercalate " " cs)]) ++ dedupAttrs (as.filter (!·.isCls))) := by
+      unfold normalizeAttrs; dsimp only
+      have h1 : ∀ f : Attr msg → Option String, (∀ x, f x = x.cls?) → as.filterMap f = as.filterMap Attr.cls? := fun f hf => by
+        induction as with | nil => rfl | cons x _ ih => simp [List.filterMap_cons, hf x, ih]
+      have h2 : ∀ f : Attr msg → Bool, (∀ x, f x = !x.isCls) → as.filter f = as.filter (!·.isCls) := fun f hf => by
+        clear h1; induction as with | nil => rfl | cons x _ ih => simp [List.filter_cons, hf x, ih]
+      rw [h1 _ (fun x => by cases x <;> rfl), h2 _ (fun x => by cases x <;> rfl)]
+    rw [renderNonClassAttrsAcc_eq, renderAllClassesLoop_eq as acc false, hnorm]; dsimp only
     cases ((as.filterMap Attr.cls?).filter (· != "")).isEmpty
     · simp only [Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append, renderAttrs, renderAttr, push_eq_append_r, show String.singleton '"' = "\"" from rfl, toString_string, String.append_assoc]
     · simp only [↓reduceIte, Bool.false_eq_true, List.nil_append]
@@ -360,7 +376,7 @@ private theorem renderElemAttrsWith_str_eq (hs : Array msg) (acc : String) (attr
   | _ :: _ :: _ :: _ => exact renderNonClassAttrsStr_eq _ hs _
 
 /-- Fast tag classifier: `0` = normal, `1` = void, `2` = raw (`style`/`script`), `3` = `textarea`. -/
-@[inline] private def tagRenderKind (tag : @& String) : UInt8 :=
+@[inline] def tagRenderKind (tag : @& String) : UInt8 :=
   match tag.utf8ByteSize with
   | 2 => if tag == "br" || tag == "hr" then 1 else 0
   | 3 => if tag == "img" || tag == "col" || tag == "wbr" then 1 else 0
@@ -382,7 +398,7 @@ private theorem tagRenderKind_eq (tag : String) :
         show isVoidTagFast tag = false by unfold isVoidTagFast; simp only [hne h4, hne h5, hne h6, hne h7, hne h8, hne h9, hne h10, hne h11, hne h12, hne h13, hne h14, hne h15, hne h16, Bool.or_false]; split <;> rfl, hne h1, hne h2, hne h3]; rfl
 
 mutual
-  @[specialize step] private def renderNodeWith {msg σ : Type} (step : σ → String → Attr msg → String × σ) (st : σ) (acc : String) : Html msg → String × σ
+  @[specialize step] def renderNodeWith {msg σ : Type} (step : σ → String → Attr msg → String × σ) (st : σ) (acc : String) : Html msg → String × σ
     | .text s => (escapeHtmlAcc acc s, st)
     | .element tag attrs children =>
         let (acc1, st1) := renderElemAttrsWith step st ((acc.push '<') ++ tag) attrs; let kind := tagRenderKind tag
@@ -395,7 +411,7 @@ mutual
         else
           let (childStr, st2) := renderChildrenWith step st1 "" children
           (((((if childStr.front? == some '\n' then (acc1.push '>').push '\n' else acc1.push '>') ++ childStr) ++ "</") ++ tag).push '>', st2)
-  @[specialize step] private def renderChildrenWith {msg σ : Type} (step : σ → String → Attr msg → String × σ) (st : σ) (acc : String) : List (Html msg) → String × σ
+  @[specialize step] def renderChildrenWith {msg σ : Type} (step : σ → String → Attr msg → String × σ) (st : σ) (acc : String) : List (Html msg) → String × σ
     | [] => (acc, st) | c :: cs => let (acc', st') := renderNodeWith step st acc c; renderChildrenWith step st' acc' cs
 end
 
@@ -499,7 +515,7 @@ theorem renderAttr_valid_on (hs : Array msg) {ev : String} (m : msg) (hv : (Attr
   simp only [Attr.valid, isSafeAttrName, Str.toChars_eq_toList, Bool.and_eq_true] at hv
   simp [renderAttr, sanitizeKey_of_safe hv.1, Bool.eq_false_iff.2 fun h => hne (String.isEmpty_iff.1 h)]
 
-private abbrev NoAngle (c : Char) : Prop := c ≠ '<' ∧ c ≠ '>'
+abbrev NoAngle (c : Char) : Prop := c ≠ '<' ∧ c ≠ '>'
 
 private theorem isKeyChar_no_angle {c : Char} (h : isKeyChar c = true) : NoAngle c := by
   unfold isKeyChar at h; simp only [Bool.or_eq_true, beq_iff_eq] at h
@@ -554,3 +570,5 @@ theorem renderAttrs_no_angle_brackets (hs : Array msg) : ∀ (attrs : List (Attr
   | a :: as => fun c hc => by rw [renderAttrs, String.toList_append, List.mem_append] at hc; exact hc.elim (renderAttr_no_angle_brackets hs a c) (renderAttrs_no_angle_brackets (renderAttr hs a).2 as c)
 
 end Qed
+
+end

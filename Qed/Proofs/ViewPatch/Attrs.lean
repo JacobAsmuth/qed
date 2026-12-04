@@ -1,4 +1,8 @@
-import Qed.Proofs.DomArena
+module
+public import Qed.Proofs.DomArena
+import all Qed.Proofs.DomArena
+
+@[expose] public section
 
 namespace Qed
 
@@ -231,3 +235,5 @@ theorem array_push_step_inv {α : Type} {a : Array α} {i bound : Nat} {x : α} 
 
 end
 end Qed
+
+end

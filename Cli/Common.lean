@@ -99,7 +99,7 @@ def nonEmptyLines (s : String) : List String := (s.splitOn "\n").map String.cliT
 def splitWords (s : String) : List String := ((s.replace "\n" " ").splitOn " ").filter (!·.isEmpty)
 def parsePort (s : String) (default : Nat := 8000) : UInt16 := (s.toNat?.getD default).toUInt16
 def takeIdentChars (s : String) : String := (s.takeWhile fun c => c.isAlphanum || c == '.' || c == '_' || c == '\'').toString
-def tokenizeCodeLine (raw : String) : List String := (((raw.splitOn "--").headD raw).replace "\t" " ").splitOn " " |>.filter (!·.isEmpty)
+def tokenizeCodeLine (raw : String) : List String := ((((raw.splitOn "--").headD raw).cliTrim).replace "\t" " ").splitOn " " |>.filter (!·.isEmpty)
 
 private def importModsFromTokens (toks : List String) : Option (List String) :=
   let dropAll : List String → List String | "all" :: r => r | r => r

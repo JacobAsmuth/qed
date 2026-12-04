@@ -1,8 +1,15 @@
-import Qed.Auth.Core
-import Qed.Server.Core
-import Qed.Server.Net
-import Qed.Server.Http
-import Qed.Server.Prim
+module
+prelude
+public import Qed.Prelude
+public import Qed.Auth.Core
+public import Qed.Server.Core
+public import Qed.Server.Net
+public import Qed.Server.Http
+public import Qed.Server.Prim
+import Init.Data.BitVec.Lemmas
+import Init.Data.UInt.Lemmas
+
+public section
 
 namespace Qed.Auth.Oidc
 open Qed.Auth Qed.Server Qed.Server.Net Qed.Server.Http
@@ -400,3 +407,5 @@ private def filterSessionClaims (claimNames : List String) (c : JwtClaims) : Lis
   else return none
 
 end Qed.Auth.Oidc
+
+end

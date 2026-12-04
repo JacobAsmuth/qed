@@ -1,5 +1,10 @@
-import Qed.Cloud.GcpApi
-import Qed.Server.Native
+module
+prelude
+public import Qed.Prelude
+public import Qed.Cloud.GcpApi
+public import Qed.Server.Native
+
+public section
 
 /-! ## Thin GCP Cloud Run & IAM Executor (`Qed.Cloud.Executor`) -/
 
@@ -350,3 +355,5 @@ def formatDriftFindings (findings : List DriftFinding) : String :=
     | .missingRegionalEgress reg o => s!"  • MISSING EGRESS ORIGIN ({reg}): {o}")
 
 end Qed.Cloud
+
+end

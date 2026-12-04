@@ -1,4 +1,11 @@
-import Js.Backend
+module
+public import Js.Backend
+import all Js.Backend
+import all Js.VerifyEnv
+import all Init.Data.Repr
+import all Init.Data.String.Iterate
+
+public section
 
 namespace Js.Proofs
 
@@ -420,3 +427,5 @@ theorem noTailCont_of_hasJpSelfTail_false (f : Name) (b : FnBody) (c : Ctx) (hse
   ⟨noTailCont_aux f b c true hself, noTailCont_aux f b c false hself⟩
 
 end Js.Proofs
+
+end

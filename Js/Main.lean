@@ -1,6 +1,6 @@
 import Js.Backend
 import Qed.Deploy
-import Qed.Cloud.Elab
+import QedElab.Cloud.Elab
 import Qed.Cloud.GcpApi
 import Qed.Server.Db.Migrate
 open Lean
@@ -123,7 +123,7 @@ private def verifyModuleProvenance (env : Environment) : IO (Array (Option Modul
     if !(← (cand / "Qed.olean").pathExists) then fail s!"module provenance gate: missing canonical `Qed.olean` under `{cand}`"
     pure (some (← IO.FS.realPath cand))
   let mut spByRoot : Std.HashMap Name SearchPath := {}
-  for r in #[`Init, `Std, `Lean, `Lake, `Qed, `Js, `Cli] do
+  for r in #[`Init, `Std, `Lean, `Lake, `Qed, `QedElab, `Js, `Cli] do
     spByRoot := spByRoot.insert r (← filterSpForRoot sp r.toString)
   if mods.size < 256 then verifyProvenanceSlice spByRoot sp sysLibReal fwRoot? mods
   else
@@ -286,8 +286,11 @@ private partial def collectToolchainArtsDir (dir : System.FilePath) (pfx : Name)
       let art := match stubArt? with
         | some s => s
         | none =>
+            let oleanParts := if fileNames.contains (stem ++ ".olean.server") && fileNames.contains (stem ++ ".olean.private") then
+                #[p, p.withExtension "olean.server", p.withExtension "olean.private"]
+              else #[p]
             let hasIr := fileNames.contains (stem ++ ".ir.sig") && fileNames.contains (stem ++ ".ir")
-            ImportArtifacts.ofArrays #[#[p], if hasIr then #[p.withExtension "ir.sig", p.withExtension "ir"] else #[]]
+            ImportArtifacts.ofArrays #[oleanParts, if hasIr then #[p.withExtension "ir.sig", p.withExtension "ir"] else #[]]
       acc := acc.insert modName art
     else if !fn.contains '.' then
       if ← p.isDir then
@@ -295,9 +298,12 @@ private partial def collectToolchainArtsDir (dir : System.FilePath) (pfx : Name)
   return acc
 
 private def exportedOleanArt (olean : System.FilePath) : IO ImportArtifacts := do
+  let srv := olean.withExtension "olean.server"; let priv := olean.withExtension "olean.private"
+  let hasPriv ← if ← srv.pathExists then priv.pathExists else pure false
+  let oleanParts := if hasPriv then #[olean, srv, priv] else #[olean]
   let irSig := olean.withExtension "ir.sig"; let ir := olean.withExtension "ir"
   let hasIr ← if ← irSig.pathExists then ir.pathExists else pure false
-  return ImportArtifacts.ofArrays #[#[olean], if hasIr then #[irSig, ir] else #[]]
+  return ImportArtifacts.ofArrays #[oleanParts, if hasIr then #[irSig, ir] else #[]]
 
 private def importExportedCore (rootImps : Array Import) (arts : NameMap ImportArtifacts) : IO Environment := do
   let (_, st) ← (importModulesCore rootImps (globalLevel := .exported) (arts := arts) (isExported := false)).run
@@ -371,11 +377,12 @@ private def discoverAndImportModules (modNames : Array Name) (arts stubAll : Nam
   let envDisc ← finalizeImport stDisc discImps {} (trustLevel := 1024) (leakEnv := false) (loadExts := false)
   let (mNames, mData) := (envDisc.header.moduleNames, envDisc.header.moduleData)
   let n := min mNames.size mData.size
+  let wantElab := modNames.any (·.getRoot == `QedElab)
   let mut modRoots : Array Name := #[]
   let mut nonModRoots : Array Name := #[]
   for i in [:n] do
     let m := mNames[i]!
-    if !Js.isToolchainModule m then
+    if !Js.isToolchainModule m && (wantElab || m.getRoot != `QedElab) then
       if mData[i]!.isModule then modRoots := modRoots.push m
       else nonModRoots := nonModRoots.push m
   importWithRootWrapper arts modRoots nonModRoots

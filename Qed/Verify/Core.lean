@@ -1085,8 +1085,10 @@ def tryCloseGroundKernelCore (g : MVarId) (check : Bool := true) : MetaM (Option
     let env ← getEnv
     let mut gCur := g
     let mut tgt := tgt0
+    let mut saved? : Option Meta.SavedState := none
     if let some (_, prim) := findKernelBlowupCause env tgt (includeByteOps := true) (minSlowStrBytes := 32) then
       if isSlowKernelArrPrim prim || isSlowKernelByteArrPrim prim then
+        saved? := some (← saveState)
         match ← tryRewriteSlowArrayPrims gCur with
         | none => return some true
         | some g' =>
@@ -1094,9 +1096,13 @@ def tryCloseGroundKernelCore (g : MVarId) (check : Bool := true) : MetaM (Option
             tgt ← gCur.withContext do instantiateMVars (← gCur.getType)
       if (findKernelBlowupCause env tgt (includeByteOps := true) (minSlowStrBytes := 32)).isSome then
         match ← tryCloseGroundCbv gCur with
-        | some ok => return some ok
+        | some true => return some true
+        | some false =>
+            if let some saved := saved? then restoreState saved
+            return some false
         | none => pure ()
     if let some pf ← withLCtx {} {} (buildGroundKernelProof check tgt) then gCur.assign pf; return some true
+    if let some saved := saved? then restoreState saved
   return none
 
 def tryCloseGroundKernel (g : MVarId) (check : Bool := true) : MetaM Bool := do

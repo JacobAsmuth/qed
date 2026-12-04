@@ -397,22 +397,63 @@ fn countStrCharsDemo(s: String) -> Nat:
       n += 1
   return n
 
+private theorem longStr_toLower_ground : (longUtf8HalfA ++ longUtf8HalfB).toLower.isEmpty = false := by qedCloseGround
+private theorem longStr_fromUTF8_ground : (String.fromUTF8? (longUtf8HalfA ++ longUtf8HalfB).toUTF8).isSome = true := by qedCloseGround
+private theorem longStr_rawExtract_ground : (String.Pos.Raw.extract (longUtf8HalfA ++ longUtf8HalfB) ⟨0⟩ ⟨20⟩).isEmpty = false := by qedCloseGround
+private theorem longStr_intercalate_ground : (String.intercalate "," ((List.range 400).map toString)).utf8ByteSize = 1489 := by qedCloseGround
+private theorem longArr_range_fold_ground : ((Array.range 400).foldl (· + ·) 0) = 79800 := by qedCloseGround
+private theorem longArr_filter_map_ground : (((Array.range 400).filter (· % 2 == 0)).map (· + 1)).size = 200 := by qedCloseGround
+private theorem longArr_sumBy_ground : (Array.mk (List.range 400)).sumBy id = 79800 := by qedCloseGround
+private theorem longArr_countWhere_ground : (Array.mk (List.range 400)).countWhere (· % 2 == 0) = 200 := by qedCloseGround
+private theorem longArr_isSortedBy_ground : (Array.mk (List.range 400)).isSortedBy id := by qedCloseGround
+private theorem sanitizeHeader_long_dirty_ground :
+    (Qed.Server.sanitizeHeader (longUtf8HalfA ++ "\r\n" ++ longUtf8HalfB)).utf8ByteSize = (longUtf8HalfA ++ longUtf8HalfB).utf8ByteSize := by qedCloseGround
+private theorem escapeLike_long_ground :
+    (Qed.Server.Db.escapeLikePattern (longUtf8HalfA ++ "%" ++ longUtf8HalfB)).utf8ByteSize = (longUtf8HalfA ++ longUtf8HalfB).utf8ByteSize + 2 := by qedCloseGround
+private theorem scanByteUntil_long_ground :
+    Qed.scanByteUntil (longUtf8HalfA ++ longUtf8HalfB) (· == 0) 0 = (longUtf8HalfA ++ longUtf8HalfB).utf8ByteSize := by qedCloseGround
+set_option linter.qedKernelStringToList false in
+private theorem toChars_ofList_toList_decide :
+    Qed.Str.parseInt? (String.ofList "999999999999".toList) = some 999999999999 ∧
+    (match Qed.Json.parse (String.ofList "1.25e+06".toList) with | .ok (.num n) => some (n.mantissa, n.exponent) | _ => none) = some (125, 4) := by decide
+set_option linter.qedKernelStringToList false in
+private theorem parseStrAux_toList_decide :
+    (match Qed.parseStrAux [] "123456789012\"".toList with | .ok (s, []) => s == "123456789012" | _ => false) = true := by decide
+private theorem fromUtf8_long_ground :
+    Qed.Str.fromUtf8? (longUtf8HalfA ++ longUtf8HalfB).toUTF8 = some (longUtf8HalfA ++ longUtf8HalfB) := by qedCloseGround
+
 expect_err "Tactic `decide` proved that the proposition evaluated to `false`" in
 example : placeholderMaskLike (longUtf8HalfA ++ longUtf8HalfB) = 9999 := by qedCloseServerExample
 
-expect_warn "reaches `String.toList`/`String.length` through `placeholderMaskLike`" in
+expect_err "uses an opaque Lean 4 primitive" in
+example : "123".toNat? = some 123 := by qedCloseGround
+
+expect_err "Use `Qed.Dict` instead" in
+example : ((Std.HashMap.emptyWithCapacity : Std.HashMap String Nat).insert "a" 1)["a"]? = some 1 := by qedCloseGround
+
+expect_warn "reaches `String.toList`" in
 private theorem warnKernelToListThm : placeholderMaskLike "hi" = 0 := by decide
 
-expect_warn "reaches `String.toList`/`String.length` through `placeholderMaskLike`" in
+expect_warn "reaches `String.toList`" in
 example : placeholderMaskLike "hi" = 0 := rfl
 
 expect_warn "evaluates `String.toList` on a string literal" in
 example : "a twenty character string".toList.length = 25 := rfl
 
+expect_warn "evaluates `String.toLower` on a string literal" in
+example : "A TWENTY CHARACTER STRING".toLower.isEmpty = false := by decide +kernel
+
+expect_warn "evaluates `Array.range` on a large collection" in
+example : (Array.range 40).size = 40 := by decide
+
 expect_warn "`dsimproc` relies on definitional kernel reduction" in
 local dsimproc warnBadDsimproc (String.toList _) := fun _ => return .continue
 
 check_decls [strToChars_utf8_ok, strCharLen_utf8_ok, placeholderMask_long_ground, placeholderMask_long_srv,
-  longStr_simp_len, longStr_simp_beq, longStr_simp_bne, countStrCharsDemo_example_longOk]
+  longStr_simp_len, longStr_simp_beq, longStr_simp_bne, countStrCharsDemo_example_longOk,
+  longStr_toLower_ground, longStr_fromUTF8_ground, longStr_rawExtract_ground, longStr_intercalate_ground,
+  longArr_range_fold_ground, longArr_filter_map_ground, longArr_sumBy_ground, longArr_countWhere_ground,
+  longArr_isSortedBy_ground, sanitizeHeader_long_dirty_ground, escapeLike_long_ground, scanByteUntil_long_ground,
+  toChars_ofList_toList_decide, parseStrAux_toList_decide, fromUtf8_long_ground]
 
 end VerificationChecks

@@ -72,8 +72,8 @@ instance : ToProto UInt8 where toProtoVal b := .varint b.toNat
 instance : FromProto UInt8 where fromProtoVal | .varint n => if n < 256 then .ok (UInt8.ofNat n) else .error s!"protobuf: UInt8 out of range ({n})" | _ => .error "protobuf: expected varint for UInt8"
 instance : LawfulProto UInt8 := .ofScalar fun b => by simp [ToProto.toProtoVal, FromProto.fromProtoVal, b.toNat_lt, UInt8.ofNat_toNat]
 instance : ToProto String where toProtoVal s := .bytes s.toUTF8
-instance : FromProto String where fromProtoVal | .bytes b => (String.fromUTF8? b).elim (.error "protobuf: invalid UTF-8 string") .ok | _ => .error "protobuf: expected length-delimited UTF-8 string"
-instance : LawfulProto String := .ofScalar fun ⟨_, h⟩ => by simp [ToProto.toProtoVal, FromProto.fromProtoVal, String.fromUTF8?, String.toUTF8, h, String.fromUTF8]
+instance : FromProto String where fromProtoVal | .bytes b => (Qed.Str.fromUtf8? b).elim (.error "protobuf: invalid UTF-8 string") .ok | _ => .error "protobuf: expected length-delimited UTF-8 string"
+instance : LawfulProto String := .ofScalar fun ⟨_, h⟩ => by simp [ToProto.toProtoVal, FromProto.fromProtoVal, Qed.Str.fromUtf8?_eq, String.fromUTF8?, String.toUTF8, h, String.fromUTF8]
 
 instance : ToProto Float where toProtoVal f := .fixed64 f.toBits
 instance : FromProto Float where fromProtoVal | .fixed64 bits => .ok (Float.ofBits bits) | _ => .error "protobuf: expected fixed64 for Float"

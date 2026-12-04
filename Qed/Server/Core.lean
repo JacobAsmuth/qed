@@ -198,7 +198,9 @@ termination_by s.utf8ByteSize - i
 @[specialize 1] private def filterAsciiCopy (p : UInt8 → Bool) (src : ByteArray) (i : Nat) (out : ByteArray) : ByteArray :=
   if h : i < src.size then let b := src[i]; filterAsciiCopy p src (i + 1) (if p b then out.push b else out) else out
 termination_by src.size - i
-@[inline] private def filterAsciiBytes (p : UInt8 → Bool) (s : String) : String :=
+private def filterAsciiChars (p : UInt8 → Bool) (s : String) : String :=
+  String.ofList ((Qed.Str.toChars s).filter fun c => decide (c.toNat ≥ 128) || p (UInt8.ofNat c.toNat))
+@[inline] private def filterAsciiBytesFast (p : UInt8 → Bool) (s : String) : String :=
   match findUnsafeAsciiByte p s 0 with
   | none => s
   | some _ => let src := s.toByteArray; (String.fromUTF8? (filterAsciiCopy p src 0 (ByteArray.emptyWithCapacity src.size))).getD ""
@@ -207,12 +209,80 @@ termination_by src.size - i
   | none => appendByteSlice dst s.toByteArray
   | some _ => filterAsciiCopy p s.toByteArray 0 dst
 
-def sanitizeHeader (s : String) : String := filterAsciiBytes isSafeHeaderByte s
+private theorem filter_flatMap_utf8 (p : UInt8 → Bool) (hpHi : ∀ b : UInt8, b.toNat ≥ 128 → p b = true) :
+    ∀ cs : List Char, (cs.flatMap String.utf8EncodeChar).filter p =
+      (cs.filter fun c => decide (c.toNat ≥ 128) || p (UInt8.ofNat c.toNat)).flatMap String.utf8EncodeChar
+  | [] => rfl
+  | c :: cs => by
+      simp only [List.flatMap_cons, List.filter_append, List.filter_cons, filter_flatMap_utf8 p hpHi cs]
+      by_cases hc : c.toNat ≤ 127
+      · have hge : ¬ c.toNat ≥ 128 := by omega
+        rw [utf8EncodeChar_le_127 c hc]; simp only [hge, decide_false, Bool.false_or, List.filter_cons, List.filter_nil]
+        cases p (UInt8.ofNat c.toNat) <;> simp [utf8EncodeChar_le_127 c hc]
+      · have hge : c.toNat ≥ 128 := by omega
+        have hall : (String.utf8EncodeChar c).filter p = String.utf8EncodeChar c :=
+          List.filter_eq_self.2 fun b hb => hpHi b (utf8EncodeChar_gt_127 c (by omega) b hb)
+        simp [hge, hall]
+
+private theorem findUnsafeAsciiByte_none (p : UInt8 → Bool) (s : String) (i : Nat) (h : findUnsafeAsciiByte p s i = none) :
+    ∀ k, i ≤ k → (hk : k < s.toByteArray.size) → p s.toByteArray[k] = true := by
+  fun_induction findUnsafeAsciiByte p s i with
+  | case1 i hi hpi ih => intro k hle hk; exact if heq : k = i then heq ▸ hpi else ih h k (by omega) hk
+  | case2 => cases h
+  | case3 i hge => intro k hle hk; exact absurd (Nat.lt_of_le_of_lt hle hk) hge
+
+private theorem filterAsciiCopy_eq (p : UInt8 → Bool) (src : ByteArray) (i : Nat) (out : ByteArray) :
+    (filterAsciiCopy p src i out).data.toList = out.data.toList ++ (src.data.toList.drop i).filter p := by
+  fun_induction filterAsciiCopy p src i out with
+  | case1 i out hi b ih =>
+      rw [List.drop_eq_getElem_cons (show i < src.data.toList.length from hi), List.filter_cons]
+      have hget : src.data.toList[i]'(show i < src.data.toList.length from hi) = b := rfl
+      rw [hget]
+      cases hp : p b
+      · simpa [hp] using ih
+      · simpa [hp, ByteArray.data_push, List.append_assoc] using ih
+  | case2 i out hge => rw [List.drop_eq_nil_of_le (Nat.le_of_not_lt hge)]; simp
+
+private theorem filterAsciiBytesFast_eq_chars (p : UInt8 → Bool) (hpHi : ∀ b : UInt8, b.toNat ≥ 128 → p b = true) (s : String) :
+    filterAsciiBytesFast p s = filterAsciiChars p s := by
+  unfold filterAsciiBytesFast filterAsciiChars; rw [Qed.Str.toChars_eq_toList]
+  cases h : findUnsafeAsciiByte p s 0 with
+  | none =>
+      have hallB : ∀ b ∈ s.toByteArray.data.toList, p b = true := fun b hb =>
+        let ⟨k, hk, heq⟩ := Array.mem_iff_getElem.1 (Array.mem_def.2 hb)
+        heq ▸ findUnsafeAsciiByte_none p s 0 h k (Nat.zero_le _) hk
+      have hallC : ∀ c ∈ s.toList, (decide (c.toNat ≥ 128) || p (UInt8.ofNat c.toNat)) = true := fun c hc => by
+        by_cases hle : c.toNat ≤ 127
+        · have hbMem : UInt8.ofNat c.toNat ∈ s.toByteArray.data.toList := by
+            rw [string_toByteArray_data, List.mem_flatMap]; exact ⟨c, hc, by rw [utf8EncodeChar_le_127 c hle]; exact .head _⟩
+          simp [hallB _ hbMem]
+        · simp [show c.toNat ≥ 128 by omega]
+      rw [List.filter_eq_self.2 hallC, String.ofList_toList]
+  | some _ =>
+      dsimp only
+      let filt := s.toList.filter fun c => decide (c.toNat ≥ 128) || p (UInt8.ofNat c.toNat)
+      have hba : filterAsciiCopy p s.toByteArray 0 (ByteArray.emptyWithCapacity s.toByteArray.size) = (String.ofList filt).toByteArray := by
+        apply ByteArray.ext; apply Array.ext'
+        rw [filterAsciiCopy_eq, ByteArray.emptyWithCapacity, List.drop_zero,
+          string_toByteArray_data, filter_flatMap_utf8 p hpHi, string_toByteArray_data, String.toList_ofList]
+        rfl
+      rw [hba]; unfold String.fromUTF8?; rw [dite_eq_left (String.ofList filt).isValidUTF8]; rfl
+
+private theorem u8_ne_of_ge128 {b : UInt8} (hb : b.toNat ≥ 128) (k : UInt8) (hk : k.toNat < 128 := by decide) : b ≠ k :=
+  fun h => by subst h; omega
+
+def sanitizeHeader (s : String) : String := filterAsciiChars isSafeHeaderByte s
+def sanitizeHeaderFast (s : String) : String := filterAsciiBytesFast isSafeHeaderByte s
+@[csimp] theorem sanitizeHeader_eq_fast : @sanitizeHeader = @sanitizeHeaderFast := by
+  funext s; exact (filterAsciiBytesFast_eq_chars isSafeHeaderByte (fun b hb => by
+    simp only [isSafeHeaderByte, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne]
+    exact ⟨UInt8.le_iff_toNat_le.2 (by change 32 ≤ b.toNat; omega), u8_ne_of_ge128 hb 127⟩) s).symm
+
 def defaultCsp : String := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
 private def reservedEnvNames : List String :=
   ["QED_DEPLOY_ENV", "PORT", "HOST", "PATH", "GOOGLE_APPLICATION_CREDENTIALS", "QED_INSECURE_SKIP_TLS_VERIFY", "QED_CA_CERT_FILE", "QED_GCP_TOKEN_URL", "QED_CSP",
-   "QED_RPC_ALLOWED_ORIGINS", "QED_WS_ALLOWED_ORIGINS", "QED_AUTH_SECRET", "QED_AUTH_SECRET_PREV", "QED_AUTH_REQUIRE_EXP", "QED_HOST", "QED_WORKERS", "QED_BLOCKING_THREADS", "QED_RATE_LIMIT_RPS", "QED_RATE_LIMIT_BURST"]
+   "QED_PUBLIC_ORIGIN", "QED_RPC_ALLOWED_ORIGINS", "QED_WS_ALLOWED_ORIGINS", "QED_AUTH_SECRET", "QED_AUTH_SECRET_PREV", "QED_AUTH_REQUIRE_EXP", "QED_HOST", "QED_WORKERS", "QED_BLOCKING_THREADS", "QED_RATE_LIMIT_RPS", "QED_RATE_LIMIT_BURST"]
 def isValidEnvVarName (s : String) : Bool :=
   let isA (c : Char) := ('A' ≤ c && c ≤ 'Z') || ('a' ≤ c && c ≤ 'z') || c == '_'
   let u := Qed.Str.toUpper s
@@ -225,33 +295,26 @@ private def NoCrlf (s : String) : Prop := ∀ c ∈ s.toList, c ≠ '\r' ∧ c �
 private theorem noCrlf_of_bytePred (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false) (s : String) (hall : ∀ b ∈ s.toByteArray.data.toList, p b = true) : NoCrlf s :=
   let ofB (b : UInt8) (hb : b.toNat < 128) (hpb : p b = false) := Db.noAsciiChar_of_bytes b hb s (List.all_eq_true.2 fun x hx => bne_iff_ne.2 fun heq => by subst heq; have := hall x hx; rw [hpb] at this; cases this)
   fun c hc => ⟨ofB 13 (by decide) hp.1 c hc, ofB 10 (by decide) hp.2.1 c hc, ofB 0 (by decide) hp.2.2 c hc⟩
-private theorem findUnsafeAsciiByte_none (p : UInt8 → Bool) (s : String) (i : Nat) (h : findUnsafeAsciiByte p s i = none) : ∀ k, i ≤ k → (hk : k < s.toByteArray.size) → p s.toByteArray[k] = true := by
-  fun_induction findUnsafeAsciiByte p s i with
-  | case1 i hi hpi ih => intro k hle hk; exact if heq : k = i then heq ▸ hpi else ih h k (by omega) hk
-  | case2 => cases h
-  | case3 i hge => intro k hle hk; exact absurd (Nat.lt_of_le_of_lt hle hk) hge
-private theorem filterAsciiCopy_all (p : UInt8 → Bool) (src : ByteArray) (i : Nat) (out : ByteArray) (hout : ∀ b ∈ out.data.toList, p b = true) : ∀ b ∈ (filterAsciiCopy p src i out).data.toList, p b = true := by
-  fun_induction filterAsciiCopy p src i out with
-  | case1 i out hi _ ih =>
-      apply ih; intro b hb; split at hb
-      · rename_i hpb; rw [ByteArray.data_push, Array.toList_push, List.mem_append] at hb; exact hb.elim (hout b) fun h2 => (List.mem_singleton.1 h2) ▸ hpb
-      · exact hout b hb
-  | case2 => exact hout
-private theorem filterAsciiBytes_no_crlf (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false) (s : String) : NoCrlf (filterAsciiBytes p s) := by
-  unfold filterAsciiBytes; cases h : findUnsafeAsciiByte p s 0 with
-  | none => exact noCrlf_of_bytePred p hp s fun b hb => let ⟨k, hk, heq⟩ := Array.mem_iff_getElem.1 (Array.mem_def.2 hb); heq ▸ findUnsafeAsciiByte_none p s 0 h k (Nat.zero_le _) hk
-  | some _ =>
-      dsimp only; cases hf : String.fromUTF8? (filterAsciiCopy p s.toByteArray 0 (ByteArray.emptyWithCapacity s.toByteArray.size)) with
-      | none => exact fun _ h => nomatch h
-      | some r =>
-          have hba : r.toByteArray = filterAsciiCopy p s.toByteArray 0 (ByteArray.emptyWithCapacity s.toByteArray.size) := by unfold String.fromUTF8? at hf; split at hf <;> cases hf; rfl
-          exact noCrlf_of_bytePred p hp r fun b hb => filterAsciiCopy_all p s.toByteArray 0 _ (fun _ hm => by simp [ByteArray.emptyWithCapacity] at hm; exact absurd hm (Array.not_mem_empty _)) b (hba ▸ hb)
-theorem header_no_crlf (s : String) : ∀ c ∈ (sanitizeHeader s).toList, c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00' := filterAsciiBytes_no_crlf isSafeHeaderByte (by decide) s
+private theorem filterAsciiChars_no_crlf (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false) (s : String) : NoCrlf (filterAsciiChars p s) := by
+  intro c hc; unfold filterAsciiChars at hc; rw [String.toList_ofList, List.mem_filter] at hc
+  refine ⟨?_, ?_, ?_⟩ <;> (intro h; subst h; simp [hp.1, hp.2.1, hp.2.2] at hc)
+theorem header_no_crlf (s : String) : ∀ c ∈ (sanitizeHeader s).toList, c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00' := filterAsciiChars_no_crlf isSafeHeaderByte (by decide) s
 
 inductive SameSite where | lax | strict | none deriving Inhabited, DecidableEq
 def SameSite.render : SameSite → String | .lax => "Lax" | .strict => "Strict" | .none => "None"
-def sanitizeCookieName (s : String) : String := filterAsciiBytes isSafeCookieAtomByte s
-def sanitizeCookieVal  (s : String) : String := filterAsciiBytes isSafeCookieValByte s
+def sanitizeCookieName (s : String) : String := filterAsciiChars isSafeCookieAtomByte s
+def sanitizeCookieNameFast (s : String) : String := filterAsciiBytesFast isSafeCookieAtomByte s
+@[csimp] theorem sanitizeCookieName_eq_fast : @sanitizeCookieName = @sanitizeCookieNameFast := by
+  funext s; exact (filterAsciiBytesFast_eq_chars isSafeCookieAtomByte (fun b hb => by
+    simp only [isSafeCookieAtomByte, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne]
+    exact ⟨⟨⟨⟨⟨UInt8.le_iff_toNat_le.2 (by change 33 ≤ b.toNat; omega), u8_ne_of_ge128 hb 127⟩,
+      u8_ne_of_ge128 hb 59⟩, u8_ne_of_ge128 hb 61⟩, u8_ne_of_ge128 hb 44⟩, u8_ne_of_ge128 hb 34⟩) s).symm
+def sanitizeCookieVal (s : String) : String := filterAsciiChars isSafeCookieValByte s
+def sanitizeCookieValFast (s : String) : String := filterAsciiBytesFast isSafeCookieValByte s
+@[csimp] theorem sanitizeCookieVal_eq_fast : @sanitizeCookieVal = @sanitizeCookieValFast := by
+  funext s; exact (filterAsciiBytesFast_eq_chars isSafeCookieValByte (fun b hb => by
+    simp only [isSafeCookieValByte, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne]
+    exact ⟨⟨UInt8.le_iff_toNat_le.2 (by change 32 ≤ b.toNat; omega), u8_ne_of_ge128 hb 127⟩, u8_ne_of_ge128 hb 59⟩) s).symm
 @[inline] def pushSanitizedCookieName (dst : ByteArray) (s : String) : ByteArray := pushFilteredAscii isSafeCookieAtomByte dst s
 @[inline] def pushSanitizedCookieVal  (dst : ByteArray) (s : String) : ByteArray := pushFilteredAscii isSafeCookieValByte dst s
 
@@ -286,13 +349,13 @@ private theorem noCrlfLit {s : String} (h : s.toByteArray.data.toList.all (fun b
 
 theorem render_no_crlf (c : SetCookie) : ∀ ch ∈ c.render.toList, ch ≠ '\r' ∧ ch ≠ '\n' ∧ ch ≠ '\x00' := by
   rcases c with ⟨name, val, path, ho, ss, sec, age, dom⟩; unfold SetCookie.render; dsimp only
-  have hVal (s : String) : NoCrlf (sanitizeCookieVal s) := filterAsciiBytes_no_crlf isSafeCookieValByte (by decide) s
+  have hVal (s : String) : NoCrlf (sanitizeCookieVal s) := filterAsciiChars_no_crlf isSafeCookieValByte (by decide) s
   have hDom : NoCrlf (dom.elim "" fun d => let sd := sanitizeCookieVal d; if sd.isEmpty then "" else "; Domain=" ++ sd) := by
     cases dom with | none => exact noCrlfEmpty | some d => exact noCrlfIte _ noCrlfEmpty (cat noCrlfLit (hVal d))
   have hAge : NoCrlf (age.elim "" ("; Max-Age=" ++ toString ·)) := by
     cases age with | none => exact noCrlfEmpty | some n =>
       exact cat noCrlfLit fun c hc => let hb := Qed.Server.Db.nat_toString_digits n c hc; ⟨fun h => absurd (h ▸ hb) (by decide), fun h => absurd (h ▸ hb) (by decide), fun h => absurd (h ▸ hb) (by decide)⟩
-  exact cat (cat (cat (filterAsciiBytes_no_crlf isSafeCookieAtomByte (by decide) name) noCrlfLit) (hVal val))
+  exact cat (cat (cat (filterAsciiChars_no_crlf isSafeCookieAtomByte (by decide) name) noCrlfLit) (hVal val))
     (noCrlfIte _ noCrlfLit (cat (cat (cat (cat (cat (cat (cat noCrlfLit (noCrlfIte _ noCrlfLit (hVal path))) hDom) hAge) (noCrlfIte sec noCrlfLit noCrlfEmpty)) (noCrlfIte ho noCrlfLit noCrlfEmpty)) noCrlfLit) (show NoCrlf ss.render by cases ss <;> exact noCrlfLit)))
 end SetCookie
 

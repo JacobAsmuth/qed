@@ -24,7 +24,7 @@ end SublistMem
 
 section GenericSum
 variable {β : Type} [Add β] [Zero β] [Std.Associative (α := β) (· + ·)]
-private def arraySumBy {α : Type} (xs : Array α) (f : α → β) : β := xs.foldl (fun acc x => acc + f x) 0
+private def arraySumBy {α : Type} (xs : Array α) (f : α → β) : β := xs.toList.foldl (fun acc x => acc + f x) 0
 private theorem list_sum_perm [Std.Commutative (α := β) (· + ·)] {a b : List β} (h : a.Perm b) : a.sum = b.sum := by
   induction h with | nil => rfl | cons _ _ ih => simp only [List.sum_cons, ih] | swap _ _ _ => simp only [List.sum_cons]; ac_rfl | trans _ _ ih1 ih2 => exact ih1.trans ih2
 private theorem list_sum_map_set [Std.Commutative (α := β) (· + ·)] {α : Type} (f : α → β) : ∀ (l : List α) (i : Nat) (x : α) (h : i < l.length), ((l.set i x).map f).sum + f l[i] = (l.map f).sum + f x
@@ -43,7 +43,7 @@ private theorem foldl_add_eq_sum {α : Type} (f : α → β) : ∀ (l : List α)
   | [], _ => (Std.LawfulRightIdentity.right_id _).symm
   | _ :: xs, _ => by simp only [List.foldl_cons, List.map_cons, List.sum_cons, foldl_add_eq_sum f xs, Std.Associative.assoc]
 private theorem foldl_sum_eq {α : Type} (xs : Array α) (f : α → β) : arraySumBy xs f = (xs.toList.map f).sum := by
-  rw [arraySumBy, ← Array.foldl_toList, foldl_add_eq_sum]; exact Std.LawfulLeftIdentity.left_id _
+  rw [arraySumBy, foldl_add_eq_sum]; exact Std.LawfulLeftIdentity.left_id _
 private theorem arraySumBy_append {α : Type} (xs ys : Array α) (f : α → β) : arraySumBy (xs ++ ys) f = arraySumBy xs f + arraySumBy ys f := by
   rw [foldl_sum_eq, foldl_sum_eq, foldl_sum_eq, Array.toList_append, List.map_append, list_sum_append]
 private theorem arraySumBy_push {α : Type} (xs : Array α) (f : α → β) (v : α) : arraySumBy (xs.push v) f = arraySumBy xs f + f v := by
@@ -73,7 +73,13 @@ private theorem list_sum_nat_le_length_mul {α : Type} (f : α → Nat) (bound :
   | x :: xs, h => by have := h x (by simp); have := list_sum_nat_le_length_mul f bound (l := xs) fun y hy => h y (by simp [hy]); simp only [List.map_cons, List.sum_cons, List.length_cons, Nat.add_mul, Nat.one_mul]; omega
 
 def _root_.Array.sumBy {α : Type} (xs : Array α) (f : α → Nat) : Nat := arraySumBy xs f
+def _root_.Array.sumByFast {α : Type} (xs : Array α) (f : α → Nat) : Nat := xs.foldl (fun acc x => acc + f x) 0
+@[csimp] theorem _root_.Array.sumBy_eq_fast : @Array.sumBy = @Array.sumByFast := by
+  funext α xs f; exact Array.foldl_toList (fun acc x => acc + f x)
 def _root_.Array.sumByInt {α : Type} (xs : Array α) (f : α → Int) : Int := arraySumBy xs f
+def _root_.Array.sumByIntFast {α : Type} (xs : Array α) (f : α → Int) : Int := xs.foldl (fun acc x => acc + f x) 0
+@[csimp] theorem _root_.Array.sumByInt_eq_fast : @Array.sumByInt = @Array.sumByIntFast := by
+  funext α xs f; exact Array.foldl_toList (fun acc x => acc + f x)
 private theorem sumBy_of_sublist {α : Type} {xs ys : Array α} (f : α → Nat) (hsub : ys.toList.Sublist xs.toList) : ys.sumBy f ≤ xs.sumBy f := by
   rw [Array.sumBy, Array.sumBy, foldl_sum_eq, foldl_sum_eq]; exact list_sum_nat_sublist (hsub.map f)
 
@@ -136,8 +142,23 @@ private theorem uniqueBy_of_perm {xs ys : Array α} {key : α → β} (hp : xs.t
 @[grind ←] theorem _root_.Array.uniqueBy_map_same_key {xs : Array α} {key : α → β} {g : α → α} (hKey : ∀ y ∈ xs, key (g y) = key y) (h : xs.uniqueBy key) : (xs.map g).uniqueBy key := by
   simp only [Array.uniqueBy, Array.toList_map, List.map_map, Function.comp_def]; rwa [List.map_congr_left fun y hy => hKey y (Array.mem_toList_iff.1 hy)]
 
+private def listIsSortedByBool (key : α → Nat) : List α → Bool
+  | [] | [_] => true
+  | a :: b :: rest => decide (key a ≤ key b) && listIsSortedByBool key (b :: rest)
+
+private theorem listIsSortedByBool_iff (key : α → Nat) :
+    ∀ l : List α, listIsSortedByBool key l = true ↔ l.Pairwise (fun a b => key a ≤ key b)
+  | [] => by simp [listIsSortedByBool]
+  | [_] => by simp [listIsSortedByBool]
+  | a :: b :: rest => by
+      simp only [listIsSortedByBool, Bool.and_eq_true, decide_eq_true_eq, listIsSortedByBool_iff key (b :: rest),
+        List.pairwise_cons, List.mem_cons]
+      exact ⟨fun ⟨hab, hb, hrest⟩ => ⟨fun x hx => hx.elim (· ▸ hab) fun hm => Nat.le_trans hab (hb x hm), hb, hrest⟩,
+        fun ⟨ha, hb, hrest⟩ => ⟨ha b (.inl rfl), hb, hrest⟩⟩
+
 def _root_.Array.isSortedBy (xs : Array α) (key : α → Nat) : Prop := xs.toList.Pairwise (fun a b => key a ≤ key b)
-instance (xs : Array α) (key : α → Nat) : Decidable (xs.isSortedBy key) := inferInstanceAs (Decidable (xs.toList.Pairwise (fun a b => key a ≤ key b)))
+instance (xs : Array α) (key : α → Nat) : Decidable (xs.isSortedBy key) :=
+  decidable_of_iff (listIsSortedByBool key xs.toList = true) (listIsSortedByBool_iff key xs.toList)
 @[simp, grind .] theorem _root_.Array.isSortedBy_empty (key : α → Nat) : (#[] : Array α).isSortedBy key := List.Pairwise.nil
 @[simp, grind .] theorem _root_.Array.isSortedBy_singleton (x : α) (key : α → Nat) : #[x].isSortedBy key := List.pairwise_singleton _ _
 @[simp, grind =] theorem _root_.Array.isSortedBy_push_iff (xs : Array α) (x : α) (key : α → Nat) : (xs.push x).isSortedBy key ↔ xs.isSortedBy key ∧ ∀ y ∈ xs, key y ≤ key x := by

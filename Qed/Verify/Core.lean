@@ -458,6 +458,17 @@ private def mkStrPushResPf (fn2 : Expr) (s : String) (c : Char) (sE cE : Expr) (
 private def mkByteArrayMkExpr (s : String) : Expr :=
   mkApp (mkConst ``ByteArray.mk) (mkApp2 (mkConst ``Array.mk [Level.zero]) (mkConst ``UInt8) (toExpr s.toByteArray.data.toList))
 
+private def getLitListAux {α : Type} (getElem? : Expr → Option α) (acc : List α) : Expr → Option (List α)
+  | .app (.const ``List.nil _) _ => some acc.reverse
+  | .app (.app (.app (.const ``List.cons _) _) hd) tl =>
+      match getElem? hd with | some x => getLitListAux getElem? (x :: acc) tl | none => none
+  | _ => none
+
+private def getByteArrayLit? : Expr → Option ByteArray
+  | .app (.const ``ByteArray.mk _) (.app (.app (.const ``Array.mk _) _) listE) =>
+      (getLitListAux Sym.getUInt8Value? [] listE).map fun bs => ByteArray.mk bs.toArray
+  | _ => none
+
 private def simpEvalWith (isVal : Expr → Bool) (arg : Expr) : Simp.SimpM (Expr × Option Expr) := do
   if isVal arg then return (arg, none)
   let r ← Simp.simp arg
@@ -525,6 +536,19 @@ simproc ↓ [simp, seval] qedReduceStringToByteArray (String.toByteArray _) :=
   runSimpUnaryStr ``String.toByteArray ``Qed.Str.str_toByteArray_ofList_mk fun s _ => mkByteArrayMkExpr s
 simproc ↓ [simp, seval] qedReduceStringUtf8ByteSize (String.utf8ByteSize _) :=
   runSimpUnaryStr ``String.utf8ByteSize ``Qed.Str.str_utf8ByteSize_ofList fun s _ => mkNatLit s.utf8ByteSize
+simproc ↓ [simp, seval] qedReduceStringToLower (String.toLower _) :=
+  runSimpUnaryStr ``String.toLower ``Qed.Str.str_toLower_ofList fun s _ => toExpr s.toLower
+simproc ↓ [simp, seval] qedReduceStringToUpper (String.toUpper _) :=
+  runSimpUnaryStr ``String.toUpper ``Qed.Str.str_toUpper_ofList fun s _ => toExpr s.toUpper
+simproc ↓ [simp, seval] qedReduceStringFromUTF8 (String.fromUTF8? _) := fun e => do
+  unless e.isAppOfArity ``String.fromUTF8? 1 do return .continue
+  let (argE, argPf?) ← simpEvalWith (getByteArrayLit? · |>.isSome) e.appArg!
+  let some bs := getByteArrayLit? argE | return .continue
+  let some s := String.fromUTF8? bs | return .continue
+  withBumpRecDepth do
+    let resE := mkApp2 (mkConst ``Option.some [Level.zero]) (mkConst ``String) (toExpr s)
+    let (_, pf) ← mkUnaryStrProof ``String.fromUTF8? ``Qed.Str.str_fromUTF8?_ofList_bytes resE (toExpr s.toList) argPf?
+    return .done { expr := resE, proof? := some pf }
 simproc ↓ [simp, seval] qedReduceStringAppend ((_ : String) ++ _) :=
   runSimpBinStr ``HAppend.hAppend 6 mkStrAppendResPf
 simproc ↓ [simp, seval] qedReduceStringBEq ((_ : String) == _) :=
@@ -553,6 +577,31 @@ cbv_simproc ↓ qedCbvStringToByteArray (String.toByteArray _) :=
   runCbvUnaryStr ``String.toByteArray ``Qed.Str.str_toByteArray_ofList_mk fun s _ => Sym.share (mkByteArrayMkExpr s)
 cbv_simproc ↓ qedCbvStringUtf8ByteSize (String.utf8ByteSize _) :=
   runCbvUnaryStr ``String.utf8ByteSize ``Qed.Str.str_utf8ByteSize_ofList fun s _ => Sym.share (mkNatLit s.utf8ByteSize)
+cbv_simproc ↓ qedCbvStringToLower (String.toLower _) :=
+  runCbvUnaryStr ``String.toLower ``Qed.Str.str_toLower_ofList fun s _ => Sym.share (toExpr s.toLower)
+cbv_simproc ↓ qedCbvStringToUpper (String.toUpper _) :=
+  runCbvUnaryStr ``String.toUpper ``Qed.Str.str_toUpper_ofList fun s _ => Sym.share (toExpr s.toUpper)
+cbv_simproc ↓ qedCbvStringFromUTF8 (String.fromUTF8? _) := fun e => do
+  unless e.isAppOfArity ``String.fromUTF8? 1 do return .rfl
+  let (argE, argPf?) ← cbvEvalWith (getByteArrayLit? · |>.isSome) e.appArg!
+  let some bs := getByteArrayLit? argE | return .rfl
+  let some s := String.fromUTF8? bs | return .rfl
+  withBumpRecDepth do
+    let csE ← Sym.share (toExpr s.toList)
+    let resE ← Sym.share (mkApp2 (mkConst ``Option.some [Level.zero]) (mkConst ``String) (toExpr s))
+    let (_, pf) ← mkUnaryStrProof ``String.fromUTF8? ``Qed.Str.str_fromUTF8?_ofList_bytes resE csE argPf?
+    return .step resE pf
+cbv_simproc ↓ qedCbvStringOfList (String.ofList _) := fun e => do
+  unless e.isAppOfArity ``String.ofList 1 do return .rfl
+  let (argE, argPf?) ← cbvEvalWith (getLitListAux Sym.getCharValue? [] · |>.isSome) e.appArg!
+  let some cs := getLitListAux Sym.getCharValue? [] argE | return .rfl
+  withBumpRecDepth do
+    let resE ← Sym.share (toExpr (String.ofList cs))
+    let base ← Meta.mkEqRefl resE
+    let pf ← match argPf? with
+      | none => pure base
+      | some ap => mkEqTrans (← mkCongrArg (mkConst ``String.ofList) ap) base
+    return .step resE pf
 cbv_simproc ↓ qedCbvStringAppend (@HAppend.hAppend String String String _ _ _) :=
   runCbvBinStr ``HAppend.hAppend 6 mkStrAppendResPf
 cbv_simproc ↓ qedCbvStringBEq (@BEq.beq String _ _ _) :=
@@ -581,12 +630,80 @@ cbv_simproc ↓ qedCbvStringPush (String.push _ _) := fun e => do
 cbv_simproc ↓ qedCbvNatBle (Nat.ble _ _) := runCbvBinNatBool ``Nat.ble Nat.ble
 cbv_simproc ↓ qedCbvNatBeq (Nat.beq _ _) := runCbvBinNatBool ``Nat.beq Nat.beq
 
+/-! `O(n)` structural `List`-backed `cbv` equations for `String`, `Array`, and `ByteArray`
+    combinators that otherwise run `Nat.brecOn`, `O(i)` `List.getElem`, `List.concat`, or
+    `WellFounded.Nat.fix` in the kernel (`+300 MB` to `+4 GB` at 400 elements). -/
+@[cbv_eval] private theorem cbv_str_map (f : Char → Char) (s : String) :
+    String.map f s = String.ofList (s.toList.map f) :=
+  String.toList_injective (by simp only [String.toList_map, String.toList_ofList])
+@[cbv_eval] private theorem cbv_str_intercalate (sep : String) (ss : List String) :
+    sep.intercalate ss = String.ofList (sep.toList.intercalate (ss.map String.toList)) :=
+  Qed.Str.str_intercalate_eq sep ss
+@[cbv_eval] private theorem cbv_str_raw_extract (s : String) (b e : String.Pos.Raw) :
+    String.Pos.Raw.extract s b e = if b.byteIdx ≥ e.byteIdx then "" else String.ofList (String.Pos.Raw.extract.go₁ s.toList 0 b e) := rfl
+@[cbv_eval] private theorem cbv_array_range (n : Nat) :
+    Array.range n = Array.mk (List.range n) := Array.ext' Array.toList_range
+@[cbv_eval] private theorem cbv_array_map {α β : Type u} (f : α → β) (xs : Array α) :
+    xs.map f = Array.mk (xs.toList.map f) := Array.ext' Array.toList_map
+@[cbv_eval] private theorem cbv_array_filter {α : Type u} (p : α → Bool) (xs : Array α) :
+    xs.filter p 0 xs.size = Array.mk (xs.toList.filter p) := Array.ext' Array.toList_filter
+@[cbv_eval] private theorem cbv_array_reverse {α : Type u} (xs : Array α) :
+    xs.reverse = Array.mk xs.toList.reverse := Array.ext' Array.toList_reverse
+@[cbv_eval] private theorem cbv_array_eraseIdx {α : Type u} (xs : Array α) (i : Nat) (h : i < xs.size) :
+    xs.eraseIdx i h = Array.mk (xs.toList.eraseIdx i) := Array.ext' Array.toList_eraseIdx
+@[cbv_eval] private theorem cbv_array_extract {α : Type u} (xs : Array α) (b e : Nat) :
+    xs.extract b e = Array.mk ((xs.toList.drop b).take (e - b)) :=
+  Array.ext' (by simp only [Array.toList_extract, List.take_drop])
+@[cbv_eval] private theorem cbv_array_foldl {α β : Type u} (f : β → α → β) (init : β) (xs : Array α) :
+    xs.foldl f init 0 xs.size = xs.toList.foldl f init := (Array.foldl_toList f).symm
+@[cbv_eval] private theorem cbv_array_any {α : Type u} (p : α → Bool) (xs : Array α) :
+    xs.any p 0 xs.size = xs.toList.any p := Array.any_toList.symm
+@[cbv_eval] private theorem cbv_array_all {α : Type u} (p : α → Bool) (xs : Array α) :
+    xs.all p 0 xs.size = xs.toList.all p := Array.all_toList.symm
+@[cbv_eval] private theorem cbv_array_contains {α : Type u} [BEq α] (xs : Array α) (a : α) :
+    xs.contains a = xs.toList.any (fun x => a == x) := Array.any_toList.symm
+@[cbv_eval] private theorem cbv_byteArray_extract (a : ByteArray) (b e : Nat) :
+    a.extract b e = ByteArray.mk (Array.mk ((a.data.toList.drop b).take (e - b))) := by
+  apply ByteArray.ext; apply Array.ext'
+  simp only [ByteArray.data_extract, Array.toList_extract, List.take_drop]
+
 private def isSlowKernelStrPrim (c : Name) : Bool :=
-  c == ``String.toList || c == ``String.Internal.toArray || c == ``ByteArray.utf8Decode? || c == ``String.length
+  c == ``String.toList || c == ``String.Internal.toArray || c == ``ByteArray.utf8Decode? ||
+  c == ``String.length || c == ``String.toLower || c == ``String.toUpper || c == ``String.map ||
+  c == ``String.Pos.Raw.extract || c == ``String.fromUTF8? || c == ``ByteArray.validateUTF8 ||
+  c == ``String.intercalate
+
+private def isSlowKernelArrPrim (c : Name) : Bool :=
+  c == ``Array.foldl || c == ``Array.foldlM || c == ``Array.map || c == ``Array.filter ||
+  c == ``Array.any || c == ``Array.all || c == ``Array.contains || c == ``Array.reverse ||
+  c == ``Array.range || c == ``Array.eraseIdx
+
+private def isSlowKernelByteArrPrim (c : Name) : Bool :=
+  c == ``ByteArray.extract || c == ``ByteArray.copySlice
 
 private def isByteKernelStrPrim (c : Name) : Bool :=
   c == ``String.toByteArray || c == ``String.decEq || c == ``String.Internal.append ||
   c == ``Qed.Str.toChars || c == ``Qed.Str.charLen
+
+private def opaqueStdlibHints : Array (Name × String) := #[
+  (``String.contains,  "Use `Qed.Str.contains` (or `Qed.Str.toChars`) instead."),
+  (``String.all,       "Use `(Qed.Str.toChars s).all ...` instead."),
+  (``String.any,       "Use `(Qed.Str.toChars s).any ...` instead."),
+  (``String.trimAscii, "Use `Qed.Str.trim` instead."),
+  (``String.replace,   "Use `Qed.Str.replace` instead."),
+  (``String.splitOn,   "Use `Qed.Str.split` or `Qed.Str.splitChar` instead."),
+  (``String.toNat?,    "Use `Qed.Str.parseNat?` instead."),
+  (``String.toInt?,    "Use `Qed.Str.parseInt?` instead."),
+  (``String.foldl,     "Use `(Qed.Str.toChars s).foldl ...` instead."),
+  (``List.mergeSort,   "Use `Qed.qedSortKey` / `Qed.qedSortCmp` instead."),
+  (``Array.mergeSort,  "Use `Qed.qedSortKey` / `Qed.qedSortCmp` instead."),
+  (``Std.HashMap,      "Use `Qed.Dict` instead."),
+  (``Std.HashSet,      "Use `Qed.Dict` or a `List` instead.")
+]
+
+private def listConsLen : Expr → Nat
+  | .app (.app (.app (.const ``List.cons _) _) _) tl => 1 + listConsLen tl
+  | _ => 0
 
 private def maxStrLitBytes (e : Expr) : Nat :=
   let rec go : Expr → Nat → Nat
@@ -600,22 +717,37 @@ private def maxStrLitBytes (e : Expr) : Nat :=
     | _, acc => acc
   go e 0
 
-/-- Bounded BFS over `env` to check if evaluating `e` in the kernel would reach `String.toList` /
-    `String.length` (or quadratic byte ops on strings >= `minLongBytes`). Returns the offending
-    top-level constant (or the primitive itself) when found. -/
-@[noinline] def findKernelSlowStringCause (env : Environment) (e : Expr)
-    (includeByteOps : Bool := false) (minLongBytes : Nat := 256) : Option Name :=
-  let longLit := includeByteOps && maxStrLitBytes e ≥ minLongBytes
-  let isTarget (c : Name) : Bool :=
-    isSlowKernelStrPrim c || (longLit && isByteKernelStrPrim c)
-  let rec bfs (fuel : Nat) (visited : Std.HashSet Name) : List (Name × Name) → Option Name
+private def maxArrLitSize (e : Expr) : Nat :=
+  let rec go : Expr → Nat → Nat
+    | .app (.app (.app (.const ``List.cons _) _) hd) tl, acc =>
+        go hd (max acc (1 + listConsLen tl))
+    | e@(.app f a), acc =>
+        let acc1 :=
+          if e.isAppOfArity ``Array.range 1 || e.isAppOfArity ``List.range 1 then
+            match Sym.getNatValue? a with | some n => max acc n | none => acc
+          else if e.isAppOfArity ``Array.replicate 3 || e.isAppOfArity ``List.replicate 3 then
+            match Sym.getNatValue? f.appArg! with | some n => max acc n | none => acc
+          else acc
+        go a (go f acc1)
+    | .lam _ t b _, acc => go b (go t acc)
+    | .forallE _ t b _, acc => go b (go t acc)
+    | .letE _ t v b _, acc => go b (go v (go t acc))
+    | .mdata _ b, acc => go b acc
+    | .proj _ _ b, acc => go b acc
+    | _, acc => acc
+  go e 0
+
+/-- Bounded BFS over `env` returning the first `(rootConst, targetPrim)` pair reachable from `e`
+    satisfying `isTarget`. -/
+@[noinline] private def findReachableConstPair (env : Environment) (e : Expr) (isTarget : Name → Bool) : Option (Name × Name) :=
+  let rec bfs (fuel : Nat) (visited : Std.HashSet Name) : List (Name × Name) → Option (Name × Name)
     | [] => none
     | (cur, root) :: rest =>
         match fuel with
         | 0 => none
         | fuel' + 1 =>
             if visited.contains cur then bfs fuel' visited rest
-            else if isTarget cur then some root
+            else if isTarget cur then some (root, cur)
             else
               let visited' := visited.insert cur
               match env.find? cur with
@@ -627,6 +759,35 @@ private def maxStrLitBytes (e : Expr) : Nat :=
   let seeds := e.getUsedConstants.foldl (init := ([] : List (Name × Name))) fun acc c => (c, c) :: acc
   bfs 384 {} seeds
 
+/-- Check if evaluating `e` in the kernel would hit a super-quadratic / `O(n²)` `String`, `Array`,
+    or `ByteArray` primitive. Returns the offending `(rootConst, targetPrim)` when found. -/
+@[noinline] def findKernelBlowupCause (env : Environment) (e : Expr)
+    (includeByteOps : Bool := false) (minLongBytes : Nat := 256) (minArrSize : Nat := 32) : Option (Name × Name) :=
+  let strBytes := maxStrLitBytes e
+  let arrSize := maxArrLitSize e
+  let longStr := includeByteOps && strBytes ≥ minLongBytes
+  let largeArr := arrSize ≥ minArrSize
+  let largeByteArr := strBytes ≥ minArrSize || arrSize ≥ minArrSize
+  findReachableConstPair env e fun c =>
+    isSlowKernelStrPrim c || (longStr && isByteKernelStrPrim c) ||
+    (largeArr && isSlowKernelArrPrim c) || (largeByteArr && isSlowKernelByteArrPrim c)
+
+@[noinline] private def formatOpaqueStdlibHint? (env : Environment) (e : Expr) : Option MessageData :=
+  match findReachableConstPair env e (fun c => opaqueStdlibHints.any (·.1 == c)) with
+  | none => none
+  | some (root, prim) =>
+      match opaqueStdlibHints.find? (·.1 == prim) with
+      | none => none
+      | some (_, hint) =>
+          let via := if root == prim then m!"" else m!" (via `{.ofConstName root}`)"
+          some m!"`{.ofConstName prim}`{via} uses an opaque Lean 4 primitive (`WellFounded.opaqueFix` / `System.Platform.getNumBits`) and cannot reduce in compile-time proofs or examples. {hint}"
+
+/-- Cap `cbv` heartbeats so heavy pure bitwise loops (e.g. SHA-256/HMAC) never burn GBs building
+    proof terms before falling back to C++ kernel reduction. -/
+@[noinline] private def isHeavyBitwiseLoop (c : Name) : Bool :=
+  c == `Qed.Crypto.sha256Bytes || c == `Qed.Crypto.hmacSha256Bytes ||
+  c.toString.endsWith ".sha256Pure" || c.toString.endsWith ".hmacSha256Pure"
+
 /-- Try to discharge a ground goal using `cbv` (which applies Qed's `O(n)` propositional string simprocs).
     Returns `some true` if proved, `some false` if refuted (so callers avoid falling back to slow kernel `rfl`),
     or `none` if `cbv` could not decide the goal. -/
@@ -634,28 +795,36 @@ private def maxStrLitBytes (e : Expr) : Nat :=
   let saved ← saveState
   try
     let tgt ← g.withContext do instantiateMVars (← g.getType)
-    match ← g.withContext (trySynthInstance (mkApp (mkConst ``Decidable) tgt)) with
-    | .some decInst =>
-        let decApp := mkApp2 (mkConst ``Decidable.decide) tgt decInst
-        let res ← g.withContext (Lean.Meta.Tactic.Cbv.cbvEntry decApp)
-        match res with
-        | .rfl .. =>
-            if decApp.isConstOf ``Bool.true then
-              g.assign (mkApp3 (mkConst ``of_decide_eq_true) tgt decInst rflBoolTrue); return some true
-        | .step e' pf .. =>
-            if e'.isConstOf ``Bool.true then
-              g.assign (mkApp3 (mkConst ``of_decide_eq_true) tgt decInst pf); return some true
-            if e'.isConstOf ``Bool.false then
-              restoreState saved; return some false
-    | _ => pure ()
-    if (← Lean.Meta.Tactic.Cbv.cbvGoal g).isNone then return some true
-    restoreState saved; return none
+    if (findReachableConstPair (← getEnv) tgt isHeavyBitwiseLoop).isSome then
+      return none
+    let hb ← IO.getNumHeartbeats
+    let cbvBudget : Nat := 60000 * 1000
+    withTheReader Core.Context (fun ctx =>
+      let lim := if ctx.maxHeartbeats == 0 then cbvBudget else min ctx.maxHeartbeats cbvBudget
+      { ctx with toCold := { ctx.toCold with initHeartbeats := hb, maxHeartbeats := lim } }) do
+      match ← g.withContext (trySynthInstance (mkApp (mkConst ``Decidable) tgt)) with
+      | .some decInst =>
+          let decApp := mkApp2 (mkConst ``Decidable.decide) tgt decInst
+          let res ← g.withContext (Lean.Meta.Tactic.Cbv.cbvEntry decApp)
+          match res with
+          | .rfl .. =>
+              if decApp.isConstOf ``Bool.true then
+                g.assign (mkApp3 (mkConst ``of_decide_eq_true) tgt decInst rflBoolTrue); return some true
+          | .step e' pf .. =>
+              if e'.isConstOf ``Bool.true then
+                g.assign (mkApp3 (mkConst ``of_decide_eq_true) tgt decInst pf); return some true
+              if e'.isConstOf ``Bool.false then
+                restoreState saved; return some false
+          restoreState saved; return none
+      | _ =>
+          if (← Lean.Meta.Tactic.Cbv.cbvGoal g).isNone then return some true
+          restoreState saved; return none
   catch _ => restoreState saved; return none
 
 def tryDirectDecide (g : MVarId) : MetaM Bool := do
   let tgt ← g.withContext do instantiateMVars (← g.getType)
   if tgt.hasFVar || tgt.hasMVar then return false
-  if (findKernelSlowStringCause (← getEnv) tgt (includeByteOps := true)).isSome then
+  if (findKernelBlowupCause (← getEnv) tgt (includeByteOps := true)).isSome then
     match ← tryCloseGroundCbv g with
     | some ok => return ok
     | none => pure ()
@@ -747,28 +916,32 @@ elab "qedNonlinearClose" : tactic => do
 @[noinline] private partial def buildGroundKernelProof (check : Bool) (e : Expr) : MetaM (Option Expr) := do
   let isKDefEq (a b : Expr) : MetaM Bool := do return match Kernel.isDefEq (← getEnv) (← getLCtx) a b with | .ok true => true | _ => false
   let e := e.consumeMData
-  match e with
-  | .letE n ty v b nondep =>
-      withLetDecl n ty v (nondep := nondep) fun fv => do
-        let some pf ← buildGroundKernelProof check (b.instantiate1 fv) | return none
-        return some (Expr.letE n ty v (pf.abstract #[fv]) nondep)
+  -- Prefer a single closed `of_decide_eq_true (Eq.refl true)` over peeling `letE` bindings into
+  -- local `fvar`s + `Eq.refl lhs`: Lean's C++ kernel reduces closed `Decidable.decide` in an empty
+  -- `lctx` with full `whnf_core` sharing (avoiding 3-4x RAM / 5x time blowups on large `evalProg`s).
+  match ← trySynthInstance (mkApp (mkConst ``Decidable) e) with
+  | .some decInst =>
+      if !check then return some (mkApp3 (mkConst ``of_decide_eq_true) e decInst rflBoolTrue)
+      if ← isKDefEq (mkApp2 (mkConst ``Decidable.decide) e decInst) (mkConst ``Bool.true) then
+        return some (mkApp3 (mkConst ``of_decide_eq_true) e decInst rflBoolTrue)
+      return none
   | _ =>
-      if e.isConstOf ``True then return some (mkConst ``True.intro)
-      if e.isAppOfArity ``And 2 then
-        let a := e.getAppArgs[0]!; let b := e.getAppArgs[1]!
-        let some pa ← buildGroundKernelProof check a | return none
-        let some pb ← buildGroundKernelProof check b | return none
-        return some (mkApp4 (mkConst ``And.intro) a b pa pb)
-      if let some (ty, lhs, rhs) := e.eq? then
-        if !check then return some (mkApp2 (mkConst ``Eq.refl [← getLevel ty]) ty lhs)
-        if ← isKDefEq lhs rhs then return some (mkApp2 (mkConst ``Eq.refl [← getLevel ty]) ty lhs)
-      match ← trySynthInstance (mkApp (mkConst ``Decidable) e) with
-      | .some decInst =>
-          if !check then return some (mkApp3 (mkConst ``of_decide_eq_true) e decInst rflBoolTrue)
-          if ← isKDefEq (mkApp2 (mkConst ``Decidable.decide) e decInst) (mkConst ``Bool.true) then
-            return some (mkApp3 (mkConst ``of_decide_eq_true) e decInst rflBoolTrue)
+      match e with
+      | .letE n ty v b nondep =>
+          withLetDecl n ty v (nondep := nondep) fun fv => do
+            let some pf ← buildGroundKernelProof check (b.instantiate1 fv) | return none
+            return some (Expr.letE n ty v (pf.abstract #[fv]) nondep)
+      | _ =>
+          if e.isConstOf ``True then return some (mkConst ``True.intro)
+          if e.isAppOfArity ``And 2 then
+            let a := e.getAppArgs[0]!; let b := e.getAppArgs[1]!
+            let some pa ← buildGroundKernelProof check a | return none
+            let some pb ← buildGroundKernelProof check b | return none
+            return some (mkApp4 (mkConst ``And.intro) a b pa pb)
+          if let some (ty, lhs, rhs) := e.eq? then
+            if !check then return some (mkApp2 (mkConst ``Eq.refl [← getLevel ty]) ty rhs)
+            if ← isKDefEq lhs rhs then return some (mkApp2 (mkConst ``Eq.refl [← getLevel ty]) ty rhs)
           return none
-      | _ => return none
 
 /-- Close a ground goal quickly without blowing elaborator `maxRecDepth`.
     Returns `some true` if proved, `some false` if refuted via `cbv`, or `none` if undecided. -/
@@ -776,7 +949,7 @@ def tryCloseGroundKernelCore (g : MVarId) (check : Bool := true) : MetaM (Option
   if ← tryCloseTrivial g (reducibleOnly := true) then return some true
   let tgt ← g.withContext do instantiateMVars (← g.getType)
   if !tgt.hasFVar && !tgt.hasMVar && !tgt.hasLevelMVar then
-    if (findKernelSlowStringCause (← getEnv) tgt (includeByteOps := true)).isSome then
+    if (findKernelBlowupCause (← getEnv) tgt (includeByteOps := true)).isSome then
       match ← tryCloseGroundCbv g with
       | some ok => return some ok
       | none => pure ()
@@ -786,32 +959,49 @@ def tryCloseGroundKernelCore (g : MVarId) (check : Bool := true) : MetaM (Option
 def tryCloseGroundKernel (g : MVarId) (check : Bool := true) : MetaM Bool := do
   return (← tryCloseGroundKernelCore g check) == some true
 
+private def throwGroundFailWithHint (fallback : String) (g : MVarId) : TacticM Unit := do
+  let tgt ← g.withContext do instantiateMVars (← g.getType)
+  if let some hint := formatOpaqueStdlibHint? (← getEnv) tgt then
+    throwError hint
+  throwError fallback
+
 elab "qedCloseGround" : tactic => do
-  match ← tryCloseGroundKernelCore (← getMainGoal) (check := true) with
+  let g ← getMainGoal
+  match ← tryCloseGroundKernelCore g (check := true) with
   | some true  => replaceMainGoal []
   | some false => throwError "ground proposition evaluated to `false`"
-  | none       => throwError "qedCloseGround failed"
+  | none       => throwGroundFailWithHint "qedCloseGround failed" g
 elab "qedCloseGroundKernel" : tactic => do
-  match ← tryCloseGroundKernelCore (← getMainGoal) (check := false) with
+  let g ← getMainGoal
+  match ← tryCloseGroundKernelCore g (check := false) with
   | some true  => replaceMainGoal []
   | some false => throwError "ground proposition evaluated to `false`"
-  | none       => throwError "qedCloseGroundKernel failed"
+  | none       => throwGroundFailWithHint "qedCloseGroundKernel failed" g
 private def serverExampleFalseMsg : String := "Tactic `decide` proved that the proposition evaluated to `false`"
 elab "qedCloseServerExample" : tactic => do
-  match ← tryCloseGroundKernelCore (← getMainGoal) (check := false) with
+  let g ← getMainGoal
+  match ← tryCloseGroundKernelCore g (check := false) with
   | some true  => replaceMainGoal []
   | some false => throwError serverExampleFalseMsg
-  | none       => evalTactic (← `(tactic| decide +kernel))
+  | none       =>
+      try evalTactic (← `(tactic| decide +kernel))
+      catch ex =>
+        let tgt ← g.withContext do instantiateMVars (← g.getType)
+        if let some hint := formatOpaqueStdlibHint? (← getEnv) tgt then throwError hint
+        throw ex
 elab "qedDiagnoseServerExample" : tactic => do
   let g ← getMainGoal
   let tgt ← g.withContext do instantiateMVars (← g.getType)
   if !tgt.hasFVar && !tgt.hasMVar && !tgt.hasLevelMVar &&
-     (findKernelSlowStringCause (← getEnv) tgt (includeByteOps := true)).isSome then
+     (findKernelBlowupCause (← getEnv) tgt (includeByteOps := true)).isSome then
     match ← tryCloseGroundCbv g with
     | some true  => replaceMainGoal []; return
     | some false => throwError serverExampleFalseMsg
     | none       => pure ()
-  evalTactic (← `(tactic| decide +kernel))
+  try evalTactic (← `(tactic| decide +kernel))
+  catch ex =>
+    if let some hint := formatOpaqueStdlibHint? (← getEnv) tgt then throwError hint
+    throw ex
 
 def tryCloseBasic (g : MVarId) (skipTarget : Expr → Bool := fun _ => false) (reducibleOnly : Bool := false) : MetaM Bool := do
   if ← tryCloseTrivial g skipTarget reducibleOnly then return true
@@ -1374,21 +1564,34 @@ register_option linter.qedKernelStringToList : Bool := {
   descr := "warn when `rfl`/`decide` kernel reduction or a `dsimproc` reaches `String.toList` / `String.length`, which triggers `ByteArray.utf8Decode?.go` in the Lean kernel"
 }
 
-private def stripProofWrappers : Nat → Expr → Expr
-  | 0, e => e
-  | fuel + 1, .mdata _ b => stripProofWrappers fuel b
-  | fuel + 1, .letE _ _ _ b _ => stripProofWrappers fuel b
-  | fuel + 1, e => if e.isAppOfArity ``id 2 then stripProofWrappers fuel e.appArg! else e
+private def isAuxProofName : Name → Bool
+  | .str _ s => s.startsWith "_proof_"
+  | _ => false
 
-private def isKernelReductionProof : Nat → Expr → Bool
+private def stripProofWrappers (env : Environment) : Nat → Expr → Expr
+  | 0, e => e
+  | fuel + 1, .mdata _ b => stripProofWrappers env fuel b
+  | fuel + 1, .letE _ _ _ b _ => stripProofWrappers env fuel b
+  | fuel + 1, e =>
+      if e.isAppOfArity ``id 2 then stripProofWrappers env fuel e.appArg!
+      else match e.getAppFn with
+        | .const c _ =>
+            if isAuxProofName c then
+              match env.find? c with
+              | some (.thmInfo ti) => stripProofWrappers env fuel ti.value
+              | _ => e
+            else e
+        | _ => e
+
+private def isKernelReductionProof (env : Environment) : Nat → Expr → Bool
   | 0, _ => false
   | fuel + 1, e =>
-      match stripProofWrappers 32 e with
-      | .lam _ _ b _ => isKernelReductionProof fuel b
+      match stripProofWrappers env 32 e with
+      | .lam _ _ b _ => isKernelReductionProof env fuel b
       | e' =>
           if e'.isAppOf ``Eq.refl || e'.isAppOf ``rfl then true
           else if e'.isAppOfArity ``of_decide_eq_true 3 || e'.isAppOfArity ``of_decide_eq_false 3 then
-            isKernelReductionProof fuel e'.getAppArgs[2]!
+            isKernelReductionProof env fuel e'.getAppArgs[2]!
           else false
 
 private def isDsimprocKind (k : Name) : Bool :=
@@ -1404,7 +1607,10 @@ private def stxMentionsSlowStrIdent (stx : Syntax) : Bool :=
   match stx with
   | .ident _ _ val _ =>
       let s := val.eraseMacroScopes.toString
-      s == "String.toList" || s == "String.Internal.toArray" || s == "ByteArray.utf8Decode?" || s == "String.length"
+      s == "String.toList" || s == "String.Internal.toArray" || s == "ByteArray.utf8Decode?" ||
+      s == "String.length" || s == "String.toLower" || s == "String.toUpper" ||
+      s == "String.Pos.Raw.extract" || s == "String.fromUTF8?" || s == "ByteArray.validateUTF8" ||
+      s == "String.intercalate"
   | .node _ _ args => args.any stxMentionsSlowStrIdent
   | _ => false
 
@@ -1422,26 +1628,34 @@ private def infoTreeHasGuardMsgs : Nat → Elab.InfoTree → Bool
   | 0, _, _ => pure ()
   | fuel + 1, ty, pf => do
       if ty.consumeMData.isForall then return
-      let pf' := stripProofWrappers 32 pf
+      let pf' := stripProofWrappers env 32 pf
       if pf'.isAppOfArity ``And.intro 4 then
         let args := pf'.getAppArgs
         checkKernelStringToListPair env ref fuel args[0]! args[2]!
         checkKernelStringToListPair env ref fuel args[1]! args[3]!
         return
-      if !isKernelReductionProof 32 pf' then return
-      let some cause := findKernelSlowStringCause env ty (includeByteOps := false) | return
-      let blowup := "which runs `ByteArray.utf8Decode?.go` in the Lean kernel and blows up super-quadratically on long strings (~136 MB at 200 chars, ~1.6 GB at 400 chars)"
-      if isSlowKernelStrPrim cause then
-        if maxStrLitBytes ty < 16 then return
+      if !isKernelReductionProof env 32 pf' then return
+      let some (cause, prim) := findKernelBlowupCause env ty (includeByteOps := false) | return
+      if isSlowKernelArrPrim prim || isSlowKernelByteArrPrim prim then
+        let via := if cause == prim then m!"`{.ofConstName prim}`" else m!"`{.ofConstName prim}` through `{.ofConstName cause}`"
         Lean.Linter.logLintIf linter.qedKernelStringToList ref
-          m!"kernel reduction (`rfl`/`decide`) evaluates `{.ofConstName cause}` on a string literal, {blowup}. Use `Qed.Str.toChars` / `Qed.Str.charLen` / `s.toByteArray`, or prove with `by cbv`, `by simp`, or `by qedCloseGround`."
+          m!"kernel reduction (`rfl`/`decide`) evaluates {via} on a large collection (`>= 32` items), which runs `O(n²)` `Nat.brecOn`/`List.getElem`/`List.concat` in the Lean kernel (+300 MB to +3.6 GB at 400-1000 elements). Prove with `by cbv` or `by qedCloseGround`, or operate on `.toList`."
       else
-        Lean.Linter.logLintIf linter.qedKernelStringToList ref
-          m!"kernel reduction (`rfl`/`decide`) reaches `String.toList`/`String.length` through `{.ofConstName cause}`, {blowup}. Replace `s.toList`/`s.length` in `{.ofConstName cause}` with `Qed.Str.toChars`/`Qed.Str.charLen` (or `s.toByteArray`), or prove with `by cbv`, `by simp`, or `by qedCloseGround`."
+        if (prim == ``String.fromUTF8? || prim == ``ByteArray.validateUTF8 || prim == ``String.intercalate) &&
+            max (maxStrLitBytes ty) (maxArrLitSize ty) < 32 then
+          return
+        let blowup := "which runs `ByteArray.utf8Decode?.go` / `WellFounded.Nat.fix` / quadratic UTF-8 reduction in the Lean kernel and blows up super-quadratically on long strings (~136 MB at 200 chars, ~1-4 GB at 400 chars)"
+        if isSlowKernelStrPrim cause then
+          if maxStrLitBytes ty < 16 && prim != ``String.intercalate then return
+          Lean.Linter.logLintIf linter.qedKernelStringToList ref
+            m!"kernel reduction (`rfl`/`decide`) evaluates `{.ofConstName cause}` on a string literal, {blowup}. Use `Qed.Str.toChars` / `Qed.Str.charLen` / `s.toByteArray`, or prove with `by cbv`, `by simp`, or `by qedCloseGround`."
+        else
+          Lean.Linter.logLintIf linter.qedKernelStringToList ref
+            m!"kernel reduction (`rfl`/`decide`) reaches `{.ofConstName prim}` (`String.toList`/`String.length`/UTF-8) through `{.ofConstName cause}`, {blowup}. Replace it in `{.ofConstName cause}` with `Qed.Str.*` (or `s.toByteArray`), or prove with `by cbv`, `by simp`, or `by qedCloseGround`."
 
 @[noinline] private def findExampleProofPair? (proofRange valRange : Option Syntax.Range) (t : Elab.InfoTree) :
-    Elab.Command.CommandElabM (Option (Expr × Expr)) := do
-  let rec go : Nat → Option Elab.ContextInfo → Elab.InfoTree → Elab.Command.CommandElabM (Option (Expr × Expr))
+    Elab.Command.CommandElabM (Option (Environment × Expr × Expr)) := do
+  let rec go : Nat → Option Elab.ContextInfo → Elab.InfoTree → Elab.Command.CommandElabM (Option (Environment × Expr × Expr))
     | 0, _, _ => pure none
     | fuel + 1, ctx?, .context ci child => go fuel (ci.mergeIntoOuter? ctx?) child
     | fuel + 1, ctx?, .node info children => do
@@ -1450,7 +1664,7 @@ private def infoTreeHasGuardMsgs : Nat → Elab.InfoTree → Bool
             if !ti.isBinder && (ti.stx.getRange? == proofRange || ti.stx.getRange? == valRange) then
               if let some expTy := ti.expectedType? then
                 let pair ← ci.runMetaM ti.lctx do
-                  return (← instantiateMVars expTy, ← instantiateMVars ti.expr)
+                  return (ci.env, ← instantiateMVars expTy, ← instantiateMVars ti.expr)
                 return some pair
         | .ofTacticInfo ti, some ci =>
             if ti.stx.getRange? == proofRange || ti.stx.getRange? == valRange then
@@ -1458,10 +1672,10 @@ private def infoTreeHasGuardMsgs : Nat → Elab.InfoTree → Bool
                 let pair ← ci.runMetaM {} do
                   let ty ← g.withContext do instantiateMVars (← g.getType)
                   let pf ← instantiateMVars (.mvar g)
-                  return (ty, pf)
+                  return (ci.env, ty, pf)
                 return some pair
         | _, _ => pure ()
-        let rec goChildren : List Elab.InfoTree → Elab.Command.CommandElabM (Option (Expr × Expr))
+        let rec goChildren : List Elab.InfoTree → Elab.Command.CommandElabM (Option (Environment × Expr × Expr))
           | [] => pure none
           | ch :: rest => do
               match ← go fuel ctx? ch with
@@ -1501,8 +1715,8 @@ private def isExampleDeclStx (stx : Syntax) : Bool :=
         | [] => pure ()
         | t :: rest => do
             match ← findExampleProofPair? proofStx.getRange? valStx.getRange? t with
-            | some (ty, pf) =>
-                if !ty.hasFVar && !ty.hasMVar then checkKernelStringToListPair env stx 64 ty pf
+            | some (exEnv, ty, pf) =>
+                if !ty.hasFVar && !ty.hasMVar then checkKernelStringToListPair exEnv stx 64 ty pf
             | none => goTrees rest
       goTrees trees.toList
 

@@ -23,8 +23,32 @@ def prepareAuthSecrets (secrets : List String) : IO PreparedAuthSecrets := do
 structure ResolvedOidcConfig where
   (name issuer audience clientId : String) (clientSecret? : Option String := none) (sessionSecrets : List String := []) (preparedSecrets : PreparedAuthSecrets := {})
   (sessionTtlSec : Nat := 86400) (loginPath : String := "/_qed/auth/login") (callbackPath : String := "/_qed/auth/callback")
-  (logoutPath : String := "/_qed/auth/logout") (mePath : String := "/_qed/auth/me") (claimNames : List String := []) (devMode : Bool := false)
+  (logoutPath : String := "/_qed/auth/logout") (mePath : String := "/_qed/auth/me") (claimNames : List String := [])
+  (publicOrigin? : Option String := none) (devMode : Bool := false)
 deriving Inhabited
+
+def normalizePublicOrigin? (raw : String) : Option String :=
+  let isWs (c : Char) := c == ' ' || c == '\t' || c == '\r' || c == '\n'
+  let cs := (((raw.toList.dropWhile isWs).reverse.dropWhile fun c => isWs c || c == '/').reverse)
+  let rest? :=
+    if cs.take 8 == "https://".toList then some (cs.drop 8)
+    else if cs.take 7 == "http://".toList then some (cs.drop 7)
+    else none
+  match rest? with
+  | none => none
+  | some auth =>
+      if auth.isEmpty || auth.length > 255 then none
+      else if auth.any fun c => c.toNat ≤ 0x20 || c.toNat == 0x7F || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' then none
+      else some (String.ofList cs)
+
+theorem normalizePublicOrigin_smoke :
+    normalizePublicOrigin? " https://app.example.com/ " = some "https://app.example.com" ∧
+    normalizePublicOrigin? "http://127.0.0.1:8085" = some "http://127.0.0.1:8085" ∧
+    normalizePublicOrigin? "https://app.example.com/path" = none ∧
+    normalizePublicOrigin? "https://evil@app.example.com" = none ∧
+    normalizePublicOrigin? "javascript:alert(1)" = none ∧
+    normalizePublicOrigin? "" = none := by decide
+
 def ResolvedOidcConfig.googleOneTapEnabled (cfg : ResolvedOidcConfig) : Bool := cfg.issuer == "https://accounts.google.com" && !cfg.clientId.isEmpty
 private def ResolvedOidcConfig.ssrfGuard (cfg : ResolvedOidcConfig) : Bool := !(cfg.devMode && ["http://127.0.0.1", "http://localhost"].any fun p => cfg.issuer == p || cfg.issuer.startsWith (p ++ ":"))
 structure OidcRuntime where (cfg : ResolvedOidcConfig) (cache : Prim.StateBox OidcCacheState)
@@ -39,11 +63,12 @@ def initOidcRuntime (spec : OidcAuthSpec) (baseSecrets : List String) (devMode :
   let audience := (← resolveEnvWithDefault spec.audienceEnv spec.audienceDefault?).getD spec.name
   let clientId := ((← spec.clientIdEnv?.bindM (resolveEnvWithDefault · spec.clientIdDefault?)).orElse fun _ => spec.clientIdDefault?).getD audience
   let clientSecret? ← spec.clientSecretEnv?.bindM (resolveEnvWithDefault · none)
+  let publicOrigin? := (← loadNonEmptyEnv "QED_PUBLIC_ORIGIN").bind normalizePublicOrigin?
   let sessionSecrets ← if !baseSecrets.isEmpty then pure baseSecrets else if devMode then pure [← Prim.randomHex 32] else pure []
   return some {
     cfg := { name := spec.name, issuer, audience, clientId, clientSecret?, sessionSecrets, preparedSecrets := ← prepareAuthSecrets sessionSecrets,
              sessionTtlSec := if spec.sessionTtlSec == 0 then 86400 else spec.sessionTtlSec, loginPath := spec.loginPath, callbackPath := spec.callbackPath,
-             logoutPath := spec.logoutPath, mePath := spec.mePath, claimNames := spec.claims.map (·.name), devMode },
+             logoutPath := spec.logoutPath, mePath := spec.mePath, claimNames := spec.claims.map (·.name), publicOrigin?, devMode },
     cache := ← Prim.mkStateBox ({} : OidcCacheState) }
 
 def verifyJwkSignature (key : JwkKey) (signingInput : String) (sig : ByteArray) : IO Bool :=
@@ -280,7 +305,7 @@ theorem parseEnvelopeBounds_rejects_expired (tag rest : String) (expSec nowSec :
   have hd2 : scanByteUntil raw (· == 46) (tag.utf8ByteSize + 1) = tag.utf8ByteSize + 1 + expS.utf8ByteSize := by
     rw [scanByteUntil_skip raw (· == 46) (tag.utf8ByteSize + 1) expS.utf8ByteSize (by omega)
       (fun j hj => by rw [hgetExp j (hexpLen.symm ▸ hj)]; have := hd _ (List.getElem_mem (hexpLen.symm ▸ hj)); exact beq_eq_false_iff_ne.2 fun h => by have := congrArg UInt8.toNat h; rw [u8_ofNat_toNat_le_127 (by omega)] at this; change _ = 46 at this; omega)]
-    unfold scanByteUntil; rw [dite_eq_left hexpBound]; exact ite_eq_left (beq_iff_eq.2 hdotAfter)
+    rw [scanByteUntil_unfold, dite_eq_left hexpBound]; exact ite_eq_left (beq_iff_eq.2 hdotAfter)
   have hchk := checkNotExpiredRange_of_digits raw (tag.utf8ByteSize + 1) (tag.utf8ByteSize + 1 + expS.utf8ByteSize) expSec nowSec hexp (by omega) (by rw [hexpS]; omega) (by simpa only [hexpS] using hgetExp)
   split; · rw [hd2, hchk]; simp only [Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
   rfl
@@ -329,8 +354,12 @@ private def filterSessionClaims (claimNames : List String) (c : JwtClaims) : Lis
     runRoute do
       let (signKey, disc) := (← requireSignKey, ← liftErr 502 (fetchDiscovery httpExec rt false))
       let (returnTo, state, nonce, codeVerifier) := (sanitizeReturnTo ((parseQueryParams queryStr).lookup "returnTo"), ← Prim.randomHex 24, ← Prim.randomHex 24, ← Prim.randomHex 32)
-      let host := (req.host?.map trimWs).getD "127.0.0.1:8000"
-      let redirectUri := s!"{if cfg.devMode || host.startsWith "127.0.0.1" || host.startsWith "localhost" then "http" else "https"}://{host}{cfg.callbackPath}"
+      let origin := match cfg.publicOrigin? with
+        | some o => o
+        | none =>
+            let host := (req.host?.map trimWs).getD "127.0.0.1:8000"
+            s!"{if cfg.devMode || host.startsWith "127.0.0.1" || host.startsWith "localhost" then "http" else "https"}://{host}"
+      let redirectUri := s!"{origin}{cfg.callbackPath}"
       let txJson := Json.render (.obj [("state", .str state), ("nonce", .str nonce), ("verifier", .str codeVerifier), ("returnTo", .str returnTo), ("redirectUri", .str redirectUri)])
       let authQuery := encodeFormBody [("response_type", "code"), ("client_id", cfg.clientId), ("redirect_uri", redirectUri), ("scope", "openid email profile"),
         ("state", state), ("nonce", nonce), ("code_challenge", base64UrlEncode (← Prim.sha256 codeVerifier.toUTF8)), ("code_challenge_method", "S256")]

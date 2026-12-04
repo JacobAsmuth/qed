@@ -396,7 +396,7 @@ private theorem decodeUrl_of_strip (s : String) (len : Nat) (hlen : len ≤ s.ut
 def encodeString (s : String) : String := encode s.toUTF8
 def decode? (s : String) : Option ByteArray := (decode s).toOption
 def decodeUrl? (s : String) : Option ByteArray := (decodeUrl s).toOption
-def decodeString (s : String) : Except String String := (decode s).bind fun bs => (String.fromUTF8? bs).elim (.error "base64: invalid UTF-8") .ok
+def decodeString (s : String) : Except String String := (decode s).bind fun bs => (Qed.Str.fromUtf8? bs).elim (.error "base64: invalid UTF-8") .ok
 def decodeString? (s : String) : Option String := (decodeString s).toOption
 
 end Qed.Base64

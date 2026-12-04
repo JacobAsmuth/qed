@@ -99,14 +99,14 @@ private theorem parseNum_render (n : JsonNumber) (rest : List Char) (hr : numDel
 private theorem parseStrAux_escape (c : Char) (acc : List Char) (rest : List Char) : parseStrAux acc (escapeCharL c ++ rest) = parseStrAux (c :: acc) rest := by
   dsimp only [escapeCharL]; split <;> try rfl
   rename_i _ h1 h2 _ _ _; by_cases hlt : c.toNat < 0x20
-  · simp only [ite_eq_left hlt, hexEscapeL, List.cons_append, List.nil_append]; rw [parseStrAux.eq_def]
-    simp only [show ('\\' == '"') = false from rfl, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, hex4, hexVal, unhexNat?_hexDigitLower (Nat.mod_lt _ (by decide)), bind, Option.bind, pure, Option.elim]
+  · simp only [ite_eq_left hlt, hexEscapeL, List.cons_append, List.nil_append]; rw [parseStrAux_u4]
+    simp only [hex4, hexVal, unhexNat?_hexDigitLower (Nat.mod_lt _ (by decide)), bind, Option.bind, pure, Option.elim]
     rw [show ((c.toNat / 4096 % 16 * 16 + c.toNat / 256 % 16) * 16 + c.toNat / 16 % 16) * 16 + c.toNat % 16 = c.toNat by omega, Char.ofNat_toNat]
-  · simp only [ite_eq_right hlt, List.cons_append, List.nil_append]; rw [parseStrAux.eq_def]; simp only [beq_eq_false_iff_ne.2 h1, beq_eq_false_iff_ne.2 h2, Bool.false_eq_true, ↓reduceIte]
+  · simp only [ite_eq_right hlt, List.cons_append, List.nil_append]; exact parseStrAux_plain_char acc c rest h1 h2
 
 private theorem parseStrAux_flatMap : ∀ (cs acc rest : List Char),
     parseStrAux acc (cs.flatMap escapeCharL ++ '"' :: rest) = .ok (String.ofList (acc.reverse ++ cs), rest)
-  | [], _, _ => by rw [List.flatMap_nil, List.nil_append, parseStrAux.eq_def]; simp only [beq_self_eq_true, ↓reduceIte, List.append_nil]
+  | [], _, _ => by rw [List.flatMap_nil, List.nil_append, parseStrAux_quote, List.append_nil]
   | c :: cs, _, _ => by rw [List.flatMap_cons, List.append_assoc, parseStrAux_escape, parseStrAux_flatMap cs, List.reverse_cons, List.append_assoc, List.singleton_append]
 
 private theorem parseStr_render (s : String) (rest : List Char) : parseStr (s.toList.flatMap escapeCharL ++ '"' :: rest) = .ok (s, rest) := by

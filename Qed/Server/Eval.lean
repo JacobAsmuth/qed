@@ -484,7 +484,7 @@ def seedMemFile {σ : Type} (s : EvalState σ) (path content : String) : EvalSta
 def seedDbRows {σ Row : Type} (s : EvalState σ) (tbl : String) (sch : TableSchema) (enc : Row → List (SqlIdent × SqlVal)) (rows : List Row) : EvalState σ :=
   { s with db := s.db.seedEncoded tbl (sch.columns.map (·.name.raw)) (rows.map enc) }
 def httpStatus : Except ApiError (Option HttpResponse) → Nat | .ok (some r) => r.status | .ok none => 404 | .error e => e.code
-def httpBody : Except ApiError (Option HttpResponse) → String | .ok (some r) => (String.fromUTF8? r.body).getD "" | .ok none => "" | .error e => e.message
+def httpBody : Except ApiError (Option HttpResponse) → String | .ok (some r) => (Qed.Str.fromUtf8? r.body).getD "" | .ok none => "" | .error e => e.message
 def isOk {ε α : Type} : Except ε α → Bool | .ok _ => true | .error _ => false
 def isOkEq {ε α : Type} [DecidableEq α] (v : α) : Except ε α → Bool | .ok x => decide (x = v) | .error _ => false
 def isHttpOk {ε α : Type} : Except ε (Option α) → Bool | .ok (some _) => true | _ => false

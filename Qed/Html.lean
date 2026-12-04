@@ -1,24 +1,21 @@
 namespace Qed.Str
 
-private def decodeUtf8Bytes : List UInt8 → List Char
+/-- Single-step structural UTF-8 byte decoder (avoids multi-step `List.brecOn` nested `List.below`
+    motives, which blow up exponentially in `Lean.Meta.whnf` / `by decide` on `String.ofList s.toList`). -/
+private def decodeUtf8BytesAux (rem acc : Nat) : List UInt8 → List Char
   | [] => []
-  | b0 :: rest =>
-      let n0 := b0.toNat
-      if n0 < 0x80 then Char.ofNat n0 :: decodeUtf8Bytes rest
-      else match rest with
-      | b1 :: rest1 =>
-          if n0 < 0xE0 then
-            Char.ofNat ((n0 - 0xC0) * 64 + (b1.toNat - 0x80)) :: decodeUtf8Bytes rest1
-          else match rest1 with
-          | b2 :: rest2 =>
-              if n0 < 0xF0 then
-                Char.ofNat ((n0 - 0xE0) * 4096 + (b1.toNat - 0x80) * 64 + (b2.toNat - 0x80)) :: decodeUtf8Bytes rest2
-              else match rest2 with
-              | b3 :: rest3 =>
-                  Char.ofNat ((n0 - 0xF0) * 262144 + (b1.toNat - 0x80) * 4096 + (b2.toNat - 0x80) * 64 + (b3.toNat - 0x80)) :: decodeUtf8Bytes rest3
-              | [] => []
-          | [] => []
-      | [] => []
+  | b :: rest =>
+      let n := b.toNat
+      match rem with
+      | 0 =>
+          if n < 0x80 then Char.ofNat n :: decodeUtf8BytesAux 0 0 rest
+          else if n < 0xE0 then decodeUtf8BytesAux 1 (n - 0xC0) rest
+          else if n < 0xF0 then decodeUtf8BytesAux 2 (n - 0xE0) rest
+          else decodeUtf8BytesAux 3 (n - 0xF0) rest
+      | 1 => Char.ofNat (acc * 64 + (n - 0x80)) :: decodeUtf8BytesAux 0 0 rest
+      | r + 2 => decodeUtf8BytesAux (r + 1) (acc * 64 + (n - 0x80)) rest
+
+private def decodeUtf8Bytes (bs : List UInt8) : List Char := decodeUtf8BytesAux 0 0 bs
 
 private def countUtf8Chars : List UInt8 → Nat
   | [] => 0
@@ -34,6 +31,12 @@ def toChars (s : String) : List Char := decodeUtf8Bytes s.toByteArray.data.toLis
 
 /-- Kernel-fast character count of `s` (logically equal to `s.length`, `@[csimp]`'d to `String.length`). -/
 def charLen (s : String) : Nat := countUtf8Chars s.toByteArray.data.toList
+
+/-- Kernel-fast UTF-8 validation and decoding over `b.data.toList`, `@[csimp]`'d to `String.fromUTF8?`. -/
+def fromUtf8? (b : ByteArray) : Option String :=
+  let bs := b.data.toList
+  let cs := decodeUtf8Bytes bs
+  if cs.flatMap String.utf8EncodeChar == bs then some (String.ofList cs) else none
 
 end Qed.Str
 
@@ -65,16 +68,51 @@ def isSafeUrl (s : String) : Bool := let cs := Str.toChars s; hasSafeUrlPrefix c
 @[inline] def strByteAt (s : String) (i : Nat) (h : i < s.utf8ByteSize) : UInt8 := s.getUTF8Byte ⟨i⟩ h
 @[inline] def nextByte (s : @& String) (pos : Nat) : UInt8 := if h : pos < s.utf8ByteSize then s.getUTF8Byte ⟨pos⟩ h else 0
 
-@[specialize 2] def scanByteUntil (s : @& String) (p : UInt8 → Bool) (pos : Nat) : Nat :=
-  if h : pos < s.utf8ByteSize then if p (s.getUTF8Byte ⟨pos⟩ h) then pos else scanByteUntil s p (pos + 1) else pos
+private def scanByteList (p : UInt8 → Bool) : Nat → List UInt8 → Nat
+  | i, [] => i
+  | i, b :: bs => if p b then i else scanByteList p (i + 1) bs
+
+/-- Kernel-fast byte scan over `s.toByteArray.data.toList`, `@[csimp]`'d to `scanByteUntilFast` at runtime. -/
+def scanByteUntil (s : @& String) (p : UInt8 → Bool) (pos : Nat) : Nat :=
+  if pos < s.utf8ByteSize then scanByteList p pos (s.toByteArray.data.toList.drop pos) else pos
+
+@[specialize 2] def scanByteUntilFast (s : @& String) (p : UInt8 → Bool) (pos : Nat) : Nat :=
+  if h : pos < s.utf8ByteSize then if p (s.getUTF8Byte ⟨pos⟩ h) then pos else scanByteUntilFast s p (pos + 1) else pos
 termination_by s.utf8ByteSize - pos
 decreasing_by exact Nat.sub_succ_lt_self s.utf8ByteSize pos h
 
+private theorem scanByteUntilFast_eq (s : String) (p : UInt8 → Bool) (pos : Nat) :
+    scanByteUntilFast s p pos = scanByteUntil s p pos := by
+  fun_induction scanByteUntilFast s p pos with
+  | case1 pos h hp =>
+      unfold scanByteUntil; rw [ite_eq_left h, List.drop_eq_getElem_cons (show pos < s.toByteArray.data.toList.length from h)]
+      unfold scanByteList; rw [show s.toByteArray.data.toList[pos] = s.getUTF8Byte ⟨pos⟩ h from rfl, ite_eq_left hp]
+  | case2 pos h hp ih =>
+      unfold scanByteUntil; rw [ite_eq_left h, List.drop_eq_getElem_cons (show pos < s.toByteArray.data.toList.length from h)]
+      unfold scanByteList; rw [show s.toByteArray.data.toList[pos] = s.getUTF8Byte ⟨pos⟩ h from rfl, ite_eq_right hp, ih]
+      unfold scanByteUntil; split
+      · rfl
+      · rename_i hge; rw [List.drop_eq_nil_of_le (Nat.le_of_not_lt hge)]; rfl
+  | case3 pos h => unfold scanByteUntil; exact (ite_eq_right h).symm
+
+@[csimp] theorem scanByteUntil_eq_fast : @scanByteUntil = @scanByteUntilFast := by
+  funext s p pos; exact (scanByteUntilFast_eq s p pos).symm
+
+theorem scanByteUntil_unfold (s : String) (p : UInt8 → Bool) (pos : Nat) :
+    scanByteUntil s p pos = if h : pos < s.utf8ByteSize then if p (s.getUTF8Byte ⟨pos⟩ h) then pos else scanByteUntil s p (pos + 1) else pos := by
+  rw [← scanByteUntilFast_eq]; conv => lhs; unfold scanByteUntilFast
+  split
+  · split
+    · rfl
+    · exact scanByteUntilFast_eq s p (pos + 1)
+  · rfl
+
+private theorem scanByteList_ge (p : UInt8 → Bool) : ∀ (i : Nat) (bs : List UInt8), i ≤ scanByteList p i bs
+  | i, [] => Nat.le_refl i
+  | i, b :: bs => by unfold scanByteList; split; exact Nat.le_refl i; exact Nat.le_trans (Nat.le_succ i) (scanByteList_ge p (i + 1) bs)
+
 theorem scanByteUntil_ge (s : String) (p : UInt8 → Bool) (pos : Nat) : pos ≤ scanByteUntil s p pos := by
-  fun_induction scanByteUntil s p pos with
-  | case1 => exact Nat.le_refl _
-  | case2 pos _ _ ih => exact Nat.le_trans (Nat.le_succ pos) ih
-  | case3 => exact Nat.le_refl _
+  unfold scanByteUntil; split; exact scanByteList_ge p pos _; exact Nat.le_refl pos
 
 @[specialize 2] def hasAsciiByteLoop (s : String) (p : UInt8 → Bool) (sz : Nat) (hsz : sz = s.utf8ByteSize) (i : Nat) : Bool :=
   if h : i < sz then
@@ -83,7 +121,9 @@ theorem scanByteUntil_ge (s : String) (p : UInt8 → Bool) (pos : Nat) : pos ≤
 termination_by sz - i
 decreasing_by exact Nat.sub_succ_lt_self sz i h
 
-@[inline] def hasAsciiByte (s : String) (p : UInt8 → Bool) : Bool := hasAsciiByteLoop s p s.utf8ByteSize rfl 0
+/-- Kernel-fast byte predicate scan over `s.toByteArray.data.toList`, `@[csimp]`'d to `hasAsciiByteFast` at runtime. -/
+def hasAsciiByte (s : String) (p : UInt8 → Bool) : Bool := s.toByteArray.data.toList.any p
+@[inline] def hasAsciiByteFast (s : String) (p : UInt8 → Bool) : Bool := hasAsciiByteLoop s p s.utf8ByteSize rfl 0
 @[inline] def allAsciiBytes (s : String) (p : UInt8 → Bool) : Bool := !hasAsciiByte s (!p ·)
 @[inline] private def asciiLowerByte (b : UInt8) : UInt8 := if 65 ≤ b && b ≤ 90 then b ||| 32 else b
 
@@ -130,31 +170,41 @@ private theorem decodeUtf8Bytes_utf8EncodeChar (c : Char) (rest : List UInt8) :
     decodeUtf8Bytes (String.utf8EncodeChar c ++ rest) = c :: decodeUtf8Bytes rest := by
   have hle : c.val.toNat ≤ 0x10ffff := by
     have h := c.valid; simp only [UInt32.isValidChar, Nat.isValidChar] at h; omega
-  unfold String.utf8EncodeChar; dsimp only
+  unfold String.utf8EncodeChar decodeUtf8Bytes; dsimp only
   split
   · rename_i h1
-    simp only [List.cons_append, List.nil_append]; conv => lhs; unfold decodeUtf8Bytes
+    simp only [List.cons_append, List.nil_append]; conv => lhs; unfold decodeUtf8BytesAux
     dsimp only; rw [u8_ofNat_toNat_lt (by omega), ite_eq_left (by omega)]
-    exact congrArg (· :: decodeUtf8Bytes rest) (Char.ofNat_toNat c)
+    exact congrArg (· :: decodeUtf8BytesAux 0 0 rest) (Char.ofNat_toNat c)
   · split
     · rename_i h1 h2
-      simp only [List.cons_append, List.nil_append]; conv => lhs; unfold decodeUtf8Bytes
-      dsimp only; rw [u8_ofNat_toNat_lt (by omega), u8_ofNat_toNat_lt (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
+      simp only [List.cons_append, List.nil_append]; conv => lhs; unfold decodeUtf8BytesAux
+      dsimp only; rw [u8_ofNat_toNat_lt (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
+      conv => lhs; unfold decodeUtf8BytesAux
+      dsimp only; rw [u8_ofNat_toNat_lt (by omega)]
       rw [show (c.val.toNat / 64 % 32 + 192 - 192) * 64 + (c.val.toNat % 64 + 128 - 128) = c.val.toNat by omega]
-      exact congrArg (· :: decodeUtf8Bytes rest) (Char.ofNat_toNat c)
+      exact congrArg (· :: decodeUtf8BytesAux 0 0 rest) (Char.ofNat_toNat c)
     · split
       · rename_i h1 h2 h3
-        simp only [List.cons_append, List.nil_append]; conv => lhs; unfold decodeUtf8Bytes
-        dsimp only; rw [u8_ofNat_toNat_lt (by omega), u8_ofNat_toNat_lt (by omega), u8_ofNat_toNat_lt (by omega),
-            ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
-        rw [show (c.val.toNat / 4096 % 16 + 224 - 224) * 4096 + (c.val.toNat / 64 % 64 + 128 - 128) * 64 + (c.val.toNat % 64 + 128 - 128) = c.val.toNat by omega]
-        exact congrArg (· :: decodeUtf8Bytes rest) (Char.ofNat_toNat c)
+        simp only [List.cons_append, List.nil_append]; conv => lhs; unfold decodeUtf8BytesAux
+        dsimp only; rw [u8_ofNat_toNat_lt (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
+        conv => lhs; unfold decodeUtf8BytesAux
+        dsimp only; rw [u8_ofNat_toNat_lt (by omega)]
+        conv => lhs; unfold decodeUtf8BytesAux
+        dsimp only; rw [u8_ofNat_toNat_lt (by omega)]
+        rw [show ((c.val.toNat / 4096 % 16 + 224 - 224) * 64 + (c.val.toNat / 64 % 64 + 128 - 128)) * 64 + (c.val.toNat % 64 + 128 - 128) = c.val.toNat by omega]
+        exact congrArg (· :: decodeUtf8BytesAux 0 0 rest) (Char.ofNat_toNat c)
       · rename_i h1 h2 h3
-        simp only [List.cons_append, List.nil_append]; conv => lhs; unfold decodeUtf8Bytes
-        dsimp only; rw [u8_ofNat_toNat_lt (by omega), u8_ofNat_toNat_lt (by omega), u8_ofNat_toNat_lt (by omega), u8_ofNat_toNat_lt (by omega),
-            ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega)]
-        rw [show (c.val.toNat / 262144 % 8 + 240 - 240) * 262144 + (c.val.toNat / 4096 % 64 + 128 - 128) * 4096 + (c.val.toNat / 64 % 64 + 128 - 128) * 64 + (c.val.toNat % 64 + 128 - 128) = c.val.toNat by omega]
-        exact congrArg (· :: decodeUtf8Bytes rest) (Char.ofNat_toNat c)
+        simp only [List.cons_append, List.nil_append]; conv => lhs; unfold decodeUtf8BytesAux
+        dsimp only; rw [u8_ofNat_toNat_lt (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega)]
+        conv => lhs; unfold decodeUtf8BytesAux
+        dsimp only; rw [u8_ofNat_toNat_lt (by omega)]
+        conv => lhs; unfold decodeUtf8BytesAux
+        dsimp only; rw [u8_ofNat_toNat_lt (by omega)]
+        conv => lhs; unfold decodeUtf8BytesAux
+        dsimp only; rw [u8_ofNat_toNat_lt (by omega)]
+        rw [show (((c.val.toNat / 262144 % 8 + 240 - 240) * 64 + (c.val.toNat / 4096 % 64 + 128 - 128)) * 64 + (c.val.toNat / 64 % 64 + 128 - 128)) * 64 + (c.val.toNat % 64 + 128 - 128) = c.val.toNat by omega]
+        exact congrArg (· :: decodeUtf8BytesAux 0 0 rest) (Char.ofNat_toNat c)
 
 private theorem countUtf8Chars_lead {b : UInt8} (h : b.toNat < 0x80 ∨ b.toNat ≥ 0xC0) (rest : List UInt8) :
     countUtf8Chars (b :: rest) = 1 + countUtf8Chars rest := by
@@ -239,11 +289,54 @@ theorem str_bne_self (s : String) : (s != s) = false := bne_self_eq_false s
 theorem str_beq_false_of_ne {a b : String} (h : a ≠ b) : (a == b) = false := beq_false_of_ne h
 theorem str_bne_true_of_ne {a b : String} (h : a ≠ b) : (a != b) = true := bne_iff_ne.2 h
 
+theorem str_map_ofList (f : Char → Char) (cs : List Char) :
+    String.map f (String.ofList cs) = String.ofList (cs.map f) :=
+  String.toList_injective (by simp only [String.toList_map, String.toList_ofList])
+
+theorem str_toLower_ofList (cs : List Char) :
+    (String.ofList cs).toLower = String.ofList (cs.map Char.toLower) :=
+  str_map_ofList Char.toLower cs
+
+theorem str_toUpper_ofList (cs : List Char) :
+    (String.ofList cs).toUpper = String.ofList (cs.map Char.toUpper) :=
+  str_map_ofList Char.toUpper cs
+
+theorem str_fromUTF8?_ofList_bytes (cs : List Char) :
+    String.fromUTF8? (ByteArray.mk (Array.mk (cs.flatMap String.utf8EncodeChar))) = some (String.ofList cs) := by
+  have h : ByteArray.mk (Array.mk (cs.flatMap String.utf8EncodeChar)) = (String.ofList cs).toByteArray :=
+    (str_toByteArray_ofList_mk cs).symm
+  rw [h]; unfold String.fromUTF8?; exact dite_eq_left (String.ofList cs).isValidUTF8
+
+theorem str_intercalate_eq (sep : String) (ss : List String) :
+    sep.intercalate ss = String.ofList (sep.toList.intercalate (ss.map String.toList)) :=
+  String.toList_injective (by simp only [String.toList_intercalate, String.toList_ofList])
+
 @[csimp] theorem toChars_eq_toListImpl : @toChars = @String.toListImpl := by
   funext s; rw [toChars_eq_toList, ← String.toList_eq_toListImpl]
 
 @[csimp] theorem charLen_eq_lengthImpl : @charLen = @String.length := by
   funext s; exact charLen_eq_length s
+
+theorem fromUtf8?_eq (b : ByteArray) : fromUtf8? b = String.fromUTF8? b := by
+  unfold fromUtf8? String.fromUTF8?; dsimp only
+  by_cases hv : b.IsValidUTF8
+  · rw [dite_eq_left hv]
+    have hcs : b.data.toList = (String.fromUTF8 b hv).toList.flatMap String.utf8EncodeChar := by
+      have h1 := string_toByteArray_data (String.fromUTF8 b hv)
+      simpa [String.fromUTF8] using h1
+    have hdec : decodeUtf8Bytes b.data.toList = (String.fromUTF8 b hv).toList := by
+      rw [hcs, decodeUtf8Bytes_flatMap]
+    rw [hdec, ← hcs, beq_self_eq_true, ite_eq_left rfl, String.ofList_toList]
+  · rw [dite_eq_right hv]
+    cases heq : ((decodeUtf8Bytes b.data.toList).flatMap String.utf8EncodeChar == b.data.toList)
+    · rfl
+    · exfalso; apply hv
+      have h1 : (String.ofList (decodeUtf8Bytes b.data.toList)).toByteArray = b :=
+        ByteArray.ext (Array.ext' (by rw [str_toByteArray_ofList_mk]; exact beq_iff_eq.1 heq))
+      exact h1 ▸ (String.ofList (decodeUtf8Bytes b.data.toList)).isValidUTF8
+
+@[csimp] theorem fromUtf8?_eq_fromUTF8? : @fromUtf8? = @String.fromUTF8? :=
+  funext fromUtf8?_eq
 
 end Str
 
@@ -407,7 +500,7 @@ theorem scanByteUntil_skip (s : String) (p : UInt8 → Bool) (pos : Nat) :
     ∀ (k : Nat) (hk : pos + k ≤ s.utf8ByteSize), (∀ j (hj : j < k), p (strByteAt s (pos + j) (by omega)) = false) → scanByteUntil s p pos = scanByteUntil s p (pos + k)
   | 0, _, _ => rfl
   | k + 1, hk, hmiss => by
-      conv => lhs; unfold scanByteUntil
+      rw [scanByteUntil_unfold]
       have hlt : pos < s.utf8ByteSize := by omega
       rw [dite_eq_left hlt, show p (s.getUTF8Byte ⟨pos⟩ hlt) = false from hmiss 0 (Nat.zero_lt_succ k), ite_eq_right Bool.false_ne_true, show pos + (k + 1) = (pos + 1) + k by omega]
       exact scanByteUntil_skip s p (pos + 1) k (by omega) fun j hj => by simpa only [show pos + 1 + j = pos + (j + 1) by omega] using hmiss (j + 1) (Nat.succ_lt_succ hj)
@@ -422,13 +515,13 @@ theorem scanByteUntil_spec (s : String) (p : UInt8 → Bool) (q : Char → Bool)
          ∃ (c : Char) (tl : List Char) (hlt : pos + utf8Len mid < s.utf8ByteSize), rest = c :: tl ∧ c.toNat ≤ 127 ∧ q c = true ∧ strByteAt s (pos + utf8Len mid) hlt = UInt8.ofNat c.toNat)
   | [], pos, hs => by
       have heq := (splitAt_nil_iff hs).1 rfl
-      exact ⟨[], [], rfl, nofun, by unfold scanByteUntil; rw [dite_eq_right (by omega), utf8Len_nil, Nat.add_zero], hs, by rw [utf8Len_nil, Nat.add_zero]; exact extract_empty s pos, .inl ⟨rfl, by rw [utf8Len_nil]; omega⟩⟩
+      exact ⟨[], [], rfl, nofun, by rw [scanByteUntil_unfold, dite_eq_right (by omega), utf8Len_nil, Nat.add_zero], hs, by rw [utf8Len_nil, Nat.add_zero]; exact extract_empty s pos, .inl ⟨rfl, by rw [utf8Len_nil]; omega⟩⟩
   | c :: cs, pos, hs => by
       have ⟨hstepLe, hsNext⟩ := splitAt_step_char hs; have hlt : pos < s.utf8ByteSize := by have := Char.utf8Size_pos c; omega
       by_cases hqc : q c = true
       · have hcle : c.toNat ≤ 127 := by by_cases h : c.toNat ≤ 127; exact h; rw [hqhi c (by omega)] at hqc; cases hqc
         obtain ⟨_, _, b, _, hcc, he, hb, _⟩ := splitAt_head_byte hs hlt; cases hcc; rw [utf8EncodeChar_le_127 c hcle] at he; cases he
-        exact ⟨[], c :: cs, rfl, nofun, by unfold scanByteUntil; rw [dite_eq_left hlt, show s.getUTF8Byte ⟨pos⟩ hlt = UInt8.ofNat c.toNat from hb, hlo c hcle, hqc, ite_eq_left rfl, utf8Len_nil, Nat.add_zero],
+        exact ⟨[], c :: cs, rfl, nofun, by rw [scanByteUntil_unfold, dite_eq_left hlt, show s.getUTF8Byte ⟨pos⟩ hlt = UInt8.ofNat c.toNat from hb, hlo c hcle, hqc, ite_eq_left rfl, utf8Len_nil, Nat.add_zero],
           hs, by rw [utf8Len_nil, Nat.add_zero]; exact extract_empty s pos, .inr ⟨c, cs, hlt, rfl, hcle, hqc, hb⟩⟩
       · have hqf : q c = false := Bool.eq_false_iff.2 hqc; rcases hs with ⟨pre, htl, rfl⟩
         have hskip := scanByteUntil_skip s p (utf8Len pre) c.utf8Size hstepLe fun j hj => by
@@ -448,10 +541,13 @@ private theorem hasAsciiByteLoop_eq (s : String) (p : UInt8 → Bool) (i : Nat) 
   | case2 i h hp ih => rw [List.drop_eq_getElem_cons (string_bytes_len s ▸ h), List.any_cons, show s.toByteArray.data.toList[i] = strByteAt s i h from rfl, Bool.eq_false_iff.2 hp, Bool.false_or, ih]
   | case3 i h => rw [List.drop_eq_nil_of_le (Nat.le_of_not_lt (string_bytes_len s ▸ h))]; rfl
 
+@[csimp] theorem hasAsciiByte_eq_fast : @hasAsciiByte = @hasAsciiByteFast := by
+  funext s p; exact (hasAsciiByteLoop_eq s p 0).symm
+
 theorem hasAsciiByte_eq_any (s : String) (p : UInt8 → Bool) (q : Char → Bool)
     (hhi : ∀ b : UInt8, b.toNat ≥ 128 → p b = false) (hlo : ∀ c : Char, c.toNat ≤ 127 → p (UInt8.ofNat c.toNat) = q c)
     (hqhi : ∀ c : Char, c.toNat > 127 → q c = false) : hasAsciiByte s p = s.toList.any q := by
-  rw [show hasAsciiByte s p = s.toByteArray.data.toList.any p by simpa [hasAsciiByte] using hasAsciiByteLoop_eq s p 0, string_toByteArray_data, List.any_flatMap]
+  rw [hasAsciiByte, string_toByteArray_data, List.any_flatMap]
   congr 1; funext c; by_cases hc : c.toNat ≤ 127
   · rw [utf8EncodeChar_le_127 c hc, List.any_cons, List.any_nil, Bool.or_false]; exact hlo c hc
   · rw [hqhi c (by omega), List.any_eq_false]; exact fun b hb => by simp [hhi b (utf8EncodeChar_gt_127 c (by omega) b hb)]
@@ -462,8 +558,7 @@ theorem not_any_not_eq_all {α : Type} (p : α → Bool) : ∀ xs : List α, (!x
 theorem allAsciiBytes_eq_all (s : String) (p : UInt8 → Bool) (q : Char → Bool)
     (hhi : ∀ b : UInt8, b.toNat ≥ 128 → p b = false) (hlo : ∀ c : Char, c.toNat ≤ 127 → p (UInt8.ofNat c.toNat) = q c)
     (hqhi : ∀ c : Char, c.toNat > 127 → q c = false) : allAsciiBytes s p = s.toList.all q := by
-  rw [show allAsciiBytes s p = (!s.toByteArray.data.toList.any (!p ·)) by simpa [allAsciiBytes, hasAsciiByte] using congrArg (!·) (hasAsciiByteLoop_eq s (!p ·) 0),
-      not_any_not_eq_all, string_toByteArray_data, List.all_flatMap]
+  rw [allAsciiBytes, hasAsciiByte, not_any_not_eq_all, string_toByteArray_data, List.all_flatMap]
   congr 1; funext c; by_cases hc : c.toNat ≤ 127
   · rw [utf8EncodeChar_le_127 c hc, List.all_cons, List.all_nil, Bool.and_true]; exact hlo c hc
   · rw [hqhi c (by omega), List.all_eq_false]

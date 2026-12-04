@@ -98,27 +98,88 @@ instance : FromSql Qed.Json := ⟨fun v => (FromSql.fromSql (α := String) v).bi
 instance {n : Nat} : ToSql (Qed.Vector n) := ⟨fun v => .text v.toString⟩
 instance {n : Nat} : FromSql (Qed.Vector n) := ⟨fromSqlText (s!"invalid Vector({n}) '{·}'") (Qed.Vector.parse? (n := n))⟩
 
-@[inline, specialize] private def escapeAsciiWith (s : String) (escChar : Char) (p : UInt8 → Bool) : String :=
-  let rec find (i : Nat) : Nat → Option Nat
-    | 0 => none | rem + 1 => if h : i < s.utf8ByteSize then if p (s.getUTF8Byte ⟨i⟩ h) then some i else find (i + 1) rem else none
-  match find 0 s.utf8ByteSize with
-  | none => s
-  | some first =>
-      let rec go (segStart i : Nat) (acc : String) : Nat → String
-        | 0 => if segStart < s.utf8ByteSize then acc ++ String.Pos.Raw.extract s ⟨segStart⟩ ⟨s.utf8ByteSize⟩ else acc
-        | rem + 1 =>
-            if h : i < s.utf8ByteSize then
-              let b := s.getUTF8Byte ⟨i⟩ h
-              if p b then go (i + 1) (i + 1) (((if segStart < i then acc ++ String.Pos.Raw.extract s ⟨segStart⟩ ⟨i⟩ else acc).push escChar).push (Char.ofNat b.toNat)) rem
-              else go segStart (i + 1) acc rem
-            else if segStart < s.utf8ByteSize then acc ++ String.Pos.Raw.extract s ⟨segStart⟩ ⟨s.utf8ByteSize⟩ else acc
-      go first first (if first > 0 then String.Pos.Raw.extract s ⟨0⟩ ⟨first⟩ else "") (s.utf8ByteSize - first)
+private def escapeAsciiChars (s : String) (escChar : Char) (p : UInt8 → Bool) : String :=
+  String.ofList ((Qed.Str.toChars s).flatMap fun c =>
+    if c.toNat ≤ 127 && p (UInt8.ofNat c.toNat) then [escChar, c] else [c])
+
+@[inline, specialize] private def escapeAsciiLoop (s : String) (escChar : Char) (p : UInt8 → Bool) (pos : Nat) (acc : String) : String :=
+  let hit := scanByteUntil s p pos
+  let acc1 := if pos < hit then acc ++ String.Pos.Raw.extract s ⟨pos⟩ ⟨hit⟩ else acc
+  if h : hit < s.utf8ByteSize then
+    escapeAsciiLoop s escChar p (hit + 1) ((acc1.push escChar).push (Char.ofNat (s.getUTF8Byte ⟨hit⟩ h).toNat))
+  else acc1
+termination_by s.utf8ByteSize - pos
+decreasing_by have := scanByteUntil_ge s p pos; omega
+
+@[inline, specialize] private def escapeAsciiWithFast (s : String) (escChar : Char) (p : UInt8 → Bool) : String :=
+  let hit := scanByteUntil s p 0
+  if hit < s.utf8ByteSize then escapeAsciiLoop s escChar p 0 "" else s
+
+private theorem flatMap_escape_of_false (escChar : Char) (q : Char → Bool) :
+    ∀ ms : List Char, (∀ c ∈ ms, q c = false) → (ms.flatMap fun c => if q c = true then [escChar, c] else [c]) = ms
+  | [], _ => rfl
+  | x :: xs, hm => by simp only [List.flatMap_cons, hm x (.head _), Bool.false_eq_true, ↓reduceIte, List.singleton_append, flatMap_escape_of_false escChar q xs fun y hy => hm y (.tail _ hy)]
+
+private theorem escapeAsciiLoop_eq (s : String) (escChar : Char) (p : UInt8 → Bool)
+    (hpHi : ∀ b : UInt8, b.toNat ≥ 128 → p b = false) :
+    ∀ (cs : List Char) (pos : Nat) (accCs : List Char), SplitAt s pos cs →
+      escapeAsciiLoop s escChar p pos (String.ofList accCs) =
+        String.ofList (accCs ++ cs.flatMap fun c => if c.toNat ≤ 127 && p (UInt8.ofNat c.toNat) then [escChar, c] else [c]) := by
+  intro cs pos accCs hs
+  let q (c : Char) : Bool := decide (c.toNat ≤ 127) && p (UInt8.ofNat c.toNat)
+  have hlo : ∀ c : Char, c.toNat ≤ 127 → p (UInt8.ofNat c.toNat) = q c := fun c hc => by simp [q, hc]
+  have hqhi : ∀ c : Char, c.toNat > 127 → q c = false := fun c hc => by simp [q, show ¬ c.toNat ≤ 127 by omega]
+  have ⟨mid, rest, hcsEq, hmid, hscan, hsRest, hextr, hend⟩ := scanByteUntil_spec s p q hpHi hlo hqhi cs pos hs
+  unfold escapeAsciiLoop; dsimp only; rw [hscan]
+  have hacc1 : (if pos < pos + utf8Len mid then String.ofList accCs ++ String.Pos.Raw.extract s ⟨pos⟩ ⟨pos + utf8Len mid⟩ else String.ofList accCs) =
+      String.ofList (accCs ++ mid) := by
+    split
+    · rw [hextr, String.ofList_append]
+    · rename_i hge
+      have hmidNil : mid = [] := by cases mid with | nil => rfl | cons c _ => have := Char.utf8Size_pos c; simp [utf8Len_cons] at hge; omega
+      subst hmidNil; simp
+  rw [hacc1]
+  rcases hend with ⟨rfl, hendEq⟩ | ⟨c, tl, hlt, rfl, hcle, hqc, hb⟩
+  · rw [dite_eq_right (by omega), hcsEq, List.append_nil, flatMap_escape_of_false escChar q mid hmid]
+  · rw [dite_eq_left hlt]
+    have hch : Char.ofNat (s.getUTF8Byte ⟨pos + utf8Len mid⟩ hlt).toNat = c := by
+      rw [show s.getUTF8Byte ⟨pos + utf8Len mid⟩ hlt = UInt8.ofNat c.toNat from hb, char_ofNat_u8_toNat hcle]
+    rw [hch, Qed.Str.str_push_ofList_char, Qed.Str.str_push_ofList_char]
+    have ⟨_, hsNext⟩ := splitAt_step_char hsRest
+    rw [char_utf8Size_of_le_127 hcle] at hsNext
+    have htlLen : tl.length < cs.length := by rw [hcsEq, List.length_append, List.length_cons]; omega
+    rw [escapeAsciiLoop_eq s escChar p hpHi tl (pos + utf8Len mid + 1) ((accCs ++ mid) ++ [escChar] ++ [c]) hsNext]
+    rw [hcsEq, List.flatMap_append, List.flatMap_cons, flatMap_escape_of_false escChar q mid hmid]
+    simp [q, hqc, List.append_assoc]
+termination_by cs => cs.length
+
+private theorem escapeAsciiWithFast_eq_chars (s : String) (escChar : Char) (p : UInt8 → Bool)
+    (hpHi : ∀ b : UInt8, b.toNat ≥ 128 → p b = false) :
+    escapeAsciiWithFast s escChar p = escapeAsciiChars s escChar p := by
+  let q (c : Char) : Bool := decide (c.toNat ≤ 127) && p (UInt8.ofNat c.toNat)
+  have hlo : ∀ c : Char, c.toNat ≤ 127 → p (UInt8.ofNat c.toNat) = q c := fun c hc => by simp [q, hc]
+  have hqhi : ∀ c : Char, c.toNat > 127 → q c = false := fun c hc => by simp [q, show ¬ c.toNat ≤ 127 by omega]
+  unfold escapeAsciiWithFast escapeAsciiChars; dsimp only; rw [Qed.Str.toChars_eq_toList]
+  split
+  · simpa [show String.ofList [] = "" from rfl] using escapeAsciiLoop_eq s escChar p hpHi s.toList 0 [] (splitAt_zero s)
+  · rename_i hge
+    have ⟨mid, rest, hcsEq, hmid, hscan, _, _, hend⟩ := scanByteUntil_spec s p q hpHi hlo hqhi s.toList 0 (splitAt_zero s)
+    rw [hscan] at hge
+    rcases hend with ⟨rfl, _⟩ | ⟨_, _, hlt, _⟩
+    · rw [List.append_nil] at hcsEq; rw [hcsEq, flatMap_escape_of_false escChar q mid hmid, ← hcsEq, String.ofList_toList]
+    · exact absurd hlt hge
+
+def escapePgArrayStr (s : String) : String := escapeAsciiChars s '\\' (fun b => b == 92 || b == 34)
+def escapePgArrayStrFast (s : String) : String := escapeAsciiWithFast s '\\' (fun b => b == 92 || b == 34)
+@[csimp] theorem escapePgArrayStr_eq_fast : @escapePgArrayStr = @escapePgArrayStrFast := by
+  funext s; exact (escapeAsciiWithFast_eq_chars s '\\' (fun b => b == 92 || b == 34) fun b hb => by
+    simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]; exact ⟨fun h => by subst h; exact absurd hb (by decide), fun h => by subst h; exact absurd hb (by decide)⟩).symm
 
 def encodePgArray (vals : List SqlVal) : String :=
   "{" ++ String.intercalate "," (vals.map fun
     | .null => "NULL" | .int i => toString i | .bool b => if b then "t" else "f"
     | .float b => toString (Float.ofBits b) | .bytes bs => "\"\\\\x" ++ Proto.encodeHex bs ++ "\""
-    | .text s => "\"" ++ escapeAsciiWith s '\\' (fun b => b == 92 || b == 34) ++ "\"") ++ "}"
+    | .text s => "\"" ++ escapePgArrayStr s ++ "\"") ++ "}"
 
 private def parsePgArrQuoted : Nat → List Char → List Char → Except String (String × List Char)
   | 0, _, _ => .error "pg array literal: out of fuel" | _, [], _ => .error "pg array literal: unterminated quoted element"
@@ -160,7 +221,12 @@ class ToSqlList (α : Type) where toSqlList : α → List SqlVal
 instance [ToSql α] : ToSqlList (List α) := ⟨List.map ToSql.toSql⟩
 instance [ToSql α] : ToSqlList (Array α) := ⟨fun xs => xs.toList.map ToSql.toSql⟩
 
-def escapeLikePattern (s : String) : String := escapeAsciiWith s '!' fun b => b == 33 || b == 37 || b == 95
+def escapeLikePattern (s : String) : String := escapeAsciiChars s '!' fun b => b == 33 || b == 37 || b == 95
+def escapeLikePatternFast (s : String) : String := escapeAsciiWithFast s '!' fun b => b == 33 || b == 37 || b == 95
+@[csimp] theorem escapeLikePattern_eq_fast : @escapeLikePattern = @escapeLikePatternFast := by
+  funext s; exact (escapeAsciiWithFast_eq_chars s '!' (fun b => b == 33 || b == 37 || b == 95) fun b hb => by
+    simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+    exact ⟨⟨fun h => by subst h; exact absurd hb (by decide), fun h => by subst h; exact absurd hb (by decide)⟩, fun h => by subst h; exact absurd hb (by decide)⟩).symm
 def endsWithLikeVal (s : String) : SqlVal := .text ("%" ++ escapeLikePattern s)
 
 /-! ## Validated SQL Identifiers (`SqlIdent` & Injection Closure) -/

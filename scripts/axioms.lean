@@ -55,7 +55,7 @@ Qed: diff_apply diffChildren_apply applyChildrenTR_toList renderNode_eq_renderNo
   rpcQueryKey_injective wsTopicKey_injective safeCanonicalHref_no_markup_or_quote
   escapeHeadMetaValue_no_markup_or_quote renderHeadMeta_empty
 Qed.View: render_showIf collectDyn_showIf renderSig_showIf DomClean_forEach
-Qed.Str: toChars_eq_toList charLen_eq_length toChars_eq_toListImpl charLen_eq_lengthImpl str_append_ofList str_push_ofList_char str_toByteArray_ofList_mk str_utf8ByteSize_ofList
+Qed.Str: toChars_eq_toList charLen_eq_length toChars_eq_toListImpl charLen_eq_lengthImpl str_append_ofList str_push_ofList_char str_toByteArray_ofList_mk str_utf8ByteSize_ofList str_map_ofList str_toLower_ofList str_toUpper_ofList str_fromUTF8?_ofList_bytes str_intercalate_eq
 Qed.Route: round_trip
 Qed.TypedRoute: round_trip
 Qed.Demo.Signup: canSubmit_iff instLawfulBEq
@@ -174,7 +174,7 @@ Qed.Base64: decode_encode encode_length encodeUrl_length encode_eq_fast encodeUr
   decode_eq_fast decodeUrl_eq_fast
 Qed.Str: nat_toString_injective int_toString_injective str_split_sep_inj str_append_ne_of_diff_prefix
   nat_toString_all int_toString_all str_length_bounds_of_mem_list dite_eq_cases splitChar_eq_fast
-  containsBytes_eq_fast
+  containsBytes_eq_fast fromUtf8?_eq fromUtf8?_eq_fromUTF8?
 Qed.Field: ext
 Qed.Codec: run_refine_text run_refine_textarea withAriaInvalid_validIn
 Qed.Ui: Theme_contrast btnPrimary_contrast btnSecondary_contrast btnGhost_contrast btnDanger_contrast
@@ -224,6 +224,10 @@ Qed.Timestamp: toDateTimeParts_bounds
 Qed.Attr: opt_map opt_isLocalCell opt_nonUrl
 Qed: toString_field fromUTF8?_toUTF8 isSafeUrl_eq_fast isSafeRenderedKey_eq_fast isSafeAttrName_eq_fast
   isUrlAttrName_eq_fast parse_eq_parseFast attrValue_opt_ne attrValue_opt_eq attrsValidAriaRoles_opt_ne collectIdOpt_eq
+  scanByteUntil_eq_fast hasAsciiByte_eq_fast
+Array: sumBy_eq_fast sumByInt_eq_fast
+Qed.Server: sanitizeHeader_eq_fast sanitizeCookieName_eq_fast sanitizeCookieVal_eq_fast
+Qed.Server.Db: escapePgArrayStr_eq_fast escapeLikePattern_eq_fast
 DbChecks.EncVaultDb.entries: rowInvBool_sound
 DbChecks.EncVaultApi: save_ensures edit_ensures get_ensures
 DbChecks: encodeBase64Bounds base64BoundsRoundtrip decodeBase64Bounds_example_roundtrip
@@ -260,6 +264,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 619 do
-    throwError "expected 619 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 635 do
+    throwError "expected 635 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

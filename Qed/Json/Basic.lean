@@ -33,16 +33,71 @@ abbrev hexVal : Char → Option Nat := unhexNat?
 def hex4 (a b c d : Char) : Option Nat := do return (((← hexVal a) * 16 + (← hexVal b)) * 16 + (← hexVal c)) * 16 + (← hexVal d)
 def unescape : Char → Option Char | '"' => some '"' | '\\' => some '\\' | '/' => some '/' | 'n' => some '\n' | 'r' => some '\r' | 't' => some '\t' | 'b' => some (Char.ofNat 8) | 'f' => some (Char.ofNat 12) | _ => none
 
-def parseStrAux (acc : List Char) : List Char → Except String (String × List Char)
-  | [] => .error "unterminated string"
-  | c :: rest =>
-      if c == '"' then .ok (String.ofList acc.reverse, rest)
-      else if c == '\\' then match rest with
-        | 'u' :: a :: b :: c :: d :: r => (hex4 a b c d).elim (.error "invalid \\u escape") fun n => parseStrAux (Char.ofNat n :: acc) r
-        | e :: r => (unescape e).elim (.error "invalid escape") fun ch => parseStrAux (ch :: acc) r
-        | [] => .error "unterminated string"
-      else parseStrAux (c :: acc) rest
+/-- Single-step structural JSON string parser (avoids multi-step `List.brecOn` nested `List.below`
+    motives that blow up exponentially under `by decide` on `s.toList`). -/
+private def parseStrStep (st accHex : Nat) (hexOk : Bool) (acc : List Char) :
+    List Char → Except String (String × List Char)
+  | [] => match st with
+      | 0 | 1 => .error "unterminated string"
+      | _ => .error "invalid escape"
+  | c :: rest => match st with
+      | 0 =>
+          if c == '"' then .ok (String.ofList acc.reverse, rest)
+          else if c == '\\' then parseStrStep 1 0 true acc rest
+          else parseStrStep 0 0 true (c :: acc) rest
+      | 1 =>
+          if c == 'u' then parseStrStep 2 0 true acc rest
+          else (unescape c).elim (.error "invalid escape") fun ch => parseStrStep 0 0 true (ch :: acc) rest
+      | 2 | 3 | 4 =>
+          let (ok', h') := match hexVal c with | some d => (hexOk, accHex * 16 + d) | none => (false, 0)
+          parseStrStep (st + 1) h' ok' acc rest
+      | _ =>
+          match hexOk, hexVal c with
+          | true, some d => parseStrStep 0 0 true (Char.ofNat (accHex * 16 + d) :: acc) rest
+          | _, _ => .error "invalid \\u escape"
+
+def parseStrAux (acc : List Char) (cs : List Char) : Except String (String × List Char) :=
+  parseStrStep 0 0 true acc cs
 def parseStr (cs : List Char) : Except String (String × List Char) := parseStrAux [] cs
+
+theorem parseStrAux_quote (acc rest : List Char) :
+    parseStrAux acc ('"' :: rest) = .ok (String.ofList acc.reverse, rest) := rfl
+
+theorem parseStrAux_plain_char (acc : List Char) (c : Char) (rest : List Char) (h1 : c ≠ '"') (h2 : c ≠ '\\') :
+    parseStrAux acc (c :: rest) = parseStrAux (c :: acc) rest := by
+  conv => lhs; unfold parseStrAux parseStrStep
+  simp only [beq_eq_false_iff_ne.2 h1, beq_eq_false_iff_ne.2 h2, Bool.false_eq_true, ↓reduceIte]; rfl
+
+theorem parseStrAux_u4 (acc : List Char) (a b c d : Char) (r : List Char) :
+    parseStrAux acc ('\\' :: 'u' :: a :: b :: c :: d :: r) =
+    (hex4 a b c d).elim (.error "invalid \\u escape") fun n => parseStrAux (Char.ofNat n :: acc) r := by
+  have stepHex (st h : Nat) (ok : Bool) (ch : Char) (tl : List Char) (hst : st = 2 ∨ st = 3 ∨ st = 4) :
+      parseStrStep st h ok acc (ch :: tl) =
+        match hexVal ch with
+        | some v => parseStrStep (st + 1) (h * 16 + v) ok acc tl
+        | none => parseStrStep (st + 1) 0 false acc tl := by
+    rcases hst with rfl | rfl | rfl <;> (conv => lhs; unfold parseStrStep) <;> cases hexVal ch <;> rfl
+  have hfalse4 (h : Nat) (ch1 ch2 : Char) (tl : List Char) : parseStrStep 4 h false acc (ch1 :: ch2 :: tl) = .error "invalid \\u escape" := by
+    rw [stepHex 4 h false ch1 (ch2 :: tl) (.inr (.inr rfl))]; cases hexVal ch1 <;> rfl
+  have h0 : parseStrAux acc ('\\' :: 'u' :: a :: b :: c :: d :: r) = parseStrStep 2 0 true acc (a :: b :: c :: d :: r) := rfl
+  rw [h0, stepHex 2 0 true a _ (.inl rfl)]
+  cases ha : hexVal a with
+  | none =>
+      dsimp only; rw [stepHex 3 0 false b _ (.inr (.inl rfl))]
+      cases hexVal b <;> (dsimp only; rw [hfalse4]; unfold hex4; simp [ha])
+  | some da =>
+      dsimp only; rw [Nat.zero_mul, Nat.zero_add, stepHex 3 da true b _ (.inr (.inl rfl))]
+      cases hb : hexVal b with
+      | none => dsimp only; rw [hfalse4]; unfold hex4; simp [ha, hb]
+      | some db =>
+          dsimp only; rw [stepHex 4 (da * 16 + db) true c _ (.inr (.inr rfl))]
+          cases hc : hexVal c with
+          | none => dsimp only; unfold hex4; simp [ha, hb, hc]; rfl
+          | some dc =>
+              dsimp only; conv => lhs; unfold parseStrStep
+              cases hd : hexVal d with
+              | none => unfold hex4; simp [ha, hb, hc, hd]
+              | some dd => unfold hex4; simp [ha, hb, hc, hd]; rfl
 
 @[inline] def parseSigned (allowPlus : Bool) (cs : List Char) : Int × List Char × List Char :=
   let (sgn, cs1) : Int × List Char := match cs with | c :: r => if c == '-' then (-1, r) else if allowPlus && c == '+' then (1, r) else (1, cs) | [] => (1, [])
@@ -445,11 +500,14 @@ private theorem parseNumFast_sound (s : String) (pos : Nat) (cs : List Char) (n 
 private theorem parseStrAux_plain : ∀ (mid rest acc : List Char), (∀ c ∈ mid, isStrStopChar c = false) → parseStrAux acc (mid ++ rest) = parseStrAux (mid.reverse ++ acc) rest
   | [], _, _, _ => rfl
   | c :: mid, rest, acc, h => by
-      have hc := h c List.mem_cons_self; simp only [isStrStopChar, Bool.or_eq_false_iff] at hc; rw [List.cons_append, parseStrAux.eq_def]; dsimp only
-      rw [hc.1, hc.2, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true, parseStrAux_plain mid rest (c :: acc) fun x hx => h x (List.mem_cons_of_mem _ hx), List.reverse_cons, List.append_assoc, List.singleton_append]
+      have hc := h c List.mem_cons_self; simp only [isStrStopChar, Bool.or_eq_false_iff] at hc
+      rw [List.cons_append]; conv => lhs; unfold parseStrAux parseStrStep
+      rw [hc.1, hc.2, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true]
+      exact (parseStrAux_plain mid rest (c :: acc) fun x hx => h x (List.mem_cons_of_mem _ hx)).trans (by rw [List.reverse_cons, List.append_assoc, List.singleton_append])
 private theorem parseStrAux_esc_ne_u (acc : List Char) (e : Char) (r : List Char) (hne : e ≠ 'u') :
     parseStrAux acc ('\\' :: e :: r) = (unescape e).elim (.error "invalid escape") fun ch => parseStrAux (ch :: acc) r := by
-  rw [parseStrAux.eq_def]; simp only [show ('\\' == '"') = false from rfl, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]; split; exact absurd (List.cons.inj ‹_›).1 hne; cases ‹_›; rfl; cases ‹_›
+  conv => lhs; unfold parseStrAux parseStrStep; dsimp only; unfold parseStrStep; dsimp only
+  simp only [beq_eq_false_iff_ne.2 hne, Bool.false_eq_true, ↓reduceIte]; rfl
 private theorem isStrStopByte_hi (b : UInt8) (hb : b.toNat ≥ 128) : isStrStopByte b = false := by
   simp only [isStrStopByte, Bool.or_eq_false_iff, beq_eq_false_iff_ne]; constructor <;> (rintro rfl; exact absurd hb (by decide))
 private theorem isStrStopByte_lo (c : Char) (hc : c.toNat ≤ 127) : isStrStopByte (UInt8.ofNat c.toNat) = isStrStopChar c := by
@@ -476,7 +534,7 @@ private theorem parseStrEscLoop_sound (s : String) (pos : Nat) (cs accL : List C
       rw [hacc1] at h; have hstep1 := splitAt_step_ascii_one hsRest hcle; have hplain := parseStrAux_plain mid (c :: tl) accL hmidNo
       split at h
       · rename_i h34; cases h; obtain rfl : c = '"' := beq_iff_eq.1 ((asciiByte_beq_char c hcle '"' (by decide)).symm.trans h34)
-        exact ⟨tl, hstep1, by rw [← hlen, hcsEq, List.length_append, List.length_cons]; omega, by rw [hcsEq, hplain, parseStrAux.eq_def]; simp⟩
+        exact ⟨tl, hstep1, by rw [← hlen, hcsEq, List.length_append, List.length_cons]; omega, by rw [hcsEq, hplain, parseStrAux, parseStrStep]; simp⟩
       · rename_i h34; obtain rfl : c = '\\' := by have h2 : (c == '"') = false := Bool.eq_false_iff.2 fun ht => h34 ((asciiByte_beq_char c hcle '"' (by decide)).trans ht); simp only [isStrStopChar, h2, Bool.false_or] at hqc; exact beq_iff_eq.1 hqc
         split at h
         · rename_i h117; split at h; rotate_left; · cases h
@@ -484,7 +542,7 @@ private theorem parseStrEscLoop_sound (s : String) (pos : Nat) (cs accL : List C
           obtain ⟨tl2, rfl, hs3, hx0⟩ := stepHexByte hs2 hhex.1.1.1; obtain ⟨tl3, rfl, hs4, hx1⟩ := stepHexByte hs3 hhex.1.1.2
           obtain ⟨tl4, rfl, hs5, hx2⟩ := stepHexByte hs4 hhex.1.2; obtain ⟨tl5, rfl, hs6, hx3⟩ := stepHexByte hs5 hhex.2; rw [hpush] at h
           have ⟨outRest, hsOut, hlenOut, hauxOut⟩ := ih tl5.length (by rw [← hlen, hcsEq, List.length_append]; simp only [List.length_cons]; omega) (pos + utf8Len mid + 6) tl5 _ hs6 h rfl
-          exact ⟨outRest, hsOut, by rw [← hlen, hcsEq, List.length_append]; simp only [List.length_cons]; omega, by rw [hcsEq, hplain]; change (hex4 _ _ _ _).elim _ _ = _; simp only [hex4, hx0, hx1, hx2, hx3, bind, Option.bind, pure, Option.elim]; exact hauxOut⟩
+          exact ⟨outRest, hsOut, by rw [← hlen, hcsEq, List.length_append]; simp only [List.length_cons]; omega, by rw [hcsEq, hplain, parseStrAux_u4]; simp only [hex4, hx0, hx1, hx2, hx3, bind, Option.bind, pure, Option.elim]; exact hauxOut⟩
         · cases hesc : unescapeJsonByte (nextByte s (pos + utf8Len mid + 1)) with | none => rw [hesc] at h; cases h | some ch =>
             rw [hesc] at h; dsimp only at h; have ⟨hposE, hleE, hneU, hescSpec⟩ := unescapeJsonByte_spec hesc
             obtain ⟨tl1, rfl, hs2⟩ := splitAt_nextByte_pos hstep1 hposE hleE; rw [hpush] at h
@@ -495,7 +553,7 @@ private theorem parseStrFast_sound (s : String) (pos : Nat) (cs : List Char) (re
     ∃ rest, SplitAt s pos' rest ∧ rest.length + 1 ≤ cs.length ∧ parseStr cs = .ok (res, rest) := by
   unfold parseStrFast at h; dsimp only at h; have ⟨mid, rest, hcsEq, hmidNo, hscan, hsRest, hextr, _⟩ := scanByteUntil_spec s isStrStopByte isStrStopChar isStrStopByte_hi isStrStopByte_lo isStrStopChar_hi cs pos hs; rw [hscan] at h; split at h
   · cases h; obtain ⟨tl, rfl, hs1⟩ := stepAsc '"' hsRest ‹_›
-    exact ⟨tl, hs1, by rw [hcsEq, List.length_append, List.length_cons]; omega, by rw [parseStr, hcsEq, parseStrAux_plain mid ('"' :: tl) [] hmidNo, parseStrAux.eq_def, List.append_nil, List.reverse_reverse, hextr]; simp⟩
+    exact ⟨tl, hs1, by rw [hcsEq, List.length_append, List.length_cons]; omega, by rw [parseStr, hcsEq, parseStrAux_plain mid ('"' :: tl) [] hmidNo, parseStrAux, parseStrStep, List.append_nil, List.reverse_reverse, hextr]; simp⟩
   · split at h; exact parseStrEscLoop_sound s pos cs [] res pos' hs h; cases h
 
 private theorem step4 {s : String} {p : Nat} {cs : List Char} (c0 c1 c2 c3 : Char) (hs : SplitAt s p cs)

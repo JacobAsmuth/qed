@@ -356,20 +356,18 @@ mutual
         unless lhs.isAppOfArity ``Html.validIn 3 do return none
         let some lemCtxV ← htmlCtxVal? lhs.getAppArgs[1]! | return none
         unless lemCtxV == ctxV do return none
-        let mut hProofs : Array Expr := #[]
+        let mut parsedHyps : Array (Bool × HtmlCtx × Expr × Expr × Expr) := #[]
         for hTy in hyps do
           let some (_, hLhsRaw, hRhs) := hTy.consumeMData.headBeta.eq? | return none
           unless hRhs.consumeMData.isConstOf ``Bool.true do return none
           let hLhs := hLhsRaw.consumeMData.headBeta; let ha := hLhs.getAppArgs
-          if hLhs.isAppOfArity ``Html.validIn 3 then
-            let some hcV ← htmlCtxVal? ha[1]! | return none
-            hProofs := hProofs.push (← proveNode fuel env .html hcV ha[1]! ha[0]! ha[2]!)
-          else if hLhs.isAppOfArity ``Html.validListIn 3 then
-            let some hcV ← htmlCtxVal? ha[1]! | return none
-            hProofs := hProofs.push (← proveNodeList fuel env .html hcV ha[1]! ha[0]! ha[2]!)
-          else return none
-        let pf := mkAppNode lem (baseArgs ++ hProofs)
-        return some pf
+          let isList := hLhs.isAppOfArity ``Html.validListIn 3
+          unless isList || hLhs.isAppOfArity ``Html.validIn 3 do return none
+          let some hcV ← htmlCtxVal? ha[1]! | return none
+          parsedHyps := parsedHyps.push (isList, hcV, ha[1]!, ha[0]!, ha[2]!)
+        let hProofs ← parsedHyps.mapM fun (isList, hcV, hcE, hm, hNode) =>
+          if isList then proveNodeList fuel env .html hcV hcE hm hNode else proveNode fuel env .html hcV hcE hm hNode
+        return some (mkAppNode lem (baseArgs ++ hProofs))
 
   @[noinline] private partial def proveHtmlNode (fuel : Nat) (env : Environment) (ctxV : HtmlCtx) (ctxE msgTy node goalTy : Expr) : ProveValidM (Option Expr) := do
     let a := node.getAppArgs; let fn? := node.getAppFn.constName?; let recH := proveNode fuel env .html ctxV ctxE msgTy
@@ -400,11 +398,12 @@ mutual
           if env.contains lem then
             let k := sz - 3; let pf := mkAppNode lem (a.extract 0 k ++ #[toExpr ctxV.inForm] ++ a.extract k sz)
             if ← Meta.isTypeCorrect pf then return some pf
-        if fn.getString! == "view" && (sz == 1 || sz == 2) then
-          let lem := fn.getPrefix ++ `_validIn_view
-          if let some (.thmInfo ti) := env.find? lem then
-            if let some pf ← tryApplyStatelessValidLem fuel env lem ti.type ctxV msgTy (if sz == 2 then some a[1]! else none) then
-              return some pf
+        if let .str pfx "view" := fn then
+          if sz == 1 || sz == 2 then
+            let lem := pfx ++ `_validIn_view
+            if let some (.thmInfo ti) := env.find? lem then
+              if let some pf ← tryApplyStatelessValidLem fuel env lem ti.type ctxV msgTy (if sz == 2 then some a[1]! else none) then
+                return some pf
         if ← isUnfoldableUserDef env true fn then
           if let some (.defnInfo d) := env.find? fn then
             if !d.value.getUsedConstants.any fun c => c == fn || c == ``WellFounded.fix then

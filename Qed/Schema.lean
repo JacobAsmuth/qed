@@ -210,30 +210,20 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
   | 0 => acc
   | fuel + 1 => stx.getArgs.foldl (fun a ch => collectStxLits extract ch a fuel) (match extract stx with | some v => pushUnique acc v | none => acc)
 
-@[noinline] private def tryCheckPropWithTactic (goalTerm : Term) (tacStx : TSyntax `tactic) : CommandElabM Bool :=
-  Elab.withEnableInfoTree false <| Qed.Diag.probeTermElabOk do discard <| elabTermEnsuringType (← `(by $tacStx:tactic)) (← elabType goalTerm); synthesizeSyntheticMVarsNoPostponing; return true
-
 @[noinline] private def resolveSchemaDeclName (isPrivate : Bool) (declBase : Name) : CommandElabM Name := do
   let full := (← getCurrNamespace) ++ declBase
   if isPrivate then return mkPrivateName (← getEnv) full else return full
 
-@[noinline] private def proveExprWithTactic (goalTy : Expr) (tacStx : TSyntax `tactic) : CommandElabM (Option Expr) := do
-  let saved ← get
-  try
-    let pf? ← Elab.withEnableInfoTree false <| liftTermElabM do
-      let pf ← elabTermEnsuringType (← `(by $tacStx:tactic)) (some goalTy)
-      synthesizeSyntheticMVarsNoPostponing
-      let pf ← instantiateMVars pf
-      if pf.hasMVar || pf.hasSorry then return none else return some pf
-    if (← get).messages.hasErrors || pf?.isNone then set saved; return none
-    return pf?
-  catch _ => set saved; return none
+@[noinline] private def elabExprOfTy (t : Term) (ty : Expr) (noInfo : Bool := true) : CommandElabM Expr :=
+  let run := liftTermElabM do
+    let e ← elabTermEnsuringType t (some ty); synthesizeSyntheticMVarsNoPostponing; instantiateMVars e
+  if noInfo then Elab.withEnableInfoTree false run else run
 
-@[noinline] private def proveGoalTermWithTactic (goalTerm : Term) (tacStx : TSyntax `tactic) : CommandElabM (Option (Expr × Expr)) := do
+@[noinline] private def proveWithTacticCore (mkGoal : TermElabM Expr) (tacStx : TSyntax `tactic) : CommandElabM (Option (Expr × Expr)) := do
   let saved ← get
   try
     let res? ← Elab.withEnableInfoTree false <| liftTermElabM do
-      let ty ← elabType goalTerm
+      let ty ← mkGoal
       let pf ← elabTermEnsuringType (← `(by $tacStx:tactic)) (some ty)
       synthesizeSyntheticMVarsNoPostponing
       let (ty, pf) := (← instantiateMVars ty, ← instantiateMVars pf)
@@ -241,6 +231,18 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
     if (← get).messages.hasErrors || res?.isNone then set saved; return none
     return res?
   catch _ => set saved; return none
+
+private def tryCheckPropWithTactic (goalTerm : Term) (tacStx : TSyntax `tactic) : CommandElabM Bool :=
+  Option.isSome <$> proveWithTacticCore (elabType goalTerm) tacStx
+private def proveExprWithTactic (goalTy : Expr) (tacStx : TSyntax `tactic) : CommandElabM (Option Expr) :=
+  Option.map Prod.snd <$> proveWithTacticCore (pure goalTy) tacStx
+private def proveGoalTermWithTactic (goalTerm : Term) (tacStx : TSyntax `tactic) : CommandElabM (Option (Expr × Expr)) :=
+  proveWithTacticCore (elabType goalTerm) tacStx
+
+@[noinline] private def elabRefinedFieldExpr (valTerm : Term) (valTyE predE : Expr) (pfTac : TSyntax `tactic) (valStx : Syntax) (errMsg : String → MessageData) : CommandElabM Expr := do
+  let vE ← elabExprOfTy valTerm valTyE (noInfo := false)
+  let some pfE ← proveExprWithTactic (mkApp predE vE) pfTac | throwErrorAt valStx (errMsg (stxSnippet valStx))
+  return mkApp4 (Lean.mkConst ``Qed.Field.mk) valTyE predE vE pfE
 
 @[noinline] private def addSchemaThm (isPrivate : Bool) (declBase : Name) (ref : Syntax) (ty pf : Expr) : CommandElabM Unit := do
   let name ← resolveSchemaDeclName isPrivate declBase
@@ -279,17 +281,13 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
 @[noinline] private def synthesizeFieldWitnessExpr? (pfTac : TSyntax `tactic) (rf : ResolvedField) (paramTy : Expr) (rawWheres : Array Syntax) : CommandElabM (Option Expr) := do
   if !rf.isRefined then
     if !rf.hasInhab then return none
-    return some (← Elab.withEnableInfoTree false <| liftTermElabM do
-      let e ← elabTermEnsuringType (← `((default : $(rf.valTy)))) (some paramTy)
-      synthesizeSyntheticMVarsNoPostponing; instantiateMVars e)
-  let args := paramTy.getAppArgs
-  let (valTyE, predE) := (args[0]!, args[1]!)
+    return some (← elabExprOfTy (← Lang.runPQ `((default : $(rf.valTy)))) paramTy)
+  let args := paramTy.getAppArgs; let (valTyE, predE) := (args[0]!, args[1]!)
   Lang.foldlCmd (← Lang.runPQ (mkWitnessCandsPure rf rawWheres)) none fun acc? cand => do
     if acc?.isSome then return acc?
     let saved ← get
     try
-      let vE ← Elab.withEnableInfoTree false <| liftTermElabM do
-        let e ← elabTermEnsuringType cand (some valTyE); synthesizeSyntheticMVarsNoPostponing; instantiateMVars e
+      let vE ← elabExprOfTy cand valTyE
       if (← get).messages.hasErrors then set saved; return none
       match ← proveExprWithTactic (mkApp predE vE) pfTac with
       | some pfE => return some (mkApp4 (Lean.mkConst ``Qed.Field.mk) valTyE predE vE pfE)
@@ -381,16 +379,11 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
         let mut curApp := ctorExpr
         for ((f, (valStx, valTerm)), i) in (fs.zip rawVals).zipIdx do
           let paramTy ← nextCtorParamTy curApp
-          if !sc.refined[i]! then
-            let fE ← liftTermElabM do let e ← elabTermEnsuringType valTerm (some paramTy); synthesizeSyntheticMVarsNoPostponing; instantiateMVars e
-            curApp := mkApp curApp fE
+          if !sc.refined[i]! then curApp := mkApp curApp (← elabExprOfTy valTerm paramTy (noInfo := false))
           else
-            let args := paramTy.getAppArgs; let (valTyE, predE) := (args[0]!, args[1]!)
-            let vE ← liftTermElabM do let e ← elabTermEnsuringType valTerm (some valTyE); synthesizeSyntheticMVarsNoPostponing; instantiateMVars e
-            let some pfE ← proveExprWithTactic (mkApp predE vE) pfTac | do
-              let s := stxSnippet valStx
-              throwErrorAt valStx m!"Schema `{tId}` example `{exId}` failed `where` constraint on field `{f.getId}`:\n  • value `{if s.isEmpty then "<value>" else s}` does not satisfy `{sc.whereLabels[i]!}`\n\nHint: Update `{f.getId}` in example `{exId}` so it satisfies `{sc.whereLabels[i]!}`, or weaken the `where` rule."
-            curApp := mkApp curApp (mkApp4 (Lean.mkConst ``Qed.Field.mk) valTyE predE vE pfE)
+            let args := paramTy.getAppArgs
+            curApp := mkApp curApp (← elabRefinedFieldExpr valTerm args[0]! args[1]! pfTac valStx fun s =>
+              m!"Schema `{tId}` example `{exId}` failed `where` constraint on field `{f.getId}`:\n  • value `{if s.isEmpty then "<value>" else s}` does not satisfy `{sc.whereLabels[i]!}`\n\nHint: Update `{f.getId}` in example `{exId}` so it satisfies `{sc.whereLabels[i]!}`, or weaken the `where` rule.")
         if let some info := sc.invInfo? then
           let invGoalTy ← nextCtorParamTy curApp
           let some invPf ← proveExprWithTactic invGoalTy (← Lang.runPQ (mkInvTacPure pfTac info)) |
@@ -414,8 +407,7 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
         let some curApp := acc? | return none
         let paramTy ← nextCtorParamTy curApp
         let fE? ← match finalDefs[i]! with
-          | some d => some <$> (Elab.withEnableInfoTree false <| liftTermElabM do
-              let e ← elabTermEnsuringType d (some paramTy); synthesizeSyntheticMVarsNoPostponing; instantiateMVars e)
+          | some d => some <$> elabExprOfTy d paramTy
           | none => synthesizeFieldWitnessExpr? pfTac rf paramTy whereRawExprs[i]!
         return fE?.map (mkApp curApp)
       if let some curApp0 := built? then
@@ -620,14 +612,10 @@ private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α)
       let (exName, valStx) : Ident × Syntax := (⟨exStx.getArg 1⟩, exStx.getArg 3)
       let valTerm ← liftMacroCmd (lowerSimpleQedExpr .val valStx)
       if cbns.isEmpty then
-        let (valTyE, predE, vE) ← liftTermElabM do
-          let valTyE ← elabType rawTy
-          let vE ← elabTermEnsuringType valTerm (some valTyE); synthesizeSyntheticMVarsNoPostponing
-          return (← instantiateMVars valTyE, Lean.mkConst validFull, ← instantiateMVars vE)
-        let some pfE ← proveExprWithTactic (mkApp predE vE) pfTac | do
-          let s := stxSnippet valStx
-          throwErrorAt valStx m!"Field `{tId}` example `{exName.getId}` failed `where` constraint:\n  • value `{if s.isEmpty then "<value>" else s}` does not satisfy `{whereLabel}`\n\nHint: Update example `{exName.getId}` so it satisfies `{whereLabel}`, or weaken the `where` rule."
-        addSchemaDef isPrivate (tId ++ exName.getId) exName (Lean.mkConst tFull) (mkApp4 (Lean.mkConst ``Qed.Field.mk) valTyE predE vE pfE)
+        let valTyE ← liftTermElabM do instantiateMVars (← elabType rawTy)
+        let fieldE ← elabRefinedFieldExpr valTerm valTyE (Lean.mkConst validFull) pfTac valStx fun s =>
+          m!"Field `{tId}` example `{exName.getId}` failed `where` constraint:\n  • value `{if s.isEmpty then "<value>" else s}` does not satisfy `{whereLabel}`\n\nHint: Update example `{exName.getId}` so it satisfies `{whereLabel}`, or weaken the `where` rule."
+        addSchemaDef isPrivate (tId ++ exName.getId) exName (Lean.mkConst tFull) fieldE
         if idx == 0 then emitSatisfiableCmdsRaw isPrivate t cbns cbts tApp exStx (mkIdentFrom exName (tId ++ exName.getId))
       else
         let checked ← mkCheckedFieldVal true false predTerm valTerm valStx pfTac fun _ => m!""

@@ -767,7 +767,7 @@ private def isSlowKernelStrPrim (c : Name) : Bool :=
 private def isSlowKernelArrPrim (c : Name) : Bool :=
   c == ``Array.foldl || c == ``Array.foldlM || c == ``Array.map || c == ``Array.filter ||
   c == ``Array.any || c == ``Array.all || c == ``Array.contains || c == ``Array.reverse ||
-  c == ``Array.range || c == ``Array.eraseIdx
+  c == ``Array.range || c == ``Array.eraseIdx || c == ``Array.instBEq || c == ``Array.isEqv
 
 private def isSlowKernelByteArrPrim (c : Name) : Bool :=
   c == ``ByteArray.extract || c == ``ByteArray.copySlice ||
@@ -1382,6 +1382,39 @@ initialize normKernelSimpCache : IO.Ref (Std.HashMap (Name × Bool × Bool × Bo
     (simpTheorems := #[st]) (congrTheorems := ← getSimpCongrTheorems)
   simpGoalOnly g ctx
 
+private def isStyleContrastGoal (e : Expr) : Bool :=
+  (collectCompConsts e).any fun c =>
+    c == `Qed.Style.coversAll || c == `Qed.Style.checkContrast ||
+    c == `Qed.Style.coversStyle || c == `Qed.Style.missingTokens ||
+    c == `Qed.Style.contrastOk || c == `Qed.Style.darkComplete ||
+    c == `Qed.findStylesContrastViolations || c == `Qed.checkStylesContrast
+
+private def appCoreStyleBases : Array Name := #[
+  `Qed.Internal.mkAppCore, `Qed.Internal.mkRoutedAppCore, `Qed.Internal.App.withDehydrateCore,
+  `Qed.Internal.App.withFullDehydrate, `Qed.Internal.App.guardRehydrate, `Qed.Internal.App.guardRehydrateCore,
+  `Qed.Internal.App.setInitAndUpdate, `Qed.Internal.App.setInitUpdateHydrate, `Qed.Internal.App.liftModel]
+
+/-- Rewrite `App.styles` projections through non-exposed `mkAppCore`/`withStylesheets` wrappers
+    so `Style.coversAll`/`Style.checkContrast` goals close via fast kernel `Eq.refl` instead of `cbv`. -/
+@[noinline] private def tryElimAppStyles (g : MVarId) : MetaM (Option MVarId) := do
+  let env ← getEnv
+  let tgt ← g.withContext do instantiateMVars (← g.getType)
+  let addApps (cs acc : Array Name) : Array Name :=
+    cs.foldl (init := acc) fun out c =>
+      if out.contains c then out
+      else match env.find? c with
+        | some (.defnInfo d) => if d.type.getAppFn.isConstOf `Qed.App then out.push c else out
+        | _ => out
+  let app0 := addApps (collectCompConsts tgt) #[]
+  let appUnfolds := app0.foldl (init := app0) fun out c =>
+    match env.find? c with | some (.defnInfo d) => addApps (collectCompConsts d.value) out | _ => out
+  let extraStyles := appCoreStyleBases.filterMap fun b =>
+    let nm := b.appendAfter "_styles"; if env.contains nm then some nm else none
+  let st ← addSimpNamesWithEqns {} (appProjSimpNames env #["styles"] ++ extraStyles ++ appUnfolds) (dsimpOnly := false) (withEqns := false)
+  let ctx ← Simp.mkContext (config := { decide := false, zeta := false, zetaDelta := false, beta := true, iota := true, proj := true })
+    (simpTheorems := #[st]) (congrTheorems := ← getSimpCongrTheorems)
+  simpGoalOnly g ctx
+
 /-- Close a ground goal quickly without blowing elaborator `maxRecDepth`.
     Returns `some true` if proved, `some false` if refuted via `cbv`, or `none` if undecided. -/
 def tryCloseGroundKernelCore (g : MVarId) (check : Bool := true) : MetaM (Option Bool) := do
@@ -1401,6 +1434,13 @@ def tryCloseGroundKernelCore (g : MVarId) (check : Bool := true) : MetaM (Option
       | some g' =>
           gCur := g'
           tgt ← gCur.withContext do instantiateMVars (← gCur.getType)
+    if isModule && hasDirectConst tgt (· == `Qed.App.styles) then
+      if saved?.isNone then saved? := some (← saveState)
+      match ← tryElimAppStyles gCur with
+      | none => return some true
+      | some g' =>
+          gCur := g'
+          tgt ← gCur.withContext do instantiateMVars (← gCur.getType)
     let directNorm := (collectCompConsts tgt).any isKernelNormTarget
     let localUnfolds := if directNorm then #[] else collectLocalNormUnfolds env tgt
     if directNorm || !localUnfolds.isEmpty then
@@ -1412,7 +1452,8 @@ def tryCloseGroundKernelCore (g : MVarId) (check : Bool := true) : MetaM (Option
           tgt ← gCur.withContext do instantiateMVars (← gCur.getType)
     let isHeavy := (findReachableConstPair env tgt isHeavyBitwiseLoop).isSome
     let mut triedCbv := false
-    if !isHeavy && (findKernelBlowupCause env tgt (includeByteOps := true) (minSlowStrBytes := 32) (minLenBytes := 64)).isSome then
+    let includeBytes := !isStyleContrastGoal tgt
+    if !isHeavy && (findKernelBlowupCause env tgt (includeByteOps := includeBytes) (minSlowStrBytes := 32) (minLenBytes := 64)).isSome then
       triedCbv := true
       match ← tryCloseGroundCbv gCur (allowHeavy := true) with
       | some true => return some true
@@ -2093,9 +2134,85 @@ private def stxMentionsSlowStrIdent (stx : Syntax) : Bool :=
       s == "String.toList" || s == "String.Internal.toArray" || s == "ByteArray.utf8Decode?" ||
       s == "String.length" || s == "String.toLower" || s == "String.toUpper" ||
       s == "String.Pos.Raw.extract" || s == "String.fromUTF8?" || s == "ByteArray.validateUTF8" ||
-      s == "String.intercalate"
+      s == "String.intercalate" || s == "String.ofList" || s == "ByteArray.beq" ||
+      s == "Array.isEqv" || s == "Nat.repr"
   | .node _ _ args => args.any stxMentionsSlowStrIdent
   | _ => false
+
+private def isShortLitList : Nat → Expr → Bool
+  | _, .app (.const ``List.nil _) _ => true
+  | 0, _ => false
+  | fuel + 1, .app (.app (.app (.const ``List.cons _) _) hd) tl =>
+      !hd.hasLooseBVars && !hd.hasFVar && isShortLitList fuel tl
+  | _, _ => false
+
+private def isPropReturnType : Expr → Bool
+  | .forallE _ _ b _ | .mdata _ b => isPropReturnType b
+  | .sort .zero => true
+  | _ => false
+
+private def pureSpecHostileMsgs : Array (UInt8 × String) := #[
+  (1, "uses `String.ofList`, which builds `O(n²)` `List.concat` terms in kernel reduction. Use `Qed.Str.ofListFast` or `Qed.Str.ofAsciiBytes` instead"),
+  (2, "uses `ByteArray` equality (`ByteArray.beq` / `BEq.beq`), which triggers `O(n²)` `Array.isEqvAux` `Nat.brecOn` in kernel reduction. Use `Qed.Str.bytesEqSpec` instead"),
+  (4, "uses `Array` equality (`Array.isEqv` / `BEq.beq`), which triggers `O(n²)` `Array.isEqvAux` `Nat.brecOn` in kernel reduction. Use `Qed.Str.arrayEqSpec` instead"),
+  (8, "uses `Nat.repr`, which is non-exposed under Lean 4.36 `module` and blocks kernel reduction. Use `Qed.Str.natToString` instead")
+]
+
+/-- Scan computational positions of `e` for Round 4 kernel-hostile primitives.
+    Bit 0: `String.ofList`, bit 1: `ByteArray` BEq, bit 2: `Array` BEq/`isEqv`, bit 3: `Nat.repr`. -/
+private def scanPureSpecHostile (e : Expr) : UInt8 :=
+  let rec go (e : Expr) (mask : UInt8) : UInt8 :=
+    if mask == 0xF then mask
+    else match e with
+      | .const c _ =>
+          if c == ``String.ofList then mask ||| 1
+          else if c == ``ByteArray.beq || c == ``ByteArray.instBEq then mask ||| 2
+          else if c == ``Array.instBEq || c == ``Array.isEqv || c == ``Array.isEqvAux then mask ||| 4
+          else if c == ``Nat.repr then mask ||| 8
+          else mask
+      | .app f a =>
+          let fn := e.getAppFn
+          if fn.isConstOf ``of_decide_eq_true || fn.isConstOf ``Eq.refl ||
+             fn.isConstOf ``Eq.ndrec || fn.isConstOf ``Eq.rec || fn.isConstOf ``Eq.mp || fn.isConstOf ``Eq.mpr then mask
+          else if (fn.isConstOf ``Subtype.mk || fn.isConstOf `Qed.Field.mk) && e.getAppNumArgs == 4 then
+            match f with | .app _ val => go val mask | _ => mask
+          else if f.isConstOf ``String.ofList then
+            go a (if isShortLitList 15 a then mask else mask ||| 1)
+          else if fn.isConstOf ``BEq.beq && e.getAppNumArgs == 4 then
+            let tyArg := e.getAppArgs[0]!.consumeMData
+            let mask1 := if tyArg.isConstOf ``ByteArray then mask ||| 2 else if tyArg.isAppOf ``Array then mask ||| 4 else mask
+            go a (go f mask1)
+          else go a (go f mask)
+      | .lam _ _ b _ => go b mask
+      | .letE _ _ v b _ => go b (go v mask)
+      | .mdata _ b | .proj _ _ b => go b mask
+      | _ => mask
+  go e 0
+
+@[noinline] private def checkPureSpecDef (env : Environment) (ref : Syntax) (declName : Name) (d : DefinitionVal) :
+    Elab.Command.CommandElabM Unit := do
+  match env.header.mainModule.getRoot with
+  | `QedElab | `Js | `Cli | `Bench => return
+  | _ => pure ()
+  if isMarkedMeta env declName || isAuxRecursor env declName then return
+  let userNm := privateToUserName declName
+  let isGenBeq := match userNm with | .str _ "beq" => true | .str _ s => s.startsWith "instBEq" | _ => false
+  if userNm.isInternal || isGenBeq || isPropReturnType d.type then return
+  let isRuntime := d.type.getUsedConstants.any fun c =>
+    c == ``IO || c == ``EIO || c == ``EST || c == ``BaseIO ||
+    c == ``CoreM || c == ``MetaM || c == ``TermElabM ||
+    c == ``Command.CommandElabM || c == ``TacticM || c == ``MacroM || c == `Qed.Server.ThreadProg
+  if isRuntime then return
+  let isExposed := !env.header.isModule ||
+    match (env.setExporting true).find? declName with | some ci => ci.hasValue | none => true
+  if !isExposed then return
+  let mask0 := scanPureSpecHostile d.value
+  let mask := if (mask0 &&& 4) != 0 && !(d.type.isForall || maxArrLitSize env d.value >= 16) then mask0 &&& (~~~4) else mask0
+  if mask == 0 then return
+  for (bit, msg) in pureSpecHostileMsgs do
+    if (mask &&& bit) != 0 then
+      Lean.Linter.logLintIf linter.qedKernelStringToList ref
+        m!"pure spec '{userNm}' {msg} (suppress with `set_option linter.qedKernelStringToList false`)."
 
 private def infoTreeHasGuardMsgs : Nat → Elab.InfoTree → Bool
   | 0, _ => false
@@ -2118,11 +2235,21 @@ private def infoTreeHasGuardMsgs : Nat → Elab.InfoTree → Bool
         checkKernelStringToListPair env ref fuel args[1]! args[3]!
         return
       if !isKernelReductionProof env 32 pf' then return
-      let some (cause, prim) := findKernelBlowupCause env ty (includeByteOps := false) | return
+      match findKernelBlowupCause env ty (includeByteOps := false) with
+      | none =>
+          if (scanPureSpecHostile ty &&& 1) != 0 then
+            Lean.Linter.logLintIf linter.qedKernelStringToList ref
+              m!"kernel reduction (`rfl`/`decide`) evaluates `String.ofList`, which builds `O(n²)` `List.concat` terms in the Lean kernel. Use `Qed.Str.ofListFast` / `Qed.Str.ofAsciiBytes`, or prove with `by cbv` or `by qedCloseGround`."
+          return
+      | some (cause, prim) =>
       if isSlowKernelArrPrim prim || isSlowKernelByteArrPrim prim then
         let via := if cause == prim then m!"`{.ofConstName prim}`" else m!"`{.ofConstName prim}` through `{.ofConstName cause}`"
+        let repl :=
+          if prim == ``ByteArray.beq || prim == ``ByteArray.instBEq then "Use `Qed.Str.bytesEqSpec`, or prove with `by cbv` or `by qedCloseGround`."
+          else if prim == ``Array.instBEq || prim == ``Array.isEqv then "Use `Qed.Str.arrayEqSpec`, or prove with `by cbv` or `by qedCloseGround`."
+          else "Prove with `by cbv` or `by qedCloseGround`, or operate on `.toList`."
         Lean.Linter.logLintIf linter.qedKernelStringToList ref
-          m!"kernel reduction (`rfl`/`decide`) evaluates {via} on a large collection (`>= 32` items), which runs `O(n²)` `Nat.brecOn`/`List.getElem`/`List.concat` in the Lean kernel (+300 MB to +3.6 GB at 400-1000 elements). Prove with `by cbv` or `by qedCloseGround`, or operate on `.toList`."
+          m!"kernel reduction (`rfl`/`decide`) evaluates {via} on a large collection (`>= 32` items), which runs `O(n²)` `Nat.brecOn`/`List.getElem`/`List.concat` in the Lean kernel (+300 MB to +3.6 GB at 400-1000 elements). {repl}"
       else
         if (prim == ``String.fromUTF8? || prim == ``ByteArray.validateUTF8 || prim == ``String.intercalate) &&
             max (maxStrLitBytes env ty) (maxArrLitSize env ty) < 32 then
@@ -2185,13 +2312,18 @@ private def isExampleDeclStx (stx : Syntax) : Bool :=
       return
     unless stx.getKind == ``Lean.Parser.Command.declaration do return
     let env ← getEnv
-    let checkedDecls ← trees.foldlM (init := false) fun checked t =>
-      (Lean.Linter.getDeclsByBody t).foldlM (init := checked) fun acc declName =>
+    let (checkedDecls, _) ← trees.foldlM (init := (false, ({} : Std.HashSet Name))) fun acc0 t =>
+      (Lean.Linter.getDeclsByBody t).foldlM (init := acc0) fun (checked, seen) declName => do
+        if seen.contains declName then return (checked, seen)
+        let seen' := seen.insert declName
         match env.find? declName with
         | some (.thmInfo info) => do
             checkKernelStringToListPair env stx 64 info.type info.value
-            return true
-        | _ => return acc
+            return (true, seen')
+        | some (.defnInfo d) => do
+            checkPureSpecDef env stx declName d
+            return (true, seen')
+        | _ => return (checked, seen')
     if !checkedDecls && isExampleDeclStx stx then
       let valStx := (stx.getArg 1).getArg 2
       let proofStx := if valStx.getKind == ``Lean.Parser.Command.declValSimple && valStx.getNumArgs >= 2 then valStx.getArg 1 else valStx
@@ -2204,8 +2336,55 @@ private def isExampleDeclStx (stx : Syntax) : Bool :=
             | none => goTrees rest
       goTrees trees.toList
 
+/-! ## Compile-Time Proof-DAG Size Linter (`linter.qedProofSize`) -/
+
+register_option linter.qedProofSize : Bool := {
+  defValue := true
+  descr := "warn when any elaborated theorem's proof term exceeds `linter.qedProofSize.threshold` Expr objects"
+}
+
+register_option linter.qedProofSize.threshold : Nat := {
+  defValue := 25000
+  descr := "maximum Expr object count (`Expr.numObjs`) before `linter.qedProofSize` warns"
+}
+
+private abbrev ProofSizeLinterState := Nat × PersistentHashMap Name ConstantInfo
+
+@[noinline] private def runQedProofSizeLinter (stx : Syntax) (prev : ProofSizeLinterState) :
+    Elab.Command.CommandElabM ProofSizeLinterState := do
+  let env ← getEnv
+  let curGen := env.constGen
+  if curGen == prev.1 then return prev
+  let curMap := env.checked.get.constants.map₂
+  let nextSt : ProofSizeLinterState := (curGen, curMap)
+  if (← read).suppressElabErrors then return nextSt
+  if (← get).messages.hasErrors then return nextSt
+  if stx.getKind == ``Lean.Parser.Command.eoi || stx.getKind == ``Lean.guardMsgsCmd then return nextSt
+  let prevMap := prev.2
+  let checkCmd : Syntax → Elab.Command.CommandElabM Unit := Lean.withSetOptionIn fun innerStx => do
+    unless Lean.Linter.getLinterValue linter.qedProofSize (← Lean.Linter.getLinterOptions) do return
+    let thresh := linter.qedProofSize.threshold.get (← getOptions)
+    let mut big : Array (Name × Nat) := #[]
+    for (nm, ci) in curMap do
+      if !prevMap.contains nm then
+        if let .thmInfo ti := ci then
+          let rawN ← ti.value.numObjs
+          if rawN > thresh then
+            let n ← (ShareCommon.shareCommon ti.value).numObjs
+            if n > thresh then
+              big := big.push (privateToUserName nm, n)
+    if big.isEmpty then return
+    let sorted := big.qsort fun a b => if a.2 != b.2 then a.2 > b.2 else a.1.toString < b.1.toString
+    for (name, n) in sorted do
+      Lean.Linter.logLint linter.qedProofSize innerStx
+        m!"proof term '{name}' has {n} Expr objects (threshold {thresh}); consider compositional lemmas or kernel-fast Qed.Str.* specs (suppress with `set_option linter.qedProofSize false`)."
+  checkCmd stx
+  return nextSt
+
 initialize do
   Elab.Command.addLinter qedKernelStringToListLinter
+  discard <| Elab.Command.registerStatefulLinter (σ := ProofSizeLinterState) (τ := Unit) (0, {})
+    (post := fun stx prev _ _ _ => runQedProofSizeLinter stx prev)
   Tactic.tacticElabAttribute.addBuiltin ``qedWithFreshHeartbeatsTac ``elabQedWithFreshHeartbeats elabQedWithFreshHeartbeats
   Tactic.tacticElabAttribute.addBuiltin ``qedNonlinearCloseTac ``elabQedNonlinearClose elabQedNonlinearClose
   Tactic.tacticElabAttribute.addBuiltin ``qedCloseGroundTac ``elabQedCloseGround elabQedCloseGround

@@ -453,6 +453,8 @@ service PrincipalOps:
 private def testMockHmacHex (key msg : String) : String :=
   Qed.Crypto.hmacSha256Hex key msg
 
+-- Heavy multi-step Stripe webhook `cbv` stress test (~60k Expr objs in `example_stripeValidMultiV1Sig200`).
+set_option linter.qedProofSize false in
 server stateless PrincipalApi:
   use db : PrincipalDb
   use ops : PrincipalOps

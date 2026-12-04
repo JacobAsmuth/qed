@@ -416,6 +416,8 @@ fn countStrCharsDemo(s: String) -> Nat:
 private theorem longStr_toLower_ground : (longUtf8HalfA ++ longUtf8HalfB).toLower.isEmpty = false := by qedCloseGroundKernel
 private theorem longStr_fromUTF8_ground : (String.fromUTF8? (longUtf8HalfA ++ longUtf8HalfB).toUTF8).isSome = true := by qedCloseGroundKernel
 private theorem longStr_rawExtract_ground : (String.Pos.Raw.extract (longUtf8HalfA ++ longUtf8HalfB) ⟨0⟩ ⟨20⟩).isEmpty = false := by qedCloseGroundKernel
+-- 400-item `cbv` intercalate stress test (~28.5k Expr objs).
+set_option linter.qedProofSize false in
 private theorem longStr_intercalate_ground : (String.intercalate "," ((List.range 400).map toString)).utf8ByteSize = 1489 := by qedCloseGroundKernel
 private theorem longArr_range_fold_ground : ((Array.range 400).foldl (· + ·) 0) = 79800 := by qedCloseGroundKernel
 private theorem longArr_filter_map_ground : (((Array.range 400).filter (· % 2 == 0)).map (· + 1)).size = 200 := by qedCloseGroundKernel
@@ -424,6 +426,8 @@ private theorem longArr_countWhere_ground : (Array.mk (List.range 400)).countWhe
 private theorem longArr_isSortedBy_ground : (Array.mk (List.range 400)).isSortedBy id := by qedCloseGroundKernel
 private theorem sanitizeHeader_long_dirty_ground :
     (Qed.Server.sanitizeHeader (longUtf8HalfA ++ "\r\n" ++ longUtf8HalfB)).utf8ByteSize = (longUtf8HalfA ++ longUtf8HalfB).utf8ByteSize := by qedCloseGroundKernel
+-- 400-char UTF-8 `cbv` LIKE-escape stress test (~31.5k Expr objs).
+set_option linter.qedProofSize false in
 private theorem escapeLike_long_ground :
     (Qed.Server.Db.escapeLikePattern (longUtf8HalfA ++ "%" ++ longUtf8HalfB)).utf8ByteSize = (longUtf8HalfA ++ longUtf8HalfB).utf8ByteSize + 2 := by qedCloseGroundKernel
 private theorem scanByteUntil_long_ground :
@@ -461,6 +465,42 @@ example : "A TWENTY CHARACTER STRING".toLower.isEmpty = false := by decide +kern
 
 expect_warn "evaluates `Array.range` on a large collection" in
 example : (Array.range 40).size = 40 := by decide
+
+expect_warn "Use `Qed.Str.ofListFast` or `Qed.Str.ofAsciiBytes`" in
+private def warnSpecOfList (cs : List Char) : String := String.ofList cs
+
+expect_warn "Use `Qed.Str.bytesEqSpec`" in
+private def warnSpecBytesEq (a b : ByteArray) : Bool := a == b
+
+expect_warn "Use `Qed.Str.arrayEqSpec`" in
+private def warnSpecArrEq (a b : Array Nat) : Bool := a == b
+
+expect_warn "Use `Qed.Str.natToString`" in
+private def warnSpecNatRepr (n : Nat) : String := Nat.repr n
+
+#guard_msgs (warning) in
+set_option linter.qedKernelStringToList false in
+private def okSuppressedSpec (n : Nat) (cs : List Char) : String := Nat.repr n ++ String.ofList cs
+
+#guard_msgs (warning) in
+private def okIoExemptSpec (n : Nat) (cs : List Char) : IO String := pure (Nat.repr n ++ String.ofList cs)
+
+expect_warn "proof term 'VerificationChecks.warnBigUserThm' has" in
+set_option linter.qedProofSize.threshold 50 in
+private theorem warnBigUserThm : (List.range 20).length = 20 := by cbv
+
+expect_warn "proof term 'VerificationChecks.WarnProofSizeComp." in
+set_option linter.qedProofSize.threshold 50 in
+component WarnProofSizeComp:
+  state x : Nat = 0
+  action inc: x += 1
+  invariant nonneg: x >= 0
+  view: <span>{x}</span>
+
+#guard_msgs (warning) in
+set_option linter.qedProofSize false in
+set_option linter.qedProofSize.threshold 10 in
+private theorem okSuppressedProofSize : (List.range 20).length = 20 := by cbv
 
 theorem cbv_encodeHex_computed_uint8 : (Qed.Proto.encodeHex (ByteArray.mk #[0xab])).toUpper = "AB" := by qedCloseGround
 theorem cbv_b64_computed_uint8 : (Qed.Base64.encode "hi".toUTF8).toUpper = "AGK=" := by cbv

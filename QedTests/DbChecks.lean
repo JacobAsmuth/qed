@@ -208,6 +208,8 @@ database CompositeIdxDb:
 
     policy read, write requires some(row.ownerId) == ctx.userId
 
+-- Heavy multi-step composite-key `cbv` stress test (~53k Expr objs in `example_compositeKeyInMemEval`).
+set_option linter.qedProofSize false in
 server stateless CompositeIdxApi:
   use db : CompositeIdxDb
 

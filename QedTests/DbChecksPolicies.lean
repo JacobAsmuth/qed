@@ -156,8 +156,11 @@ expect_err "Tactic `decide` proved that the proposition" in
 /-! ## Phase 1 Policy Expressiveness: `database fn`, Two-State `policy update`, `policy count`, `policy read_meta`, `policy read(cols) [by ...]` -/
 database CloudPolicyDb:
   local
+  migration_url local
   fn isOperator() -> Bool:
     any op in operators: some(op.userId) == ctx.userId
+  fn accountExists(uid: String) -> Bool:
+    any a in accounts: a.id == uid
   fn canReadApp(appId: String, ownerId: String) -> Bool:
     some(ownerId) == ctx.userId or
     (any m in app_members: m.appId == appId and some(m.userId) == ctx.userId and m.status == "accepted")
@@ -190,7 +193,7 @@ database CloudPolicyDb:
     policy insert requires some(row.ownerId) == ctx.userId
     policy update requires
       (canAdminApp(old.id, old.ownerId) and row.ownerId == old.ownerId) or
-      (some(old(row.ownerId)) == ctx.userId and (any a in accounts: a.id == row.ownerId)) or
+      (some(old(row.ownerId)) == ctx.userId and accountExists(row.ownerId)) or
       isOperator()
     policy delete requires some(row.ownerId) == ctx.userId or isOperator()
     example app1: id = "a1", ownerId = "alice", name = "Alpha", suspended = false
@@ -294,7 +297,7 @@ server stateless CloudPolicyApi:
   rpc transferApp(appId: String, nextOwnerId: String) -> CloudPolicyDb.apps?!:
     requires auth, 1 <= nextOwnerId.length <= 64
     return await db.apps
-      .where(r => r.id == appId and some(r.ownerId) == ctx.userId and (any a in accounts: a.id == nextOwnerId))
+      .where(r => r.id == appId and some(r.ownerId) == ctx.userId and db.accountExists(nextOwnerId))
       .updateOne({ ownerId = nextOwnerId })?
   -- Operator suspension via `database fn isOperator()`
   rpc operatorSuspendApp(appId: String, suspended: Bool) -> CloudPolicyDb.apps?!:
@@ -347,8 +350,7 @@ server stateless CloudPolicyApi:
     expect ok(none)
   example lookupEmailAndCollabSpendCapAndCount:
     with user = "dave"
-    with db db.accounts = [{ id = "alice", email = "alice@qed.dev", spendCap = 9900 }, { id = "dave", email = "dave@qed.dev", spendCap = 0 }]
-    with db db.apps = [{ id = "a1", ownerId = "alice", name = "Alpha", suspended = false }, { id = "a2", ownerId = "alice", name = "Beta", suspended = false }]
+    with db db.apps = [{ id = "a1", ownerId = "alice", name = "Alpha", suspended = false }]
     with db db.app_members = [{ id = "m1", appId = "a1", userId = "dave", role = "viewer", status = "accepted" }]
     with db db.app_dbs = [{ id = "db1", appId = "a1", ownerId = "alice", managed = true }, { id = "db2", appId = "a2", ownerId = "alice", managed = true }]
     call countOwnerManagedDbs("alice")
@@ -610,8 +612,15 @@ bad_db_tbl "cannot combine `principal = ...` with `user`/`role`/`session`" BadMi
     row = d1
 
 /-! ## Phase 3: Default-Deny Omitted Table Policies -/
+database DefaultDenyLockedDb:
+  local
+  table locked:
+    id     : String primary_key where 1 <= id.length <= 64
+    secret : String where 1 <= secret.length <= 128
+
 database DefaultDenyDb:
   local
+  migration_url local
   table locked:
     id     : String primary_key where 1 <= id.length <= 64
     secret : String where 1 <= secret.length <= 128

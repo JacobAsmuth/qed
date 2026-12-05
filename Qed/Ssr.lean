@@ -28,7 +28,7 @@ def renderWithLocalsAcc {m : Type} (locals : List LocalDef) : Nat → String →
             | some ldef => renderWithLocalsAcc locals fuel (acc1.push '>') (ldef.viewForProps p (init?.getD ldef.init)) | none => acc1.push '>'
           ((acc2 ++ "</") ++ tag).push '>'
       | none =>
-          if tag == "style" || tag == "script" then ((((acc1.push '>') ++ escapeRawText (String.join (children.map fun | .text s => s | _ => ""))) ++ "</") ++ tag).push '>'
+          if isRawTextTag tag then ((((acc1.push '>') ++ escapeRawText (String.join (children.map fun | .text s => s | _ => ""))) ++ "</") ++ tag).push '>'
           else if isVoidTag tag then acc1.push '>'
           else if tag == "textarea" then
             let childStr := foldHtmlAcc (renderWithLocalsAcc locals fuel) "" children
@@ -73,12 +73,69 @@ def docHeadPrefix (title extra : String) : String :=
 def docStyleTag (css : String) : String := if css.isEmpty then "" else "<style id=\"qed-styles\">" ++ escapeRawText css ++ "</style>"
 def docScriptTag (script : String) : String := "<script type=\"module\" src=\"" ++ safeScriptSrc script ++ "\"></script>\n</body>\n</html>"
 
+def escapeScriptJsonLoop : List Char → List Char
+  | [] => []
+  | c :: cs => if c == '<' then '\\' :: 'u' :: '0' :: '0' :: '3' :: 'c' :: escapeScriptJsonLoop cs else c :: escapeScriptJsonLoop cs
+
+/-- Escapes `<` as `\u003c` for JSON embedded inside HTML5 `<script type="application/json">`,
+    preventing `</script>` breakout and `<!--<script>` HTML5 double-escape state desync. -/
+def escapeScriptJson (s : String) : String :=
+  if !hasAsciiByte s (· == 60) then s else Str.ofListFast (escapeScriptJsonLoop (Str.toChars s))
+
+private theorem escapeScriptJsonLoop_no_lt : ∀ cs : List Char, ∀ x ∈ escapeScriptJsonLoop cs, x ≠ '<'
+  | [], _, h => nomatch h
+  | c :: cs, x, hx => by
+      unfold escapeScriptJsonLoop at hx
+      by_cases hc : (c == '<') = true
+      · rw [ite_eq_left hc] at hx; simp only [List.mem_cons] at hx
+        rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | hx
+        · decide
+        · decide
+        · decide
+        · decide
+        · decide
+        · decide
+        · exact escapeScriptJsonLoop_no_lt cs x hx
+      · rw [ite_eq_right hc] at hx
+        rcases List.mem_cons.1 hx with rfl | hx
+        · exact beq_eq_false_iff_ne.1 (Bool.eq_false_iff.2 hc)
+        · exact escapeScriptJsonLoop_no_lt cs x hx
+
+theorem escapeScriptJson_no_lt (s : String) : ∀ c ∈ (escapeScriptJson s).toList, c ≠ '<' := by
+  unfold escapeScriptJson
+  have hhas : hasAsciiByte s (· == 60) = s.toList.any (· == '<') :=
+    hasAsciiByte_eq_any s (· == 60) (· == '<')
+      (fun b hb => beq_eq_false_iff_ne.2 fun h => by subst h; exact absurd hb (by decide))
+      (fun c hc => by rw [show (60 : UInt8) = UInt8.ofNat '<'.toNat from rfl]; exact asciiByte_beq_char c hc '<' (by decide))
+      (fun c hgt => beq_eq_false_iff_ne.2 fun h => by subst h; exact absurd hgt (by decide))
+  rw [hhas]
+  cases h : s.toList.any (· == '<')
+  · simp only [Bool.not_false, ↓reduceIte]
+    intro c hc
+    exact beq_eq_false_iff_ne.1 (Bool.eq_false_iff.2 (List.any_eq_false.1 h c hc))
+  · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Str.ofListFast_eq, String.toList_ofList, Str.toChars_eq_toList]
+    exact escapeScriptJsonLoop_no_lt s.toList
+
+def escapeScriptJsonBytesLoop (ba : ByteArray) (segStart i : Nat) (acc : ByteArray) : ByteArray :=
+  if h : i < ba.size then
+    if ba[i] == 60 then
+      let acc' := ((((((copySliceAppend ba segStart i acc).push 92).push 117).push 48).push 48).push 51).push 99
+      escapeScriptJsonBytesLoop ba (i + 1) (i + 1) acc'
+    else escapeScriptJsonBytesLoop ba segStart (i + 1) acc
+  else copySliceAppend ba segStart ba.size acc
+termination_by ba.size - i
+decreasing_by all_goals exact Nat.sub_succ_lt_self ba.size i h
+
+/-- Appends the UTF-8 bytes of `escapeScriptJson s` directly into `acc` in a single pass. -/
+def escapeScriptJsonBytesInto (acc : ByteArray) (s : String) : ByteArray :=
+  escapeScriptJsonBytesLoop s.toUTF8 0 0 acc
+
 def renderDocument (title : String) (appHtml : String) (script : String := "/qed.js")
     (state : String := "") (css : String := "") (stylesheets : List String := []) (headMeta : HeadMeta := {}) : String :=
   let styleTag := if css.isEmpty || Str.containsBytes appHtml css then "" else docStyleTag css
   docHeadPrefix (headMeta.title.getD title) (renderHeadMeta headMeta ++ renderStylesheetLinks stylesheets) ++
     styleTag ++ "</head>\n<body><div id=\"app\">" ++ appHtml ++ "</div>\n" ++
-    (if state.isEmpty then "" else "<script id=\"qed-state\" type=\"application/json\">" ++ escapeRawText state ++ "</script>\n") ++ docScriptTag script
+    (if state.isEmpty then "" else "<script id=\"qed-state\" type=\"application/json\">" ++ escapeScriptJson state ++ "</script>\n") ++ docScriptTag script
 
 structure SsrNeed where (method url body : String) (bin : Bool)
 @[reducible] def ssrSlotText (slot : Bool × Bool × String) : Except String String := if slot.1 then .ok slot.2.2 else .error slot.2.2
@@ -171,7 +228,7 @@ def mkPrebuiltDocShell (title : String) (script : String := "/qed_host.mjs") (cs
 @[inline] def PrebuiltDocShell.renderWithHeadBytes (sh : PrebuiltDocShell) (headB : ByteArray) (appHtml state : String) : ByteArray :=
   let appB := appHtml.toUTF8
   if state.isEmpty then appendSlice (appendSlice (appendSlice (ByteArray.emptyWithCapacity (headB.size + appB.size + sh.noStateTailBytes.size)) headB) appB) sh.noStateTailBytes
-  else appendSlice (escapeRawTextBytesInto (appendSlice (appendSlice (appendSlice (ByteArray.emptyWithCapacity (headB.size + appB.size + sh.afterAppBytes.size + state.utf8ByteSize + sh.afterStateBytes.size + 16)) headB) appB) sh.afterAppBytes) state) sh.afterStateBytes
+  else appendSlice (escapeScriptJsonBytesInto (appendSlice (appendSlice (appendSlice (ByteArray.emptyWithCapacity (headB.size + appB.size + sh.afterAppBytes.size + state.utf8ByteSize + sh.afterStateBytes.size + 16)) headB) appB) sh.afterAppBytes) state) sh.afterStateBytes
 
 def PrebuiltDocShell.renderBytes (sh : PrebuiltDocShell) (appHtml state : String) : ByteArray :=
   sh.renderWithHeadBytes (if sh.hasCss appHtml then sh.headNoCssBytes else sh.headWithCssBytes) appHtml state

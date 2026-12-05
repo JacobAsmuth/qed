@@ -7,6 +7,7 @@
 - If a helper is missing from the lowest shared layer but needed across 2+ modules, lift a clean general primitive there rather than defining private copies in each caller.
 - **Rule of Two**: When adding a second similar flow, protocol, proof, or check, parameterize or table-drive the first instead of copying and mutating it.
 - **Avoid sprawl**: Do not create a new `.lean` file or single-use wrapper struct unless module boundaries (such as pure `Qed/` vs `QedElab/` separation, or keeping files under `./scripts/qed check` line-count ceilings) require it. Every extra declaration costs `~61 KB` in Lean's memory floor, and every extra `Lean.*`-importing module adds clean-build overhead.
+- **Avoid new environment variables**: Do not introduce a new environment variable unless strictly required by an external runtime, deployment platform, or secret-injection contract. Prefer CLI flags, typed configuration or code arguments, or reusing and consolidating existing environment variables.
 - **Tests**: Reuse shared test macros and harness utilities; prefer table-driven test arrays/loops over copy-pasted test blocks or giant `&&` chains, without weakening coverage or assertions.
 
 ### Before Finishing Any Non-Trivial Feature: Self-Compaction Pass

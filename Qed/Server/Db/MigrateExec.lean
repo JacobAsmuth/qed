@@ -30,7 +30,7 @@ private def isRetryableLockErr (msg : String) : Bool := msg.contains "[55P03]" |
 private def hasAuthUsersSql : String := "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = '_qed_auth_users'"
 
 def isLoopbackPgUrl (url : String) : Bool :=
-  match PgWire.parsePgUrl url with | .ok p => let h := p.host.toLower; h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]" | .error _ => false
+  match PgWire.parsePgUrl url with | .ok p => PgWire.isLoopbackHost p.host | .error _ => false
 
 private def ensureLocalPgvectorIfNeeded (url : String) (exts : List String) : IO (Except String Unit) :=
   if exts.contains "vector" && isLoopbackPgUrl url then PgWire.LocalPg.ensurePgvectorInstalled else pure (.ok ())
@@ -82,12 +82,19 @@ def probeRoleBypassRls (url : String) (ssrfGuard : Bool := false) : IO (Except S
 private def parseIdentityArgTypes? (argSig : String) : Option (List SqlColType) :=
   let t := argSig.trimAscii.toString
   if t.isEmpty then some []
-  else (t.splitOn ",").mapM fun seg => parsePgType seg.trimAscii.toString
+  else (t.splitOn ",").mapM fun seg =>
+    let s := seg.trimAscii.toString
+    (parsePgType s).orElse fun _ => match s.splitOn " " with | _ :: rest => parsePgType (" ".intercalate rest).trimAscii.toString | _ => none
 
 private def isSearchPathPinned (proconfigRaw : String) : Bool :=
   (proconfigRaw.splitOn "\n").any fun line =>
     let norm := (line.trimAscii.toString.replace "\"" "").replace " " ""
-    norm == "search_path=pg_catalog,public"
+    norm == "search_path=pg_catalog,public,pg_temp"
+
+private def isSecurityBarrierSet (reloptsRaw : String) : Bool :=
+  (reloptsRaw.splitOn "\n").any fun line =>
+    let norm := ((line.trimAscii.toString.replace "\"" "").replace " " "").toLower
+    norm == "security_barrier=true" || norm == "security_barrier=on" || norm == "security_barrier=1"
 
 /-- Fail closed if the two-role migrator and runtime PostgreSQL roles are not cleanly separated
     (distinct roles, runtime role is not a member of migrator role, and runtime role has neither
@@ -122,10 +129,14 @@ def grantTwoRoleRuntimePrivileges (migUrl : String) (ssrfGuard : Bool) (runtimeR
   let hasMigTbl := metaRes.rows[0]?.map (cellBool · 1) |>.getD false
   let hasAuthTbl := metaRes.rows[0]?.map (cellBool · 2) |>.getD false
   let qRole := quotePgIdent runtimeRole
+  let narrowGrants : List String := tables.flatMap fun t => t.rlsNarrows.map fun n =>
+    if n.isView then s!"GRANT SELECT ON TABLE \"public\".{n.sqlName.quoteIdent} TO {qRole}"
+    else s!"GRANT EXECUTE ON FUNCTION \"public\".{n.sqlName.quoteIdent}({n.paramSig}) TO {qRole}"
   let stmts : List String :=
     (if isSafeSqlIdent curSchema then [s!"GRANT USAGE ON SCHEMA {quotePgIdent curSchema} TO {qRole}"] else []) ++
     (tables.map fun t => s!"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {t.name.quoteIdent} TO {qRole}") ++
-    (rlsFns.map fun fn => s!"GRANT EXECUTE ON FUNCTION {quotePgIdent fn.sqlName}({fn.paramSig}) TO {qRole}") ++
+    (rlsFns.map fun fn => s!"GRANT EXECUTE ON FUNCTION \"public\".{quotePgIdent fn.sqlName}({fn.paramSig}) TO {qRole}") ++
+    narrowGrants ++
     (if hasMigTbl then [s!"GRANT SELECT ON TABLE \"_qed_migrations\" TO {qRole}"] else []) ++
     (if hasAuthTbl then [s!"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE \"_qed_auth_users\" TO {qRole}"] else [])
   if !stmts.isEmpty then liftE (PgWire.execDdl migUrl (";\n".intercalate stmts ++ ";\n") ssrfGuard)
@@ -145,8 +156,9 @@ def introspectPgCatalog (url : String) (ssrfGuard : Bool := false) (dbName? : Op
   let conRes ← qRead "SELECT c.relname, con.conname, con.contype::text, con.convalidated, COALESCE((SELECT json_agg(a.attname ORDER BY u.ord)::text FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum), '[]'), COALESCE(fc.relname, ''), COALESCE((SELECT json_agg(a.attname ORDER BY u.ord)::text FROM unnest(con.confkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = u.attnum), '[]'), con.confdeltype::text, pg_catalog.pg_get_constraintdef(con.oid, true) FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_class fc ON fc.oid = con.confrelid WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') ORDER BY c.relname, con.conname"
   let idxRes ← qRead "SELECT t.relname, i.relname, ix.indisunique, ix.indisvalid, pg_catalog.pg_get_indexdef(ix.indexrelid) FROM pg_index ix JOIN pg_class t ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = current_schema() AND NOT ix.indisprimary ORDER BY t.relname, i.relname"
   let polRes ← qRead "SELECT tablename, policyname FROM pg_policies WHERE schemaname = current_schema() ORDER BY tablename, policyname"
-  let trgRes ← qRead "SELECT c.relname, tr.tgname FROM pg_trigger tr JOIN pg_class c ON c.oid = tr.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND NOT tr.tgisinternal ORDER BY c.relname, tr.tgname"
-  let fnRes ← qRead "SELECT p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid), p.prosecdef, COALESCE(array_to_string(p.proconfig, E'\\n'), ''), pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE'), pg_catalog.has_function_privilege(current_user, p.oid, 'EXECUTE'), pg_has_role(current_user, p.proowner, 'MEMBER') FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = current_schema() AND p.proname LIKE 'qed_fn_%' ORDER BY p.proname"
+  let trgRes ← qRead "SELECT c.relname, tr.tgname, COALESCE(array_to_string(p.proconfig, E'\\n'), '') FROM pg_trigger tr JOIN pg_class c ON c.oid = tr.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_proc p ON p.oid = tr.tgfoid WHERE n.nspname = current_schema() AND NOT tr.tgisinternal ORDER BY c.relname, tr.tgname"
+  let fnRes ← qRead "SELECT p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid), p.prosecdef, COALESCE(array_to_string(p.proconfig, E'\\n'), ''), pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE'), pg_catalog.has_function_privilege(current_user, p.oid, 'EXECUTE'), pg_has_role(current_user, p.proowner, 'MEMBER') FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = current_schema() AND (p.proname LIKE 'qed_fn_%' OR p.proname LIKE 'qed_by_%' OR p.proname LIKE 'qed_cnt_%') ORDER BY p.proname"
+  let viewRes ← qRead "SELECT c.relname, COALESCE(array_to_string(c.reloptions, E'\\n'), ''), pg_catalog.has_table_privilege('public', c.oid, 'SELECT'), pg_catalog.has_table_privilege(current_user, c.oid, 'SELECT'), pg_has_role(current_user, c.relowner, 'MEMBER') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind = 'v' AND c.relname LIKE 'qed_v_%' ORDER BY c.relname"
   let hasMigrationsTbl := tblRes.rows.any (cellStr? · 0 == some "_qed_migrations")
   let hasAuthUsers := tblRes.rows.any (cellStr? · 0 == some "_qed_auth_users")
   let hasMetaCol := colRes.rows.any fun r => cellStr? r 0 == some "_qed_migrations" && cellStr? r 1 == some "meta_json"
@@ -174,17 +186,21 @@ def introspectPgCatalog (url : String) (ssrfGuard : Bool := false) (dbName? : Op
   let idxsByTbl := groupRowsBy idxRes.rows fun r => match cellStr? r 0, cellStr? r 1, cellStr? r 4 with
     | some tn, some iname, some defSql => some (tn, { name := iname, defSql, isUnique := cellBool r 2, isValid := cellBool r 3 : LiveIndex }) | _, _, _ => none
   let pairByTbl (rows : Array DbRow) := groupRowsBy rows fun r => match cellStr? r 0, cellStr? r 1 with | some tn, some v => some (tn, v) | _, _ => none
-  let (polsByTbl, trgsByTbl, metaTbls) := (pairByTbl polRes.rows, pairByTbl trgRes.rows, (appliedMeta?.map (·.tables)).getD [])
+  let trgsByTbl := groupRowsBy trgRes.rows fun r => match cellStr? r 0, cellStr? r 1 with
+    | some tn, some tg => some (tn, (tg, isSearchPathPinned ((cellStr? r 2).getD ""))) | _, _ => none
+  let (polsByTbl, metaTbls) := (pairByTbl polRes.rows, (appliedMeta?.map (·.tables)).getD [])
   let tables := tblRes.rows.toList.filterMap fun r => match cellStr? r 0 with
     | none => none
-    | some tn => if internalTableNames.contains tn then none else some {
-        name := tn, columns := (colsByTbl.getD tn []).reverse, primaryKey := pksByTbl.getD tn [],
-        uniques := (uqsByTbl.getD tn []).reverse, foreignKeys := (fksByTbl.getD tn []).reverse,
-        checks := (chksByTbl.getD tn []).reverse, indexes := (idxsByTbl.getD tn []).reverse,
-        rlsEnabled := cellBool r 1, rlsForced := cellBool r 2, runtimeIsOwner := cellBool r 3,
-        policyNames := (polsByTbl.getD tn []).reverse,
-        hasUpdateTrigger := (trgsByTbl.getD tn []).contains (fitPgIdent ("qed_rls_upd_" ++ tn ++ "_trg")),
-        appliedMeta? := metaTbls.find? (·.table == tn) : LiveTable }
+    | some tn => if internalTableNames.contains tn then none else
+        let updTrg? := (trgsByTbl.getD tn []).find? (·.1 == fitPgIdent ("qed_rls_upd_" ++ tn ++ "_trg"))
+        some {
+          name := tn, columns := (colsByTbl.getD tn []).reverse, primaryKey := pksByTbl.getD tn [],
+          uniques := (uqsByTbl.getD tn []).reverse, foreignKeys := (fksByTbl.getD tn []).reverse,
+          checks := (chksByTbl.getD tn []).reverse, indexes := (idxsByTbl.getD tn []).reverse,
+          rlsEnabled := cellBool r 1, rlsForced := cellBool r 2, runtimeIsOwner := cellBool r 3,
+          policyNames := (polsByTbl.getD tn []).reverse,
+          hasUpdateTrigger := updTrg?.isSome, updateTriggerPinned := updTrg?.elim true Prod.snd,
+          appliedMeta? := metaTbls.find? (·.table == tn) : LiveTable }
   let rlsFns := fnRes.rows.toList.filterMap fun r => match cellStr? r 0 with
     | none => none
     | some nm =>
@@ -192,9 +208,13 @@ def introspectPgCatalog (url : String) (ssrfGuard : Bool := false) (dbName? : Op
         some { name := nm, argSig := sig, argTypes? := parseIdentityArgTypes? sig,
                isSecDef := cellBool r 2, searchPathPinned := isSearchPathPinned ((cellStr? r 3).getD ""),
                publicExecutable := cellBool r 4, runtimeExecutable := cellBool r 5, ownedByRuntime := cellBool r 6 : LiveRlsFn }
+  let rlsViews := viewRes.rows.toList.filterMap fun r => match cellStr? r 0 with
+    | none => none
+    | some nm => some { name := nm, securityBarrier := isSecurityBarrierSet ((cellStr? r 1).getD ""),
+                        publicSelectable := cellBool r 2, runtimeSelectable := cellBool r 3, ownedByRuntime := cellBool r 4 : LiveRlsView }
   return { extensions := extRes.rows.toList.filterMap (cellStr? · 0), tables, appliedHash?, appliedCopyHash?,
            appliedBackfills := (appliedMeta?.map (·.backfills)).getD [], hasAuthUsers,
-           runtimeRoleBypass, rlsFns, appliedRlsFns := (appliedMeta?.map (·.rlsFns)).getD [] }
+           runtimeRoleBypass, rlsFns, rlsViews, appliedRlsFns := (appliedMeta?.map (·.rlsFns)).getD [] }
 
 def verifyDatabaseSchema (url : String) (ssrfGuard : Bool) (cfg : DbConfig) (requireAuthUsers : Bool := false) : IO (Except ApiError Unit) := do
   if cfg.tables.isEmpty && !requireAuthUsers then return .ok ()
@@ -204,14 +224,14 @@ def verifyDatabaseSchema (url : String) (ssrfGuard : Bool) (cfg : DbConfig) (req
       let errs := verifyRuntimeCompat live cfg requireAuthUsers
       if errs.isEmpty then return .ok ()
       let extra := if errs.length > 6 then s!" (+{errs.length - 6} more)" else ""
-      return .error (ApiError.internal s!"database `{cfg.name}` schema mismatch in prod: {"; ".intercalate (errs.take 6)}{extra}. Run `qed migrate` before starting the server (or set QED_AUTO_MIGRATE=1).")
+      return .error (ApiError.internal s!"database `{cfg.name}` schema mismatch in prod: {"; ".intercalate (errs.take 6)}{extra}. Run `qed migrate` before starting the server.")
 
 def verifyAuthUsersTable (url : String) (ssrfGuard : Bool) (dbName : String) : IO (Except ApiError Unit) := do
   match ← PgWire.execParameterized url hasAuthUsersSql #[] ssrfGuard (isReadOnly := true) with
   | .error e => return .error (ApiError.internal s!"database `{dbName}` read-only `_qed_auth_users` check failed: {e}")
   | .ok res =>
       if !res.rows.isEmpty then return .ok ()
-      else return .error (ApiError.internal s!"database `{dbName}` missing required table `_qed_auth_users` in prod. Run `qed migrate` before starting the server (or set QED_AUTO_MIGRATE=1).")
+      else return .error (ApiError.internal s!"database `{dbName}` missing required table `_qed_auth_users` in prod. Run `qed migrate` before starting the server.")
 
 /-! ### 3. Advisory Lock (64-bit + Heartbeat), Migration Ledger & Retry Runner -/
 
@@ -797,7 +817,7 @@ def resetDevDatabase (url : String) (ssrfGuard : Bool) (target : DbSchemaSnap) :
     "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') ORDER BY c.relname" #[] ssrfGuard (isReadOnly := true))
   let allTbls := (liveRes.rows.toList.filterMap (cellStr? · 0) ++ target.tables.map (·.name.raw) ++ internalTableNames).eraseDups
   let fnRes ← liftE (PgWire.execParameterized url
-    "SELECT p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = current_schema() AND (p.proname LIKE 'qed_rls_upd_%' OR p.proname LIKE 'qed_fn_%')" #[] ssrfGuard (isReadOnly := true))
+    "SELECT p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = current_schema() AND (p.proname LIKE 'qed_rls_upd_%' OR p.proname LIKE 'qed_fn_%' OR p.proname LIKE 'qed_by_%' OR p.proname LIKE 'qed_cnt_%')" #[] ssrfGuard (isReadOnly := true))
   let drops := (allTbls.map fun tn => s!"DROP TABLE IF EXISTS {quotePgIdent tn} CASCADE") ++
     ((fnRes.rows.toList.filterMap fun r => (cellStr? r 0).map fun nm => (nm, (cellStr? r 1).getD "")).eraseDups.map fun (fn, sig) => s!"DROP FUNCTION IF EXISTS {quotePgIdent fn}({sig}) CASCADE")
   if !drops.isEmpty then liftE (PgWire.execDdl url (";\n".intercalate drops ++ ";\n") ssrfGuard)

@@ -112,6 +112,163 @@ def readVarintAt (buf : @& ByteArray) (pos limit : Nat) : Except String (Nat × 
   else .error "protobuf: truncated varint"
 termination_by limit - pos
 
+def findVarintEnd (buf : @& ByteArray) (pos limit : Nat) (hlim : limit ≤ buf.size) : Option Nat :=
+  if h : pos < limit then
+    if (buf[pos]'(Nat.lt_of_lt_of_le h hlim)) < 128 then some pos
+    else findVarintEnd buf (pos + 1) limit hlim
+  else none
+termination_by limit - pos
+
+def readVarintSmall (buf : @& ByteArray) (lo hi : Nat) (hhi : hi ≤ buf.size) (acc : Nat) : Nat :=
+  if h : lo < hi then
+    let i := hi - 1
+    let b := buf[i]'(by omega)
+    readVarintSmall buf lo i (by omega) (acc * 128 + (b &&& 127).toNat)
+  else acc
+termination_by hi - lo
+
+def readVarintRange (buf : @& ByteArray) (lo hi : Nat) (hhi : hi ≤ buf.size) (hle : lo ≤ hi) : Nat :=
+  if hi - lo ≤ 9 then readVarintSmall buf lo hi hhi 0
+  else
+    let mid := lo + (hi - lo) / 2
+    let loVal := readVarintRange buf lo mid (by omega) (by omega)
+    let hiVal := readVarintRange buf mid hi hhi (by omega)
+    if hiVal == 0 then loVal else loVal + hiVal * (128 ^ (mid - lo))
+termination_by hi - lo
+decreasing_by all_goals omega
+
+def readVarintAtFast (buf : @& ByteArray) (pos limit : Nat) : Except String (Nat × Nat) :=
+  if h : pos < limit ∧ limit ≤ buf.size then
+    let b0 := buf[pos]'(Nat.lt_of_lt_of_le h.1 h.2)
+    if b0 < 128 then .ok (b0.toNat, pos + 1)
+    else match findVarintEnd buf (pos + 1) limit h.2 with
+      | none => .error "protobuf: truncated varint"
+      | some endPos =>
+          if hEnd : pos ≤ endPos ∧ endPos < limit then
+            .ok (readVarintRange buf pos (endPos + 1) (by omega) (by omega), endPos + 1)
+          else .error "protobuf: truncated varint"
+  else .error "protobuf: truncated varint"
+
+private def varintSliceSpec (buf : ByteArray) (lo hi : Nat) (hhi : hi ≤ buf.size) : Nat :=
+  if h : lo < hi then (buf[lo]'(by omega) &&& 127).toNat + 128 * varintSliceSpec buf (lo + 1) hi hhi else 0
+termination_by hi - lo
+
+private theorem u8_and_127_eq (b : UInt8) :
+    (b &&& 127).toNat = if b.toNat < 128 then b.toNat else b.toNat - 128 := by
+  have hlt := b.toNat_lt
+  rw [u8_and_mask_toNat b 127 128 7]; split <;> omega
+
+private theorem varintSliceSpec_split (buf : ByteArray) (lo mid hi : Nat) (hhi : hi ≤ buf.size) (h1 : lo ≤ mid) (h2 : mid ≤ hi) :
+    varintSliceSpec buf lo hi hhi = varintSliceSpec buf lo mid (by omega) + varintSliceSpec buf mid hi hhi * 128 ^ (mid - lo) := by
+  induction hd : mid - lo generalizing lo with
+  | zero =>
+      have heq : lo = mid := by omega
+      subst heq
+      have h0 : varintSliceSpec buf lo lo (by omega) = 0 := by unfold varintSliceSpec; rw [dite_eq_right (Nat.lt_irrefl lo)]
+      rw [h0, Nat.zero_add, Nat.pow_zero, Nat.mul_one]
+  | succ d ih =>
+      have hlm : lo < mid := by omega
+      have hlh : lo < hi := by omega
+      conv => lhs; unfold varintSliceSpec
+      rw [dite_eq_left hlh, ih (lo + 1) (by omega) (by omega)]
+      conv => rhs; arg 1; unfold varintSliceSpec
+      rw [dite_eq_left hlm, Nat.pow_succ', Nat.add_assoc]
+      congr 1; rw [Nat.mul_add]; congr 1; rw [← Nat.mul_assoc, Nat.mul_comm 128, Nat.mul_assoc]
+
+private theorem readVarintSmall_eq (buf : ByteArray) (lo hi : Nat) (hhi : hi ≤ buf.size) (hle : lo ≤ hi) (acc : Nat) :
+    readVarintSmall buf lo hi hhi acc = varintSliceSpec buf lo hi hhi + acc * 128 ^ (hi - lo) := by
+  induction hd : hi - lo generalizing hi acc with
+  | zero =>
+      have heq : hi = lo := by omega
+      subst heq
+      unfold readVarintSmall varintSliceSpec
+      rw [dite_eq_right (Nat.lt_irrefl _), dite_eq_right (Nat.lt_irrefl _), Nat.zero_add, Nat.pow_zero, Nat.mul_one]
+  | succ d ih =>
+      have hlt : lo < hi := by omega
+      unfold readVarintSmall; rw [dite_eq_left hlt]; dsimp only
+      rw [ih (hi - 1) (by omega) (by omega) _ (by omega)]
+      rw [varintSliceSpec_split buf lo (hi - 1) hi hhi (by omega) (by omega)]
+      have h1 : varintSliceSpec buf (hi - 1) hi hhi = (buf[hi - 1]'(by omega) &&& 127).toNat := by
+        unfold varintSliceSpec; rw [dite_eq_left (by omega)]
+        have hnil : varintSliceSpec buf (hi - 1 + 1) hi hhi = 0 := by unfold varintSliceSpec; rw [dite_eq_right (by omega)]
+        rw [hnil, Nat.mul_zero, Nat.add_zero]
+      rw [h1, show hi - 1 - lo = d by omega, Nat.pow_succ', Nat.add_mul, Nat.add_assoc]
+      congr 1; rw [Nat.add_comm]; congr 1; exact Nat.mul_assoc acc 128 _
+
+private theorem readVarintRange_eq (buf : ByteArray) (lo hi : Nat) (hhi : hi ≤ buf.size) (hle : lo ≤ hi) :
+    readVarintRange buf lo hi hhi hle = varintSliceSpec buf lo hi hhi := by
+  induction hd : hi - lo using Nat.strongRecOn generalizing lo hi with
+  | ind d ih =>
+      unfold readVarintRange
+      by_cases hsm : hi - lo ≤ 9
+      · rw [ite_eq_left hsm, readVarintSmall_eq buf lo hi hhi hle 0, Nat.zero_mul, Nat.add_zero]
+      · rw [ite_eq_right hsm]; dsimp only
+        let mid := lo + (hi - lo) / 2
+        have hlo : readVarintRange buf lo mid (by omega) (by omega) = varintSliceSpec buf lo mid (by omega) :=
+          ih (mid - lo) (by omega) lo mid (by omega) (by omega) rfl
+        have hhi' : readVarintRange buf mid hi hhi (by omega) = varintSliceSpec buf mid hi hhi :=
+          ih (hi - mid) (by omega) mid hi hhi (by omega) rfl
+        rw [hlo, hhi', varintSliceSpec_split buf lo mid hi hhi (by omega) (by omega)]
+        by_cases hz : (varintSliceSpec buf mid hi hhi == 0) = true
+        · rw [ite_eq_left hz, beq_iff_eq.1 hz, Nat.zero_mul, Nat.add_zero]
+        · rw [ite_eq_right hz]
+
+private theorem findVarintEnd_spec (buf : ByteArray) (pos limit : Nat) (hlim : limit ≤ buf.size) :
+    (findVarintEnd buf pos limit hlim = none → readVarintAt buf pos limit = .error "protobuf: truncated varint") ∧
+    (∀ endPos, findVarintEnd buf pos limit hlim = some endPos →
+      ∃ hEnd : pos ≤ endPos ∧ endPos < limit,
+        readVarintAt buf pos limit = .ok (varintSliceSpec buf pos (endPos + 1) (by omega), endPos + 1)) := by
+  induction hd : limit - pos generalizing pos with
+  | zero =>
+      unfold findVarintEnd readVarintAt
+      rw [dite_eq_right (by omega), dite_eq_right (by omega)]
+      exact ⟨fun _ => rfl, fun _ h => (nomatch h)⟩
+  | succ d ih =>
+      have hlt : pos < limit := by omega
+      unfold findVarintEnd readVarintAt
+      rw [dite_eq_left hlt, dite_eq_left ⟨hlt, hlim⟩]; dsimp only
+      by_cases hb : (buf[pos]'(Nat.lt_of_lt_of_le hlt hlim)) < 128
+      · have hbn : (buf[pos]'(Nat.lt_of_lt_of_le hlt hlim)).toNat < 128 := UInt8.lt_iff_toNat_lt.1 hb
+        rw [ite_eq_left hb, ite_eq_left hbn]
+        refine ⟨fun h => (nomatch h), fun endPos heq => ?_⟩
+        cases heq; refine ⟨⟨Nat.le_refl _, hlt⟩, ?_⟩
+        congr 1; congr 1
+        unfold varintSliceSpec; rw [dite_eq_left (Nat.lt_succ_self pos)]
+        have hnil : varintSliceSpec buf (pos + 1) (pos + 1) (by omega) = 0 := by unfold varintSliceSpec; rw [dite_eq_right (Nat.lt_irrefl _)]
+        rw [hnil, Nat.mul_zero, Nat.add_zero, u8_and_127_eq, ite_eq_left hbn]
+      · have hbn : ¬ (buf[pos]'(Nat.lt_of_lt_of_le hlt hlim)).toNat < 128 := fun h => hb (UInt8.lt_iff_toNat_lt.2 h)
+        rw [ite_eq_right hb, ite_eq_right hbn]
+        have ⟨ihN, ihS⟩ := ih (pos + 1) (by omega)
+        refine ⟨fun hn => by rw [ihN hn]; rfl, fun endPos hs => ?_⟩
+        obtain ⟨⟨hle, hend⟩, hok⟩ := ihS endPos hs
+        refine ⟨⟨by omega, hend⟩, ?_⟩
+        rw [hok]; dsimp only [Except.map]; congr 1; congr 1
+        conv => rhs; unfold varintSliceSpec
+        rw [dite_eq_left (by omega), u8_and_127_eq, ite_eq_right hbn]
+
+@[csimp] theorem readVarintAt_eq_fast : @readVarintAt = @readVarintAtFast := by
+  funext buf pos limit
+  unfold readVarintAtFast
+  by_cases h : pos < limit ∧ limit ≤ buf.size
+  · rw [dite_eq_left h]; dsimp only
+    by_cases hb : (buf[pos]'(Nat.lt_of_lt_of_le h.1 h.2)) < 128
+    · have hbn : (buf[pos]'(Nat.lt_of_lt_of_le h.1 h.2)).toNat < 128 := UInt8.lt_iff_toNat_lt.1 hb
+      rw [ite_eq_left hb]; unfold readVarintAt; rw [dite_eq_left h, ite_eq_left hbn]
+    · have hbn : ¬ (buf[pos]'(Nat.lt_of_lt_of_le h.1 h.2)).toNat < 128 := fun h' => hb (UInt8.lt_iff_toNat_lt.2 h')
+      rw [ite_eq_right hb]
+      have ⟨hN, hS⟩ := findVarintEnd_spec buf (pos + 1) limit h.2
+      cases hf : findVarintEnd buf (pos + 1) limit h.2 with
+      | none => dsimp only; unfold readVarintAt; rw [dite_eq_left h, ite_eq_right hbn, hN hf]; rfl
+      | some endPos =>
+          dsimp only
+          obtain ⟨⟨hle, hend⟩, hok⟩ := hS endPos hf
+          rw [dite_eq_left ⟨by omega, hend⟩, readVarintRange_eq buf pos (endPos + 1) (by omega) (by omega)]
+          unfold readVarintAt; rw [dite_eq_left h, ite_eq_right hbn, hok]; dsimp only [Except.map]
+          congr 1; congr 1
+          conv => rhs; unfold varintSliceSpec
+          rw [dite_eq_left (by omega), u8_and_127_eq, ite_eq_right hbn]
+  · rw [dite_eq_right h]; unfold readVarintAt; rw [dite_eq_right h]
+
 @[reducible, inline] def readLE4At (buf : @& ByteArray) (pos : Nat) (h : pos + 4 ≤ buf.size) : Nat :=
   (buf[pos]'(by omega)).toNat + 256 * ((buf[pos + 1]'(by omega)).toNat + 256 * ((buf[pos + 2]'(by omega)).toNat + 256 * (buf[pos + 3]'(by omega)).toNat))
 

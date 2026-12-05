@@ -1195,9 +1195,48 @@ def isVoidTagFast (tag : String) : Bool :=
 
 def isSafeTagName (tag : String) : Bool := let cs := Str.toChars tag; !cs.isEmpty && cs.all (fun c => c.isAlphanum || c == '-')
 def isForbiddenTag (tag : String) : Bool :=
+  let b := tag.toByteArray.data.toList.map asciiLowerByte
   match tag.utf8ByteSize with
-  | 4 => tag == "base" | 5 => tag == "embed"
-  | 6 => tag == "script" || tag == "applet" || tag == "object" | _ => false
+  | 4 => b == [98, 97, 115, 101]
+  | 5 => b == [101, 109, 98, 101, 100]
+  | 6 => b == [115, 99, 114, 105, 112, 116] || b == [97, 112, 112, 108, 101, 116] || b == [111, 98, 106, 101, 99, 116]
+  | _ => false
+def isForbiddenTagFast (tag : String) : Bool :=
+  let sz := tag.utf8ByteSize
+  if h : sz = 4 then eqLowerBytesFrom tag "base" 0 h
+  else if h : sz = 5 then eqLowerBytesFrom tag "embed" 0 h
+  else if h : sz = 6 then
+    let b0 := asciiLowerByte (strByteAt tag 0 (by omega))
+    if b0 == 115 then eqLowerBytesFrom tag "script" 1 h else if b0 == 97 then eqLowerBytesFrom tag "applet" 1 h else if b0 == 111 then eqLowerBytesFrom tag "object" 1 h else false
+  else false
+@[csimp] theorem isForbiddenTag_eq_fast : @isForbiddenTag = @isForbiddenTagFast := by
+  funext tag; unfold isForbiddenTag isForbiddenTagFast; dsimp only
+  by_cases h4 : tag.utf8ByteSize = 4; · rw [dite_eq_left h4]; simp only [h4]; exact (eqLowerBytesFrom_eq tag "base" 0 h4).symm
+  rw [dite_eq_right h4]; by_cases h5 : tag.utf8ByteSize = 5; · rw [dite_eq_left h5]; simp only [h5]; exact (eqLowerBytesFrom_eq tag "embed" 0 h5).symm
+  rw [dite_eq_right h5]; by_cases h6 : tag.utf8ByteSize = 6
+  · rw [dite_eq_left h6]; simp only [h6]; rw [eqLowerBytes_cons tag "script" 115 _ h6 (by omega), eqLowerBytes_cons tag "applet" 97 _ h6 (by omega), eqLowerBytes_cons tag "object" 111 _ h6 (by omega)]; exact ite_or3
+  rw [dite_eq_right h6]; split <;> first | rfl | (exfalso; omega)
+def isStyleTag (tag : String) : Bool :=
+  tag.utf8ByteSize == 5 && tag.toByteArray.data.toList.map asciiLowerByte == [115, 116, 121, 108, 101]
+def isStyleTagFast (tag : String) : Bool := if h : tag.utf8ByteSize = 5 then eqLowerBytesFrom tag "style" 0 h else false
+@[csimp] theorem isStyleTag_eq_fast : @isStyleTag = @isStyleTagFast := by
+  funext tag; unfold isStyleTag isStyleTagFast
+  by_cases h5 : tag.utf8ByteSize = 5
+  · rw [dite_eq_left h5, beq_iff_eq.2 h5, Bool.true_and]; exact (eqLowerBytesFrom_eq tag "style" 0 h5).symm
+  · rw [dite_eq_right h5, beq_eq_false_iff_ne.2 h5, Bool.false_and]
+def isRawTextTag (tag : String) : Bool :=
+  let b := tag.toByteArray.data.toList.map asciiLowerByte
+  match tag.utf8ByteSize with
+  | 5 => b == [115, 116, 121, 108, 101]
+  | 6 => b == [115, 99, 114, 105, 112, 116]
+  | _ => false
+def isRawTextTagFast (tag : String) : Bool :=
+  if h : tag.utf8ByteSize = 5 then eqLowerBytesFrom tag "style" 0 h else if h : tag.utf8ByteSize = 6 then eqLowerBytesFrom tag "script" 0 h else false
+@[csimp] theorem isRawTextTag_eq_fast : @isRawTextTag = @isRawTextTagFast := by
+  funext tag; unfold isRawTextTag isRawTextTagFast; dsimp only
+  by_cases h5 : tag.utf8ByteSize = 5; · rw [dite_eq_left h5]; simp only [h5]; exact (eqLowerBytesFrom_eq tag "style" 0 h5).symm
+  rw [dite_eq_right h5]; by_cases h6 : tag.utf8ByteSize = 6; · rw [dite_eq_left h6]; simp only [h6]; exact (eqLowerBytesFrom_eq tag "script" 0 h6).symm
+  rw [dite_eq_right h6]; split <;> first | rfl | (exfalso; omega)
 def isHeadingTag (tag : String) : Bool :=
   tag.utf8ByteSize == 2 && match tag.toByteArray.data.toList with | [104, b] => 49 ≤ b && b ≤ 54 | _ => false
 def closesPTag (tag : String) : Bool :=
@@ -1236,7 +1275,7 @@ def stepHtmlCtx (ctx : HtmlCtx) (tag : String) : Option HtmlCtx :=
     | .optgroup => if tag == "option" then some { ctx with mode := .option } else none
     | .normal =>
         if isContextOnlyTag tag || (ctx.inP && closesPTag tag) || (ctx.interactive && (isInteractiveTag tag || tag == "label" || tag == "form")) || (ctx.inForm && tag == "form") then none
-        else if tag == "svg" then some { ctx with mode := .svg } else if tag == "style" then some { ctx with mode := .rawStyle }
+        else if tag == "svg" then some { ctx with mode := .svg } else if isStyleTag tag then some { ctx with mode := .rawStyle }
         else if tag == "textarea" then some { ctx with mode := .textarea, interactive := true } else if tag == "select" then some { ctx with mode := .select, interactive := true }
         else if tag == "ul" || tag == "ol" then some { ctx with mode := .ulOl } else if tag == "dl" then some { ctx with mode := .dl } else if tag == "table" then some { ctx with mode := .table }
         else some { mode := .normal, inP := ctx.inP || tag == "p" || isHeadingTag tag, interactive := ctx.interactive || tag == "a" || tag == "button" || tag == "details" || tag == "summary", inForm := ctx.inForm || tag == "form" }

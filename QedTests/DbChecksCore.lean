@@ -898,5 +898,31 @@ bad_svc "Database transition/monotonicity invariant `TxLeaseDb.leases.TransInv` 
     requires auth(uid)
     return await db.leases.where(r => r.id == leaseId and r.ownerId == uid and r.status == "done").updateOne(r => { status = "open" })?
 
+-- Compile-time verification of Issue #25 Section 2 theorems (userId NULL equivalence, search_path lockdown, narrow views/fns)
+section
+open Qed.Server Qed.Server.Db
+
+example (ctx : RequestCtx) (colVal : String) (gucInit : Bool) (h : ∀ id, ctx.auth.principal = .user id → id ≠ "") :
+    pgSqlEqNonNull colVal (pgEvalNullIfEmpty (pgSessionUserIdSetting (rlsWireUserId ctx.auth) gucInit)) = (some colVal == ctx.userId) :=
+  pgUserId_eq_equiv ctx colVal gucInit h
+
+example (ctx : RequestCtx) (colVal : String) (gucInit : Bool) (h : ∀ id, ctx.auth.principal = .user id → id ≠ "") :
+    pgSqlIsDistinctNonNull colVal (pgEvalNullIfEmpty (pgSessionUserIdSetting (rlsWireUserId ctx.auth) gucInit)) = (some colVal != ctx.userId) :=
+  pgUserId_ne_equiv ctx colVal gucInit h
+
+example (gucInit : Bool) (sysName : String) :
+    pgSqlEqNonNull "" (pgEvalNullIfEmpty (pgSessionUserIdSetting (rlsWireUserId AuthToken.anonymous) gucInit)) = false ∧
+    (some "" == (RequestCtx.forPrincipal .anonymous).userId) = false ∧
+    pgSqlEqNonNull "" (pgEvalNullIfEmpty (pgSessionUserIdSetting (rlsWireUserId (AuthToken.ofPrincipal (.system sysName))) gucInit)) = false ∧
+    (some "" == (RequestCtx.forPrincipal (.system sysName)).userId) = false :=
+  pgUserId_empty_col_denied_for_nonUser gucInit sysName
+
+example (t : TableSchema) (pred : String) (h : t.rlsUpdateTrigger? = some pred) (ex : List String) (f : Bool) (g? : Option String) :=
+  tableSchema_renderPostgresRlsSync_trigger_pinned t pred h ex f g?
+
+example (tbl : SqlIdent) (n : RlsNarrowSchema) (g? : Option String) :=
+  rlsNarrowSchema_renderCreateSql_locked_down tbl n g?
+
+end
 
 end DbChecks

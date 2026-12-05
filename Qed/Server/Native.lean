@@ -10,6 +10,7 @@ public import Qed.Server.Prim
 public import Qed.Server.Db.PgWire
 public import Qed.Server.Db.MigrateExec
 public import Qed.Auth.Oidc
+import Qed.Server.Db.Runtime
 
 public section
 
@@ -84,8 +85,8 @@ private def readChunkedBody (h : UInt64) (rx : ByteArray) (off : Nat) (out : Byt
           | .ok (st, b, h, reuse) => liftIO (Prim.outboundRelease handle (if reuse then 1 else 0)); return (st, b, h)
 def execHttpCall (method url : String) (headers : Array (String × String)) (body : ByteArray) (ssrfGuard : Bool) : IO (Except String (Nat × ByteArray × Array (String × String))) := ExceptT.run do
   let u ← liftP (parseHttpUrl url); liftE (execHttpAttempt method u (← liftP (formatOutboundRequest method u headers body)) ssrfGuard 2)
-def mkBearerHeaders (token? : Option String := none) (contentType? : Option String := none) (extraHeaders : Array (String × String) := #[]) : Array (String × String) :=
-  (token?.elim #[] fun t => #[("Authorization", s!"Bearer {t}")]) ++ (contentType?.elim #[] fun ct => #[("Content-Type", ct)]) ++ extraHeaders
+def mkBearerHeaders (token? : Option String := none) (contentType? : Option String := none) (extraHeaders : Array (String × String) := #[]) (authHeaderName : String := "Authorization") : Array (String × String) :=
+  (token?.elim #[] fun t => #[(authHeaderName, s!"Bearer {sanitizeHeader t}")]) ++ (contentType?.elim #[] fun ct => #[("Content-Type", ct)]) ++ extraHeaders
 def execHttpJson (method url : String) (token? : Option String := none) (body : ByteArray := ByteArray.empty) (contentType? : Option String := none)
     (extraHeaders : Array (String × String) := #[]) (ssrfGuard : Bool := true) (okStatus : Nat → Bool := fun st => 200 ≤ st && st < 300)
     (allowEmptyBody requireUtf8 : Bool := false) (fmtTransportErr : String → String := (s!"HTTP {method} {url}: {·}"))
@@ -118,7 +119,7 @@ private def parseGcpExpiresIn (j : Json) : Nat := match j.natAt? "expires_in" wi
   let j ← match Json.parse saJson with | .ok j => pure j | .error e => return .error s!"invalid GCP service account JSON: {e}"
   let some clientEmail := j.strAt? "client_email" | return .error "GCP service account JSON missing `client_email`"
   let some privateKey := j.strAt? "private_key" | return .error "GCP service account JSON missing `private_key`"
-  let tokenUri := (← resolveEnvWithDefault "QED_GCP_TOKEN_URL" (j.strAt? "token_uri")).getD "https://oauth2.googleapis.com/token"
+  let tokenUri := (j.strAt? "token_uri").getD "https://oauth2.googleapis.com/token"
   if ssrfGuard then
     if !tokenUri.startsWith "https://" || tokenUri.contains '#' then return .error s!"GCP token_uri `{tokenUri}` must be a canonical https:// Google OAuth2 token endpoint"
     match parseHttpUrl tokenUri with
@@ -140,9 +141,7 @@ private def parseGcpExpiresIn (j : Json) : Nat := match j.natAt? "expires_in" wi
 
 @[noinline] def fetchGcpMetadataToken (cache? : Option (Prim.StateBox (Array GcpTokenCacheEntry)))
     (audience? : Option String := none) (metadataBaseUrl? : Option String := none) : IO (Except String String) := do
-  if audience?.isNone && metadataBaseUrl?.isNone then if let some tok ← loadNonEmptyEnv "QED_GCP_TOKEN" then return .ok tok
-  let rawBase ← match metadataBaseUrl? with | some u => pure u | none => (·.getD "http://metadata.google.internal") <$> loadNonEmptyEnv "QED_GCP_METADATA_URL"
-  let base := stripTrailingSlashes rawBase
+  let base := stripTrailingSlashes (metadataBaseUrl?.getD "http://metadata.google.internal")
   let (url, cacheKey, isIdTok) := match audience? with
     | some aud => (s!"{base}/computeMetadata/v1/instance/service-accounts/default/identity?audience={Qed.encodeSeg aud}", s!"id:{aud}", true)
     | none => (s!"{base}/computeMetadata/v1/instance/service-accounts/default/token", "oauth2", false)
@@ -157,18 +156,7 @@ private def parseGcpExpiresIn (j : Json) : Nat := match j.natAt? "expires_in" wi
 
 /-! ## Constant-Time HMAC Token Verification & Startup-Cached Server Config -/
 
-private def isReservedTokenTagRange (s : String) (lo hi : Nat) : Bool :=
-  let hiCap := min hi s.utf8ByteSize; let isAllDigits (i : Nat) := i < hiCap && allBytesInRange (fun b => b >= 48 && b <= 57) s i hiCap
-  if h1 : lo + 1 < hiCap then
-    let b0 := s.getUTF8Byte ⟨lo⟩ (show lo < s.utf8ByteSize by have := Nat.min_le_right hi s.utf8ByteSize; omega)
-    if b0 == 118 then isAllDigits (lo + 1)
-    else if h2 : lo + 2 < hiCap then
-      let b1 := s.getUTF8Byte ⟨lo + 1⟩ (show lo + 1 < s.utf8ByteSize by have := Nat.min_le_right hi s.utf8ByteSize; omega)
-      ((b0 == 116 && b1 == 120) || (b0 == 111 && b1 == 116)) && isAllDigits (lo + 2)
-    else false
-  else false
-
-def verifyUserTokenWithNowPrepared (keys : Array ByteArray) (token : String) (now : Nat) (requireExpiring : Bool := false) : IO (Option String) := do
+def verifyUserTokenWithNowPrepared (keys : Array ByteArray) (token : String) (now : Nat) : IO (Option String) := do
   let n := token.utf8ByteSize
   if keys.isEmpty || n < 66 then return none
   let lastDot := n - 65
@@ -179,30 +167,29 @@ def verifyUserTokenWithNowPrepared (keys : Array ByteArray) (token : String) (no
     let uidBounds? : Option (Nat × Nat) :=
       if d0 == 2 && d0 < lastDot && eqBytesAt token 0 "v3" then
         (findByteInRange token 3 lastDot 46).bind fun d1 => (findByteInRange token (d1 + 1) lastDot 46).bind fun d2 =>
-          if d2 > d1 + 1 && lastDot > d2 + 1 && Qed.Auth.Oidc.checkNotExpiredRange token 3 d1 now then some (d2 + 1, lastDot) else none
+          if d2 > d1 + 1 && lastDot > d2 + 1 && !hasByteInRange token (d2 + 1) lastDot 0 && Qed.Auth.Oidc.checkNotExpiredRange token 3 d1 now then some (d2 + 1, lastDot) else none
       else if d0 == 2 && d0 < lastDot && eqBytesAt token 0 "v1" then
-        (findByteInRange token 3 lastDot 46).bind fun d1 => if lastDot > d1 + 1 && Qed.Auth.Oidc.checkNotExpiredRange token 3 d1 now then some (d1 + 1, lastDot) else none
-      else if requireExpiring || lastDot == 0 || hasByteInRange token 0 lastDot 0 || (lastDot >= 7 && token.startsWith "qed-tx:") || isReservedTokenTagRange token 0 d0 then none
-      else some (0, lastDot)
+        (findByteInRange token 3 lastDot 46).bind fun d1 =>
+          if lastDot > d1 + 1 && !hasByteInRange token (d1 + 1) lastDot 0 && Qed.Auth.Oidc.checkNotExpiredRange token 3 d1 now then some (d1 + 1, lastDot) else none
+      else none
     let some (uLo, uHi) := uidBounds? | return none
     if ← Qed.Auth.Oidc.anySecretVerifyBytes keys (token.toByteArray.extract 0 lastDot) sigBytes then return some (String.Pos.Raw.extract token ⟨uLo⟩ ⟨uHi⟩)
   return none
 
-def verifyUserTokenWithNow (secrets : List String) (token : String) (now : Nat) (requireExpiring : Bool := false) : IO (Option String) :=
-  verifyUserTokenWithNowPrepared (secrets.toArray.map String.toUTF8) token now requireExpiring
+def verifyUserTokenWithNow (secrets : List String) (token : String) (now : Nat) : IO (Option String) :=
+  verifyUserTokenWithNowPrepared (secrets.toArray.map String.toUTF8) token now
 
 structure ServerConfig where
-  (authSecrets : List String := []) (preparedSecrets : Qed.Auth.Oidc.PreparedAuthSecrets := {}) (requireExpiring : Bool := false)
-  (rpcAllowedOrigins? wsAllowedOrigins? : Option String := none) (bindHost : String := "0.0.0.0") (csp? : Option String := some defaultCsp)
+  (authSecrets : List String := []) (preparedSecrets : Qed.Auth.Oidc.PreparedAuthSecrets := {})
+  (allowedOrigins? : Option String := none) (bindHost : String := "0.0.0.0") (csp? : Option String := some defaultCsp)
 
 def loadServerConfig (devMode : Bool) : IO ServerConfig := do
   let authSecrets := ([← Prim.getEnv "QED_AUTH_SECRET", ← Prim.getEnv "QED_AUTH_SECRET_PREV"].filterMap id).filter (!·.isEmpty)
   let preparedSecrets ← Qed.Auth.Oidc.prepareAuthSecrets authSecrets
-  let bindHost ← match ← loadNonEmptyEnv "QED_HOST" with | some h => pure h | none => (·.getD (if devMode then "127.0.0.1" else "0.0.0.0")) <$> loadNonEmptyEnv "HOST"
+  let bindHost := (← loadNonEmptyEnv "HOST").getD (if devMode then "127.0.0.1" else "0.0.0.0")
   let csp? := match ← loadNonEmptyEnv "QED_CSP" with
     | some v => let lv := v.toLower; if lv == "off" || lv == "none" || lv == "disabled" then none else some (sanitizeHeader v) | none => some defaultCsp
-  return { authSecrets, preparedSecrets, requireExpiring := (← loadNonEmptyEnv "QED_AUTH_REQUIRE_EXP") == some "1",
-           rpcAllowedOrigins? := ← loadNonEmptyEnv "QED_RPC_ALLOWED_ORIGINS", wsAllowedOrigins? := ← loadNonEmptyEnv "QED_WS_ALLOWED_ORIGINS", bindHost, csp? }
+  return { authSecrets, preparedSecrets, allowedOrigins? := ← loadNonEmptyEnv "QED_ALLOWED_ORIGINS", bindHost, csp? }
 
 @[inline] private def parseOneCookieSeg (raw : String) (lo hi : Nat) : Option (String × String) :=
   let (tLo, tHi) := trimWsRange raw lo hi
@@ -239,24 +226,24 @@ private def hasExactlyTwoDots (s : String) : Bool :=
 private def mapApi {α : Type} (x : IO (Except String α)) : IO (Except ApiError α) := (·.mapError ApiError.internal) <$> x
 private def resolveBaseOrigin (req : OutboundReq) (allowDevOverride : Bool) : IO (String × Bool) := do
   if req.serviceName == "Webhook" then return (stripTrailingSlashes req.baseOrigin, true)
-  if allowDevOverride || !req.ssrfGuard then
+  if allowDevOverride then
     if let some t ← loadNonEmptyEnv ("QED_EXT_" ++ req.serviceName.toUpper ++ "_BASE") then return (stripTrailingSlashes t, false)
-    if let some t ← loadNonEmptyEnv ("QED_EXT_" ++ req.serviceName ++ "_BASE") then return (stripTrailingSlashes t, false)
   return (stripTrailingSlashes req.baseOrigin, req.ssrfGuard)
 private def requireSecretEnv (envVar : String) : IO (Except ApiError String) := do
   match ← Prim.getEnv envVar with
   | some tok => return if tok.isEmpty then .error (ApiError.internal s!"secret environment variable `{envVar}` is empty") else .ok tok
   | none => return .error (ApiError.internal s!"missing secret environment variable `{envVar}`")
-@[noinline] private def resolveAuthHeaders (gcpCache? : Option (Prim.StateBox (Array GcpTokenCacheEntry))) (spec : AuthSpec) (ssrfGuard : Bool := true) : IO (Except ApiError (List (String × String))) :=
-  let bearer (r : Except ApiError String) := r.map fun tok => [("Authorization", "Bearer " ++ sanitizeHeader tok)]
+@[noinline] private def resolveAuthHeaders (gcpCache? : Option (Prim.StateBox (Array GcpTokenCacheEntry))) (spec : AuthSpec) (ssrfGuard : Bool := true) (metadataBaseUrl? : Option String := none) : IO (Except ApiError (List (String × String))) :=
+  let bearerWith (hdr : String) (r : Except ApiError String) := r.map fun tok => [(hdr, "Bearer " ++ sanitizeHeader tok)]
   match spec with
   | .none => pure (.ok [])
-  | .bearerSecret envVar => bearer <$> requireSecretEnv envVar
+  | .bearerSecret envVar => bearerWith "Authorization" <$> requireSecretEnv envVar
   | .headerSecret hdrName envVar => (·.map fun tok => [(sanitizeHeader hdrName, sanitizeHeader tok)]) <$> requireSecretEnv envVar
   | .gcpServiceAccount envVar scope => do match ← requireSecretEnv envVar with
       | .error e => return .error e
-      | .ok saJson => bearer <$> ((·.mapError fun e => ApiError.internal s!"GCP OAuth2 token exchange failed: {e}") <$> fetchGcpBearerToken gcpCache? saJson scope (ssrfGuard := ssrfGuard))
-  | .gcpMetadata audience? => bearer <$> ((·.mapError fun e => ApiError.internal s!"GCP metadata token fetch failed: {e}") <$> fetchGcpMetadataToken gcpCache? audience?)
+      | .ok saJson => bearerWith "Authorization" <$> ((·.mapError fun e => ApiError.internal s!"GCP OAuth2 token exchange failed: {e}") <$> fetchGcpBearerToken gcpCache? saJson scope (ssrfGuard := ssrfGuard))
+  | .gcpMetadata (some aud) => bearerWith "X-Serverless-Authorization" <$> ((·.mapError fun e => ApiError.internal s!"GCP metadata token fetch failed: {e}") <$> fetchGcpMetadataToken gcpCache? (some aud) metadataBaseUrl?)
+  | .gcpMetadata none => bearerWith "Authorization" <$> ((·.mapError fun e => ApiError.internal s!"GCP metadata token fetch failed: {e}") <$> fetchGcpMetadataToken gcpCache? none metadataBaseUrl?)
 
 structure ResolvedDbTransport where (url : String) (ssrfGuard : Bool := false) deriving Inhabited
 @[noinline] private def reqEnvE (envVar label : String) (default? : Option String := none) : ExceptT String IO String := do
@@ -345,7 +332,7 @@ private def resolveDbConfig (cfg : Db.DbConfig) (cache? : Option DbResolveCache 
 @[inline] private def withResolvedDb {α : Type} (cfg : Db.DbConfig) (cache? : Option DbResolveCache) (f : ResolvedDbTransport → IO (Except ApiError α)) : IO (Except ApiError α) := do
   match ← resolveDbConfig cfg cache? with | .error e => return .error e | .ok tr => f tr
 
-inductive PgTxEntry where | pending (conn : Db.PgWire.PgConn) (wasReused : Bool) (cfg : Db.PgWire.PgConnParams) (uid ptag claimsJson : String) | active (conn : Db.PgWire.PgConn)
+inductive PgTxEntry where | pending (dbCfg : Db.DbConfig) (conn : Db.PgWire.PgConn) (wasReused : Bool) (cfg : Db.PgWire.PgConnParams) (uid ptag claimsJson : String) | active (dbCfg : Db.DbConfig) (conn : Db.PgWire.PgConn)
 initialize pgTxBox : Std.Mutex (UInt64 × Std.HashMap UInt64 PgTxEntry) ← Std.Mutex.new (1, {})
 private def popPgTx (txId : UInt64) : IO (Option PgTxEntry) := pgTxBox.atomically <| modifyGet fun (n, m) => match m[txId]? with | some e => (some e, (n, m.erase txId)) | none => (none, (n, m))
 private def putPgTx (txId : UInt64) (e : PgTxEntry) : IO Unit := pgTxBox.atomically <| modify fun (n, m) => (n, m.insert txId e)
@@ -360,7 +347,7 @@ private def finishPgTx (conn : Db.PgWire.PgConn) (cmd : String) : IO (Except Api
   | .ok tag => return if cmd == "COMMIT" && !tag.isEmpty && tag != "COMMIT" then .error (ApiError.internal s!"postgres COMMIT was rolled back by server (tag `{tag}`, aborted transaction 25P02)") else .ok ()
   | .error e => return .error (ApiError.internal s!"postgres {cmd} failed: {e}")
 private def finishPgTxEntry (entry : PgTxEntry) (cmd : String) : IO (Except ApiError Unit) :=
-  match entry with | .pending conn _ _ _ _ _ => do Db.PgWire.releaseConn conn; return .ok () | .active conn => finishPgTx conn cmd
+  match entry with | .pending _ conn _ _ _ _ _ => do Db.PgWire.releaseConn conn; return .ok () | .active _ conn => finishPgTx conn cmd
 private def runPgBackfills (url : String) (ssrfGuard : Bool) (tables : List Db.TableSchema) (backfills : List Db.SqlQuery) : IO (Except ApiError Unit) := do
   if backfills.isEmpty then return .ok ()
   let pgCfg ← match Db.PgWire.parsePgUrl url with | .ok c => pure c | .error e => return .error (ApiError.internal e)
@@ -421,9 +408,10 @@ private def runAead (op : ByteArray → ByteArray → ByteArray → IO (Except S
   match ← resolveEnvWithDefault keyEnv (fallback?.bind fun s => if s.isEmpty then none else some s) with
   | some k => mapApi (op k.toUTF8 aad data) | none => return .error (ApiError.internal s!"missing required encryption key `{keyEnv}`")
 
-@[noinline] private def execNativeHttp (gcpCache? : Option (Prim.StateBox (Array GcpTokenCacheEntry))) (ssrfGuard : Bool) (req : OutboundReq) : IO (Except ApiError OutboundResp) := do
-  let authHdrs ← match ← resolveAuthHeaders gcpCache? req.auth ssrfGuard with | .ok h => pure h | .error e => return .error e
-  let allHdrs := (req.headers.map (fun (k, v) => (sanitizeHeader k, sanitizeHeader v)) ++ authHdrs).toArray
+@[noinline] def execNativeHttp (gcpCache? : Option (Prim.StateBox (Array GcpTokenCacheEntry))) (ssrfGuard : Bool) (req : OutboundReq) (metadataBaseUrl? : Option String := none) : IO (Except ApiError OutboundResp) := do
+  let authHdrs ← match ← resolveAuthHeaders gcpCache? req.auth ssrfGuard metadataBaseUrl? with | .ok h => pure h | .error e => return .error e
+  let cleanHdrs := (req.headers.map fun (k, v) => (sanitizeHeader k, sanitizeHeader v)).filter fun (k, _) => !authHdrs.any fun (ak, _) => eqCI k ak
+  let allHdrs := (cleanHdrs ++ authHdrs).toArray
   let (baseOrigin, effSsrf) ← resolveBaseOrigin req (!ssrfGuard)
   match ← execHttpCall req.method (baseOrigin ++ req.pathAndQuery) allHdrs req.body effSsrf with
   | .error e =>
@@ -431,11 +419,11 @@ private def runAead (op : ByteArray → ByteArray → ByteArray → IO (Except S
       return .error (ApiError.internal s!"external HTTP transport error ({req.serviceName}): {e}{hint}")
   | .ok (st, respBody, respHdrs) => return .ok { status := st.toUInt32, body := respBody, headers := respHdrs.toList }
 
-@[noinline] private def execPgTxBegin (url : String) (ssrfGuard : Bool) (auth : AuthToken) : IO (Except ApiError UInt64) := mapApi <| ExceptT.run do
+@[noinline] private def execPgTxBegin (dbCfg : Db.DbConfig) (url : String) (ssrfGuard : Bool) (auth : AuthToken) : IO (Except ApiError UInt64) := mapApi <| ExceptT.run do
   let cfg := { ← liftP (Db.PgWire.parsePgUrl url) with ssrfGuard }
   let (conn, wasReused) ← liftE (Db.PgWire.acquireConn cfg)
-  let (uid, ptag, claimsJson) := auth.rlsSessionTriple
-  let entry := PgTxEntry.pending conn wasReused cfg uid ptag claimsJson
+  let (uid?, ptag, claimsJson) := auth.rlsSessionTriple
+  let entry := PgTxEntry.pending dbCfg conn wasReused cfg (uid?.getD "") ptag claimsJson
   liftIO (pgTxBox.atomically <| modifyGet fun (n, m) => (n, (n + 1, m.insert n entry)))
 
 /-! ## Modular Runtime Capability Hooks (Enables Linker `--gc-sections` Pruning) -/
@@ -453,7 +441,7 @@ structure NativeOidcHooks where
     Option (String → List (String × String) → IO (Except (Nat × String) (Array SetCookie))) → ByteArray → IO (Option ByteArray))
 structure NativeCapabilities where (db? : Option NativeDbHooks := none) (oidc? : Option NativeOidcHooks := none) (outbound? : Option NativeOutboundHooks := none)
 
-def NativeOutboundHooks.live : NativeOutboundHooks := { execHttp := execNativeHttp }
+def NativeOutboundHooks.live : NativeOutboundHooks := { execHttp := fun c g r => execNativeHttp c g r }
 def NativeOidcHooks.live : NativeOidcHooks := {
   initRuntime := Qed.Auth.Oidc.initOidcRuntime
   verifyJwt := fun rt tok => do match ← Qed.Auth.Oidc.verifyOidcJwt execHttpCall rt tok with | .ok jc => return (some jc.sub, jc.flatClaims, .oidcJwt) | .error _ => return (none, [], .none)
@@ -583,12 +571,9 @@ private def checkAllStartup {α β ε : Type} (xs : Array α) (run : α → IO (
 def verifyRequiredSecrets (secrets : Array String) : IO Bool :=
   checkAllStartup secrets requireSecretEnv fun name _ => s!"✗ missing required secret `{name}` (set `{name}` before starting the server)"
 private def shouldReadOnlyVerifyOnBoot : IO Bool := do
-  match (← loadNonEmptyEnv "QED_AUTO_MIGRATE").map (fun s => (trimWs s).toLower) with
-  | some "1" | some "true" => return false | some "0" | some "false" => return true
-  | _ =>
-      let (rawEnv?, onCr) ← loadDeployEnvFlags
-      return match rawEnv?.bind fun s => Qed.Cloud.DeployEnv.parse? (trimWs s).toLower with
-        | some .prod | some .staging => true | some .dev | some .preview => false | none => onCr
+  let (rawEnv?, onCr) ← loadDeployEnvFlags
+  return match rawEnv?.bind fun s => Qed.Cloud.DeployEnv.parse? (trimWs s).toLower with
+    | some .prod | some .staging => true | some .dev | some .preview => false | none => onCr
 
 def initDatabases (dbs : Array Db.DbConfig) : IO Bool := do
   let readOnly ← shouldReadOnlyVerifyOnBoot
@@ -600,25 +585,26 @@ def NativeDbHooks.live : NativeDbHooks := {
   dbExec := fun dbCache? cfg q auth => withResolvedDb cfg dbCache? fun tr => do
     if q.usesTrgm then if !(← trgmEnsuredUrls.atomically (return (← get).contains tr.url)) then
       match ← mapApi (Db.PgWire.execDdl tr.url "CREATE EXTENSION IF NOT EXISTS \"pg_trgm\";" tr.ssrfGuard) with | .ok () => trgmEnsuredUrls.atomically (modify (·.insert tr.url)) | .error e => return .error e
-    let (sqlPg, pPg) := q.compile
+    let (sqlPg, pPg) := q.compileForConfig cfg
     if cfg.isDynamicExternal then mapApi (Db.PgWire.execParameterized tr.url sqlPg pPg tr.ssrfGuard (!q.isWrite))
-    else let (uid, ptag, claimsJson) := auth.rlsSessionTriple; mapApi (Db.PgWire.execParameterizedWithSession tr.url sqlPg pPg uid ptag tr.ssrfGuard claimsJson (!q.isWrite))
+    else let (uid?, ptag, claimsJson) := auth.rlsSessionTriple; mapApi (Db.PgWire.execParameterizedWithSession tr.url sqlPg pPg (uid?.getD "") ptag tr.ssrfGuard claimsJson (!q.isWrite))
   dbExecDdl := fun cfg => (·.map fun _ => ()) <$> migrateDatabase cfg
-  dbTxBegin := fun dbCache? cfg auth => withResolvedDb cfg dbCache? fun tr => execPgTxBegin tr.url tr.ssrfGuard auth
+  dbTxBegin := fun dbCache? cfg auth => withResolvedDb cfg dbCache? fun tr => execPgTxBegin cfg tr.url tr.ssrfGuard auth
   dbTxExec := fun tid q => withPgTx tid fun entry => do
-    let (s, p) := q.compile
     match entry with
-    | .pending conn wasReused pgCfg uid ptag claimsJson =>
+    | .pending dbCfg conn wasReused pgCfg uid ptag claimsJson =>
+        let (s, p) := q.compileForConfig dbCfg
         match ← Db.PgWire.beginSessionExec pgCfg conn wasReused uid ptag claimsJson s p (!q.isWrite) with
-        | .ok (dbRes, cNext) => putPgTx tid (.active cNext); return .ok dbRes
+        | .ok (dbRes, cNext) => putPgTx tid (.active dbCfg cNext); return .ok dbRes
         | .error (e, cAborted?) =>
-            if let some c := cAborted? then putPgTx tid (.active c)
+            if let some c := cAborted? then putPgTx tid (.active dbCfg c)
             return .error (ApiError.internal e)
-    | .active conn =>
+    | .active dbCfg conn =>
+        let (s, p) := q.compileForConfig dbCfg
         let (res, conn') ← Db.PgWire.execOnConn conn s p
         match res with
-        | .ok (dbRes, cNext) => putPgTx tid (.active cNext); return .ok dbRes
-        | .error e => (if conn'.healthy then putPgTx tid (.active conn') else Db.PgWire.releaseConn conn'); return .error (ApiError.internal e)
+        | .ok (dbRes, cNext) => putPgTx tid (.active dbCfg cNext); return .ok dbRes
+        | .error e => (if conn'.healthy then putPgTx tid (.active dbCfg conn') else Db.PgWire.releaseConn conn'); return .error (ApiError.internal e)
   dbTxCommit := fun tid => withPgTx tid (finishPgTxEntry · "COMMIT")
   dbTxRollback := fun tid => do if let some entry ← popPgTx tid then discard <| finishPgTxEntry entry "ROLLBACK"
   ensureAuthUsers := fun cfg => do
@@ -704,19 +690,20 @@ private def stepWsRxLoop (wsDispatchFn : WsDispatchFn) (wsProjectFn? : Option Ws
 termination_by rx.size - off
 
 private def dropPrefixBytes (s : String) (byteLen : Nat) : String := if byteLen >= s.utf8ByteSize then "" else String.Pos.Raw.extract s ⟨byteLen⟩ ⟨s.utf8ByteSize⟩
-private def resolveAuthPrincipal (cfg : ServerConfig) (oidcHooks? : Option NativeOidcHooks) (oidcRt? : Option Qed.Auth.Oidc.OidcRuntime) (bearer? : Option String) (cookies : List (String × String)) :
+private def resolveAuthPrincipal (cfg : ServerConfig) (devMode : Bool) (oidcHooks? : Option NativeOidcHooks) (oidcRt? : Option Qed.Auth.Oidc.OidcRuntime) (bearer? : Option String) (cookies : List (String × String)) :
     IO (Option String × List (String × String) × AuthMethod) := do
   let pSecs := match oidcRt? with | some rt => if !rt.cfg.preparedSecrets.isEmpty then rt.cfg.preparedSecrets else cfg.preparedSecrets | none => cfg.preparedSecrets
   if let some tok := bearer? then
     if let (some hooks, some rt) := (oidcHooks?, oidcRt?) then if hasExactlyTwoDots tok then return ← hooks.verifyJwt rt tok
     if tok.startsWith "v2." || tok.startsWith "tx1." || tok.startsWith "ot1." || pSecs.isEmpty then return (none, [], .none)
-    match ← verifyUserTokenWithNowPrepared pSecs.rawKeys tok (← nowSec) cfg.requireExpiring with
+    match ← verifyUserTokenWithNowPrepared pSecs.rawKeys tok (← nowSec) with
     | some uid => return (some uid, [], .bearer) | none => return (none, [], .none)
-  if let some tok := cookies.lookup "qed_session" then if tok.startsWith "v2." then
+  let sessTok? := if devMode then (cookies.lookup "__Host-qed_session").orElse fun _ => cookies.lookup "qed_session" else cookies.lookup "__Host-qed_session"
+  if let some tok := sessTok? then if tok.startsWith "v2." then
     match ← Qed.Auth.Oidc.verifySessionCookieV2Prepared pSecs tok (← nowSec) with
     | some p => return (some p.userId, p.claims, .session) | none => return (none, [], .none)
   return (none, [], .none)
-private def buildRequestCtxReq (cfg : ServerConfig) (req : ParsedReqHead) (clientIp : String)
+private def buildRequestCtxReq (cfg : ServerConfig) (devMode : Bool) (req : ParsedReqHead) (clientIp : String)
     (body : ByteArray := ByteArray.empty) (oidcHooks? : Option NativeOidcHooks := none)
     (oidcRt? : Option Qed.Auth.Oidc.OidcRuntime := none) (decodeTextBody : Bool := true) : IO RequestCtx := do
   let bodyStr := if !decodeTextBody || body.isEmpty then "" else (String.fromUTF8? body).getD ""
@@ -724,7 +711,7 @@ private def buildRequestCtxReq (cfg : ServerConfig) (req : ParsedReqHead) (clien
     return { headers := req.headers.toList, cookies := [], bearerToken := none, auth := AuthToken.anonymous, clientIp, query := req.query, body := bodyStr }
   let cookies := if !req.hasCookie then [] else collectHeaderCookies req.headers
   let bearer? := match req.auth? with | some a => extractBearer a | none => none
-  let (userId?, claims, authMethod) ← resolveAuthPrincipal cfg oidcHooks? oidcRt? bearer? cookies
+  let (userId?, claims, authMethod) ← resolveAuthPrincipal cfg devMode oidcHooks? oidcRt? bearer? cookies
   let auth : AuthToken := match userId? with | some uid => AuthToken.ofUser uid claims authMethod | none => AuthToken.ofRaw .anonymous claims authMethod
   return { headers := req.headers.toList, cookies, bearerToken := bearer?, auth, clientIp, query := req.query, body := bodyStr }
 
@@ -748,22 +735,24 @@ private structure CachedStaticAsset where (fsize mtimeMs : Nat := 0) (etag : Str
 private def tryGzip (body : ByteArray) (compressible : Bool) : IO (Option ByteArray) := do
   if compressible && body.size >= 256 then let gz ← Prim.gzipCompress body; if !gz.isEmpty && gz.size < body.size then return some gz
   return none
+private def addMissingHdrs (dst defs : List (String × String)) : List (String × String) :=
+  dst ++ defs.filter fun (k, _) => !dst.any fun (dk, _) => eqCI dk k
 private def maybeGzipParts (status : Nat) (contentType : String) (body : ByteArray) (isHead keepAlive noStore acceptsGzip compressible : Bool)
     (etag? cacheCtrl? : Option String := none) (extraHeaders : List (String × String) := []) (contentLen : Nat := body.size)
     (cookiesArr : Array SetCookie := #[]) (cookiesList : List SetCookie := []) : IO WireParts := do
   if !isHead && acceptsGzip then if let some gz ← tryGzip body compressible then
-    let hdrs := ("Content-Encoding", "gzip") :: (if extraHeaders.any (fun (k, _) => eqCI k "vary") then extraHeaders else ("Vary", "Accept-Encoding") :: extraHeaders)
+    let hdrs := ("Content-Encoding", "gzip") :: mergeVaryHeader extraHeaders "Accept-Encoding"
     return formatHttpPartsWithLen status contentType gz gz.size false keepAlive noStore etag? cacheCtrl? hdrs cookiesArr cookiesList
   return formatHttpPartsWithLen status contentType body contentLen isHead keepAlive noStore etag? cacheCtrl? extraHeaders cookiesArr cookiesList
 
 @[noinline] private def serveStaticAsset (staticDirFd : Prim.StaticDir) (assetCache? : Option (Prim.StateBox (Std.HashMap String CachedStaticAsset)))
-    (req : ParsedReqHead) (st : StaticTarget) (devMode : Bool) : IO WireParts := do
+    (req : ParsedReqHead) (st : StaticTarget) (devMode : Bool) (prodSecHdrs : List (String × String)) : IO WireParts := do
   let missingResp : WireParts :=
-    if st.isBuildId then formatHttpParts 200 st.mime (if st.relPath == "__dev_status" then "{\"id\":\"0\",\"status\":\"ok\"}".toUTF8 else "0".toUTF8) st.isHead req.keepAlive true
-    else if st.relPath == "favicon.ico" then (formatNoContentResponse req.keepAlive (some "public, max-age=86400"), ByteArray.empty)
-    else formatTextParts 404 "not found" st.isHead req.keepAlive
+    if st.isBuildId then formatHttpParts 200 st.mime (if st.relPath == "__dev_status" then "{\"id\":\"0\",\"status\":\"ok\"}".toUTF8 else "0".toUTF8) st.isHead req.keepAlive true (extraHeaders := prodSecHdrs)
+    else if st.relPath == "favicon.ico" then (formatNoContentResponse req.keepAlive (some "public, max-age=86400") prodSecHdrs, ByteArray.empty)
+    else formatTextParts 404 "not found" st.isHead req.keepAlive prodSecHdrs
   let (prodCacheable, compressible) := (assetCache?.isSome && !devMode && !st.noStore, isCompressibleMime st.mime)
-  let varyHdrs := if compressible then [("Vary", "Accept-Encoding")] else []
+  let baseHdrs := prodSecHdrs ++ (if compressible then [("Vary", "Accept-Encoding")] else [])
   if prodCacheable then if let some ac := assetCache? then
     if st.isHashed then if let some hit ← Prim.atomicRead ac (·[st.relPath]?) then return hit.serve req st.isHead req.keepAlive
     else match ← Prim.readStaticFile staticDirFd st.relPath 1 with
@@ -772,18 +761,18 @@ private def maybeGzipParts (status : Nat) (contentType : String) (body : ByteArr
           if let some hit ← Prim.atomicRead ac (·[st.relPath]?) then if hit.fsize == fsize && hit.mtimeMs == mtimeMs then return hit.serve req st.isHead req.keepAlive
           if st.isHead && fsize > 2 * 1024 * 1024 then
             let etag := s!"W/\"{fsize}-{mtimeMs}\""
-            if req.hasIfNoneMatch && etagMatchesIfNoneMatch req.headers etag then return (formatNotModifiedResponse etag req.keepAlive, ByteArray.empty)
-            return formatHttpPartsWithLen 200 st.mime ByteArray.empty fsize true req.keepAlive false (some etag) (some "public, max-age=0, must-revalidate") varyHdrs
+            if req.hasIfNoneMatch && etagMatchesIfNoneMatch req.headers etag then return (formatNotModifiedResponse etag req.keepAlive prodSecHdrs, ByteArray.empty)
+            return formatHttpPartsWithLen 200 st.mime ByteArray.empty fsize true req.keepAlive false (some etag) (some "public, max-age=0, must-revalidate") baseHdrs
   if let some (fsize, mtimeMs, fbytes) ← Prim.readStaticFile staticDirFd st.relPath (if st.isHead && !prodCacheable then 1 else 0) then
-    if st.noStore then return ← maybeGzipParts 200 st.mime fbytes st.isHead req.keepAlive true req.acceptsGzip compressible none none [] fsize
+    if st.noStore then return ← maybeGzipParts 200 st.mime fbytes st.isHead req.keepAlive true req.acceptsGzip compressible none none prodSecHdrs fsize
     let (etag, cacheCtrl) := (s!"W/\"{fsize}-{mtimeMs}\"", if st.isHashed then "public, max-age=31536000, immutable" else "public, max-age=0, must-revalidate")
     if prodCacheable && fsize <= 2 * 1024 * 1024 then if let some ac := assetCache? then
-      let gzip? := (← tryGzip fbytes compressible).map fun gz => WireVariants.build st.mime gz etag cacheCtrl [("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")]
-      let entry : CachedStaticAsset := { fsize, mtimeMs, etag, notModKA := formatNotModifiedResponse etag true, notModClose := formatNotModifiedResponse etag false, plain := WireVariants.build st.mime fbytes etag cacheCtrl varyHdrs, gzip? }
+      let gzip? := (← tryGzip fbytes compressible).map fun gz => WireVariants.build st.mime gz etag cacheCtrl (("Content-Encoding", "gzip") :: ("Vary", "Accept-Encoding") :: prodSecHdrs)
+      let entry : CachedStaticAsset := { fsize, mtimeMs, etag, notModKA := formatNotModifiedResponse etag true prodSecHdrs, notModClose := formatNotModifiedResponse etag false prodSecHdrs, plain := WireVariants.build st.mime fbytes etag cacheCtrl baseHdrs, gzip? }
       Prim.atomicModify ac fun m => ((if m.contains st.relPath || m.size < 64 then m.insert st.relPath entry else m), ())
       return entry.serve req st.isHead req.keepAlive
-    if req.hasIfNoneMatch && etagMatchesIfNoneMatch req.headers etag then return (formatNotModifiedResponse etag req.keepAlive, ByteArray.empty)
-    return ← maybeGzipParts 200 st.mime fbytes st.isHead req.keepAlive false req.acceptsGzip compressible (some etag) (some cacheCtrl) varyHdrs fsize
+    if req.hasIfNoneMatch && etagMatchesIfNoneMatch req.headers etag then return (formatNotModifiedResponse etag req.keepAlive prodSecHdrs, ByteArray.empty)
+    return ← maybeGzipParts 200 st.mime fbytes st.isHead req.keepAlive false req.acceptsGzip compressible (some etag) (some cacheCtrl) baseHdrs fsize
   else return missingResp
 
 @[inline] private def finishHeadParts {Req Ctx : Type} (req : ParsedReqHead) (parts : WireParts) (bodyConsumed : Nat := 0) : Prim.HttpHeadAction Req Ctx :=
@@ -791,11 +780,12 @@ private def maybeGzipParts (status : Nat) (contentType : String) (body : ByteArr
 private def closedWsBytes {α : Type} (_ : α) (rx : ByteArray) (frag : WsFragState) (_ : WsSubs) (_ : Nat) : IO (Prim.WsStepOut WsFragState) :=
   pure { consumed := rx.size, outWire := ByteArray.empty, closeFlag := 1, fragState := frag, subOps := #[] }
 
-private structure HttpLoopCtx where (cfg : ServerConfig) (staticDirFd : Prim.StaticDir) (healthKA healthClose : ByteArray) (htmlCspHdrs : List (String × String))
+private structure HttpLoopCtx where (cfg : ServerConfig) (staticDirFd : Prim.StaticDir) (healthKA healthClose : ByteArray) (prodSecHdrs htmlCspHdrs : List (String × String))
 private def initHttpLoopCtx (staticDir : String) (devMode : Bool) : IO HttpLoopCtx := do
   let (cfg, staticDirFd) := (← loadServerConfig devMode, ← Prim.openStaticDir staticDir)
-  let mkH (ka : Bool) := formatHttpResponse 200 "application/json" "{\"ok\":true}".toUTF8 false ka false
-  return { cfg, staticDirFd, healthKA := mkH true, healthClose := mkH false, htmlCspHdrs := cfg.csp?.elim [] fun p => [("Content-Security-Policy", p)] }
+  let prodSecHdrs : List (String × String) := if devMode then [] else [("Strict-Transport-Security", defaultHsts)]
+  let mkH (ka : Bool) := formatHttpResponse 200 "application/json" "{\"ok\":true}".toUTF8 false ka false (extraHeaders := prodSecHdrs)
+  return { cfg, staticDirFd, healthKA := mkH true, healthClose := mkH false, prodSecHdrs, htmlCspHdrs := prodSecHdrs ++ cfg.csp?.elim [] fun p => [("Content-Security-Policy", p)] }
 
 structure FullstackMeta where
   (title serverShortName : String) (requiredSecrets : Array String := #[]) (port : UInt16) (staticDir : String)
@@ -804,6 +794,7 @@ structure FullstackMeta where
   (primaryDb? : Option Db.DbConfig := none) (wsProjectFn? : Option (RequestCtx → String → ByteArray → ByteArray → WsProjectOut) := none)
   (blockingHttpRoutes? : Option (Array (String × String)) := none)
   (ssrHasBlocking? : Option Bool := none) (wsHasBlocking? : Option Bool := none)
+  (nonCookieHttpRoutes? : Option (Array (String × String)) := none)
 
 private def isRouteInGo (routes : Array (String × String)) (method path : String) (i : Nat) : Bool :=
   if h : i < routes.size then let (m, p) := routes[i]; if m == method && p == path then true else isRouteInGo routes method path (i + 1) else false
@@ -819,17 +810,18 @@ private structure FullstackRt where
   (authHookFn? : Option (RequestCtx → UInt8 → IO (Except ApiError Unit × Array SetCookie)) := none)
   (loop : HttpLoopCtx) (oidcRt? : Option Qed.Auth.Oidc.OidcRuntime) (htmlSecHdrs : List (String × String))
   (ssrPlainTailKA ssrPlainTailClose ssrGzipTailKA ssrGzipTailClose : ByteArray)
+  (ssrAuthPlainTailKA ssrAuthPlainTailClose ssrAuthGzipTailKA ssrAuthGzipTailClose : ByteArray)
   (memSeenAuthUsers : Prim.StateBox (Std.HashSet String)) (hostScript rpcPrefix : String) (rpcPrefixBytes : Nat)
   (wsPath : String) (assetCache : Prim.StateBox (Std.HashMap String CachedStaticAsset)) (docShell : PrebuiltDocShell)
   (hasBlockingMethods ssrHasBlocking isStandalone : Bool)
 
-private def apiErrWireParts (devMode : Bool) (req : ParsedReqHead) (pathOnly : String) (e : ApiError) (cs : Array SetCookie) : IO WireParts := do
-  return formatTextParts e.httpStatus.toNat (← logAndRedactApiErr devMode s!"{req.method} {pathOnly}" e) (req.method == "HEAD") req.keepAlive (setCookieHeaders cs.toList)
+private def apiErrWireParts (devMode : Bool) (req : ParsedReqHead) (pathOnly : String) (e : ApiError) (cs : Array SetCookie) (extraHdrs : List (String × String) := []) : IO WireParts := do
+  return formatTextParts e.httpStatus.toNat (← logAndRedactApiErr devMode s!"{req.method} {pathOnly}" e) (req.method == "HEAD") req.keepAlive (extraHdrs ++ setCookieHeaders cs.toList)
 
 @[noinline] private def handleFsAuthRoute (fs : FullstackRt) (hooks : NativeOidcHooks) (rt : Qed.Auth.Oidc.OidcRuntime) (req : ParsedReqHead) (ctx : RequestCtx)
     (pathOnly : String) (isHead : Bool) (body : ByteArray) : IO (Option WireParts) := do
   if ((req.method == "POST" || req.method == "GET") && pathOnly == rt.cfg.logoutPath) || (req.method == "POST" && pathOnly == "/_qed/auth/onetap") then
-    if let .error (code, msg) := checkOriginAndFetchSite req fs.loop.cfg.rpcAllowedOrigins? false "auth endpoint" then return some (formatTextParts code msg isHead req.keepAlive)
+    if let .error (code, msg) := checkOriginAndFetchSite req fs.loop.cfg.allowedOrigins? false "auth endpoint" (!fs.fm.devMode) then return some (formatTextParts code msg isHead req.keepAlive fs.loop.prodSecHdrs)
   let (hasOnCreate, hasOnSignIn) := fs.fm.authHookFlags
   let claimUser (sub : String) : IO (Except ApiError Bool) := match fs.fm.primaryDb?, fs.caps.db? with
     | some cfg, some db => db.claimAuthUser cfg sub
@@ -851,12 +843,12 @@ private def apiErrWireParts (devMode : Bool) (req : ParsedReqHead) (pathOnly : S
 
 @[noinline] private def handleFsRpcRoute (fs : FullstackRt) (req : ParsedReqHead) (ctx : RequestCtx) (pathOnly : String) (isHead : Bool) (body : ByteArray) : IO WireParts := do
   let isProtoCt (v : String) := let (lo, hi) := trimWsRange v 0 ((findByte v 0 59).getD v.utf8ByteSize); eqCIRange v lo hi "application/x-protobuf" 0 22
-  if let .error (code, msg) := (do checkOriginAndFetchSite req fs.loop.cfg.rpcAllowedOrigins? false "RPC"; if req.dupCt || !req.contentType?.any isProtoCt then throw (415, "RPC requires Content-Type: application/x-protobuf") : Except (Nat × String) Unit) then
-    return formatTextParts code msg isHead req.keepAlive
+  if let .error (code, msg) := (do checkOriginAndFetchSite req fs.loop.cfg.allowedOrigins? false "RPC" (!fs.fm.devMode); if req.dupCt || !req.contentType?.any isProtoCt then throw (415, "RPC requires Content-Type: application/x-protobuf") : Except (Nat × String) Unit) then
+    return formatTextParts code msg isHead req.keepAlive fs.loop.prodSecHdrs
   let (res, cookies) ← fs.dispatchFn ctx (dropPrefixBytes pathOnly fs.rpcPrefixBytes) body
   match res with
-  | .ok respBytes => return if cookies.isEmpty then formatOkProtoParts respBytes isHead req.keepAlive else formatHttpParts 200 "application/x-protobuf" respBytes isHead req.keepAlive false (cookiesArr := cookies)
-  | .error apiErr => apiErrWireParts fs.fm.devMode req pathOnly apiErr cookies
+  | .ok respBytes => return if cookies.isEmpty then formatOkProtoParts respBytes isHead req.keepAlive (!fs.fm.devMode) else formatHttpParts 200 "application/x-protobuf" respBytes isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := fs.loop.prodSecHdrs) (cookiesArr := cookies)
+  | .error apiErr => apiErrWireParts fs.fm.devMode req pathOnly apiErr cookies fs.loop.prodSecHdrs
 
 @[noinline] private def handleFsSsrRoute (fs : FullstackRt) (req : ParsedReqHead) (ctx : RequestCtx) (isHead : Bool) : IO WireParts := do
   let ssrDispatchBytes (reqMethod url : String) (reqBody : ByteArray) : IO (Except String ByteArray) := do
@@ -866,14 +858,16 @@ private def apiErrWireParts (devMode : Bool) (req : ParsedReqHead) (pathOnly : S
       | .ok bs => return .ok bs | .error e => return .error (← logAndRedactApiErr fs.fm.devMode s!"SSR {uPath}" e)
     return .error s!"SSR unknown binary RPC endpoint: {url}"
   let (ssrStatus, headMeta, rawHtml) ← fs.ssrRender fs.docShell fs.fm.title fs.hostScript req.target ssrDispatchBytes ctx.userId
+  let isPriv := ctx.isAuthenticated || req.hasCookie || req.auth?.isSome
   if ssrStatus == 200 && !fs.fm.devMode then
     if !isHead && req.acceptsGzip then
       if let some gz ← tryGzip rawHtml true then
-        return formatPrebuiltHtmlParts (if req.keepAlive then fs.ssrGzipTailKA else fs.ssrGzipTailClose) gz false
-    return formatPrebuiltHtmlParts (if req.keepAlive then fs.ssrPlainTailKA else fs.ssrPlainTailClose) rawHtml isHead
+        return formatPrebuiltHtmlParts (if isPriv then (if req.keepAlive then fs.ssrAuthGzipTailKA else fs.ssrAuthGzipTailClose) else if req.keepAlive then fs.ssrGzipTailKA else fs.ssrGzipTailClose) gz false
+    return formatPrebuiltHtmlParts (if isPriv then (if req.keepAlive then fs.ssrAuthPlainTailKA else fs.ssrAuthPlainTailClose) else if req.keepAlive then fs.ssrPlainTailKA else fs.ssrPlainTailClose) rawHtml isHead
   let finalHtml := if !fs.fm.devMode then rawHtml else (String.fromUTF8? rawHtml).elim rawHtml fun h => (h.replace "</body>" "<script type=\"module\" src=\"/qed_dev.mjs\"></script>\n</body>").toUTF8
   let redirectHdrs := if ssrStatus ∈ [301, 302, 303, 307, 308] then (headMeta.redirect.orElse fun _ => headMeta.canonical).elim [] fun loc => if isSafeUrl loc then [("Location", sanitizeHeader loc)] else [] else []
-  maybeGzipParts ssrStatus "text/html; charset=utf-8" finalHtml isHead req.keepAlive false req.acceptsGzip true (extraHeaders := redirectHdrs ++ fs.htmlSecHdrs ++ [("Vary", "Accept-Encoding")])
+  let varyVal := if isPriv then "Accept-Encoding, Cookie" else "Accept-Encoding"
+  maybeGzipParts ssrStatus "text/html; charset=utf-8" finalHtml isHead req.keepAlive false req.acceptsGzip true (cacheCtrl? := if isPriv then some "private, no-store" else none) (extraHeaders := redirectHdrs ++ fs.htmlSecHdrs ++ [("Vary", varyVal)])
 
 private structure FsParsedReq where (req : ParsedReqHead) (staticTarget? : Option StaticTarget)
 private def isBlockingRpcPathGo (methods : Array String) (pathOnly : String) (pfxBytes mLen i : Nat) : Bool :=
@@ -887,39 +881,48 @@ private def isBlockingRpcPath (methods : Array String) (pathOnly : String) (pfxB
 
 @[noinline] private def dispatchFsAppReq (fs : FullstackRt) (req : ParsedReqHead) (body : ByteArray) (clientIp : String) (staticTarget? : Option StaticTarget) : IO WireParts := do
   let (pathOnly, isHead) := (req.pathOnly, req.method == "HEAD")
-  let serveStatic (st : StaticTarget) := serveStaticAsset fs.loop.staticDirFd (some fs.assetCache) req st fs.fm.devMode
+  let serveStatic (st : StaticTarget) := serveStaticAsset fs.loop.staticDirFd (some fs.assetCache) req st fs.fm.devMode fs.loop.prodSecHdrs
   if req.method == "GET" && pathOnly == "/_qed/health" then return (if req.keepAlive then fs.loop.healthKA else fs.loop.healthClose, ByteArray.empty)
   if let some st := staticTarget? then if st.isHashed || fs.httpDispatchFn?.isNone then return ← serveStatic st
   if fs.isStandalone && (req.method == "GET" || isHead) && !pathOnly.startsWith "/_qed/" then
-    let ctx ← if !req.hasCookie && req.auth?.isNone then pure ({} : RequestCtx) else buildRequestCtxReq fs.loop.cfg req clientIp body fs.caps.oidc? fs.oidcRt? false
+    let ctx ← if !req.hasCookie && req.auth?.isNone then pure ({} : RequestCtx) else buildRequestCtxReq fs.loop.cfg fs.fm.devMode req clientIp body fs.caps.oidc? fs.oidcRt? false
     return ← handleFsSsrRoute fs req ctx isHead
   let isRpc := req.method == "POST" && pathOnly.startsWith fs.rpcPrefix
-  let ctx ← buildRequestCtxReq fs.loop.cfg req clientIp body fs.caps.oidc? fs.oidcRt? (decodeTextBody := !isRpc)
+  let ctx ← buildRequestCtxReq fs.loop.cfg fs.fm.devMode req clientIp body fs.caps.oidc? fs.oidcRt? (decodeTextBody := !isRpc)
   if pathOnly.startsWith "/_qed/auth/" then if let (some hooks, some rt) := (fs.caps.oidc?, fs.oidcRt?) then if let some r ← handleFsAuthRoute fs hooks rt req ctx pathOnly isHead body then return r
   if isRpc then return ← handleFsRpcRoute fs req ctx pathOnly isHead body
   if !pathOnly.startsWith "/_qed/" then if let some httpDispatchFn := fs.httpDispatchFn? then
-    let (hRes, cookies) ← httpDispatchFn ctx (if isHead then "GET" else req.method) pathOnly
+    let effMethod := if isHead then "GET" else req.method
+    let isNonCookie := fs.fm.nonCookieHttpRoutes?.any (isRouteIn · effMethod pathOnly)
+    if isMutatingHttpMethod effMethod && !isNonCookie then
+      if let .error (code, msg) := checkOriginAndFetchSite req fs.loop.cfg.allowedOrigins? false "HTTP route" (!fs.fm.devMode) then
+        return formatTextParts code msg isHead req.keepAlive fs.loop.prodSecHdrs
+    let routeCtx := if isNonCookie && ctx.authMethod == .session then ctx.withAuth AuthToken.anonymous else ctx
+    let (hRes, cookies) ← httpDispatchFn routeCtx effMethod pathOnly
     match hRes with
-    | .error apiErr => return ← apiErrWireParts fs.fm.devMode req pathOnly apiErr cookies
+    | .error apiErr => return ← apiErrWireParts fs.fm.devMode req pathOnly apiErr cookies fs.loop.prodSecHdrs
     | .ok (some resp) =>
-        let extraHdrs := if startsWithCI resp.contentType "text/html" && !resp.headers.any (fun (k, _) => eqCI k "content-security-policy") then resp.headers ++ fs.htmlSecHdrs else resp.headers
+        let baseHdrs := addMissingHdrs resp.headers (if startsWithCI resp.contentType "text/html" then fs.htmlSecHdrs else fs.loop.prodSecHdrs)
+        let isPriv := routeCtx.isAuthenticated || !cookies.isEmpty || !resp.cookies.isEmpty
+        let extraHdrs := if isPriv then mergeVaryHeader baseHdrs "Cookie" else baseHdrs
+        let cc? := if isPriv && !resp.headers.any (fun (k, _) => eqCI k "cache-control") then some "private, no-store" else none
         return ← maybeGzipParts resp.status resp.contentType resp.body isHead req.keepAlive false req.acceptsGzip
-          (!startsWithCI resp.contentType "text/event-stream" && isCompressibleMime resp.contentType) (extraHeaders := extraHdrs) (cookiesArr := cookies) (cookiesList := resp.cookies)
+          (!startsWithCI resp.contentType "text/event-stream" && isCompressibleMime resp.contentType) (cacheCtrl? := cc?) (extraHeaders := extraHdrs) (cookiesArr := cookies) (cookiesList := resp.cookies)
     | .ok none => pure ()
   if let some st := staticTarget? then return ← serveStatic st
   if (req.method == "GET" || isHead) && !pathOnly.startsWith "/_qed/" then return ← handleFsSsrRoute fs req ctx isHead
-  return formatTextParts 404 "not found" isHead req.keepAlive
+  return formatTextParts 404 "not found" isHead req.keepAlive fs.loop.prodSecHdrs
 
 @[noinline] private def handleFsParsedHead (fs : FullstackRt) (req : ParsedReqHead) (inlineBody : ByteArray) (clientIp : String) (inline : Nat) : IO (Prim.HttpHeadAction FsParsedReq RequestCtx) := do
   let pathOnly := req.pathOnly
   if fs.wsDispatchFn?.isSome && req.method == "GET" && pathOnly == fs.wsPath && req.upgrade?.any (eqCI · "websocket") then
     if !req.isHttp11 || (req.conn?.map (containsCI · "upgrade") != some true) || req.wsVer? != some "13" then return .doneClose (formatErrorResponse 400 "invalid WebSocket upgrade headers")
     let some acceptB64 := req.wsKey?.bind wsComputeAccept | return .doneClose (formatErrorResponse 400 "invalid Sec-WebSocket-Key")
-    match checkOriginAndFetchSite req fs.loop.cfg.wsAllowedOrigins? true "WebSocket upgrade" with
+    match checkOriginAndFetchSite req fs.loop.cfg.allowedOrigins? true "WebSocket upgrade" (!fs.fm.devMode) with
     | .error (code, msg) => return .doneClose (formatErrorResponse code msg)
     | .ok () =>
         if inline != 0 && fs.oidcRt?.isSome && req.auth?.isSome then return .deferHead
-        return .wsUpgrade (formatWsUpgradeResponse acceptB64) { ← buildRequestCtxReq fs.loop.cfg req clientIp ByteArray.empty fs.caps.oidc? fs.oidcRt? with connId := "ws-" ++ (← Prim.randomHex 12) }
+        return .wsUpgrade (formatWsUpgradeResponse acceptB64) { ← buildRequestCtxReq fs.loop.cfg fs.fm.devMode req clientIp ByteArray.empty fs.caps.oidc? fs.oidcRt? with connId := "ws-" ++ (← Prim.randomHex 12) }
   let isGetOrHead := req.method == "GET" || req.method == "HEAD"
   let staticTarget? := if isGetOrHead then classifyStaticPathWith req.method pathOnly fs.fm.devMode else none
   let mkFpr (_ : Unit) : FsParsedReq := { req, staticTarget? }
@@ -958,7 +961,7 @@ private def isBlockingRpcPath (methods : Array String) (pathOnly : String) (pfxB
   let loop ← initHttpLoopCtx fm.staticDir fm.devMode
   let oidcRt? ← match fm.authSpec?, caps.oidc? with | some spec, some hooks => hooks.initRuntime spec loop.cfg.authSecrets fm.devMode | _, _ => pure none
   let htmlSecHdrs := if oidcRt?.any (·.cfg.googleOneTapEnabled) && loop.cfg.csp? == some defaultCsp then
-      [("Content-Security-Policy", "default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; frame-src 'self' https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"),
+      loop.prodSecHdrs ++ [("Content-Security-Policy", "default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; frame-src 'self' https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"),
        ("Cross-Origin-Opener-Policy", "same-origin-allow-popups")] else loop.htmlCspHdrs
   let hostScript ← if fm.devMode then pure "/qed_host.mjs" else
     (fun r => (r.bind fun (_, _, bs) => (String.fromUTF8? bs).bind fun raw => (Json.parse raw).toOption.bind fun j => (j.strAt? "host").filter isSafeUrl).getD "/qed_host.mjs") <$> Prim.readStaticFile loop.staticDirFd "qed_manifest.json" 0
@@ -967,6 +970,8 @@ private def isBlockingRpcPath (methods : Array String) (pathOnly : String) (pfxB
     fm, caps, ssrRender, dispatchFn, wsDispatchFn?, httpDispatchFn?, authHookFn?, loop, oidcRt?, htmlSecHdrs,
     ssrPlainTailKA := formatHtmlTail false true htmlSecHdrs, ssrPlainTailClose := formatHtmlTail false false htmlSecHdrs,
     ssrGzipTailKA := formatHtmlTail true true htmlSecHdrs, ssrGzipTailClose := formatHtmlTail true false htmlSecHdrs,
+    ssrAuthPlainTailKA := formatHtmlTail false true htmlSecHdrs true, ssrAuthPlainTailClose := formatHtmlTail false false htmlSecHdrs true,
+    ssrAuthGzipTailKA := formatHtmlTail true true htmlSecHdrs true, ssrAuthGzipTailClose := formatHtmlTail true false htmlSecHdrs true,
     memSeenAuthUsers := ← Prim.mkStateBox (∅ : Std.HashSet String), hostScript, rpcPrefix, rpcPrefixBytes := rpcPrefix.utf8ByteSize,
     wsPath := "/_qed/ws/" ++ fm.serverShortName, assetCache := ← Prim.mkStateBox (∅ : Std.HashMap String CachedStaticAsset),
     docShell := mkPrebuiltDocShell fm.title hostScript styleCss stylesheets,
@@ -1015,9 +1020,19 @@ where
 @[noinline, nospecialize] def runServerJobsOnly {σ : Type} (srvName : String) (primaryDb? : Option Db.DbConfig) (initState : σ) (jobs : Array (ServerJob σ)) (args : List String) (caps : NativeCapabilities := NativeCapabilities.full) : IO UInt32 := do
   let (box, srvEnv) := (← Prim.mkStateBox initState, ← mkNativeSrvEnv caps primaryDb? (args.contains "--dev"))
   runConcreteJobsOnly srvName (jobs.map (·.toIoJob (mkPlainSrvInst srvEnv) (withStateBox box))) args
+private def parseWorkersArg : List String → UInt32
+  | [] => 0
+  | "--workers" :: n :: _ => (n.toNat?.getD 0).toUInt32
+  | a :: rest => if a.startsWith "--workers=" then ((a.drop 10).toString.toNat?.getD 0).toUInt32 else parseWorkersArg rest
+private def positionalServerArgs : List String → List String
+  | [] => []
+  | "--workers" :: _ :: rest => positionalServerArgs rest
+  | "--dev" :: rest => positionalServerArgs rest
+  | a :: rest => if a.startsWith "--workers=" then positionalServerArgs rest else a :: positionalServerArgs rest
 def parseServerCliArgs (args : List String) : IO (String × UInt16 × Bool × UInt32) := do
-  let portStr ← match args[1]? with | some p => pure p | none => (·.getD "8000") <$> Prim.getEnv "PORT"
-  return (args[0]?.getD "dist", (portStr.toNat?.getD 8000).toUInt16, args.contains "--dev", (((← Prim.getEnv "QED_WORKERS").bind String.toNat?).getD 0).toUInt32)
+  let pos := positionalServerArgs args
+  let portStr ← match pos[1]? with | some p => pure p | none => (·.getD "8000") <$> Prim.getEnv "PORT"
+  return (pos[0]?.getD "dist", (portStr.toNat?.getD 8000).toUInt16, args.contains "--dev", parseWorkersArg args)
 def runStandaloneApp {Model Msg : Type} (app : Qed.App Model Msg) (title : String) (args : List String) : IO UInt32 := do
   let (staticDir, port, devMode, numWorkers) ← parseServerCliArgs args
   runFullstackCore {} (renderStyleSheet app.styles) app.stylesheets (fun sh t s p d u => app.ssrRenderNativeWithStatus sh t s p d (sessionUser := u))
@@ -1028,11 +1043,11 @@ def runStaticDir (staticDir : String) (port : UInt16) (devMode : Bool := false) 
   let dispatch (req : ParsedReqHead) (_ : ByteArray) (_ : String) : IO WireParts := do
     let isHead := req.method == "HEAD"
     if req.method == "GET" && req.pathOnly == "/_qed/health" then return (if req.keepAlive then loop.healthKA else loop.healthClose, ByteArray.empty)
-    if req.method != "GET" && !isHead then return formatTextParts 405 "method not allowed" isHead req.keepAlive
-    if let some st := classifyStaticPathWith req.method req.pathOnly devMode then return ← serveStaticAsset loop.staticDirFd assetCache? req st devMode
+    if req.method != "GET" && !isHead then return formatTextParts 405 "method not allowed" isHead req.keepAlive loop.prodSecHdrs
+    if let some st := classifyStaticPathWith req.method req.pathOnly devMode then return ← serveStaticAsset loop.staticDirFd assetCache? req st devMode loop.prodSecHdrs
     match ← Prim.readStaticFile loop.staticDirFd "index.html" (if isHead then 1 else 0) with
     | some (fsize, _, bytes) => maybeGzipParts 200 "text/html; charset=utf-8" bytes isHead req.keepAlive true req.acceptsGzip true (extraHeaders := loop.htmlCspHdrs ++ [("Vary", "Accept-Encoding")]) (contentLen := fsize)
-    | none => return formatTextParts 404 "not found" isHead req.keepAlive
+    | none => return formatTextParts 404 "not found" isHead req.keepAlive loop.prodSecHdrs
   Prim.serveNativeCore (Ctx := Unit) loop.cfg.bindHost port 1 ({} : WsFragState)
     (fun hB inB ip _ => do match parseRequestHead hB with
       | .error (c, m) => return .doneClose (formatErrorResponse c m)

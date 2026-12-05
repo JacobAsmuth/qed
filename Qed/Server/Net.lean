@@ -171,6 +171,31 @@ theorem base64UrlEncode_safe (bs : ByteArray) : (Qed.Base64.encodeUrl bs).toList
 structure ParsedUrl where (isTls : Bool) (host : String) (isIpv6 : Bool) (port : UInt16) (pathAndQuery : String)
 
 private def parsePortU16 (s : String) : Option UInt16 := do let n ← parseStrictU64 s 65535; if n == 0 then none else some (UInt16.ofNat n)
+def isLoopbackHost (host : String) : Bool :=
+  let h := trimWs host
+  eqCI h "127.0.0.1" || startsWithCI h "127.0.0.1:" || eqCI h "localhost" || startsWithCI h "localhost:" || eqCI h "[::1]" || startsWithCI h "[::1]:"
+theorem isLoopbackHost_rejects_spoofed :
+    isLoopbackHost "localhost.evil.com" = false ∧ isLoopbackHost "127.0.0.1.evil.com" = false ∧
+    isLoopbackHost "localhost:3000" = true ∧ isLoopbackHost "[::1]:8080" = true := by decide
+
+@[inline] private def isHostByte (b : UInt8) : Bool :=
+  b > 32 && b < 127 && b != 47 && b != 63 && b != 35 && b != 64 && b != 92
+@[inline] private def isIpv6HostByte (b : UInt8) : Bool :=
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102) || b == 58 || b == 46
+def isValidHostHeader (v : String) : Bool :=
+  let n := v.utf8ByteSize
+  if n == 0 || n > 255 || !allBytesInRange isHostByte v 0 n then false
+  else if eqBytesAt v 0 "[" then
+    match findByteInRange v 1 n 93 with
+    | none => false
+    | some rb =>
+        rb > 1 && allBytesInRange isIpv6HostByte v 1 rb &&
+          if rb + 1 == n then true
+          else rb + 2 < n && eqBytesAt v (rb + 1) ":" && (parseStrictU64Range v (rb + 2) n 65535).any (· > 0)
+  else
+    match findByteInRange v 0 n 58 with
+    | none => true
+    | some col => col > 0 && col + 1 < n && (findByteInRange v (col + 1) n 58).isNone && (parseStrictU64Range v (col + 1) n 65535).any (· > 0)
 private def splitAuthorityAndPathGo (authRev : List Char) : List Char → Option (String × String)
   | [] => some (String.ofList authRev.reverse, "/") | '#' :: _ => none
   | '?' :: tail => some (String.ofList authRev.reverse, String.ofList ('/' :: '?' :: tail.takeWhile (· != '#')))
@@ -254,15 +279,17 @@ private def parseRespHdrScan (s : String) (pos status : Nat) (hdrs : Array (Stri
         | some cIdx =>
             let (vLo, vHi) := trimRangeBytes isOwsByte s (cIdx + 1) lineHi
             let (k, v) := (String.Pos.Raw.extract s ⟨pos⟩ ⟨cIdx⟩, String.Pos.Raw.extract s ⟨vLo⟩ ⟨vHi⟩)
-            if eqCIRange s pos cIdx "content-length" 0 14 then
+            if hdrs.size >= 128 then .error "too many HTTP response headers"
+            else if eqCIRange s pos cIdx "content-length" 0 14 then
               match parseStrictU64Range s vLo vHi (256 * 1024 * 1024) with
               | none => .error "invalid Content-Length in HTTP response"
               | some cl => if contentLen?.any (· != cl) then .error "conflicting Content-Length in HTTP response" else parseRespHdrScan s nextPos status (hdrs.push (k, v)) isChunked connClose (some cl)
             else
-              let ch := isChunked || (eqCIRange s pos cIdx "transfer-encoding" 0 17 && containsCIRange s vLo vHi "chunked")
-              let cc := connClose || (eqCIRange s pos cIdx "connection" 0 10 && containsCIRange s vLo vHi "close")
+              let isTe := eqCIRange s pos cIdx "transfer-encoding" 0 17
+              let ch := isChunked || (isTe && containsCIRange s vLo vHi "chunked")
+              let cc := connClose || (isTe && !containsCIRange s vLo vHi "chunked") || (eqCIRange s pos cIdx "connection" 0 10 && containsCIRange s vLo vHi "close")
               parseRespHdrScan s nextPos status (hdrs.push (k, v)) ch cc contentLen?
-  else .ok { status, headers := hdrs, isChunked, connClose, contentLen := contentLen? }
+  else .ok { status, headers := hdrs, isChunked, connClose := connClose || (isChunked && contentLen?.isSome), contentLen := contentLen? }
 termination_by s.utf8ByteSize - pos
 
 def parseHttpResponseHead (headBytes : ByteArray) : Except String ParsedRespHead := do

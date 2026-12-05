@@ -116,15 +116,24 @@ private def cachedTtl {α : Type} (rt : OidcRuntime) (force : Bool) (readHit : O
   if !force then if let some (v, ts) ← Prim.atomicRead rt.cache readHit then if now < ts + 300 then return .ok v
   match ← fetch now with | .error e => return .error e | .ok v => Prim.atomicModify rt.cache fun st => (store v now st, ()); return .ok v
 
+private def isAllowedOidcEndpointUrl (devMode : Bool) (u : String) : Bool :=
+  !u.isEmpty && !hasCtlOrCrlf u false && !u.contains ' ' &&
+    (u.startsWith "https://" || (devMode && u.startsWith "http://"))
+
 def fetchDiscovery (httpExec : HttpExecFn) (rt : OidcRuntime) (force : Bool := false) : IO (Except String OidcDiscovery) :=
   cachedTtl rt force (fun st => st.discovery?.map fun c => (c, c.fetchedAtSec)) (fun now => do
     match ← execJsonHttp httpExec "GET" (rt.cfg.issuer ++ "/.well-known/openid-configuration") (ssrfGuard := rt.cfg.ssrfGuard) with
     | .error e => return .error e
     | .ok j =>
-        let iss := ((j.strAt? "issuer").map (stripTrailingSlashes ∘ trimWs)).getD rt.cfg.issuer
+        let some rawIss := j.strAt? "issuer" | return .error "oidc discovery missing `issuer`"
+        let iss := stripTrailingSlashes (trimWs rawIss)
         if iss != rt.cfg.issuer then return .error s!"oidc discovery issuer mismatch: expected `{rt.cfg.issuer}`, got `{iss}`"
         let some jwksUri := j.strAt? "jwks_uri" | return .error "oidc discovery missing `jwks_uri`"
-        return .ok { issuer := iss, jwksUri, fetchedAtSec := now, authorizationEndpoint := j.strAtD "authorization_endpoint" (rt.cfg.issuer ++ "/authorize"), tokenEndpoint := j.strAtD "token_endpoint" (rt.cfg.issuer ++ "/token") })
+        let authEp := j.strAtD "authorization_endpoint" (rt.cfg.issuer ++ "/authorize")
+        let tokEp := j.strAtD "token_endpoint" (rt.cfg.issuer ++ "/token")
+        if !isAllowedOidcEndpointUrl rt.cfg.devMode jwksUri || !isAllowedOidcEndpointUrl rt.cfg.devMode authEp || !isAllowedOidcEndpointUrl rt.cfg.devMode tokEp then
+          return .error "oidc discovery endpoint URL has disallowed scheme or control characters"
+        return .ok { issuer := iss, jwksUri, fetchedAtSec := now, authorizationEndpoint := authEp, tokenEndpoint := tokEp })
     (fun disc _ st => { st with discovery? := some disc })
 
 def fetchJwks (httpExec : HttpExecFn) (rt : OidcRuntime) (force : Bool := false) : IO (Except String (Array JwkKey)) :=
@@ -135,13 +144,13 @@ def fetchJwks (httpExec : HttpExecFn) (rt : OidcRuntime) (force : Bool := false)
         | .error e => return .error e | .ok j => let keys := parseJwks j; return if keys.isEmpty then .error "oidc JWKS contained no supported RS256/ES256 signing keys" else .ok keys)
     (fun keys now st => { st with jwks := keys, jwksFetchedAt := now, lastMissRefresh := if force then now else st.lastMissRefresh })
 
-def verifyOidcJwt (httpExec : HttpExecFn) (rt : OidcRuntime) (token : String) (expectedNonce? : Option String := none) : IO (Except String JwtClaims) := do
+def verifyOidcJwt (httpExec : HttpExecFn) (rt : OidcRuntime) (token : String) (expectedNonce? : Option String := none) (maxIatAgeSec : Nat := 3600) : IO (Except String JwtClaims) := do
   let parsed ← match parseCompactJwt token with | .ok p => pure p | .error e => return .error e
   let keys0 ← match ← fetchJwks httpExec rt false with | .ok k => pure k | .error e => return .error e
   let now ← nowSec
   let keys ← match findMatchingJwk keys0 parsed.header.alg parsed.header.kid? with
     | some _ => pure keys0 | none => if now >= (← Prim.atomicRead rt.cache (·.lastMissRefresh)) + 10 then (·.toOption.getD keys0) <$> fetchJwks httpExec rt true else pure keys0
-  (·.map (·.claims)) <$> verifyParsedJwtWithKeys { issuer := rt.cfg.issuer, audience := rt.cfg.audience, clockSkewSec := 60, expectedNonce? } keys parsed now
+  (·.map (·.claims)) <$> verifyParsedJwtWithKeys { issuer := rt.cfg.issuer, audience := rt.cfg.audience, clockSkewSec := 60, expectedNonce?, clientId? := some rt.cfg.clientId, maxIatAgeSec } keys parsed now
 
 @[inline] private def hmacVerifyPure (key payload sigBytes : @& ByteArray) : Bool :=
   Qed.Crypto.constEqBytes (Qed.Crypto.hmacSha256Bytes key payload) sigBytes
@@ -326,7 +335,21 @@ theorem verifySessionCookieV2Prepared_rejects_expired (secrets : PreparedAuthSec
 theorem verifySessionCookieV2_rejects_expired (secrets : List String) (rest : String) (expSec nowSec : Nat) (hexp : expSec ≤ nowSec) :
     verifySessionCookieV2 secrets ("v2." ++ toString expSec ++ "." ++ rest) nowSec = pure none := congrArg pure (verifySess_of_bounds_none (parseEnvelopeBounds_rejects_expired "v2" rest expSec nowSec hexp))
 
-private def mkHardenedCookie (name value : String) (maxAge : Nat) (devMode : Bool) : SetCookie := { name, value, path := "/", maxAge? := some maxAge, httpOnly := true, secure := !devMode, sameSite := .lax }
+def sessionCookieName (devMode : Bool) : String := if devMode then "qed_session" else "__Host-qed_session"
+def authTxCookieName  (devMode : Bool) : String := if devMode then "qed_auth_tx" else "__Host-qed_auth_tx"
+def onetapCookieName  (devMode : Bool) : String := if devMode then "qed_onetap_nonce" else "__Host-qed_onetap_nonce"
+def mkHardenedCookie (name value : String) (maxAge : Nat) (devMode : Bool) : SetCookie :=
+  { name, value, path := "/", maxAge? := some maxAge, httpOnly := true, secure := !devMode, sameSite := .lax, domain? := none }
+theorem prodSessionCookie_hardened (tok : String) (ttl : Nat) :
+    let c := mkHardenedCookie (sessionCookieName false) tok ttl false
+    c.name = "__Host-qed_session" ∧ c.path = "/" ∧ c.httpOnly = true ∧ c.secure = true ∧ c.domain? = none ∧ c.sameSite = .lax :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+theorem prodSessionCookie_valid (tok : String) (ttl : Nat) :
+    SetCookie.isValid (mkHardenedCookie (sessionCookieName false) tok ttl false) = true := by
+  have hne : (sanitizeCookieName "__Host-qed_session").isEmpty = false := by
+    unfold sanitizeCookieName filterAsciiChars String.isEmpty
+    rw [Qed.Str.str_utf8ByteSize_ofList]; decide
+  simp [SetCookie.isValid, mkHardenedCookie, sessionCookieName, hne]
 private def filterSessionClaims (claimNames : List String) (c : JwtClaims) : List (String × String) :=
   let base := c.flatClaims.filter fun (k, _) => k == "email" || k == "name" || (k != "email_verified" && claimNames.contains k)
   let withEmail := c.email?.elim base fun e => if base.any (·.1 == "email") then base else base ++ [("email", e)]
@@ -337,19 +360,25 @@ private def filterSessionClaims (claimNames : List String) (c : JwtClaims) : Lis
     (onCallbackAuthenticated? : Option (String → List (String × String) → IO (Except (Nat × String) (Array SetCookie))) := none)
     (reqBody : ByteArray := ByteArray.empty) : IO (Option ByteArray) := do
   let cfg := rt.cfg
-  let jsonResp (st : Nat) (body : String) (hdrs : List (String × String) := []) := formatHttpResponse st "application/json" body.toUTF8 isHead req.keepAlive true (extraHeaders := hdrs)
-  let redirectResp (loc : String) (hdrs : List (String × String)) := formatHttpResponse 302 "text/plain; charset=utf-8" ByteArray.empty isHead req.keepAlive true (extraHeaders := ("Location", loc) :: hdrs)
+  let hstsHdrs : List (String × String) := if cfg.devMode then [] else [("Strict-Transport-Security", defaultHsts)]
+  let (sessCkName, txCkName, otCkName) := (sessionCookieName cfg.devMode, authTxCookieName cfg.devMode, onetapCookieName cfg.devMode)
+  let jsonResp (st : Nat) (body : String) (hdrs : List (String × String) := []) :=
+    formatHttpResponse st "application/json" body.toUTF8 isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := hstsHdrs ++ hdrs)
+  let redirectResp (loc : String) (hdrs : List (String × String)) :=
+    formatHttpResponse 302 "text/plain; charset=utf-8" ByteArray.empty isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := ("Location", loc) :: (hstsHdrs ++ hdrs))
   let runRoute (m : ExceptT (Nat × String) IO ByteArray) : IO (Option ByteArray) := do
-    match ← m.run with | .ok resp => return some resp | .error (st, msg) => return some (formatTextResponse st msg isHead req.keepAlive)
+    match ← m.run with
+    | .ok resp => return some resp
+    | .error (st, msg) => return some (formatHttpResponse st "text/plain; charset=utf-8" msg.toUTF8 isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := hstsHdrs))
   let requireSignKey : ExceptT (Nat × String) IO String := cfg.sessionSecrets.head?.elim (throw (500, "auth error: QED_AUTH_SECRET is not configured")) pure
   let liftErr {α : Type} (st : Nat) (x : IO (Except String α)) (fmt : String → String := id) : ExceptT (Nat × String) IO α := ExceptT.mk ((·.mapError fun e => (st, fmt e)) <$> x)
   let reqOpt {α : Type} (st : Nat) (msg : String) (o : Option α) : ExceptT (Nat × String) IO α := o.elim (throw (st, msg)) pure
   let verifyAndIssue (signKey clearCookie tok nonce errPfx : String) : ExceptT (Nat × String) IO (List (String × String)) := do
-    let claims ← liftErr 401 (verifyOidcJwt httpExec rt tok (expectedNonce? := some nonce)) (s!"{errPfx}: {·}")
+    let claims ← liftErr 401 (verifyOidcJwt httpExec rt tok (expectedNonce? := some nonce) (maxIatAgeSec := 600)) (s!"{errPfx}: {·}")
     let sessPayload : SessionPayloadV2 := { userId := claims.sub, claims := filterSessionClaims cfg.claimNames claims }
     let extraHookCookies ← match onCallbackAuthenticated? with | some onAuth => setCookieHeaders <$> Array.toList <$> ExceptT.mk (onAuth sessPayload.userId sessPayload.claims) | none => pure []
     let sessTok ← signSessionCookieV2 signKey sessPayload cfg.sessionTtlSec
-    return setCookieHeaders [SetCookie.clear clearCookie "/", mkHardenedCookie "qed_session" sessTok cfg.sessionTtlSec cfg.devMode] ++ extraHookCookies
+    return setCookieHeaders [SetCookie.clear clearCookie "/" (!cfg.devMode), mkHardenedCookie sessCkName sessTok cfg.sessionTtlSec cfg.devMode] ++ extraHookCookies
   let signEnvCookie (signKey tag cookieName : String) (payload : ByteArray) : ExceptT (Nat × String) IO (List (String × String)) := do
     let exp := (← nowSec) + 600; let b64 := base64UrlEncode payload
     let v ← match (cfg.preparedSecrets.keysForTag tag)[0]? with | some k => signHmacEnvelopeWithKey k tag exp b64 | none => signHmacEnvelope signKey tag exp b64
@@ -365,45 +394,48 @@ private def filterSessionClaims (claimNames : List String) (c : JwtClaims) : Lis
         | some o => o
         | none =>
             let host := (req.host?.map trimWs).getD "127.0.0.1:8000"
-            s!"{if cfg.devMode || host.startsWith "127.0.0.1" || host.startsWith "localhost" then "http" else "https"}://{host}"
+            s!"{if cfg.devMode || isLoopbackHost host then "http" else "https"}://{host}"
       let redirectUri := s!"{origin}{cfg.callbackPath}"
       let txJson := Json.render (.obj [("state", .str state), ("nonce", .str nonce), ("verifier", .str codeVerifier), ("returnTo", .str returnTo), ("redirectUri", .str redirectUri)])
       let authQuery := encodeFormBody [("response_type", "code"), ("client_id", cfg.clientId), ("redirect_uri", redirectUri), ("scope", "openid email profile"),
         ("state", state), ("nonce", nonce), ("code_challenge", base64UrlEncode (← Prim.sha256 codeVerifier.toUTF8)), ("code_challenge_method", "S256")]
-      return redirectResp (sanitizeHeader (disc.authorizationEndpoint ++ (if disc.authorizationEndpoint.contains "?" then "&" else "?") ++ authQuery)) (← signEnvCookie signKey "tx1" "qed_auth_tx" txJson.toUTF8)
+      return redirectResp (sanitizeHeader (disc.authorizationEndpoint ++ (if disc.authorizationEndpoint.contains "?" then "&" else "?") ++ authQuery)) (← signEnvCookie signKey "tx1" txCkName txJson.toUTF8)
   else if req.method == "GET" && pathOnly == cfg.callbackPath then
     runRoute do
       let (signKey, qParams, badTx) := (← requireSignKey, parseQueryParams queryStr, "auth callback invalid or expired transaction cookie")
       let code ← reqOpt 400 "auth callback missing `code`" (qParams.lookup "code"); let state ← reqOpt 400 "auth callback missing `state`" (qParams.lookup "state")
-      let txB64 ← readEnvCookie "tx1" "qed_auth_tx" "auth callback missing transaction cookie" badTx
+      let txB64 ← readEnvCookie "tx1" txCkName "auth callback missing transaction cookie" badTx
       let txJ ← reqOpt 400 badTx (decodeBase64UrlJson txB64 "tx").toOption
       let (txState, txNonce, txVer, txRedir) ← reqOpt 400 badTx (do some (← txJ.strAt? "state", ← txJ.strAt? "nonce", ← txJ.strAt? "verifier", ← txJ.strAt? "redirectUri"))
-      if state != txState then throw (403, "auth callback state mismatch")
+      if !Qed.Crypto.constEq state txState then throw (403, "auth callback state mismatch")
       let disc ← liftErr 502 (fetchDiscovery httpExec rt false)
       let formPairs := [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", txRedir), ("client_id", cfg.clientId), ("code_verifier", txVer)] ++ cfg.clientSecret?.elim [] fun cs => [("client_secret", cs)]
       let tokJson ← liftErr 502 (execJsonHttp httpExec "POST" disc.tokenEndpoint #[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")] (encodeFormBody formPairs).toUTF8 cfg.ssrfGuard "oidc token endpoint")
       let idToken ← reqOpt 502 "oidc token response missing `id_token`" (tokJson.strAt? "id_token")
-      return redirectResp (sanitizeReturnTo (txJ.strAt? "returnTo")) (← verifyAndIssue signKey "qed_auth_tx" idToken txNonce "oidc id_token verification failed")
+      return redirectResp (sanitizeReturnTo (txJ.strAt? "returnTo")) (← verifyAndIssue signKey txCkName idToken txNonce "oidc id_token verification failed")
   else if req.method == "GET" && pathOnly == "/_qed/auth/onetap" then
-    if resolvedUser?.isSome || !cfg.googleOneTapEnabled then return some (jsonResp 200 "{\"enabled\":false}" [("Cache-Control", "no-store")])
+    if resolvedUser?.isSome || !cfg.googleOneTapEnabled then return some (jsonResp 200 "{\"enabled\":false}")
     runRoute do
       let (signKey, nonce) := (← requireSignKey, ← Prim.randomHex 24)
-      return jsonResp 200 (Json.render (Json.obj [("enabled", .bool true), ("clientId", .str cfg.clientId), ("nonce", .str nonce)])) (("Cache-Control", "no-store") :: (← signEnvCookie signKey "ot1" "qed_onetap_nonce" nonce.toUTF8))
+      return jsonResp 200 (Json.render (Json.obj [("enabled", .bool true), ("clientId", .str cfg.clientId), ("nonce", .str nonce)])) (← signEnvCookie signKey "ot1" otCkName nonce.toUTF8)
   else if req.method == "POST" && pathOnly == "/_qed/auth/onetap" then
     if !cfg.googleOneTapEnabled then return some (jsonResp 404 "{\"error\":\"Google One Tap not enabled\"}")
     runRoute do
       let signKey ← requireSignKey
-      let nonceB64 ← readEnvCookie "ot1" "qed_onetap_nonce" "missing One Tap nonce cookie" "invalid or expired One Tap nonce cookie"
+      let nonceB64 ← readEnvCookie "ot1" otCkName "missing One Tap nonce cookie" "invalid or expired One Tap nonce cookie"
       let expectedNonce ← reqOpt 400 "corrupt One Tap nonce cookie" ((base64UrlDecode nonceB64).toOption.bind String.fromUTF8?)
       let bodyJson ← reqOpt 400 "invalid JSON body" ((String.fromUTF8? reqBody).bind fun s => (Json.parse s).toOption)
       let credential ← reqOpt 400 "missing `credential`" (bodyJson.strAt? "credential")
-      return jsonResp 200 "{\"ok\":true}" (("Cache-Control", "no-store") :: (← verifyAndIssue signKey "qed_onetap_nonce" credential expectedNonce "Google One Tap verification failed"))
+      return jsonResp 200 "{\"ok\":true}" (← verifyAndIssue signKey otCkName credential expectedNonce "Google One Tap verification failed")
   else if (req.method == "POST" || req.method == "GET") && pathOnly == cfg.logoutPath then
-    let hdrs := setCookieHeaders [SetCookie.clear "qed_session" "/", SetCookie.clear "qed_auth_tx" "/"]
+    let clearList := [SetCookie.clear sessCkName "/" (!cfg.devMode), SetCookie.clear txCkName "/" (!cfg.devMode), SetCookie.clear otCkName "/" (!cfg.devMode)] ++
+      if cfg.devMode then [] else [SetCookie.clear "qed_session" "/" true]
+    let hdrs := setCookieHeaders clearList
     return some <| match (parseQueryParams queryStr).lookup "returnTo" with | some rawRt => redirectResp (sanitizeReturnTo (some rawRt)) hdrs | none => jsonResp 200 "{\"ok\":true}" hdrs
   else if (req.method == "GET" || isHead) && pathOnly == cfg.mePath then
-    return some <| resolvedUser?.elim (jsonResp 401 "{\"authenticated\":false}") fun uid =>
-      jsonResp 200 (Json.render (Json.obj [("authenticated", .bool true), ("id", .str uid), ("claims", Json.obj (resolvedClaims.map fun (k, v) => (k, .str v)))]))
+    let meHdrs := [("Vary", "Cookie, Authorization")]
+    return some <| resolvedUser?.elim (jsonResp 401 "{\"authenticated\":false}" meHdrs) fun uid =>
+      jsonResp 200 (Json.render (Json.obj [("authenticated", .bool true), ("id", .str uid), ("claims", Json.obj (resolvedClaims.map fun (k, v) => (k, .str v)))])) meHdrs
   else return none
 
 end Qed.Auth.Oidc

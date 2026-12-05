@@ -70,14 +70,15 @@ instance : LawfulProto UInt64 := .ofScalar fun _ => rfl
 instance : ToProto ByteArray where toProtoVal := .bytes
 instance : FromProto ByteArray where fromProtoVal | .bytes v => .ok v | _ => .error "protobuf: expected length-delimited bytes"
 instance : LawfulProto ByteArray := .ofScalar fun _ => rfl
+def fmtSmallVarint (n : Nat) : String := if n ≤ 65535 then toString n else "overflow"
 instance : ToProto Bool where toProtoVal b := .varint (if b then 1 else 0)
-instance : FromProto Bool where fromProtoVal | .varint 0 => .ok false | .varint 1 => .ok true | .varint n => .error s!"protobuf: invalid bool varint {n}" | _ => .error "protobuf: expected varint for Bool"
+instance : FromProto Bool where fromProtoVal | .varint 0 => .ok false | .varint 1 => .ok true | .varint n => .error s!"protobuf: invalid bool varint {fmtSmallVarint n}" | _ => .error "protobuf: expected varint for Bool"
 instance : LawfulProto Bool := .ofScalar fun | false | true => rfl
 instance : ToProto Int where toProtoVal i := .varint (zigzagEncode i)
 instance : FromProto Int where fromProtoVal | .varint n => .ok (zigzagDecode n) | _ => .error "protobuf: expected ZigZag varint for Int"
 instance : LawfulProto Int := .ofScalar fun i => by simp [ToProto.toProtoVal, FromProto.fromProtoVal, zigzagDecode_zigzagEncode]
 instance : ToProto UInt8 where toProtoVal b := .varint b.toNat
-instance : FromProto UInt8 where fromProtoVal | .varint n => if n < 256 then .ok (UInt8.ofNat n) else .error s!"protobuf: UInt8 out of range ({n})" | _ => .error "protobuf: expected varint for UInt8"
+instance : FromProto UInt8 where fromProtoVal | .varint n => if n < 256 then .ok (UInt8.ofNat n) else .error s!"protobuf: UInt8 out of range ({fmtSmallVarint n})" | _ => .error "protobuf: expected varint for UInt8"
 instance : LawfulProto UInt8 := .ofScalar fun b => by simp [ToProto.toProtoVal, FromProto.fromProtoVal, b.toNat_lt, UInt8.ofNat_toNat]
 instance : ToProto String where toProtoVal s := .bytes s.toUTF8
 instance : FromProto String where fromProtoVal | .bytes b => (Qed.Str.fromUtf8? b).elim (.error "protobuf: invalid UTF-8 string") .ok | _ => .error "protobuf: expected length-delimited UTF-8 string"

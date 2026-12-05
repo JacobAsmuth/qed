@@ -4,6 +4,7 @@ public import Qed.Auth.Core
 import Qed.Render
 public import Qed.Server.Http
 import Qed.Server.Prim
+import Qed.Cloud.Env
 
 public section
 namespace Qed.Cli.DevAuth
@@ -51,6 +52,14 @@ private def parsePersona (ps : List (String × String)) (defaultOrg : String := 
   (paramD ps "sub" "usr_admin", paramD ps "email" "alice@dev.local", paramD ps "role" "admin",
    paramD ps "orgId" defaultOrg, if checkboxVerified then paramD ps "verified" != "" else paramD ps "verified" "1" != "0")
 
+def isAllowedDevRedirectUri (uri : String) : Bool :=
+  !uri.isEmpty && !Qed.Cloud.Env.hasCtrlOrWs uri "\\" &&
+  if uri.startsWith "http://" then
+    let rest := (uri.drop 7).toString
+    let hostPort := ((rest.splitOn "/").headD rest |> fun s => (s.splitOn "?").headD s |> fun s => (s.splitOn "#").headD s)
+    !hostPort.contains '@' && Qed.Cloud.isStrictLoopbackUrl ("http://" ++ hostPort)
+  else false
+
 def runDevAuthServer (port : UInt16) : IO UInt32 := do
   let (pkcs8Der, pubX, pubY) ← match ← Prim.ecP256Keygen with | .ok t => pure t | .error e => IO.eprintln s!"qed dev-auth: keygen failed: {e}"; return 1
   let kp : DevAuthKeypair := { pkcs8Der, xB64 := base64UrlEncode pubX, yB64 := base64UrlEncode pubY }
@@ -78,7 +87,7 @@ def runDevAuthServer (port : UInt16) : IO UInt32 := do
       let isPost := req.method == "POST"; let ps := if isPost then formBody () else parseQueryParams queryStr
       let (clientId, redirectUri, state, nonce, codeChallenge) := (paramD ps "client_id" "qed-app", paramD ps "redirect_uri", paramD ps "state", paramD ps "nonce", paramD ps "code_challenge")
       if isPost || paramD ps "auto" == "1" then
-        if !((redirectUri.startsWith "http://127.0.0.1:" || redirectUri.startsWith "http://localhost:") && !redirectUri.contains "\r" && !redirectUri.contains "\n") then
+        if !isAllowedDevRedirectUri redirectUri then
           return formatHttpResponse 400 "text/plain; charset=utf-8" "dev-auth: redirect_uri must target localhost or 127.0.0.1".toUTF8 isHead req.keepAlive false
         let (sub, email, role, orgId, verified) := if isPost then parsePersona ps "" true else parsePersona ps
         let (code, now) := (← Prim.randomHex 20, ← Prim.nowSec)

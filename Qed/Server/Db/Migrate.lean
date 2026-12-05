@@ -118,12 +118,22 @@ instance : ToJson IndexSchema := ⟨fun idx => .obj [("exprs", toJson idx.exprs)
 instance : FromJson IndexSchema := ⟨fun j => do
   return { exprs := (← fromField j "exprs"), isUnique := (← optF j "isUnique" false), method := (← optF j "method" .btree), whereSql? := (← fromField j "whereSql"), pureCols := (← optF j "pureCols" []) }⟩
 
+instance : ToJson RlsNarrowKind := ⟨fun
+  | .readMeta => .obj [("kind", .str "readMeta")] | .count => .obj [("kind", .str "count")]
+  | .colRead bs => .obj [("kind", .str "colRead"), ("byCols", toJson bs)]⟩
+instance : FromJson RlsNarrowKind := ⟨fun j => do match ← fromField (α := String) j "kind" with
+  | "readMeta" => return .readMeta | "count" => return .count
+  | "colRead" => return .colRead (← optF j "byCols" []) | k => .error s!"unknown RlsNarrowKind `{k}`"⟩
+json_obj_codec% RlsNarrowSchema [kind, sqlName, cols := [], whereSql]
+
 instance : ToJson TableSchema := ⟨fun t => .obj [
   ("name", toJson t.name), ("columns", toJson t.columns), ("primaryKey", toJson t.primaryKey), ("indexes", toJson t.indexes), ("checks", toJson t.checks),
-  ("rlsRead", toJson t.rlsRead?), ("rlsInsert", toJson t.rlsInsert?), ("rlsUpdate", toJson t.rlsUpdate?), ("rlsDelete", toJson t.rlsDelete?), ("rlsUpdateTrigger", toJson t.rlsUpdateTrigger?)]⟩
+  ("rlsRead", toJson t.rlsRead?), ("rlsInsert", toJson t.rlsInsert?), ("rlsUpdate", toJson t.rlsUpdate?), ("rlsDelete", toJson t.rlsDelete?),
+  ("rlsUpdateTrigger", toJson t.rlsUpdateTrigger?), ("rlsNarrows", toJson t.rlsNarrows)]⟩
 instance : FromJson TableSchema := ⟨fun j => do
   return { name := (← fromField j "name"), columns := (← fromField j "columns"), primaryKey := (← optF j "primaryKey" []), indexes := (← optF j "indexes" []), checks := (← optF j "checks" []),
-           rlsRead? := (← fromField j "rlsRead"), rlsInsert? := (← fromField j "rlsInsert"), rlsUpdate? := (← fromField j "rlsUpdate"), rlsDelete? := (← fromField j "rlsDelete"), rlsUpdateTrigger? := (← fromField j "rlsUpdateTrigger") }⟩
+           rlsRead? := (← fromField j "rlsRead"), rlsInsert? := (← fromField j "rlsInsert"), rlsUpdate? := (← fromField j "rlsUpdate"), rlsDelete? := (← fromField j "rlsDelete"),
+           rlsUpdateTrigger? := (← fromField j "rlsUpdateTrigger"), rlsNarrows := (← optF j "rlsNarrows" []) }⟩
 
 instance : ToJson DeployEnv := ⟨fun e => .str e.toString⟩
 instance : FromJson DeployEnv := ⟨fun j => (j.str?.bind DeployEnv.parse?).elim (.error "expected deploy env (dev, preview, staging, or prod)") .ok⟩
@@ -151,7 +161,7 @@ def BackfillSpec.hash (b : BackfillSpec) : String := fnv1aHex (toJson b).render.
 def _root_.Qed.Server.Db.IndexSchema.specHash (idx : IndexSchema) : String := fnv1aHex (toJson idx).render.toUTF8
 def _root_.Qed.Server.Db.RlsFnSchema.specHash (f : RlsFnSchema) : String := fnv1aHex (toJson f).render.toUTF8
 def _root_.Qed.Server.Db.TableSchema.rlsHash (t : TableSchema) : String :=
-  fnv1aHex (Json.obj [("r", toJson t.rlsRead?), ("i", toJson t.rlsInsert?), ("u", toJson t.rlsUpdate?), ("d", toJson t.rlsDelete?), ("t", toJson t.rlsUpdateTrigger?)]).render.toUTF8
+  fnv1aHex (Json.obj [("r", toJson t.rlsRead?), ("i", toJson t.rlsInsert?), ("u", toJson t.rlsUpdate?), ("d", toJson t.rlsDelete?), ("t", toJson t.rlsUpdateTrigger?), ("n", toJson t.rlsNarrows)]).render.toUTF8
 
 structure AppliedTableMeta where (table : String) (rlsHash : String := "") (checks colChks idxSpecs : List (String × String) := []) deriving Inhabited
 json_obj_codec% AppliedTableMeta [table, rlsHash := "", checks := [], colChks := [], idxSpecs := []]
@@ -235,18 +245,22 @@ structure LiveRlsFn where
   (name : String) (argSig : String := "") (argTypes? : Option (List SqlColType) := none)
   (isSecDef searchPathPinned publicExecutable runtimeExecutable ownedByRuntime : Bool := false)
 deriving Inhabited
+structure LiveRlsView where
+  (name : String) (securityBarrier publicSelectable runtimeSelectable ownedByRuntime : Bool := false)
+deriving Inhabited
 
 structure LiveTable where
   (name : String) (columns : List LiveColumn := []) (primaryKey : List String := []) (uniques : List LiveUnique := [])
   (foreignKeys : List LiveFk := []) (checks : List LiveCheck := []) (indexes : List LiveIndex := [])
   (rlsEnabled rlsForced runtimeIsOwner : Bool := false) (policyNames : List String := [])
-  (hasUpdateTrigger : Bool := false) (appliedMeta? : Option AppliedTableMeta := none)
+  (hasUpdateTrigger : Bool := false) (updateTriggerPinned : Bool := true) (appliedMeta? : Option AppliedTableMeta := none)
 deriving Inhabited
 structure LiveDbCatalog where
   (extensions : List String := []) (tables : List LiveTable := [])
   (appliedHash? appliedCopyHash? : Option String := none)
   (appliedBackfills : List String := []) (hasAuthUsers : Bool := false)
-  (runtimeRoleBypass : Bool := false) (rlsFns : List LiveRlsFn := []) (appliedRlsFns : List (String × String) := [])
+  (runtimeRoleBypass : Bool := false) (rlsFns : List LiveRlsFn := []) (rlsViews : List LiveRlsView := [])
+  (appliedRlsFns : List (String × String) := [])
 deriving Inhabited
 
 def LiveTable.ofTableSchema (t : TableSchema) (forceRls : Bool := true) : LiveTable :=
@@ -260,11 +274,20 @@ def LiveTable.ofTableSchema (t : TableSchema) (forceRls : Bool := true) : LiveTa
       (t.columns.filterMap fun c => c.checkSql?.map fun expr => { name := colChkConName t.name.raw c.name.raw, expr, validated := true, cols := [c.name.raw] }),
     indexes := t.indexes.zipIdx.map fun (idx, i) => { name := t.idxName i, isUnique := idx.isUnique, isValid := true },
     rlsEnabled := t.hasAnyRls, rlsForced := t.hasAnyRls && forceRls, runtimeIsOwner := false, policyNames := t.expectedRlsPolicies,
-    hasUpdateTrigger := t.rlsUpdateTrigger?.isSome, appliedMeta? := some t.toAppliedMeta }
+    hasUpdateTrigger := t.rlsUpdateTrigger?.isSome, updateTriggerPinned := true, appliedMeta? := some t.toAppliedMeta }
 
 def LiveRlsFn.ofSchema (f : RlsFnSchema) : LiveRlsFn :=
   { name := f.sqlName, argSig := f.paramSig, argTypes? := some f.paramTypes,
     isSecDef := true, searchPathPinned := true, publicExecutable := false, runtimeExecutable := true, ownedByRuntime := false }
+
+def LiveRlsFn.ofNarrow? (n : RlsNarrowSchema) : Option LiveRlsFn :=
+  match n.kind with
+  | .colRead (b :: bs) => some { name := n.sqlName.raw, argSig := n.paramSig, argTypes? := some ((b :: bs).map Prod.snd), isSecDef := true, searchPathPinned := true, publicExecutable := false, runtimeExecutable := true, ownedByRuntime := false }
+  | .count => some { name := n.sqlName.raw, argSig := "JSONB", argTypes? := some [.jsonb], isSecDef := true, searchPathPinned := true, publicExecutable := false, runtimeExecutable := true, ownedByRuntime := false }
+  | _ => none
+
+def LiveRlsView.ofNarrow? (n : RlsNarrowSchema) : Option LiveRlsView :=
+  if n.isView then some { name := n.sqlName.raw, securityBarrier := true, publicSelectable := false, runtimeSelectable := true, ownedByRuntime := false } else none
 
 def LiveDbCatalog.ofSchemaSnap (snap : DbSchemaSnap) : LiveDbCatalog :=
   let forceRls := !snap.usesTwoRoleRls
@@ -272,7 +295,8 @@ def LiveDbCatalog.ofSchemaSnap (snap : DbSchemaSnap) : LiveDbCatalog :=
     appliedHash? := some snap.schemaHash, appliedCopyHash? := some snap.schemaHash,
     appliedBackfills := snap.backfills.map BackfillSpec.hash, hasAuthUsers := snap.hasAuthUsers,
     runtimeRoleBypass := false,
-    rlsFns := snap.rlsFns.map LiveRlsFn.ofSchema,
+    rlsFns := snap.rlsFns.map LiveRlsFn.ofSchema ++ snap.tables.flatMap fun t => t.rlsNarrows.filterMap LiveRlsFn.ofNarrow?,
+    rlsViews := snap.tables.flatMap fun t => t.rlsNarrows.filterMap LiveRlsView.ofNarrow?,
     appliedRlsFns := snap.rlsFns.map fun f => (f.sqlName, f.specHash) }
 
 /-! ### 4. Rename Specs, Validation & Unified FK Topological Sort -/
@@ -368,11 +392,12 @@ inductive SchemaOp where
   | syncRlsFn          (fn : RlsFnSchema)
   | syncRls            (table : TableSchema) (extraDropPolicies : List String := []) (forceRls : Bool := true)
   | dropRlsFn          (sqlName argSig : String)
+  | dropRlsView        (viewName : String)
 deriving Inhabited
 
 def SchemaOp.hazards : SchemaOp → List HazardKind
   | .createExtension _ | .ensureAuthUsers | .createTable _ _ | .dropColumnNotNull _ _
-  | .createIndex _ _ _ | .rebuildInvalidIdx _ _ _ | .replaceIndex _ _ _ | .syncRlsFn _ | .dropRlsFn _ _ => [.safeOnline]
+  | .createIndex _ _ _ | .rebuildInvalidIdx _ _ _ | .replaceIndex _ _ _ | .syncRlsFn _ | .dropRlsFn _ _ | .dropRlsView _ => [.safeOnline]
   | .addColumn _ col def? => if col.nullable || def?.isSome || col.safeDefaultSql.isSome then [.safeOnline] else [.tableLock, .dataValidation, .rollingDeployBreak]
   | .dropTable _ | .dropColumn _ _ => [.destructive, .rollingDeployBreak, .tableLock]
   | .dropIndex _ _ => [.destructive]
@@ -392,7 +417,7 @@ def SchemaOp.isBreaking : SchemaOp → Bool
 
 def SchemaOp.phase : SchemaOp → Nat
   | .createExtension _ | .ensureAuthUsers => 0 | .createTable _ _ => 1 | .renameColumn _ _ _ _ => 2
-  | .addColumn _ _ _ => 3 | .runBackfill _ => 4 | .dropConstraint _ _ | .dropColumnNotNull _ _ => 5
+  | .addColumn _ _ _ => 3 | .runBackfill _ => 4 | .dropConstraint _ _ | .dropColumnNotNull _ _ | .dropRlsView _ => 5
   | .alterColumnType _ _ _ _ _ _ _ => 6
   | .setColumnNotNull _ _ | .addUnique _ _ _ | .addForeignKey _ _ _ _ _ | .addCheck _ _ _ | .validateConstraint _ _ | .changePrimaryKey _ _ _ => 7
   | .rebuildInvalidIdx _ _ _ | .replaceIndex _ _ _ | .createIndex _ _ _ | .syncRlsFn _ => 8 | .syncRls _ _ _ => 9
@@ -414,7 +439,8 @@ def SchemaOp.summary : SchemaOp → String
   | .replaceIndex t n _ => s!"REPLACE INDEX \"{n}\" ON \"{t.raw}\"" | .dropIndex t n => s!"DROP INDEX \"{n}\" (on \"{t}\")"
   | .runBackfill b => s!"BACKFILL \"{b.table}\"" | .syncRlsFn fn => s!"SYNC SECURITY DEFINER FN \"{fn.sqlName}\"({fn.paramSig})"
   | .syncRls t _ force => s!"SYNC RLS & TRIGGERS on \"{t.name.raw}\"{if force then "" else " (two-role)"}"
-  | .dropRlsFn n sig => s!"DROP FUNCTION \"{n}\"({sig})"
+  | .dropRlsFn n sig => s!"DROP FUNCTION \"public\".\"{n}\"({sig})"
+  | .dropRlsView v => s!"DROP VIEW \"public\".\"{v}\""
 
 structure PreFlightCheck where (label table sql : String) (dryRunSql? deferredReason? : Option String := none) deriving Inhabited
 structure MigrationPlan where
@@ -431,11 +457,24 @@ private def extraQedPolicies (liveTbl : LiveTable) (target : TableSchema) : List
   let wantPols := target.expectedRlsPolicies
   liveTbl.policyNames.filter fun pn => isQedPolicyName target.name.raw pn && !wantPols.contains pn
 
-private def needsRlsSync (liveTbl : LiveTable) (target : TableSchema) (hashChanged : Bool) (forceRls : Bool := true) : Bool :=
+def liveNarrowFnMatches (lf : LiveRlsFn) (n : RlsNarrowSchema) : Bool :=
+  match n.kind with
+  | .colRead (b :: bs) => lf.name == n.sqlName.raw && lf.argTypes? == some ((b :: bs).map Prod.snd)
+  | .count => lf.name == n.sqlName.raw && lf.argTypes? == some [.jsonb]
+  | _ => false
+
+def liveNarrowFnValid (lf : LiveRlsFn) (n : RlsNarrowSchema) : Bool :=
+  liveNarrowFnMatches lf n && lf.isSecDef && lf.searchPathPinned && !lf.publicExecutable && lf.runtimeExecutable && !lf.ownedByRuntime
+
+def liveNarrowViewValid (lv : LiveRlsView) (n : RlsNarrowSchema) : Bool :=
+  n.isView && lv.name == n.sqlName.raw && lv.securityBarrier && !lv.publicSelectable && lv.runtimeSelectable && !lv.ownedByRuntime
+
+private def needsRlsSync (liveTbl : LiveTable) (target : TableSchema) (hashChanged : Bool) (forceRls : Bool := true) (narrowStale : Bool := false) : Bool :=
   let extraPols := extraQedPolicies liveTbl target
   if target.hasAnyRls then
     !liveTbl.rlsEnabled || liveTbl.rlsForced != forceRls || target.expectedRlsPolicies.any (!liveTbl.policyNames.contains ·) ||
       !extraPols.isEmpty || liveTbl.hasUpdateTrigger != target.rlsUpdateTrigger?.isSome ||
+      (target.rlsUpdateTrigger?.isSome && !liveTbl.updateTriggerPinned) || narrowStale ||
       liveTbl.appliedMeta?.elim hashChanged (·.rlsHash != target.rlsHash)
   else liveTbl.rlsEnabled || liveTbl.rlsForced || liveTbl.hasUpdateTrigger || !extraPols.isEmpty
 
@@ -450,7 +489,7 @@ private def diffCheckConstraint (tbl : TableSchema) (targetCon expr : String) (l
       else ([], [])
 
 private def diffOneTable (liveTbl : LiveTable) (target : TableSchema) (renames : List RenameSpec)
-    (encCols : List EncColMeta) (hashChanged hasTblBackfill : Bool) (forceRls : Bool := true) : List SchemaOp × List PreFlightCheck × List String :=
+    (encCols : List EncColMeta) (hashChanged hasTblBackfill : Bool) (forceRls : Bool := true) (narrowStale : Bool := false) : List SchemaOp × List PreFlightCheck × List String :=
   let tName := target.name.raw
   let renameOps := (renames.filter (·.table == tName)).filterMap fun r =>
     if liveTbl.columns.any (·.name == r.oldCol) && target.columns.any (·.name.raw == r.newCol) && !liveTbl.columns.any (·.name == r.newCol) then
@@ -476,7 +515,7 @@ private def diffOneTable (liveTbl : LiveTable) (target : TableSchema) (renames :
     | some lc =>
         let liveCol := lc.name; let isRenamed := liveCol != cn
         let typeMatched := lc.colType?.elim (col.colType.isSameAsPg lc.pgType) (· == col.colType)
-        let tyOps : List SchemaOp := if typeMatched then [] else if !liveTbl.policyNames.isEmpty then
+        let tyOps : List SchemaOp := if typeMatched then [] else if !liveTbl.policyNames.isEmpty || !target.rlsNarrows.isEmpty then
           [.alterColumnType tName cn lc.pgType col.colType liveTbl.policyNames (some target) forceRls] else [.alterColumnType tName cn lc.pgType col.colType [] none forceRls]
         let mkColPre (label : String) (mkSql : String → String) : PreFlightCheck :=
           { label, table := tName, sql := mkSql col.name.quoteIdent, dryRunSql? := if isRenamed then some (mkSql (quotePgIdent liveCol)) else none, deferredReason? := bfReason? }
@@ -536,7 +575,7 @@ private def diffOneTable (liveTbl : LiveTable) (target : TableSchema) (renames :
   let dropIdxOps : List SchemaOp := liveTbl.indexes.filterMap fun li =>
     if (li.name.startsWith s!"idx_{tName}_" || appIdxSpecs.any (·.1 == li.name)) && !target.indexNames.contains li.name then some (.dropIndex tName li.name) else none
   let rlsAlreadySynced := colOps.any fun | .alterColumnType _ _ _ _ _ (some _) _ => true | _ => false
-  let rlsOps : List SchemaOp := if !rlsAlreadySynced && needsRlsSync liveTbl target hashChanged forceRls then [.syncRls target (extraQedPolicies liveTbl target) forceRls] else []
+  let rlsOps : List SchemaOp := if !rlsAlreadySynced && needsRlsSync liveTbl target hashChanged forceRls narrowStale then [.syncRls target (extraQedPolicies liveTbl target) forceRls] else []
   let warns := if !dropColOps.isEmpty && renameOps.isEmpty && !addedCols.isEmpty then
     [s!"table `{tName}` drops ({", ".intercalate (dropColOps.filterMap fun | .dropColumn _ c => some c | _ => none)}) and adds ({", ".intercalate addedCols}); if this is a rename, pass `--rename {tName}.<old>=<new>`"] else []
   (renameOps ++ colOps ++ pkOps ++ chkOps ++ dropChkOps ++ idxOps ++ dropIdxOps ++ dropColOps ++ rlsOps, colChecks ++ chkPre, warns)
@@ -559,7 +598,11 @@ def planMigration (live : LiveDbCatalog) (target : DbSchemaSnap) (renames : List
     let hashOk := live.appliedRlsFns.any (· == (fn.sqlName, fn.specHash)) || (live.appliedRlsFns.isEmpty && !hashChanged)
     if hasValid && hashOk then none else some (.syncRlsFn fn)
   let dropFnOps : List SchemaOp := live.rlsFns.filterMap fun lf =>
-    if target.rlsFns.any (liveRlsFnMatches lf ·) then none else some (.dropRlsFn lf.name lf.argSig)
+    if target.rlsFns.any (liveRlsFnMatches lf ·) || target.tables.any fun t => t.rlsNarrows.any (liveNarrowFnMatches lf ·) then none
+    else some (.dropRlsFn lf.name lf.argSig)
+  let dropViewOps : List SchemaOp := live.rlsViews.filterMap fun lv =>
+    if target.tables.any fun t => t.rlsNarrows.any fun n => n.isView && n.sqlName.raw == lv.name then none
+    else some (.dropRlsView lv.name)
   let pendingBackfills := target.backfills.filter fun bf => !live.appliedBackfills.contains bf.hash
   let (orderedTables, hasCycle) := topoSortTables target.tables
   let (tblOps, preChecks, tblWarns) := orderedTables.foldl (init := (([] : List SchemaOp), ([] : List PreFlightCheck), ([] : List String))) fun (ops, pre, ws) t =>
@@ -570,11 +613,12 @@ def planMigration (live : LiveDbCatalog) (target : DbSchemaSnap) (renames : List
         let rls : List SchemaOp := if t.hasAnyRls then [.syncRls t [] forceRls] else []
         (ops ++ [.createTable t hasCycle] ++ deferredFkOps ++ idxs ++ rls, pre, ws)
     | some lt =>
-        let (o, p, w) := diffOneTable lt t renames ((target.encCols.lookup t.name.raw).getD []) hashChanged (pendingBackfills.any (·.table == t.name.raw)) forceRls
+        let narrowStale := t.rlsNarrows.any fun n => if n.isView then !live.rlsViews.any fun lv => lv.name == n.sqlName.raw && lv.securityBarrier && !lv.publicSelectable else !live.rlsFns.any fun lf => liveNarrowFnMatches lf n && lf.isSecDef && lf.searchPathPinned && !lf.publicExecutable
+        let (o, p, w) := diffOneTable lt t renames ((target.encCols.lookup t.name.raw).getD []) hashChanged (pendingBackfills.any (·.table == t.name.raw)) forceRls narrowStale
         (ops ++ o, pre ++ p, ws ++ w)
   let dropCandidates := live.tables.filter fun lt => !(internalTableNames.contains lt.name || target.tables.any (·.name.raw == lt.name))
   let orderedDrops := (topoOrderAux (fun rem t => !rem.any fun o => o.name != t.name && o.foreignKeys.any (·.refTable == t.name)) (dropCandidates.length + 1) dropCandidates []).1
-  let allOps := sortOpsByPhase (extOps ++ authOps ++ syncFnOps ++ tblOps ++ (pendingBackfills.map .runBackfill) ++ (orderedDrops.map fun lt => .dropTable lt.name) ++ dropFnOps)
+  let allOps := sortOpsByPhase (extOps ++ authOps ++ syncFnOps ++ tblOps ++ (pendingBackfills.map .runBackfill) ++ (orderedDrops.map fun lt => .dropTable lt.name) ++ dropViewOps ++ dropFnOps)
   { dbName := target.name, targetHash, ops := allOps, preFlightChecks := preChecks,
     warnings := (if hasCycle then ["foreign key cycle detected among tables; circular FKs are deferred after table creation"] else []) ++ tblWarns,
     hasDestructive := allOps.any SchemaOp.isDestructive, hasBreaking := allOps.any SchemaOp.isBreaking,
@@ -584,22 +628,38 @@ def planMigration (live : LiveDbCatalog) (target : DbSchemaSnap) (renames : List
 def planMigrationChecked (live : LiveDbCatalog) (target : DbSchemaSnap) (renames : List RenameSpec := []) : Except String MigrationPlan := do
   validateRenames live target renames; return planMigration live target renames
 
+private def verifyLiveRlsFnFlags (label name : String) (lf : LiveRlsFn) : List String :=
+  (if !lf.isSecDef then [s!"{label} `{name}` is not SECURITY DEFINER"] else []) ++
+  (if !lf.searchPathPinned then [s!"{label} `{name}` does not pin `search_path = pg_catalog, public, pg_temp`"] else []) ++
+  (if lf.publicExecutable then [s!"security violation: {label} `{name}` is executable by PUBLIC"] else []) ++
+  (if !lf.runtimeExecutable then [s!"runtime role lacks EXECUTE privilege on {label} `{name}`"] else []) ++
+  (if lf.ownedByRuntime then [s!"security violation: {label} `{name}` is owned by the runtime role"] else [])
+
+private def verifyRlsFnOne (live : LiveDbCatalog) (fn : RlsFnSchema) : List String :=
+  if live.rlsFns.any (liveRlsFnValidForRuntime · fn) then []
+  else match live.rlsFns.find? (liveRlsFnMatches · fn) with
+    | none => [s!"missing required SECURITY DEFINER RLS helper `{fn.sqlName}({fn.paramSig})`"]
+    | some lf => verifyLiveRlsFnFlags "RLS helper" fn.sqlName lf
+
+private def verifyNarrowOne (live : LiveDbCatalog) (n : RlsNarrowSchema) : List String :=
+  if n.isView then
+    if live.rlsViews.any (liveNarrowViewValid · n) then []
+    else match live.rlsViews.find? (·.name == n.sqlName.raw) with
+      | none => [s!"missing required security_barrier RLS view `{n.sqlName.raw}`"]
+      | some lv => (if !lv.securityBarrier then [s!"RLS view `{n.sqlName.raw}` lacks `security_barrier = true`"] else []) ++ (if lv.publicSelectable then [s!"security violation: RLS view `{n.sqlName.raw}` is selectable by PUBLIC"] else []) ++ (if !lv.runtimeSelectable then [s!"runtime role lacks SELECT privilege on RLS view `{n.sqlName.raw}`"] else []) ++ (if lv.ownedByRuntime then [s!"security violation: RLS view `{n.sqlName.raw}` is owned by the runtime role"] else [])
+  else
+    if live.rlsFns.any (liveNarrowFnValid · n) then []
+    else match live.rlsFns.find? (liveNarrowFnMatches · n) with
+      | none => [s!"missing required SECURITY DEFINER narrow RLS helper `{n.sqlName.raw}({n.paramSig})`"]
+      | some lf => verifyLiveRlsFnFlags "narrow RLS helper" n.sqlName.raw lf
+
 def verifyRuntimeCompat (live : LiveDbCatalog) (cfg : DbConfig) (requireAuthUsers : Bool := false) : List String :=
   let twoRole := cfg.usesTwoRoleRls
   let extErrs := cfg.extensions.filterMap fun e => if !live.extensions.contains e then some s!"missing required extension `{e}`" else none
   let authErrs := if requireAuthUsers && !live.hasAuthUsers then ["missing required table `_qed_auth_users`"] else []
   let roleErrs := if twoRole && live.runtimeRoleBypass then
     ["security violation: runtime database role has SUPERUSER or BYPASSRLS, which would bypass two-role RLS"] else []
-  let fnErrs := if !twoRole then [] else cfg.rlsFns.flatMap fun fn =>
-    if live.rlsFns.any (liveRlsFnValidForRuntime · fn) then []
-    else match live.rlsFns.find? (liveRlsFnMatches · fn) with
-      | none => [s!"missing required SECURITY DEFINER RLS helper `{fn.sqlName}({fn.paramSig})`"]
-      | some lf =>
-          (if !lf.isSecDef then [s!"RLS helper `{fn.sqlName}` is not SECURITY DEFINER"] else []) ++
-          (if !lf.searchPathPinned then [s!"RLS helper `{fn.sqlName}` does not pin `search_path = pg_catalog, public`"] else []) ++
-          (if lf.publicExecutable then [s!"security violation: RLS helper `{fn.sqlName}` is executable by PUBLIC"] else []) ++
-          (if !lf.runtimeExecutable then [s!"runtime role lacks EXECUTE privilege on RLS helper `{fn.sqlName}`"] else []) ++
-          (if lf.ownedByRuntime then [s!"security violation: RLS helper `{fn.sqlName}` is owned by the runtime role"] else [])
+  let fnErrs := if !twoRole then [] else cfg.rlsFns.flatMap (verifyRlsFnOne live)
   let tblErrs := cfg.tables.flatMap fun t => match live.tables.find? (·.name == t.name.raw) with
     | none => [s!"missing required table `{t.name.raw}`"]
     | some lt =>
@@ -614,6 +674,7 @@ def verifyRuntimeCompat (live : LiveDbCatalog) (cfg : DbConfig) (requireAuthUser
           if !t.columns.any (·.name.raw == lc.name) && !lc.nullable && !lc.hasDefault then
             some s!"extra column `{t.name.raw}.{lc.name}` is NOT NULL without DEFAULT (inserts from this binary will fail)" else none
         let extraPols := extraQedPolicies lt t
+        let narrowErrs := if !twoRole then [] else t.rlsNarrows.flatMap (verifyNarrowOne live)
         let rlsErrs := if t.hasAnyRls then
             (if twoRole then
               (if !lt.rlsEnabled then [s!"table `{t.name.raw}` does not have ROW LEVEL SECURITY enabled"] else []) ++
@@ -621,9 +682,10 @@ def verifyRuntimeCompat (live : LiveDbCatalog) (cfg : DbConfig) (requireAuthUser
              else if !lt.rlsEnabled || !lt.rlsForced then [s!"table `{t.name.raw}` does not have FORCE ROW LEVEL SECURITY enabled"] else []) ++
             (if t.expectedRlsPolicies.any (!lt.policyNames.contains ·) then [s!"table `{t.name.raw}` is missing required RLS policies"] else []) ++
             (if !extraPols.isEmpty then [s!"table `{t.name.raw}` has stale Qed RLS policies ({", ".intercalate extraPols})"] else []) ++
-            (if t.rlsUpdateTrigger?.isSome && !lt.hasUpdateTrigger then [s!"table `{t.name.raw}` is missing required RLS update trigger"] else [])
+            (if t.rlsUpdateTrigger?.isSome && !lt.hasUpdateTrigger then [s!"table `{t.name.raw}` is missing required RLS update trigger"]
+             else if t.rlsUpdateTrigger?.isSome && !lt.updateTriggerPinned then [s!"table `{t.name.raw}` RLS update trigger does not pin `search_path = pg_catalog, public, pg_temp`"] else [])
           else if lt.rlsEnabled || lt.rlsForced then [s!"table `{t.name.raw}` has ROW LEVEL SECURITY enabled in DB, but schema declares no RLS policies"] else []
-        colErrs ++ extraNotNullErrs ++ rlsErrs
+        colErrs ++ extraNotNullErrs ++ narrowErrs ++ rlsErrs
   extErrs ++ authErrs ++ roleErrs ++ fnErrs ++ tblErrs
 
 /-! ### 6. PostgreSQL DDL / SQL Plan Rendering (`online` vs `atomic`) & SQL Splitter -/
@@ -634,7 +696,7 @@ private def renderAddColSql (tbl : SqlIdent) (col : ColumnSchema) (def? : Option
     (def?.orElse fun _ => col.safeDefaultSql).elim "" (" DEFAULT " ++ ·) ++ col.checkSql?.elim "" (" CHECK (" ++ · ++ ")")
 
 private def wrapDoIfNoConstraint (pfx tbl conName stmt : String) : String :=
-  let body := s!"BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = '{escapeSqlLit conName}' AND conrelid = '{escapeSqlLit (quotePgIdent tbl)}'::regclass) THEN {stmt}; END IF; END"
+  let body := s!"BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conname = '{escapeSqlLit conName}' AND conrelid = '{escapeSqlLit (quotePgIdent tbl)}'::regclass) THEN {stmt}; END IF; END"
   let tag := mkDollarTag pfx body; s!"DO {tag} {body} {tag}"
 
 structure SqlExecStep where (label sql : String) (outsideTx : Bool := false) (useLockTo : Bool := true) deriving Inhabited
@@ -657,6 +719,7 @@ def SchemaOp.toSqlSteps (mode : MigrationMode) (op : SchemaOp) : List SqlExecSte
   | .dropColumn t c => [st s!"drop column {t}.{c}" s!"ALTER TABLE {q t} DROP COLUMN IF EXISTS {q c}"]
   | .alterColumnType t c _ toT rlsDropPols rlsRestore? forceRls =>
       let stmts := (rlsDropPols.map fun pn => s!"DROP POLICY IF EXISTS {q pn} ON {q t}") ++
+        (rlsRestore?.elim [] fun tgt => tgt.rlsNarrows.map (·.renderDropSql)) ++
         [s!"ALTER TABLE {q t} ALTER COLUMN {q c} TYPE {toT.render} USING ({q c}::{toT.render})"] ++
         (rlsRestore?.elim [] fun tgt => tgt.renderPostgresRlsSync [] forceRls)
       [st s!"alter type {t}.{c}" (";\n".intercalate stmts)]
@@ -690,7 +753,8 @@ def SchemaOp.toSqlSteps (mode : MigrationMode) (op : SchemaOp) : List SqlExecSte
   | .runBackfill b => [st s!"backfill {b.table}" s!"-- WARNING: parameterized backfill on {q b.table} cannot execute as static SQL; run `qed migrate` to execute:\n-- {b.sql}" false false]
   | .syncRlsFn fn => [st s!"sync SECURITY DEFINER fn {fn.sqlName}" (";\n".intercalate (fn.renderCreateSql none))]
   | .syncRls t extraDrops forceRls => let stmts := t.renderPostgresRlsSync extraDrops forceRls; if stmts.isEmpty then [] else [st s!"sync RLS {t.name.raw}" (";\n".intercalate stmts)]
-  | .dropRlsFn n sig => [st s!"drop RLS fn {n}" s!"DROP FUNCTION IF EXISTS {q n}({sig})"]
+  | .dropRlsFn n sig => [st s!"drop RLS fn {n}" s!"DROP FUNCTION IF EXISTS \"public\".{q n}({sig})"]
+  | .dropRlsView v => [st s!"drop RLS view {v}" s!"DROP VIEW IF EXISTS \"public\".{q v}"]
 
 def MigrationPlan.renderSql (plan : MigrationPlan) (mode : MigrationMode) (lockTimeoutMs : Nat := 5000) (stmtTimeoutMs : Nat := 0) : String :=
   if plan.ops.isEmpty then s!"-- Database `{plan.dbName}` is up to date (hash {plan.targetHash}). No SQL to execute.\n"
@@ -976,30 +1040,42 @@ theorem verifyRuntimeCompat_self_empty (cfg : DbConfig) (requireAuthUsers : Bool
   have hAuth : (if requireAuthUsers && !(LiveDbCatalog.ofSchemaSnap (DbSchemaSnap.ofDbConfig cfg [] requireAuthUsers)).hasAuthUsers then ["missing required table `_qed_auth_users`"] else []) = [] := by cases requireAuthUsers <;> rfl
   have hRole : (if cfg.usesTwoRoleRls && (LiveDbCatalog.ofSchemaSnap (DbSchemaSnap.ofDbConfig cfg [] requireAuthUsers)).runtimeRoleBypass then ["security violation: runtime database role has SUPERUSER or BYPASSRLS, which would bypass two-role RLS"] else []) = [] := by
     simp only [LiveDbCatalog.ofSchemaSnap, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
-  have hFn : (if !cfg.usesTwoRoleRls then [] else cfg.rlsFns.flatMap fun fn =>
-      if (LiveDbCatalog.ofSchemaSnap (DbSchemaSnap.ofDbConfig cfg [] requireAuthUsers)).rlsFns.any (liveRlsFnValidForRuntime · fn) then []
-      else match (LiveDbCatalog.ofSchemaSnap (DbSchemaSnap.ofDbConfig cfg [] requireAuthUsers)).rlsFns.find? (liveRlsFnMatches · fn) with
-        | none => [s!"missing required SECURITY DEFINER RLS helper `{fn.sqlName}({fn.paramSig})`"]
-        | some lf =>
-            (if !lf.isSecDef then [s!"RLS helper `{fn.sqlName}` is not SECURITY DEFINER"] else []) ++
-            (if !lf.searchPathPinned then [s!"RLS helper `{fn.sqlName}` does not pin `search_path = pg_catalog, public`"] else []) ++
-            (if lf.publicExecutable then [s!"security violation: RLS helper `{fn.sqlName}` is executable by PUBLIC"] else []) ++
-            (if !lf.runtimeExecutable then [s!"runtime role lacks EXECUTE privilege on RLS helper `{fn.sqlName}`"] else []) ++
-            (if lf.ownedByRuntime then [s!"security violation: RLS helper `{fn.sqlName}` is owned by the runtime role"] else [])) = [] := by
-    cases htr : cfg.usesTwoRoleRls
-    · rfl
-    · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.flatMap_eq_nil_iff]
-      intro fn hfn
-      have hany : (LiveDbCatalog.ofSchemaSnap (DbSchemaSnap.ofDbConfig cfg [] requireAuthUsers)).rlsFns.any (liveRlsFnValidForRuntime · fn) = true := by
-        refine List.any_eq_true.2 ⟨LiveRlsFn.ofSchema fn, List.mem_map.2 ⟨fn, hfn, rfl⟩, ?_⟩
-        simp [liveRlsFnValidForRuntime, liveRlsFnMatches, LiveRlsFn.ofSchema]
-      simp only [hany, ↓reduceIte]
+  have hFn : (if !cfg.usesTwoRoleRls then [] else cfg.rlsFns.flatMap (verifyRlsFnOne (LiveDbCatalog.ofSchemaSnap (DbSchemaSnap.ofDbConfig cfg [] requireAuthUsers)))) = [] := by
+    cases cfg.usesTwoRoleRls; · rfl
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.flatMap_eq_nil_iff]
+    intro fn hfn; unfold verifyRlsFnOne
+    have hany : (LiveDbCatalog.ofSchemaSnap (DbSchemaSnap.ofDbConfig cfg [] requireAuthUsers)).rlsFns.any (liveRlsFnValidForRuntime · fn) = true :=
+      List.any_eq_true.2 ⟨LiveRlsFn.ofSchema fn, List.mem_append.2 (Or.inl (List.mem_map.2 ⟨fn, hfn, rfl⟩)), by simp [liveRlsFnValidForRuntime, liveRlsFnMatches, LiveRlsFn.ofSchema]⟩
+    simp only [hany, ↓reduceIte]
   dsimp only; rw [hExt, hAuth, hRole, hFn, List.nil_append, List.nil_append, List.nil_append, List.nil_append, List.flatMap_eq_nil_iff]
-  intro t ht; simp only [LiveDbCatalog.ofSchemaSnap]
-  let force := !(DbSchemaSnap.ofDbConfig cfg [] requireAuthUsers).usesTwoRoleRls
-  have hForceEq : force = !cfg.usesTwoRoleRls := rfl
-  have hTblList : (DbSchemaSnap.ofDbConfig cfg [] requireAuthUsers).tables = cfg.tables := rfl
-  rw [hTblList, find?_map_nodup_key (·.name.raw) (LiveTable.ofTableSchema · force) LiveTable.name (fun _ => rfl) hTbls ht]
+  intro t ht
+  let live := LiveDbCatalog.ofSchemaSnap (DbSchemaSnap.ofDbConfig cfg [] requireAuthUsers)
+  let force := !cfg.usesTwoRoleRls
+  have hFind : live.tables.find? (·.name == t.name.raw) = some (LiveTable.ofTableSchema t force) :=
+    find?_map_nodup_key (·.name.raw) (LiveTable.ofTableSchema · force) LiveTable.name (fun _ => rfl) hTbls ht
+  have hNar : (if !cfg.usesTwoRoleRls then [] else t.rlsNarrows.flatMap (verifyNarrowOne live)) = [] := by
+    cases cfg.usesTwoRoleRls; · rfl
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.flatMap_eq_nil_iff]
+    intro n hn; unfold verifyNarrowOne
+    cases hv : n.isView
+    · rcases n with ⟨kind, nm, cols, wSql⟩
+      have hf : live.rlsFns.any (liveNarrowFnValid · ⟨kind, nm, cols, wSql⟩) = true := by
+        cases kind with
+        | readMeta => simp [RlsNarrowSchema.isView] at hv
+        | colRead bs => cases bs with
+          | nil => simp [RlsNarrowSchema.isView] at hv
+          | cons b bs =>
+              let lf : LiveRlsFn := { name := nm.raw, argSig := (⟨.colRead (b :: bs), nm, cols, wSql⟩ : RlsNarrowSchema).paramSig, argTypes? := some ((b :: bs).map Prod.snd), isSecDef := true, searchPathPinned := true, publicExecutable := false, runtimeExecutable := true, ownedByRuntime := false }
+              exact List.any_eq_true.2 ⟨lf, List.mem_append.2 (Or.inr (List.mem_flatMap.2 ⟨t, ht, List.mem_filterMap.2 ⟨_, hn, rfl⟩⟩)), by simp [lf, liveNarrowFnValid, liveNarrowFnMatches]⟩
+        | count =>
+            let lf : LiveRlsFn := { name := nm.raw, argSig := "JSONB", argTypes? := some [.jsonb], isSecDef := true, searchPathPinned := true, publicExecutable := false, runtimeExecutable := true, ownedByRuntime := false }
+            exact List.any_eq_true.2 ⟨lf, List.mem_append.2 (Or.inr (List.mem_flatMap.2 ⟨t, ht, List.mem_filterMap.2 ⟨_, hn, rfl⟩⟩)), by simp [lf, liveNarrowFnValid, liveNarrowFnMatches]⟩
+      simp only [Bool.false_eq_true, hf, ↓reduceIte]
+    · let lv : LiveRlsView := { name := n.sqlName.raw, securityBarrier := true, publicSelectable := false, runtimeSelectable := true, ownedByRuntime := false }
+      have hok : live.rlsViews.any (liveNarrowViewValid · n) = true :=
+        List.any_eq_true.2 ⟨lv, List.mem_flatMap.2 ⟨t, ht, List.mem_filterMap.2 ⟨n, hn, by simp [lv, LiveRlsView.ofNarrow?, hv]⟩⟩, by simp [lv, liveNarrowViewValid, hv]⟩
+      simp only [hok, ↓reduceIte]
+  rw [show (LiveDbCatalog.ofSchemaSnap (DbSchemaSnap.ofDbConfig cfg [] requireAuthUsers)).tables.find? (·.name == t.name.raw) = some (LiveTable.ofTableSchema t force) from hFind]
   have hCE : (t.columns.flatMap fun c => match (LiveTable.ofTableSchema t force).columns.find? (·.name == c.name.raw) with
       | none => [s!"missing required column `{t.name.raw}.{c.name.raw}`"]
       | some lc =>
@@ -1022,8 +1098,8 @@ theorem verifyRuntimeCompat_self_empty (cfg : DbConfig) (requireAuthUsers : Bool
     intro pn hpn; simp only [List.contains_iff_mem.2 hpn, Bool.not_true, Bool.and_false, Bool.false_eq_true, not_false_eq_true]
   have hMissPol : t.expectedRlsPolicies.any (!t.expectedRlsPolicies.contains ·) = false :=
     List.any_eq_false.2 fun pn hpn => by simp only [List.contains_iff_mem.2 hpn, Bool.not_true, Bool.false_eq_true, not_false_eq_true]
-  dsimp only at hCE ⊢; rw [hCE, hEX, hExtraPol]
-  simp only [LiveTable.ofTableSchema, hMissPol, List.isEmpty_nil, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.append_nil, List.nil_append, hForceEq]
+  dsimp only at hCE hNar ⊢; rw [hCE, hEX, hNar, hExtraPol]
+  simp only [LiveTable.ofTableSchema, hMissPol, List.isEmpty_nil, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.append_nil, List.nil_append, force]
   rcases Bool.eq_false_or_eq_true cfg.usesTwoRoleRls with hTwo | hTwo <;>
     rcases Bool.eq_false_or_eq_true t.hasAnyRls with hHas | hHas <;>
     rcases Bool.eq_false_or_eq_true t.rlsUpdateTrigger?.isSome with hTrg | hTrg <;>
@@ -1032,35 +1108,23 @@ theorem verifyRuntimeCompat_self_empty (cfg : DbConfig) (requireAuthUsers : Bool
 theorem verifyRuntimeCompat_twoRole_rejects_bypass (live : LiveDbCatalog) (cfg : DbConfig) (req : Bool)
     (hTwo : cfg.usesTwoRoleRls = true) (hBypass : live.runtimeRoleBypass = true) :
     verifyRuntimeCompat live cfg req ≠ [] := by
-  unfold verifyRuntimeCompat
-  simp only [hTwo, hBypass, Bool.and_self, ↓reduceIte]
-  intro h
-  have h1 := (List.append_eq_nil_iff.1 h).1
-  have h2 := (List.append_eq_nil_iff.1 h1).1
-  have h3 := (List.append_eq_nil_iff.1 h2).2
-  cases h3
+  unfold verifyRuntimeCompat; simp only [hTwo, hBypass, Bool.and_self, ↓reduceIte]
+  intro h; cases (List.append_eq_nil_iff.1 (List.append_eq_nil_iff.1 (List.append_eq_nil_iff.1 h).1).1).2
 
 theorem verifyRuntimeCompat_twoRole_rejects_owner (live : LiveDbCatalog) (cfg : DbConfig) (req : Bool)
     {t : TableSchema} {lt : LiveTable} (ht : t ∈ cfg.tables) (hTwo : cfg.usesTwoRoleRls = true)
     (hRls : t.hasAnyRls = true) (hFind : live.tables.find? (·.name == t.name.raw) = some lt)
     (hNoForce : lt.rlsForced = false) (hOwner : lt.runtimeIsOwner = true) :
     verifyRuntimeCompat live cfg req ≠ [] := by
-  unfold verifyRuntimeCompat
-  intro h
-  have hTblNil := (List.append_eq_nil_iff.1 h).2
-  have htNil := (List.flatMap_eq_nil_iff.1 hTblNil) t ht
+  unfold verifyRuntimeCompat; intro h
+  have htNil := (List.flatMap_eq_nil_iff.1 (List.append_eq_nil_iff.1 h).2) t ht
   simp only [hFind, hTwo, hRls, hNoForce, hOwner, Bool.not_false, Bool.and_self, ↓reduceIte] at htNil
-  have hRlsNil := (List.append_eq_nil_iff.1 htNil).2
-  have h1 := (List.append_eq_nil_iff.1 hRlsNil).1
-  have h2 := (List.append_eq_nil_iff.1 h1).1
-  have h3 := (List.append_eq_nil_iff.1 h2).1
-  have hOwn := (List.append_eq_nil_iff.1 h3).2
-  cases hOwn
+  cases (List.append_eq_nil_iff.1 (List.append_eq_nil_iff.1 (List.append_eq_nil_iff.1 (List.append_eq_nil_iff.1 (List.append_eq_nil_iff.1 htNil).2).1).1).1).2
 
 theorem planMigration_self_noop_empty_tables (snap : DbSchemaSnap) (ht : snap.tables = []) :
     (planMigration (LiveDbCatalog.ofSchemaSnap snap) snap []).ops = [] := by
   unfold planMigration
-  simp only [LiveDbCatalog.ofSchemaSnap, ht, topoSortTables, topoOrderAux, List.map_nil, List.foldl_nil, List.append_nil]
+  simp only [LiveDbCatalog.ofSchemaSnap, ht, topoSortTables, topoOrderAux, List.map_nil, List.flatMap_nil, List.filterMap_nil, List.any_nil, Bool.or_false, List.foldl_nil, List.append_nil]
   have hExt : (snap.extensions.filterMap fun e => if isSafeExtName e && !snap.extensions.contains e then some (SchemaOp.createExtension e) else none) = [] :=
     filterMap_self_eq_nil fun e he => by simp only [List.contains_iff_mem.2 he, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
   have hAuth : (if snap.hasAuthUsers && !snap.hasAuthUsers then [SchemaOp.ensureAuthUsers] else []) = [] := by cases snap.hasAuthUsers <;> rfl

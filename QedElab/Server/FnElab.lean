@@ -576,12 +576,12 @@ private def mergeSvcIntoAcc (acc : SecExtAcc) (si : ServiceInfo) : SecExtAcc :=
 @[noinline] private def mkServerDispatchCmdsPure (c : SrvElabCtx) (methodInfos : Array ServerMethodInfo) (reqSecrets : Array String)
     (dispatchArms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr)) (chanNames : Array String)
     (wsDispatchArms wsProjectArms httpDispatchArms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr))
-    (httpRoutes : Array (String × String × Bool)) (blockingHttpRoutes : Array (String × String)) (wsHasBlocking : Bool)
+    (httpRoutes : Array Qed.Server.RouteMeta) (blockingHttpRoutes : Array (String × String)) (wsHasBlocking : Bool)
     (onCreateRun? onSignInRun? : Option Term) : PureQuotM (Array (TSyntax `command)) := do
   let (atomicBs, strTy, bytesTy, u8Ty) := (← c.atomicBindersPure, mkCIdent ``String, mkCIdent ``ByteArray, mkCIdent ``UInt8)
   let (mVar, wsKVar, wsCVar, wsPVar, wsPayVar, hMVar, hPVar) := (mkIdent `method, mkIdent `wsKind, mkIdent `wsChannel, mkIdent `wsParams, mkIdent `wsPayload, mkIdent `httpMethod, mkIdent `httpPath)
   let rpcMetaTs ← mapPQ methodInfos fun m => mkAppC ``Qed.Server.RpcMeta.mk #[Syntax.mkStrLit m.name, quote m.requiresAuth, quote m.isReadOnly]
-  let routeMetaTs ← mapPQ httpRoutes fun (m, p, reqA) => mkAppC ``Qed.Server.RouteMeta.mk #[Syntax.mkStrLit m, Syntax.mkStrLit p, quote reqA]
+  let routeMetaTs ← mapPQ httpRoutes fun r => mkAppC ``Qed.Server.RouteMeta.mk #[Syntax.mkStrLit r.method, Syntax.mkStrLit r.path, quote r.requiresAuth, quote r.acceptsCookieSession, quote r.csrfProtected]
   let mkFb1 (s : Ident) (as : Array (TSyntax ``Lean.Parser.Term.matchAltExpr)) (fb : Term) := do `(match $s:ident with $[$(as.push (← `(Lean.Parser.Term.matchAltExpr| | _ => $fb))):matchAlt]*)
   let mkFb2 (s1 s2 : Ident) (as : Array (TSyntax ``Lean.Parser.Term.matchAltExpr)) (fb : Term) := do `(match $s1:ident, $s2:ident with $[$(as.push (← `(Lean.Parser.Term.matchAltExpr| | _, _ => $fb))):matchAlt]*)
   let mut cmds : Array (TSyntax `command) ← if !c.hasState then pure #[] else pure #[← `(command|
@@ -609,7 +609,7 @@ private def mergeSvcIntoAcc (acc : SecExtAcc) (si : ServiceInfo) : SecExtAcc :=
 @[noinline] def elabServerDispatchCmds (methodInfos : Array ServerMethodInfo) (dispatchArms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr))
     (chanNames : Array String) (wsDispatchArms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr))
     (wsProjectArms httpDispatchArms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr) := #[])
-    (httpRoutes : Array (String × String × Bool) := #[]) (blockingHttpRoutes cookieHttpRoutes sseHttpRoutes : Array (String × String) := #[])
+    (httpRoutes : Array Qed.Server.RouteMeta := #[]) (blockingHttpRoutes cookieHttpRoutes sseHttpRoutes nonCookieHttpRoutes : Array (String × String) := #[])
     (wsHasBlocking : Bool := false) (jobNames : Array String := #[]) (onCreateRun? onSignInRun? : Option Term := none) : SrvElabM Unit := do
   let c ← read; let (reqSecrets, ownSecrets, usedExts, allDbs, allEnvs) ← collectServerSecretsAndExts
   elabSrvPureCmds (mkServerDispatchCmdsPure c methodInfos reqSecrets dispatchArms chanNames wsDispatchArms wsProjectArms httpDispatchArms httpRoutes blockingHttpRoutes wsHasBlocking onCreateRun? onSignInRun?)
@@ -618,7 +618,7 @@ private def mergeSvcIntoAcc (acc : SecExtAcc) (si : ServiceInfo) : SecExtAcc :=
     envVars := allEnvs, externalServices := usedExts, methods := methodInfos, channels := chanNames, jobs := jobNames, databases := allDbs,
     authName? := c.authDecl?.map (·.2.authName), authConfig? := c.authDecl?.map (·.2.configConst),
     hasOnCreateAccount := onCreateRun?.isSome, hasOnSignIn := onSignInRun?.isSome, hasHttpRoutes := !httpDispatchArms.isEmpty, hasWsProject := !wsProjectArms.isEmpty,
-    blockingHttpRoutes, cookieHttpRoutes, sseHttpRoutes, cookieRpcMethods := methodInfos.filterMap fun m => if m.hasCookieOp then some m.name else none,
+    blockingHttpRoutes, cookieHttpRoutes, sseHttpRoutes, nonCookieHttpRoutes, cookieRpcMethods := methodInfos.filterMap fun m => if m.hasCookieOp then some m.name else none,
     wsHasBlocking }
 
 @[noinline] private def mkStepRelInvCmdPure (c : SrvElabCtx) (isAsync : Bool) (fnIdent targetId sOldId sNewId : Ident)

@@ -10,7 +10,7 @@ const CHANGE_CSS: u32 = 2;
 const CHANGE_RUNTIME: u32 = 4;
 const CHANGE_ERROR: u32 = 8;
 
-fn classify_file(name: &str, is_rt: bool) -> u32 { if is_rt { if name.ends_with(".mjs") { CHANGE_RUNTIME } else { 0 } } else if name.ends_with(".lean") { CHANGE_LEAN } else if name.ends_with(".css") { CHANGE_CSS } else { 0 } }
+fn classify_file(name: &str, is_rt: bool) -> u32 { if is_rt { if name.ends_with(".mjs") { CHANGE_RUNTIME } else { 0 } } else if name.ends_with(".lean") || name.ends_with(".qed") { CHANGE_LEAN } else if name.ends_with(".css") { CHANGE_CSS } else { 0 } }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn watch_roots(project_dir: &str, runtime_dir: &str, mut add: impl FnMut(&Path, bool)) { for (d, rt) in [(project_dir, false), (runtime_dir, true)] { if !d.is_empty() && Path::new(d).exists() { add(Path::new(d), rt); } } }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -216,14 +216,14 @@ mod tests {
     fn os_watcher_coalesces_split_write_without_stale_followup() {
         let tmp = TempDir::new("watch"); let (proj, rt) = (tmp.0.join("proj"), tmp.0.join("rt"));
         for d in [proj.join(".lake"), rt.clone()] { std::fs::create_dir_all(d).unwrap(); }
-        let (lean_p, css_p, rt_p) = (proj.join("Demo.lean"), proj.join("site.css"), rt.join("qed_dev.mjs"));
-        for (p, b) in [(&lean_p, &b"def x := 1\n"[..]), (&css_p, b"body{}\n"), (&rt_p, b"// v1\n")] { std::fs::write(p, b).unwrap(); }
+        let (lean_p, qed_p, css_p, rt_p) = (proj.join("Demo.lean"), proj.join("App.qed"), proj.join("site.css"), rt.join("qed_dev.mjs"));
+        for (p, b) in [(&lean_p, &b"def x := 1\n"[..]), (&qed_p, b"component A:\n  view:\n    <div/>\n"), (&css_p, b"body{}\n"), (&rt_p, b"// v1\n")] { std::fs::write(p, b).unwrap(); }
         let watcher = Arc::new(Mutex::new(os_watch::OsWatcher::open(proj.to_str().unwrap(), rt.to_str().unwrap(), [".lake".into()].into()).unwrap()));
         let wait_bg = || { let w = watcher.clone(); std::thread::spawn(move || lock_unpoison(&w).wait(1500)) };
         let t = wait_bg(); std::thread::sleep(Duration::from_millis(20));
         { let mut f = std::fs::File::create(&lean_p).unwrap(); std::thread::sleep(Duration::from_millis(10)); f.write_all(b"def x := 2\n").unwrap(); std::thread::sleep(Duration::from_millis(10)); }
         assert_eq!((t.join().unwrap(), lock_unpoison(&watcher).wait(60)), (CHANGE_LEAN, 0));
-        for (path, bytes, want) in [(&css_p, &b"body{color:red}\n"[..], CHANGE_CSS), (&rt_p, b"// v2\n", CHANGE_RUNTIME)] {
+        for (path, bytes, want) in [(&qed_p, &b"component A:\n  view:\n    <span/>\n"[..], CHANGE_LEAN), (&css_p, &b"body{color:red}\n"[..], CHANGE_CSS), (&rt_p, b"// v2\n", CHANGE_RUNTIME)] {
             let tn = wait_bg(); std::thread::sleep(Duration::from_millis(20)); std::fs::write(path, bytes).unwrap(); assert_eq!(tn.join().unwrap(), want);
         }
     }

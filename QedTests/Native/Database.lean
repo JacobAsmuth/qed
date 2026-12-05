@@ -22,8 +22,10 @@ private def runMovedDbChecks (c : TestChecker) : IO Unit := do
     ("[ddl] VaultDb postgres/rls DDL",
       hasAll DbChecks.VaultDb.ddl ["CREATE TABLE IF NOT EXISTS \"notes\"", "CHECK (1 <= LENGTH(\"body\") AND LENGTH(\"body\") <= 2000)",
         "CREATE INDEX IF NOT EXISTS \"idx_notes_0\" ON \"notes\" (\"ownerId\", \"version\")"] &&
-      hasAll DbChecks.VaultDb.rlsDdl ["ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY", "FOR SELECT", "FOR INSERT", "FOR UPDATE", "FOR DELETE", "current_setting('qed.user_id', true)"] &&
-      hasAll DbChecks.DefaultDenyDb.rlsDdl ["ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY", "USING (FALSE)", "WITH CHECK (FALSE)"]),
+      hasAll DbChecks.VaultDb.rlsDdl ["ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY", "FOR SELECT", "FOR INSERT", "FOR UPDATE", "FOR DELETE", "NULLIF(current_setting('qed.user_id', true), '')"] &&
+      hasAll DbChecks.DefaultDenyLockedDb.rlsDdl ["ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY", "USING (FALSE)", "WITH CHECK (FALSE)"] &&
+      hasAll DbChecks.DefaultDenyDb.rlsDdl ["NO FORCE ROW LEVEL SECURITY", "WITH (security_barrier = true)", "qed_cnt_narrow", "qed_v_meta_narrow", "qed_by_narrow_0"] &&
+      hasSubstr (((DbChecks.DefaultDenyDb.rlsDdl.splitOn "\n").find? (·.startsWith "CREATE POLICY \"qed_read_narrow\"")).getD "") "USING (FALSE)"),
     ("[ddl] ShopDb migration DDL & SQLi parameterization",
       DbChecks.sameCompiledSql (mk "Rust" "Lean" "a" "b") (mk "'; DROP TABLE items; --" "%' OR 1=1 --" "'; DELETE FROM items;" "x") &&
       hasAll pgDdl ["ADD COLUMN IF NOT EXISTS \"notes\" TEXT", "ADD COLUMN IF NOT EXISTS \"views\" BIGINT NOT NULL DEFAULT 0", "CREATE INDEX IF NOT EXISTS \"idx_items_0\""]),
@@ -36,7 +38,7 @@ private def runMovedDbChecks (c : TestChecker) : IO Unit := do
       hasAll (renderDatabaseCheckDdl DbChecks.RoadmapDb.config.tables) ["ADD CONSTRAINT \"qed_chk_scaling_1\" CHECK", "NOT VALID"] &&
       (DbChecks.RoadmapDb.config.backfills[0]?.map fun q => hasSubstr q.compile.1 "UPDATE \"projects\" SET \"note\" = $1 WHERE (\"note\" IS NULL)") == some true),
     ("[ddl] MultiTenantDb cross-table EXISTS RLS DDL",
-      hasAll DbChecks.MultiTenantDb.rlsDdl ["EXISTS (SELECT 1 FROM \"app_members\" AS \"m\" WHERE", "\"apps\".\"id\"", "EXISTS (SELECT 1 FROM \"org_members\" AS \"om\" WHERE", "\"m\".\"role\" IN ('owner', 'admin')"]),
+      hasAll DbChecks.MultiTenantDb.rlsDdl ["EXISTS (SELECT 1 FROM \"public\".\"app_members\" AS \"m\" WHERE", "\"apps\".\"id\"", "EXISTS (SELECT 1 FROM \"public\".\"org_members\" AS \"om\" WHERE", "\"m\".\"role\" IN ('owner', 'admin')"]),
     ("[ddl] CompositeIdxDb composite PK + partial/expression/unique/search DDL",
       hasAll DbChecks.CompositeIdxDb.ddl [
         "PRIMARY KEY (\"orgId\", \"userId\")",
@@ -130,6 +132,13 @@ private def runVaultSuite (c : TestChecker) (label : String) (srv : NativeServer
   c.checkRpcProto (lbl "listBooks returns 1 book") (← call "listBooks") (#[{ id := "lean4", title := "Theorem Proving in Lean 4", stock := 10 }] : Array DbChecks.VaultDb.books)
   c.checkRpcProtoBy (α := Option DbChecks.VaultDb.books) (lbl "orderBook(3) stock 10 -> 7") (← alice "orderBook" (Qed.Proto.encode ("lean4", (3 : Nat)))) (·.map (·.stock)) (some 7)
   c.checkRpcProto (lbl "orderBook(10) when stock=7 returns none") (← alice "orderBook" (Qed.Proto.encode ("lean4", (10 : Nat)))) (none : Option DbChecks.VaultDb.books)
+
+private def withTwoRoleCfg (cfg : DbConfig) (migUrl appUrl : String) : DbConfig :=
+  { cfg with endpoint := .postgresUrl appUrl false, devFallback? := none, envEndpoints? := none,
+             migrationEndpoint? := some (.postgresUrl migUrl false), migrationEnvEndpoints? := none }
+private def withTestTwoRolePgDb (c : TestChecker) (lbl pfx : String) (f : String → String → IO Unit) : IO Unit := do
+  let rand ← Prim.randomHex 4
+  c.expectOk lbl (← PgWire.LocalPg.resolveLocalTwoRoleUrls s!"{pfx}_{rand}") fun (m, a) => f m a
 
 set_option warn.classDefReducibility false in
 @[noinline, nospecialize]
@@ -585,7 +594,7 @@ private def runProdMigrationHardeningSuite (c : TestChecker) (tmpDir : String) :
 
   -- 5. CLI flag conflict rejection + multi-DB baseline merge + secret redaction
   let (cwd, qedBin, lp) := (← IO.currentDir, ← qedBinPath, ← getLeanPath)
-  let cliEnv := #[("QED_HOME", some cwd.toString), ("QED_PREBUILT", some "1"), ("LEAN_PATH", some lp)]
+  let cliEnv := #[("QED_HOME", some cwd.toString), ("LEAN_PATH", some lp)]
   let conflictCases : List (String × Array String) := [
     ("--file --dry-run", #["migrate", "--file", s!"{tmpDir}/x.sql", "--dry-run", "--skip-build"]),
     ("--snapshot --dry-run", #["migrate", "--snapshot", "--dry-run", "--skip-build"]),
@@ -772,7 +781,7 @@ private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Uni
           c.check "[prod-mig] resumed copy reached 14 rows total with parity" (!rep.skipped && rep.rowsCopied == 14)
     -- 8. Real `qed migrate` CLI binary end-to-end test against VaultDb in QedTests.DbChecks
     let (cwd, qedBin, lp) := (← IO.currentDir, ← qedBinPath, ← getLeanPath)
-    let cliEnv := #[("QED_HOME", some cwd.toString), ("QED_PREBUILT", some "1"), ("LEAN_PATH", some lp)]
+    let cliEnv := #[("QED_HOME", some cwd.toString), ("LEAN_PATH", some lp)]
     let snapFile := s!"{tmpDir}/vault_schema.json"
     let sqlFile := s!"{tmpDir}/vault_plan.sql"
     let (snCode, snOut, snErr) ← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build", "--baseline", snapFile] (cwd := some cwd) (env := cliEnv)
@@ -948,9 +957,11 @@ private def runMultiTenantCrossTableSuite (c : TestChecker) (dbUrl : String) : I
     | .ok r => c.check "[cross-rls-ins] encrypted secret ciphertext on disk != plaintext" (match r.rows[0]?.bind (·[0]?) with | some (SqlVal.text ct) => ct != "sk_live_cross_table" && ct.length >= 40 | _ => false)
     | .error e => c.check "[cross-rls-ins] raw Postgres inspect secret" false e
 
-private def runCloudPolicySuite (c : TestChecker) (dbUrl : String) : IO Unit := do
-  let srvInst := withRedirectedDb (.postgresUrl dbUrl (ssrfGuard := false))
-  c.expectOk "[cloud-pol] schema init" (← @MonadServer.dbExecDdl IO srvInst DbChecks.CloudPolicyDb.config) fun () => do
+private def runCloudPolicySuite (c : TestChecker) (migUrl appUrl : String) : IO Unit := do
+  let cpCfg := withTwoRoleCfg DbChecks.CloudPolicyDb.config migUrl appUrl
+  let srvInst := withRedirectedDb (.postgresUrl appUrl false) (some (.postgresUrl migUrl false))
+  c.expectOk "[cloud-pol] schema init (two-role)" (← Native.migrateDatabase cpCfg) fun _ => do
+    c.expectOk "[cloud-pol] verifyDatabaseSchema passes as qed_app" (← MigrateExec.verifyDatabaseSchema appUrl false cpCfg) fun () => pure ()
     let asUser (u fn : String) (req := ByteArray.empty) := @DbChecks.CloudPolicyApi.dispatchM IO _ srvInst (RequestCtx.forUser u) fn req
     let asOps (fn : String) (req := ByteArray.empty) := @DbChecks.CloudPolicyApi.dispatchM IO _ srvInst (RequestCtx.forPrincipal (.system "ops")) fn req
     c.expectOk "[cloud-pol] seed operator op1" (← asOps "seedOperator" (Qed.Proto.encode "op1")) fun _ => pure ()
@@ -972,13 +983,31 @@ private def runCloudPolicySuite (c : TestChecker) (dbUrl : String) : IO Unit := 
     c.checkProtoBy (α := Nat) "[cloud-pol] collaborator dave counts all 2 of alice managed dbs" (← asUser "dave" "countOwnerManagedDbs" (Qed.Proto.encode "alice")) id 2
     c.checkProtoBy (α := Nat) "[cloud-pol] outsider bob counts 0 of alice managed dbs" (← asUser "bob" "countOwnerManagedDbs" (Qed.Proto.encode "alice")) id 0
     c.checkProtoBy (α := Array DbChecks.CloudPolicyDb.app_secrets.Meta) "[cloud-pol] viewer dave reads secret metadata" (← asUser "dave" "listSecretMeta" (Qed.Proto.encode "a1")) (·.map (·.label)) #["STRIPE_KEY"]
+    -- Narrow policies MUST NOT widen base-table FOR SELECT on accounts / app_dbs / app_secrets!
+    c.checkOkBy "[cloud-pol] base SELECT accounts as dave returns only dave (not widened by read(cols))"
+      (← PgWire.execParameterizedWithSession appUrl "SELECT \"id\" FROM \"accounts\"" #[] "dave" "user:dave" false "{}" true) (·.rows.size) 1
+    c.checkOkBy "[cloud-pol] base SELECT app_dbs as dave returns only db1 (not widened by policy count)"
+      (← PgWire.execParameterizedWithSession appUrl "SELECT \"id\" FROM \"app_dbs\"" #[] "dave" "user:dave" false "{}" true) (·.rows.size) 1
+    c.checkOkBy "[cloud-pol] base SELECT app_secrets as dave returns 0 rows (not widened by read_meta)"
+      (← PgWire.execParameterizedWithSession appUrl "SELECT \"secret\" FROM \"app_secrets\"" #[] "dave" "user:dave" false "{}" true) (·.rows.size) 0
     c.checkProtoBy (α := Option DbChecks.CloudPolicyDb.apps) "[cloud-pol] admin charlie renames a1" (← asUser "charlie" "renameApp" (Qed.Proto.encode ("a1", "Alpha Renamed"))) (·.map (·.name)) (some "Alpha Renamed")
-    -- Phase A.1: Two-state BEFORE UPDATE trigger blocks unauthorized raw SQL updates on real Postgres 19 with SQLSTATE 42501
-    c.checkErrContains "[cloud-pol] BEFORE UPDATE trigger rejects admin charlie hijacking a1.ownerId via raw SQL (42501)"
-      (← PgWire.execParameterizedWithSession dbUrl "UPDATE \"apps\" SET \"ownerId\" = 'charlie' WHERE \"id\" = 'a1'" #[] "charlie" "user:charlie") "42501"
-    c.checkErrContains "[cloud-pol] BEFORE UPDATE trigger rejects viewer dave suspending a1 via raw SQL (42501)"
-      (← PgWire.execParameterizedWithSession dbUrl "UPDATE \"apps\" SET \"suspended\" = TRUE WHERE \"id\" = 'a1'" #[] "dave" "user:dave") "42501"
-    c.checkErrContains "[cloud-pol] Postgres FORCE RLS rejects transfer when former owner loses SELECT visibility" (← asUser "alice" "transferApp" (Qed.Proto.encode ("a1", "bob"))) "42501"
+    -- Two-state BEFORE UPDATE trigger blocks unauthorized raw SQL updates with SQLSTATE 42501
+    c.checkErrContains "[cloud-pol] BEFORE UPDATE trigger rejects admin charlie hijacking a1.ownerId (42501)"
+      (← PgWire.execParameterizedWithSession appUrl "UPDATE \"apps\" SET \"ownerId\" = 'charlie' WHERE \"id\" = 'a1'" #[] "charlie" "user:charlie") "42501"
+    c.checkErrContains "[cloud-pol] BEFORE UPDATE trigger rejects viewer dave suspending a1 (42501)"
+      (← PgWire.execParameterizedWithSession appUrl "UPDATE \"apps\" SET \"suspended\" = TRUE WHERE \"id\" = 'a1'" #[] "dave" "user:dave") "42501"
+    -- pg_temp table shadowing attack: temp tables in pg_temp MUST NOT hijack SECURITY DEFINER fns or BEFORE UPDATE trigger!
+    if let .ok pgCfg := PgWire.parsePgUrl appUrl then
+      c.expectOk "[cloud-pol] pg_temp shadow attack acquire conn" (← PgWire.acquireConn pgCfg) fun (conn0, _) => do
+        let shadowDdl := "CREATE TEMP TABLE \"operators\" (\"userId\" TEXT); INSERT INTO pg_temp.\"operators\" VALUES ('dave'); CREATE TEMP TABLE \"app_members\" (\"id\" TEXT, \"appId\" TEXT, \"userId\" TEXT, \"role\" TEXT, \"status\" TEXT); INSERT INTO pg_temp.\"app_members\" VALUES ('evil', 'a1', 'dave', 'admin', 'accepted')"
+        let (r1, c1) ← PgWire.execSimpleOnConn conn0 shadowDdl
+        c.check "[cloud-pol] pg_temp shadow tables created" r1.isOk
+        let (r2, c2) ← PgWire.execOnConn c1 "SELECT set_config('qed.user_id', 'dave', false), \"public\".\"qed_fn_isOperator\"()" #[]
+        c.check "[cloud-pol] pg_temp.operators cannot spoof SECURITY DEFINER qed_fn_isOperator" (match r2 with | .ok (res, _) => res.rows[0]?.bind (·[1]?) == some (.bool false) | .error _ => false)
+        let (r3, c3) ← PgWire.execOnConn c2 "UPDATE \"public\".\"apps\" SET \"suspended\" = TRUE WHERE \"id\" = 'a1'" #[]
+        c.checkErrContains "[cloud-pol] pg_temp.app_members/operators cannot spoof BEFORE UPDATE trigger (42501)" (r3.map Prod.fst) "42501"
+        PgWire.releaseConn { c3 with closeOnRelease := true }
+    c.checkErrContains "[cloud-pol] Postgres RLS rejects transfer when former owner loses SELECT visibility" (← asUser "alice" "transferApp" (Qed.Proto.encode ("a1", "bob"))) "42501"
     c.expectOk "[cloud-pol] alice retains admin membership on a1 before transfer" (← asUser "alice" "addMember" (Qed.Proto.encode ("m0", ("a1", ("alice", ("admin", "accepted")))))) fun _ => pure ()
     c.checkProtoBy (α := Option DbChecks.CloudPolicyDb.apps) "[cloud-pol] alice transfers a1 to bob" (← asUser "alice" "transferApp" (Qed.Proto.encode ("a1", "bob"))) (·.map (·.ownerId)) (some "bob")
     c.checkProtoBy (α := Option DbChecks.CloudPolicyDb.apps) "[cloud-pol] operator suspends a2" (← asUser "op1" "operatorSuspendApp" (Qed.Proto.encode ("a2", true))) (·.map (·.suspended)) (some true)
@@ -987,11 +1016,12 @@ private def runCloudPolicySuite (c : TestChecker) (dbUrl : String) : IO Unit := 
     c.checkProtoBy (α := Array DbChecks.CloudPolicyDb.accounts) "[cloud-pol] non-operator lists 0 accounts" (← asUser "dave" "listAllAccountsAsOp") (·.size) 0
     let accReadLine := ((DbChecks.CloudPolicyDb.rlsDdl.splitOn "\n").find? (·.startsWith "CREATE POLICY \"qed_read_accounts\"")).getD ""
     c.checkAll [
-      ("[cloud-pol] rlsDdl expands database fn into SQL EXISTS", hasSubstr DbChecks.CloudPolicyDb.rlsDdl "EXISTS (SELECT 1 FROM \"app_members\" AS \"m_f"),
-      ("[cloud-pol] rlsDdl emits BEFORE UPDATE PL/pgSQL trigger for two-state apps.update policy",
-        hasAll DbChecks.CloudPolicyDb.rlsDdl ["CREATE OR REPLACE FUNCTION \"qed_rls_upd_apps\"()", "BEFORE UPDATE ON \"apps\" FOR EACH ROW", "ERRCODE = '42501'", "OLD.\"ownerId\"", "NEW.\"ownerId\""]),
-      ("[cloud-pol] accounts read policy queries Layer-0 operators and never self-references accounts",
-        hasSubstr accReadLine "FROM \"operators\"" && !(hasSubstr accReadLine "FROM \"accounts\""))]
+      ("[cloud-pol] rlsDdl schema-qualifies tables & pins search_path = pg_catalog, public, pg_temp",
+        hasAll DbChecks.CloudPolicyDb.rlsDdl ["FROM \"public\".\"app_members\"", "FROM \"public\".\"operators\"", "SET search_path = pg_catalog, public, pg_temp"]),
+      ("[cloud-pol] rlsDdl emits pinned BEFORE UPDATE trigger + narrow views/fns",
+        hasAll DbChecks.CloudPolicyDb.rlsDdl ["CREATE OR REPLACE FUNCTION \"public\".\"qed_rls_upd_apps\"()", "BEFORE UPDATE ON \"public\".\"apps\" FOR EACH ROW", "ERRCODE = '42501'", "OLD.\"ownerId\"", "NEW.\"ownerId\"", "qed_by_accounts_0", "qed_v_col_accounts_1", "qed_cnt_app_dbs", "qed_v_meta_app_secrets"]),
+      ("[cloud-pol] accounts base FOR SELECT is NOT widened by narrow read(cols) policies",
+        hasSubstr accReadLine "\"public\".\"qed_fn_isOperator\"()" && !(hasSubstr accReadLine "IS NOT NULL"))]
 
 private def runPrincipalSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
   let envRef ← IO.mkRef ([] : List (String × String))
@@ -1060,7 +1090,7 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
     return (code, out ++ err)
   let fixtureSrc :=
     "import Qed\nopen Qed Qed.Server Qed.Server.Db\n" ++
-    "database GateDb:\n  local\n  table notes:\n" ++
+    "database GateDb:\n  local\n  migration_url local\n  table notes:\n" ++
     "    id : String primary_key where 1 <= id.length <= 64\n" ++
     "    ownerId : String immutable where 1 <= ownerId.length <= 64\n" ++
     "    body : String where 1 <= body.length <= 200\n" ++
@@ -1358,7 +1388,7 @@ private def runCompositeIdxPgSuite (c : TestChecker) (dbUrl : String) : IO Unit 
       (← alice "listActiveMembers" (Qed.Proto.encode "org1")) (·.map (·.userId)) #["u2", "u3", "u4"]
 
 @[noinline, nospecialize]
-private def runRichTypesPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
+private def runRichTypesPgSuite (c : TestChecker) (migUrl appUrl : String) : IO Unit := do
   let v1 : Qed.Vector 3 := (Qed.Vector.ofArray? #[1.0, 0.0, 0.0]).getD (Qed.Vector.zeros 3)
   let v2 : Qed.Vector 3 := (Qed.Vector.ofArray? #[0.0, 1.0, 0.0]).getD (Qed.Vector.zeros 3)
   let v3 : Qed.Vector 3 := (Qed.Vector.ofArray? #[0.8, 0.6, 0.0]).getD (Qed.Vector.zeros 3)
@@ -1393,10 +1423,8 @@ private def runRichTypesPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
       hasSubstr ddl "\"embedding\" VECTOR(3)"),
     ("[pg-rich] DDL declares HNSW vector_cosine_ops & trgm & search GIN indexes",
       hasSubstr ddl "USING hnsw (\"embedding\" vector_cosine_ops)" && hasSubstr ddl "gin_trgm_ops" && hasSubstr ddl "to_tsvector")]
-  let cfg : DbConfig := {
-    DbChecks.RichTypesDb.config with
-    endpoint := .postgresUrl dbUrl false, devFallback? := none, envEndpoints? := none }
-  let srvInst := withRedirectedDb (.postgresUrl dbUrl false)
+  let cfg := withTwoRoleCfg DbChecks.RichTypesDb.config migUrl appUrl
+  let srvInst := withRedirectedDb (.postgresUrl appUrl false) (some (.postgresUrl migUrl false))
   let asUser (u fn : String) (req := ByteArray.empty) := @DbChecks.RichTypesApi.dispatchM IO _ srvInst (RequestCtx.forUser u) fn req
   let alice (fn : String) (req := ByteArray.empty) := asUser "alice" fn req
   let bob (fn : String) (req := ByteArray.empty) := asUser "bob" fn req
@@ -1430,6 +1458,8 @@ private def runRichTypesPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
     c.checkProtoBy (α := Array (Qed.Uuid × String × Float)) "[pg-rich] searchVectorPublic ColReadPolicy ranks Bob's doc #1 for v3"
       (← alice "searchVectorPublic" (Qed.Proto.encode (v3, (2 : Nat))))
       (fun hs => hs.map (·.2.1)) #["Bob Private Doc", "Postgres Vectors"]
+    c.checkOkBy "[pg-rich] direct SELECT secretScore on base docs as alice sees only Alice's 2 docs (not Bob's)"
+      (← PgWire.execParameterizedWithSession appUrl "SELECT \"secretScore\" FROM \"docs\"" #[] "alice" "user:alice" false "{}" true) (·.rows.size) 2
     -- pgvector inner product ordering
     c.checkProtoBy (α := Array DbChecks.RichTypesDb.docs) "[pg-rich] searchVectorIp ranks by negative inner product"
       (← alice "searchVectorIp" (Qed.Proto.encode v2)) (·.map (·.title)) #["Lean Proofs", "Postgres Vectors"]
@@ -1449,7 +1479,7 @@ private def runRichTypesPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
       (← alice "filterRegexAndCoalesce" (Qed.Proto.encode "^postgres")) (·.map (·.title)) #["Postgres Vectors"]
 
 @[noinline, nospecialize]
-private def runAnalyticsPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
+private def runAnalyticsPgSuite (c : TestChecker) (migUrl appUrl : String) : IO Unit := do
   let aliceOrgs : Array DbChecks.AnalyticsDb.orgs := #[
     { id := "o1", ownerId := "alice", name := "Acme" },
     { id := "o2", ownerId := "alice", name := "Beta" },
@@ -1568,10 +1598,8 @@ private def runAnalyticsPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
     let _ ← memCall "bob" fn bReq
   checkBackend "pg-analytics-mem" (memCall "alice")
   -- 2. Live PostgreSQL 19.0 suite with FORCE ROW LEVEL SECURITY
-  let cfg : DbConfig := {
-    DbChecks.AnalyticsDb.config with
-    endpoint := .postgresUrl dbUrl false, devFallback? := none, envEndpoints? := none }
-  let srvInst := withRedirectedDb (.postgresUrl dbUrl false)
+  let cfg := withTwoRoleCfg DbChecks.AnalyticsDb.config migUrl appUrl
+  let srvInst := withRedirectedDb (.postgresUrl appUrl false) (some (.postgresUrl migUrl false))
   let asUser (u fn : String) (req := ByteArray.empty) := @DbChecks.AnalyticsApi.dispatchM IO _ srvInst (RequestCtx.forUser u) fn req
   c.expectOk "[pg-analytics] migrate AnalyticsDb" (← Native.migrateDatabase cfg) fun _ => do
     for (fn, aReq, bReq) in seedSteps do
@@ -1579,6 +1607,8 @@ private def runAnalyticsPgSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
       let rb ← asUser "bob" fn bReq
       c.check s!"[pg-analytics] {fn} alice+bob" (ra.isOk && rb.isOk)
     checkBackend "pg-analytics" (fun fn req => asUser "alice" fn req)
+    c.checkOkBy "[pg-analytics] direct SELECT secretCost on base orders as alice sees only Alice's 4 orders"
+      (← PgWire.execParameterizedWithSession appUrl "SELECT \"secretCost\" FROM \"orders\"" #[] "alice" "user:alice" false "{}" true) (·.rows.size) 4
 
 private def decodeAllFrameTags (ba : ByteArray) : Array UInt8 :=
   let rec go (off : Nat) (acc : Array UInt8) : Nat → Array UInt8
@@ -1723,10 +1753,11 @@ private def runPipelineRttSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
   -- 2. Live PostgreSQL 19 RTT counting via loopback TCP proxy
   let ddl :=
     "CREATE TABLE \"pipe_items\" (\"id\" TEXT PRIMARY KEY, \"owner\" TEXT NOT NULL, \"val\" BIGINT NOT NULL); " ++
+    "INSERT INTO \"pipe_items\" (\"id\", \"owner\", \"val\") VALUES ('empty_owner', '', 777); " ++
     "ALTER TABLE \"pipe_items\" ENABLE ROW LEVEL SECURITY; ALTER TABLE \"pipe_items\" FORCE ROW LEVEL SECURITY; " ++
-    "CREATE POLICY \"r\" ON \"pipe_items\" FOR SELECT USING (\"owner\" = current_setting('qed.user_id', true)); " ++
-    "CREATE POLICY \"i\" ON \"pipe_items\" FOR INSERT WITH CHECK (\"owner\" = current_setting('qed.user_id', true)); " ++
-    "CREATE POLICY \"u\" ON \"pipe_items\" FOR UPDATE USING (\"owner\" = current_setting('qed.user_id', true)) WITH CHECK (\"owner\" = current_setting('qed.user_id', true));"
+    "CREATE POLICY \"r\" ON \"pipe_items\" FOR SELECT USING (\"owner\" = NULLIF(current_setting('qed.user_id', true), '')); " ++
+    "CREATE POLICY \"i\" ON \"pipe_items\" FOR INSERT WITH CHECK (\"owner\" = NULLIF(current_setting('qed.user_id', true), '')); " ++
+    "CREATE POLICY \"u\" ON \"pipe_items\" FOR UPDATE USING (\"owner\" = NULLIF(current_setting('qed.user_id', true), '')) WITH CHECK (\"owner\" = NULLIF(current_setting('qed.user_id', true), ''));"
   c.expectOk "[pg-pipe] create RLS table" (← PgWire.execDdl dbUrl ddl) fun () => do
     c.expectOk "[pg-pipe] parse dbUrl" (PgWire.parsePgUrl dbUrl) fun pgCfg => do
       c.expectOk "[pg-pipe] start loopback proxy" (← Prim.tcpListen 0) fun (lid, proxyPort) => do
@@ -1819,16 +1850,31 @@ private def runPipelineRttSuite (c : TestChecker) (dbUrl : String) : IO Unit := 
           Prim.tcpCloseListener lid
           for h in (← handlesRef.get) do Prim.outboundRelease h 0
           discard <| IO.wait acceptTask
-    -- 3. PgWire URL parser edge cases, sslmode=require TLS rejection, and concurrent pool + RLS isolation checks
+    -- 3. PgWire URL/SCRAM/frame/TLS/NULL-userId/READ-ONLY/statement_timeout hardening + concurrent pool checks
+    let fakeSig := "0123456789abcdef0123456789abcdef".toUTF8
+    let bigFrame := PgWire.pushU32BE (ByteArray.empty.push 0x44) (PgWire.pgMaxFrameBytes + 1)
+    let sslOf (u : String) := (PgWire.parsePgUrl u).toOption.map (·.sslMode)
     c.checkAll [
-      ("[pg-url] IPv6 + percent-encoded creds + sslmode=require",
-        match PgWire.parsePgUrl "postgres://u%3A1:p%40ss@[::1]:5433/my%20db?sslmode=require" with
-        | .ok p => p.user == "u:1" && p.password == "p@ss" && p.host == "::1" && p.port == 5433 && p.database == "my db" && p.sslMode == .require
-        | .error _ => false),
-      ("[pg-url] postgresql:// defaults & sslmode=disable/verify-full + bad scheme rejected",
+      ("[pg-url] IPv6 + creds + sslmode + connect_timeout + loopback",
+        (match PgWire.parsePgUrl "postgres://u%3A1:p%40ss@[::1]:5433/my%20db?sslmode=require&connect_timeout=5" with | .ok p => p.user == "u:1" && p.password == "p@ss" && p.host == "::1" && p.port == 5433 && p.database == "my db" && p.sslMode == .require && p.connectTimeoutMs == 5000 | .error _ => false) &&
         (match PgWire.parsePgUrl "postgresql://localhost/app?sslmode=disable" with | .ok p => p.user == "postgres" && p.port == 5432 && p.sslMode == .disable | .error _ => false) &&
-        (match PgWire.parsePgUrl "postgres://h/d?sslmode=verify-full" with | .ok p => p.sslMode == .require | .error _ => false) &&
-        !(PgWire.parsePgUrl "mysql://h/d").isOk)]
+        sslOf "postgres://h/d?SSLMODE=VERIFY-FULL" == some .verifyFull && sslOf "postgres://h/d?sslmode=verify-ca" == some .verifyCa &&
+        sslOf "postgres://db.example.com/d" == some .require && sslOf "postgres://127.0.0.1/d" == some .prefer &&
+        !(PgWire.parsePgUrl "postgres://h/d?sslmode=bogus").isOk && !(PgWire.parsePgUrl "postgres://a%00b:p@h/d").isOk && !(PgWire.parsePgUrl "mysql://h/d").isOk && !PgWire.isLoopbackHost "127.evil.com"),
+      ("[pg-scram] iteration bounds (4096..100000), ServerSignature verify & frame length cap",
+        (PgWire.parseScramServerFirst "r=abc123,s=YWJjZA==,i=4096").isOk && !(PgWire.parseScramServerFirst "r=abc123,s=YWJjZA==,i=4095").isOk &&
+        !(PgWire.parseScramServerFirst "r=abc123,s=YWJjZA==,i=100001").isOk && !(PgWire.parseScramServerFirst "r=abc123,s=!!!,i=4096").isOk &&
+        !(PgWire.parseScramServerFirst "r=a,r=b,s=YWJjZA==,i=4096").isOk && (PgWire.verifyScramServerFinal s!"v={Qed.Base64.encode fakeSig}" fakeSig).isOk &&
+        !(PgWire.verifyScramServerFinal s!"v={Qed.Base64.encode "wrong".toUTF8}" fakeSig).isOk && !(PgWire.verifyScramServerFinal "e=invalid-proof" fakeSig).isOk &&
+        (match PgWire.decodeFrame bigFrame 0 with | .err msg => hasSubstr msg "too large" | _ => false))]
+    -- Live Postgres: warm pooled conn with alice, then anonymous/system MUST NOT match owner=''; READ ONLY rejects writes (25006); statement_timeout = 30s
+    c.checkOkBy "[pg-null] alice warms pooled dbUrl conn (3 rows)" (← PgWire.execParameterizedWithSession dbUrl "SELECT \"id\" FROM \"pipe_items\"" #[] "alice" "user:alice" false "{}" true) (·.rows.size) 3
+    c.checkOkBy "[pg-null] anonymous after alice sees 0 rows (never matches owner = '')" (← PgWire.execParameterizedWithSession dbUrl "SELECT \"id\" FROM \"pipe_items\"" #[] "" "anonymous" false "{}" true) (·.rows.size) 0
+    c.checkOkBy "[pg-null] system principal sees 0 rows (never matches owner = '')" (← PgWire.execParameterizedWithSession dbUrl "SELECT \"id\" FROM \"pipe_items\"" #[] "" "system:cron" false "{}" true) (·.rows.size) 0
+    c.checkErrContains "[pg-ro] execParameterized(isReadOnly=true) rejects INSERT (25006)" (← PgWire.execParameterized dbUrl "INSERT INTO \"pipe_items\" VALUES ('ro1', 'alice', 1)" #[] false true) "25006"
+    c.checkErrContains "[pg-ro] execParameterizedWithSession(isReadOnly=true) rejects INSERT (25006)" (← PgWire.execParameterizedWithSession dbUrl "INSERT INTO \"pipe_items\" VALUES ('ro2', 'alice', 1)" #[] "alice" "user:alice" false "{}" true) "25006"
+    c.checkOkBy "[pg-ro] statement_timeout=30s on read-only query" (← PgWire.execParameterized dbUrl "SHOW statement_timeout" #[] false true) (fun r => r.rows[0]?.bind (·[0]?) == some (.text "30s")) true
+    c.checkOkBy "[pg-ro] statement_timeout=30s on RLS session query" (← PgWire.execParameterizedWithSession dbUrl "SHOW statement_timeout" #[] "alice" "user:alice" false "{}" true) (fun r => r.rows[0]?.bind (·[0]?) == some (.text "30s")) true
     let reqTlsUrl := (dbUrl.replace "sslmode=disable" "sslmode=require") |> fun u => if hasSubstr u "sslmode=require" then u else u ++ (if hasSubstr u "?" then "&" else "?") ++ "sslmode=require"
     c.checkErrContains "[pg-pool] sslmode=require rejects non-TLS local Postgres ('N')"
       (← PgWire.execParameterized reqTlsUrl "SELECT 1" #[]) "rejected TLS"
@@ -1877,20 +1923,15 @@ private def runTwoRoleSecDefPgSuite (c : TestChecker) : IO Unit := do
   let ddl := DbChecks.TwoRoleCloudDb.rlsDdl
   c.checkAll [
     ("[two-role-ddl] emits SECURITY DEFINER + pinned search_path + REVOKE ALL FROM PUBLIC",
-      hasAll ddl ["SECURITY DEFINER", "SET search_path = pg_catalog, public", "REVOKE ALL ON FUNCTION", "FROM PUBLIC"]),
+      hasAll ddl ["SECURITY DEFINER", "SET search_path = pg_catalog, public, pg_temp", "REVOKE ALL ON FUNCTION", "FROM PUBLIC"]),
     ("[two-role-ddl] emits locked-down helpers qed_fn_isOperator, qed_fn_isSecretAdmin, qed_fn_canManageDoc",
       hasAll ddl ["\"qed_fn_isOperator\"()", "\"qed_fn_isSecretAdmin\"()", "\"qed_fn_canManageDoc\"(TEXT, BIGINT)"]),
     ("[two-role-ddl] emits ENABLE + NO FORCE ROW LEVEL SECURITY",
       hasAll ddl ["ENABLE ROW LEVEL SECURITY", "NO FORCE ROW LEVEL SECURITY"]),
-    ("[two-role-ddl] single-role CloudPolicyDb still enforces FORCE ROW LEVEL SECURITY",
-      hasSubstr DbChecks.CloudPolicyDb.rlsDdl "FORCE ROW LEVEL SECURITY" && !(hasSubstr DbChecks.CloudPolicyDb.rlsDdl "NO FORCE ROW LEVEL SECURITY"))]
-  let rand ← Prim.randomHex 4
-  c.expectOk "[two-role-pg] provision two-role local DB (qed_migrator + qed_app)"
-    (← PgWire.LocalPg.resolveLocalTwoRoleUrls s!"two_role_{rand}") fun (migUrl, appUrl) => do
-      let twoRoleCfg : DbConfig := {
-        DbChecks.TwoRoleCloudDb.config with
-        endpoint := .postgresUrl appUrl false, devFallback? := none, envEndpoints? := none,
-        migrationEndpoint? := some (.postgresUrl migUrl false), migrationEnvEndpoints? := none }
+    ("[two-role-ddl] single-role DefaultDenyLockedDb still enforces FORCE ROW LEVEL SECURITY",
+      hasSubstr DbChecks.DefaultDenyLockedDb.rlsDdl "FORCE ROW LEVEL SECURITY" && !(hasSubstr DbChecks.DefaultDenyLockedDb.rlsDdl "NO FORCE ROW LEVEL SECURITY"))]
+  withTestTwoRolePgDb c "[two-role-pg] provision two-role local DB (qed_migrator + qed_app)" "two_role" fun migUrl appUrl => do
+      let twoRoleCfg := withTwoRoleCfg DbChecks.TwoRoleCloudDb.config migUrl appUrl
       -- 1. Fail-closed: same role for migration_url and url MUST be rejected before applying DDL
       let sameRoleCfg : DbConfig := { twoRoleCfg with endpoint := .postgresUrl migUrl false }
       c.checkErrContains "[two-role-pg] migrateDatabase rejects identical migrator and runtime role"
@@ -1968,19 +2009,19 @@ public def run : IO Bool := do
   let c ← mkChecker "database"
   withDevApp c "QedTests.DbChecks" fun dir => do
     let authSecret := "db-test-hmac-secret-key"; let (aliceTok, bobTok) := (← signSessionToken authSecret "alice", ← signSessionToken authSecret "bob")
-    let dbEnv (url : String) := #[("QED_WORKERS", some "2"), ("QED_AUTH_SECRET", some authSecret), ("QED_TEST_DB_URL", some url)]
+    let dbEnv (url : String) := #[("QED_AUTH_SECRET", some authSecret), ("QED_TEST_DB_URL", some url)]
     withTempDir "qed-db-native" fun tmpDir =>
       runTasks [
         checkLeakGate c "QedTests.DbChecks" #["DbChecks.VaultDb.config", "DbChecks.VaultDb.secrets", "DbChecks.VaultDb.ensureSchema", "DbChecks.VaultDb.ddl", "DbChecks.VaultDb.rlsDdl", "DbChecks.VaultApi.dispatchM", "DbChecks.VaultApi.createNote_handler", "DbChecks.RichTypesApi.dispatchM", "DbChecks.RichTypesApi.searchVectorOwned_handler", "DbChecks.RichTypesApi.searchVectorPublic_handler", "DbChecks.RichTypesApi.searchFts_handler", "DbChecks.RichTypesApi.findByTagAndJson_handler", "DbChecks.RichTypesApi.filterRegexAndCoalesce_handler", "DbChecks.AnalyticsApi.dispatchM", "DbChecks.AnalyticsApi.employeesWithManager_handler", "DbChecks.AnalyticsApi.ordersWithRates_handler", "DbChecks.AnalyticsApi.orgsFullJoinTargets_handler", "DbChecks.AnalyticsApi.allNamesUnion_handler", "DbChecks.AnalyticsApi.paidOrBigOrders_handler", "DbChecks.AnalyticsApi.avgOrderPrice_handler", "DbChecks.AnalyticsApi.orgStatsMulti_handler", "DbChecks.AnalyticsApi.publicOrgTotals_handler", "DbChecks.AnalyticsApi.top2OrdersPerOrg_handler", "DbChecks.AnalyticsApi.publicTopOrderPerOrg_handler", "DbChecks.AnalyticsApi.folderSubtree_handler", "DbChecks.AnalyticsApi.orgsWithOrderStats_handler", "DbChecks.AnalyticsApi.orgsWithPaidTitles_handler"],
         runMovedDbChecks c,
         withTestPgDb c "[pg-vault] provision DB" "vault" fun vaultUrl =>
-          withNativeServer c "[pg-vault] native server healthy" dir (dbEnv vaultUrl) (dev := true) fun srv =>
+          withNativeServer c "[pg-vault] native server healthy" dir (dbEnv vaultUrl) (dev := true) (workers := 2) fun srv =>
             runVaultSuite c "pg-vault" srv vaultUrl aliceTok bobTok (testRestart := true),
         withTestPgDb c "[pg-shop] provision DB" "shop" fun shopUrl => runShopDirectSuite c "pg-shop" shopUrl,
         withTestPgDb c "[enc-db] provision DB" "enc_vault" fun encUrl => runEncryptedColumnSuite c encUrl,
         withTestPgDb c "[enc-rot] provision DB" "rot_vault" fun rotUrl => runKeyRotationAndMetaSuite c rotUrl,
         withTestPgDb c "[cross-rls] provision DB" "multi_tenant" fun mtUrl => runMultiTenantCrossTableSuite c mtUrl,
-        withTestPgDb c "[cloud-pol] provision DB" "cloud_policy" fun cpUrl => runCloudPolicySuite c cpUrl,
+        withTestTwoRolePgDb c "[cloud-pol] provision two-role DB" "cloud_policy" fun m a => runCloudPolicySuite c m a,
         withTestPgDb c "[principal] provision DB" "principal" fun prUrl => runPrincipalSuite c prUrl,
         withTestPgDb c "[migrate] provision DB" "migrate" fun migUrl => runMigrationSuite c migUrl,
         runProdMigrationPgSuite c tmpDir,
@@ -1988,8 +2029,8 @@ public def run : IO Bool := do
         withTestPgDb c "[pg-claims] provision DB" "claims" fun clUrl => runClaimsPgSuite c clUrl,
         withTestPgDb c "[pg-sqlext] provision DB" "sqlext" fun seUrl => runSqlExtPgSuite c seUrl,
         withTestPgDb c "[pg-comp] provision DB" "compidx" fun ciUrl => runCompositeIdxPgSuite c ciUrl,
-        withTestPgDb c "[pg-rich] provision DB" "richtypes" fun rtUrl => runRichTypesPgSuite c rtUrl,
-        withTestPgDb c "[pg-analytics] provision DB" "analytics" fun anUrl => runAnalyticsPgSuite c anUrl,
+        withTestTwoRolePgDb c "[pg-rich] provision two-role DB" "richtypes" fun m a => runRichTypesPgSuite c m a,
+        withTestTwoRolePgDb c "[pg-analytics] provision two-role DB" "analytics" fun m a => runAnalyticsPgSuite c m a,
         withTestPgDb c "[pg-pipe] provision DB" "pipeline_rtt" fun pipeUrl => runPipelineRttSuite c pipeUrl,
         runTwoRoleSecDefPgSuite c,
         runRlsGateNegativeSuite c tmpDir,

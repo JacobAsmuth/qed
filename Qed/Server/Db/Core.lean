@@ -599,8 +599,8 @@ def SqlExpr.compileQual (pfx : String) (e : SqlExpr) (params : Array SqlVal) : S
       wrap1 ("ts_rank(to_tsvector('" ++ lang.raw ++ "', " ++ renderFtsDoc pfx cs ++ "), websearch_to_tsquery('" ++ lang.raw ++ "', ") "))" (q.compileQual pfx params)
   | .existsSubquery st al pred =>
       wrap1 ("EXISTS (SELECT 1 FROM " ++ st.quoteIdent ++ " AS " ++ al.quoteIdent ++ " WHERE ") ")" (pred.compileQual "" params)
-  | .rlsFnCall0 fn _ => (fn.quoteIdent ++ "()", params)
-  | .rlsFnCall fn args _ => wrap1 (fn.quoteIdent ++ "(") ")" (args.compileQual pfx params)
+  | .rlsFnCall0 fn _ => ("\"public\"." ++ fn.quoteIdent ++ "()", params)
+  | .rlsFnCall fn args _ => wrap1 ("\"public\"." ++ fn.quoteIdent ++ "(") ")" (args.compileQual pfx params)
   | .rlsArgPair l r => wrap2 "" ", " "" (l.compileQual pfx) (r.compileQual pfx) params
   | .groupAgg op c? => (op.render c?, params) | .aggExpr k c? => (k.renderBase c?, params)
   | .aggFiltered k c? f => wrap1 (k.renderBase c? ++ " FILTER (WHERE ") ")" (f.compileQual pfx params)
@@ -666,8 +666,8 @@ private theorem SqlExpr.compileQual_no_semicolon_aux (e : SqlExpr) :
       | cons v vs' => exact wrap2_no_semi NoSemi.lit (ihl pfx hpfx p) NoSemi.lit (compileJoinWith_no_semicolon ", " NoSemi.lit compileInParamItem (fun _ _ q => placeholder_no_semicolon (q.size + 1)) 0 (v :: vs') _) NoSemi.lit
   | existsSubquery st al _ ih =>
       intro _ _ p; exact wrap1_no_semi (NoSemi.lApp st.quoteIdent_no_semicolon |>.appL |>.app al.quoteIdent_no_semicolon |>.appL) (ih "" NoSemi.empty p) NoSemi.lit
-  | rlsFnCall0 fn _ _ => intro _ _ _; exact NoSemi.appL fn.quoteIdent_no_semicolon
-  | rlsFnCall fn _ _ iha _ => intro pfx hpfx p; exact wrap1_no_semi (NoSemi.appL fn.quoteIdent_no_semicolon) (iha pfx hpfx p) NoSemi.lit
+  | rlsFnCall0 fn _ _ => intro _ _ _; exact (NoSemi.lApp fn.quoteIdent_no_semicolon).appL
+  | rlsFnCall fn _ _ iha _ => intro pfx hpfx p; exact wrap1_no_semi ((NoSemi.lApp fn.quoteIdent_no_semicolon).appL) (iha pfx hpfx p) NoSemi.lit
   | rlsArgPair _ _ ihl ihr => intro pfx hpfx p; exact wrap2_no_semi NoSemi.empty (ihl pfx hpfx p) NoSemi.lit (ihr pfx hpfx _) NoSemi.empty
 
 theorem SqlExpr.compileQual_no_semicolon (pfx : String) (hpfx : ∀ c ∈ pfx.toList, c ≠ ';') (e : SqlExpr) :
@@ -1369,9 +1369,15 @@ deriving Inhabited, DecidableEq
 def IndexSchema.ofCols (cols : List SqlIdent) (isUnique : Bool := false) (method : IndexMethod := .btree) (whereSql? : Option String := none) : IndexSchema :=
   { exprs := cols.map (·.quoteIdent), isUnique, method, whereSql?, pureCols := cols }
 
+inductive RlsNarrowKind where | readMeta | colRead (byCols : List (SqlIdent × SqlColType) := []) | count deriving Inhabited, DecidableEq
+structure RlsNarrowSchema where
+  (kind : RlsNarrowKind) (sqlName : SqlIdent) (cols : List (SqlIdent × SqlColType) := []) (whereSql : String)
+deriving Inhabited, DecidableEq
+
 structure TableSchema where
   (name : SqlIdent) (columns : List ColumnSchema) (primaryKey : List SqlIdent := []) (indexes : List IndexSchema := [])
   (checks : List String := []) (rlsRead? rlsInsert? rlsUpdate? rlsDelete? rlsUpdateTrigger? : Option String := none)
+  (rlsNarrows : List RlsNarrowSchema := [])
 deriving Inhabited
 
 def optClause (opt : Option α) (f : α → String) : String := opt.map f |>.getD ""
@@ -1416,7 +1422,7 @@ def TableSchema.renderDdlStatements (t : TableSchema) : List String := t.renderC
 def TableSchema.renderPostgresChecks (t : TableSchema) : List String :=
   t.checks.zipIdx.map fun (chk, i) =>
     let cn := t.chkName i
-    let body := s!"BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = '{escapeSqlLit cn}' AND conrelid = '{escapeSqlLit t.name.quoteIdent}'::regclass) THEN ALTER TABLE {t.name.quoteIdent} ADD CONSTRAINT {quotePgIdent cn} CHECK ({chk}) NOT VALID; END IF; END"
+    let body := s!"BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conname = '{escapeSqlLit cn}' AND conrelid = '{escapeSqlLit t.name.quoteIdent}'::regclass) THEN ALTER TABLE {t.name.quoteIdent} ADD CONSTRAINT {quotePgIdent cn} CHECK ({chk}) NOT VALID; END IF; END"
     let tag := mkDollarTag "qed_chk" body; s!"DO {tag} {body} {tag}"
 /-- Locked-down PostgreSQL `SECURITY DEFINER` helper compiled from a cross-table `database fn` in two-role mode. -/
 structure RlsFnSchema where
@@ -1426,10 +1432,10 @@ deriving Inhabited, DecidableEq
 def RlsFnSchema.paramSig (f : RlsFnSchema) : String := Qed.Str.intercalate ", " (f.paramTypes.map SqlColType.render)
 
 def RlsFnSchema.renderCreateSql (f : RlsFnSchema) (grantToRole? : Option String := none) : List String :=
-  let fnId := quotePgIdent f.sqlName; let sig := f.paramSig
+  let fnId := "\"public\"." ++ quotePgIdent f.sqlName; let sig := f.paramSig
   let body := s!"SELECT COALESCE(({f.bodySql}), FALSE)"
   let tag := mkDollarTag "qed_fn" body
-  let createStmt := s!"CREATE OR REPLACE FUNCTION {fnId}({sig}) RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS {tag} {body} {tag}"
+  let createStmt := s!"CREATE OR REPLACE FUNCTION {fnId}({sig}) RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS {tag} {body} {tag}"
   let revokeStmt := s!"REVOKE ALL ON FUNCTION {fnId}({sig}) FROM PUBLIC"
   let grantStmts := match grantToRole? with
     | some role => if isSafeSqlIdent role then [s!"GRANT EXECUTE ON FUNCTION {fnId}({sig}) TO {quotePgIdent role}"] else []
@@ -1437,18 +1443,47 @@ def RlsFnSchema.renderCreateSql (f : RlsFnSchema) (grantToRole? : Option String 
   createStmt :: revokeStmt :: grantStmts
 
 def RlsFnSchema.renderDropSql (f : RlsFnSchema) : String :=
-  s!"DROP FUNCTION IF EXISTS {quotePgIdent f.sqlName}({f.paramSig})"
+  s!"DROP FUNCTION IF EXISTS \"public\".{quotePgIdent f.sqlName}({f.paramSig})"
 
 theorem rlsFnSchema_renderCreateSql_locked_down (f : RlsFnSchema) (grantToRole? : Option String) :
-    let body := s!"SELECT COALESCE(({f.bodySql}), FALSE)"
-    let tag := mkDollarTag "qed_fn" body
+    let body := s!"SELECT COALESCE(({f.bodySql}), FALSE)"; let tag := mkDollarTag "qed_fn" body
     ∃ rest, f.renderCreateSql grantToRole? =
-      s!"CREATE OR REPLACE FUNCTION {quotePgIdent f.sqlName}({f.paramSig}) RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS {tag} {body} {tag}" ::
-      s!"REVOKE ALL ON FUNCTION {quotePgIdent f.sqlName}({f.paramSig}) FROM PUBLIC" :: rest :=
-  ⟨_, rfl⟩
+      s!"CREATE OR REPLACE FUNCTION \"public\".{quotePgIdent f.sqlName}({f.paramSig}) RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS {tag} {body} {tag}" ::
+      s!"REVOKE ALL ON FUNCTION \"public\".{quotePgIdent f.sqlName}({f.paramSig}) FROM PUBLIC" :: rest := ⟨_, rfl⟩
 
-def TableSchema.hasAnyRls (t : TableSchema) : Bool := t.rlsRead?.isSome || t.rlsInsert?.isSome || t.rlsUpdate?.isSome || t.rlsDelete?.isSome || t.rlsUpdateTrigger?.isSome
-def TableSchema.renderPostgresRlsSync (t : TableSchema) (extraDropPolicies : List String := []) (forceRls : Bool := true) : List String :=
+def RlsNarrowSchema.isView : RlsNarrowSchema → Bool | ⟨.readMeta, _, _, _⟩ | ⟨.colRead [], _, _, _⟩ => true | _ => false
+def RlsNarrowSchema.paramSig : RlsNarrowSchema → String
+  | ⟨.colRead bs, _, _, _⟩ => Qed.Str.intercalate ", " (bs.map fun (_, t) => t.render)
+  | ⟨.count, _, _, _⟩ => "JSONB" | ⟨.readMeta, _, _, _⟩ => ""
+def RlsNarrowSchema.renderDropSql (n : RlsNarrowSchema) : String :=
+  let nm := "\"public\"." ++ n.sqlName.quoteIdent
+  if n.isView then s!"DROP VIEW IF EXISTS {nm}" else s!"DROP FUNCTION IF EXISTS {nm}({n.paramSig})"
+def RlsNarrowSchema.renderCreateSql (tbl : SqlIdent) (n : RlsNarrowSchema) (grantToRole? : Option String := none) : List String :=
+  let nm := "\"public\"." ++ n.sqlName.quoteIdent; let qtbl := "\"public\"." ++ tbl.quoteIdent
+  let grant (obj priv : String) := match grantToRole? with | some r => if isSafeSqlIdent r then [s!"GRANT {priv} ON {obj} TO {quotePgIdent r}"] else [] | none => []
+  match n.kind with
+  | .readMeta | .colRead [] =>
+      let colsSql := SqlIdent.joinQuotedPrefixed (qtbl ++ ".") (n.cols.map Prod.fst)
+      s!"DROP VIEW IF EXISTS {nm}" :: s!"CREATE VIEW {nm} WITH (security_barrier = true) AS SELECT {colsSql} FROM {qtbl} WHERE ({n.whereSql})" ::
+      s!"REVOKE ALL ON TABLE {nm} FROM PUBLIC" :: grant s!"TABLE {nm}" "SELECT"
+  | .colRead (b :: bs) =>
+      let sig := n.paramSig; let retCols := Qed.Str.intercalate ", " (n.cols.map fun (c, t) => c.quoteIdent ++ " " ++ t.render)
+      let selCols := SqlIdent.joinQuotedPrefixed (qtbl ++ ".") (n.cols.map Prod.fst)
+      let byConds := Qed.Str.intercalate " AND " ((b :: bs).zipIdx.map fun ((c, _), i) => s!"{qtbl}.{c.quoteIdent} = ${i + 1}")
+      let body := s!"SELECT {selCols} FROM {qtbl} WHERE ({n.whereSql}) AND {byConds} LIMIT 1"; let tag := mkDollarTag "qed_by" body
+      s!"DROP FUNCTION IF EXISTS {nm}({sig})" :: s!"CREATE FUNCTION {nm}({sig}) RETURNS TABLE ({retCols}) LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS {tag} {body} {tag}" ::
+      s!"REVOKE ALL ON FUNCTION {nm}({sig}) FROM PUBLIC" :: grant s!"FUNCTION {nm}({sig})" "EXECUTE"
+  | .count =>
+      let flts := n.cols.filterMap fun (c, t) => match t with
+        | .text | .int | .bool | .float | .timestamptz | .uuid => some s!" AND (NOT ($1 ? '{escapeSqlLit c.raw}') OR {qtbl}.{c.quoteIdent} = ($1 ->> '{escapeSqlLit c.raw}')::{t.render})"
+        | .jsonb => some s!" AND (NOT ($1 ? '{escapeSqlLit c.raw}') OR {qtbl}.{c.quoteIdent} = ($1 -> '{escapeSqlLit c.raw}'))"
+        | _ => none
+      let emptyObj := "'{}'::jsonb"; let body := s!"SELECT COUNT(*)::bigint FROM {qtbl} WHERE ({n.whereSql})" ++ Qed.Str.intercalate "" flts; let tag := mkDollarTag "qed_cnt" body
+      s!"DROP FUNCTION IF EXISTS {nm}(JSONB)" :: s!"CREATE FUNCTION {nm}(JSONB DEFAULT {emptyObj}) RETURNS BIGINT LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS {tag} {body} {tag}" ::
+      s!"REVOKE ALL ON FUNCTION {nm}(JSONB) FROM PUBLIC" :: grant s!"FUNCTION {nm}(JSONB)" "EXECUTE"
+
+def TableSchema.hasAnyRls (t : TableSchema) : Bool := t.rlsRead?.isSome || t.rlsInsert?.isSome || t.rlsUpdate?.isSome || t.rlsDelete?.isSome || t.rlsUpdateTrigger?.isSome || !t.rlsNarrows.isEmpty
+def TableSchema.renderPostgresRlsSync (t : TableSchema) (extraDropPolicies : List String := []) (forceRls : Bool := true) (grantToRole? : Option String := none) : List String :=
   let tbl := t.name.quoteIdent; let dropPol (pn : String) : String := s!"DROP POLICY IF EXISTS {quotePgIdent pn} ON {tbl}"
   let pols := extraDropPolicies.map dropPol ++
     [("read", "SELECT", "USING", t.rlsRead?), ("insert", "INSERT", "WITH CHECK", t.rlsInsert?),
@@ -1456,24 +1491,25 @@ def TableSchema.renderPostgresRlsSync (t : TableSchema) (extraDropPolicies : Lis
       let pn := t.rlsPolicyName tag
       match e? with | none => [dropPol pn] | some e => [dropPol pn, s!"CREATE POLICY {quotePgIdent pn} ON {tbl} FOR {op} " ++
           if cl == "USING_CHECK" then s!"USING ({e}) WITH CHECK ({e})" else s!"{cl} ({e})"]
-  let fn := quotePgIdent t.rlsUpdFnName; let trg := quotePgIdent t.rlsUpdTrgName
+  let fn := "\"public\"." ++ quotePgIdent t.rlsUpdFnName; let trg := quotePgIdent t.rlsUpdTrgName
   let trgStmts := match t.rlsUpdateTrigger? with
     | some pred =>
         let fnBody := s!"BEGIN IF ({pred}) IS NOT TRUE THEN RAISE EXCEPTION 'row-level update policy violation on table \"{escapeSqlLit t.name.raw}\"' USING ERRCODE = '42501'; END IF; RETURN NEW; END;"
         let tag := mkDollarTag "qed_rls_upd" fnBody
-        [s!"CREATE OR REPLACE FUNCTION {fn}() RETURNS TRIGGER LANGUAGE plpgsql AS {tag} {fnBody} {tag}", s!"DROP TRIGGER IF EXISTS {trg} ON {tbl}", s!"CREATE TRIGGER {trg} BEFORE UPDATE ON {tbl} FOR EACH ROW EXECUTE FUNCTION {fn}()"]
-    | none => [s!"DROP TRIGGER IF EXISTS {trg} ON {tbl}", s!"DROP FUNCTION IF EXISTS {fn}()"]
+        [s!"CREATE OR REPLACE FUNCTION {fn}() RETURNS TRIGGER LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS {tag} {fnBody} {tag}", s!"DROP TRIGGER IF EXISTS {trg} ON \"public\".{tbl}", s!"CREATE TRIGGER {trg} BEFORE UPDATE ON \"public\".{tbl} FOR EACH ROW EXECUTE FUNCTION {fn}()"]
+    | none => [s!"DROP TRIGGER IF EXISTS {trg} ON \"public\".{tbl}", s!"DROP FUNCTION IF EXISTS {fn}()"]
+  let narrowStmts := t.rlsNarrows.flatMap (·.renderCreateSql t.name grantToRole?)
   if t.hasAnyRls then
     let forceStmt := if forceRls then s!"ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY" else s!"ALTER TABLE {tbl} NO FORCE ROW LEVEL SECURITY"
-    (s!"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY") :: forceStmt :: (pols ++ trgStmts)
-  else pols ++ trgStmts ++ [s!"ALTER TABLE {tbl} NO FORCE ROW LEVEL SECURITY", s!"ALTER TABLE {tbl} DISABLE ROW LEVEL SECURITY"]
-def TableSchema.renderPostgresRls (t : TableSchema) (forceRls : Bool := true) : List String := if t.hasAnyRls then t.renderPostgresRlsSync [] forceRls else []
+    (s!"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY") :: forceStmt :: (pols ++ trgStmts ++ narrowStmts)
+  else pols ++ trgStmts ++ narrowStmts ++ [s!"ALTER TABLE {tbl} NO FORCE ROW LEVEL SECURITY", s!"ALTER TABLE {tbl} DISABLE ROW LEVEL SECURITY"]
+def TableSchema.renderPostgresRls (t : TableSchema) (forceRls : Bool := true) (grantToRole? : Option String := none) : List String := if t.hasAnyRls then t.renderPostgresRlsSync [] forceRls grantToRole? else []
 def renderDatabaseExtensionsDdl (exts : List String) : String := joinSqlStmts (exts.filterMap fun e => if isSafeExtName e then some ("CREATE EXTENSION IF NOT EXISTS " ++ quotePgIdent e) else none)
 def renderDatabaseDdl (tables : List TableSchema) : String := joinSqlStmts (tables.flatMap (·.renderDdlStatements))
 def renderDatabaseCheckDdl (tables : List TableSchema) : String := joinSqlStmts (tables.flatMap (·.renderPostgresChecks))
 def renderDatabaseRlsDdl (tables : List TableSchema) (rlsFns : List RlsFnSchema := []) (forceRls : Bool := true) (grantToRole? : Option String := none) : String :=
   let fnStmts := rlsFns.flatMap (·.renderCreateSql grantToRole?)
-  let tblStmts := tables.flatMap (·.renderPostgresRls forceRls)
+  let tblStmts := tables.flatMap (·.renderPostgresRls forceRls grantToRole?)
   let grantTbls := match grantToRole? with
     | some role => if isSafeSqlIdent role then tables.map fun t => s!"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {t.name.quoteIdent} TO {quotePgIdent role}" else []
     | none => []

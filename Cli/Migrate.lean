@@ -12,7 +12,7 @@ namespace Qed.Cli
 def defaultBaselinePath : FilePath := "qed_schema.json"
 
 structure MigrateCliOpts where
-  (dryRun checkOnly snapshot offline allowDestructive force reset skipBuild showHelp envExplicit : Bool := false)
+  (dryRun checkOnly snapshot offline allowDestructive force reset skipBuild noVerifyCache showHelp envExplicit : Bool := false)
   mode          : MigrationMode := .online
   envStr        : String := "prod"
   lockTimeoutMs : Nat := 5000
@@ -42,6 +42,7 @@ def parseMigrateOpts (args : List String) : Except String MigrateCliOpts :=
       .bool ["--force"] ({ · with force := true }),
       .bool ["--reset"] ({ · with reset := true }),
       .bool ["--skip-build"] ({ · with skipBuild := true }),
+      .bool ["--no-verify-cache"] ({ · with noVerifyCache := true }),
       .bool ["--help", "-h"] ({ · with showHelp := true }),
       .valOk ["--env"] (fun o v => { o with envStr := v.toLower, envExplicit := true }),
       .valOk ["--url"] (fun o v => { o with url? := some v }),
@@ -141,16 +142,18 @@ private def migrateUsage : String :=
   "  --retries <n>             Lock-timeout/deadlock retry attempts (default: 3)\n" ++
   "  --force                   Force --from/--to copy even if target matches schema hash\n" ++
   "  --reset                   Wipe & recreate local dev tables (--dev / --env dev + localhost only)\n" ++
-  "  --skip-build              Reuse existing .olean without rebuilding the module\n"
+  "  --skip-build              Reuse existing .olean without rebuilding the module\n" ++
+  "  --no-verify-cache         Ignore verifier and toolchain summary caches\n"
 
 def emitDbSchemaBaseline (q : QedjsEnv) (mod : String) (deployName? dbName? : Option String := none)
-    (skipVerify : Bool := false) : ExceptT String IO SchemaBaseline := do
+    (skipVerify : Bool := false) (noVerifyCache : Bool := false) : ExceptT String IO SchemaBaseline := do
   let planDir : FilePath := ".qed" / "plans"
   IO.FS.createDirAll planDir
   let planDirReal ← IO.FS.realPath planDir
   let outPath : FilePath := planDir / s!"db_schema_{← Qed.Server.Prim.randomHex 16}.json"
   let skipQed ← liftIO ((!·) <$> isInRepo)
-  let args := #["--emit-db-schema", outPath.toString, mod] ++
+  let args := (if noVerifyCache then #["--no-verify-cache"] else #[]) ++
+    #["--emit-db-schema", outPath.toString, mod] ++
     (if skipVerify then #["--skip-verify"] else if skipQed then #["--skip-qed"] else #[]) ++
     (deployName?.elim #[] fun d => #["--deploy", d]) ++
     (dbName?.elim #[] fun d => #["--db", d])
@@ -189,21 +192,18 @@ private def mergeWriteBaselineFile (path : FilePath) (rootMod : String) (updated
 
 /-- Compare compiled schemas against `qed_schema.json` (if present).
     Returns `true` if no baseline exists or all changes are safe/compatible;
-    returns `false` on breaking/destructive drift when `strict = true` (unless `QED_ALLOW_SCHEMA_DRIFT=1`). -/
+    returns `false` on breaking/destructive drift when `strict = true`. -/
 @[noinline] def checkBaselineCompat (q : QedjsEnv) (mod : String) (baselinePath : FilePath := defaultBaselinePath)
-    (strict : Bool := true) (renames : List RenameSpec := []) (skipVerify : Bool := true) : IO Bool := do
+    (strict : Bool := true) (renames : List RenameSpec := []) (skipVerify : Bool := true) (noVerifyCache : Bool := false) : IO Bool := do
   if !(← baselinePath.pathExists) then return true
-  let allowDrift := match (← IO.getEnv "QED_ALLOW_SCHEMA_DRIFT").map (fun s => s.cliTrim.toLower) with
-    | some "1" | some "true" => true
-    | _ => false
   match ← (do
     let base ← loadSchemaBaselineFile baselinePath
     let effMod := if !base.rootModule.isEmpty then base.rootModule else mod
-    let cur ← emitDbSchemaBaseline q effMod (skipVerify := skipVerify)
+    let cur ← emitDbSchemaBaseline q effMod (skipVerify := skipVerify) (noVerifyCache := noVerifyCache)
     return (base, effMod, cur)).run with
   | .error e =>
       IO.eprintln (red s!"✗ schema baseline check failed: {e}")
-      return !strict || allowDrift
+      return !strict
   | .ok (base, effMod, cur) =>
       let checkOne (curDb : DbSchemaSnap) : IO Bool := do
         match base.databases.find? (·.name == curDb.name) with
@@ -216,22 +216,19 @@ private def mergeWriteBaselineFile (path : FilePath) (rootMod : String) (updated
             if !plan.hasBreaking && !plan.hasDestructive then
               IO.println s!"  schema `{curDb.name}`: {plan.ops.length} additive change(s) vs `{baselinePath}` (run `qed migrate` before prod deploy)"
               return true
-            let prefixLbl := if strict && !allowDrift then red "✗ breaking/destructive" else yellow "! warning: breaking/destructive"
+            let prefixLbl := if strict then red "✗ breaking/destructive" else yellow "! warning: breaking/destructive"
             IO.eprintln s!"{prefixLbl} schema change vs `{baselinePath}` in `{curDb.name}`:"
             IO.eprintln (plan.formatReport .online)
             IO.eprintln "  Hint: Run `qed migrate --dry-run` to inspect hazards, `qed migrate --emit-sql plan.sql` to customize rollout order, or `qed migrate --from <old> --to <new>` to migrate into a new DB."
-            if strict && allowDrift then
-              IO.eprintln (yellow "  ! continuing prod build because QED_ALLOW_SCHEMA_DRIFT=1 is set")
-              return true
             return !strict
       let okCur ← cur.databases.foldlM (init := true) fun ok db => do
         let dOk ← checkOne db
         return ok && dOk
       let okDropped ← base.databases.foldlM (init := okCur) fun ok bdb => do
         if cur.databases.any (·.name == bdb.name) then return ok
-        let prefixLbl := if strict && !allowDrift then red "✗" else yellow "!"
+        let prefixLbl := if strict then red "✗" else yellow "!"
         IO.eprintln s!"{prefixLbl} database `{bdb.name}` present in `{baselinePath}` was removed from `{effMod}`"
-        return ok && (!strict || allowDrift)
+        return ok && !strict
       return okDropped
 
 private def resolveTargetUrl (opts : MigrateCliOpts) (snap : DbSchemaSnap) : ExceptT String IO (String × String × Bool) := do
@@ -291,7 +288,7 @@ private def checkRenamesMatchAnyDb (dbs : List DbSchemaSnap) (renames : List Ren
     liftIO (step s!"building `{mod}`")
     if (← liftIO (shLakeBuild #["build", mod])) != 0 then throw s!"failed to build `{mod}`"
   let some q ← liftIO (resolveQedjsEnv (needBuild := !opts.skipBuild)) | throw "could not locate `qedjs` binary"
-  let baseline ← emitDbSchemaBaseline q mod opts.deployName? opts.dbName?
+  let baseline ← emitDbSchemaBaseline q mod opts.deployName? opts.dbName? (noVerifyCache := opts.noVerifyCache)
   if baseline.databases.isEmpty then
     liftIO (IO.println s!"no `database` blocks found in `{mod}`; nothing to migrate")
     return 0

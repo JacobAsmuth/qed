@@ -649,13 +649,13 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
     domainErrTags := domainTagIdents.map (·.getId.toString), rawRpcConst := c.fullSrvName ++ Name.mkSimple s!"_rpc_{fnStr}",
     outcomeConst := c.fullSrvName ++ fnIdent.getId.appendAfter "_Outcome", paramTypeConsts }, (reqTupleTy, wireRespTy, errTypeId?, directExecRef), arm)
 
-@[noinline] private def elabServerHttpRouteClause (routeIdx : Nat) (existingRoutes : Array (String × String × Bool)) (hc : Syntax) (beforeInfo? : Option (Term × Bool × Bool) := none) :
-    SrvElabM (Option ((String × String × Bool) × TSyntax ``Lean.Parser.Term.matchAltExpr × Bool × Bool × Bool)) := do
+@[noinline] private def elabServerHttpRouteClause (routeIdx : Nat) (existingRoutes : Array Qed.Server.RouteMeta) (hc : Syntax) (beforeInfo? : Option (Term × Bool × Bool) := none) :
+    SrvElabM (Option (Qed.Server.RouteMeta × TSyntax ``Lean.Parser.Term.matchAltExpr × Bool × Bool × Bool)) := do
   let c ← read; let isStream := hc.getKind == ``srvStreamClause
   let methodStr := if isStream then "GET" else (hc.getArg 0).getId.toString.toUpper; let pathStx := hc.getArg 1; let pathStr := (⟨pathStx⟩ : TSyntax `str).getString
   if !pathStr.startsWith "/" then srvErrAt pathStx s!"custom HTTP route path `{pathStr}` must start with `/`"
   if pathStr.startsWith "/_qed/" then srvErrAt pathStx s!"custom HTTP route path `{pathStr}` cannot use reserved `/_qed/` prefix"
-  if existingRoutes.any fun (m, p, _) => m == methodStr && p == pathStr then srvErrAt pathStx s!"duplicate custom HTTP route `{methodStr} {pathStr}` in `server {c.srvName}`"
+  if existingRoutes.any fun r => r.method == methodStr && r.path == pathStr then srvErrAt pathStx s!"duplicate custom HTTP route `{methodStr} {pathStr}` in `server {c.srvName}`"
   let (routeLeaf, routeLabel) := (Name.mkSimple s!"_http_{routeIdx}", if isStream then s!"stream {pathStr}" else s!"{methodStr} {pathStr}")
   let routeIdent := mkIdentFrom pathStx routeLeaf
   let contracts ← liftM <| collectSrvContracts s!"HTTP route `{routeLabel}`" #[] (hc.getArg 3).getArgs {}
@@ -671,7 +671,9 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
     let mapFn ← if isStream then `(fun _ => Option.some (Qed.Server.HttpResponse.sse [])) else pure (mkCIdent ``Option.some)
     let guarded := (← wrapWithEnvDeclsPure httpEnvs (← wrapAuthAndReqsPure reqs (← mapHandlerRunPure c hRes mapFn))).1
     `(Lean.Parser.Term.matchAltExpr| | $(Syntax.mkStrLit methodStr), $(Syntax.mkStrLit pathStr) => $(← wrapWithBeforePure (beforeInfo?.map Prod.fst) guarded))
-  return some ((methodStr, pathStr, reqs.requiresAuth), arm, hRes.hasAsyncIo || beforeInfo?.any (·.2.1), hRes.hasCookieOp || beforeInfo?.any (·.2.2), isStream || hRes.hasSseOp)
+  let acceptsCookie := reqs.principalGuard?.isNone
+  let routeMeta : Qed.Server.RouteMeta := { method := methodStr, path := pathStr, requiresAuth := reqs.requiresAuth, acceptsCookieSession := acceptsCookie, csrfProtected := acceptsCookie && Qed.Server.isMutatingHttpMethod methodStr }
+  return some (routeMeta, arm, hRes.hasAsyncIo || beforeInfo?.any (·.2.1), hRes.hasCookieOp || beforeInfo?.any (·.2.2), isStream || hRes.hasSseOp)
 
 @[noinline] private def elabServerAuthHook (hookLabel : String) (hookLeaf : Name) (authInfo : AuthInfo) (hc : Syntax) : SrvElabM (Option Term) := do
   let c ← read; let paramIdent : Ident := ⟨hc.getArg 2⟩; let paramStr ← checkSrvParamName s!"`{hookLabel}`" paramIdent
@@ -962,16 +964,16 @@ private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
       let some (wsDispatchArms, wsProjectArms, wsHasBlocking) ← foldOptSrv chanHeaders (#[], #[], false) (fun (da, pa, blk) hdr => do
         let some (cArms, pArm?, cBlk) ← elabServerChannelBody hdr beforeInfo? | return none
         return some (da ++ cArms, pArm?.elim pa pa.push, blk || cBlk)) | return
-      let some (httpRoutes, httpDispatchArms, blockingHttpRoutes, cookieHttpRoutes, sseHttpRoutes) ← foldOptSrv b.httpClauses.zipIdx (#[], #[], #[], #[], #[]) (fun (rts, arms, bhs, cks, sses) (hc, idx) => do
+      let some (httpRoutes, httpDispatchArms, blockingHttpRoutes, cookieHttpRoutes, sseHttpRoutes, nonCookieHttpRoutes) ← foldOptSrv b.httpClauses.zipIdx (#[], #[], #[], #[], #[], #[]) (fun (rts, arms, bhs, cks, sses, ncs) (hc, idx) => do
         let some (rt, arm, isBlk, hasCk, hasSse) ← elabServerHttpRouteClause idx rts hc beforeInfo? | return none
-        let pair := (rt.1, rt.2.1)
-        return some (rts.push rt, arms.push arm, if isBlk then bhs.push pair else bhs, if hasCk then cks.push pair else cks, if hasSse then sses.push pair else sses)) | return
+        let pair := (rt.method, rt.path)
+        return some (rts.push rt, arms.push arm, if isBlk then bhs.push pair else bhs, if hasCk then cks.push pair else cks, if hasSse then sses.push pair else sses, if !rt.acceptsCookieSession then ncs.push pair else ncs)) | return
       let some (jobNames, jobMap) ← elabServerJobs methodInfos b.jobClauses | return
       let elabHook? (lbl : String) (leaf : Name) (c? : Option Syntax) := match b.authDecl?, c? with | some (_, ai), some hc => Option.map some <$> elabServerAuthHook lbl leaf ai hc | _, _ => pure (some none)
       let some onCreateRun? ← elabHook? "onCreateAccount" `_onCreateAccount b.onCreateAccountClause? | return
       let some onSignInRun? ← elabHook? "onSignIn" `_onSignIn b.onSignInClause? | return
       withSrvNoInfo do
-        elabServerDispatchCmds methodInfos dispatchArms (chanHeaders.map (·.chStr)) wsDispatchArms wsProjectArms httpDispatchArms httpRoutes blockingHttpRoutes cookieHttpRoutes sseHttpRoutes wsHasBlocking jobNames onCreateRun? onSignInRun?
+        elabServerDispatchCmds methodInfos dispatchArms (chanHeaders.map (·.chStr)) wsDispatchArms wsProjectArms httpDispatchArms httpRoutes blockingHttpRoutes cookieHttpRoutes sseHttpRoutes nonCookieHttpRoutes wsHasBlocking jobNames onCreateRun? onSignInRun?
         elabMetaInvs b.metaInvs #[("secrets", `secrets), ("rpcs", `rpcs), ("routes", `routes)]
       elabSrvExamples false b.exampleClauses #[] rpcWireMap jobMap
 
@@ -1207,7 +1209,8 @@ private def computeServerCaps (env : Environment) (srvInfo : ServerInfo) : Bool 
         ← mkOptTermPure (some (← mkArrLitPure (srvInfo.methods.filterMap fun m => if m.isAsync then some (Syntax.mkStrLit m.name) else none))),
         ← mkOptTermPure (srvInfo.authConfig?.map (mkIdentFrom targetIdent ·)), ← mkPairPure (quote srvInfo.hasOnCreateAccount) (quote srvInfo.hasOnSignIn),
         primaryDbOpt, ← mkOptTermPure (if srvInfo.hasWsProject then some (srvId `wsProject) else none),
-        ← mkOptTermPure (some (← mkRouteArrPure srvInfo.blockingHttpRoutes)), ← mkOptTermPure (some (quote (fsInfo?.map (·.ssrHasBlocking) |>.getD false))), ← mkOptTermPure (some (quote srvInfo.wsHasBlocking))]
+        ← mkOptTermPure (some (← mkRouteArrPure srvInfo.blockingHttpRoutes)), ← mkOptTermPure (some (quote (fsInfo?.map (·.ssrHasBlocking) |>.getD false))), ← mkOptTermPure (some (quote srvInfo.wsHasBlocking)),
+        ← mkOptTermPure (some (← mkRouteArrPure srvInfo.nonCookieHttpRoutes))]
       let commonArgs := #[metaTerm, rpcDispatchFn, wsDispatchOpt, httpDispatchOpt, ioJobsTerm, authHookOpt]
       let runner ← match fsInfo? with
         | some fsInfo => mkAppC `Qed.Server.Native.runConcreteFullstack (#[capsTerm, (mkIdentFrom targetIdent (fsInfo.fullstackName ++ `clientApp) : Term)] ++ commonArgs)

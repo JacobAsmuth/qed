@@ -168,7 +168,7 @@ def renderAttrs (hs : Array msg) : List (Attr msg) → String × Array msg
 
 def renderElement (renderKids : Array msg → String × Array msg) (hs : Array msg) (tag : String) (attrs : List (Attr msg)) (children : List (Html msg)) : String × Array msg :=
   let (attrStr, hs1) := renderAttrs hs (normalizeAttrs attrs)
-  if tag == "style" || tag == "script" then (s!"<{tag}{attrStr}>{escapeRawText (String.join (children.map fun | .text s => s | _ => ""))}</{tag}>", hs1)
+  if isRawTextTag tag then (s!"<{tag}{attrStr}>{escapeRawText (String.join (children.map fun | .text s => s | _ => ""))}</{tag}>", hs1)
   else if isVoidTag tag then (s!"<{tag}{attrStr}>", hs1)
   else
     let (childStr, hs2) := renderKids hs1
@@ -381,21 +381,30 @@ private theorem renderElemAttrsWith_str_eq (hs : Array msg) (acc : String) (attr
   | 2 => if tag == "br" || tag == "hr" then 1 else 0
   | 3 => if tag == "img" || tag == "col" || tag == "wbr" then 1 else 0
   | 4 => if tag == "meta" || tag == "link" || tag == "area" || tag == "base" then 1 else 0
-  | 5 => if tag == "style" then 2 else if tag == "input" || tag == "embed" || tag == "track" then 1 else 0
-  | 6 => if tag == "script" then 2 else if tag == "source" then 1 else 0
+  | 5 => if isRawTextTag tag then 2 else if tag == "input" || tag == "embed" || tag == "track" then 1 else 0
+  | 6 => if isRawTextTag tag then 2 else if tag == "source" then 1 else 0
   | 8 => if tag == "textarea" then 3 else 0
   | _ => 0
 
 private theorem tagRenderKind_eq (tag : String) :
-    tagRenderKind tag = if tag == "style" || tag == "script" then 2 else if isVoidTag tag then 1 else if tag == "textarea" then 3 else 0 := by
+    tagRenderKind tag = if isRawTextTag tag then 2 else if isVoidTag tag then 1 else if tag == "textarea" then 3 else 0 := by
   rw [isVoidTag_eq_fast]
-  by_cases h : tag ∈ ["style", "script", "textarea", "br", "hr", "col", "img", "wbr", "area", "base", "link", "meta", "embed", "input", "track", "source"]
-  · simp only [List.mem_cons, List.not_mem_nil, or_false] at h; rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-  · simp only [List.mem_cons, List.not_mem_nil, or_false, not_or] at h
-    have hne {s : String} (hn : tag ≠ s) : (tag == s) = false := beq_eq_false_iff_ne.2 hn
-    rcases h with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16⟩
-    rw [show tagRenderKind tag = 0 by unfold tagRenderKind; simp only [hne h1, hne h2, hne h3, hne h4, hne h5, hne h6, hne h7, hne h8, hne h9, hne h10, hne h11, hne h12, hne h13, hne h14, hne h15, hne h16, Bool.or_false, Bool.false_eq_true, ↓reduceIte]; split <;> rfl,
-        show isVoidTagFast tag = false by unfold isVoidTagFast; simp only [hne h4, hne h5, hne h6, hne h7, hne h8, hne h9, hne h10, hne h11, hne h12, hne h13, hne h14, hne h15, hne h16, Bool.or_false]; split <;> rfl, hne h1, hne h2, hne h3]; rfl
+  by_cases hraw : isRawTextTag tag = true
+  · rw [ite_eq_left hraw]
+    by_cases h5 : tag.utf8ByteSize = 5
+    · unfold tagRenderKind; simp only [h5, hraw, ↓reduceIte]
+    · by_cases h6 : tag.utf8ByteSize = 6
+      · unfold tagRenderKind; simp only [h6, hraw, ↓reduceIte]
+      · unfold isRawTextTag at hraw; dsimp only at hraw; split at hraw <;> first | (exfalso; omega) | cases hraw
+  · rw [ite_eq_right hraw]
+    have hrawF : isRawTextTag tag = false := Bool.eq_false_iff.2 hraw
+    by_cases h : tag ∈ ["textarea", "br", "hr", "col", "img", "wbr", "area", "base", "link", "meta", "embed", "input", "track", "source"]
+    · simp only [List.mem_cons, List.not_mem_nil, or_false] at h; rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+    · simp only [List.mem_cons, List.not_mem_nil, or_false, not_or] at h
+      have hne {s : String} (hn : tag ≠ s) : (tag == s) = false := beq_eq_false_iff_ne.2 hn
+      rcases h with ⟨h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16⟩
+      rw [show tagRenderKind tag = 0 by unfold tagRenderKind; simp only [hrawF, hne h3, hne h4, hne h5, hne h6, hne h7, hne h8, hne h9, hne h10, hne h11, hne h12, hne h13, hne h14, hne h15, hne h16, Bool.or_false, Bool.false_eq_true, ↓reduceIte]; split <;> rfl,
+          show isVoidTagFast tag = false by unfold isVoidTagFast; simp only [hne h4, hne h5, hne h6, hne h7, hne h8, hne h9, hne h10, hne h11, hne h12, hne h13, hne h14, hne h15, hne h16, Bool.or_false]; split <;> rfl, hne h3]; rfl
 
 mutual
   @[specialize step] def renderNodeWith {msg σ : Type} (step : σ → String → Attr msg → String × σ) (st : σ) (acc : String) : Html msg → String × σ
@@ -427,7 +436,7 @@ mutual
         rw [show renderElemAttrsWith renderAttrAcc hs _ _ = renderElemAttrsAcc hs _ _ from rfl, renderElemAttrsAcc_eq, tagRenderKind_eq]
         have hlt : String.singleton '<' = "<" := rfl; have hgt : String.singleton '>' = ">" := rfl; have hnl : String.singleton '\n' = "\n" := rfl
         have hch (h : Array msg) (a : String) (cs : List (Html msg)) : renderChildrenWith renderAttrAcc h a cs = renderChildrenAcc h a cs := rfl
-        cases (tag == "style" || tag == "script")
+        cases isRawTextTag tag
         · cases isVoidTag tag
           · cases (tag == "textarea")
             · simp only [Bool.false_eq_true, ↓reduceIte, Bool.false_and, show ((0 : UInt8) == 0) = true from rfl]
@@ -534,7 +543,7 @@ def Html.EveryElementSafe : Html msg → Prop
   | .text _ => True
   | .element tag attrs children =>
       isSafeTagName tag = true ∧ isForbiddenTag tag = false ∧ Attr.validList attrs = true ∧ (!isVoidTag tag || children.isEmpty) = true ∧
-      (tag == "style" → containsCloseSeq (escapeRawText (String.join (children.map fun | .text s => s | _ => ""))).toList = false) ∧ ∀ c ∈ children, Html.EveryElementSafe c
+      (isStyleTag tag → containsCloseSeq (escapeRawText (String.join (children.map fun | .text s => s | _ => ""))).toList = false) ∧ ∀ c ∈ children, Html.EveryElementSafe c
 
 mutual
   theorem Html.validIn_everyElementSafe (ctx : HtmlCtx) : (h : Html msg) → Html.validIn ctx h = true → Html.EveryElementSafe h

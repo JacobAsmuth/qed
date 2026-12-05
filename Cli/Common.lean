@@ -2,13 +2,12 @@ module
 prelude
 public import Std.Data.HashMap.Basic
 public import Qed.Json.Basic
+public import Cli.QedSrc
 public import Init.Data.Array.QSort
 public import Init.System.Platform
 
 public section
 open System (FilePath)
-
-def String.cliTrim (s : String) : String := s.trimAscii.toString
 
 namespace Qed.Cli
 
@@ -20,14 +19,33 @@ def axiomsManifest : FilePath := "scripts" / "axioms.lean"
 def env (k : String) : IO (Option String) := IO.getEnv k
 def nonEmptyEnv (k : String) : IO (Option String) := do return (← env k).bind fun s => let t := s.cliTrim; if t.isEmpty then none else some t
 def optOrEnv (o : Option String) (k : String) : IO (Option String) := o.elim (nonEmptyEnv k) (pure ∘ some)
-def frameworkHome : IO FilePath := return (← env "QED_HOME").getD "."
-def runtimeFile (name : String) : IO FilePath := return (← frameworkHome) / "runtime" / name
+def homeDir? : IO (Option FilePath) := do return (← nonEmptyEnv "HOME").map FilePath.mk
+def qedCacheHome? : IO (Option FilePath) := do
+  if let some d ← nonEmptyEnv "QED_CACHE_DIR" then return some (FilePath.mk d)
+  return (← homeDir?).map (· / ".qed")
+def cachedSdkDir? : IO (Option FilePath) := do return (← qedCacheHome?).map (· / "sdk" / qedVersion)
 def isInRepo : IO Bool := do
   if ← (FilePath.mk "Qed" / "Server" / "Native.lean").pathExists then (FilePath.mk "Examples").pathExists else pure false
+def frameworkHome : IO FilePath := do
+  if let some h ← nonEmptyEnv "QED_HOME" then return FilePath.mk h
+  if ← isInRepo then return FilePath.mk "."
+  if let some sdk ← cachedSdkDir? then
+    if ← (sdk / "lakefile.toml").pathExists then return sdk
+  if let some qh ← qedCacheHome? then
+    let legacy := qh / "qed"
+    if ← (legacy / "lakefile.toml").pathExists then return legacy
+  return FilePath.mk "."
+def runtimeFile (name : String) : IO FilePath := return (← frameworkHome) / "runtime" / name
 def modLeanPath (mod : String) : FilePath := FilePath.mk ((mod.replace "." "/") ++ ".lean")
+def resolveModLeanPath (mod : String) : IO FilePath := do
+  let rel := (mod.replace "." "/") ++ ".lean"
+  let staged := qedSrcDir / rel
+  if ← staged.pathExists then return staged
+  return FilePath.mk rel
 def modOleanPath (mod : String) : FilePath := FilePath.mk ".lake" / "build" / "lib" / "lean" / ((mod.replace "." "/") ++ ".olean")
 def dirPrefix (realDir : FilePath) : String := let s := realDir.toString; if s.endsWith "/" then s else s ++ "/"
 def realPath? (p : FilePath) : IO (Option FilePath) := try some <$> IO.FS.realPath p catch _ => pure none
+def realCwdStr : IO String := do match ← realPath? "." with | some r => pure r.toString | none => (·.toString) <$> IO.currentDir
 def symlinkMetadata? (p : FilePath) : IO (Option IO.FS.Metadata) := try some <$> p.symlinkMetadata catch _ => pure none
 def symlinkType? (p : FilePath) : IO (Option IO.FS.FileType) := return (← symlinkMetadata? p).map (·.type)
 def removeIfExists (p : FilePath) : IO Unit := do if ← p.pathExists then try IO.FS.removeFile p catch _ => pure ()
@@ -97,15 +115,16 @@ private def firstExistingMod : List (FilePath × String) → IO String
 
 def webRoot : IO String := do
   if let some r ← env "QED_WEB_ROOT" then return r
-  firstExistingMod [(FilePath.mk "Web.lean", "Web"), (FilePath.mk "App.lean", "App"), (FilePath.mk "Examples" / "Counter.lean", "Examples.Counter")]
+  firstExistingMod [
+    (FilePath.mk "Web.qed", "Web"), (FilePath.mk "Web.lean", "Web"),
+    (FilePath.mk "App.qed", "App"), (FilePath.mk "App.lean", "App"),
+    (FilePath.mk "Examples" / "Counter.lean", "Examples.Counter")]
 
-def jsRoot : IO String := do match ← env "QED_JS_ROOT" with | some r => return r | none => webRoot
+def jsRoot : IO String := webRoot
 def readTrimmed? (p : FilePath) : IO (Option String) := do if !(← p.pathExists) then return none else return some (← IO.FS.readFile p).cliTrim
 def nonEmptyLines (s : String) : List String := (s.splitOn "\n").map String.cliTrim |>.filter (!·.isEmpty)
 def splitWords (s : String) : List String := ((s.replace "\n" " ").splitOn " ").filter (!·.isEmpty)
 def parsePort (s : String) (default : Nat := 8000) : UInt16 := (s.toNat?.getD default).toUInt16
-def takeIdentChars (s : String) : String := (s.takeWhile fun c => c.isAlphanum || c == '.' || c == '_' || c == '\'').toString
-def tokenizeCodeLine (raw : String) : List String := ((((raw.splitOn "--").headD raw).cliTrim).replace "\t" " ").splitOn " " |>.filter (!·.isEmpty)
 
 private def importModsFromTokens (toks : List String) : Option (List String) :=
   let dropAll : List String → List String | "all" :: r => r | r => r
@@ -163,7 +182,11 @@ private def scanAppModeLines (depth : Nat) (nsStack : List String) (lastTop last
         | _ => scanAppModeLines nextDepth nsStack lastTop lastAny rest
 
 def resolveAppMode (mod : String) : IO AppMode := do
-  let path := modLeanPath mod; if !(← path.pathExists) then return .raw
+  let qedPath : FilePath := FilePath.mk ((mod.replace "." "/") ++ ".qed")
+  let leanPath ← resolveModLeanPath mod
+  let path ← if ← leanPath.pathExists then pure leanPath
+    else if ← qedPath.pathExists then pure qedPath
+    else return .raw
   let src ← IO.FS.readFile path
   match scanAppModeLines 0 [] none none (src.splitOn "\n") with
   | (some fs, _, _) => return .fullstack fs
@@ -218,8 +241,11 @@ initialize lastBuildErrorRef : IO.Ref String ← IO.mkRef ""
 def clearLastBuildError : IO Unit := lastBuildErrorRef.set ""
 def getLastBuildError : IO String := lastBuildErrorRef.get
 
+def isNoisyPlumbingMsg (msg : String) : Bool :=
+  ["hvalid", "valid_view", "hview", "hpres"].any fun p =>
+    msg.contains s!"could not synthesize default value for parameter '{p}' using tactics"
+
 @[noinline] def formatLakeDiagnostics (raw : String) (allowColor : Bool := true) : IO String := do
-  if ← andB allowColor ((· == some "1") <$> env "QED_VERBOSE") then return raw
   let color ← andB allowColor ((fun v => (v.getD "").isEmpty) <$> env "NO_COLOR")
   let (out, _, _) ← (raw.splitOn "\n").foldlM (init := ((#[] : Array String), false, false)) fun (out, skipBullets, hasPretty) line => do
     let t := line.cliTrim
@@ -229,10 +255,11 @@ def getLastBuildError : IO String := lastBuildErrorRef.get
     if skipBullets && t.startsWith "- " then return (out, true, hasPretty)
     match parseLeanDiagLine line with
     | some (sev, path, ln, col, msg) =>
-        if ["hvalid", "valid_view", "hview", "hpres"].any (fun p => msg == s!"could not synthesize default value for parameter '{p}' using tactics") then
+        if isNoisyPlumbingMsg msg then
           return (out, false, hasPretty)
-        let snippet ← readSourceSnippet path ln col color
-        let o1 := (if out.isEmpty then out else out.push "").push s!"{paint color (if sev == "error" then "1;31" else "1;33") sev}: {paint color "1" s!"{path}:{ln}:{col}"}"
+        let (rPath, rLn, rCol) ← remapLeanDiagPath path ln col
+        let snippet ← readSourceSnippet rPath rLn rCol color
+        let o1 := (if out.isEmpty then out else out.push "").push s!"{paint color (if sev == "error" then "1;31" else "1;33") sev}: {paint color "1" s!"{rPath}:{rLn}:{rCol}"}"
         let o2 := if snippet.isEmpty then o1 else o1.push snippet
         return (if msg.isEmpty then o2 else o2.push s!"  {msg}", false, true)
     | none =>
@@ -248,6 +275,13 @@ def withMimallocDefaults (extraEnv : Array (String × Option String) := #[]) : I
   for (k, v) in #[("MIMALLOC_PURGE_DELAY", "0"), ("MIMALLOC_ARENA_EAGER_COMMIT", "0")] do
     if !e.any (·.1 == k) then
       if (← IO.getEnv k).isNone then e := e.push (k, some v)
+  if !e.any (·.1 == "PATH") then
+    if let some home ← homeDir? then
+      let elanBin := (home / ".elan" / "bin").toString
+      if ← (FilePath.mk elanBin).pathExists then
+        let cur := (← IO.getEnv "PATH").getD ""
+        if !(cur.splitOn ":").contains elanBin then
+          e := e.push ("PATH", some (if cur.isEmpty then elanBin else s!"{elanBin}:{cur}"))
   return e
 
 def sh (cmd : String) (args : Array String) (extraEnv : Array (String × Option String) := #[]) : IO UInt32 := do
@@ -262,14 +296,9 @@ private def shCapture (diag : Bool) (cmd : String) (args : Array String) (extraE
 def shQuiet (cmd : String) (args : Array String) (extraEnv : Array (String × Option String) := #[]) : IO UInt32 := shCapture false cmd args extraEnv
 def shLakeBuild (args : Array String) : IO UInt32 := shCapture true "lake" args
 def shLean (leanPath : String) (args : Array String) : IO UInt32 := shCapture true "lean" args #[("LEAN_PATH", some leanPath)]
-def onPath (cmd : String) : IO Bool := return (← shOut "bash" #["-c", s!"command -v {cmd}"]).1 == 0
-
-@[noinline] partial def collect (dir : FilePath) (ext : String) (skipDirs : List String := []) : IO (Array FilePath) := do
-  if !(← dir.pathExists) then return #[]
-  (← try dir.readDir catch _ => pure #[]).foldlM (init := #[]) fun acc entry => do
-    let p := entry.path
-    if ← try p.isDir catch _ => pure false then if (p.fileName.getD "") ∉ skipDirs then return acc ++ (← collect p ext skipDirs) else return acc
-    else if p.extension == some ext then return acc.push p else return acc
+def onPath (cmd : String) : IO Bool := do
+  if cmd.isEmpty || cmd.contains '\x00' then return false
+  return (← shOut "bash" #["-c", "command -v -- \"$1\" >/dev/null 2>&1", "_", cmd]).1 == 0
 
 def writeDevStatusJson (outDir : FilePath) (status : String) (kind : String := "hmr")
     (errText : String := "") (durationMs : Nat := 0) (bumpId : Bool := true) (sseUrl : String := "") : IO String := do
@@ -281,23 +310,39 @@ def writeDevStatusJson (outDir : FilePath) (status : String) (kind : String := "
     ("durationMs", .num ⟨Int.ofNat durationMs, 0⟩), ("error", .str errText)] ++ (if sseUrl.isEmpty then [] else [("sseUrl", .str sseUrl)]))) ++ "\n"
   let tmp := outDir / "__dev_status.tmp"; IO.FS.writeFile tmp json; IO.FS.rename tmp (outDir / "__dev_status"); return json
 
-def writeIfChanged (path : FilePath) (content : String) : IO Bool := do
-  if ← path.pathExists then if (← IO.FS.readFile path) == content then return false
-  IO.FS.writeFile path content; return true
-
 initialize leanPathCache : IO.Ref (Option String) ← IO.mkRef none
 initialize toolchainInfoCache : IO.Ref (Option (Option (String × String))) ← IO.mkRef none
 
+private def isSafeAbsCachePath (p : String) : Bool :=
+  p.startsWith "/" && !p.contains ".." && !p.contains '\n' && !p.contains '\r' && !p.contains '\x00'
+
 private def writeFileAtomic (path : FilePath) (content : String) : IO Unit := do
+  if (← symlinkType? path) == some .symlink then return ()
   let tmp : FilePath := path.toString ++ s!".{← IO.monoNanosNow}.tmp"
-  try IO.FS.writeFile tmp content; IO.FS.rename tmp path catch _ => removeIfExists tmp
+  if (← symlinkType? tmp) == some .symlink then return ()
+  try
+    IO.FS.writeFile tmp ""
+    IO.setAccessRights tmp { user := { read := true, write := true } }
+    IO.FS.writeFile tmp content
+    IO.FS.rename tmp path
+  catch _ => removeIfExists tmp
+
+private def ensurePrivateCacheDir (dir : FilePath) : IO Bool := do
+  if let some ty ← symlinkType? dir then
+    if ty != .dir then return false
+  else
+    try IO.FS.createDirAll dir catch _ => return false
+  try IO.setAccessRights dir { user := { read := true, write := true, execution := true } } catch _ => pure ()
+  return true
 
 def qedCacheFile (name : String) : IO (Option FilePath) := do
-  let lb : FilePath := ".lake" / "build"
-  if ← lb.pathExists then return some (lb / name)
-  let qd : FilePath := ".qed"
-  if ← qd.pathExists then return some (qd / name)
-  return none
+  let some qh ← qedCacheHome? | return none
+  if (← symlinkType? qh) == some .symlink then return none
+  let dir := qh / "cache"
+  if !(← ensurePrivateCacheDir dir) then return none
+  let p := dir / name
+  if (← symlinkType? p) == some .symlink then return none
+  return some p
 
 @[noinline] private def resolveToolchainPrefixAndLibdir : IO (Option (String × String)) := do
   if let some cached ← toolchainInfoCache.get then return cached
@@ -307,15 +352,15 @@ def qedCacheFile (name : String) : IO (Option FilePath) := do
     if let (some tc, some cp) := (tc?, cachePath?) then
       if let some raw ← readTrimmed? cp then
         if let [cTc, pfx, libd] := nonEmptyLines raw then
-          if cTc == tc then
+          if cTc == tc && isSafeAbsCachePath pfx && isSafeAbsCachePath libd then
             if ← andB (← (FilePath.mk pfx / "bin" / "leanc").pathExists) (FilePath.mk libd).pathExists then
               return some (pfx, libd)
-    let o ← IO.Process.output { cmd := "lean", args := #["--print-prefix"] }
+    let o ← IO.Process.output { cmd := "lean", args := #["--print-prefix"], env := ← withMimallocDefaults }
     let pfx := o.stdout.cliTrim
     if o.exitCode == 0 && !pfx.isEmpty then
       let libd := (FilePath.mk pfx / "lib" / "lean").toString
       let libd' ← if ← (FilePath.mk libd).pathExists then pure libd else do
-        let o2 ← IO.Process.output { cmd := "lean", args := #["--print-libdir"] }
+        let o2 ← IO.Process.output { cmd := "lean", args := #["--print-libdir"], env := ← withMimallocDefaults }
         pure (if o2.exitCode == 0 then o2.stdout.cliTrim else "")
       if !libd'.isEmpty then
         if let (some tc, some cp) := (tc?, cachePath?) then writeFileAtomic cp s!"{tc}\n{pfx}\n{libd'}\n"
@@ -339,7 +384,7 @@ initialize serverLinkerCache : IO.Ref (Option (Option (String × Array String ×
     if let some cp := cachePath? then
       if let some raw ← readTrimmed? cp then
         if let [k, cc, preS, postS] := raw.splitOn "\n" then
-          if ← andB (k == cacheKey && !cc.isEmpty) (FilePath.mk cc).pathExists then
+          if ← andB (k == cacheKey && isSafeAbsCachePath cc) (FilePath.mk cc).pathExists then
             return some (cc, (preS.splitOn "\t").filter (!·.isEmpty) |>.toArray, (postS.splitOn "\t").filter (!·.isEmpty) |>.toArray)
     let o ← IO.Process.output { cmd := leanc, args := #["-v", "-###", "-x", "c", "/dev/null", "-o", "/dev/null"] }
     let toks := (((o.stderr.splitOn "\n").headD "").splitOn " ").filter (!·.isEmpty) |>.toArray
@@ -457,9 +502,14 @@ private structure LakeScan where
 private def LakeScan.mix (st : LakeScan) (s : String) : LakeScan := { st with fp := mixFp st.fp s }
 
 private def resolveModLocations (inRepo : Bool) (qedPkgDir : FilePath) (mod : String) : IO (Option (FilePath × FilePath × FilePath)) := do
-  let rel := mod.replace "." "/"; let localLean : FilePath := FilePath.mk (rel ++ ".lean")
-  if ← localLean.pathExists then
-    return some (localLean, FilePath.mk ".lake" / "build" / "lib" / "lean" / (rel ++ ".olean"), FilePath.mk ".lake" / "build" / "ir" / rel)
+  let rel := mod.replace "." "/"
+  let stagedLean : FilePath := qedSrcDir / (rel ++ ".lean")
+  let localLean : FilePath := FilePath.mk (rel ++ ".lean")
+  let chosen? ← if ← stagedLean.pathExists then pure (some stagedLean)
+    else if ← localLean.pathExists then pure (some localLean)
+    else pure none
+  if let some lp := chosen? then
+    return some (lp, FilePath.mk ".lake" / "build" / "lib" / "lean" / (rel ++ ".olean"), FilePath.mk ".lake" / "build" / "ir" / rel)
   if !inRepo then
     let pkgLean := qedPkgDir / (rel ++ ".lean")
     if ← pkgLean.pathExists then
@@ -515,9 +565,11 @@ private def scanExe (inRepo : Bool) (qedPkgDir : FilePath) (exeName rootMod : St
   return some (cur'.mix s!"ec|{exeName}|{cSz}|{cMt}")
 
 @[noinline] private def scanLakeState (targets : Array String) : IO (Option (String × String)) := do
-  if (← env "QED_NO_FAST_LAKE") == some "1" || targets.isEmpty then return none
+  if targets.isEmpty then return none
+  let cwdReal ← realCwdStr
   let inRepo ← isInRepo
   let qedPkgDir : FilePath ← if inRepo then pure "."
+    else if (← findLakefile? (".qed" / "sdk")).isSome then pure (".qed" / "sdk")
     else if (← findLakefile? (".lake" / "packages" / "qed")).isSome then pure (".lake" / "packages" / "qed") else return none
   let some userLakePath ← findLakefile? "." | return none
   if !(← (FilePath.mk "lean-toolchain").pathExists) then return none
@@ -554,7 +606,7 @@ private def scanExe (inRepo : Bool) (qedPkgDir : FilePath) (exeName rootMod : St
           scanMod inRepo qedPkgDir false r cur
       else scanMod inRepo qedPkgDir false t st
     match next? with | some st' => st := st' | none => return none
-  return some (" ".intercalate targets.toList, hex64 st.fp.1 ++ hex64 st.fp.2)
+  return some (s!"{cwdReal}|{" ".intercalate targets.toList}", hex64 st.fp.1 ++ hex64 st.fp.2)
 
 private def readLakeStampMatch (key fp : String) : IO Bool := do
   let some sp ← qedCacheFile "qed_lake_fast.stamp" | return false
@@ -656,17 +708,20 @@ private def targetsNeedRustLib (targets : Array String) : Bool :=
   discard <| IO.Process.output { cmd := "strip", args := #["-S", libFile.toString] }
   return 0
 
-@[noinline] def shLakeBuildFast (targets : Array String) : IO UInt32 := do
+@[noinline] def shLakeBuildFast (targets : Array String) (noCache : Bool := false) : IO UInt32 := do
   if targets.isEmpty then return 0
   let needRust := targetsNeedRustLib targets
   if needRust then
     let rrc ← ensureRustServerLib
     if rrc != 0 then return rrc
-  if ← lakeBuildUpToDate targets then return 0
+  if !noCache then
+    if ← lakeBuildUpToDate targets then return 0
   let preLibReady ← if !needRust then pure true else ((← resolveQedPkgDir) / ".lake" / "build" / "lib" / "libqed_server.a").pathExists
   if !preLibReady then
     let (rc, out) ← shOut "lake" (#["build"] ++ targets)
-    if rc == 0 then writeLakeStamp targets; return 0
+    if rc == 0 then
+      if !noCache then writeLakeStamp targets
+      return 0
     let pkg ← resolveQedPkgDir
     let hasCrate ← (pkg / "rust" / "qed_server" / "Cargo.toml").pathExists
     let hasLib ← (pkg / ".lake" / "build" / "lib" / "libqed_server.a").pathExists
@@ -674,12 +729,12 @@ private def targetsNeedRustLib (targets : Array String) : Bool :=
       let rrc ← ensureRustServerLib (some pkg)
       if rrc != 0 then return rrc
       let rc2 ← shLakeBuild (#["build"] ++ targets)
-      if rc2 == 0 then writeLakeStamp targets
+      if rc2 == 0 && !noCache then writeLakeStamp targets
       return rc2
     if !out.isEmpty then IO.eprint out; lastBuildErrorRef.set out
     return rc
   let rc ← shLakeBuild (#["build"] ++ targets)
-  if rc == 0 then writeLakeStamp targets
+  if rc == 0 && !noCache then writeLakeStamp targets
   return rc
 
 @[noinline] def lakeEnvLeanPath : IO (Option String) := do
@@ -701,23 +756,23 @@ def lakeQueryPaths (targets : Array String) : IO (Option (Array String)) := do
   if o.exitCode != 0 then IO.eprint (o.stdout ++ o.stderr); return none
   return some (nonEmptyLines o.stdout).toArray
 
-def resolveQedjsBin (needBuild : Bool := true) : IO (Option FilePath) := do
-  let (qh, inRepo) := (← frameworkHome, ← isInRepo); let prebuilt := qh / ".lake" / "build" / "bin" / "qedjs"
-  if ← prebuilt.pathExists then
-    if ← andB inRepo (orB (!needBuild) ((· == some "1") <$> env "QED_PREBUILT")) then return some prebuilt
-    if !inRepo then if let (some a, some b) := (← readTrimmed? "lean-toolchain", ← readTrimmed? (qh / "lean-toolchain")) then if a == b then return some prebuilt
+def resolveQedjsBin (needBuild : Bool := true) (prebuilt : Bool := false) : IO (Option FilePath) := do
+  let (qh, inRepo) := (← frameworkHome, ← isInRepo); let prebuiltPath := qh / ".lake" / "build" / "bin" / "qedjs"
+  if ← prebuiltPath.pathExists then
+    if inRepo && (!needBuild || prebuilt) then return some prebuiltPath
+    if !inRepo then if let (some a, some b) := (← readTrimmed? "lean-toolchain", ← readTrimmed? (qh / "lean-toolchain")) then if a == b then return some prebuiltPath
   let target := if inRepo then "qedjs" else "qed/qedjs"
   if needBuild then
     if (← shLakeBuildFast #[target]) != 0 then return none
-  if ← andB inRepo prebuilt.pathExists then return some prebuilt
+  if ← andB inRepo prebuiltPath.pathExists then return some prebuiltPath
   return (← lakeQueryPaths #[target]).bind (·[0]?.map FilePath.mk)
 
 structure QedjsEnv where
   bin      : FilePath
   leanPath : String
 
-def resolveQedjsEnv (needBuild : Bool := true) : IO (Option QedjsEnv) := do
-  let some bin ← resolveQedjsBin needBuild | return none
+def resolveQedjsEnv (needBuild : Bool := true) (prebuilt : Bool := false) : IO (Option QedjsEnv) := do
+  let some bin ← resolveQedjsBin needBuild prebuilt | return none
   let some leanPath ← lakeEnvLeanPath | return none
   return some { bin, leanPath }
 

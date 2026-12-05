@@ -83,9 +83,11 @@ private def parseHeaderKv (k v : String) (st : HdrFoldState) : Except (Nat × St
   else if eqCI k "transfer-encoding" then .error (501, "Transfer-Encoding not supported")
   else if st.headers.size >= maxReqHeaders then .error (431, "too many headers")
   else if isHostHeader k then
-    if v.isEmpty || hasCtlOrCrlf v false then .error (400, "invalid Host header")
+    if !isValidHostHeader v then .error (400, "invalid Host header")
     else if st.hostCount >= 1 then .error (400, "duplicate Host header")
     else .ok { st with hostCount := st.hostCount + 1, host? := some v, headers := st.headers.push (k, v) }
+  else if hasCtlOrCrlf v true then .error (400, "invalid control character in header value")
+  else if eqCI k "authorization" && st.auth?.isSome then .error (400, "duplicate Authorization header")
   else if eqCI k "content-length" then match parseStrictU64 v 18446744073709551615 with
     | none => .error (400, "invalid Content-Length")
     | some cl => if st.contentLen?.any (· != cl) then .error (400, "conflicting Content-Length headers")
@@ -206,28 +208,54 @@ def safeContentType (ct : String) : String := if hasCtlOrCrlf ct false then "app
 theorem safeContentType_no_crlf (ct : String) : hasCtlOrCrlf (safeContentType ct) false = false := by unfold safeContentType; split <;> first | decide | (rename_i h; simpa using h)
 def isCompressibleMime (mime : String) : Bool := startsWithCI mime "text/" || startsWithCI mime "application/javascript" || startsWithCI mime "application/json" || startsWithCI mime "application/manifest+json" || startsWithCI mime "application/xml" || startsWithCI mime "image/svg+xml"
 
+def defaultReferrerPolicy    : String := "strict-origin-when-cross-origin"
+def defaultPermissionsPolicy : String := "camera=(), microphone=(), geolocation=()"
+def defaultXFrameOptions     : String := "DENY"
+def defaultHsts              : String := "max-age=31536000; includeSubDomains"
+
 private def h200OkBA        : ByteArray := "HTTP/1.1 200 OK\r\n".toUTF8
 private def hCtBA           : ByteArray := "Content-Type: ".toUTF8
 private def hClBA           : ByteArray := "\r\nContent-Length: ".toUTF8
-private def hCrlfNosniffBA  : ByteArray := "\r\nX-Content-Type-Options: nosniff\r\n".toUTF8
 private def hNosniffBA      : ByteArray := "X-Content-Type-Options: nosniff\r\n".toUTF8
+private def hBaseSecBA      : ByteArray :=
+  "X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\n".toUTF8
+private def hCrlfBaseSecBA  : ByteArray :=
+  "\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\n".toUTF8
 private def hSetCookieBA    : ByteArray := "Set-Cookie: ".toUTF8
 private def hCookieDefBA    : ByteArray := "; Path=/; HttpOnly; SameSite=Lax\r\n".toUTF8
 private def hConnKaBA       : ByteArray := "Connection: keep-alive\r\n\r\n".toUTF8
 private def hConnCloseBA    : ByteArray := "Connection: close\r\n\r\n".toUTF8
 private def hCrlfBA         : ByteArray := "\r\n".toUTF8
 
+def mergeVaryHeader (hdrs : List (String × String)) (token : String) : List (String × String) :=
+  let rec go : List (String × String) → Bool × List (String × String)
+    | [] => (false, [])
+    | (k, v) :: rest =>
+        if eqCI k "vary" then
+          let nv := if containsCI v token then v else if (trimWs v).isEmpty then token else v ++ ", " ++ token
+          (true, (k, nv) :: rest)
+        else let (found, rest') := go rest; (found, (k, v) :: rest')
+  let (found, out) := go hdrs
+  if found then out else ("Vary", token) :: out
+
+private def pushDefaultSecHeaders (dst : ByteArray) (extraHeaders : List (String × String)) : ByteArray :=
+  if extraHeaders.isEmpty then appendByteSlice dst hBaseSecBA
+  else
+    let out := appendByteSlice dst hNosniffBA
+    let out := if extraHeaders.any (fun (k, _) => eqCI k "referrer-policy") then out else pushStr out "Referrer-Policy: strict-origin-when-cross-origin\r\n"
+    let out := if extraHeaders.any (fun (k, _) => eqCI k "x-frame-options") then out else pushStr out "X-Frame-Options: DENY\r\n"
+    if extraHeaders.any (fun (k, _) => eqCI k "permissions-policy") then out else pushStr out "Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n"
+
 private def cookieCap (c : SetCookie) : Nat := c.name.utf8ByteSize + c.value.utf8ByteSize + c.path.utf8ByteSize + 80
 private def pushSetCookieLine (dst : ByteArray) (c : SetCookie) : ByteArray :=
   let out := pushSanitizedCookieVal ((pushSanitizedCookieName (appendByteSlice dst hSetCookieBA) c.name).push 61) c.value
-  let isDefPath := c.path.isEmpty || c.path == "/"
-  if isDefPath && c.domain?.isNone && c.maxAge?.isNone && !c.secure && c.httpOnly && c.sameSite == .lax then appendByteSlice out hCookieDefBA
+  let effSec := c.effectiveSecure; let effDom := c.effectiveDomain?; let effPath := c.effectivePath
+  if effPath == "/" && effDom.isNone && c.maxAge?.isNone && !effSec && c.httpOnly && c.sameSite == .lax then appendByteSlice out hCookieDefBA
   else
-    let out := pushStr out "; Path="
-    let out := if isDefPath then out.push 47 else let p0 := out.size; let out' := pushSanitizedCookieVal out c.path; if out'.size == p0 then out'.push 47 else out'
-    let out := match c.domain? with | some d => let sd := sanitizeCookieVal d; if sd.isEmpty then out else pushStr (pushStr out "; Domain=") sd | none => out
+    let out := pushStr (pushStr out "; Path=") effPath
+    let out := match effDom with | some sd => pushStr (pushStr out "; Domain=") sd | none => out
     let out := match c.maxAge? with | some n => pushNatAscii (pushStr out "; Max-Age=") n | none => out
-    let out := if c.secure then pushStr out "; Secure" else out
+    let out := if effSec then pushStr out "; Secure" else out
     let out := if c.httpOnly then pushStr out "; HttpOnly" else out
     pushStr out (match c.sameSite with | .lax => "; SameSite=Lax\r\n" | .strict => "; SameSite=Strict\r\n" | .none => "; SameSite=None\r\n")
 
@@ -249,11 +277,11 @@ private def formatRespHead (status : Nat) (ct? : Option String) (contentLen : Na
   let optCap (o : Option String) (pad : Nat) := match o with | some s => s.utf8ByteSize + pad | none => 0
   let extraCap := extraHeaders.foldl (init := 0) fun acc (k, v) => acc + k.utf8ByteSize + v.utf8ByteSize + 4
   let ckCap := cookiesArr.foldl (init := 0) (fun acc c => acc + cookieCap c) + cookiesList.foldl (init := 0) (fun acc c => acc + cookieCap c)
-  let cap := 104 + optCap ct? 48 + optCap etag? 10 + optCap cacheControl? 18 + extraCap + ckCap + extraBodyCap
+  let cap := 280 + optCap ct? 48 + optCap etag? 10 + optCap cacheControl? 18 + extraCap + ckCap + extraBodyCap
   let pushOptH (d : ByteArray) (pfx : String) (o : Option String) := match o with | some v => if hasCtlOrCrlf v false then d else appendByteSlice (pushStr (pushStr d pfx) v) hCrlfBA | none => d
   let out := pushStatusLine (ByteArray.emptyWithCapacity cap) status
   let out := match ct? with | none => out | some ct => appendByteSlice (pushNatAscii (appendByteSlice (pushStr (appendByteSlice out hCtBA) (safeContentType ct)) hClBA) contentLen) hCrlfBA
-  let out := pushExtraHeaders (pushOptH (pushOptH (appendByteSlice out hNosniffBA) "ETag: " etag?) "Cache-Control: " cacheControl?) extraHeaders
+  let out := pushExtraHeaders (pushOptH (pushOptH (pushDefaultSecHeaders out extraHeaders) "ETag: " etag?) "Cache-Control: " cacheControl?) extraHeaders
   let out := if cookiesArr.isEmpty then out else cookiesArr.foldl pushSetCookieLine out
   let out := if cookiesList.isEmpty then out else cookiesList.foldl pushSetCookieLine out
   appendByteSlice out (if keepAlive then hConnKaBA else hConnCloseBA)
@@ -261,8 +289,10 @@ private def formatRespHead (status : Nat) (ct? : Option String) (contentLen : Na
 @[inline] def joinRespParts (parts : ByteArray × ByteArray) : ByteArray := if parts.2.isEmpty then parts.1 else appendByteSlice parts.1 parts.2
 def formatHttpResponseHead (status : Nat) (contentType : String) (contentLen : Nat) (keepAlive noStore : Bool) (etag? cacheControl? : Option String := none) (extraHeaders : List (String × String) := []) : ByteArray :=
   formatRespHead status (some contentType) contentLen keepAlive etag? (cacheControl?.orElse fun _ => if noStore then some "no-store" else none) extraHeaders
-def formatNotModifiedResponse (etag : String) (keepAlive : Bool) : ByteArray := formatRespHead 304 none 0 keepAlive (some etag) (some "public, max-age=0, must-revalidate")
-def formatNoContentResponse (keepAlive : Bool) (cacheControl? : Option String := none) : ByteArray := formatRespHead 204 none 0 keepAlive none cacheControl?
+def formatNotModifiedResponse (etag : String) (keepAlive : Bool) (extraHeaders : List (String × String) := []) : ByteArray :=
+  formatRespHead 304 none 0 keepAlive (some etag) (some "public, max-age=0, must-revalidate") extraHeaders
+def formatNoContentResponse (keepAlive : Bool) (cacheControl? : Option String := none) (extraHeaders : List (String × String) := []) : ByteArray :=
+  formatRespHead 204 none 0 keepAlive none cacheControl? extraHeaders
 
 @[inline] private def stripWeakRange (s : String) (lo hi : Nat) : Nat × Nat :=
   let (tLo, tHi) := trimOwsRange s lo hi; if tLo + 2 ≤ tHi && eqBytesAt s tLo "W/" then (tLo + 2, tHi) else (tLo, tHi)
@@ -284,17 +314,30 @@ def etagMatchesIfNoneMatch (headers : Array (String × String)) (etag : String) 
 private def okProtoHeadPfx   : ByteArray := "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: ".toUTF8
 private def okHtmlHeadPfx    : ByteArray := "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ".toUTF8
 private def okJsonHeadPfx    : ByteArray := "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ".toUTF8
-private def okProtoTailKA    : ByteArray := "\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n".toUTF8
-private def okProtoTailClose : ByteArray := "\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n".toUTF8
-def formatHtmlTail (gzip keepAlive : Bool) (extraHeaders : List (String × String)) : ByteArray :=
-  let out := pushStr (ByteArray.emptyWithCapacity 320) (if gzip then "\r\nContent-Encoding: gzip\r\nX-Content-Type-Options: nosniff\r\n" else "\r\nX-Content-Type-Options: nosniff\r\n")
-  pushStr (pushExtraHeaders out extraHeaders) (if keepAlive then "Vary: Accept-Encoding\r\nConnection: keep-alive\r\n\r\n" else "Vary: Accept-Encoding\r\nConnection: close\r\n\r\n")
+private def mkSecTail (keepAlive noStore hsts : Bool) : ByteArray :=
+  pushStr (ByteArray.emptyWithCapacity 320)
+    ("\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\n" ++
+     (if noStore then "Cache-Control: private, no-store\r\n" else "") ++
+     (if hsts then "Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n" else "") ++
+     (if keepAlive then "Connection: keep-alive\r\n\r\n" else "Connection: close\r\n\r\n"))
+private def okProtoTailKA        : ByteArray := mkSecTail true true false
+private def okProtoTailClose     : ByteArray := mkSecTail false true false
+private def okProtoTailHstsKA    : ByteArray := mkSecTail true true true
+private def okProtoTailHstsClose : ByteArray := mkSecTail false true true
+private def okJsonTailKA         : ByteArray := mkSecTail true false false
+private def okJsonTailClose      : ByteArray := mkSecTail false false false
+def formatHtmlTail (gzip keepAlive : Bool) (extraHeaders : List (String × String)) (authPrivate : Bool := false) : ByteArray :=
+  let out := pushStr (ByteArray.emptyWithCapacity 512) (if gzip then "\r\nContent-Encoding: gzip\r\n" else "\r\n")
+  let out := pushDefaultSecHeaders out extraHeaders
+  let out := if authPrivate then pushStr out "Cache-Control: private, no-store\r\n" else out
+  let vary := if authPrivate then "Vary: Accept-Encoding, Cookie\r\n" else "Vary: Accept-Encoding\r\n"
+  pushStr (pushExtraHeaders out extraHeaders) (vary ++ if keepAlive then "Connection: keep-alive\r\n\r\n" else "Connection: close\r\n\r\n")
 @[inline] def formatPrebuiltParts (pfx tail body : ByteArray) (headOnly : Bool) : ByteArray × ByteArray :=
   let inlineBody := !headOnly && !body.isEmpty && body.size <= 4096
   let head := appendByteSlice (pushNatAscii (appendByteSlice (ByteArray.emptyWithCapacity (pfx.size + 10 + tail.size + if inlineBody then body.size else 0)) pfx) body.size) tail
   if headOnly || body.isEmpty then (head, ByteArray.empty) else if inlineBody then (appendByteSlice head body, ByteArray.empty) else (head, body)
-def formatOkProtoParts (body : ByteArray) (headOnly keepAlive : Bool) : ByteArray × ByteArray :=
-  formatPrebuiltParts okProtoHeadPfx (if keepAlive then okProtoTailKA else okProtoTailClose) body headOnly
+def formatOkProtoParts (body : ByteArray) (headOnly keepAlive : Bool) (hsts : Bool := false) : ByteArray × ByteArray :=
+  formatPrebuiltParts okProtoHeadPfx (if hsts then (if keepAlive then okProtoTailHstsKA else okProtoTailHstsClose) else if keepAlive then okProtoTailKA else okProtoTailClose) body headOnly
 def formatPrebuiltHtmlParts (tail body : ByteArray) (headOnly : Bool) : ByteArray × ByteArray :=
   formatPrebuiltParts okHtmlHeadPfx tail body headOnly
 
@@ -308,12 +351,12 @@ def formatHttpPartsWithLen (status : Nat) (contentType : String) (body : ByteArr
   let cc := cacheControl?.orElse fun _ => if noStore then some "no-store" else none
   if status == 200 && !noStore && etag?.isNone && cc.isNone && extraHeaders.isEmpty && cookiesList.isEmpty &&
      contentLen == body.size && contentType == "application/json; charset=utf-8" then
-    if cookiesArr.isEmpty then formatPrebuiltParts okJsonHeadPfx (if keepAlive then okProtoTailKA else okProtoTailClose) body headOnly
+    if cookiesArr.isEmpty then formatPrebuiltParts okJsonHeadPfx (if keepAlive then okJsonTailKA else okJsonTailClose) body headOnly
     else
       let inlineBody := !headOnly && !body.isEmpty && body.size <= 4096
       let ckCap := cookiesArr.foldl (init := 0) fun acc c => acc + cookieCap c
-      let out := ByteArray.emptyWithCapacity (okJsonHeadPfx.size + 10 + hCrlfNosniffBA.size + ckCap + 32 + if inlineBody then body.size else 0)
-      let out := appendByteSlice (pushCookiesArr (appendByteSlice (pushNatAscii (appendByteSlice out okJsonHeadPfx) body.size) hCrlfNosniffBA) cookiesArr 0) (if keepAlive then hConnKaBA else hConnCloseBA)
+      let out := ByteArray.emptyWithCapacity (okJsonHeadPfx.size + 10 + hCrlfBaseSecBA.size + ckCap + 32 + if inlineBody then body.size else 0)
+      let out := appendByteSlice (pushCookiesArr (appendByteSlice (pushNatAscii (appendByteSlice out okJsonHeadPfx) body.size) hCrlfBaseSecBA) cookiesArr 0) (if keepAlive then hConnKaBA else hConnCloseBA)
       if headOnly || body.isEmpty then (out, ByteArray.empty) else if inlineBody then (appendByteSlice out body, ByteArray.empty) else (out, body)
   else if headOnly || body.isEmpty then (formatRespHead status (some contentType) contentLen keepAlive etag? cc extraHeaders cookiesArr cookiesList, ByteArray.empty)
   else if body.size <= 4096 then (appendByteSlice (formatRespHead status (some contentType) contentLen keepAlive etag? cc extraHeaders cookiesArr cookiesList body.size) body, ByteArray.empty)
@@ -336,9 +379,13 @@ def setCookieHeaders (cookies : List SetCookie) : List (String × String) := coo
 
 /-! ## Formally Verified CSRF & CSWSH Origin / Fetch-Metadata Policy -/
 
-def isOriginMatchingHost (origin host : String) : Bool :=
+def isOriginMatchingHost (origin host : String) (requireHttps : Bool := false) : Bool :=
   let (h, o) := (trimWs host, trimWs origin)
-  let s : Nat := if h.isEmpty then 0 else if startsWithCI o "http://" then 7 else if startsWithCI o "https://" then 8 else 0
+  let s : Nat :=
+    if h.isEmpty then 0
+    else if startsWithCI o "https://" then 8
+    else if (!requireHttps || isLoopbackHost h) && startsWithCI o "http://" then 7
+    else 0
   if s == 0 then false else
     let e := rtrimPos (· == 47) o s o.utf8ByteSize (Nat.le_refl _)
     s < e && !hasByteInRange o s e 47 && eqCIRange o s e h 0 h.utf8ByteSize
@@ -352,20 +399,21 @@ private def originAllowMatchesLoop (allowed : String) (pos : Nat) (origin : Stri
         let (eLo, eHi) := trimWsRange allowed pos segEnd
         if eqCIRange allowed eLo eHi origin oLo oHi then true else originAllowMatchesLoop allowed nextPos origin oLo oHi fuel
 
-def isOriginExplicitlyAllowed (allowed origin : String) : Bool :=
+def isOriginExplicitlyAllowed (allowed origin : String) (allowWildcard : Bool := true) : Bool :=
   let (aLo, aHi) := trimWsRange allowed 0 allowed.utf8ByteSize
-  if aLo >= aHi then false else if aHi - aLo == 1 && eqBytesAt allowed aLo "*" then true
+  if aLo >= aHi then false else if aHi - aLo == 1 && eqBytesAt allowed aLo "*" then allowWildcard
   else let (oLo, oHi) := trimWsRange origin 0 origin.utf8ByteSize; oLo < oHi && originAllowMatchesLoop allowed aLo origin oLo oHi (aHi - aLo + 2)
 
-def checkOriginAndFetchSite (req : ParsedReqHead) (allowedOrigins? : Option String) (allowEmptyOrigin : Bool) (label : String) : Except (Nat × String) Unit :=
+def checkOriginAndFetchSite (req : ParsedReqHead) (allowedOrigins? : Option String) (allowEmptyOrigin : Bool) (label : String) (requireHttps : Bool := false) : Except (Nat × String) Unit :=
   if req.dupOrigin || req.dupSfs then .error (400, "duplicate origin or fetch-metadata header")
   else if req.origin?.isSome || req.secFetchSite?.isSome then
+    let allowWild := !req.hasCookie && req.auth?.isNone
     let allowed? := allowedOrigins?.bind fun s => let t := trimWs s; if t.isEmpty then none else some t
-    let originExplicitOk := match req.origin?, allowed? with | some orig, some allow => isOriginExplicitlyAllowed allow orig | _, _ => false
+    let originExplicitOk := match req.origin?, allowed? with | some orig, some allow => isOriginExplicitlyAllowed allow orig allowWild | _, _ => false
     let originFail := match req.origin? with
       | some orig =>
           let ot := trimWs orig
-          !(allowEmptyOrigin && ot.isEmpty) && !(match allowed? with | some allow => isOriginExplicitlyAllowed allow ot | none => req.host?.any (isOriginMatchingHost ot ·))
+          !(allowEmptyOrigin && ot.isEmpty) && !(match allowed? with | some allow => isOriginExplicitlyAllowed allow ot allowWild | none => req.host?.any (isOriginMatchingHost ot · requireHttps))
       | none => false
     if originFail then .error (403, s!"cross-origin {label} rejected")
     else match req.secFetchSite? with
@@ -380,6 +428,10 @@ theorem isOriginMatchingHost_rejects_bad_scheme (origin host : String)
     (h1 : startsWithCI (trimWs origin) "http://" = false) (h2 : startsWithCI (trimWs origin) "https://" = false) :
     isOriginMatchingHost origin host = false := by
   unfold isOriginMatchingHost; dsimp only; split <;> simp [h1, h2]
+
+theorem isOriginMatchingHost_prod_rejects_http :
+    isOriginMatchingHost "http://app.example.com" "app.example.com" true = false ∧
+    isOriginMatchingHost "https://app.example.com" "app.example.com" true = true := by decide
 
 theorem checkOriginAndFetchSite_rejects_dup (req : ParsedReqHead) (allowed? : Option String) (allowEmpty : Bool) (label : String)
     (h : req.dupOrigin = true ∨ req.dupSfs = true) :
@@ -398,6 +450,17 @@ theorem checkOriginAndFetchSite_rejects_cross_site (req : ParsedReqHead) (sfs la
     (hsfs : req.secFetchSite? = some sfs) (h1 : eqCI (trimWs sfs) "same-origin" = false) (h2 : eqCI (trimWs sfs) "none" = false) :
     checkOriginAndFetchSite req none false label = .error (403, s!"cross-site {label} rejected") := by
   simp [checkOriginAndFetchSite, hdupO, hdupS, horig, hsfs, h1, h2]
+
+private theorem trimWs_star : trimWs "*" = "*" := by decide
+private theorem isOriginExplicitlyAllowed_star_false (orig : String) : isOriginExplicitlyAllowed "*" orig false = false := by
+  have h1 : trimWsRange "*" 0 "*".utf8ByteSize = (0, 1) := by decide
+  have h2 : eqBytesAt "*" 0 "*" = true := by decide
+  unfold isOriginExplicitlyAllowed; rw [h1]; simp [h2]
+
+theorem checkOriginAndFetchSite_rejects_wildcard_with_cookie (req : ParsedReqHead) (orig label : String)
+    (hdupO : req.dupOrigin = false) (hdupS : req.dupSfs = false) (hck : req.hasCookie = true) (horig : req.origin? = some orig) :
+    checkOriginAndFetchSite req (some "*") false label = .error (403, s!"cross-origin {label} rejected") := by
+  simp [checkOriginAndFetchSite, hdupO, hdupS, hck, horig, trimWs_star, isOriginExplicitlyAllowed_star_false]
 
 structure StaticTarget where (relPath mime : String) (isHead noStore isBuildId : Bool) (isHashed : Bool := false) deriving BEq
 

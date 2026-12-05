@@ -83,7 +83,14 @@ fullstack AuthApp:
   server AuthApi
   client AuthShell
   title "Auth Test App"
-check_decls [CloudAuth.shortSession, CloudAuth.hasGoogle, CloudAuth.notManaged]
+check_decls [CloudAuth.shortSession, CloudAuth.hasGoogle, CloudAuth.notManaged,
+  Qed.Auth.validateJwtClaims_rejects_multi_aud_missing_azp, Qed.Auth.validateJwtClaims_rejects_wrong_azp,
+  Qed.Auth.validateJwtClaims_rejects_missing_iat, Qed.Auth.validateJwtClaims_rejects_future_iat,
+  Qed.Auth.validateJwtClaims_rejects_stale_iat, Qed.Auth.validateJwtClaims_rejects_nbf,
+  Qed.Auth.validateJwtClaims_rejects_wrong_nonce, Qed.Server.SetCookie.effective_host_invariants,
+  Qed.Server.SetCookie.effectiveSecure_secure_prefix, Qed.Server.SetCookie.clear_invariants,
+  Qed.Server.SetCookie.clear_host_invariants, Qed.Server.AuthToken.rlsSessionTriple_nonUser_none,
+  Qed.Server.Webhook.splitHttpsOriginAndPath_query_fragment]
 expect_err "Invariant `BadAuthInv.tooShort` failed" in
   auth BadAuthInv:
     managed [google]

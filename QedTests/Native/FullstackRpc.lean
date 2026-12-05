@@ -51,8 +51,8 @@ private def gunzipBytes (gz : ByteArray) : IO (Except String ByteArray) :=
     let (code, _, err) ← runCmd "sh" #["-c", s!"gzip -dc '{gzFile}' > '{outFile}'"]
     if code != 0 then return .error s!"gzip -dc failed ({code}): {err}" else return .ok (← IO.FS.readBinFile outFile)
 
-private def checkGzipResp (c : TestChecker) (label : String) (res : Except String HttpResp) (rawWant : String) : IO Unit :=
-  c.checkHttp label res (headers := [("content-encoding", some "gzip"), ("vary", some "Accept-Encoding")]) (extra := fun r => do
+private def checkGzipResp (c : TestChecker) (label : String) (res : Except String HttpResp) (rawWant : String) (wantVary : String := "Accept-Encoding") : IO Unit :=
+  c.checkHttp label res (headers := [("content-encoding", some "gzip"), ("vary", some wantVary)]) (extra := fun r => do
     c.check s!"{label} smaller than raw ({r.body.size} < {rawWant.utf8ByteSize})" (r.body.size < rawWant.utf8ByteSize)
     c.expectOk s!"{label} gunzip" (← gunzipBytes r.body) fun raw => c.checkEq s!"{label} decompresses identically" (String.fromUTF8? raw) (some rawWant))
 
@@ -227,6 +227,7 @@ private def runKeepAliveAndFramingChecks (c : TestChecker) (port : UInt16) : IO 
   let manyHdrs := String.join (List.replicate 97 "X-H: 1\r\n")
   let bigHdr := String.ofList (List.replicate 66000 'a')
   let nulHdr := ("GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bad: a" ++ String.singleton (Char.ofNat 0) ++ "b\r\nConnection: close\r\n\r\n").toUTF8
+  let ctlHdr := ("GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Ctl: a" ++ String.singleton (Char.ofNat 1) ++ "b\r\nConnection: close\r\n\r\n").toUTF8
   forList [
       ("413 Content-Length > 32MB", s!"POST /echo-cookie HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 33554433\r\nConnection: close\r\n\r\n".toUTF8, 413),
       ("431 too many headers (>=96)", s!"GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{manyHdrs}Connection: close\r\n\r\n".toUTF8, 431),
@@ -234,7 +235,11 @@ private def runKeepAliveAndFramingChecks (c : TestChecker) (port : UInt16) : IO 
       ("501 Transfer-Encoding unsupported", s!"POST /echo-cookie HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".toUTF8, 501),
       ("400 conflicting Content-Length", s!"POST /echo-cookie HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nab".toUTF8, 400),
       ("400 bare LF line ending", s!"GET /_qed/health HTTP/1.1\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".toUTF8, 400),
-      ("400 NUL byte in headers", nulHdr, 400)] fun (lbl, raw, wantSt) =>
+      ("400 NUL byte in headers", nulHdr, 400),
+      ("400 CTL byte in header value", ctlHdr, 400),
+      ("400 malformed Host with path", "GET /_qed/health HTTP/1.1\r\nHost: evil.com/path\r\nConnection: close\r\n\r\n".toUTF8, 400),
+      ("400 malformed Host with userinfo", "GET /_qed/health HTTP/1.1\r\nHost: user@evil.com\r\nConnection: close\r\n\r\n".toUTF8, 400),
+      ("400 duplicate Authorization header", s!"GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\nConnection: close\r\n\r\n".toUTF8, 400)] fun (lbl, raw, wantSt) =>
     c.checkRawStatus port s!"[http-malformed] {lbl}" raw wantSt
 
 private def runWebEssentialsSuite (c : TestChecker) : IO Unit :=
@@ -245,24 +250,55 @@ private def runWebEssentialsSuite (c : TestChecker) : IO Unit :=
     let (hashedFile, plainFile, tinyFile) := (s!"{dir}/bundle.deadbeef.mjs", s!"{dir}/app_plain.js", s!"{dir}/tiny.js")
     IO.FS.writeFile hashedFile jsContent; IO.FS.writeFile plainFile plainContent; IO.FS.writeFile tinyFile tinyContent
     let authSecret := "web-essentials-hmac-secret"; let aliceTok ← signSessionToken authSecret "alice"
+    let aliceV2 ← Qed.Auth.Oidc.signSessionCookieV2 authSecret { userId := "alice", claims := [("email_verified", "true")] } 3600
     try
-      withNativeServer c "[web-essentials] child native server healthy" dir #[("QED_WORKERS", some "2"), ("QED_AUTH_SECRET", some authSecret)] (dev := false) fun srv => do
+      withNativeServer c "[web-essentials] child native server healthy" dir #[("QED_AUTH_SECRET", some authSecret), ("WEB_ESS_WH_SECRET", some "wh-secret-42")] (dev := false) (workers := 2) fun srv => do
         runStaticEdgeChecks c srv.port jsContent plainContent tinyContent
-        c.checkHttp "[web-essentials] GET /robots.txt" (← httpReq srv.port "GET" "/robots.txt") (bodyEq? := some "User-agent: *\nAllow: /\n")
+        c.checkHttp "[web-essentials] GET /robots.txt" (← httpReq srv.port "GET" "/robots.txt")
+          (headers := [("strict-transport-security", some defaultHsts), ("referrer-policy", some defaultReferrerPolicy),
+            ("permissions-policy", some defaultPermissionsPolicy), ("x-frame-options", some defaultXFrameOptions)])
+          (bodyEq? := some "User-agent: *\nAllow: /\n")
         c.checkStatus "[web-essentials] unauth POST /webhook rejected 401" (← httpReq srv.port "POST" "/webhook" #[] "{}".toUTF8) 401
         forList [
             ("auth POST /webhook", "/webhook", #[("Authorization", s!"Bearer {aliceTok}")], "{}", "auth POST /webhook emitted Set-Cookie wh_seen=1", ["wh_seen=1", "HttpOnly", "SameSite=Lax"]),
             ("POST /echo-cookie", "/echo-cookie", #[], "val123\r\nX-Inject: bad", "POST /echo-cookie emitted sanitized HttpOnly SameSite=Lax cookie", ["echo_ck=val123X-Inject: bad", "HttpOnly", "SameSite=Lax"])] fun (lbl, path, hdrs, body, cLbl, ckFlags) => do
-          c.checkHttp s!"[web-essentials] {lbl}" (← httpReq srv.port "POST" path hdrs body.toUTF8) (bodyEq? := some "{\"ok\":true}") (extra := (·.checkCookieFlag c s!"[web-essentials] {cLbl}" ckFlags))
-        c.checkHttp "[web-essentials] RPC login" (← httpRpc srv.port "WebEssentialsSrv" "login" (Qed.Proto.encode "sess_tok_42")) (extra := fun r => do
-          c.checkEq "[web-essentials] RPC login payload" (Qed.Proto.decode (α := String) r.body) (.ok "ok")
-          r.checkCookieFlag c "[web-essentials] RPC login emitted Set-Cookie qed_session" ["qed_session=sess_tok_42", "HttpOnly", "SameSite=Lax"])
+          c.checkHttp s!"[web-essentials] {lbl}" (← httpReq srv.port "POST" path hdrs body.toUTF8)
+            (headers := [("cache-control", some "private, no-store"), ("vary", some "Cookie")])
+            (bodyEq? := some "{\"ok\":true}") (extra := (·.checkCookieFlag c s!"[web-essentials] {cLbl}" ckFlags))
+        c.checkHttp "[web-essentials] RPC login" (← httpRpc srv.port "WebEssentialsSrv" "login" (Qed.Proto.encode "sess_tok_42"))
+          (headers := [("cache-control", some "private, no-store"), ("strict-transport-security", some defaultHsts)])
+          (extra := fun r => do
+            c.checkEq "[web-essentials] RPC login payload" (Qed.Proto.decode (α := String) r.body) (.ok "ok")
+            r.checkCookieFlag c "[web-essentials] RPC login emitted Set-Cookie qed_session" ["qed_session=sess_tok_42", "HttpOnly", "SameSite=Lax"])
+        c.checkHttp "[web-essentials] RPC clearDemo emits Secure clear cookie" (← httpRpc srv.port "WebEssentialsSrv" "clearDemo" (Qed.Proto.encode ()))
+          (headers := [("cache-control", some "private, no-store"), ("strict-transport-security", some defaultHsts)])
+          (extra := (·.checkCookieFlag c "[web-essentials] clearDemo Set-Cookie has Secure + Max-Age=0" ["sid=", "Path=/", "Max-Age=0", "Secure", "HttpOnly"]))
         runKeepAliveAndFramingChecks c srv.port
+        -- Default CSRF on cookie-accepting mutating custom HTTP routes, prod __Host- session cookie enforcement, and requires system(...) exemption
+        let (sameOrig, hostCk) := (s!"http://127.0.0.1:{srv.port}", ("Cookie", s!"__Host-qed_session={aliceV2}"))
+        c.checkStatusAll [
+          ("[http-csrf] cross-origin POST /echo-cookie rejected 403", httpReq srv.port "POST" "/echo-cookie" #[("Origin", "https://evil.example")] "x".toUTF8, 403),
+          ("[http-csrf] cross-site Sec-Fetch-Site POST /echo-cookie rejected 403", httpReq srv.port "POST" "/echo-cookie" #[("Sec-Fetch-Site", "cross-site")] "x".toUTF8, 403),
+          ("[http-csrf] duplicate Origin POST /echo-cookie rejected 400", httpReq srv.port "POST" "/echo-cookie" #[("Origin", sameOrig), ("Origin", sameOrig)] "x".toUTF8, 400),
+          ("[http-csrf] cross-origin POST /webhook with cookie rejected 403", httpReq srv.port "POST" "/webhook" #[hostCk, ("Origin", "https://evil.example")] "{}".toUTF8, 403),
+          ("[http-cookie] plain qed_session cookie rejected in prod mode 401", httpReq srv.port "POST" "/webhook" #[("Cookie", s!"qed_session={aliceV2}"), ("Origin", sameOrig)] "{}".toUTF8, 401),
+          ("[http-cookie] __Host-qed_session cookie + same-origin accepted 200", httpReq srv.port "POST" "/webhook" #[hostCk, ("Origin", sameOrig)] "{}".toUTF8, 200),
+          ("[http-sys] requires system(...) rejects cookie-only auth 401", httpReq srv.port "POST" "/system-hook" #[hostCk] "{}".toUTF8, 401)]
+        c.checkHttp "[http-sys] requires system(...) exempt from CSRF and strips session cookie"
+          (← httpReq srv.port "POST" "/system-hook" #[hostCk, ("Origin", "https://stripe.example"), ("Sec-Fetch-Site", "cross-site"), ("X-Webhook-Secret", "wh-secret-42")] "{}".toUTF8)
+          (bodyEq? := some "{\"ok\":true,\"isSession\":false}")
         c.checkHttp "[web-essentials] GET /events SSE" (← httpReq srv.port "GET" "/events")
           (headers := [("content-type", some "text/event-stream; charset=utf-8"), ("cache-control", some "no-cache")]) (bodyEq? := some "event: greeting\nid: 1\ndata: hello\n\ndata: world\n\n")
-        c.checkHttp "[web-essentials] SSR GET /" (← httpReq srv.port "GET" "/")
+        c.checkHttp "[web-essentials] SSR GET / (public prod)" (← httpReq srv.port "GET" "/")
+          (headers := [("strict-transport-security", some defaultHsts), ("referrer-policy", some defaultReferrerPolicy),
+            ("permissions-policy", some defaultPermissionsPolicy), ("x-frame-options", some defaultXFrameOptions),
+            ("vary", some "Accept-Encoding"), ("cache-control", none)])
           (contains := ["<title>Home &lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;</title>", "<meta name=\"description\" content=\"Verified &quot;SSR&quot; &lt;head&gt;\">", "<link rel=\"canonical\" href=\"https://example.com/\">"])
           (notContains := ["<script>alert(1)</script>"]) (extra := (·.checkDefaultCsp c "[web-essentials] SSR GET / has strict default CSP"))
+        c.checkHttp "[web-essentials] SSR GET / (authenticated prod)" (← httpReq srv.port "GET" "/" #[hostCk])
+          (headers := [("strict-transport-security", some defaultHsts), ("cache-control", some "private, no-store"), ("vary", some "Accept-Encoding, Cookie")])
+        c.checkHttp "[web-essentials] SSR GET / (authenticated prod gzip)" (← httpReq srv.port "GET" "/" #[hostCk, ("Accept-Encoding", "gzip")])
+          (headers := [("strict-transport-security", some defaultHsts), ("cache-control", some "private, no-store"), ("vary", some "Accept-Encoding, Cookie")])
         c.checkHttp "[web-essentials] SSR GET /missing" (← httpReq srv.port "GET" "/missing") (status? := some 404) (contains := ["<title>404 Not Found</title>"])
         c.checkHttp "[web-essentials] SSR GET /old" (← httpReq srv.port "GET" "/old") (status? := some 302) (headers := [("location", some "/new")])
     finally rmRf hashedFile; rmRf plainFile; rmRf tinyFile
@@ -335,12 +371,12 @@ private def runCloudBooksSuite (c : TestChecker) : IO Unit := do
     withMockServer c "startMockExternal" (startMockExternal pemKey) (·.2.2) fun (extBase, mockRef, _) => do
       let saJson := Qed.Json.render (.obj [("client_email", .str "qed-test@proj.iam.gserviceaccount.com"), ("private_key", .str pemKey), ("token_uri", .str s!"{extBase}/oauth2/token")])
       let (authSecret, prevSecret, nowSec) := ("super-secret-hmac-key", "previous-rotated-hmac-key", (← Prim.nowMs).toNat / 1000)
-      let (validTok, validV1, rotatedV1, expiredV1) := (← signSessionToken authSecret "alice", ← signExpiringSessionToken authSecret "alice" (nowSec + 3600),
-        ← signExpiringSessionToken prevSecret "alice" (nowSec + 3600), ← signExpiringSessionToken authSecret "alice" 1)
+      let (legacyTok, validTok, validV1, rotatedV1, expiredV1) := (← signLegacySessionToken authSecret "alice", ← signSessionToken authSecret "alice",
+        ← signExpiringSessionToken authSecret "alice" (nowSec + 3600), ← signExpiringSessionToken prevSecret "alice" (nowSec + 3600), ← signExpiringSessionToken authSecret "alice" 1)
       let baseEnv : Array (String × Option String) := #[("QED_AUTH_SECRET", some authSecret), ("CF_D1_TOKEN", some "test-cf-d1-secret"), ("GCP_SA_JSON", some saJson),
-        ("QED_GCP_TOKEN_URL", some s!"{extBase}/oauth2/token"), ("QED_EXT_GCPSTORAGE_BASE", some extBase), ("QED_EXT_CLOUDFLARED1_BASE", some extBase)]
+        ("QED_EXT_GCPSTORAGE_BASE", some extBase), ("QED_EXT_CLOUDFLARED1_BASE", some extBase)]
       runTasks [
-        withNativeServer c "native server healthy" dir (baseEnv ++ #[("QED_WORKERS", some "4"), ("QED_AUTH_SECRET_PREV", some prevSecret)]) (dev := true) fun srv => do
+        withNativeServer c "native server healthy" dir (baseEnv ++ #[("QED_AUTH_SECRET_PREV", some prevSecret)]) (dev := true) (workers := 4) fun srv => do
           forList [("HTTP/1.1 without Host rejected 400", "GET /_qed/health HTTP/1.1\r\nConnection: close\r\n\r\n"),
               ("HTTP/1.1 duplicate Host rejected 400", "GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
               ("whitespace before colon rejected 400", "GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length : 0\r\nConnection: close\r\n\r\n")] fun (lbl, raw) =>
@@ -358,7 +394,8 @@ private def runCloudBooksSuite (c : TestChecker) : IO Unit := do
             ("RPC rejects non-protobuf Content-Type with 415", httpReq srv.port "POST" "/_qed/rpc/Catalog/list" #[ckHdr, ("Content-Type", "text/plain")] "a=1".toUTF8, 415),
             ("RPC accepts same-origin protobuf with 200", httpRpc srv.port "Catalog" "list" ByteArray.empty none #[ckHdr, sameOrig, ("Sec-Fetch-Site", "same-origin")], 200),
             ("v1 bearer token in qed_session cookie rejected 401", orderCk validV1, 401),
-            ("legacy HMAC token in qed_session cookie rejected 401", orderCk validTok, 401),
+            ("legacy HMAC token in qed_session cookie rejected 401", orderCk legacyTok, 401),
+            ("legacy non-expiring HMAC bearer rejected 401", postRpc "order" (orderReq 0 1) (some legacyTok), 401),
             ("v2 session cookie accepted in qed_session (hits requires 400)", orderCk validV2, 400),
             ("unauth order rejected 401", postRpc "order" (orderReq 0 1) none, 401),
             ("forged HMAC rejected 401", postRpc "order" (orderReq 0 1) (some ("alice." ++ String.ofList (List.replicate 64 '0'))), 401),
@@ -386,10 +423,14 @@ private def runCloudBooksSuite (c : TestChecker) : IO Unit := do
           c.check "all 8 concurrent orders returned 200" (← runParallelAll 8 do return match ← postRpc "order" (orderReq 0 1) (some validTok) with | .ok r => r.status == 200 | .error _ => false)
           c.checkEq "Cloudflare D1 received all 9 order queries" (← mockRef.get).d1Count 9
           let rawSsrRef ← IO.mkRef ""
-          c.checkHttp "native SSR GET /" (← httpReq srv.port "GET" "/" #[ckHdr]) (contains := ["id=\"qed-state\""])
+          c.checkHttp "native SSR GET /" (← httpReq srv.port "GET" "/" #[ckHdr])
+            (headers := [("cache-control", some "private, no-store"), ("vary", some "Accept-Encoding, Cookie"),
+              ("referrer-policy", some defaultReferrerPolicy), ("permissions-policy", some defaultPermissionsPolicy),
+              ("x-frame-options", some defaultXFrameOptions), ("strict-transport-security", none)])
+            (contains := ["id=\"qed-state\""])
             (extra := fun r => do r.checkDefaultCsp c "SSR HTML includes strict default Content-Security-Policy"; rawSsrRef.set r.bodyStr)
-          checkGzipResp c "SSR gzip GET /" (← httpReq srv.port "GET" "/" #[ckHdr, ("Accept-Encoding", "gzip")]) (← rawSsrRef.get),
-        withNativeServer c "rate-limited server healthy" dir (baseEnv ++ #[("QED_WORKERS", some "2"), ("QED_RATE_LIMIT_RPS", some "1"), ("QED_RATE_LIMIT_BURST", some "2"), ("QED_CSP", some "default-src 'none'")]) (dev := true) fun srvRl => do
+          checkGzipResp c "SSR gzip GET /" (← httpReq srv.port "GET" "/" #[ckHdr, ("Accept-Encoding", "gzip")]) (← rawSsrRef.get) (wantVary := "Accept-Encoding, Cookie"),
+        withNativeServer c "rate-limited server healthy" dir (baseEnv ++ #[("QED_RATE_LIMIT_RPS", some "1:2"), ("QED_CSP", some "default-src 'none'")]) (dev := true) (workers := 2) fun srvRl => do
           let rlAll ← (List.range 4).mapM fun _ => httpReq srvRl.port "GET" "/"
           c.checkHttp "rate-limit req 1" rlAll[0]! (headers := [("content-security-policy", some "default-src 'none'")])
           c.checkStatus "rate-limit req 2 allowed (200)" rlAll[1]! 200

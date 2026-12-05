@@ -62,9 +62,20 @@ theorem validOrigin_of_ite {P : Prop} [Decidable P] {a b : Except ApiError Strin
 
 namespace Webhook
 
+def splitAuthTail : List Char → List Char → List Char × List Char
+  | hostRev, [] | hostRev, '#' :: _ => (hostRev.reverse, ['/'])
+  | hostRev, '/' :: rest => (hostRev.reverse, '/' :: rest.takeWhile (· != '#'))
+  | hostRev, '?' :: rest => (hostRev.reverse, '/' :: '?' :: rest.takeWhile (· != '#'))
+  | hostRev, c :: rest => splitAuthTail (c :: hostRev) rest
+
 def splitHttpsOriginAndPath (raw : String) : String × String :=
-  match Qed.Str.splitChar (Qed.Str.drop raw 8) '/' with
-  | [] => (raw, "/") | host :: rest => ("https://" ++ host, if rest.isEmpty then "/" else "/" ++ Qed.Str.intercalate "/" rest)
+  let (hostCs, pathCs) := splitAuthTail [] (Qed.Str.toChars (Qed.Str.drop raw 8))
+  ("https://" ++ Qed.Str.ofListFast hostCs, Qed.Str.ofListFast pathCs)
+
+theorem splitHttpsOriginAndPath_query_fragment :
+    splitHttpsOriginAndPath "https://svc.run.app?x=1" = ("https://svc.run.app", "/?x=1") ∧
+    splitHttpsOriginAndPath "https://svc.run.app#frag" = ("https://svc.run.app", "/") ∧
+    splitHttpsOriginAndPath "https://svc.run.app/a?b=2#c" = ("https://svc.run.app", "/a?b=2") := by cbv; exact ⟨rfl, rfl, rfl⟩
 
 @[noinline, nospecialize] def postRaw {m : Type → Type} [Monad m] [MonadServer m] (url : WebhookUrl) (headers : List (String × String)) (body : Bytes) : m (Except ApiError OutboundResp) := do
   let (origin, path) := splitHttpsOriginAndPath url.raw

@@ -42,7 +42,7 @@ A standard project created with `qed new myapp` contains two files:
 - `lakefile.lean`: depends on `qed` and declares `lean_lib App`.
 - `App.lean` or `Web.lean`: main Qed module.
 
-`qed dev` and `qed build` locate the root module by checking `QED_JS_ROOT`, then `QED_WEB_ROOT`, then `Web.lean`, then `App.lean`, and finally `Examples/Counter.lean`. Inside that module, Qed detects the app mode in priority order:
+`qed dev` and `qed build` locate the root module by checking `--mod <Module>` (on `qed build`), then `QED_WEB_ROOT`, then `Web.lean`, then `App.lean`, and finally `Examples/Counter.lean`. Inside that module, Qed detects the app mode in priority order:
 
 1. The first `fullstack Name:` block, which builds client JavaScript and a native server with RPC, WebSockets, and SSR.
 2. A `Qed.run AppExpr` declaration for a standalone SSR app.

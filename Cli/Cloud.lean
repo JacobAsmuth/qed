@@ -22,7 +22,7 @@ deriving Inhabited
 json_obj_codec% CloudCredentials [apiBase, token, userId, email]
 
 private def credentialsPath : IO FilePath := do
-  if let some p ← nonEmptyEnv "QED_CREDENTIALS_FILE" then return FilePath.mk p
+  if let some d ← nonEmptyEnv "QED_CACHE_DIR" then return FilePath.mk d / "credentials.json"
   return FilePath.mk ((← nonEmptyEnv "HOME").getD ".") / ".config" / "qed" / "credentials.json"
 
 private def loadCredentials? : IO (Option CloudCredentials) := do
@@ -36,9 +36,24 @@ def hasSavedCredentials : IO Bool := (·.any (!·.token.isEmpty)) <$> loadCreden
 
 private def saveCredentials (c : CloudCredentials) : ExceptT String IO Unit := do
   let p ← liftIO credentialsPath
-  if let some dir := p.parent then IO.FS.createDirAll dir; discard <| liftIO (shQuiet "chmod" #["700", dir.toString])
-  if let some ty ← liftIO (symlinkType? p) then if ty != .file then throw s!"refusing to overwrite symlink or non-regular credentials file `{p}`"
-  IO.FS.writeFile p ((toJson c).render ++ "\n"); discard <| liftIO (shQuiet "chmod" #["600", p.toString])
+  if let some dir := p.parent then
+    if (← liftIO (symlinkType? dir)) == some .symlink then
+      throw s!"refusing to use symlinked credentials directory `{dir}`"
+    try IO.FS.createDirAll dir catch e => throw s!"failed to create credentials directory `{dir}`: {e}"
+    try IO.setAccessRights dir { user := { read := true, write := true, execution := true } }
+    catch e => throw s!"failed to set mode 0700 on `{dir}`: {e}"
+  if let some ty ← liftIO (symlinkType? p) then
+    if ty != .file then throw s!"refusing to overwrite symlink or non-regular credentials file `{p}`"
+  let tmp : FilePath := p.toString ++ s!".{← liftIO IO.monoNanosNow}.tmp"
+  if (← liftIO (symlinkType? tmp)).isSome then throw s!"refusing to overwrite existing temp file `{tmp}`"
+  try
+    IO.FS.writeFile tmp ""
+    IO.setAccessRights tmp { user := { read := true, write := true } }
+    IO.FS.writeFile tmp ((toJson c).render ++ "\n")
+    IO.FS.rename tmp p
+  catch e =>
+    liftIO (removeIfExists tmp)
+    throw s!"failed to securely write credentials file `{p}`: {e}"
 
 private def validateCloudApiBase (raw : String) : Except String String :=
   let u := normalizeApiBase raw
@@ -46,8 +61,8 @@ private def validateCloudApiBase (raw : String) : Except String String :=
   else .error s!"invalid Qed Cloud API URL `{redactArg raw}` (must be `https://<host>[:port]` or local loopback `http://127.0.0.1[:port]`)"
 
 private def resolveApiBase (flagApi? : Option String) (creds? : Option CloudCredentials) : ExceptT String IO String := do
-  let some raw := (← liftIO (optOrEnv flagApi? "QED_CLOUD_API")).orElse (fun _ => creds?.map (·.apiBase)) |>.orElse (fun _ => defaultCloudApiUrl?)
-    | throw "missing Qed Cloud API URL: pass `--api <url>` (e.g. `https://api.qed.cloud` or `http://127.0.0.1:8080`) or set `QED_CLOUD_API`"
+  let some raw := flagApi?.orElse (fun _ => creds?.map (·.apiBase)) |>.orElse (fun _ => defaultCloudApiUrl?)
+    | throw "missing Qed Cloud API URL: pass `--api <url>` (e.g. `https://api.qed.cloud` or `http://127.0.0.1:8080`)"
   liftP (validateCloudApiBase raw)
 
 private def resolveExplicitToken (flagToken? : Option String) (allowEnv : Bool := true) : ExceptT String IO (Option String) := do
@@ -168,7 +183,7 @@ private def collectSourceFilesLoop (rootReal : FilePath) (rootPfx : String) :
             if isBinarySourceExt name then pure { path := rel, content := encodeBase64 bytes, encoding := "base64" }
             else match String.fromUTF8? bytes with
               | some content => pure { path := rel, content, encoding := "utf8" }
-              | none => if rel.toLower.endsWith ".lean" then throw s!"source file `{rel}` is not valid UTF-8"
+              | none => if rel.toLower.endsWith ".lean" || rel.toLower.endsWith ".qed" then throw s!"source file `{rel}` is not valid UTF-8"
                         else pure { path := rel, content := encodeBase64 bytes, encoding := "base64" }
           return (nd, na.push file, nb + bytes.size, sk)
         else return (nd, na, nb, sk.addOther rel)
@@ -177,14 +192,6 @@ private def collectSourceFilesLoop (rootReal : FilePath) (rootPfx : String) :
 def collectSourceBundle (rootDir : FilePath) : ExceptT String IO SourceBundle := do
   let some rootReal ← liftIO (realPath? rootDir) | throw s!"project directory not found: `{rootDir}`"
   collectSourceFilesLoop rootReal (dirPrefix rootReal) 2000 [(rootReal, "")] #[] 0 {}
-
-private def isValidLeanToolchain (raw : String) : Bool :=
-  let line := ((raw.splitOn "\n").headD "").replace "\r" "" |>.cliTrim
-  let pfx := "leanprover/lean4:"
-  if !line.startsWith pfx then false
-  else
-    let ver := (line.drop pfx.length).toString
-    !ver.contains ".." && checkAsciiIdent 1 64 isAsciiAlnum (fun c => isAsciiAlnum c || c == '.' || c == '_' || c == '-') (s := ver)
 
 /-! ### Pure CLI Parsers & Query Builders -/
 
@@ -278,6 +285,17 @@ private def withCloudAuth {α : Type} (args : List String) (parse : List String 
 private def rejectLeadingDashFlags (cmdName : String) (args : List String) : Except String Unit :=
   match args.find? (·.startsWith "-") with | some f => .error s!"unknown `{cmdName}` flag: `{redactArg f}`" | none => .ok ()
 
+def isValidDeviceVerifyUrl (raw : String) : Bool :=
+  let u := raw.cliTrim
+  !u.isEmpty && !Env.hasCtrlOrWs u "@\\" &&
+  let originOf (scheme : String) : String :=
+    let rest := (u.drop scheme.length).toString
+    let h := ((rest.splitOn "/").headD rest |> fun s => (s.splitOn "?").headD s |> fun s => (s.splitOn "#").headD s)
+    scheme ++ h
+  if u.startsWith "https://" then (parseHttpsHostPort? (originOf "https://")).isSome
+  else if u.startsWith "http://" then isStrictLoopbackUrl (originOf "http://")
+  else false
+
 @[noinline] private def runLogin (args : List String) : ExceptT String IO UInt32 := do
   let (flagApi?, flagTok?, rest) ← liftP (parseCloudFlags args)
   if flagTok?.isSome then throw "`--token` is not valid for `qed login`"
@@ -285,6 +303,8 @@ private def rejectLeadingDashFlags (cmdName : String) (args : List String) : Exc
   let apiBase ← resolveApiBase flagApi? (← liftIO loadCredentials?)
   liftIO (step s!"starting Qed Cloud login at {apiBase}")
   let start : DeviceStartResp ← cloudHttpJson apiBase "POST" "/api/v1/cli/device" none (some (.obj []))
+  if !isValidDeviceVerifyUrl start.verifyUrl then
+    throw s!"server returned unsafe device verification URL `{redactArg start.verifyUrl}`"
   liftIO <| do IO.println s!"\n  Confirmation code: {bold start.userCode}\n  Approve in browser: {start.verifyUrl}\n"; (← IO.getStdout).flush
   if !rest.contains "--no-open" then
     let opener := if System.Platform.isOSX then "open" else "xdg-open"
@@ -491,9 +511,6 @@ private structure HostedDeployOpts where
       liftP (requireValid (isValidDeployName opts.deployName) s!"invalid deploy spec name `{redactArg opts.deployName}`")
       liftIO (step s!"bundling verified source for `{appSlug}` (root={mod}, env={opts.envStr})")
       let bundle ← collectSourceBundle (FilePath.mk ".")
-      if let some tc := bundle.files.find? (·.path == "lean-toolchain") then
-        if !isValidLeanToolchain tc.content then
-          throw "invalid `lean-toolchain`: expected `leanprover/lean4:<version>` (e.g. `leanprover/lean4:v4.28.0`)"
       let req : DeployUploadReq := { appSlug, env := opts.envStr, pr := opts.pr, mod, deployName := opts.deployName, bundle }; liftP req.validate
       let bodyBytes := (toJson req).render.toUTF8
       let maxUploadBytes : Nat := 30 * 1024 * 1024

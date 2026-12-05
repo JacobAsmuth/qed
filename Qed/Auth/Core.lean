@@ -30,10 +30,18 @@ def JwkKey.alg : JwkKey → JwtAlg | .rsa _ _ _ => .rs256 | .ecP256 _ _ _ => .es
 
 def parseJwk (j : Json) : Option JwkKey := do
   let kty ← j.strAt? "kty"; if let some u := j.strAt? "use" then guard (u == "sig")
+  if let some ops := j.get? "key_ops" then
+    match ops with | .arr xs => guard (xs.any (·.str? == some "verify")) | _ => failure
   let kid := j.strAtD "kid"; let b64 (k : String) := (j.strAt? k).bind fun s => (base64UrlDecode s).toOption
   match kty with
-  | "RSA" => let n ← b64 "n"; let e ← b64 "e"; guard (n.size >= 128 && !e.isEmpty); some (.rsa kid n e)
-  | "EC"  => guard (j.strAt? "crv" == some "P-256"); let x ← b64 "x"; let y ← b64 "y"; guard (x.size == 32 && y.size == 32); some (.ecP256 kid x y)
+  | "RSA" =>
+      if let some a := j.strAt? "alg" then guard (a == "RS256")
+      let n ← b64 "n"; let e ← b64 "e"
+      guard (n.size >= 256 && !e.isEmpty && !(e.size == 1 && e[0]! < 3) && (e[e.size - 1]! &&& 1) == 1)
+      some (.rsa kid n e)
+  | "EC"  =>
+      if let some a := j.strAt? "alg" then guard (a == "ES256")
+      guard (j.strAt? "crv" == some "P-256"); let x ← b64 "x"; let y ← b64 "y"; guard (x.size == 32 && y.size == 32); some (.ecP256 kid x y)
   | _ => none
 def parseJwks (j : Json) : Array JwkKey := ((j.arrAt "keys").filterMap parseJwk).toArray
 def findMatchingJwk (keys : Array JwkKey) (alg : JwtAlg) (kid? : Option String) : Option JwkKey :=
@@ -45,11 +53,19 @@ structure JwtHeader where (alg : JwtAlg) (kid? typ? : Option String := none) der
 structure CompactJwt where (signingInput : String) (signature : ByteArray) (header : JwtHeader) (payloadJson : Json)
 
 def splitCompactJwt (token : String) : Except String (String × String × String) :=
-  match token.splitOn "." with | [h, p, s] => if h.isEmpty || p.isEmpty || s.isEmpty then .error "jwt: empty segment" else .ok (h, p, s) | _ => .error "jwt: expected 3 dot-separated segments"
+  match token.splitOn "." with
+  | [h, p, s] =>
+      if h.isEmpty || p.isEmpty || s.isEmpty then .error "jwt: empty segment"
+      else if h.contains '=' || p.contains '=' || s.contains '=' then .error "jwt: padded base64url segment disallowed"
+      else .ok (h, p, s)
+  | _ => .error "jwt: expected 3 dot-separated segments"
 def parseJwtHeader (j : Json) : Except String JwtHeader := do
+  if (j.get? "crit").isSome then .error "jwt: unsupported critical header extension (`crit`)"
   let some algStr := j.strAt? "alg" | .error "jwt: missing `alg` header"
   let some alg := parseJwtAlg algStr | .error s!"jwt: disallowed algorithm `{algStr}` (only RS256 and ES256 are accepted)"
-  .ok { alg, kid? := j.strAt? "kid", typ? := j.strAt? "typ" }
+  let optStr (k : String) : Except String (Option String) := match j.get? k with
+    | none | some .null => .ok none | some (.str s) => .ok (some s) | _ => .error s!"jwt: invalid `{k}` header"
+  .ok { alg, kid? := ← optStr "kid", typ? := ← optStr "typ" }
 def parseCompactJwt (token : String) : Except String CompactJwt := do
   let (hB64, pB64, sB64) ← splitCompactJwt token; let header ← parseJwtHeader (← decodeBase64UrlJson hB64 "jwt header")
   .ok { signingInput := hB64 ++ "." ++ pB64, signature := ← base64UrlDecode sB64, header, payloadJson := ← decodeBase64UrlJson pB64 "jwt payload" }
@@ -57,32 +73,75 @@ def parseCompactJwt (token : String) : Except String CompactJwt := do
 def jsonToClaimString : Json → Option String
   | .str s => some s | .bool b => some (if b then "true" else "false") | .num n => some (if n.exponent == 0 then toString n.mantissa else Json.render (.num n)) | _ => none
 
-structure JwtClaims where (iss sub : String) (aud : List String) (exp : Nat) (nbf? iat? : Option Nat := none) (nonce? email? : Option String := none) (emailVerified : Bool := false) (flatClaims : List (String × String) := []) deriving Inhabited
+structure JwtClaims where
+  (iss sub : String) (aud : List String) (exp : Nat) (nbf? iat? : Option Nat := none)
+  (azp? nonce? email? : Option String := none) (emailVerified : Bool := false) (flatClaims : List (String × String) := [])
+deriving Inhabited
 def JwtClaims.claim (c : JwtClaims) (key : String) : Option String := Qed.lookupClaim c.flatClaims key
 def parseJwtClaims (j : Json) : Except String JwtClaims := do
   let some iss := j.strAt? "iss" | .error "jwt: missing `iss` claim"
   let some sub := j.strAt? "sub" | .error "jwt: missing `sub` claim"
-  let aud := match j.get? "aud" with | some (.str s) => [s] | some (.arr xs) => xs.filterMap (·.str?) | _ => []
+  if sub.contains '\x00' then .error "jwt: invalid `sub` claim"
+  let aud ← match j.get? "aud" with
+    | some (.str s) => .ok [s]
+    | some (.arr xs) => xs.mapM fun | .str s => .ok s | _ => .error "jwt: invalid `aud` claim"
+    | none => .ok []
+    | _ => .error "jwt: invalid `aud` claim"
   let some exp := j.natAt? "exp" | .error "jwt: missing or invalid `exp` claim"
+  let optNat (k : String) : Except String (Option Nat) := match j.get? k with
+    | none | some .null => .ok none | _ => (j.natAt? k).elim (.error s!"jwt: invalid `{k}` claim") (fun n => .ok (some n))
+  let optStr (k : String) : Except String (Option String) := match j.get? k with
+    | none | some .null => .ok none | some (.str s) => .ok (some s) | _ => .error s!"jwt: invalid `{k}` claim"
+  let nbf? ← optNat "nbf"; let iat? ← optNat "iat"; let azp? ← optStr "azp"; let nonce? ← optStr "nonce"
   let emailVerified := (j.boolAt? "email_verified").getD false
   let rawFlat := match j with | .obj fs => fs.filterMap fun (k, v) => if k == "email_verified" then none else (jsonToClaimString v).map (k, ·) | _ => []
-  .ok { iss, sub, aud, exp, nbf? := j.natAt? "nbf", iat? := j.natAt? "iat", nonce? := j.strAt? "nonce", email? := j.strAt? "email", emailVerified, flatClaims := rawFlat ++ [("email_verified", if emailVerified then "true" else "false")] }
+  .ok { iss, sub, aud, exp, nbf?, iat?, azp?, nonce?, email? := j.strAt? "email", emailVerified, flatClaims := rawFlat ++ [("email_verified", if emailVerified then "true" else "false")] }
 
-structure OidcValidationCfg where (issuer audience : String) (clockSkewSec : Nat := 60) (expectedNonce? : Option String := none) deriving Inhabited
+structure OidcValidationCfg where
+  (issuer audience : String) (clockSkewSec : Nat := 60) (expectedNonce? : Option String := none)
+  (clientId? : Option String := none) (maxIatAgeSec : Nat := 3600)
+deriving Inhabited
+def OidcValidationCfg.expectedClientId (cfg : OidcValidationCfg) : String := cfg.clientId?.getD cfg.audience
 structure VerifiedClaims (cfg : OidcValidationCfg) (nowSec : Nat) where
-  (claims : JwtClaims) (alg : JwtAlg) (hIss : claims.iss = cfg.issuer) (hAud : cfg.audience ∈ claims.aud) (hNotExpired : nowSec < claims.exp + cfg.clockSkewSec)
+  (claims : JwtClaims) (alg : JwtAlg) (hIss : claims.iss = cfg.issuer) (hAud : cfg.audience ∈ claims.aud)
+  (hAzpMulti : claims.aud.length > 1 → claims.azp?.isSome) (hAzpMatch : ∀ a, claims.azp? = some a → a = cfg.expectedClientId)
+  (hNotExpired : nowSec < claims.exp + cfg.clockSkewSec)
+  (hIat : ∃ iat, claims.iat? = some iat ∧ iat ≤ nowSec + cfg.clockSkewSec ∧ nowSec ≤ iat + cfg.maxIatAgeSec + cfg.clockSkewSec ∧ iat ≤ claims.exp)
   (hNbf : ∀ n, claims.nbf? = some n → n ≤ nowSec + cfg.clockSkewSec) (hSub : claims.sub ≠ "") (hNonce : ∀ en, cfg.expectedNonce? = some en → claims.nonce? = some en)
 
 section JwtValidation
 variable (cfg : OidcValidationCfg) (nowSec : Nat) (alg : JwtAlg) (c : JwtClaims)
 def validateJwtClaims : Except String (VerifiedClaims cfg nowSec) :=
-  if hIss : c.iss = cfg.issuer then if hAud : cfg.audience ∈ c.aud then if hExp : nowSec < c.exp + cfg.clockSkewSec then if hSub : c.sub ≠ "" then
-    if hNbf : c.nbf?.all (· ≤ nowSec + cfg.clockSkewSec) then
-      let hNbfPf : ∀ n, c.nbf? = some n → n ≤ nowSec + cfg.clockSkewSec := fun n hn => by simp [hn] at hNbf; exact hNbf
-      match hNonceCase : cfg.expectedNonce? with
-      | none => .ok ⟨c, alg, hIss, hAud, hExp, hNbfPf, hSub, fun _ h => by rw [hNonceCase] at h; cases h⟩
-      | some en => if hNm : c.nonce? = some en then .ok ⟨c, alg, hIss, hAud, hExp, hNbfPf, hSub, fun _ h => by rw [hNonceCase] at h; cases h; exact hNm⟩ else .error "jwt: nonce mismatch"
-    else .error "jwt: token not yet valid (`nbf`)" else .error "jwt: empty `sub` claim" else .error "jwt: token expired" else .error "jwt: audience mismatch" else .error "jwt: issuer mismatch"
+  if hIss : c.iss = cfg.issuer then
+    if hAud : cfg.audience ∈ c.aud then
+      if hAzpM : c.aud.length ≤ 1 ∨ c.azp?.isSome then
+        if hAzpEq : c.azp?.all (· == cfg.expectedClientId) then
+          if hExp : nowSec < c.exp + cfg.clockSkewSec then
+            match hIatCase : c.iat? with
+            | none => .error "jwt: missing `iat` claim"
+            | some iat =>
+                if hIatFut : iat ≤ nowSec + cfg.clockSkewSec then
+                  if hIatAge : nowSec ≤ iat + cfg.maxIatAgeSec + cfg.clockSkewSec then
+                    if hIatExp : iat ≤ c.exp then
+                      if hSub : c.sub ≠ "" then
+                        if hNbf : c.nbf?.all (· ≤ nowSec + cfg.clockSkewSec) then
+                          let hAzpMulti : c.aud.length > 1 → c.azp?.isSome := fun hgt => hAzpM.elim (fun hle => absurd hgt (Nat.not_lt.mpr hle)) id
+                          let hAzpMatch : ∀ a, c.azp? = some a → a = cfg.expectedClientId := fun a ha => by simp [ha] at hAzpEq; exact hAzpEq
+                          let hIatPf : ∃ i, c.iat? = some i ∧ i ≤ nowSec + cfg.clockSkewSec ∧ nowSec ≤ i + cfg.maxIatAgeSec + cfg.clockSkewSec ∧ i ≤ c.exp := ⟨iat, hIatCase, hIatFut, hIatAge, hIatExp⟩
+                          let hNbfPf : ∀ n, c.nbf? = some n → n ≤ nowSec + cfg.clockSkewSec := fun n hn => by simp [hn] at hNbf; exact hNbf
+                          match hNonceCase : cfg.expectedNonce? with
+                          | none => .ok ⟨c, alg, hIss, hAud, hAzpMulti, hAzpMatch, hExp, hIatPf, hNbfPf, hSub, fun _ h => by rw [hNonceCase] at h; cases h⟩
+                          | some en => if hNm : c.nonce? = some en then .ok ⟨c, alg, hIss, hAud, hAzpMulti, hAzpMatch, hExp, hIatPf, hNbfPf, hSub, fun _ h => by rw [hNonceCase] at h; cases h; exact hNm⟩ else .error "jwt: nonce mismatch"
+                        else .error "jwt: token not yet valid (`nbf`)"
+                      else .error "jwt: empty `sub` claim"
+                    else .error "jwt: `iat` exceeds `exp`"
+                  else .error "jwt: `iat` claim is too old"
+                else .error "jwt: `iat` claim is in the future"
+          else .error "jwt: token expired"
+        else .error "jwt: `azp` claim mismatch"
+      else .error "jwt: multi-audience token missing `azp` claim"
+    else .error "jwt: audience mismatch"
+  else .error "jwt: issuer mismatch"
 
 private theorem validateJwtClaims_err_of (hf : ∀ vc : VerifiedClaims cfg nowSec, vc.claims = c → False) : (validateJwtClaims cfg nowSec alg c).isOk = false := by
   cases h : validateJwtClaims cfg nowSec alg c with | error _ => rfl | ok vc => exfalso; apply hf vc; unfold validateJwtClaims at h; (repeat' ((try dsimp only at h); split at h <;> try cases h)); all_goals rfl
@@ -91,6 +150,20 @@ theorem validateJwtClaims_rejects_expired (h : ¬ (nowSec < c.exp + cfg.clockSke
 theorem validateJwtClaims_rejects_wrong_issuer (h : c.iss ≠ cfg.issuer) : (validateJwtClaims cfg nowSec alg c).isOk = false := validateJwtClaims_err_of cfg nowSec alg c fun vc hc => h (hc ▸ vc.hIss)
 theorem validateJwtClaims_rejects_wrong_audience (h : cfg.audience ∉ c.aud) : (validateJwtClaims cfg nowSec alg c).isOk = false := validateJwtClaims_err_of cfg nowSec alg c fun vc hc => h (hc ▸ vc.hAud)
 theorem validateJwtClaims_rejects_empty_sub (h : c.sub = "") : (validateJwtClaims cfg nowSec alg c).isOk = false := validateJwtClaims_err_of cfg nowSec alg c fun vc hc => vc.hSub (hc ▸ h)
+theorem validateJwtClaims_rejects_multi_aud_missing_azp (hLen : c.aud.length > 1) (hAzp : c.azp? = none) : (validateJwtClaims cfg nowSec alg c).isOk = false :=
+  validateJwtClaims_err_of cfg nowSec alg c fun vc hc => by have h := vc.hAzpMulti (hc ▸ hLen); rw [hc, hAzp] at h; cases h
+theorem validateJwtClaims_rejects_wrong_azp (a : String) (hAzp : c.azp? = some a) (hne : a ≠ cfg.expectedClientId) : (validateJwtClaims cfg nowSec alg c).isOk = false :=
+  validateJwtClaims_err_of cfg nowSec alg c fun vc hc => hne (vc.hAzpMatch a (hc ▸ hAzp))
+theorem validateJwtClaims_rejects_missing_iat (h : c.iat? = none) : (validateJwtClaims cfg nowSec alg c).isOk = false :=
+  validateJwtClaims_err_of cfg nowSec alg c fun vc hc => by rcases vc.hIat with ⟨_, hi, _⟩; rw [hc, h] at hi; cases hi
+theorem validateJwtClaims_rejects_future_iat (iat : Nat) (h : c.iat? = some iat) (hf : ¬ (iat ≤ nowSec + cfg.clockSkewSec)) : (validateJwtClaims cfg nowSec alg c).isOk = false :=
+  validateJwtClaims_err_of cfg nowSec alg c fun vc hc => by rcases vc.hIat with ⟨i, hi, hle, _⟩; rw [hc, h] at hi; cases hi; exact hf hle
+theorem validateJwtClaims_rejects_stale_iat (iat : Nat) (h : c.iat? = some iat) (hs : ¬ (nowSec ≤ iat + cfg.maxIatAgeSec + cfg.clockSkewSec)) : (validateJwtClaims cfg nowSec alg c).isOk = false :=
+  validateJwtClaims_err_of cfg nowSec alg c fun vc hc => by rcases vc.hIat with ⟨i, hi, _, hage, _⟩; rw [hc, h] at hi; cases hi; exact hs hage
+theorem validateJwtClaims_rejects_nbf (n : Nat) (h : c.nbf? = some n) (hn : ¬ (n ≤ nowSec + cfg.clockSkewSec)) : (validateJwtClaims cfg nowSec alg c).isOk = false :=
+  validateJwtClaims_err_of cfg nowSec alg c fun vc hc => hn (vc.hNbf n (hc ▸ h))
+theorem validateJwtClaims_rejects_wrong_nonce (en : String) (hExp : cfg.expectedNonce? = some en) (hne : c.nonce? ≠ some en) : (validateJwtClaims cfg nowSec alg c).isOk = false :=
+  validateJwtClaims_err_of cfg nowSec alg c fun vc hc => hne (hc ▸ vc.hNonce en hExp)
 end JwtValidation
 
 def isSafeReturnTo (s : String) : Bool :=
@@ -141,7 +214,7 @@ def decodeSessionPayloadV2Raw (raw : String) : Except String SessionPayloadV2 :=
   | none => (Json.parse raw).mapError (s!"session: invalid JSON: {·}") |>.bind fun j =>
       match j.strAt? "sub" with
       | none => .error "session: missing `sub`"
-      | some uid => if uid.isEmpty then .error "session: empty `sub`"
+      | some uid => if uid.isEmpty || uid.contains '\x00' then .error "session: empty or invalid `sub`"
           else .ok { userId := uid, claims := match j.get? "claims" with | some (.obj kvs) => kvs.filterMap fun (k, v) => v.str?.map (k, ·) | _ => [] }
 
 def decodeSessionPayloadV2Bytes (bs : ByteArray) : Option SessionPayloadV2 := (String.fromUTF8? bs).bind fun raw => (decodeSessionPayloadV2Raw raw).toOption

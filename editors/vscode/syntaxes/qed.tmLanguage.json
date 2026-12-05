@@ -1,0 +1,343 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Qed",
+  "scopeName": "source.qed",
+  "fileTypes": [
+    "qed"
+  ],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#style-block-top" },
+    { "include": "#style-block-nested" },
+    { "include": "#top-declarations" },
+    { "include": "#expression" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-dash.qed",
+          "match": "--.*$"
+        },
+        {
+          "include": "#block-comment"
+        }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.qed",
+      "begin": "/-",
+      "end": "-/",
+      "patterns": [
+        { "include": "#block-comment" }
+      ]
+    },
+    "style-block-top": {
+      "name": "meta.style.block.qed",
+      "begin": "^(style|tokens)\\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\\s+(extends)\\s+([A-Za-z_][A-Za-z0-9_.]*))?\\s*(:)\\s*$",
+      "beginCaptures": {
+        "1": { "name": "storage.type.qed" },
+        "2": { "name": "entity.name.type.style.qed" },
+        "3": { "name": "keyword.other.qed" },
+        "4": { "name": "entity.other.inherited-class.qed" },
+        "5": { "name": "punctuation.separator.colon.qed" }
+      },
+      "end": "^(?=\\S)",
+      "patterns": [
+        { "include": "#style-body" }
+      ]
+    },
+    "style-block-nested": {
+      "name": "meta.style.block.nested.qed",
+      "begin": "^(  )(style)\\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\\s+(extends)\\s+([A-Za-z_][A-Za-z0-9_.]*))?\\s*(:)\\s*$",
+      "beginCaptures": {
+        "2": { "name": "storage.type.qed" },
+        "3": { "name": "entity.name.type.style.qed" },
+        "4": { "name": "keyword.other.qed" },
+        "5": { "name": "entity.other.inherited-class.qed" },
+        "6": { "name": "punctuation.separator.colon.qed" }
+      },
+      "end": "^(?=(?:\\S|  \\S))",
+      "patterns": [
+        { "include": "#style-body" }
+      ]
+    },
+    "style-body": {
+      "patterns": [
+        { "include": "#comments" },
+        {
+          "name": "meta.style.invariant.qed",
+          "match": "^\\s*(invariant)\\b(.*)$",
+          "captures": {
+            "1": { "name": "keyword.control.verify.qed" },
+            "2": {
+              "patterns": [
+                { "include": "#expression" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "keyword.control.at-rule.css.qed",
+          "match": "@(?:media|keyframes|supports|container|layer)\\b"
+        },
+        {
+          "name": "keyword.other.style-section.qed",
+          "match": "^\\s*(?:dark|light|reset|from|to)(?=\\s*:)"
+        },
+        {
+          "name": "entity.other.attribute-name.pseudo-class.css.qed",
+          "match": "(?:^|\\s)::?[a-z][a-z0-9-]*"
+        },
+        {
+          "name": "meta.property.css.qed",
+          "match": "^\\s*([a-z][a-z0-9-]*)(:)\\s*(.*)$",
+          "captures": {
+            "1": { "name": "support.type.property-name.css.qed" },
+            "2": { "name": "punctuation.separator.key-value.css.qed" },
+            "3": {
+              "patterns": [
+                { "include": "#css-values" }
+              ]
+            }
+          }
+        },
+        { "include": "#css-values" }
+      ]
+    },
+    "css-values": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        {
+          "name": "constant.other.color.rgb-value.css.qed",
+          "match": "#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})\\b"
+        },
+        {
+          "name": "constant.numeric.css.qed",
+          "match": "\\b\\d+(?:\\.\\d+)?(?:rem|em|px|vh|vw|vmin|vmax|ch|ex|fr|ms|s|deg|rad|turn|%)\\b"
+        },
+        {
+          "name": "constant.numeric.qed",
+          "match": "\\b\\d+(?:\\.\\d+)?\\b"
+        },
+        {
+          "name": "variable.other.token.qed",
+          "match": "\\b[A-Z][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)+\\b"
+        },
+        {
+          "name": "support.constant.property-value.css.qed",
+          "match": "\\b(?:auto|none|inherit|initial|unset|flex|grid|block|inline|inline-block|inline-flex|relative|absolute|fixed|sticky|center|space-between|space-around|space-evenly|flex-start|flex-end|stretch|column|row|wrap|nowrap|pointer|not-allowed|solid|dashed|dotted|hidden|scroll|visible|bold|normal|italic|uppercase|lowercase|capitalize|transparent|currentColor)\\b"
+        }
+      ]
+    },
+    "top-declarations": {
+      "patterns": [
+        {
+          "match": "^\\s*(?:(private|public|mut)\\s+)?(component|server|service|database|schema|enum|router|external|auth|fullstack|deploy|namespace)\\s+([A-Za-z_][A-Za-z0-9_.]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.qed" },
+            "2": { "name": "storage.type.qed" },
+            "3": { "name": "entity.name.type.qed" }
+          }
+        },
+        {
+          "match": "^\\s*(?:(private|public|mut)\\s+)?(fn|action|rpc|get|post|put|patch|delete|ws|channel|query|subscribe)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.qed" },
+            "2": { "name": "keyword.declaration.function.qed" },
+            "3": { "name": "entity.name.function.qed" }
+          }
+        },
+        {
+          "match": "^\\s*(invariant|example|rejects)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.control.verify.qed" },
+            "2": { "name": "entity.name.function.invariant.qed" }
+          }
+        },
+        {
+          "match": "^\\s*(table)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.table.qed" },
+            "2": { "name": "entity.name.type.table.qed" }
+          }
+        },
+        {
+          "match": "^\\s*(state|ephemeral|prop|bind|collection|session|const|field|port|event)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.field.qed" },
+            "2": { "name": "variable.other.member.qed" }
+          }
+        }
+      ]
+    },
+    "expression": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        { "include": "#jsx-close-tag" },
+        { "include": "#jsx-open-tag" },
+        { "include": "#keywords" },
+        { "include": "#types" },
+        { "include": "#constants" },
+        { "include": "#dot-variant" },
+        { "include": "#numbers" },
+        { "include": "#operators" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.interpolated.qed",
+          "begin": "\\bf\"",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.string.begin.qed" }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.qed" }
+          },
+          "patterns": [
+            { "include": "#string-escape" },
+            {
+              "name": "meta.interpolation.qed",
+              "begin": "\\{",
+              "beginCaptures": {
+                "0": { "name": "punctuation.section.embedded.begin.qed" }
+              },
+              "end": "\\}",
+              "endCaptures": {
+                "0": { "name": "punctuation.section.embedded.end.qed" }
+              },
+              "patterns": [
+                { "include": "#expression" }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.qed",
+          "begin": "\"",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.string.begin.qed" }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.qed" }
+          },
+          "patterns": [
+            { "include": "#string-escape" }
+          ]
+        }
+      ]
+    },
+    "string-escape": {
+      "name": "constant.character.escape.qed",
+      "match": "\\\\(?:[\\\\\"nrtbf/'{}]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})"
+    },
+    "jsx-close-tag": {
+      "name": "meta.tag.jsx.close.qed",
+      "match": "(</)(?:([A-Z][A-Za-z0-9_.]*)|([a-z][A-Za-z0-9_-]*))(>)",
+      "captures": {
+        "1": { "name": "punctuation.definition.tag.begin.qed" },
+        "2": { "name": "support.class.component.qed" },
+        "3": { "name": "entity.name.tag.html.qed" },
+        "4": { "name": "punctuation.definition.tag.end.qed" }
+      }
+    },
+    "jsx-open-tag": {
+      "name": "meta.tag.jsx.open.qed",
+      "begin": "(<)(?:([A-Z][A-Za-z0-9_.]*)|([a-z][A-Za-z0-9_-]*))(?=[\\s/>])",
+      "beginCaptures": {
+        "1": { "name": "punctuation.definition.tag.begin.qed" },
+        "2": { "name": "support.class.component.qed" },
+        "3": { "name": "entity.name.tag.html.qed" }
+      },
+      "end": "(/?)(>)",
+      "endCaptures": {
+        "1": { "name": "punctuation.definition.tag.end.qed" },
+        "2": { "name": "punctuation.definition.tag.end.qed" }
+      },
+      "patterns": [
+        { "include": "#comments" },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_-]*)\\s*(=)",
+          "captures": {
+            "1": { "name": "entity.other.attribute-name.qed" },
+            "2": { "name": "keyword.operator.assignment.qed" }
+          }
+        },
+        { "include": "#strings" },
+        {
+          "name": "meta.embedded.expression.jsx.qed",
+          "begin": "\\{",
+          "beginCaptures": {
+            "0": { "name": "punctuation.section.embedded.begin.qed" }
+          },
+          "end": "\\}",
+          "endCaptures": {
+            "0": { "name": "punctuation.section.embedded.end.qed" }
+          },
+          "patterns": [
+            { "include": "#expression" }
+          ]
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.flow.qed",
+          "match": "\\b(?:if|elif|else|match|case|for|in|while|return|let|await|catch|pass|break|continue|do|try|finally|with|end)\\b"
+        },
+        {
+          "name": "keyword.control.verify.qed",
+          "match": "\\b(?:invariant|requires|ensures|policy|atomic|predict|rollback|on_confirm|fail|example|rejects|prove|for_each|holds_in|assuming|using|transition|old|mutating|where|expect|emits|by)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.qed",
+          "match": "\\b(?:and|or|not)\\b"
+        },
+        {
+          "name": "keyword.other.clause.qed",
+          "match": "\\b(?:import|public|private|open|module|prelude|view|head|title|description|canonical|meta|redirect|stylesheet|route|start|key|on_join|on_message|on_status|reconnect|use|env|secret|dev|local|url|base|provider|client|primary_key|immutable|unique|index|references|read|write|insert|update|delete|extends|status)\\b"
+        },
+        {
+          "name": "storage.type.qed",
+          "match": "\\b(?:component|server|service|database|schema|enum|router|external|auth|fullstack|deploy|style|tokens|table|state|ephemeral|prop|bind|collection|session|event|port|query|subscribe|action|fn|rpc|const|field)\\b"
+        }
+      ]
+    },
+    "types": {
+      "name": "support.type.builtin.qed",
+      "match": "\\b(?:Nat|Int|Float|Bool|String|Date|Html|Url|Resource|Cached|Form|Proto|Vector|Unit|Option|List|Array|IO|Prop|Type)\\b"
+    },
+    "constants": {
+      "name": "constant.language.qed",
+      "match": "\\b(?:true|false|none|some|ok|error|auth|ctx|row|result|uid)\\b"
+    },
+    "dot-variant": {
+      "match": "(?<=[^A-Za-z0-9_\\)\\]]|^)\\.([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "constant.other.enum.qed" }
+      }
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.duration.qed",
+          "match": "\\b\\d+(?:ms|sec|min|hr|day|s|m|h|d)\\b"
+        },
+        {
+          "name": "constant.numeric.qed",
+          "match": "\\b(?:0x[0-9a-fA-F]+|\\d+(?:\\.\\d+)?)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "name": "keyword.operator.qed",
+      "match": "(?:->|=>|<->|<=|>=|==|!=|\\+=|-=|\\*=|/=|%=|<<=|>>=|&=|\\|=|\\^=|\\*\\*|<<|>>|[+\\-*/%<>=!?&|^~])"
+    }
+  }
+}

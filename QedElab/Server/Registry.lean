@@ -27,7 +27,7 @@ structure ServerInfo where
   (methods : Array ServerMethodInfo) (channels jobs : Array String := #[]) (databases : Array Lean.Name := #[])
   (authName? authConfig? : Option Lean.Name := none)
   (hasOnCreateAccount hasOnSignIn hasHttpRoutes hasWsProject : Bool := false)
-  (blockingHttpRoutes cookieHttpRoutes sseHttpRoutes : Array (String × String) := #[])
+  (blockingHttpRoutes cookieHttpRoutes sseHttpRoutes nonCookieHttpRoutes : Array (String × String) := #[])
   (cookieRpcMethods : Array String := #[]) (wsHasBlocking : Bool := false)
 deriving Inhabited
 

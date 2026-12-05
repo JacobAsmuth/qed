@@ -2165,6 +2165,18 @@ private inductive DfsMode where
   | axioms (declName : Name) (cleanMods : Array Bool) (allowUnloadedLean : Bool := false) (tc : TcSummaryHints := {})
   | kernel (csimpRepls : Std.HashMap Name (Array Name)) (checkLeak : Bool)
 
+private def isCompilerAuxComp : Name → Bool
+  | .str _ s => s.startsWith "_" || s.startsWith "match_" || s.startsWith "spec_"
+  | .num _ _ => true
+  | .anonymous => false
+
+private def irAuxLoadedOwner? (env : Environment) (n : Name) : Option Name :=
+  let rec go : Name → Option Name
+    | .anonymous => none
+    | cur@(.str p _) | cur@(.num p _) =>
+        if isCompilerAuxComp cur && env.contains p then some p else go p
+  go n
+
 private def envDfsAux (mode : DfsMode) (env : Environment) :
     Nat → Std.HashSet Name → Array Name → Option ConstantInfo → Std.HashSet String → Except String (Std.HashSet Name × Std.HashSet String)
   | fuel, visited, stack, firstCi?, strLits =>
@@ -2195,16 +2207,23 @@ private def envDfsAux (mode : DfsMode) (env : Environment) :
                       else .error s!"kernel gate: `{d}` depends on disallowed axiom `{ax.name}` (only {allowedKernelAxioms} are permitted)"
                   | some ci => envDfsAux mode env fuel visited (pushConstDeps ci visited stack) none strLits
                   | none =>
-                      let r := n.getRoot
-                      if (r == `Lean || r == `Lake) && !isInitLeanConst tc n then
-                        let forbiddenLean := n == `Lean.ofReduceBool || n == `Lean.trustCompiler
-                        if !forbiddenLean && r == `Lean && allowLean then envDfsAux mode env fuel visited stack none strLits
-                        else .error s!"kernel gate: `{d}` depends on unloaded toolchain constant `{n}` (from `{r}.*`)"
-                      else if tc.scanned then
-                        match tc.badAxioms.get? n with
-                        | some bad => .error s!"kernel gate: `{d}` depends on disallowed axiom `{bad}` (only {allowedKernelAxioms} are permitted)"
-                        | none => envDfsAux mode env fuel visited stack none strLits
-                      else envDfsAux mode env fuel visited stack none strLits
+                      match irAuxLoadedOwner? env n with
+                      | some base =>
+                          let stack' := if base != n then pushUnseen visited stack base else stack
+                          envDfsAux mode env fuel visited stack' none strLits
+                      | none =>
+                          let r := n.getRoot
+                          if (r == `Lean || r == `Lake) && !isInitLeanConst tc n then
+                            let forbiddenLean := n == `Lean.ofReduceBool || n == `Lean.trustCompiler
+                            if !forbiddenLean && r == `Lean && allowLean then envDfsAux mode env fuel visited stack none strLits
+                            else .error s!"kernel gate: `{d}` depends on unloaded toolchain constant `{n}` (from `{r}.*`)"
+                          else if (r == `QedElab || r == `Qed || r == `Js || r == `Cli) && !allowLean then
+                            .error s!"kernel gate: `{d}` depends on unloaded framework/elaborator constant `{n}` (from `{r}.*`)"
+                          else if tc.scanned then
+                            match tc.badAxioms.get? n with
+                            | some bad => .error s!"kernel gate: `{d}` depends on disallowed axiom `{bad}` (only {allowedKernelAxioms} are permitted)"
+                            | none => envDfsAux mode env fuel visited stack none strLits
+                          else envDfsAux mode env fuel visited stack none strLits
               | .partials d checkedPriv privPartials tc =>
                   if !tc.scanned && (missingPrivateTcMod? env checkedPriv n).isSome then
                     .error s!"{needTcPrivPrefix}{(missingPrivateTcMod? env checkedPriv n).get!}"

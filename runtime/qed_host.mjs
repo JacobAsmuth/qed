@@ -66,7 +66,7 @@ function mountApp(app, isTimeTravel = false) {
     window.addEventListener('popstate', () => active?.urlChanged(location.pathname + location.search));
   }
   let disposed = false;
-  const aborts = new Map(), timers = {}, rawTimers = new Set(), wsConns = new Map();
+  const aborts = new Map(), timers = new Map(), rawTimers = new Set(), wsConns = new Map();
   const init = () => app.qed_init(W), localSnapshot = () => $.ioVal(app.qed_local_snapshot(W)), localRestore = (s) => app.qed_local_restore(s, W);
   const dehydrate = () => (typeof app.qed_dehydrate === 'function' ? $.ioVal(app.qed_dehydrate(W)) : '');
   const emitDev = (ev, extra) => typeof window !== 'undefined' && window.__qedDevHook?.(ev, { ...extra, state: tryRun(dehydrate, '') || '', locals: tryRun(localSnapshot, '') || '', ts: Date.now() });
@@ -84,7 +84,7 @@ function mountApp(app, isTimeTravel = false) {
   const g = (globalThis.__qed ||= {});
   g.nodes = [null]; g.free = []; g.sig = new Map(); g.sigVals = new Map(); g.ports ||= {};
   const trackAbort = (k) => { const c = new AbortController(); aborts.set(k, c); return c.signal; };
-  const clearKeyed = (k) => { if (timers[k]) { clearTimeout(timers[k]); delete timers[k]; } };
+  const clearKeyed = (k) => { const tid = timers.get(k); if (tid !== undefined) { clearTimeout(tid); timers.delete(k); } };
 
   g.fetchStream = (url, body, cid, did) => {
     const k = 's:' + did;
@@ -149,7 +149,7 @@ function mountApp(app, isTimeTravel = false) {
       case 'storage.get': effectDone(id, JSON.stringify(tryRun(() => localStorage.getItem(a), null))); break;
       case 'clipboard.read': (navigator.clipboard ? navigator.clipboard.readText() : Promise.resolve('')).then((t) => !disposed && effectDone(id, t), () => !disposed && effectDone(id, '')); break;
       case 'timer.after': { const tid = setTimeout(() => { rawTimers.delete(tid); if (!disposed) effectDone(id, ''); }, int0(a)); rawTimers.add(tid); break; }
-      case 'timer.afterKeyed': clearKeyed(a); timers[a] = setTimeout(() => { delete timers[a]; if (!disposed) effectDone(id, ''); }, int0(b)); break;
+      case 'timer.afterKeyed': clearKeyed(a); timers.set(a, setTimeout(() => { timers.delete(a); if (!disposed) effectDone(id, ''); }, int0(b))); break;
       case 'random.int': { const lo = int0(a), hi = int0(b); effectDone(id, String(lo + Math.floor(Math.random() * (hi - lo + 1)))); break; }
       case 'tz.offset': effectDone(id, String(-new Date().getTimezoneOffset())); break;
       case 'file.pick': pickFile(a, id, 0, false); break;
@@ -185,7 +185,7 @@ function mountApp(app, isTimeTravel = false) {
   const teardown = () => {
     disposed = true;
     for (const c of aborts.values()) c.abort(); aborts.clear();
-    for (const k of Object.keys(timers)) clearKeyed(k);
+    for (const tid of timers.values()) clearTimeout(tid); timers.clear();
     for (const tid of rawTimers) clearTimeout(tid); rawTimers.clear();
     for (const ws of wsConns.values()) tryRun(() => ws.close()); wsConns.clear();
   };

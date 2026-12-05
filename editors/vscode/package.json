@@ -1,0 +1,84 @@
+{
+  "name": "qed-lang",
+  "displayName": "Qed",
+  "description": "Syntax highlighting, snippets, and Language Server support for Qed (.qed) verified web apps.",
+  "version": "0.1.0",
+  "publisher": "qed-lang",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JacobAsmuth/qed"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Snippets"
+  ],
+  "activationEvents": [
+    "onLanguage:qed"
+  ],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Syntax highlighting and snippets remain available in Restricted Mode; the Qed Language Server requires a trusted workspace.",
+      "restrictedConfigurations": [
+        "qed.serverPath"
+      ]
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "qed",
+        "aliases": [
+          "Qed",
+          "qed"
+        ],
+        "extensions": [
+          ".qed"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "qed",
+        "scopeName": "source.qed",
+        "path": "./syntaxes/qed.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "qed",
+        "path": "./snippets/qed.json"
+      }
+    ],
+    "configuration": {
+      "title": "Qed",
+      "properties": {
+        "qed.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the `qed` CLI executable used to start `qed lsp`. Leave empty for automatic discovery (workspace node_modules, PATH, ~/.qed/bin/qed)."
+        },
+        "qed.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Traces the communication between VS Code and the Qed language server."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

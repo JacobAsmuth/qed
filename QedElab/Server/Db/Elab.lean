@@ -320,12 +320,13 @@ private def renderSqlLit? (s : Syntax) : Option String :=
   else renderPrincipalCallLit? u
 
 private def claimsJsonbSql : String := "COALESCE(NULLIF(current_setting('qed.claims', true), ''), '{}')::jsonb"
+private def userIdSql : String := "NULLIF(current_setting('qed.user_id', true), '')"
 private def renderClaimExpr? (k : String) : Option String :=
   if k.any (· == '\x00') then none
   else if k == "verified" then some s!"COALESCE(({claimsJsonbSql} ->> 'verified'), ({claimsJsonbSql} ->> 'email_verified'))"
   else some s!"({claimsJsonbSql} ->> {quoteSqlLit k})"
 private def isClaimSql (s : String) : Bool := Qed.Str.containsBytes s "current_setting('qed.claims', true)"
-private def isUserIdSql (s : String) : Bool := s == "current_setting('qed.user_id', true)"
+private def isUserIdSql (s : String) : Bool := s == userIdSql
 private def isPrincipalSql (s : String) : Bool := s == "current_setting('qed.principal', true)"
 private def mergeUnique (a b : Array String) : Array String := b.foldl pushUnique a
 private def isAnonDot (s : Syntax) : Bool :=
@@ -341,10 +342,10 @@ private def rlsUnaryProj? : Name → Option String
 
 private def rlsCtxChains : Array (List String × Bool × String) := #[
   (["true"], false, "TRUE"), (["false"], false, "FALSE"),
-  (["ctx", "userId"], true, "current_setting('qed.user_id', true)"),
+  (["ctx", "userId"], true, userIdSql),
   (["ctx", "principal"], true, "current_setting('qed.principal', true)"),
   (["ctx", "emailVerified"], true, s!"(({claimsJsonbSql} ->> 'email_verified') IS NOT DISTINCT FROM 'true')"),
-  (["ctx", "isAuthenticated"], true, "(current_setting('qed.user_id', true) IS NOT NULL AND current_setting('qed.user_id', true) <> '')")]
+  (["ctx", "isAuthenticated"], true, s!"({userIdSql} IS NOT NULL)")]
 
 @[noinline] private def renderSqlPredCoreGo : Nat → RlsRenderCtx → Syntax → Option (String × Array String)
   | 0, _, _ => none
@@ -357,7 +358,7 @@ private def rlsCtxChains : Array (List String × Bool × String) := #[
         let subTblName := stxIdStr (tgt.getArg 0); let subTbl ← rc.tables.find? (·.tableName == subTblName)
         let subCols := subTbl.cols.foldl (init := #[]) fun acc c => if c.encKey?.isNone then acc.push c.colName else acc
         let (bodySql, bodyRefs) ← renderSqlPredCoreGo fuel { rc with subAliases := rc.subAliases.push (aliasStr, subCols) } (stx.getArg 5)
-        some (s!"EXISTS (SELECT 1 FROM \"{subTblName}\" AS \"{aliasStr}\" WHERE {bodySql})", pushUnique bodyRefs subTblName)
+        some (s!"EXISTS (SELECT 1 FROM \"public\".\"{subTblName}\" AS \"{aliasStr}\" WHERE {bodySql})", pushUnique bodyRefs subTblName)
       else if k == ``qedCall then
         let callArgs := (stx.getArg 2).getSepArgs
         if rc.triggerMode && extractDottedChain? (stx.getArg 0) == some ["old"] && callArgs.size == 1 && callArgs[0]!.getKind == ``qedCallArgPos then
@@ -376,7 +377,7 @@ private def rlsCtxChains : Array (List String × Bool × String) := #[
                   let aInner := a.getArg 0
                   if isNoneIdent? aInner then pure (as.push "NULL", rs)
                   else let (s, r) ← recR aInner; pure (as.push s, mergeUnique rs r)
-                some (s!"{quotePgIdent sqlN}({", ".intercalate argSqls.toList})", argRefs)
+                some (s!"\"public\".{quotePgIdent sqlN}({", ".intercalate argSqls.toList})", argRefs)
           else none) then some defSql
         else match matchMethodCall? stx with
           | none => none
@@ -432,9 +433,7 @@ private def rlsCtxChains : Array (List String × Bool × String) := #[
           let (part, pRefs) ← do
             if (opStr == "==" || opStr == "!=") && (isNoneIdent? rhs || isNoneIdent? lhs) then
               let (eSql, eRefs) ← recR (if isNoneIdent? rhs then lhs else rhs)
-              let sql := if rc.forRls && isUserIdSql eSql then (if opStr == "!=" then s!"({eSql} IS NOT NULL AND {eSql} <> '')" else s!"({eSql} IS NULL OR {eSql} = '')")
-                else if opStr == "!=" then s!"({eSql} IS NOT NULL)" else s!"({eSql} IS NULL)"
-              pure (sql, eRefs)
+              pure (if opStr == "!=" then s!"({eSql} IS NOT NULL)" else s!"({eSql} IS NULL)", eRefs)
             else if opStr == "in" || opStr == "not in" then
               let (l, lRefs) ← recR lhs; let (isPrin, isClaim) := (rc.forRls && isPrincipalSql l, rc.forRls && isClaimSql l)
               let uArr := unwrapParens1 rhs; guard (uArr.getKind == ``qedArrLit)
@@ -451,6 +450,7 @@ private def rlsCtxChains : Array (List String × Bool × String) := #[
                 else let (l0, lR) ← recR lhs; if rc.forRls && isPrincipalSql l0 && isAnonDot rhs then pure (l0, lR, "''", #[]) else let (r0, rR) ← recR rhs; pure (l0, lR, r0, rR)
               let sql := if rc.forRls && (isClaimSql l || isClaimSql r) && (opStr == "==" || opStr == "!=") then
                   if opStr == "==" then s!"({l} IS NOT DISTINCT FROM {r})" else s!"({l} IS DISTINCT FROM {r})"
+                else if rc.forRls && (isUserIdSql l || isUserIdSql r) && opStr == "!=" then s!"({l} IS DISTINCT FROM {r})"
                 else if rc.forRls then s!"({l} {op} {r})" else s!"{l} {op} {r}"
               pure (sql, mergeUnique lRefs rRefs)
           pure (rhs, parts.push part, mergeUnique refs pRefs)
@@ -703,11 +703,24 @@ private def exprMentionsCol (colName : String) (stx : Syntax) : Bool :=
     | .search l => mkAppC `Qed.Server.Db.IndexMethod.search #[Syntax.mkStrLit l] | .hnsw op => mkAppC `Qed.Server.Db.IndexMethod.hnsw #[Syntax.mkStrLit op] | .ivfflat op => mkAppC `Qed.Server.Db.IndexMethod.ivfflat #[Syntax.mkStrLit op]
   mkAppC `Qed.Server.Db.IndexSchema.mk #[← mkStrListPure idx.exprs.toArray, quote idx.isUnique, methT, quote idx.whereSql?, ← mkSqlIdListPure (idx.pureCols.toArray.map (·.raw))]
 
-@[noinline] private def mkTableSchemaCmd (qctx : PureQuotCtx) (dbShort : String) (t : ParsedTable) (tables : Array ParsedTable)
+private def combineOrSql (a b : String) : String :=
+  if a == "TRUE" || b == "TRUE" then "TRUE" else if a == "FALSE" then b else if b == "FALSE" || a == b then a else s!"({a}) OR ({b})"
+
+@[noinline] private def mkColTyListPure (xs : Array (String × SqlColType)) : PureQuotM Term := do
+  mkListTerm (← Lang.mapPQ xs fun (cn, ty) => do mkPairTerm (← mkSqlIdentTermPure cn) (← mkSqlColTypeTermPure ty))
+
+@[noinline] private def mkRlsNarrowTermPure (kindTag : UInt8) (byCols : Array (String × SqlColType))
+    (sqlName : String) (cols : Array (String × SqlColType)) (whereSql : String) : PureQuotM Term := do
+  let kindT : Term ← if kindTag == 0 then pure (mkCIdent `Qed.Server.Db.RlsNarrowKind.readMeta)
+    else if kindTag == 2 then pure (mkCIdent `Qed.Server.Db.RlsNarrowKind.count)
+    else mkAppC `Qed.Server.Db.RlsNarrowKind.colRead #[← mkColTyListPure byCols]
+  mkAppC `Qed.Server.Db.RlsNarrowSchema.mk #[kindT, ← mkSqlIdentTermPure sqlName, ← mkColTyListPure cols, Syntax.mkStrLit whereSql]
+
+@[noinline] private def mkTableSchemaCmd (qctx : PureQuotCtx) (dbShort : String) (twoRole : Bool) (t : ParsedTable) (tables : Array ParsedTable)
     (rowTypeName : Name) (colNames : Array String) (resolvedIdxs : Array IndexSchema)
     (definerFns : Array (String × String × Nat))
     (readPolsRls insertPolsRls updatePolsRls deletePolsRls countPolsRls readMetaPolsRls : Array Syntax)
-    (colReadPolsRls : Array (Array Syntax)) (updTwoState : Bool) :
+    (colReadInfos : Array DbColReadPolicyInfo) (colReadPolsRls : Array (Array Syntax)) (updTwoState : Bool) :
     CommandElabM (TSyntax `command × Term × TableRlsGraphNode) := do
   let rc : RlsRenderCtx := { tblName := t.tableName, colNames, forRls := true, tables, definerFns, dbShort }
   let (rlsIns, insRefs) ← renderRlsOpSql rc "insert" insertPolsRls
@@ -716,13 +729,10 @@ private def exprMentionsCol (colName : String) (stx : Syntax) : Bool :=
       let (trgPred, tRefs) ← renderRlsOpSql { rc with triggerMode := true } "update" updatePolsRls; pure ("TRUE", #[], some trgPred, tRefs)
     else do let (uSql, uRefs) ← renderRlsOpSql rc "update" updatePolsRls; pure (uSql, uRefs, none, #[])
   let (rlsDel, delRefs) ← renderRlsOpSql rc "delete" deletePolsRls
-  let readSources : Array (String × Array Syntax) :=
-    #[("read", readPolsRls), ("count", countPolsRls), ("read_meta", readMetaPolsRls)] ++ colReadPolsRls.map ("read(...)", ·)
   let addBr (acc : Array String × Array String) (s : String) (r : Array String) :=
     if s != "FALSE" then (pushUnique acc.1 s, mergeUnique acc.2 r) else acc
   let (readBranches, readRefs) ← do
-    let acc0 ← Lang.foldlCmd readSources (#[], #[]) fun acc (lbl, es) => do
-      if es.isEmpty then return acc else let (s, r) ← renderRlsOpSql rc lbl es; return addBr acc s r
+    let acc0 ← if readPolsRls.isEmpty then pure (#[], #[]) else do let (s, r) ← renderRlsOpSql rc "read" readPolsRls; pure (addBr (#[], #[]) s r)
     let acc1 := if !updatePolsRls.isEmpty && !updTwoState then addBr acc0 rlsUpd updRefs else acc0
     pure (if !deletePolsRls.isEmpty then addBr acc1 rlsDel delRefs else acc1)
   let (rlsRead, finalReadRefs) :=
@@ -730,13 +740,40 @@ private def exprMentionsCol (colName : String) (stx : Syntax) : Bool :=
     else if readBranches.contains "TRUE" then ("TRUE", #[])
     else if readBranches.size == 1 then (readBranches[0]!, readRefs)
     else (String.intercalate " OR " (readBranches.toList.map fun b => "(" ++ b ++ ")"), readRefs)
+  let requireTwoRoleNarrow (lbl sql : String) : CommandElabM Unit := do
+    if !twoRole && sql != "FALSE" && sql != rlsRead then
+      mkDbErr t.ident <| s!"narrow `policy {lbl}` on `table {t.tableName}` requires two-role `migration_url` (e.g. `migration_url secret(\"MIGRATION_DATABASE_URL\")` or `migration_url local`).\n\n" ++
+        "Narrow `policy count`, `policy read(...)`, and `policy read_meta` are enforced via locked-down views and `SECURITY DEFINER` helpers instead of widening base-table `FOR SELECT` RLS."
+  let colTys (ns : Array String) : Array (String × SqlColType) :=
+    ns.filterMap fun cn => (t.cols.find? (·.colName == cn)).map fun c => (c.colName, c.sqlColType)
+  let plainCols := (t.cols.filter (·.encKey?.isNone)).map fun c => (c.colName, c.sqlColType)
+  let plainNames := plainCols.map Prod.fst
+  let colSqls ← Lang.mapCmd (colReadInfos.zip colReadPolsRls) fun (ci, es) => do
+    let (s, _) ← renderRlsOpSql rc "read(...)" es; requireTwoRoleNarrow "read(...)" s; return (ci, s)
+  let metaSql? ← if readMetaPolsRls.isEmpty then pure none else do
+    let (s, _) ← renderRlsOpSql rc "read_meta" readMetaPolsRls; requireTwoRoleNarrow "read_meta" s; pure (some s)
+  let cntSql? ← if countPolsRls.isEmpty then pure none else do
+    let (s, _) ← renderRlsOpSql rc "count" countPolsRls; requireTwoRoleNarrow "count" s; pure (some s)
+  let mergeSuper (targetCols : Array String) (baseSql : String) : String :=
+    let s1 := colSqls.foldl (init := combineOrSql rlsRead baseSql) fun acc (ci, cs) =>
+      if ci.byCols.isEmpty && targetCols.all (ci.cols.contains ·) then combineOrSql acc cs else acc
+    match metaSql? with | some ms => if targetCols.all (plainNames.contains ·) then combineOrSql s1 ms else s1 | none => s1
+  let mut narrowSpecs : Array (UInt8 × Array (String × SqlColType) × String × Array (String × SqlColType) × String) := #[]
+  for ((ci, cs), idx) in colSqls.zipIdx do
+    let nm := fitPgIdent ((if ci.byCols.isEmpty then "qed_v_col_" else "qed_by_") ++ t.tableName ++ "_" ++ toString idx)
+    narrowSpecs := narrowSpecs.push (1, colTys ci.byCols, nm, colTys ci.cols, mergeSuper ci.cols cs)
+  if let some ms := metaSql? then
+    narrowSpecs := narrowSpecs.push (0, #[], fitPgIdent ("qed_v_meta_" ++ t.tableName), plainCols, mergeSuper plainNames ms)
+  if let some ks := cntSql? then
+    narrowSpecs := narrowSpecs.push (2, #[], fitPgIdent ("qed_cnt_" ++ t.tableName), plainCols, combineOrSql rlsRead ks)
   let (cmd, schemaId) := qctx.runPure do
     let schemaId := mkIdentFrom t.ident (rowTypeName ++ `schema)
+    let narrowTs ← Lang.mapPQ narrowSpecs fun (kt, bc, nm, cs, ws) => mkRlsNarrowTermPure kt bc nm cs ws
     let schemaVal ← mkAppC `Qed.Server.Db.TableSchema.mk #[← mkSqlIdentTermPure t.tableName,
       ← mkListTerm (← Lang.mapPQ t.cols (mkColSchemaTermPure t.tableName colNames)),
       ← mkSqlIdListPure (t.tablePrimaryKey.map stxIdStr), ← mkListTerm (← Lang.mapPQ resolvedIdxs mkIndexSchemaTermPure),
       ← mkListTerm ((renderSqlPreds t.tableName colNames false #[] t.singleInvs).map quote),
-      quote (some rlsRead), quote (some rlsIns), quote (some rlsUpd), quote (some rlsDel), quote rlsUpdTrg?]
+      quote (some rlsRead), quote (some rlsIns), quote (some rlsUpd), quote (some rlsDel), quote rlsUpdTrg?, ← mkListTerm narrowTs]
     return (← `(command| def $schemaId : Qed.Server.Db.TableSchema := $schemaVal), schemaId)
   return (cmd, schemaId, {
     tableName := t.tableName, ident := t.ident, rlsReadSql := rlsRead,
@@ -940,8 +977,8 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
     return (acc.push { policyConst := tblFull ++ suf, cols, byCols, hasCross := r.isCross, label := r.label }, rlsAcc.push r.rlsEs)
   let (resolvedIdxs, compositeUniques) ← Lang.foldlCmd t.indexes (#[], #[]) fun (idxs, uqs) idx => do
     let (sch, uq?) ← resolveTableIndex t idx; return (idxs.push sch, uq?.elim uqs uqs.push)
-  let (schemaCmd, schemaTerm, gNode) ← mkTableSchemaCmd qctx dbShort t tables rowTypeName colNames resolvedIdxs definerFns
-    readPol.rlsEs insPol.rlsEs updPol.rlsEs delPol.rlsEs countPolsRls readMetaPolsRls colReadPolsRls updPol.hasOld
+  let (schemaCmd, schemaTerm, gNode) ← mkTableSchemaCmd qctx dbShort twoRole t tables rowTypeName colNames resolvedIdxs definerFns
+    readPol.rlsEs insPol.rlsEs updPol.rlsEs delPol.rlsEs countPolsRls readMetaPolsRls colReadInfos colReadPolsRls updPol.hasOld
   Elab.withEnableInfoTree false (elabCommand schemaCmd)
   let colInfos : Array DbColumnInfo := t.cols.map fun c =>
     { name := c.colName, isPrimaryKey := c.isPrimaryKey, isImmutable := c.isImmutable, isUnique := c.isUnique,

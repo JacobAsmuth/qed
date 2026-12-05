@@ -1479,6 +1479,23 @@ server BadInferredForStateMut:
       total += x
     return total
 
+server RouteCsrfMetaSrv:
+  let hookSec = env("HOOK_SEC", "")
+  get "/health": return text("ok")
+  post "/mutate": return text("ok")
+  post "/hook":
+    requires system("hook", secret = hookSec, header = "x-hook")
+    return text("ok")
+  invariant csrfAudit: all r in routes: not (r.acceptsCookieSession and r.method != "GET") or r.csrfProtected
+example : RouteCsrfMetaSrv.routes = #[
+    { method := "GET", path := "/health", requiresAuth := false, acceptsCookieSession := true, csrfProtected := false },
+    { method := "POST", path := "/mutate", requiresAuth := false, acceptsCookieSession := true, csrfProtected := true },
+    { method := "POST", path := "/hook", requiresAuth := true, acceptsCookieSession := false, csrfProtected := false }] := rfl
+bad_srv "`__Host-` cookies must not specify a `domain` attribute" BadHostCookieDomain : rpc f() -> Unit: setCookie("__Host-sid", "v", domain = "example.com")
+bad_srv "`__Host-` cookies must use `path = \"/\"`" BadHostCookiePath : rpc f() -> Unit: setCookie("__Host-sid", "v", path = "/app")
+bad_srv "`__Host-` cookies must set `secure = true`" BadHostCookieInsecure : rpc f() -> Unit: setCookie("__Host-sid", "v", secure = false)
+bad_srv "invalid cookie `domain` \"localhost\": must be a valid multi-label domain" BadCookieDomainLocal : rpc f() -> Unit: setCookie("sid", "v", domain = "localhost")
+
 end ServerChecks
 
 end

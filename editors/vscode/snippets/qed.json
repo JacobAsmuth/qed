@@ -1,0 +1,91 @@
+{
+  "Qed Component": {
+    "prefix": "component",
+    "body": [
+      "component ${1:Counter}:",
+      "  state ${2:count} = ${3:0}",
+      "  action ${4:increment}:",
+      "    ${2:count} += 1",
+      "  invariant ${5:nonNeg}: ${2:count} >= 0",
+      "  view:",
+      "    <div>",
+      "      <span>{${2:count}}</span>",
+      "      <button onClick={.${4:increment}}>+</button>",
+      "    </div>"
+    ],
+    "description": "Create a verified Qed component"
+  },
+  "Qed Style": {
+    "prefix": "style",
+    "body": [
+      "style ${1:card}:",
+      "  display: flex",
+      "  gap: 0.75rem",
+      "  padding: 1rem",
+      "  background-color: ${2:#ffffff}",
+      "  color: ${3:#111827}",
+      "  invariant contrast >= 4.5"
+    ],
+    "description": "Create a scoped Qed style block"
+  },
+  "Qed Schema": {
+    "prefix": "schema",
+    "body": [
+      "schema ${1:Order}:",
+      "  ${2:name} : String where ${2:name}.length >= 1",
+      "  ${3:quantity} : Nat where 1 <= ${3:quantity} <= 10"
+    ],
+    "description": "Create a Qed schema with refinement constraints"
+  },
+  "Qed Router": {
+    "prefix": "router",
+    "body": [
+      "router ${1:Routes}:",
+      "  home = \"/\"",
+      "  detail = \"/${2:items}/:id\""
+    ],
+    "description": "Create a Qed URL router"
+  },
+  "Qed Database": {
+    "prefix": "database",
+    "body": [
+      "database ${1:AppDb}:",
+      "  url secret(\"DATABASE_URL\")",
+      "  dev local",
+      "",
+      "  table ${2:items}:",
+      "    id : Nat primary_key",
+      "    ownerId : String immutable where 1 <= ownerId.length <= 64",
+      "    body : String where 1 <= body.length <= 2000",
+      "    policy read, write requires some(row.ownerId) == ctx.userId"
+    ],
+    "description": "Create a Qed PostgreSQL database block with row-level policies"
+  },
+  "Qed Server": {
+    "prefix": "server",
+    "body": [
+      "server ${1:Api}:",
+      "  state ${2:count} : Nat = 0",
+      "  rpc ${3:ping}() -> Nat:",
+      "    return ${2:count}"
+    ],
+    "description": "Create a Qed native server block"
+  },
+  "Qed Fullstack": {
+    "prefix": "fullstack",
+    "body": [
+      "fullstack ${1:App}:",
+      "  server ${2:Api}",
+      "  client ${3:Home}",
+      "  title \"${4:My Qed App}\""
+    ],
+    "description": "Pair a Qed server and client component"
+  },
+  "Qed Invariant": {
+    "prefix": "invariant",
+    "body": [
+      "invariant ${1:rule}: ${2:true}"
+    ],
+    "description": "Add a compile-time invariant"
+  }
+}

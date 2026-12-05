@@ -24,15 +24,46 @@ private def testCryptoAndJwtCore (c : TestChecker) : IO Unit := do
     let kp : Qed.Cli.DevAuth.DevAuthKeypair := { kid := "k1", pkcs8Der := pkcs8, xB64 := base64UrlEncode pubX, yB64 := base64UrlEncode pubY }
     let (jwk, nowSec) := (JwkKey.ecP256 "k1" pubX pubY, (← Prim.nowMs).toNat / 1000)
     c.expectOk "signDevIdToken succeeds" (← Qed.Cli.DevAuth.signDevIdToken kp "https://idp.test" "usr_42" "aud_app" "nonce_xyz" "alice@test.dev" "admin" "org_7" true 600) fun jwt => do
-      let vcfg : OidcValidationCfg := { issuer := "https://idp.test", audience := "aud_app", expectedNonce? := some "nonce_xyz" }
+      let vcfg : OidcValidationCfg := { issuer := "https://idp.test", audience := "aud_app", clientId? := some "aud_app", expectedNonce? := some "nonce_xyz" }
       c.expectOk "ES256 JWK verify valid JWT" (← verifyJwtWithKeys vcfg #[jwk] jwt nowSec) fun vc => do
         let u := AuthChecks.CloudAuth.fromClaims vc.claims
         c.checkEq "ES256 extracted claims (sub, role, orgId, email, verified)" (u.id, u.role, u.orgId, u.email, u.verified) ("usr_42", "admin", some "org_7", "alice@test.dev", true)
+      let signCustom (hdrJson claimsJson : Qed.Json) : IO String := do
+        let si := s!"{base64UrlEncode (Qed.Json.render hdrJson).toUTF8}.{base64UrlEncode (Qed.Json.render claimsJson).toUTF8}"
+        match ← Prim.ecP256Sign pkcs8 si.toUTF8 with | .ok sig => return s!"{si}.{base64UrlEncode sig}" | .error _ => return ""
+      let stdHdr : Qed.Json := .obj [("alg", .str "ES256"), ("typ", .str "JWT"), ("kid", .str "k1")]
+      let mkClaims (extra : List (String × Qed.Json)) (aud : Qed.Json := .str "aud_app") (iat? : Option Nat := some nowSec) : Qed.Json :=
+        .obj ([("iss", .str "https://idp.test"), ("sub", .str "usr_42"), ("aud", aud), ("exp", Qed.toJson (nowSec + 600))] ++
+          (iat?.elim [] fun t => [("iat", Qed.toJson t)]) ++ extra)
+      let multiAud : Qed.Json := .arr [.str "aud_app", .str "other_app"]
+      let multiOkTok ← signCustom stdHdr (mkClaims [("azp", .str "aud_app")] multiAud)
+      let multiNoAzp ← signCustom stdHdr (mkClaims [] multiAud)
+      let multiBadAzp ← signCustom stdHdr (mkClaims [("azp", .str "other_app")] multiAud)
+      let singleBadAzp ← signCustom stdHdr (mkClaims [("azp", .str "other_app")])
+      let noIatTok ← signCustom stdHdr (mkClaims [] (.str "aud_app") none)
+      let futureIatTok ← signCustom stdHdr (mkClaims [] (.str "aud_app") (some (nowSec + 600)))
+      let staleIatTok ← signCustom stdHdr (mkClaims [] (.str "aud_app") (some (if nowSec > 5000 then nowSec - 5000 else 0)))
+      let futureNbfTok ← signCustom stdHdr (mkClaims [("nbf", Qed.toJson (nowSec + 600))])
+      let critHdrTok ← signCustom (.obj [("alg", .str "ES256"), ("kid", .str "k1"), ("crit", .arr [.str "exp"])]) (mkClaims [])
+      let vcfgNoNonce : OidcValidationCfg := { issuer := "https://idp.test", audience := "aud_app", clientId? := some "aud_app" }
+      c.check "JWT multi-aud with matching azp accepted" (← verifyJwtWithKeys vcfgNoNonce #[jwk] multiOkTok nowSec).isOk
       let noneTok := s!"{base64UrlEncode "{\"alg\":\"none\",\"typ\":\"JWT\"}".toUTF8}.{base64UrlEncode "{\"iss\":\"https://idp.test\",\"sub\":\"admin\",\"aud\":\"aud_app\",\"exp\":9999999999}".toUTF8}.sig"
       forList [("wrong audience", { vcfg with audience := "other_app" }, jwt, nowSec), ("wrong issuer", { vcfg with issuer := "https://evil.test" }, jwt, nowSec),
           ("wrong nonce", { vcfg with expectedNonce? := some "wrong" }, jwt, nowSec), ("expired token", vcfg, jwt, nowSec + 10000),
-          ("tampered signature", vcfg, jwt ++ "A", nowSec), ("alg:none", vcfg, noneTok, nowSec)] fun (lbl, cfg, tok, ts) => do
+          ("tampered signature", vcfg, jwt ++ "A", nowSec), ("alg:none", vcfg, noneTok, nowSec),
+          ("padded base64url", vcfgNoNonce, multiOkTok ++ "=", nowSec),
+          ("multi-aud missing azp", vcfgNoNonce, multiNoAzp, nowSec), ("multi-aud wrong azp", vcfgNoNonce, multiBadAzp, nowSec),
+          ("single-aud wrong azp", vcfgNoNonce, singleBadAzp, nowSec), ("missing iat", vcfgNoNonce, noIatTok, nowSec),
+          ("future iat", vcfgNoNonce, futureIatTok, nowSec), ("stale iat", vcfgNoNonce, staleIatTok, nowSec),
+          ("future nbf", vcfgNoNonce, futureNbfTok, nowSec), ("crit header", vcfgNoNonce, critHdrTok, nowSec)] fun (lbl, cfg, tok, ts) => do
         c.check s!"JWT {lbl} rejected" (!(← verifyJwtWithKeys cfg #[jwk] tok ts).isOk)
+    let badJwkAlg : Qed.Json := .obj [("kty", .str "EC"), ("crv", .str "P-256"), ("alg", .str "RS256"), ("x", .str kp.xB64), ("y", .str kp.yB64)]
+    let badJwkOps : Qed.Json := .obj [("kty", .str "EC"), ("crv", .str "P-256"), ("key_ops", .arr [.str "sign"]), ("x", .str kp.xB64), ("y", .str kp.yB64)]
+    let nulSubClaims : Qed.Json := .obj [("iss", .str "https://idp.test"), ("sub", .str "u\x00bad"), ("aud", .str "app"), ("exp", Qed.toJson (9999999999 : Nat)), ("iat", Qed.toJson (1700000000 : Nat))]
+    c.checkAll [
+      ("parseJwk rejects EC key with alg=RS256", (parseJwk badJwkAlg).isNone),
+      ("parseJwk rejects key_ops without verify", (parseJwk badJwkOps).isNone),
+      ("parseJwtClaims rejects NUL in sub", !(parseJwtClaims nulSubClaims).isOk)]
   let sample := "hello+/world=123\x00\xff".toUTF8; let enc := base64UrlEncode sample
   c.checkAll [
     ("base64url has no + / =", !enc.contains "+" && !enc.contains "/" && !enc.contains "="),
@@ -61,18 +92,41 @@ private def testCryptoAndJwtCore (c : TestChecker) : IO Unit := do
       ("qed-tx: prefixed tx1.* replay", s!"qed-tx:{txDomTok}", 1700000000), ("NUL-separated qed-tx\\0 replay", s!"qed-tx\x00{txBody}.{← signHex s!"qed-tx\x00{txBody}"}", 1700000000), ("expired v2.* cookie", v2Tok, 9999999999)] fun (lbl, tok, now) => do
     c.checkEq s!"verifyUserTokenWithNow rejects {lbl}" (← Qed.Server.Native.verifyUserTokenWithNow [testSecret] tok now) none
   c.checkEq "verifySessionCookieV2 rejects expired v2.* cookie" (← verifySessionCookieV2 [testSecret] v2Tok 9999999999) none
-  let (legacyTok, expV1Tok) := (← signSessionToken testSecret "usr_legacy", ← signExpiringSessionToken testSecret "usr_v1" 1700003600)
-  forList [("accepts legacy when requireExpiring=false", legacyTok, false, some "usr_legacy"),
-      ("rejects legacy when requireExpiring=true", legacyTok, true, none),
-      ("accepts v1 when requireExpiring=true", expV1Tok, true, some "usr_v1")] fun (lbl, tok, reqExp, want) => do
-    c.checkEq s!"verifyUserTokenWithNow {lbl}" (← Qed.Server.Native.verifyUserTokenWithNow [testSecret] tok 1700000000 (requireExpiring := reqExp)) want
+  let (legacyTok, expV1Tok, nulV1Tok) := (← signLegacySessionToken testSecret "usr_legacy", ← signExpiringSessionToken testSecret "usr_v1" 1700003600, ← signExpiringSessionToken testSecret "usr\x00bad" 1700003600)
+  forList [("always rejects legacy non-expiring token", legacyTok, none),
+      ("accepts valid expiring v1 token", expV1Tok, some "usr_v1"),
+      ("rejects NUL byte in v1 uid", nulV1Tok, none)] fun (lbl, tok, want) => do
+    c.checkEq s!"verifyUserTokenWithNow {lbl}" (← Qed.Server.Native.verifyUserTokenWithNow [testSecret] tok 1700000000) want
+  let badHostCk : SetCookie := { name := "__Host-sid", value := "v", path := "/admin", secure := false, domain? := some "app.example.com" }
+  let clrDefault := SetCookie.clear "sid"
+  let clrHost := SetCookie.clear "__Host-sid" "/admin" false
+  let wildReq : Qed.Server.Http.ParsedReqHead := { keepAlive := true, headers := #[], method := "POST", target := "/x", isHttp11 := true, contentLen := 0, origin? := some "https://evil.test", hasCookie := true }
   c.checkAll [
     ("isOriginExplicitlyAllowed exact, CI, list, wildcard, reject",
       Native.isOriginExplicitlyAllowed "https://a.test, https://b.test" "https://a.test" &&
       Native.isOriginExplicitlyAllowed "https://a.test, https://b.test" "HTTPS://B.TEST" &&
       Native.isOriginExplicitlyAllowed "*" "https://any.test" &&
+      !Qed.Server.Http.isOriginExplicitlyAllowed "*" "https://any.test" false &&
       !Native.isOriginExplicitlyAllowed "https://a.test" "https://evil.test" &&
-      !Native.isOriginExplicitlyAllowed "" "https://a.test")]
+      !Native.isOriginExplicitlyAllowed "" "https://a.test"),
+    ("SetCookie __Host- / __Secure- / clear / domain hardening",
+      !badHostCk.isValid && badHostCk.effectiveDomain?.isNone && badHostCk.effectivePath == "/" && badHostCk.effectiveSecure &&
+      !badHostCk.render.contains "Domain=" && badHostCk.render.contains "; Path=/" && badHostCk.render.contains "; Secure" &&
+      clrDefault.render.contains "; Max-Age=0" && clrDefault.render.contains "; Secure" &&
+      clrHost.path == "/" && clrHost.secure && clrHost.domain?.isNone &&
+      isValidCookieDomain "app.example.com" && isValidCookieDomain ".example.com" &&
+      !isValidCookieDomain "localhost" && !isValidCookieDomain "127.0.0.1" && !isValidCookieDomain "bad..com"),
+    ("isLoopbackHost & HTTPS Origin enforcement & wildcard+cookie block",
+      !Net.isLoopbackHost "localhost.evil.com" && !Net.isLoopbackHost "127.0.0.1.evil.com" &&
+      Net.isLoopbackHost "localhost:3000" && Net.isLoopbackHost "[::1]:8080" &&
+      !Http.isOriginMatchingHost "http://app.example.com" "app.example.com" true &&
+      Http.isOriginMatchingHost "https://app.example.com" "app.example.com" true &&
+      Http.isOriginMatchingHost "http://127.0.0.1:8000" "127.0.0.1:8000" true &&
+      !(Http.checkOriginAndFetchSite wildReq (some "*") false "RPC").isOk &&
+      (Http.checkOriginAndFetchSite { wildReq with hasCookie := false } (some "*") false "RPC").isOk),
+    ("splitHttpsOriginAndPath strips fragment and splits query",
+      Qed.Server.Webhook.splitHttpsOriginAndPath "https://api.example.com?a=1#frag" == ("https://api.example.com", "/?a=1") &&
+      Qed.Server.Webhook.splitHttpsOriginAndPath "https://api.example.com/v1#frag" == ("https://api.example.com", "/v1"))]
 
 private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
   withDevApp c "QedTests.AuthChecks" fun outDir => do
@@ -96,9 +150,9 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
           c.checkHttp "dev-auth JWKS" (← httpReq devAuthPort "GET" "/jwks.json") (contains := ["\"P-256\""])
           let issuerUrl := s!"http://127.0.0.1:{devAuthPort}"
           let postTokenForm (pairs : List (String × String)) := httpReq devAuthPort "POST" "/token" #[("Content-Type", "application/x-www-form-urlencoded")] (encodeFormBody pairs).toUTF8
-          withTestPgDb c "AuthApp test PostgreSQL database provisioned" "auth_notes" fun authDbUrl =>
+          withTestPgDb c "AuthApp test PostgreSQL database provisioned" "auth_notes" fun authDbUrl => do
             withNativeServer c "AuthApp native server started cleanly" outDir #[("QED_AUTH_ISSUER", some issuerUrl), ("QED_AUTH_AUDIENCE", some "qed-cloud-test"),
-                ("QED_AUTH_CLIENT_ID", some "qed-cloud-test"), ("AUTH_NOTES_DB_URL", some authDbUrl)] (dev := true) fun appProc => do
+                ("QED_AUTH_CLIENT_ID", some "qed-cloud-test"), ("AUTH_NOTES_DB_URL", some authDbUrl)] (dev := true) (workers := 0) fun appProc => do
               c.checkStatus "unauthenticated /_qed/auth/me returns 401" (← httpReq appProc.port "GET" "/_qed/auth/me") 401
               c.checkHttp "GET /_qed/auth/login open-redirect test" (← httpReq appProc.port "GET" "/_qed/auth/login?returnTo=//evil.com") (status? := some 302)
                 (extra := fun r => let loc := (r.header? "location").getD ""; c.check "login redirects to dev-auth /authorize with PKCE S256" (loc.startsWith (issuerUrl ++ "/authorize") && loc.contains "code_challenge_method=S256"))
@@ -137,7 +191,9 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
               let sessionCookie ← doOidcLogin "OIDC" "/dashboard" aliceParams (fullChecks := true)
               if !sessionCookie.isEmpty then
                 let sameOrig := s!"http://127.0.0.1:{appProc.port}"
-                c.checkHttp "authenticated /_qed/auth/me" (← httpReq appProc.port "GET" "/_qed/auth/me" #[("Cookie", sessionCookie)]) (contains := ["\"usr_alice\"", "\"admin\"", "\"org_42\""])
+                c.checkHttp "authenticated /_qed/auth/me" (← httpReq appProc.port "GET" "/_qed/auth/me" #[("Cookie", sessionCookie)])
+                  (headers := [("cache-control", some "private, no-store"), ("vary", some "Cookie, Authorization")])
+                  (contains := ["\"usr_alice\"", "\"admin\"", "\"org_42\""])
                 c.checkStatus "admin RPC with OIDC v2 cookie returns 200" (← authRpc "adminAction" none #[("Cookie", sessionCookie)]) 200
                 -- Runtime AuthChecks: requires auth(user), ctx.isSession, user.emailVerified
                 c.checkStatusAll [
@@ -181,17 +237,89 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
               let chal := base64UrlEncode (← Prim.sha256 "correct-verifier-123".toUTF8)
               c.expectOk "PKCE authorize setup" (← httpReq devAuthPort "GET" s!"/authorize?auto=1&client_id=qed-cloud-test&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&state=s1&nonce=n1&code_challenge={chal}") fun r => do
                 let code := ((parseQueryParams (splitPathQuery ((r.header? "location").getD "")).2).lookup "code").getD ""
-                c.checkStatus "PKCE S256 rejects wrong code_verifier (400)" (← postTokenForm [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", "http://127.0.0.1:9999/cb"), ("client_id", "qed-cloud-test"), ("code_verifier", "WRONG-verifier")]) 400),
+                c.checkStatus "PKCE S256 rejects wrong code_verifier (400)" (← postTokenForm [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", "http://127.0.0.1:9999/cb"), ("client_id", "qed-cloud-test"), ("code_verifier", "WRONG-verifier")]) 400
+            -- Prod-mode (dev := false) OIDC: fail-closed on http:// loopback issuer, __Host- cookie anti-fixation, HSTS, Secure logout, and full in-process HTTPS OIDC callback
+            let prodSecret := "prod-oidc-test-secret-32-bytes-ok"
+            let prodV2 ← signSessionCookieV2 prodSecret { userId := "usr_prod", claims := [("role", "admin"), ("email", "prod@qed.dev"), ("email_verified", "true")] } 3600
+            withNativeServer c "AuthApp prod-mode native server started cleanly" outDir #[("QED_AUTH_ISSUER", some "https://idp.example.com"), ("QED_AUTH_AUDIENCE", some "qed-cloud-test"),
+                ("QED_AUTH_CLIENT_ID", some "qed-cloud-test"), ("QED_AUTH_SECRET", some prodSecret), ("AUTH_NOTES_DB_URL", some authDbUrl)] (dev := false) (workers := 1) fun prodProc => do
+              let hostSessCk := s!"__Host-qed_session={prodV2}"
+              c.checkHttp "[prod-oidc] /_qed/auth/me accepts __Host-qed_session with HSTS + sec headers + no-store + Vary"
+                (← httpReq prodProc.port "GET" "/_qed/auth/me" #[("Cookie", hostSessCk)])
+                (headers := [("strict-transport-security", some Qed.Server.Http.defaultHsts), ("referrer-policy", some Qed.Server.Http.defaultReferrerPolicy),
+                  ("permissions-policy", some Qed.Server.Http.defaultPermissionsPolicy), ("x-frame-options", some Qed.Server.Http.defaultXFrameOptions),
+                  ("cache-control", some "private, no-store"), ("vary", some "Cookie, Authorization")])
+                (contains := ["\"usr_prod\""])
+              c.checkStatus "[prod-oidc] /_qed/auth/me rejects plain unprefixed qed_session (anti-fixation)"
+                (← httpReq prodProc.port "GET" "/_qed/auth/me" #[("Cookie", s!"qed_session={prodV2}")]) 401
+              c.checkHttp "[prod-oidc] POST logout clears __Host-qed_session with Secure"
+                (← httpReq prodProc.port "POST" "/_qed/auth/logout" #[("Cookie", hostSessCk), ("Origin", s!"http://127.0.0.1:{prodProc.port}")])
+                (extra := (·.checkCookieFlag c "[prod-oidc] logout clear cookie has Secure" ["__Host-qed_session=", "Path=/", "Max-Age=0", "Secure"]))
+            -- In-process prod-mode handleAuthRoute & fetchDiscovery checks (HTTPS issuer, __Host- cookies, discovery validation)
+            c.expectOk "[prod-oidc-unit] ecP256Keygen" (← Prim.ecP256Keygen) fun (pkcs8, pubX, pubY) => do
+              let kp : Qed.Cli.DevAuth.DevAuthKeypair := { kid := "pk1", pkcs8Der := pkcs8, xB64 := base64UrlEncode pubX, yB64 := base64UrlEncode pubY }
+              let prep ← prepareAuthSecrets [prodSecret]
+              let mkProdRt (iss : String) : IO OidcRuntime := return {
+                cfg := { name := "ProdAuth", issuer := iss, audience := "prod-app", clientId := "prod-app", sessionSecrets := [prodSecret], preparedSecrets := prep, devMode := false },
+                cache := ← Prim.mkStateBox ({} : OidcCacheState) }
+              let rtBad1 ← mkProdRt "https://idp.example.com"
+              let badDiscNoIss : HttpExecFn := fun _ _ _ _ _ => pure (.ok (200, "{\"jwks_uri\":\"https://idp.example.com/jwks\"}".toUTF8, #[]))
+              c.check "[prod-oidc-unit] fetchDiscovery rejects missing issuer" (!(← fetchDiscovery badDiscNoIss rtBad1 true).isOk)
+              let rtBad2 ← mkProdRt "https://idp.example.com"
+              let badDiscHttp : HttpExecFn := fun _ _ _ _ _ => pure (.ok (200, "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"http://idp.example.com/jwks\"}".toUTF8, #[]))
+              c.check "[prod-oidc-unit] fetchDiscovery rejects http:// endpoint in prod" (!(← fetchDiscovery badDiscHttp rtBad2 true).isOk)
+              let rtProd ← mkProdRt "https://idp.example.com"
+              let discJson := "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/jwks\"}"
+              let jwksJson := s!"\{\"keys\":[\{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":\"pk1\",\"x\":\"{kp.xB64}\",\"y\":\"{kp.yB64}\"}]}"
+              let nonceRef ← IO.mkRef ""
+              let mockHttps : HttpExecFn := fun _ url _ _ _ => do
+                if url.endsWith "/.well-known/openid-configuration" then return .ok (200, discJson.toUTF8, #[])
+                else if url.endsWith "/jwks" then return .ok (200, jwksJson.toUTF8, #[])
+                else if url.endsWith "/token" then
+                  match ← Qed.Cli.DevAuth.signDevIdToken kp "https://idp.example.com" "usr_https" "prod-app" (← nonceRef.get) "https@qed.dev" "admin" "org_1" true 600 with
+                  | .ok idTok => return .ok (200, s!"\{\"id_token\":\"{idTok}\"}".toUTF8, #[])
+                  | .error e => return .error e
+                else return .ok (404, ByteArray.empty, #[])
+              let loginReq : Qed.Server.Http.ParsedReqHead := { keepAlive := true, headers := #[("Host", "app.example.com")], host? := some "app.example.com", method := "GET", target := "/_qed/auth/login?returnTo=/app", pathOnly := "/_qed/auth/login", query := "returnTo=/app", isHttp11 := true, contentLen := 0 }
+              match ← handleAuthRoute mockHttps rtProd loginReq "/_qed/auth/login" "returnTo=/app" [] none [] false with
+              | none => c.check "[prod-oidc-unit] login route handled" false
+              | some rawLogin =>
+                  let loginTxt := utf8Str rawLogin
+                  c.checkAll [
+                    ("[prod-oidc-unit] login sets __Host-qed_auth_tx with Secure + Path=/ and no Domain",
+                      loginTxt.contains "Set-Cookie: __Host-qed_auth_tx=" && loginTxt.contains "; Path=/" && loginTxt.contains "; Secure" && !loginTxt.contains "Domain="),
+                    ("[prod-oidc-unit] login uses https:// redirect_uri for non-loopback host",
+                      loginTxt.contains "redirect_uri=https%3A%2F%2Fapp.example.com%2F_qed%2Fauth%2Fcallback"),
+                    ("[prod-oidc-unit] login emits HSTS + Cache-Control: private, no-store",
+                      loginTxt.contains "Strict-Transport-Security: max-age=31536000; includeSubDomains" && loginTxt.contains "Cache-Control: private, no-store")]
+                  -- Extract state, nonce, and tx cookie value to run callback
+                  let txVal := match (loginTxt.splitOn "Set-Cookie: __Host-qed_auth_tx=") with | _ :: rest :: _ => (rest.splitOn ";").headD "" | _ => ""
+                  let locLine := match (loginTxt.splitOn "Location: ") with | _ :: rest :: _ => (rest.splitOn "\r\n").headD "" | _ => ""
+                  let qPs := parseQueryParams (splitPathQuery locLine).2
+                  let (stVal, nVal) := ((qPs.lookup "state").getD "", (qPs.lookup "nonce").getD "")
+                  nonceRef.set nVal
+                  let cbQuery := s!"code=authcode1&state={stVal}"
+                  let cbReq : Qed.Server.Http.ParsedReqHead := { keepAlive := true, headers := #[("Host", "app.example.com")], host? := some "app.example.com", method := "GET", target := s!"/_qed/auth/callback?{cbQuery}", pathOnly := "/_qed/auth/callback", query := cbQuery, isHttp11 := true, contentLen := 0, hasCookie := true }
+                  match ← handleAuthRoute mockHttps rtProd cbReq "/_qed/auth/callback" cbQuery [("__Host-qed_auth_tx", txVal)] none [] false with
+                  | none => c.check "[prod-oidc-unit] callback route handled" false
+                  | some rawCb =>
+                      let cbTxt := utf8Str rawCb
+                      c.checkAll [
+                        ("[prod-oidc-unit] callback redirects 302 to /app", cbTxt.startsWith "HTTP/1.1 302 " && cbTxt.contains "Location: /app\r\n"),
+                        ("[prod-oidc-unit] callback sets __Host-qed_session with Secure + HttpOnly + Path=/ and no Domain",
+                          cbTxt.contains "Set-Cookie: __Host-qed_session=v2." && cbTxt.contains "; Secure; HttpOnly; SameSite=Lax" && !cbTxt.contains "Domain="),
+                        ("[prod-oidc-unit] callback clears __Host-qed_auth_tx with Secure",
+                          cbTxt.contains "Set-Cookie: __Host-qed_auth_tx=; Path=/; Max-Age=0; Secure")]),
       (do
-        -- Live QED_AUTH_REQUIRE_EXP=1 & QED_RPC_ALLOWED_ORIGINS server checks (parallel with OIDC flow)
+        -- Live expiring HMAC & QED_ALLOWED_ORIGINS server checks (parallel with OIDC flow)
         let (strictSec, nowS) := ("strict-exp-and-origin-secret", (← Prim.nowMs).toNat / 1000)
-        let (legacyTok, validV1, expiredV1) := (← signSessionToken strictSec "usr_legacy", ← signExpiringSessionToken strictSec "usr_v1" (nowS + 3600), ← signExpiringSessionToken strictSec "usr_exp" 1)
+        let (legacyTok, validV1, expiredV1) := (← signLegacySessionToken strictSec "usr_legacy", ← signExpiringSessionToken strictSec "usr_v1" (nowS + 3600), ← signExpiringSessionToken strictSec "usr_exp" 1)
         let mintInst := withMockEnvInst (inferInstance : MonadServer IO) fun v => pure (if v == "QED_AUTH_SECRET" then some strictSec else none)
         let validV3 := match ← @Qed.Server.mintBearerToken IO _ mintInst "usr_v3" 3600 "QED_AUTH_SECRET" with | .ok t => t | .error _ => ""
         withTestPgDb c "strict AuthApp test PostgreSQL database provisioned" "auth_strict" fun strictDbUrl =>
           withNativeServer c "strict AuthApp native server healthy" outDir
-              #[("QED_WORKERS", some "1"), ("QED_AUTH_SECRET", some strictSec), ("QED_AUTH_REQUIRE_EXP", some "1"),
-                ("QED_RPC_ALLOWED_ORIGINS", some "https://app.allowed.test, https://admin.allowed.test"), ("AUTH_NOTES_DB_URL", some strictDbUrl)] (dev := true) fun sProc => do
+              #[("QED_AUTH_SECRET", some strictSec),
+                ("QED_ALLOWED_ORIGINS", some "https://app.allowed.test, https://admin.allowed.test"), ("AUTH_NOTES_DB_URL", some strictDbUrl)] (dev := true) (workers := 1) fun sProc => do
             let callWho (tok : String) (hdrs : Array (String × String) := #[]) := httpRpc sProc.port "AuthApi" "whoamiUser" (Qed.Proto.encode ()) (some tok) hdrs
             c.checkStatusAll [
               ("[strict-exp] legacy non-expiring HMAC token rejected 401", callWho legacyTok, 401),
@@ -243,7 +371,11 @@ private def testRoadmapRuntimeFeatures (c : TestChecker) : IO Unit := do
   c.checkErrCode "[token] mintBearerToken rejects empty userId" (← Qed.Server.mintBearerToken (m := IO) "") 400
   c.checkErrCode "[token] mintBearerToken rejects missing secret env" (← Qed.Server.mintBearerToken (m := IO) "usr_1" 60 "QED_NONEXISTENT_TOKEN_SECRET_XYZ") 500
   let flavorOkRef ← IO.mkRef false
+  let seenAuthRef ← IO.mkRef (#[] : Array (Option String × Option String))
   let startMeta := startMockHttpServer fun _ path hdrs _ => do
+    if path == "/echo-auth" then
+      seenAuthRef.modify (·.push (getHeader? hdrs "authorization", getHeader? hdrs "x-serverless-authorization"))
+      return txtResp 200 "ok"
     if !hdrs.any fun (k, v) => k.toLower == "metadata-flavor" && v == "Google" then return txtResp 403 "missing Metadata-Flavor"
     flavorOkRef.set true
     if path.startsWith "/computeMetadata/v1/instance/service-accounts/default/identity" then return txtResp 200 "mock-oidc-id-jwt"
@@ -254,6 +386,12 @@ private def testRoadmapRuntimeFeatures (c : TestChecker) : IO Unit := do
     c.checkOkBy "[gcp-metadata] OAuth2 token matches mock" (← Native.fetchGcpMetadataToken (some cache) none (some base)) id "mock-adc-access-tok"
     c.checkOkBy "[gcp-metadata] OIDC id token matches mock" (← Native.fetchGcpMetadataToken (some cache) (some "https://svc.run.app") (some base)) id "mock-oidc-id-jwt"
     c.check "[gcp-metadata] Metadata-Flavor: Google header sent" (← flavorOkRef.get)
+    let callGcp (auth : AuthSpec) (hdrs : List (String × String)) :=
+      Native.execNativeHttp (some cache) false { serviceName := "CloudRunSvc", baseOrigin := base, method := "GET", pathAndQuery := "/echo-auth", headers := hdrs, body := ByteArray.empty, auth, ssrfGuard := false } (metadataBaseUrl? := some base)
+    c.check "[cloud-run-auth] OIDC identity token call ok" (← callGcp (.gcpMetadata (some "https://svc.run.app")) [("Authorization", "Bearer caller-jwt"), ("X-Serverless-Authorization", "Bearer spoofed")]).isOk
+    c.check "[cloud-run-auth] OAuth2 token call ok" (← callGcp (.gcpMetadata none) [("Authorization", "Bearer spoofed")]).isOk
+    c.checkEq "[cloud-run-auth] OIDC uses X-Serverless-Authorization (preserving caller Authorization) while OAuth2 uses Authorization"
+      (← seenAuthRef.get) #[(some "Bearer caller-jwt", some "Bearer mock-oidc-id-jwt"), (some "Bearer mock-adc-access-tok", none)]
   c.expectOk "[stage-sdk] renderStagedLakefile succeeds" (Qed.Cli.renderStagedLakefile (← IO.FS.readFile "lakefile.toml")) fun staged =>
     c.checkAll [("[stage-sdk] uses input_file for libqed_server", staged.contains "name = \"libqed_server\"" && staged.contains "libqed_server.a"),
       ("[stage-sdk] declares precompiled QedElab lib", staged.contains "name = \"QedElab\"" && staged.contains "precompileModules = true"),

@@ -48,7 +48,7 @@ for sha in ${SEEN_SHAS}; do
     cd "${WORKTREE_DIR}"
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
       GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX \
-      QED_HOME QED_WEB_ROOT QED_JS_ROOT QED_OUT_DIR QED_SKIP_VERIFY QED_PREBUILT LEAN_PATH
+      QED_HOME QED_WEB_ROOT QED_CACHE_DIR LEAN_PATH
 
     echo "▸ pre-push [${short_sha}]: cargo test"
     cargo test --manifest-path rust/qed_server/Cargo.toml

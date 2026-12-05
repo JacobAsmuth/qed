@@ -81,7 +81,7 @@ public def run : IO Bool := do
     let authSecret := "ws-test-secret-key"; let (aliceTok, bobTok) := (← signSessionToken authSecret "alice", ← signSessionToken authSecret "bob")
     runTasks [
       checkLeakGate c "Examples.LiveRoom" #["LiveRoom.Hub.initState", "LiveRoom.Hub.dispatchM", "LiveRoom.Hub.wsDispatchM", "LiveRoom.Hub.wsProject"],
-      withNativeServer c "LiveRoom native server healthy" dir #[("QED_WORKERS", some "2"), ("QED_AUTH_SECRET", some authSecret)] (dev := true) fun srv => do
+      withNativeServer c "LiveRoom native server healthy" dir #[("QED_AUTH_SECRET", some authSecret)] (dev := true) (workers := 2) fun srv => do
         let sameOrigin := s!"http://127.0.0.1:{srv.port}"
         let hubRpc (fn : String) (body := ByteArray.empty) (tok? : Option String := none) := httpRpc srv.port "Hub" fn body tok?
         let subJoin (who : String) (ws : WsClient) (sid : UInt32) (ch := "room") : IO Unit := do

@@ -358,9 +358,61 @@ server JobRunnerDemo:
   every 15ms heartbeat: if ticks < 50: ticks += 1
   every 40ms markReset: atomic: resets += 1
 
+@[noinline] private def runSecurityHardeningChecks (c : TestChecker) : IO Unit := do
+  -- 1. JSON exponent OOM bounds (`JsonNumber.toInt?` & `FromJson Float`)
+  let bigPosNum := (Json.parse "1e999999999").toOption
+  let bigNegNum := (Json.parse "1e-999999999").toOption
+  let bigArrBad := "[" ++ String.join (List.replicate 25000 "1,") ++ "bad]"
+  let bigObjBad := "{" ++ String.join (List.replicate 25000 "\"a\":1,") ++ "bad}"
+  let bigDigBad := String.ofList (List.replicate 50000 '1') ++ "bad"
+  -- 2. Protobuf stack-safe varint decoding (truncated, zero-padded, and large multi-byte varints)
+  let truncVarint := ByteArray.mk (#[0x08] ++ Array.replicate 60000 (0x80 : UInt8))
+  let zeroPadVarint := ByteArray.mk (#[0x08] ++ Array.replicate 60000 (0x80 : UInt8) ++ #[0x00])
+  let bigVarint := ByteArray.mk (#[0x08] ++ Array.replicate 20000 (0x80 : UInt8) ++ #[0x01])
+  let bigNat : Nat := 1 <<< (20000 * 7)
+  let largeExact : Nat := (1 <<< 100) + 123456789
+  -- 3. Case-insensitive HTML forbidden & style tags + SSR `<script id="qed-state">` double-escape
+  let upperForbidden := ["SCRIPT", "Script", "BASE", "Base", "EMBED", "Embed", "APPLET", "Applet", "OBJECT", "Object"]
+  let evilState := Json.render (.obj [("x", .str "<!--<script>alert(1)</script>")])
+  let escState := escapeScriptJson evilState
+  let doc := renderDocument "SecTest" "<p>ok</p>" "/qed_host.mjs" (state := evilState)
+  let shellDoc := String.fromUTF8! ((mkPrebuiltDocShell "SecTest" "/qed_host.mjs").renderBytes "<p>ok</p>" evilState)
+  let styleUpperNode : Html Unit := .element "STYLE" [] [.text "a{content:\"</style>\"}"]
+  let styleUpperHtml := Html.renderWith [] styleUpperNode
+  let styleUpperRender := Html.render styleUpperNode
+  c.checkAll [
+    ("[sec] JsonNumber.toInt? and FromJson Int/Nat/Float reject huge exponents without OOM",
+      (bigPosNum.bind fun j => (fromJson (α := Int) j).toOption).isNone &&
+      (bigNegNum.bind fun j => (fromJson (α := Int) j).toOption).isNone &&
+      (bigPosNum.bind fun j => (fromJson (α := Nat) j).toOption).isNone &&
+      (bigPosNum.bind fun j => (fromJson (α := Float) j).toOption).isNone &&
+      (bigNegNum.bind fun j => (fromJson (α := Float) j).toOption).isNone &&
+      ((Json.parse "1e2").bind (fromJson (α := Int))).toOption == some 100 &&
+      ((Json.parse "500e-2").bind (fromJson (α := Int))).toOption == some 5 &&
+      ((Json.parse "1.5e2").bind (fromJson (α := Float))).toOption == some 150.0),
+    ("[sec] Json.parse slow fallback is stack-safe on huge malformed arrays/objects/numbers",
+      !(Json.parse bigArrBad).isOk && !(Json.parse bigObjBad).isOk && !(Json.parse bigDigBad).isOk),
+    ("[sec] Proto.decode varint is stack-safe on 60KB truncated/padded, 20KB huge, and Bool/UInt8 overflow varints",
+      Proto.decode (α := Nat) truncVarint == .error "protobuf: truncated varint" &&
+      Proto.decode (α := Nat) zeroPadVarint == .ok 0 &&
+      Proto.decode (α := Nat) bigVarint == .ok bigNat &&
+      Proto.decode (α := Bool) bigVarint == .error "protobuf: invalid bool varint overflow" &&
+      Proto.decode (α := UInt8) bigVarint == .error "protobuf: UInt8 out of range (overflow)" &&
+      Proto.decode (α := Nat) (Proto.encode largeExact) == .ok largeExact),
+    ("[sec] Html.isForbiddenTag, Html.valid, Html.render, and Html.renderWith handle uppercase forbidden & STYLE tags",
+      upperForbidden.all (fun t => isForbiddenTag t && !Html.valid (.element t [] [] : Html Unit)) &&
+      !Html.valid (.element "STYLE" [] [.text "</style><script>alert(1)</script>"] : Html Unit) &&
+      Html.valid (.element "STYLE" [] [.text (escapeRawText "</style><script>alert(1)</script>")] : Html Unit) &&
+      styleUpperHtml.contains "<\\/style>" && styleUpperRender.contains "<\\/style>"),
+    ("[sec] SSR escapeScriptJson eliminates < (<!-- and </script>) with lossless JSON & shell parity",
+      !escState.contains "<" && !doc.contains "<!--<script>" && !shellDoc.contains "<!--<script>" &&
+      escState.contains "\\u003c!--\\u003cscript>alert(1)\\u003c/script>" &&
+      (Json.parse escState).toOption.bind (·.strAt? "x") == some "<!--<script>alert(1)</script>" &&
+      doc == shellDoc)]
+
 public def run : IO Bool := do
   let c ← mkChecker "verification-and-jobs"
-  runTasks [runLocalDomJsTest c, runMovedCssAndSyntaxChecks c, (do
+  runTasks [runLocalDomJsTest c, runMovedCssAndSyntaxChecks c, runSecurityHardeningChecks c, (do
     let big := ByteArray.mk ((List.range 65536).toArray.map fun i => UInt8.ofNat ((i * 37 + 13) % 256)); let bigEnc := Base64.encode big
     let sampleBytes := ByteArray.mk #[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF]
     c.checkAll ([("base64 empty encode", Base64.encode ByteArray.empty == ""), ("base64 empty decode", Base64.decode "" == .ok ByteArray.empty),

@@ -28,17 +28,23 @@ component RoutedSite:
       description "Missing page"
   view: <main>ok</main>
 server WebEssentialsSrv:
+  let whSecret = env("WEB_ESS_WH_SECRET", "")
   state hits : Nat = 0
   invariant hitsBounded: hits <= 1000
   rpc login(token: String) -> String:
     setCookie("qed_session", token)
     return "ok"
+  rpc clearDemo() -> Unit:
+    clearCookie("sid")
   get "/robots.txt": return text("User-agent: *\nAllow: /\n")
   post "/webhook":
     requires ctx.isAuthenticated
     atomic: if hits < 1000: hits += 1
     setCookie("wh_seen", "1")
     return json({ ok = true })
+  post "/system-hook":
+    requires system("webhook", secret = whSecret, header = "x-webhook-secret")
+    return json({ ok = true, isSession = ctx.isSession })
   post "/echo-cookie":
     atomic: if hits < 1000: hits += 1
     setCookie("echo_ck", ctx.body)

@@ -1,13 +1,19 @@
-use std::{cell::{Cell, RefCell}, collections::{HashMap, VecDeque}, io::{self, Write}, mem::MaybeUninit, net::{IpAddr, Ipv4Addr, Ipv6Addr}, str::FromStr, thread, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, collections::{HashMap, VecDeque}, io::{self, Write}, mem::MaybeUninit, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, str::FromStr, thread, time::{Duration, Instant}};
 use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use crate::lean_ffi::*;
 use crate::{WakeFd, available_cpus, close_fd, is_wouldblock, last_errno, lock_unpoison, read_fd_uninit, read_unpoison, set_sockopt, wait_unpoison, write_unpoison};
 
 const MAX_REQ_HDR_BYTES: usize = 65536;
+const MAX_REQ_HEADERS: usize = 96;
+const MAX_REQ_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_INLINE_BODY_BYTES: usize = 65536;
+const MAX_HDR_PHASE_RX_BYTES: usize = MAX_REQ_HDR_BYTES + MAX_INLINE_BODY_BYTES + 4096;
+const MAX_WS_RX_BUF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RX_BUF_BYTES: usize = 34 * 1024 * 1024;
+const MAX_TOTAL_RX_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TX_BUF_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CONNS_PER_WORKER: usize = 4096;
 const MAX_TX_SEND_ITERS: usize = 16;
 const STACK_COALESCE_MAX: usize = 512;
 const POLL_BATCH: usize = 512;
@@ -15,42 +21,228 @@ const COMPACT_THRESHOLD: usize = 65536;
 const BODY_BLOCKED_BIT: usize = 1 << 29;
 const TOKEN_LISTEN: u64 = 1;
 const TOKEN_WAKE: u64 = 2;
+const MAX_TRUSTED_HOPS: usize = 16;
 const RL_SHARDS: usize = 16;
 const RL_MAX_ENTRIES_PER_SHARD: usize = 4096;
+const RL_EVICT_BATCH: usize = 256;
 
-fn env_parse<T: FromStr>(k: &str) -> Option<T> { std::env::var(k).ok().and_then(|s| s.trim().parse().ok()) }
+#[derive(Copy, Clone)]
+struct ServerTimeouts {
+    header: Duration,
+    body: Duration,
+    idle: Duration,
+    tx_stall: Duration,
+    ws_idle: Duration,
+    ws_ping: Duration,
+    sweep_interval: Duration,
+}
+impl Default for ServerTimeouts {
+    fn default() -> Self {
+        Self {
+            header: Duration::from_secs(10),
+            body: Duration::from_secs(30),
+            idle: Duration::from_secs(30),
+            tx_stall: Duration::from_secs(15),
+            ws_idle: Duration::from_secs(75),
+            ws_ping: Duration::from_secs(25),
+            sweep_interval: Duration::from_secs(1),
+        }
+    }
+}
+
+#[inline] fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip { IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4), v4 => v4 }
+}
+
+fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64),
+        IpAddr::V6(v6) => v6.is_loopback() || ((v6.segments()[0] & 0xFE00) == 0xFC00) || ((v6.segments()[0] & 0xFFC0) == 0xFE80),
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct ProxyTrust { hops: usize }
+impl ProxyTrust {
+    fn new(hops: usize) -> Self { Self { hops: hops.min(MAX_TRUSTED_HOPS) } }
+    #[inline] fn hops_for(&self, peer_ip: IpAddr) -> usize { if self.hops > 0 && is_trusted_proxy_peer(peer_ip) { self.hops } else { 0 } }
+}
+
+/// Parses `QED_RATE_LIMIT_RPS` (`rps`, `rps:burst`, or `rps:burst:proxy_hops`) and `K_SERVICE` default proxy hops.
+fn parse_rate_limit_spec(raw: Option<&str>, k_service: Option<&str>) -> (Option<(u64, u64)>, ProxyTrust) {
+    let default_hops = usize::from(k_service.is_some_and(|s| !s.trim().is_empty()));
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else { return (None, ProxyTrust::new(default_hops)); };
+    let mut parts = s.split(':');
+    let Some(rps) = parts.next().and_then(|p| p.trim().parse::<u64>().ok()).filter(|&r| r > 0) else { return (None, ProxyTrust::new(default_hops)); };
+    let burst = match parts.next().map(str::trim) {
+        None | Some("") => rps.saturating_mul(2).max(1),
+        Some(b) => match b.parse::<u64>().ok().filter(|&v| v > 0) { Some(v) => v, None => return (None, ProxyTrust::new(default_hops)) },
+    };
+    let hops = match parts.next().map(str::trim) {
+        None | Some("") => default_hops,
+        Some(h) => match h.parse::<usize>().ok() { Some(v) => v.min(MAX_TRUSTED_HOPS), None => return (None, ProxyTrust::new(default_hops)) },
+    };
+    if parts.next().is_some() { return (None, ProxyTrust::new(default_hops)); }
+    (Some((rps, burst)), ProxyTrust::new(hops))
+}
 
 // ---- Sharded Per-IP Token-Bucket Rate Limiter ----
 
 struct IpBucket { tokens_milli: u64, last_ms: u64 }
-struct RateLimiter { rps: u64, burst_milli: u64, epoch: Instant, shards: [Mutex<HashMap<IpAddr, IpBucket>>; RL_SHARDS] }
+struct RlShard { map: HashMap<IpAddr, IpBucket>, last_prune_ms: u64 }
+struct RateLimiter { rps: u64, burst_milli: u64, epoch: Instant, shards: [Mutex<RlShard>; RL_SHARDS] }
 impl RateLimiter {
-    fn new(rps: u64, burst: u64) -> Self { Self { rps, burst_milli: burst.saturating_mul(1000), epoch: Instant::now(), shards: std::array::from_fn(|_| Mutex::new(HashMap::new())) } }
-    fn from_env() -> Option<Arc<Self>> {
-        let rps = env_parse::<u64>("QED_RATE_LIMIT_RPS").filter(|&r| r > 0)?;
-        Some(Arc::new(Self::new(rps, env_parse::<u64>("QED_RATE_LIMIT_BURST").filter(|&b| b > 0).unwrap_or_else(|| rps.saturating_mul(2).max(1)))))
+    fn new(rps: u64, burst: u64) -> Self {
+        Self { rps, burst_milli: burst.saturating_mul(1000), epoch: Instant::now(), shards: std::array::from_fn(|_| Mutex::new(RlShard { map: HashMap::new(), last_prune_ms: 0 })) }
+    }
+    fn from_env() -> (Option<Arc<Self>>, ProxyTrust) {
+        let raw = std::env::var("QED_RATE_LIMIT_RPS").ok();
+        let ksvc = std::env::var("K_SERVICE").ok();
+        let (spec, trust) = parse_rate_limit_spec(raw.as_deref(), ksvc.as_deref());
+        (spec.map(|(rps, burst)| Arc::new(Self::new(rps, burst))), trust)
     }
     #[inline] fn shard_idx(ip: IpAddr) -> usize {
         let fnv = |bs: &[u8]| bs.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-        (match ip { IpAddr::V4(v4) => fnv(&v4.octets()), IpAddr::V6(v6) => fnv(&v6.octets()) } as usize) & (RL_SHARDS - 1)
+        (match normalize_ip(ip) { IpAddr::V4(v4) => fnv(&v4.octets()), IpAddr::V6(v6) => fnv(&v6.octets()) } as usize) & (RL_SHARDS - 1)
     }
     fn check(&self, ip: IpAddr) -> Result<(), u64> { self.check_at(ip, self.epoch.elapsed().as_millis() as u64) }
     fn check_at(&self, ip: IpAddr, now_ms: u64) -> Result<(), u64> {
-        let mut map = lock_unpoison(&self.shards[Self::shard_idx(ip)]);
-        if !map.contains_key(&ip) && map.len() >= RL_MAX_ENTRIES_PER_SHARD {
-            let cutoff = now_ms.saturating_sub(60_000); map.retain(|_, b| b.last_ms >= cutoff);
-            if map.len() >= RL_MAX_ENTRIES_PER_SHARD { if let Some(k) = map.iter().min_by_key(|(_, b)| b.last_ms).map(|(&k, _)| k) { map.remove(&k); } }
+        let ip = normalize_ip(ip);
+        let mut shard = lock_unpoison(&self.shards[Self::shard_idx(ip)]);
+        if !shard.map.contains_key(&ip) && shard.map.len() >= RL_MAX_ENTRIES_PER_SHARD {
+            if now_ms >= shard.last_prune_ms.saturating_add(1_000) {
+                let cutoff = now_ms.saturating_sub(60_000);
+                shard.map.retain(|_, b| b.last_ms >= cutoff);
+                shard.last_prune_ms = now_ms;
+            }
+            if shard.map.len() >= RL_MAX_ENTRIES_PER_SHARD {
+                let batch = RL_EVICT_BATCH.min(shard.map.len());
+                let mut entries: Vec<(u64, IpAddr)> = shard.map.iter().map(|(&k, b)| (b.last_ms, k)).collect();
+                entries.select_nth_unstable_by_key(batch - 1, |&(t, _)| t);
+                for &(_, k) in &entries[..batch] { shard.map.remove(&k); }
+            }
         }
-        let b = map.entry(ip).or_insert(IpBucket { tokens_milli: self.burst_milli, last_ms: now_ms });
+        let b = shard.map.entry(ip).or_insert(IpBucket { tokens_milli: self.burst_milli, last_ms: now_ms });
         let elapsed = now_ms.saturating_sub(b.last_ms);
         if elapsed > 0 { b.tokens_milli = b.tokens_milli.saturating_add(elapsed.saturating_mul(self.rps)).min(self.burst_milli); b.last_ms = now_ms; }
         if b.tokens_milli >= 1000 { b.tokens_milli -= 1000; Ok(()) } else { Err((1000 - b.tokens_milli).div_ceil(self.rps.saturating_mul(1000).max(1)).max(1)) }
     }
 }
 
+// ---- Pre-FFI HTTP Head Framing Validation, Health Probes & Anti-Spoof XFF ----
+
+#[inline] fn is_http_token_byte(b: u8) -> bool {
+    matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+}
+#[inline] fn is_ows(b: u8) -> bool { b == b' ' || b == b'\t' }
+#[inline] fn trim_ows(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() { if is_ows(b) { s = &s[1..]; } else { break; } }
+    while let Some(&b) = s.last() { if is_ows(b) { s = &s[..s.len() - 1]; } else { break; } }
+    s
+}
+fn parse_strict_u64_bytes(s: &[u8]) -> Option<u64> {
+    if s.is_empty() { return None; }
+    let mut acc = 0u64;
+    for &b in s {
+        if !b.is_ascii_digit() { return None; }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(acc)
+}
+fn parse_xff_ip(raw: &[u8]) -> Option<IpAddr> {
+    let s = std::str::from_utf8(trim_ows(raw)).ok()?;
+    if s.is_empty() { return None; }
+    IpAddr::from_str(s)
+        .or_else(|_| SocketAddr::from_str(s).map(|sa| sa.ip()))
+        .or_else(|_| s.strip_prefix('[').and_then(|x| x.strip_suffix(']')).ok_or(()).and_then(|x| IpAddr::from_str(x).map_err(|_| ())))
+        .ok()
+        .map(normalize_ip)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct HeadCheck { is_health_probe: bool, client_ip: IpAddr }
+#[derive(Debug, Eq, PartialEq)]
+enum HeadReject { BadRequest(&'static str), PayloadTooLarge, HeadersTooLarge, NotImplemented(&'static str) }
+
+fn scan_crlf_line(head: &[u8], pos: usize) -> Result<(&[u8], usize), HeadReject> {
+    let mut i = pos;
+    while i < head.len() {
+        match head[i] {
+            0 => return Err(HeadReject::BadRequest("invalid NUL byte in headers\r\n")),
+            b'\n' => return Err(HeadReject::BadRequest("bare LF in headers\r\n")),
+            b'\r' => {
+                if i + 1 < head.len() && head[i + 1] == b'\n' { return Ok((&head[pos..i], i + 2)); }
+                return Err(HeadReject::BadRequest("bare CR in headers\r\n"));
+            }
+            _ => i += 1,
+        }
+    }
+    Ok((&head[pos..], head.len()))
+}
+
+fn inspect_request_head(head: &[u8], peer_ip: IpAddr, proxy_trust: ProxyTrust) -> Result<HeadCheck, HeadReject> {
+    if head.len() > MAX_REQ_HDR_BYTES { return Err(HeadReject::HeadersTooLarge); }
+    if head.is_empty() { return Err(HeadReject::BadRequest("malformed request line\r\n")); }
+    let (req_line, mut pos) = scan_crlf_line(head, 0)?;
+    let Some(sp1) = req_line.iter().position(|&b| b == b' ') else { return Err(HeadReject::BadRequest("malformed request line\r\n")); };
+    let rest1 = &req_line[sp1 + 1..];
+    let Some(sp2_rel) = rest1.iter().position(|&b| b == b' ') else { return Err(HeadReject::BadRequest("malformed request line\r\n")); };
+    let (method, target, version) = (&req_line[..sp1], &rest1[..sp2_rel], &rest1[sp2_rel + 1..]);
+    if method.is_empty() || !method.iter().all(|&b| is_http_token_byte(b)) || target.is_empty() || target.iter().any(|&b| b <= 0x20 || b == 0x7F) {
+        return Err(HeadReject::BadRequest("malformed request line\r\n"));
+    }
+    let is_http11 = match version { b"HTTP/1.1" => true, b"HTTP/1.0" => false, _ => return Err(HeadReject::BadRequest("unsupported HTTP version\r\n")) };
+    let is_health_probe = (method == b"GET" || method == b"HEAD") && matches!(target, b"/_qed/health" | b"/healthz" | b"/readyz");
+
+    let hops = proxy_trust.hops_for(peer_ip);
+    let (mut xff_ring, mut xff_total) = ([&[][..]; MAX_TRUSTED_HOPS], 0usize);
+    let (mut hdr_count, mut host_count, mut auth_count, mut has_te, mut content_len) = (0usize, 0usize, 0usize, false, None::<u64>);
+
+    while pos < head.len() {
+        let (line, next_pos) = scan_crlf_line(head, pos)?;
+        pos = next_pos;
+        if hdr_count >= MAX_REQ_HEADERS { return Err(HeadReject::HeadersTooLarge); }
+        if line.first().is_some_and(|&b| is_ows(b)) { return Err(HeadReject::BadRequest("obsolete line folding not allowed\r\n")); }
+        let Some(colon) = line.iter().position(|&b| b == b':') else { return Err(HeadReject::BadRequest("malformed header\r\n")); };
+        let name = &line[..colon];
+        if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) { return Err(HeadReject::BadRequest("invalid header name\r\n")); }
+        let val = trim_ows(&line[colon + 1..]);
+        if val.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F) { return Err(HeadReject::BadRequest("invalid header value\r\n")); }
+        hdr_count += 1;
+        if name.eq_ignore_ascii_case(b"host") {
+            if val.is_empty() || val.iter().any(|&b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')) {
+                return Err(HeadReject::BadRequest("invalid Host header\r\n"));
+            }
+            host_count += 1;
+            if host_count > 1 { return Err(HeadReject::BadRequest("duplicate Host header\r\n")); }
+        } else if name.eq_ignore_ascii_case(b"authorization") {
+            auth_count += 1;
+            if auth_count > 1 { return Err(HeadReject::BadRequest("duplicate Authorization header\r\n")); }
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            has_te = true;
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            let Some(cl) = parse_strict_u64_bytes(val) else { return Err(HeadReject::BadRequest("invalid Content-Length\r\n")); };
+            if content_len.is_some_and(|prev| prev != cl) { return Err(HeadReject::BadRequest("conflicting Content-Length headers\r\n")); }
+            content_len = Some(cl);
+        } else if hops > 0 && name.eq_ignore_ascii_case(b"x-forwarded-for") {
+            for seg in val.split(|&b| b == b',') { xff_ring[xff_total % hops] = trim_ows(seg); xff_total += 1; }
+        }
+    }
+
+    if has_te && content_len.is_some() { return Err(HeadReject::BadRequest("conflicting Transfer-Encoding and Content-Length\r\n")); }
+    if has_te { return Err(HeadReject::NotImplemented("Transfer-Encoding not supported\r\n")); }
+    if content_len.is_some_and(|cl| cl > MAX_REQ_BODY_BYTES as u64) { return Err(HeadReject::PayloadTooLarge); }
+    if is_http11 && host_count != 1 { return Err(HeadReject::BadRequest("missing Host header\r\n")); }
+
+    let peer_norm = normalize_ip(peer_ip);
+    let client_ip = if hops > 0 && xff_total >= hops { parse_xff_ip(xff_ring[(xff_total - hops) % hops]).unwrap_or(peer_norm) } else { peer_norm };
+    Ok(HeadCheck { is_health_probe, client_ip })
+}
+
 static STOP: AtomicBool = AtomicBool::new(false);
 static HTTP_BLOCKED: AtomicBool = AtomicBool::new(false);
 static WS_BLOCKED: AtomicBool = AtomicBool::new(false);
+static TOTAL_RX_BYTES: AtomicUsize = AtomicUsize::new(0);
 static INBOXES: RwLock<Option<Arc<Vec<Arc<WorkerInbox>>>>> = RwLock::new(None);
 static TOPIC_WORKERS: OnceLock<RwLock<HashMap<String, u64>>> = OnceLock::new();
 static IP_LOCAL_V4: OnceLock<LeanRef> = OnceLock::new();
@@ -105,9 +297,10 @@ impl<T> ConnSlab<T> {
     #[inline] fn encode(i: usize, g: u64) -> u64 { (g << 16) | (i as u64) }
     #[inline] fn decode(t: u64) -> Option<(usize, u64)> { let g = t >> 16; (g != 0).then_some(((t & 0xFFFF) as usize, g)) }
     #[inline] fn next_gen(g: u64) -> u64 { (g.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF).max(1) }
-    fn alloc_slot(&mut self) -> (u32, u64) {
-        if let Some(i) = self.free.pop() { (i, Self::encode(i as usize, self.slots[i as usize].gen)) }
-        else { let i = self.slots.len() as u32; debug_assert!(i <= 0xFFFF); self.slots.push(ConnSlot { gen: 1, val: None }); (i, Self::encode(i as usize, 1)) }
+    fn alloc_slot(&mut self) -> Option<(u32, u64)> {
+        if let Some(i) = self.free.pop() { Some((i, Self::encode(i as usize, self.slots[i as usize].gen))) }
+        else if self.slots.len() < 0xFFFF { let i = self.slots.len() as u32; self.slots.push(ConnSlot { gen: 1, val: None }); Some((i, Self::encode(i as usize, 1))) }
+        else { None }
     }
     fn insert_at(&mut self, idx: u32, val: T) { self.slots[idx as usize].val = Some(val); self.len += 1; }
     fn cancel_slot(&mut self, idx: u32) { let s = &mut self.slots[idx as usize]; s.gen = Self::next_gen(s.gen); self.free.push(idx); }
@@ -169,6 +362,7 @@ impl BlockingPool {
 }
 
 fn submit_pool_job(pools: &[Arc<BlockingPool>], idx: usize, mut job: PoolJob, bounded: bool) -> bool {
+    if pools.is_empty() { return false; }
     if pools[idx].idle_hint.load(Ordering::Relaxed) == 0 {
         for off in 1..pools.len() { let peer = &pools[(idx + off) % pools.len()]; if peer.idle_hint.load(Ordering::Relaxed) > 0 { match peer.try_push(job, false, true) { Ok(()) => return true, Err(j) => job = j } } }
     }
@@ -176,6 +370,7 @@ fn submit_pool_job(pools: &[Arc<BlockingPool>], idx: usize, mut job: PoolJob, bo
 }
 
 fn mk_ip_lean(ip: IpAddr) -> LeanRef {
+    let ip = normalize_ip(ip);
     if ip == IpAddr::V4(Ipv4Addr::LOCALHOST) { return IP_LOCAL_V4.get_or_init(|| LeanRef::from_str_persistent("127.0.0.1")).clone(); }
     if ip == IpAddr::V6(Ipv6Addr::LOCALHOST) { return IP_LOCAL_V6.get_or_init(|| LeanRef::from_str_persistent("::1")).clone(); }
     let mut buf = [0u8; 64]; let n = { let mut c = io::Cursor::new(&mut buf[..]); let _ = write!(c, "{ip}"); c.position() as usize };
@@ -286,11 +481,20 @@ fn bound_port(fd: libc::c_int) -> u16 {
     let (mut st, mut len) = (MaybeUninit::<libc::sockaddr_storage>::zeroed(), std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t);
     if unsafe { libc::getsockname(fd, st.as_mut_ptr() as *mut libc::sockaddr, &mut len) } == 0 { decode_sockaddr(&st).1 } else { 0 }
 }
-fn accept_nonblock(listen_fd: libc::c_int) -> Option<(libc::c_int, IpAddr)> {
-    let (mut st, mut len) = (MaybeUninit::<libc::sockaddr_storage>::zeroed(), std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t);
-    #[cfg(target_os = "linux")] let fd = unsafe { libc::accept4(listen_fd, st.as_mut_ptr() as *mut libc::sockaddr, &mut len, libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
-    #[cfg(not(target_os = "linux"))] let fd = unsafe { libc::accept(listen_fd, st.as_mut_ptr() as *mut libc::sockaddr, &mut len) };
-    (fd >= 0).then(|| (fd, decode_sockaddr(&st).0))
+enum AcceptRes { Conn(libc::c_int, IpAddr), Again, Emfile, Err }
+fn accept_nonblock(listen_fd: libc::c_int) -> AcceptRes {
+    loop {
+        let (mut st, mut len) = (MaybeUninit::<libc::sockaddr_storage>::zeroed(), std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t);
+        #[cfg(target_os = "linux")] let fd = unsafe { libc::accept4(listen_fd, st.as_mut_ptr() as *mut libc::sockaddr, &mut len, libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
+        #[cfg(not(target_os = "linux"))] let fd = unsafe { libc::accept(listen_fd, st.as_mut_ptr() as *mut libc::sockaddr, &mut len) };
+        if fd >= 0 { return AcceptRes::Conn(fd, decode_sockaddr(&st).0); }
+        match last_errno() {
+            libc::EINTR => continue,
+            e if is_wouldblock(e) => return AcceptRes::Again,
+            libc::EMFILE | libc::ENFILE => return AcceptRes::Emfile,
+            _ => return AcceptRes::Err,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")] const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
@@ -322,20 +526,57 @@ fn send_iovs(fd: libc::c_int, iovs: &[libc::iovec]) -> SendRes {
 
 enum TxBuf { Wire(LeanRef), Owned(Vec<u8>) }
 struct TxChunk { buf: TxBuf, off: usize }
-impl TxChunk { #[inline] fn as_slice(&self) -> &[u8] { let s = match &self.buf { TxBuf::Wire(w) => w.as_bytes(), TxBuf::Owned(v) => v }; &s[self.off..] } }
+impl TxChunk { #[inline] fn as_slice(&self) -> &[u8] { let s = match &self.buf { TxBuf::Wire(w) => w.as_bytes(), TxBuf::Owned(v) => v }; s.get(self.off..).unwrap_or(&[]) } }
 struct WsSub { sub_id: u32, topic: String, channel: LeanRef, params: LeanRef }
-struct PendingBody { content_len: usize, keep_alive: bool, req: LeanRef, inline: bool }
+struct PendingBody { content_len: usize, keep_alive: bool, req: LeanRef, ip_lean: LeanRef, inline: bool, deadline: Instant }
 #[derive(Copy, Clone, Eq, PartialEq)] enum ConnStep { Continue, Done, Close }
 
+struct ConnTiming {
+    last_active: Instant,
+    last_ping: Instant,
+    tx_last_progress: Instant,
+    hdr_deadline: Option<Instant>,
+}
+impl ConnTiming {
+    fn new(now: Instant, t: &ServerTimeouts) -> Self {
+        Self { last_active: now, last_ping: now, tx_last_progress: now, hdr_deadline: Some(now + t.header) }
+    }
+    #[inline] fn on_rx_bytes(&mut self, now: Instant, is_ws: bool, has_pending_body: bool, t: &ServerTimeouts) {
+        self.last_active = now;
+        if !is_ws && !has_pending_body && self.hdr_deadline.is_none() { self.hdr_deadline = Some(now + t.header); }
+    }
+    fn check_timeout(&self, now: Instant, is_ws: bool, has_tx: bool, body_deadline: Option<Instant>, t: &ServerTimeouts) -> Option<bool> {
+        if has_tx && now.duration_since(self.tx_last_progress) >= t.tx_stall { return Some(false); }
+        if is_ws { return (now.duration_since(self.last_active) > t.ws_idle).then_some(false); }
+        if body_deadline.is_some_and(|dl| now >= dl) || self.hdr_deadline.is_some_and(|dl| now >= dl) { return Some(true); }
+        if body_deadline.is_none() && self.hdr_deadline.is_none() && now.duration_since(self.last_active) > t.idle { return Some(false); }
+        None
+    }
+}
+fn send_408_fd(fd: libc::c_int) {
+    const RESP_408: &[u8] = b"HTTP/1.1 408 Request Timeout\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 17\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nrequest timeout\r\n";
+    let _ = send_raw(fd, RESP_408.as_ptr() as *const _, RESP_408.len());
+}
+
 struct Conn {
-    token: u64, fd: libc::c_int, ip_addr: IpAddr, ip_lean: LeanRef, rx: ByteQueue, rx_hdr_scanned: usize,
+    token: u64, fd: libc::c_int, ip_addr: IpAddr, ip_lean: LeanRef, rx: ByteQueue, rx_hdr_scanned: usize, rx_accounted: usize,
     tx: VecDeque<TxChunk>, tx_bytes: usize, tx_armed: bool, peer_eof: bool, close_after_tx: bool, in_flight: bool,
     pending_body: Option<PendingBody>, is_ws: bool, ws_ctx: Option<LeanRef>, frag: Option<LeanRef>,
-    subs: Vec<WsSub>, subs_arr: Option<LeanRef>, last_active: Instant, last_ping: Instant,
+    subs: Vec<WsSub>, subs_arr: Option<LeanRef>, timing: ConnTiming,
+}
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if self.rx_accounted > 0 { TOTAL_RX_BYTES.fetch_sub(self.rx_accounted, Ordering::Relaxed); self.rx_accounted = 0; }
+    }
 }
 impl Conn {
-    #[inline] fn consume_rx(&mut self, n: usize) { self.rx.consume(n); self.rx_hdr_scanned = 0; }
-    #[inline] fn ip_mt(&self) -> LeanRef { self.ip_lean.mark_mt(); self.ip_lean.clone() }
+    #[inline] fn sync_rx_accounting(&mut self) {
+        let cur = self.rx.len();
+        if cur > self.rx_accounted { TOTAL_RX_BYTES.fetch_add(cur - self.rx_accounted, Ordering::Relaxed); }
+        else if cur < self.rx_accounted { TOTAL_RX_BYTES.fetch_sub(self.rx_accounted - cur, Ordering::Relaxed); }
+        self.rx_accounted = cur;
+    }
+    #[inline] fn consume_rx(&mut self, n: usize) { self.rx.consume(n); self.rx_hdr_scanned = 0; self.sync_rx_accounting(); }
     #[inline] fn try_send_parts(&self, a: &[u8], b: &[u8]) -> Option<usize> {
         let total = a.len() + b.len(); if total == 0 { return Some(0); }
         if !self.tx.is_empty() { return (self.tx_bytes.saturating_add(total) <= MAX_TX_BUF_BYTES).then_some(0); }
@@ -346,41 +587,52 @@ impl Conn {
         }
         Some(off)
     }
-    #[inline] fn arm_tx(&mut self, poller: &Poller, added: usize) { self.tx_bytes += added; if !self.tx_armed { poller.set_write(self.fd, self.token, true); self.tx_armed = true; } }
-    fn enqueue_wire(&mut self, poller: &Poller, off: usize, alen: usize, blen: usize, a: LeanRef, b: Option<LeanRef>) {
+    #[inline] fn arm_tx(&mut self, poller: &Poller, added: usize, now: Instant) {
+        self.tx_bytes += added;
+        if !self.tx_armed { self.timing.tx_last_progress = now; poller.set_write(self.fd, self.token, true); self.tx_armed = true; }
+    }
+    fn enqueue_wire(&mut self, poller: &Poller, now: Instant, off: usize, a: LeanRef, b: Option<LeanRef>) {
+        let (alen, blen) = (a.as_bytes().len(), b.as_ref().map_or(0, |r| r.as_bytes().len()));
         if off < alen { self.tx.push_back(TxChunk { buf: TxBuf::Wire(a), off }); if let Some(br) = b.filter(|_| blen > 0) { self.tx.push_back(TxChunk { buf: TxBuf::Wire(br), off: 0 }); } }
         else if let Some(br) = b { self.tx.push_back(TxChunk { buf: TxBuf::Wire(br), off: off - alen }); }
-        self.arm_tx(poller, alen + blen - off);
+        self.arm_tx(poller, alen + blen - off, now);
     }
-    fn send_wire_pair(&mut self, poller: &Poller, head: LeanRef, body: Option<LeanRef>) -> bool {
+    fn send_wire_pair(&mut self, poller: &Poller, now: Instant, head: LeanRef, body: Option<LeanRef>) -> bool {
         let (alen, blen) = (head.as_bytes().len(), body.as_ref().map_or(0, |b| b.as_bytes().len()));
         let Some(off) = self.try_send_parts(head.as_bytes(), body.as_ref().map_or(&[][..], LeanRef::as_bytes)) else { return false };
-        if off < alen + blen { self.enqueue_wire(poller, off, alen, blen, head, body); } true
+        if off < alen + blen { self.enqueue_wire(poller, now, off, head, body); } true
     }
-    fn send_borrowed_parts(&mut self, poller: &Poller, head: LeanVal<'_>, body: Option<LeanVal<'_>>) -> bool {
+    fn send_borrowed_parts(&mut self, poller: &Poller, now: Instant, head: LeanVal<'_>, body: Option<LeanVal<'_>>) -> bool {
         let (a, b) = (head.as_bytes(), body.map_or(&[][..], LeanVal::as_bytes));
         let Some(off) = self.try_send_parts(a, b) else { return false };
-        if off < a.len() + b.len() { self.enqueue_wire(poller, off, a.len(), b.len(), head.clone_st(), body.filter(|_| !b.is_empty()).map(LeanVal::clone_st)); } true
+        if off < a.len() + b.len() { self.enqueue_wire(poller, now, off, head.clone_st(), body.filter(|_| !b.is_empty()).map(LeanVal::clone_st)); } true
     }
-    fn send_slice(&mut self, poller: &Poller, data: &[u8]) -> bool {
+    fn send_slice(&mut self, poller: &Poller, now: Instant, data: &[u8]) -> bool {
         let Some(off) = self.try_send_parts(data, &[]) else { return false };
-        if off < data.len() { self.tx.push_back(TxChunk { buf: TxBuf::Owned(data[off..].to_vec()), off: 0 }); self.arm_tx(poller, data.len() - off); } true
+        if off < data.len() { self.tx.push_back(TxChunk { buf: TxBuf::Owned(data[off..].to_vec()), off: 0 }); self.arm_tx(poller, data.len() - off, now); } true
     }
-    fn send_ws_event(&mut self, poller: &Poller, sub_id: u32, payload: &[u8]) -> bool {
+    fn send_ws_event(&mut self, poller: &Poller, now: Instant, sub_id: u32, payload: &[u8]) -> bool {
         let mut hdr = [0u8; 15]; let (hlen, _) = encode_ws_mux_hdr(&mut hdr, sub_id, payload.len()); let h = &hdr[..hlen];
         let Some(off) = self.try_send_parts(h, payload) else { return false };
         if off < h.len() + payload.len() {
             let (rh, rp) = if off < h.len() { (&h[off..], payload) } else { (&[][..], &payload[off - h.len()..]) };
-            self.tx.push_back(TxChunk { buf: TxBuf::Owned([rh, rp].concat()), off: 0 }); self.arm_tx(poller, h.len() + payload.len() - off);
+            self.tx.push_back(TxChunk { buf: TxBuf::Owned([rh, rp].concat()), off: 0 }); self.arm_tx(poller, h.len() + payload.len() - off, now);
         } true
     }
-    fn flush_tx(&mut self, poller: &Poller) -> bool {
+    fn flush_tx(&mut self, poller: &Poller, now: Instant) -> bool {
         for _ in 0..MAX_TX_SEND_ITERS {
             let (mut iovs, mut count) = ([libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; 16], 0usize);
             for s in self.tx.iter().take(16).map(TxChunk::as_slice).filter(|s| !s.is_empty()) { iovs[count] = iov(s); count += 1; }
             if count == 0 { self.tx.clear(); self.tx_bytes = 0; break; }
             match send_iovs(self.fd, &iovs[..count]) {
-                SendRes::Done(mut sent) => { self.tx_bytes = self.tx_bytes.saturating_sub(sent); while sent > 0 { let fl = self.tx[0].as_slice().len(); if sent >= fl { sent -= fl; self.tx.pop_front(); } else { self.tx[0].off += sent; sent = 0; } } }
+                SendRes::Done(mut sent) => {
+                    self.timing.tx_last_progress = now;
+                    self.tx_bytes = self.tx_bytes.saturating_sub(sent);
+                    while sent > 0 && !self.tx.is_empty() {
+                        let fl = self.tx[0].as_slice().len();
+                        if sent >= fl { sent -= fl; self.tx.pop_front(); } else { self.tx[0].off += sent; sent = 0; }
+                    }
+                }
                 SendRes::WouldBlock => break, SendRes::Err => return false,
             }
         }
@@ -388,17 +640,39 @@ impl Conn {
     }
     fn ready_to_close(&self, hangup: bool) -> bool { !self.in_flight && self.tx.is_empty() && (self.close_after_tx || ((self.peer_eof || hangup) && (self.rx.is_empty() || self.is_ws))) }
     fn close_step(&mut self, sent: bool) -> ConnStep { self.close_after_tx = true; if !sent || self.tx.is_empty() { ConnStep::Close } else { ConnStep::Done } }
-    fn send_error_close(&mut self, poller: &Poller, status: &str, retry: Option<u64>, body: &str) -> ConnStep {
-        let mut buf = [0u8; 256];
+    fn send_error_close(&mut self, poller: &Poller, now: Instant, status: &str, retry: Option<u64>, body: &str) -> ConnStep {
+        let mut buf = [0u8; 512];
         let n = { let mut c = io::Cursor::new(&mut buf[..]); let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n", body.len());
           if let Some(ra) = retry { let _ = write!(c, "Retry-After: {ra}\r\n"); } let _ = write!(c, "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}"); c.position() as usize };
-        let s = self.send_slice(poller, &buf[..n]); self.close_step(s)
+        let s = self.send_slice(poller, now, &buf[..n]); self.close_step(s)
     }
-    fn finish_write(&mut self, sent: bool, keep_open: bool, can_cont: bool) -> ConnStep { if !sent || !keep_open { self.close_step(sent) } else if self.ready_to_close(false) { ConnStep::Close } else if can_cont && !self.rx.is_empty() { ConnStep::Continue } else { ConnStep::Done } }
+    fn send_head_reject(&mut self, poller: &Poller, now: Instant, rej: HeadReject) -> ConnStep {
+        match rej {
+            HeadReject::BadRequest(msg) => self.send_error_close(poller, now, "400 Bad Request", None, msg),
+            HeadReject::PayloadTooLarge => self.send_error_close(poller, now, "413 Payload Too Large", None, "payload too large\r\n"),
+            HeadReject::HeadersTooLarge => self.send_error_close(poller, now, "431 Request Header Fields Too Large", None, "request headers too large\r\n"),
+            HeadReject::NotImplemented(msg) => self.send_error_close(poller, now, "501 Not Implemented", None, msg),
+        }
+    }
+    fn send_408_now(&self) {
+        if self.tx.is_empty() && !self.close_after_tx { send_408_fd(self.fd); }
+    }
+    fn finish_write(&mut self, sent: bool, keep_open: bool, can_cont: bool, now: Instant, hdr_timeout: Duration) -> ConnStep {
+        if !sent || !keep_open { self.close_step(sent) }
+        else if self.ready_to_close(false) { ConnStep::Close }
+        else {
+            if !self.is_ws && self.pending_body.is_none() && !self.rx.is_empty() && self.timing.hdr_deadline.is_none() { self.timing.hdr_deadline = Some(now + hdr_timeout); }
+            if can_cont && !self.rx.is_empty() { ConnStep::Continue } else { ConnStep::Done }
+        }
+    }
     fn finish_ws_upgrade(&mut self, sent: bool, ws_ctx: LeanRef, init_frag: &LeanRef, now: Instant) -> ConnStep {
         if !sent { return self.close_step(false); }
-        (self.is_ws, self.ws_ctx, self.frag, self.subs_arr, self.last_active, self.last_ping) = (true, Some(ws_ctx), Some(init_frag.clone()), None, now, now);
+        (self.is_ws, self.ws_ctx, self.frag, self.subs_arr, self.timing.hdr_deadline, self.pending_body, self.timing.last_active, self.timing.last_ping) =
+            (true, Some(ws_ctx), Some(init_frag.clone()), None, None, None, now, now);
         if self.rx.is_empty() { ConnStep::Done } else { ConnStep::Continue }
+    }
+    fn check_timeout(&self, now: Instant, t: &ServerTimeouts) -> Option<bool> {
+        self.timing.check_timeout(now, self.is_ws, !self.tx.is_empty(), self.pending_body.as_ref().map(|pb| pb.deadline), t)
     }
 }
 
@@ -407,10 +681,13 @@ impl Conn {
 struct TopicSubs { subs: Vec<(u64, u32)>, needs_project: bool }
 struct Worker {
     poller: Poller, listen_fd: libc::c_int, inbox: Arc<WorkerInbox>, idx: usize, pools: Arc<Vec<Arc<BlockingPool>>>,
-    cbs: Arc<Callbacks>, rate_limiter: Option<Arc<RateLimiter>>, conns: ConnSlab, topics: HashMap<String, TopicSubs>,
-    done_buf: VecDeque<DoneEvent>, bcast_buf: VecDeque<Arc<BcastMsg>>, ws_frame_buf: Vec<u8>, now: Instant,
+    cbs: Arc<Callbacks>, rate_limiter: Option<Arc<RateLimiter>>, proxy_trust: ProxyTrust, timeouts: ServerTimeouts,
+    conns: ConnSlab, topics: HashMap<String, TopicSubs>, done_buf: VecDeque<DoneEvent>, bcast_buf: VecDeque<Arc<BcastMsg>>, ws_frame_buf: Vec<u8>, now: Instant,
 }
 
+#[inline] fn rx_phase_cap_should_close(is_ws: bool, has_pending_body: bool, in_flight: bool, close_after_tx: bool) -> bool {
+    is_ws || has_pending_body || in_flight || close_after_tx
+}
 fn swap_queue<T>(local: &mut VecDeque<T>, shared: &Mutex<VecDeque<T>>) -> VecDeque<T> { let mut b = std::mem::take(local); std::mem::swap(&mut b, &mut *lock_unpoison(shared)); b }
 fn restore_queue<T>(local: &mut VecDeque<T>, mut b: VecDeque<T>) { if b.capacity() > 1024 { b.shrink_to(1024); } *local = b; }
 
@@ -439,31 +716,39 @@ fn apply_ws_sub_ops(topics: &mut HashMap<String, TopicSubs>, widx: usize, token:
 }
 
 impl Worker {
-    fn spawn_and_run(listen_fd: libc::c_int, all_inboxes: Arc<Vec<Arc<WorkerInbox>>>, idx: usize, pools: Arc<Vec<Arc<BlockingPool>>>, cbs: Arc<Callbacks>, rate_limiter: Option<Arc<RateLimiter>>) {
+    fn spawn_and_run(listen_fd: libc::c_int, all_inboxes: Arc<Vec<Arc<WorkerInbox>>>, idx: usize, pools: Arc<Vec<Arc<BlockingPool>>>, cbs: Arc<Callbacks>, rate_limiter: Option<Arc<RateLimiter>>, proxy_trust: ProxyTrust) {
         let Ok(poller) = Poller::new() else { eprintln!("✗ failed to initialize poller"); close_fd(listen_fd); return; };
         let inbox = all_inboxes[idx].clone(); poller.add_read(listen_fd, TOKEN_LISTEN);
         if inbox.wake_fd.read_fd() >= 0 { poller.add_read(inbox.wake_fd.read_fd(), TOKEN_WAKE); }
-        Self { poller, listen_fd, inbox, idx, pools, cbs, rate_limiter, conns: ConnSlab::new(), topics: HashMap::new(), done_buf: VecDeque::new(), bcast_buf: VecDeque::new(), ws_frame_buf: Vec::new(), now: Instant::now() }.run(all_inboxes);
+        Self { poller, listen_fd, inbox, idx, pools, cbs, rate_limiter, proxy_trust, timeouts: ServerTimeouts::default(), conns: ConnSlab::new(), topics: HashMap::new(), done_buf: VecDeque::new(), bcast_buf: VecDeque::new(), ws_frame_buf: Vec::new(), now: Instant::now() }.run(all_inboxes);
     }
     fn accept_all(&mut self) {
-        while let Some((fd, ip_addr)) = accept_nonblock(self.listen_fd) {
-            if self.conns.len() >= 4096 { close_fd(fd); continue; }
-            #[cfg(not(target_os = "linux"))] crate::set_nonblocking(fd);
-            set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
-            let (slot_idx, token) = self.conns.alloc_slot();
-            if !self.poller.add_read(fd, token) { self.conns.cancel_slot(slot_idx); close_fd(fd); continue; }
-            let now = self.now;
-            self.conns.insert_at(slot_idx, Conn {
-                token, fd, ip_addr, ip_lean: mk_ip_lean(ip_addr), rx: ByteQueue::default(), rx_hdr_scanned: 0, tx: VecDeque::new(), tx_bytes: 0, tx_armed: false,
-                peer_eof: false, close_after_tx: false, in_flight: false, pending_body: None, is_ws: false, ws_ctx: None, frag: None, subs: Vec::new(), subs_arr: None, last_active: now, last_ping: now,
-            });
+        loop {
+            match accept_nonblock(self.listen_fd) {
+                AcceptRes::Conn(fd, ip_addr) => {
+                    if self.conns.len() >= MAX_CONNS_PER_WORKER { close_fd(fd); continue; }
+                    #[cfg(not(target_os = "linux"))] crate::set_nonblocking(fd);
+                    set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
+                    let Some((slot_idx, token)) = self.conns.alloc_slot() else { close_fd(fd); continue; };
+                    if !self.poller.add_read(fd, token) { self.conns.cancel_slot(slot_idx); close_fd(fd); continue; }
+                    let now = self.now;
+                    self.conns.insert_at(slot_idx, Conn {
+                        token, fd, ip_addr, ip_lean: mk_ip_lean(ip_addr), rx: ByteQueue::default(), rx_hdr_scanned: 0, rx_accounted: 0,
+                        tx: VecDeque::new(), tx_bytes: 0, tx_armed: false, peer_eof: false, close_after_tx: false, in_flight: false,
+                        pending_body: None, is_ws: false, ws_ctx: None, frag: None, subs: Vec::new(), subs_arr: None, timing: ConnTiming::new(now, &self.timeouts),
+                    });
+                }
+                AcceptRes::Again => break,
+                AcceptRes::Emfile => { thread::sleep(Duration::from_millis(10)); break; }
+                AcceptRes::Err => break,
+            }
         }
     }
     fn close_conn(&mut self, token: u64) {
-        let Some(conn) = self.conns.remove(token) else { return };
+        let Some(mut conn) = self.conns.remove(token) else { return };
         self.poller.remove(conn.fd); close_fd(conn.fd);
-        if let Some(ws_ctx) = conn.ws_ctx {
-            for sub in conn.subs { topic_remove_from(&mut self.topics, self.idx, &sub.topic, token, sub.sub_id); let _ = submit_pool_job(&self.pools, self.idx, PoolJob::WsLeave { ws_ctx: ws_ctx.clone(), channel: sub.channel, params: sub.params }, false); }
+        if let Some(ws_ctx) = conn.ws_ctx.take() {
+            for sub in std::mem::take(&mut conn.subs) { topic_remove_from(&mut self.topics, self.idx, &sub.topic, token, sub.sub_id); let _ = submit_pool_job(&self.pools, self.idx, PoolJob::WsLeave { ws_ctx: ws_ctx.clone(), channel: sub.channel, params: sub.params }, false); }
         }
     }
     fn deliver_bcast_batch(&mut self, msgs: impl IntoIterator<Item = Arc<BcastMsg>>) {
@@ -477,14 +762,14 @@ impl Worker {
                 for &(token, sid) in &entry.subs {
                     let Some(c) = self.conns.get_mut(token).filter(|c| c.is_ws && !c.close_after_tx) else { continue };
                     if sid != last_sid { self.ws_frame_buf[sid_off..sid_off + 4].copy_from_slice(&sid.to_be_bytes()); last_sid = sid; }
-                    if !c.send_slice(&self.poller, &self.ws_frame_buf) { c.close_after_tx = true; to_close.push(token); }
+                    if !c.send_slice(&self.poller, self.now, &self.ws_frame_buf) { c.close_after_tx = true; to_close.push(token); }
                 }
             } else if let Some(proj_fn) = &self.cbs.on_ws_project {
                 for &(token, sid) in &entry.subs {
                     let Some(c) = self.conns.get_mut(token).filter(|c| c.is_ws && !c.close_after_tx) else { continue };
                     let out_ref = { let (Some(ws_ctx), Some(sub)) = (c.ws_ctx.as_ref(), c.subs.iter().find(|s| s.sub_id == sid)) else { continue }; proj_fn.apply_4_ref(ws_ctx, &sub.channel, &sub.params, &msg.payload) };
                     let out = out_ref.borrow();
-                    let sent = match out.tag() { 0 => c.send_ws_event(&self.poller, sid, payload), _ => { let inner = out.field(0); inner.tag() != 1 || c.send_ws_event(&self.poller, sid, inner.field(0).as_bytes()) } };
+                    let sent = match out.tag() { 0 => c.send_ws_event(&self.poller, self.now, sid, payload), _ => { let inner = out.field(0); inner.tag() != 1 || c.send_ws_event(&self.poller, self.now, sid, inner.field(0).as_bytes()) } };
                     if !sent { c.close_after_tx = true; to_close.push(token); }
                 }
             }
@@ -504,21 +789,22 @@ impl Worker {
         self.drain_local_bcast();
     }
     fn handle_done_event(&mut self, ev: DoneEvent) {
+        let hdr_t = self.timeouts.header;
         let (token, step) = match ev {
             DoneEvent::Http { token, head, body, keep_alive } => (token, self.conns.get_mut(token).map_or(ConnStep::Done, |c| {
-                c.in_flight = false; c.last_active = self.now;
-                match head { Some(h) => { let s = c.send_wire_pair(&self.poller, h, body); c.finish_write(s, keep_alive, true) } None => c.close_step(true) }
+                c.in_flight = false; c.timing.last_active = self.now;
+                match head { Some(h) => { let s = c.send_wire_pair(&self.poller, self.now, h, body); c.finish_write(s, keep_alive, true, self.now, hdr_t) } None => c.close_step(true) }
             })),
             DoneEvent::WsUpgrade { token, resp, ws_ctx } => (token, self.conns.get_mut(token).map_or(ConnStep::Done, |c| {
-                c.in_flight = false; let s = c.send_wire_pair(&self.poller, resp, None); c.finish_ws_upgrade(s, ws_ctx, &self.cbs.init_frag, self.now)
+                c.in_flight = false; let s = c.send_wire_pair(&self.poller, self.now, resp, None); c.finish_ws_upgrade(s, ws_ctx, &self.cbs.init_frag, self.now)
             })),
             DoneEvent::WsStep { token, ws_ctx, consumed, out_wire, close, new_frag, ops } => {
                 let Worker { conns, topics, poller, idx, pools, now, .. } = self;
                 let step = if let Some(c) = conns.get_mut(token) {
                     apply_ws_sub_ops(topics, *idx, token, c, ops); c.in_flight = false;
-                    if consumed > 0 { c.consume_rx(consumed); c.last_active = *now; }
+                    if consumed > 0 { c.consume_rx(consumed); c.timing.last_active = *now; }
                     if let Some(f) = new_frag { c.frag = Some(f); }
-                    let sent = out_wire.is_none_or(|w| c.send_wire_pair(poller, w, None)); c.finish_write(sent, !close, consumed > 0)
+                    let sent = out_wire.is_none_or(|w| c.send_wire_pair(poller, *now, w, None)); c.finish_write(sent, !close, consumed > 0, *now, hdr_t)
                 } else {
                     for op in ops { if let SubOp::Add(_, _, channel, params, _) = op { let _ = pools[*idx].try_push(PoolJob::WsLeave { ws_ctx: ws_ctx.clone(), channel, params }, false, false); } } ConnStep::Done
                 }; (token, step)
@@ -529,17 +815,22 @@ impl Worker {
     fn sweep_idle(&mut self, now: Instant) {
         let mut to_close = Vec::new();
         for (token, c) in self.conns.iter_mut().filter(|(_, c)| !c.in_flight) {
-            if now.duration_since(c.last_active) > Duration::from_secs(if c.is_ws { 75 } else { 30 })
-                || (c.is_ws && !c.close_after_tx && now.duration_since(c.last_ping) >= Duration::from_secs(25) && { c.last_ping = now; !c.send_slice(&self.poller, &[0x89, 0x00]) }) { to_close.push(token); }
+            if let Some(send_408) = c.check_timeout(now, &self.timeouts) {
+                if send_408 { c.send_408_now(); }
+                to_close.push(token);
+            } else if c.is_ws && !c.close_after_tx && now.duration_since(c.timing.last_ping) >= self.timeouts.ws_ping {
+                c.timing.last_ping = now;
+                if !c.send_slice(&self.poller, now, &[0x89, 0x00]) { to_close.push(token); }
+            }
         }
         for t in to_close { self.close_conn(t); }
     }
     fn step_rx(&mut self, token: u64) -> ConnStep {
-        let Worker { poller, inbox, idx, pools, cbs, rate_limiter, conns, topics, now, .. } = self;
+        let Worker { poller, inbox, idx, pools, cbs, rate_limiter, proxy_trust, timeouts, conns, topics, now, .. } = self;
         let Some(conn) = conns.get_mut(token).filter(|c| !c.close_after_tx && !c.in_flight) else { return ConnStep::Done };
         let dispatch = |c: &mut Conn, job: PoolJob, send_503: bool| {
             c.in_flight = true;
-            if submit_pool_job(pools, *idx, job, true) { ConnStep::Done } else { c.in_flight = false; if send_503 { c.send_error_close(poller, "503 Service Unavailable", None, "server overloaded\r\n") } else { ConnStep::Close } }
+            if submit_pool_job(pools, *idx, job, true) { ConnStep::Done } else { c.in_flight = false; if send_503 { c.send_error_close(poller, *now, "503 Service Unavailable", None, "server overloaded\r\n") } else { ConnStep::Close } }
         };
         if conn.is_ws {
             if conn.rx.is_empty() { return ConnStep::Done; }
@@ -551,9 +842,9 @@ impl Worker {
                 let flag = raw & 3; if flag == 2 { return None; }
                 let (consumed, wire) = (out.field(0).as_usize().min(rx_len), out.field(1));
                 apply_ws_sub_ops(topics, *idx, token, conn, parse_ws_sub_ops(out.field(4)));
-                if consumed > 0 { conn.consume_rx(consumed); conn.last_active = *now; }
+                if consumed > 0 { conn.consume_rx(consumed); conn.timing.last_active = *now; }
                 conn.frag = Some(out.field(3).clone_st());
-                let sent = wire.as_bytes().is_empty() || conn.send_borrowed_parts(poller, wire, None); Some(conn.finish_write(sent, flag == 0, consumed > 0))
+                let sent = wire.as_bytes().is_empty() || conn.send_borrowed_parts(poller, *now, wire, None); Some(conn.finish_write(sent, flag == 0, consumed > 0, *now, timeouts.header))
             });
             return match inline_step {
                 Some(Some(step)) => step,
@@ -562,79 +853,129 @@ impl Worker {
             };
         }
         if let Some(pb) = &conn.pending_body {
+            if *now >= pb.deadline { conn.send_408_now(); return ConnStep::Close; }
             if conn.rx.len() < pb.content_len { return if conn.peer_eof { ConnStep::Close } else { ConnStep::Done }; }
             let pb = conn.pending_body.take().unwrap();
             let body = if pb.inline { LeanRef::from_ba(&conn.rx.as_slice()[..pb.content_len]) } else { LeanRef::from_ba_mt(&conn.rx.as_slice()[..pb.content_len]) };
             if pb.content_len > 0 { conn.consume_rx(pb.content_len); }
-            return if pb.inline { let sent = cbs.on_body.apply_io_4(pb.req, body, conn.ip_lean.clone(), |v| conn.send_borrowed_parts(poller, v.field(0), Some(v.field(1)))).unwrap_or(false); conn.finish_write(sent, pb.keep_alive, true) }
-            else { let ip = conn.ip_mt(); dispatch(conn, PoolJob::Body { token, req: pb.req, body, ip, keep_alive: pb.keep_alive, inbox: inbox.clone() }, true) };
+            return if pb.inline { let sent = cbs.on_body.apply_io_4(pb.req, body, pb.ip_lean, |v| conn.send_borrowed_parts(poller, *now, v.field(0), Some(v.field(1)))).unwrap_or(false); conn.finish_write(sent, pb.keep_alive, true, *now, timeouts.header) }
+            else { pb.ip_lean.mark_mt(); dispatch(conn, PoolJob::Body { token, req: pb.req, body, ip: pb.ip_lean, keep_alive: pb.keep_alive, inbox: inbox.clone() }, true) };
         }
+        if conn.timing.hdr_deadline.is_some_and(|dl| *now >= dl) { conn.send_408_now(); return ConnStep::Close; }
         let (head_end, consume_len) = match find_header_end(conn.rx.as_slice(), &mut conn.rx_hdr_scanned) {
-            Some(p) => (p, p + 4), None if conn.rx.len() > MAX_REQ_HDR_BYTES => (MAX_REQ_HDR_BYTES + 1, conn.rx.len()),
+            Some(p) if p > MAX_REQ_HDR_BYTES => return conn.send_head_reject(poller, *now, HeadReject::HeadersTooLarge),
+            Some(p) => (p, p + 4),
+            None if conn.rx.len() > MAX_REQ_HDR_BYTES => return conn.send_head_reject(poller, *now, HeadReject::HeadersTooLarge),
             None => return if conn.peer_eof { ConnStep::Close } else { ConnStep::Done },
         };
+        conn.timing.hdr_deadline = None;
         let rx = conn.rx.as_slice();
-        if let Some(rl) = rate_limiter.as_ref().filter(|_| !rx[..head_end].starts_with(b"GET /_qed/health ")) {
-            if let Err(ra) = rl.check(conn.ip_addr) { return conn.send_error_close(poller, "429 Too Many Requests", Some(ra), "too many requests\r\n"); }
+        let check = match inspect_request_head(&rx[..head_end], conn.ip_addr, *proxy_trust) {
+            Ok(c) => c,
+            Err(rej) => return conn.send_head_reject(poller, *now, rej),
+        };
+        if let Some(rl) = rate_limiter.as_ref().filter(|_| !check.is_health_probe) {
+            if let Err(ra) = rl.check(check.client_ip) { return conn.send_error_close(poller, *now, "429 Too Many Requests", Some(ra), "too many requests\r\n"); }
         }
+        let req_ip = if check.client_ip == normalize_ip(conn.ip_addr) { conn.ip_lean.clone() } else { mk_ip_lean(check.client_ip) };
         let avail = rx.len().saturating_sub(consume_len);
         let inline_len = if avail > 0 && !rx[..head_end].starts_with(b"GET ") && !rx[..head_end].starts_with(b"HEAD ") { avail.min(MAX_INLINE_BODY_BYTES) } else { 0 };
         let (head_ba, inline_body, inline_mode) = (LeanRef::from_ba(&rx[..head_end]), LeanRef::from_ba(&rx[consume_len..consume_len + inline_len]), if HTTP_BLOCKED.load(Ordering::Relaxed) { 2 } else { 1 });
         enum HeadRes { Step(ConnStep), DeferHead, DeferBody { cl: usize, keep_alive: bool, req: LeanRef } }
-        let res = cbs.on_head.apply_io_5(head_ba, inline_body, conn.ip_lean.clone(), inline_mode, |act| match act.tag() {
+        let res = cbs.on_head.apply_io_5(head_ba, inline_body, req_ip.clone(), inline_mode, |act| match act.tag() {
             7 => HeadRes::DeferHead,
             t @ (0 | 1) => {
                 let raw_bc = act.field(2).as_usize(); if (raw_bc & BODY_BLOCKED_BIT) != 0 { HTTP_BLOCKED.store(true, Ordering::Relaxed); }
                 conn.consume_rx(consume_len + (raw_bc & !BODY_BLOCKED_BIT).min(avail));
-                let s = conn.send_borrowed_parts(poller, act.field(0), Some(act.field(1))); HeadRes::Step(conn.finish_write(s, t == 1, true))
+                let s = conn.send_borrowed_parts(poller, *now, act.field(0), Some(act.field(1))); HeadRes::Step(conn.finish_write(s, t == 1, true, *now, timeouts.header))
             }
-            t @ (2 | 3) => { conn.consume_rx(consume_len); conn.pending_body = Some(PendingBody { content_len: act.field(0).as_usize(), keep_alive: t == 3, req: act.field(1).clone_st(), inline: true }); HeadRes::Step(ConnStep::Continue) }
+            t @ (2 | 3) => {
+                let cl = act.field(0).as_usize();
+                if cl > MAX_REQ_BODY_BYTES { return HeadRes::Step(conn.send_head_reject(poller, *now, HeadReject::PayloadTooLarge)); }
+                conn.consume_rx(consume_len);
+                conn.pending_body = Some(PendingBody { content_len: cl, keep_alive: t == 3, req: act.field(1).clone_st(), ip_lean: req_ip.clone(), inline: true, deadline: *now + timeouts.body });
+                HeadRes::Step(ConnStep::Continue)
+            }
             t @ (5 | 6) => HeadRes::DeferBody { cl: act.field(0).as_usize(), keep_alive: t == 6, req: act.field(1).clone_mt() },
-            4 => { conn.consume_rx(consume_len); let (ctx, s) = (act.field(1).clone_mt(), conn.send_borrowed_parts(poller, act.field(0), None)); HeadRes::Step(conn.finish_ws_upgrade(s, ctx, &cbs.init_frag, *now)) }
+            4 => { conn.consume_rx(consume_len); let (ctx, s) = (act.field(1).clone_mt(), conn.send_borrowed_parts(poller, *now, act.field(0), None)); HeadRes::Step(conn.finish_ws_upgrade(s, ctx, &cbs.init_frag, *now)) }
             _ => { conn.consume_rx(consume_len); HeadRes::Step(conn.close_step(true)) }
         }).unwrap_or_else(|| { conn.consume_rx(consume_len); HeadRes::Step(conn.close_step(true)) });
         match res {
             HeadRes::Step(s) => s,
-            HeadRes::DeferBody { cl, keep_alive, req } => if cl <= avail {
-                let (body, ip) = (LeanRef::from_ba_mt(&conn.rx.as_slice()[consume_len..consume_len + cl]), conn.ip_mt());
-                conn.consume_rx(consume_len + cl); dispatch(conn, PoolJob::Body { token, req, body, ip, keep_alive, inbox: inbox.clone() }, true)
-            } else { conn.consume_rx(consume_len); conn.pending_body = Some(PendingBody { content_len: cl, keep_alive, req, inline: false }); ConnStep::Continue },
-            HeadRes::DeferHead => { let (head_mt, ip) = (LeanRef::from_ba_mt(&conn.rx.as_slice()[..head_end]), conn.ip_mt()); conn.consume_rx(consume_len); dispatch(conn, PoolJob::Head { token, head_ba: head_mt, ip, inbox: inbox.clone() }, true) }
+            HeadRes::DeferBody { cl, keep_alive, req } => {
+                if cl > MAX_REQ_BODY_BYTES { return conn.send_head_reject(poller, *now, HeadReject::PayloadTooLarge); }
+                req_ip.mark_mt();
+                if cl <= avail {
+                    let body = LeanRef::from_ba_mt(&conn.rx.as_slice()[consume_len..consume_len + cl]);
+                    conn.consume_rx(consume_len + cl); dispatch(conn, PoolJob::Body { token, req, body, ip: req_ip, keep_alive, inbox: inbox.clone() }, true)
+                } else {
+                    conn.consume_rx(consume_len);
+                    conn.pending_body = Some(PendingBody { content_len: cl, keep_alive, req, ip_lean: req_ip, inline: false, deadline: *now + timeouts.body });
+                    ConnStep::Continue
+                }
+            }
+            HeadRes::DeferHead => {
+                let head_mt = LeanRef::from_ba_mt(&conn.rx.as_slice()[..head_end]);
+                req_ip.mark_mt(); conn.consume_rx(consume_len);
+                dispatch(conn, PoolJob::Head { token, head_ba: head_mt, ip: req_ip, inbox: inbox.clone() }, true)
+            }
         }
     }
     fn drive_step(&mut self, token: u64, mut step: ConnStep) { loop { match step { ConnStep::Continue => step = self.step_rx(token), ConnStep::Close => { self.close_conn(token); return; } ConnStep::Done => return } } }
     fn handle_readable(&mut self, token: u64, hangup: bool) {
-        let (mut closed, mut got_bytes, now) = (false, false, self.now);
-        let Some(c) = self.conns.get_mut(token) else { return };
-        let mut want = c.rx.buf.capacity().clamp(4096, 16384);
+        let now = self.now;
         loop {
-            if c.rx.len() >= MAX_RX_BUF_BYTES { closed = true; break; }
-            let fd = c.fd; let (n, cap) = c.rx.write_spare(want, MAX_RX_BUF_BYTES, |spare| read_fd_uninit(fd, spare));
-            if n > 0 { got_bytes = true; if (n as usize) < cap { break; } want = (want * 2).min(65536); }
-            else if n == 0 { c.peer_eof = true; break; }
-            else { let e = last_errno(); if e == libc::EINTR { continue; } if !is_wouldblock(e) { closed = true; } break; }
+            let (mut closed, mut got_bytes, mut hit_phase_cap) = (false, false, false);
+            let was_pending_body = {
+                let Some(c) = self.conns.get_mut(token) else { return };
+                let phase_cap = if c.is_ws {
+                    MAX_WS_RX_BUF_BYTES
+                } else if let Some(pb) = &c.pending_body {
+                    pb.content_len.saturating_add(65536).min(MAX_RX_BUF_BYTES)
+                } else {
+                    MAX_HDR_PHASE_RX_BYTES
+                };
+                let mut want = c.rx.buf.capacity().clamp(4096, 16384);
+                loop {
+                    if c.rx.len() >= phase_cap {
+                        if rx_phase_cap_should_close(c.is_ws, c.pending_body.is_some(), c.in_flight, c.close_after_tx) { closed = true; } else { hit_phase_cap = true; }
+                        break;
+                    }
+                    if c.rx.len() >= 16384 && TOTAL_RX_BYTES.load(Ordering::Relaxed) >= MAX_TOTAL_RX_BYTES { closed = true; break; }
+                    let fd = c.fd; let (n, cap) = c.rx.write_spare(want, phase_cap, |spare| read_fd_uninit(fd, spare));
+                    if n > 0 { got_bytes = true; c.sync_rx_accounting(); if (n as usize) < cap { break; } want = (want * 2).min(65536); }
+                    else if n == 0 { c.peer_eof = true; break; }
+                    else { let e = last_errno(); if e == libc::EINTR { continue; } else if !is_wouldblock(e) { closed = true; } break; }
+                }
+                if got_bytes { c.timing.on_rx_bytes(now, c.is_ws, c.pending_body.is_some(), &self.timeouts); }
+                c.pending_body.is_some()
+            };
+            if closed { self.close_conn(token); return; }
+            if got_bytes { self.drive_step(token, ConnStep::Continue); }
+            if hit_phase_cap && !was_pending_body && self.conns.get(token).is_some_and(|c| c.pending_body.is_some()) {
+                continue;
+            }
+            if self.conns.get(token).is_some_and(|c| c.ready_to_close(hangup)) { self.close_conn(token); }
+            return;
         }
-        if got_bytes { c.last_active = now; }
-        if closed { self.close_conn(token); return; }
-        if got_bytes { self.drive_step(token, ConnStep::Continue); }
-        if self.conns.get(token).is_some_and(|c| c.ready_to_close(hangup)) { self.close_conn(token); }
     }
     fn run(mut self, all_inboxes: Arc<Vec<Arc<WorkerInbox>>>) {
         CUR_WORKER.set(self.idx); LOCAL_INBOXES.with(|i| *i.borrow_mut() = Some(all_inboxes));
         let (_tls_guard, mut events, mut last_sweep) = (WorkerTlsGuard, Vec::with_capacity(POLL_BATCH), self.now);
+        let poll_ms = self.timeouts.sweep_interval.as_millis().clamp(10, 250) as i32;
         while !STOP.load(Ordering::Relaxed) {
-            self.drain_local_bcast(); self.poller.wait(&mut events, 250); self.now = Instant::now();
+            self.drain_local_bcast(); self.poller.wait(&mut events, poll_ms); self.now = Instant::now();
             for ev in events.drain(..) {
                 match ev.token {
                     TOKEN_LISTEN => self.accept_all(), TOKEN_WAKE => self.drain_inbox(),
                     t => {
                         if ev.readable || ev.hangup { self.handle_readable(t, ev.hangup); }
                         self.drain_local_bcast();
-                        if ev.writable && self.conns.get_mut(t).is_some_and(|c| !c.flush_tx(&self.poller) || c.ready_to_close(false)) { self.close_conn(t); }
+                        if ev.writable && self.conns.get_mut(t).is_some_and(|c| !c.flush_tx(&self.poller, self.now) || c.ready_to_close(false)) { self.close_conn(t); }
                     }
                 }
             }
-            if self.now.duration_since(last_sweep) >= Duration::from_secs(5) { last_sweep = self.now; self.sweep_idle(self.now); }
+            if self.now.duration_since(last_sweep) >= self.timeouts.sweep_interval { last_sweep = self.now; self.sweep_idle(self.now); }
         }
         for t in self.conns.iter_mut().map(|(t, _)| t).collect::<Vec<_>>() { self.close_conn(t); }
         close_fd(self.listen_fd);
@@ -669,7 +1010,7 @@ ffi_export! {
             Ok(v) => v,
             Err(e) => { eprintln!("✗ {e}"); return mk_io_ok(box_u32(1)); }
         };
-        let per_w = env_parse::<usize>("QED_BLOCKING_THREADS").map(|n| n.clamp(1, 256).div_ceil(num_workers as usize).max(1)).unwrap_or_else(|| (64usize / (num_workers as usize).max(1)).clamp(2, 4));
+        let per_w = (64usize / (num_workers as usize).max(1)).clamp(2, 4);
         let on_ws_project = (opt_ref.borrow().tag() == 1).then(|| { let r = opt_ref.borrow().field(0).clone_st(); r.mark_persistent(); r });
         drop(opt_ref);
         for r in [&init_frag, &on_head, &on_body, &on_ws_bytes, &on_ws_leave] { r.mark_persistent(); }
@@ -677,17 +1018,17 @@ ffi_export! {
         let inboxes = Arc::new((0..num_workers).map(|_| Arc::new(WorkerInbox::new())).collect::<Vec<_>>()); *write_unpoison(&INBOXES) = Some(inboxes.clone());
         let pools = Arc::new((0..num_workers).map(|_| BlockingPool::new(per_w, cbs.clone())).collect::<Vec<_>>());
         println!("▸ qed native server listening on http://{}:{port} ({num_workers} I/O worker{}, {} handler threads)", match bind_ip { IpAddr::V4(v4) => v4.to_string(), IpAddr::V6(v6) => format!("[{v6}]") }, if num_workers == 1 { "" } else { "s" }, per_w * (num_workers as usize));
-        let (_fl, rl) = (io::stdout().flush(), RateLimiter::from_env());
+        let (_fl, (rl, proxy_trust)) = (io::stdout().flush(), RateLimiter::from_env());
         let handles: Vec<_> = (1..num_workers as usize).map(|idx| {
             let (all_inbs, ps, cbs_c, rl_c) = (inboxes.clone(), pools.clone(), cbs.clone(), rl.clone());
             #[cfg(not(target_os = "linux"))] let dup_fd = unsafe { libc::dup(first_fd) };
             thread::spawn(move || with_lean_thread(|| {
                 #[cfg(target_os = "linux")] let fd = create_listener(bind_ip, port, true).map_err(|e| format!("bind {bind_ip}:{port}: {e}"));
                 #[cfg(not(target_os = "linux"))] let fd = if dup_fd >= 0 { Ok(dup_fd) } else { Err("dup listener socket") };
-                match fd { Ok(lfd) => Worker::spawn_and_run(lfd, all_inbs, idx, ps, cbs_c, rl_c), Err(e) => eprintln!("✗ worker {idx} failed to {e}") }
+                match fd { Ok(lfd) => Worker::spawn_and_run(lfd, all_inbs, idx, ps, cbs_c, rl_c, proxy_trust), Err(e) => eprintln!("✗ worker {idx} failed to {e}") }
             }))
         }).collect();
-        Worker::spawn_and_run(first_fd, inboxes.clone(), 0, pools.clone(), cbs.clone(), rl);
+        Worker::spawn_and_run(first_fd, inboxes.clone(), 0, pools.clone(), cbs.clone(), rl, proxy_trust);
         STOP.store(true, Ordering::SeqCst);
         for inb in inboxes.iter() { inb.wake_fd.wake(); }
         for h in handles { let _ = h.join(); }
@@ -700,8 +1041,10 @@ ffi_export! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{io::Read, net::{TcpListener, TcpStream}, os::fd::AsRawFd};
 
     fn push_via_spare(bq: &mut ByteQueue, data: &[u8], max_len: usize) -> isize { bq.write_spare(data.len(), max_len, |spare| { let n = data.len().min(spare.len()); spare[..n].write_copy_of_slice(&data[..n]); n as isize }).0 }
+
     #[test]
     fn byte_queue_direct_append_compact_and_shrink() {
         let (mut q, big) = (ByteQueue::default(), vec![0xABu8; COMPACT_THRESHOLD + 4096]);
@@ -713,23 +1056,171 @@ mod tests {
     #[test]
     fn conn_slab_insert_aba_and_token_range() {
         let mut slab: ConnSlab<u32> = ConnSlab::new();
-        let ins = |s: &mut ConnSlab<u32>, v| { let (i, t) = s.alloc_slot(); s.insert_at(i, v); (i, t) };
+        let ins = |s: &mut ConnSlab<u32>, v| { let (i, t) = s.alloc_slot().unwrap(); s.insert_at(i, v); (i, t) };
         let ((i1, t1), (_, t2)) = (ins(&mut slab, 100), ins(&mut slab, 200));
         assert!(t1 >= 16 && t2 >= 16 && t2 != t1 && slab.len() == 2 && slab.get(t1) == Some(&100));
         assert_eq!((slab.remove(t1), slab.get(t1)), (Some(100), None));
         let (i3, t3) = ins(&mut slab, 300);
         assert!(i3 == i1 && t3 != t1 && (slab.get(t1).copied(), slab.remove(t1), slab.get(t3).copied()) == (None, None, Some(300)));
-        let (ic, tc) = slab.alloc_slot(); slab.cancel_slot(ic); assert_eq!((slab.get(tc), slab.len()), (None, 2));
+        let (ic, tc) = slab.alloc_slot().unwrap(); slab.cancel_slot(ic); assert_eq!((slab.get(tc), slab.len()), (None, 2));
     }
     #[test]
-    fn rate_limiter_burst_429_refill_and_eviction() {
+    fn rate_limiter_burst_429_refill_v4mapped_and_batch_eviction() {
         let rl = RateLimiter::new(10, 2);
-        for ip in [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))] {
-            assert_eq!((rl.check_at(ip, 0), rl.check_at(ip, 0), rl.check_at(ip, 0).is_err(), rl.check_at(ip, 100), rl.check_at(ip, 100).is_err()), (Ok(()), Ok(()), true, Ok(()), true));
-        }
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let v4_mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped());
+        assert_eq!((rl.check_at(v4, 0), rl.check_at(v4_mapped, 0), rl.check_at(v4, 0).is_err(), rl.check_at(v4, 100), rl.check_at(v4_mapped, 100).is_err()), (Ok(()), Ok(()), true, Ok(()), true));
+        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        assert_eq!((rl.check_at(v6, 0), rl.check_at(v6, 0), rl.check_at(v6, 0).is_err()), (Ok(()), Ok(()), true));
+
+        // Flood shard 0 beyond cap within <1s and verify bounded size + recent rate-limited attacker is NOT evicted
         let rl_ev = RateLimiter::new(100, 1);
-        for (hit, ip) in (1u32..).map(|n| IpAddr::V4(Ipv4Addr::from(0x0A00_0000 | n))).filter(|&ip| RateLimiter::shard_idx(ip) == 0).take(RL_MAX_ENTRIES_PER_SHARD + 9).enumerate() { assert_eq!(rl_ev.check_at(ip, hit as u64), Ok(())); }
-        assert!(lock_unpoison(&rl_ev.shards[0]).len() <= RL_MAX_ENTRIES_PER_SHARD);
+        let mut shard0_ips = (1u32..).map(|n| IpAddr::V4(Ipv4Addr::from(0x0A00_0000 | n))).filter(|&ip| RateLimiter::shard_idx(ip) == 0);
+        let first_batch: Vec<IpAddr> = (&mut shard0_ips).take(RL_MAX_ENTRIES_PER_SHARD - 1).collect();
+        for (i, &ip) in first_batch.iter().enumerate() { assert_eq!(rl_ev.check_at(ip, i as u64), Ok(())); }
+        let attacker = shard0_ips.next().unwrap();
+        let atk_t = 50_000u64;
+        assert_eq!(rl_ev.check_at(attacker, atk_t), Ok(()));
+        assert!(rl_ev.check_at(attacker, atk_t).is_err());
+        for (j, ip) in shard0_ips.take(RL_EVICT_BATCH + 20).enumerate() { assert_eq!(rl_ev.check_at(ip, atk_t + 1 + j as u64), Ok(())); }
+        assert!(lock_unpoison(&rl_ev.shards[0]).map.len() <= RL_MAX_ENTRIES_PER_SHARD);
+        assert!(rl_ev.check_at(attacker, atk_t).is_err(), "recent rate-limited attacker must survive eviction");
+    }
+    #[test]
+    fn rate_limit_env_spec_and_xff_anti_spoofing() {
+        assert_eq!(parse_rate_limit_spec(None, None), (None, ProxyTrust::new(0)));
+        assert_eq!(parse_rate_limit_spec(None, Some("my-svc")), (None, ProxyTrust::new(1)));
+        assert_eq!(parse_rate_limit_spec(Some("10"), None), (Some((10, 20)), ProxyTrust::new(0)));
+        assert_eq!(parse_rate_limit_spec(Some("1:2"), None), (Some((1, 2)), ProxyTrust::new(0)));
+        assert_eq!(parse_rate_limit_spec(Some("5:15"), Some("cr-svc")), (Some((5, 15)), ProxyTrust::new(1)));
+        assert_eq!(parse_rate_limit_spec(Some("5:15:2"), Some("cr-svc")), (Some((5, 15)), ProxyTrust::new(2)));
+        assert_eq!(parse_rate_limit_spec(Some("5:15:0"), Some("cr-svc")), (Some((5, 15)), ProxyTrust::new(0)));
+        for bad in ["0", "abc", "1:0", "1:2:x", "1:2:3:4"] { assert_eq!(parse_rate_limit_spec(Some(bad), None).0, None); }
+
+        let proxy_peer = IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1));
+        let public_peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let real_cli = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+        let req_spoof = b"GET /api HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 1.2.3.4, 5.6.7.8, 198.51.100.42";
+        // Direct connection (0 trusted hops) ignores XFF completely
+        assert_eq!(inspect_request_head(req_spoof, proxy_peer, ProxyTrust::new(0)).unwrap().client_ip, proxy_peer);
+        // Public TCP peer CANNOT spoof XFF even when ProxyTrust(1) is configured
+        assert_eq!(inspect_request_head(req_spoof, public_peer, ProxyTrust::new(1)).unwrap().client_ip, public_peer);
+        // Trusted proxy with 1 hop takes rightmost entry (ignoring spoofed leftmost entries)
+        assert_eq!(inspect_request_head(req_spoof, proxy_peer, ProxyTrust::new(1)).unwrap().client_ip, real_cli);
+        // Multiple X-Forwarded-For header lines: proxy-appended final header wins
+        let req_multi = b"GET /api HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 1.1.1.1, 2.2.2.2\r\nX-Forwarded-For: ::ffff:198.51.100.42";
+        assert_eq!(inspect_request_head(req_multi, proxy_peer, ProxyTrust::new(1)).unwrap().client_ip, real_cli);
+        // 2-hop proxy (CDN/LB -> GFE): 2nd from right wins, <2 entries falls back to peer
+        let req_2hop = b"GET /api HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 9.9.9.9, 198.51.100.42, 34.1.2.3";
+        assert_eq!(inspect_request_head(req_2hop, proxy_peer, ProxyTrust::new(2)).unwrap().client_ip, real_cli);
+        let req_1entry = b"GET /api HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 198.51.100.42";
+        assert_eq!(inspect_request_head(req_1entry, proxy_peer, ProxyTrust::new(2)).unwrap().client_ip, proxy_peer);
+        // Malformed rightmost XFF falls back safely to peer IP
+        let req_bad_xff = b"GET /api HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 1.2.3.4, not-an-ip";
+        assert_eq!(inspect_request_head(req_bad_xff, proxy_peer, ProxyTrust::new(1)).unwrap().client_ip, proxy_peer);
+    }
+    #[test]
+    fn request_head_smuggling_limits_and_health_probes() {
+        let (peer, no_proxy) = (IpAddr::V4(Ipv4Addr::LOCALHOST), ProxyTrust::new(0));
+        // Health probe exemptions (exact GET/HEAD only)
+        for p in ["/_qed/health", "/healthz", "/readyz"] {
+            for m in ["GET", "HEAD"] {
+                let raw = format!("{m} {p} HTTP/1.1\r\nHost: localhost");
+                assert!(inspect_request_head(raw.as_bytes(), peer, no_proxy).unwrap().is_health_probe, "{m} {p}");
+            }
+            let post = format!("POST {p} HTTP/1.1\r\nHost: localhost");
+            assert!(!inspect_request_head(post.as_bytes(), peer, no_proxy).unwrap().is_health_probe);
+        }
+        for non_probe in ["GET /healthz/sub HTTP/1.1\r\nHost: x", "GET /readyz?x=1 HTTP/1.1\r\nHost: x", "GET / HTTP/1.1\r\nHost: x"] {
+            assert!(!inspect_request_head(non_probe.as_bytes(), peer, no_proxy).unwrap().is_health_probe);
+        }
+        // HTTP/1.0 without Host is allowed; duplicate identical Content-Length is allowed
+        assert!(inspect_request_head(b"GET /_qed/health HTTP/1.0", peer, no_proxy).is_ok());
+        assert!(inspect_request_head(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 5", peer, no_proxy).is_ok());
+        // Smuggling: Transfer-Encoding + Content-Length -> 400 Bad Request
+        assert!(matches!(inspect_request_head(b"POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5", peer, no_proxy), Err(HeadReject::BadRequest(_))));
+        assert!(matches!(inspect_request_head(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked", peer, no_proxy), Err(HeadReject::BadRequest(_))));
+        // Transfer-Encoding alone -> 501 Not Implemented
+        assert!(matches!(inspect_request_head(b"POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked", peer, no_proxy), Err(HeadReject::NotImplemented(_))));
+        // Framing & limits matrix (including duplicate Authorization)
+        assert!(matches!(inspect_request_head(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 33554433", peer, no_proxy), Err(HeadReject::PayloadTooLarge)));
+        assert!(matches!(inspect_request_head(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2", peer, no_proxy), Err(HeadReject::BadRequest(_))));
+        for bad in [
+            &b""[..], b"GET / HTTP/1.1", b"GET / HTTP/1.1\r\nHost: a\r\nHost: b", b"GET / HTTP/2.0\r\nHost: a",
+            b"GET / HTTP/1.1\nHost: a", b"GET / HTTP/1.1\rHost: a", b"GET / HTTP/1.1\r\nHost: a\r\nX-Nul: a\0b",
+            b"GET / HTTP/1.1\r\nHost: a\r\n folded: 1", b"GET / HTTP/1.1\r\nHost : a", b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: +5",
+            b"GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b",
+            b"GET / HTTP/1.1\r\nHost: evil.test/path", b"GET / HTTP/1.1\r\nHost: user@evil.test",
+            b"GET / HTTP/1.1\r\nHost: a b", b"GET / HTTP/1.1\r\nHost: a?b", b"GET / HTTP/1.1\r\nHost: a#b", b"GET / HTTP/1.1\r\nHost: a\\b",
+        ] {
+            assert!(matches!(inspect_request_head(bad, peer, no_proxy), Err(HeadReject::BadRequest(_))), "expected 400 for {:?}", String::from_utf8_lossy(bad));
+        }
+        assert!(inspect_request_head(b"GET / HTTP/1.1\r\nHost: [::1]:8000", peer, no_proxy).is_ok());
+        assert!(!rx_phase_cap_should_close(false, false, false, false));
+        for (ws, pb, inf, cl) in [(true, false, false, false), (false, true, false, false), (false, false, true, false), (false, false, false, true)] {
+            assert!(rx_phase_cap_should_close(ws, pb, inf, cl));
+        }
+        let many = format!("GET / HTTP/1.1\r\nHost: a\r\n{}", "X-H: 1\r\n".repeat(MAX_REQ_HEADERS));
+        assert_eq!(inspect_request_head(many.trim_end_matches("\r\n").as_bytes(), peer, no_proxy), Err(HeadReject::HeadersTooLarge));
+        let big = format!("GET / HTTP/1.1\r\nHost: a\r\nX-B: {}", "a".repeat(MAX_REQ_HDR_BYTES));
+        assert_eq!(inspect_request_head(big.as_bytes(), peer, no_proxy), Err(HeadReject::HeadersTooLarge));
+    }
+    #[test]
+    fn slowloris_header_slow_body_and_tx_stall_deadlines_over_tcp() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let timeouts = ServerTimeouts { header: Duration::from_millis(90), body: Duration::from_millis(90), idle: Duration::from_secs(5), tx_stall: Duration::from_millis(80), ..ServerTimeouts::default() };
+
+        // 1. Slowloris header trickle: peer sends 1 byte every 20ms (refreshing last_active), total deadline fires at 90ms with 408
+        let (mut cli1, srv1) = (TcpStream::connect(addr).unwrap(), listener.accept().unwrap().0);
+        srv1.set_nonblocking(true).unwrap(); cli1.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let (t0, mut rx1) = (Instant::now(), ByteQueue::default());
+        let mut tm1 = ConnTiming::new(t0, &timeouts);
+        let mut fired_408 = false;
+        for &b in b"GET / HTTP/1.1\r\nHost: slow.test\r\nX-A: 1\r\n" {
+            cli1.write_all(&[b]).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let now = Instant::now();
+            let (n, _) = rx1.write_spare(64, MAX_HDR_PHASE_RX_BYTES, |sp| read_fd_uninit(srv1.as_raw_fd(), sp));
+            if n > 0 { tm1.on_rx_bytes(now, false, false, &timeouts); }
+            assert!(now.duration_since(tm1.last_active) < Duration::from_millis(50));
+            if tm1.check_timeout(now, false, false, None, &timeouts) == Some(true) { send_408_fd(srv1.as_raw_fd()); fired_408 = true; break; }
+        }
+        assert!(fired_408, "Slowloris header trickle must hit total header deadline even while last_active refreshes");
+        drop(srv1);
+        let mut resp = String::new(); let _ = cli1.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "got: {resp}");
+
+        // 2. Slow-body total deadline: body phase fires 408 at body deadline even while bytes trickle in
+        let (mut cli2, srv2) = (TcpStream::connect(addr).unwrap(), listener.accept().unwrap().0);
+        srv2.set_nonblocking(true).unwrap(); cli2.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let (t1, mut rx2) = (Instant::now(), ByteQueue::default());
+        let mut tm2 = ConnTiming::new(t1, &timeouts);
+        tm2.hdr_deadline = None;
+        let body_dl = Some(t1 + timeouts.body);
+        let mut body_timed_out = false;
+        for _ in 0..10 {
+            cli2.write_all(b"x").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let now = Instant::now();
+            let (n, _) = rx2.write_spare(64, MAX_RX_BUF_BYTES, |sp| read_fd_uninit(srv2.as_raw_fd(), sp));
+            if n > 0 { tm2.on_rx_bytes(now, false, true, &timeouts); }
+            if tm2.check_timeout(now, false, false, body_dl, &timeouts) == Some(true) { send_408_fd(srv2.as_raw_fd()); body_timed_out = true; break; }
+        }
+        assert!(body_timed_out, "slow-body trickle must hit total body deadline");
+        drop(srv2);
+        let mut resp2 = String::new(); let _ = cli2.read_to_string(&mut resp2);
+        assert!(resp2.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "got: {resp2}");
+
+        // 3. TX stall deadline fires even if last_active was just updated; idle keep-alive waits for idle timeout
+        let t2 = Instant::now();
+        let mut tm3 = ConnTiming::new(t2, &timeouts);
+        tm3.hdr_deadline = None;
+        let t3 = t2 + Duration::from_millis(100);
+        tm3.last_active = t3;
+        assert_eq!(tm3.check_timeout(t3, false, true, None, &timeouts), Some(false));
+        assert_eq!(tm3.check_timeout(t3, false, false, None, &timeouts), None);
+        assert_eq!(tm3.check_timeout(t3 + timeouts.idle + Duration::from_millis(1), false, false, None, &timeouts), Some(false));
     }
     #[test]
     fn find_header_end_incremental_and_pipelined() {
@@ -743,7 +1234,6 @@ mod tests {
     }
     #[test]
     fn send_single_and_vectored_loopback() {
-        use std::{io::Read, net::{TcpListener, TcpStream}, os::fd::AsRawFd};
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let (cli, mut srv) = (TcpStream::connect(listener.local_addr().unwrap()).unwrap(), listener.accept().unwrap().0);
         assert!(matches!(send_raw(cli.as_raw_fd(), b"HTTP/1.1 200 OK\r\n".as_ptr() as *const _, 17), SendRes::Done(17)));

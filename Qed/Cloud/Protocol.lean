@@ -50,10 +50,11 @@ def validateSecretTarget (appSlug envStr name : String) (fmt : String → String
   if !isValidSecretKey name then throw s!"invalid secret name `{fmt name}` (use UPPER_SNAKE_CASE)"
 
 private def forbiddenSourceTopDirs : List String := ["dist", "target"]
-private def allowedSourceExactNames : List String :=
-  ["lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json", "qed.json", "robots.txt", "sitemap.xml", "manifest.json"]
+private def rootOnlySourceNames : List String := ["lean-toolchain", "lakefile.toml", "lake-manifest.json", "qed.json"]
+private def allowedSourceExactNames : List String := ["robots.txt", "sitemap.xml", "manifest.json"]
+private def forbiddenSourceNames : List String := ["lakefile.lean"]
 private def binarySourceExts : List String := [".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".otf"]
-private def textSourceExts : List String := [".lean", ".css", ".html", ".js", ".mjs", ".json", ".txt", ".xml", ".webmanifest", ".svg"]
+private def textSourceExts : List String := [".lean", ".qed", ".css", ".html", ".js", ".mjs", ".json", ".txt", ".xml", ".webmanifest", ".svg"]
 
 private def hasExtIn (exts : List String) (seg : String) : Bool :=
   let low := Qed.Str.toLower seg; exts.any fun ext => Qed.Str.charLen low > Qed.Str.charLen ext && Qed.Str.endsWith low ext
@@ -69,9 +70,80 @@ def isValidSourceRelPath (p : String) : Bool :=
   | first :: rest =>
       let segs := first :: rest
       let last := segs.getLastD ""
+      let lowLast := Qed.Str.toLower last
       !forbiddenSourceTopDirs.contains (Qed.Str.toLower first) &&
+      !forbiddenSourceNames.contains lowLast &&
+      (!rootOnlySourceNames.contains lowLast || (rest.isEmpty && rootOnlySourceNames.contains last)) &&
       segs.all (fun seg => !seg.isEmpty && !Qed.Str.startsWith seg "." && Qed.Str.toLower seg != "node_modules") &&
-      (allowedSourceExactNames.contains last || hasExtIn textSourceExts last || hasExtIn binarySourceExts last)
+      ((rest.isEmpty && rootOnlySourceNames.contains last) || allowedSourceExactNames.contains last ||
+        hasExtIn textSourceExts last || hasExtIn binarySourceExts last)
+
+def isValidLeanToolchain (raw : String) : Bool :=
+  let trimmed := Qed.Str.trim raw
+  !Qed.Str.contains trimmed "\n" && !Qed.Str.contains trimmed "\r" &&
+  let pfx := "leanprover/lean4:"
+  Qed.Str.startsWith trimmed pfx &&
+  let ver := Qed.Str.drop trimmed (Qed.Str.charLen pfx)
+  !Qed.Str.contains ver ".." &&
+  checkAsciiIdent 1 64 isAsciiAlnum (fun c => isAsciiAlnum c || c == '.' || c == '_' || c == '-') (s := ver)
+
+private def forbiddenLakefileKeys : List String := [
+  "precompilemodules", "extern_lib", "lean_exe", "script", "postupdatehooks",
+  "moreleanargs", "weakleanargs", "moreleancargs", "weakleancargs",
+  "morelinkargs", "weaklinkargs", "moreglobalserverargs", "moreserverargs",
+  "moreoleanargs", "moremacargs", "morelinuxargs", "morebackendargs",
+  "dynlibs", "plugins", "git", "scope", "rev"
+]
+
+private def lakefileRelPathKeys : List String := [
+  "path", "srcdir", "subdir", "builddir", "packagesdir", "leanlibdir", "nativelibdir", "bindir", "irdir"
+]
+
+private def normTomlIdent (s : String) : String :=
+  Qed.Str.toLower (Qed.Str.ofListFast ((Qed.Str.toChars s).filter fun c =>
+    c != '[' && c != ']' && c != '"' && c != '\'' && !Qed.Str.isWs c))
+
+private def unquoteTomlScalar (s : String) : String :=
+  let t := Qed.Str.trim s
+  match Qed.Str.toChars t with
+  | '"' :: rest => match rest.reverse with | '"' :: inner => Qed.Str.ofListFast inner.reverse | _ => t
+  | '\'' :: rest => match rest.reverse with | '\'' :: inner => Qed.Str.ofListFast inner.reverse | _ => t
+  | _ => t
+
+private def checkLakefileKeyVals : List String → Except String Unit
+  | [] | [_] => pure ()
+  | lhs :: rhs :: rest => do
+      let keyRaw := ((Qed.Str.splitChar lhs '{').getLastD lhs |> fun s => (Qed.Str.splitChar s ',').getLastD s)
+      if Qed.Str.contains keyRaw "\\" then
+        throw s!"`lakefile.toml` contains forbidden escape sequence in key `{Qed.Str.trim keyRaw}`"
+      let key := normTomlIdent keyRaw
+      if forbiddenLakefileKeys.any fun k => key == k || Qed.Str.endsWith key ("." ++ k) then
+        throw s!"`lakefile.toml` contains forbidden hosted build key `{Qed.Str.trim keyRaw}`"
+      if lakefileRelPathKeys.any fun k => key == k || Qed.Str.endsWith key ("." ++ k) then
+        let valSeg := (Qed.Str.splitChar ((Qed.Str.splitChar rhs ',').headD rhs) '}').headD rhs
+        let valNoComment := (Qed.Str.splitChar valSeg '#').headD valSeg
+        let v := unquoteTomlScalar valNoComment
+        if Qed.Str.startsWith v "/" || Qed.Str.contains v ".." || Qed.Str.contains v "\\" then
+          throw s!"`lakefile.toml` `{Qed.Str.trim keyRaw}` must be a safe relative path without `..`"
+      checkLakefileKeyVals (rhs :: rest)
+
+def validateLakefileToml (content : String) : Except String Unit := do
+  if Qed.Str.contains content "\"\"\"" || Qed.Str.contains content "'''" then
+    throw "`lakefile.toml` multiline strings are not permitted in hosted builds"
+  (Qed.Str.splitChar content '\n').forM fun rawLine => do
+    let line := Qed.Str.trim rawLine
+    if line.isEmpty || Qed.Str.startsWith line "#" then pure ()
+    else
+      match Qed.Str.splitChar line '=' with
+      | [] => pure ()
+      | [hdr] =>
+          let cleanHdr := Qed.Str.trim ((Qed.Str.splitChar hdr '#').headD hdr)
+          if Qed.Str.contains cleanHdr "\\" then
+            throw s!"`lakefile.toml` contains forbidden escape sequence in header `{cleanHdr}`"
+          let norm := normTomlIdent cleanHdr
+          if forbiddenLakefileKeys.any fun k => norm == k || Qed.Str.startsWith norm (k ++ ".") then
+            throw s!"`lakefile.toml` contains forbidden hosted build directive `{cleanHdr}`"
+      | parts => checkLakefileKeyVals parts
 
 def normalizeApiBase (raw : String) : String := trimTrailingSlash (Qed.Str.trim raw)
 
@@ -118,13 +190,21 @@ def SourceBundle.validate (b : SourceBundle) : Except String Unit := do
   if b.files.size > maxSourceFiles then throw s!"source bundle has {b.files.size} files (max {maxSourceFiles})"
   discard <| b.files.foldlM (init := ((0 : Nat), ([] : List String))) fun (totalBytes, seen) f => do
     if !isValidSourceRelPath f.path then throw s!"invalid source file path `{f.path}`"
-    if seen.contains f.path then throw s!"duplicate source file path `{f.path}`"
+    let lowPath := Qed.Str.toLower f.path
+    if seen.contains lowPath then throw s!"duplicate source file path `{f.path}`"
     let sz ← f.withEncoding (some maxSourceFileBytes) String.utf8ByteSize ByteArray.size
     if sz > maxSourceFileBytes then throw s!"source file `{f.path}` exceeds max size ({sz} > {maxSourceFileBytes} bytes)"
+    if f.path == "lean-toolchain" then
+      if f.encoding != "utf8" || !isValidLeanToolchain f.content then
+        throw "invalid `lean-toolchain`: expected UTF-8 `leanprover/lean4:<version>`"
+    if f.path == "lakefile.toml" then
+      if f.encoding != "utf8" then throw "`lakefile.toml` must use utf8 encoding"
+      validateLakefileToml f.content
     let nextBytes := totalBytes + sz
     if nextBytes > maxTotalSourceBytes then throw s!"source bundle exceeds max total size ({maxTotalSourceBytes} bytes)"
-    return (nextBytes, f.path :: seen)
-  if !b.files.any (Qed.Str.endsWith ·.path ".lean") then throw "source bundle must include at least one `.lean` file"
+    return (nextBytes, lowPath :: seen)
+  if !b.files.any (fun f => let low := Qed.Str.toLower f.path; Qed.Str.endsWith low ".lean" || Qed.Str.endsWith low ".qed") then
+    throw "source bundle must include at least one `.lean` or `.qed` file"
 json_obj_codec% SourceBundle [files] validate SourceBundle.validate
 
 structure DeployUploadReq where

@@ -140,10 +140,11 @@ def aeadEncrypt (key aad pt : ByteArray) : IO (Except String ByteArray) := aeadC
 def aeadDecrypt (key aad ct : ByteArray) : IO (Except String ByteArray) := aeadCrypt 0 key aad ct
 
 -- Outbound TCP/TLS (`rustls`) pool & test TCP listener
-@[extern "qed_server_outbound_acquire"]     opaque outboundAcquire    (isTls : UInt8) (host : @& String) (port : UInt16) (ssrfGuard : UInt8) (isBlockedIp : @& (ByteArray → Bool)) : IO (Except String (Nat × Nat))
-@[extern "qed_server_outbound_write_all"]   opaque outboundWriteAll   (handle : UInt64) (data : @& ByteArray) : IO (Except String Unit)
-@[extern "qed_server_outbound_read_some"]   opaque outboundReadSome   (handle : UInt64) (maxBytes : UInt32) : IO (Except String ByteArray)
-@[extern "qed_server_outbound_upgrade_tls"] opaque outboundUpgradeTls (handle : UInt64) (host : @& String) : IO (Except String Unit)
+@[extern "qed_server_outbound_acquire"]         opaque outboundAcquire        (isTls : UInt8) (host : @& String) (port : UInt16) (ssrfGuard : UInt8) (isBlockedIp : @& (ByteArray → Bool)) : IO (Except String (Nat × Nat))
+@[extern "qed_server_outbound_acquire_timeout"] opaque outboundAcquireTimeout (isTls : UInt8) (host : @& String) (port : UInt16) (ssrfGuard : UInt8) (isBlockedIp : @& (ByteArray → Bool)) (connectMs ioMs : UInt32) : IO (Except String (Nat × Nat))
+@[extern "qed_server_outbound_write_all"]       opaque outboundWriteAll       (handle : UInt64) (data : @& ByteArray) : IO (Except String Unit)
+@[extern "qed_server_outbound_read_some"]       opaque outboundReadSome       (handle : UInt64) (maxBytes : UInt32) : IO (Except String ByteArray)
+@[extern "qed_server_outbound_upgrade_tls"]     opaque outboundUpgradeTls     (handle : UInt64) (host : @& String) (verifyMode : UInt8) : IO (Except String Unit)
 @[extern "qed_server_outbound_is_alive"]    opaque outboundIsAlive    (handle : UInt64) : IO Bool
 @[extern "qed_server_outbound_release"]     opaque outboundRelease    (handle : UInt64) (keepAlive : UInt8) : IO Unit
 @[extern "qed_server_tcp_listen"]           opaque tcpListen          (port : UInt16) : IO (Except String (UInt64 × UInt16))

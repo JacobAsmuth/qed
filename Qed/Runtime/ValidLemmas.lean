@@ -44,7 +44,7 @@ private theorem tagEqSz_eq (n : Nat) (s : String) (hn : s.utf8ByteSize = n) (t :
 
 def normalStepTagOk (t : String) (m2 : TagMode) (reqNoCloseP reqNonInter wantHead wantInter : Bool) : Bool :=
   isSafeTagBytes t && !isForbiddenTag t && !isContextOnlyTag t &&
-  !(tagEqSz 3 "svg" t || tagEqSz 5 "style" t || tagEqSz 2 "dl" t || tagEqSz 4 "form" t) &&
+  !(tagEqSz 3 "svg" t || isStyleTag t || tagEqSz 2 "dl" t || tagEqSz 4 "form" t) &&
   (!reqNoCloseP || !closesPTag t) && (!reqNonInter || !(isInteractiveTag t || tagEqSz 5 "label" t)) &&
   if m2 == .normal then
     !(tagEqSz 8 "textarea" t || tagEqSz 6 "select" t || tagEqSz 2 "ul" t || tagEqSz 2 "ol" t || tagEqSz 5 "table" t) &&
@@ -62,7 +62,7 @@ private theorem mk_normalStep (t : String) (m2 : TagMode) (reqNoCloseP reqNonInt
     (p i f p' i' : Bool) (hp : (p && !reqNoCloseP) = false) (hi : (i && !reqNonInter) = false)
     (hp' : (p || wantHead) = p') (hi' : (i || wantInter) = i') :
     stepHtmlCtx { mode := .normal, inP := p, interactive := i, inForm := f } t = some { mode := m2, inP := p', interactive := i', inForm := f } := by
-  simp only [normalStepTagOk, tagEqSz_eq 3 "svg" rfl, tagEqSz_eq 5 "style" rfl, tagEqSz_eq 2 "dl" rfl, tagEqSz_eq 4 "form" rfl,
+  simp only [normalStepTagOk, tagEqSz_eq 3 "svg" rfl, tagEqSz_eq 2 "dl" rfl, tagEqSz_eq 4 "form" rfl,
     tagEqSz_eq 5 "label" rfl, tagEqSz_eq 8 "textarea" rfl, tagEqSz_eq 6 "select" rfl, tagEqSz_eq 2 "ul" rfl, tagEqSz_eq 2 "ol" rfl,
     tagEqSz_eq 5 "table" rfl, tagEqSz_eq 1 "p" rfl, tagEqSz_eq 1 "a" rfl, tagEqSz_eq 6 "button" rfl, tagEqSz_eq 7 "details" rfl,
     tagEqSz_eq 7 "summary" rfl, Bool.and_eq_true] at h

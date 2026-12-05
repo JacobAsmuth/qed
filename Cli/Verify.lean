@@ -1,6 +1,7 @@
 module
 prelude
 public import Cli.Common
+public import Cli.Setup
 import Std.Data.HashMap.Basic
 import Std.Data.HashSet.Basic
 
@@ -531,8 +532,10 @@ def findForbiddenTokens (src : String) : Array (Nat × String) :=
 
 @[noinline] def grepForbidden : IO Bool := do
   let inRepo ← isInRepo
-  let files := (← collect "." "lean" [".lake", ".qed", "dist", "scratch", "toolchains", "node_modules", ".git", "scripts", "Cli"]).filter
-    (·.fileName != some "Cli.lean")
+  let skip := [".lake", ".qed", "dist", "scratch", "toolchains", "node_modules", ".git", "scripts", "Cli", "editors", "packages"]
+  let leanFiles := (← collect "." "lean" skip).filter (·.fileName != some "Cli.lean")
+  let qedFiles ← collect "." "qed" skip
+  let files := leanFiles ++ qedFiles
   let hits := scanFilesForbidden (← files.mapM fun f => return (f, ← IO.FS.readFile f)) inRepo
   hits.forM fun (f, ln, tok) => IO.eprintln (red s!"  forbidden token `{tok}` in {f}:{ln}")
   return hits.isEmpty
@@ -864,23 +867,25 @@ def kernelVerifyTarget (targetMod? : Option String := none) : IO (Array String �
     return (#[tm], true)
   else
     let jsMod ← jsRoot; let mut mods := #[root]
-    if ← (modLeanPath jsMod).pathExists then mods := addUniq mods jsMod
+    if ← (← resolveModLeanPath jsMod).pathExists then mods := addUniq mods jsMod
     return (mods, true)
 
-@[noinline] def kernelEnvClean (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (targetMod? : Option String := none) : IO Bool := do
+@[noinline] def kernelEnvClean (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (targetMod? : Option String := none)
+    (noVerifyCache : Bool := false) : IO Bool := do
   let (mods, skipFw) ← kernelVerifyTarget targetMod?
   let some q ← ensureQedjsEnv q? skipFw | return false
-  if skipFw && !alreadyBuilt then if (← shLakeBuildFast mods) != 0 then return false
-  q.run (#["--verify-env"] ++ (if skipFw then #["--skip-qed"] else #[]) ++ mods) (quiet := true)
+  if skipFw && !alreadyBuilt then if (← shLakeBuildFast mods (noCache := noVerifyCache)) != 0 then return false
+  let cacheArgs := if noVerifyCache then #["--no-verify-cache"] else #[]
+  q.run (cacheArgs ++ #["--verify-env"] ++ (if skipFw then #["--skip-qed"] else #[]) ++ mods) (quiet := true)
 
-@[noinline] def externsCovered (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) : IO Bool := do
+@[noinline] def externsCovered (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (noVerifyCache : Bool := false) : IO Bool := do
   let rtPath ← runtimeFile "qed_rt.mjs"
   unless ← rtPath.pathExists do return true
   let (mod, hasExamples) := (← jsRoot, ← isInRepo)
   let mut mods : Array String := #[]; let mut entries : Array String := #[]
-  if ← (modLeanPath mod).pathExists then
+  if ← (← resolveModLeanPath mod).pathExists then
     if !alreadyBuilt && !hasExamples then
-      if mod != (← webRoot) then if (← shLakeBuildFast #[mod]) != 0 then return false
+      if mod != (← webRoot) then if (← shLakeBuildFast #[mod] (noCache := noVerifyCache)) != 0 then return false
     let (m, e) := match ← resolveAppMode mod with
       | .fullstack fs => (#[mod, "Qed.Driver"], #[s!"{fs}.clientApp", "Qed.run"] ++ driverEntriesNoMain)
       | .ssr a        => (#[mod], driverEntries ++ #[s!"{a}:app", "Qed.App.ssrStep:ssrStep"])
@@ -892,13 +897,17 @@ def kernelVerifyTarget (targetMod? : Option String := none) : IO (Array String �
     entries := entries ++ #["JsGate.run", "JsGate.counts", "JsGate.probeCount", "JsGate.names"]
   if entries.isEmpty then return true
   let some q ← ensureQedjsEnv q? | return false
-  q.run (#["--check-externs", rtPath.toString] ++ mods ++ #["--"] ++ entries) (quiet := true)
+  let cacheArgs := if noVerifyCache then #["--no-verify-cache"] else #[]
+  q.run (cacheArgs ++ #["--check-externs", rtPath.toString] ++ mods ++ #["--"] ++ entries) (quiet := true)
 
 private def spawnIf (cond : Bool) (act : IO Bool) : IO (Task (Except IO.Error Bool)) := IO.asTask (if cond then act else pure true)
 
 @[noinline] def startVerifyPostBuild (checkExterns : Bool := true) (extraLakeTargets : Array String := #[]) (targetMod? : Option String := none)
-    (strictBaseline : Bool := true) (baselineCheck? : Option (QedjsEnv → String → Bool → IO Bool) := none) :
+    (strictBaseline : Bool := true) (baselineCheck? : Option (QedjsEnv → String → Bool → Bool → IO Bool) := none)
+    (noVerifyCache : Bool := false) :
     IO (Option (Option QedjsEnv × List (Task (Except IO.Error Bool)))) := do
+  if !(← ensureProjectSdkLink) then return none
+  syncQedSources
   step "verifying proofs & axioms"
   let hasExamples ← isInRepo
   let tGrep ← IO.asTask grepForbidden; let tEff ← spawnIf hasExamples effectsCovered
@@ -908,25 +917,26 @@ private def spawnIf (cond : Bool) (act : IO Bool) : IO (Task (Except IO.Error Bo
       | some tm => pure #[tm]
       | none => do let (root, jsMod) := (← webRoot, ← jsRoot); pure (if checkExterns && jsMod != root then #[root, jsMod] else #[root])
   let extra := targetMod?.elim extraLakeTargets (addUniq extraLakeTargets ·)
-  let buildOk := (← shLakeBuildFast (base ++ extra.filter (!base.contains ·))) == 0
+  let buildOk := (← shLakeBuildFast (base ++ extra.filter (!base.contains ·)) (noCache := noVerifyCache)) == 0
   if !buildOk then
     discard <| waitAllOk [tGrep, tEff, tGraph]; discard <| IO.wait tLp; return none
   let lp? := (← IO.wait tLp).toOption.join
   let q? ← match ← resolveQedjsBin (needBuild := !hasExamples), lp? with
     | some bin, some leanPath => pure (some { bin, leanPath : QedjsEnv }) | _, _ => resolveQedjsEnv (needBuild := !hasExamples)
   let tAxiom ← IO.asTask (axiomClean (q?.map (·.leanPath)))
-  let tExt ← spawnIf checkExterns (externsCovered q? (alreadyBuilt := true))
+  let tExt ← spawnIf checkExterns (externsCovered q? (alreadyBuilt := true) (noVerifyCache := noVerifyCache))
   let tArt ← spawnIf hasExamples artifactSizesClean
   let tBaseline ← spawnIf (q?.isSome && baselineCheck?.isSome) do
     let (some q, some checkFn) := (q?, baselineCheck?) | return true
     let checkMod ← match targetMod? with | some tm => pure tm | none => jsRoot
-    checkFn q checkMod strictBaseline
+    checkFn q checkMod strictBaseline noVerifyCache
   return some (q?, [tGrep, tEff, tGraph, tAxiom, tExt, tArt, tBaseline])
 
 @[noinline] def verify (checkExterns : Bool := true) (extraLakeTargets : Array String := #[]) (targetMod? : Option String := none)
-    (strictBaseline : Bool := true) (baselineCheck? : Option (QedjsEnv → String → Bool → IO Bool) := none) : IO Bool := do
-  let some (q?, postTasks) ← startVerifyPostBuild checkExterns extraLakeTargets targetMod? strictBaseline baselineCheck? | return false
-  let okKernel ← kernelEnvClean q? (alreadyBuilt := true) (targetMod? := targetMod?)
+    (strictBaseline : Bool := true) (baselineCheck? : Option (QedjsEnv → String → Bool → Bool → IO Bool) := none)
+    (noVerifyCache : Bool := false) : IO Bool := do
+  let some (q?, postTasks) ← startVerifyPostBuild checkExterns extraLakeTargets targetMod? strictBaseline baselineCheck? noVerifyCache | return false
+  let okKernel ← kernelEnvClean q? (alreadyBuilt := true) (targetMod? := targetMod?) (noVerifyCache := noVerifyCache)
   return (← waitAllOk postTasks) && okKernel
 
 end Qed.Cli

@@ -4,6 +4,7 @@ public import Qed.Prelude
 import Init.System.Platform
 import Std.Sync.Mutex
 import Qed.Server.Db.PgWire
+import QedTests.Native.Harness
 import QedTests.Native.CliScaffold
 import QedTests.Native.Database
 import QedTests.Native.FullstackRpc
@@ -12,10 +13,18 @@ import QedTests.Native.VerificationAndJobs
 import QedTests.Native.AuthAndDeploy
 import QedTests.Native.CloudDeploy
 
-private def runSuites (suites : Array (String × IO Bool)) : IO UInt32 := do
+private def parseRunnerArgs : List String → Bool → Option Nat → List String → (Bool × Option Nat × List String)
+  | [], timing, jobs?, suites => (timing, jobs?, suites.reverse)
+  | "--timing" :: rest, _, jobs?, suites => parseRunnerArgs rest true jobs? suites
+  | "--jobs" :: n :: rest, timing, jobs?, suites => parseRunnerArgs rest timing (n.toNat?.orElse fun _ => jobs?) suites
+  | a :: rest, timing, jobs?, suites =>
+      if a.startsWith "--jobs=" then
+        parseRunnerArgs rest timing (((a.drop 7).toString.toNat?).orElse fun _ => jobs?) suites
+      else parseRunnerArgs rest timing jobs? (a :: suites)
+
+private def runSuites (suites : Array (String × IO Bool)) (jobs? : Option Nat := none) : IO UInt32 := do
   let defaultJobs := if System.Platform.isOSX then 2 else 4
-  let envJobs := ((← IO.getEnv "QED_TEST_JOBS").bind String.toNat?).getD defaultJobs
-  let nWorkers := max 1 (min (max 1 envJobs) suites.size)
+  let nWorkers := max 1 (min (max 1 (jobs?.getD defaultJobs)) suites.size)
   let nextIdx ← Std.Mutex.new (0 : Nat)
   let failedCnt ← Std.Mutex.new (0 : Nat)
   let rec workerLoop : Nat → IO Unit
@@ -48,6 +57,8 @@ private def runSuites (suites : Array (String × IO Bool)) : IO UInt32 := do
   return 1
 
 public def main (args : List String) : IO UInt32 := do
+  let (timing, jobs?, suiteArgs) := parseRunnerArgs args false none []
+  if timing then QedTests.Native.setTimingEnabled true
   -- Longest-first order so bounded worker pools start heavy suites immediately.
   let allSuites : Array (String × IO Bool) := #[
     ("cli-scaffold", QedTests.Native.CliScaffold.run),
@@ -57,10 +68,10 @@ public def main (args : List String) : IO UInt32 := do
     ("websockets", QedTests.Native.WebSocket.run),
     ("auth-and-deploy", QedTests.Native.AuthAndDeploy.run),
     ("verification-and-jobs", QedTests.Native.VerificationAndJobs.run)]
-  let suites := if args.isEmpty then allSuites else allSuites.filter fun (nm, _) => args.contains nm
+  let suites := if suiteArgs.isEmpty then allSuites else allSuites.filter fun (nm, _) => suiteArgs.contains nm
   let needsPg := suites.any fun (nm, _) => nm == "database" || nm == "auth-and-deploy"
   if !needsPg then
-    return ← runSuites suites
+    return ← runSuites suites jobs?
   let pgDataDir := s!"/tmp/qed-test-pg-{← Qed.Server.Prim.randomHex 8}"
   match ← Qed.Server.Db.PgWire.LocalPg.startCluster pgDataDir with
   | .error e =>
@@ -70,7 +81,7 @@ public def main (args : List String) : IO UInt32 := do
   | .ok handle =>
       Qed.Server.Db.PgWire.LocalPg.setSharedBaseUrl? (some handle.appBaseUrl)
       try
-        runSuites suites
+        runSuites suites jobs?
       finally
         Qed.Server.Db.PgWire.LocalPg.setSharedBaseUrl? none
         Qed.Server.Db.PgWire.LocalPg.stopCluster handle

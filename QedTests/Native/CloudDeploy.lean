@@ -557,20 +557,42 @@ private def testCloudProtocolAndCli (c : TestChecker) : IO Unit := do
     ("isValidAppSlug validates lowercase slug grammar", isValidAppSlug "my-app-1" && ["A", "my--app", "-bad"].all (!isValidAppSlug ·)),
     ("isValidDeployStatus accepts canceled and rejects invalid", isValidDeployStatus "canceled" && isValidDeployStatus "live" && !isValidDeployStatus "bogus"),
     ("isValidDeploymentId requires ASCII alphanumeric start and rejects leading `-`", ["dep_abc-1", "0123", "A_b-9"].all isValidDeploymentId && ["", "-bad", "--help", "_bad", "dep/bad"].all (!isValidDeploymentId ·)),
-    ("isValidSourceRelPath allows all static web assets, config files, and nested Dist/Target modules",
-      ["App.lean", "App/Dist/Stats.lean", "App/Target/Model.lean", "a.css", "a.html", "a.js", "a.mjs", "a.json", "a.txt", "a.xml", "site.webmanifest", "a.png", "A.PNG", "a.jpg", "a.jpeg", "a.gif", "a.svg", "a.webp", "a.ico",
-       "f.woff", "f.woff2", "f.ttf", "f.otf", "lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json", "qed.json", "robots.txt", "sitemap.xml", "manifest.json"].all isValidSourceRelPath),
-    ("isValidSourceRelPath enforces all security blocks & rejects all dotfiles/dot-dirs",
-      ["../a.png", "a/../b.png", "./a.png", ".env", ".env.prod", ".env.json", ".ENV.local", ".git/HEAD.txt", ".lake/a.lean", ".qed/x.json", ".config/qed/credentials.json",
+    ("isValidSourceRelPath allows static web assets, .qed/.lean sources, root configs, and nested Dist/Target modules",
+      ["App.lean", "App.qed", "sub/View.qed", "App/Dist/Stats.lean", "App/Target/Model.lean", "a.css", "a.html", "a.js", "a.mjs", "a.json", "a.txt", "a.xml", "site.webmanifest", "a.png", "A.PNG", "a.jpg", "a.jpeg", "a.gif", "a.svg", "a.webp", "a.ico",
+       "f.woff", "f.woff2", "f.ttf", "f.otf", "lean-toolchain", "lakefile.toml", "lake-manifest.json", "qed.json", "robots.txt", "sitemap.xml", "manifest.json"].all isValidSourceRelPath),
+    ("isValidSourceRelPath blocks executable lakefile.lean, nested root configs, dotfiles, and unsafe paths",
+      ["lakefile.lean", "Lakefile.lean", "LAKEFILE.LEAN", "sub/lakefile.lean", "sub/lakefile.toml", "sub/lean-toolchain", "Lakefile.toml",
+       "../a.png", "a/../b.png", "./a.png", ".env", ".env.prod", ".env.json", ".ENV.local", ".git/HEAD.txt", ".lake/a.lean", ".qed/x.json", ".config/qed/credentials.json",
        ".docker/config.json", ".ssh/id_rsa.txt", ".htaccess.txt", "..png", ".a.png", "public/.png", "public/.a.png", "dist/a.js",
        "node_modules/p/i.js", "sub/node_modules/p/i.js", "target/a.txt", "/abs.png", "a\\b.png", "a.png?v=1", "a.png#h", "a:b.png", "a\nb.png", ".png", ".lean", ".json"].all (!isValidSourceRelPath ·)),
     ("isBinarySourceExt inspects leaf segment and rejects dotfile stems",
       ["a.png", "public/logo.png", "a.woff2", "a.ico", "A.JPG"].all isBinarySourceExt && ["App.lean", "a.css", "a.svg", "a.json", "robots.txt", ".png", "public/.png", "public/.a.png"].all (!isBinarySourceExt ·)),
     ("SourceFile backwards-compat FromJson defaults omitted encoding to utf8", decodeJson SourceFile "{\"path\":\"App.lean\",\"content\":\"def x := 1\"}" == .ok { path := "App.lean", content := "def x := 1", encoding := "utf8" }),
     ("SourceBundle mixed utf8 + base64 JSON round-trip & decodedBytes", jsonRt mixedBundle && binSf.decodedBytes == .ok pngMagic),
-    ("SourceBundle.validate rejects bad encoding, bad base64, & empty/no-lean bundles",
+    ("SourceBundle.validate accepts .qed-only bundles and valid lean-toolchain / declarative lakefile.toml",
+      ({ files := #[{ path := "App.qed", content := "component X:\n  view:\n    <div/>\n" },
+        { path := "lean-toolchain", content := "leanprover/lean4:v4.36.0-rc1\n" },
+        { path := "lakefile.toml", content := "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"qed\"\npath = \".qed/sdk\"\n[[lean_lib]]\nname = \"App\"\nsrcDir = \".qed/src\"\n" }] } : SourceBundle).validate.isOk),
+    ("SourceBundle.validate rejects bad encoding, bad base64, empty/no-source, lakefile.lean, case-insensitive dupes, bad toolchain, & dangerous lakefile.toml",
       [#[{ path := "App.lean", content := "x", encoding := "hex" }], #[{ path := "App.lean", content := "x" }, { path := "logo.png", content := "not!b64", encoding := "base64" }],
-       #[{ path := "App.lean", content := "x" }, { path := "logo.png", content := "AB==", encoding := "base64" }], #[binSf]].all fun fs => !({ files := fs } : SourceBundle).validate.isOk),
+       #[{ path := "App.lean", content := "x" }, { path := "logo.png", content := "AB==", encoding := "base64" }], #[binSf],
+       #[{ path := "App.lean", content := "x" }, { path := "lakefile.lean", content := "import Lake" }],
+       #[{ path := "App.lean", content := "x" }, { path := "app.lean", content := "y" }],
+       #[{ path := "App.lean", content := "x" }, { path := "lean-toolchain", content := "leanprover/lean4:v4.36.0\nrm -rf /" }],
+       #[{ path := "App.lean", content := "x" }, { path := "lean-toolchain", content := "evil/toolchain:1" }],
+       #[{ path := "App.lean", content := "x" }, { path := "lakefile.toml", content := "precompileModules = true\n" }],
+       #[{ path := "App.lean", content := "x" }, { path := "lakefile.toml", content := "[[extern_lib]]\nname = \"pwn\"\n" }],
+       #[{ path := "App.lean", content := "x" }, { path := "lakefile.toml", content := "moreLeanArgs = [\"--plugin=/tmp/pwn.so\"]\n" }],
+       #[{ path := "App.lean", content := "x" }, { path := "lakefile.toml", content := "[[require]]\nname = \"qed\"\npath = \"../outside\"\n" }],
+       #[{ path := "App.lean", content := "x" }, { path := "lakefile.toml", content := "[[require]]\nname = \"evil\"\ngit = \"https://example.com/evil\"\n" }],
+       #[{ path := "App.lean", content := "x" }, { path := "lakefile.toml", content := "[[require]]\nname = \"evil\"\nscope = \"attacker\"\nrev = \"main\"\n" }],
+       #[{ path := "App.lean", content := "x" }, { path := "lakefile.toml", content := "buildDir = \"../pwn\"\n" }],
+       #[{ path := "App.lean", content := "x" }, { path := "lakefile.toml", content := "\"\\u0070recompileModules\" = true\n" }],
+       #[{ path := "App.lean", content := "x" }, { path := "lakefile.toml", content := "path = \"\"\"\n../../evil\"\"\"\n" }],
+       #[{ path := "App.lean", content := "x" }, { path := "lakefile.toml", content := "lean_lib = { precompileModules = true }\n" }]].all fun fs => !({ files := fs } : SourceBundle).validate.isOk),
+    ("isValidDeviceVerifyUrl allows HTTPS and strict loopback HTTP while blocking file/javascript/remote-http",
+      ["https://api.qed.cloud/device?code=ABCD-2345", "http://127.0.0.1:8080/device", "http://localhost:3000/approve"].all Qed.Cli.isValidDeviceVerifyUrl &&
+      ["file:///etc/passwd", "javascript:alert(1)", "http://evil.com/device", "http://127.0.0.1:@evil.com/x", "https://api.qed.cloud\nfoo", "-flag"].all (!Qed.Cli.isValidDeviceVerifyUrl ·)),
     ("SecretDeleteReq JSON round-trip, default env, & validation",
       jsonRt ({ appSlug := "my-app", env := "staging", name := "API_KEY" } : SecretDeleteReq) &&
       decodeJson SecretDeleteReq "{\"appSlug\":\"my-app\",\"name\":\"API_KEY\"}" == .ok { appSlug := "my-app", env := "prod", name := "API_KEY" } &&
@@ -612,20 +634,20 @@ private def testCloudProtocolAndCli (c : TestChecker) : IO Unit := do
     forList ["public", "fonts", ".git", ".lake", ".qed", "dist", "node_modules/pkg", "sub/node_modules/p", "target"] fun sub => IO.FS.createDirAll (root / sub)
     let (woffBytes, icoBytes) := (ByteArray.mk #[0x77, 0x4F, 0x46, 0x32, 0x00, 0xFF, 0x80], ByteArray.mk #[0x00, 0x00, 0x01, 0x00])
     forList [("public/logo.png", pngMagic), ("fonts/inter.woff2", woffBytes), ("public/favicon.ico", icoBytes)] fun (p, bs) => IO.FS.writeBinFile (root / p) bs
-    forList [("App.lean", "def main := 1\n"), ("robots.txt", "User-agent: *\n"), ("manifest.json", "{\"name\":\"demo\"}\n"),
+    forList [("App.lean", "def main := 1\n"), ("lakefile.lean", "import Lake\n"), ("robots.txt", "User-agent: *\n"), ("manifest.json", "{\"name\":\"demo\"}\n"),
         (".env", "SECRET=1"), (".env.local", "SECRET=2"), (".git/config.txt", "x"), (".lake/a.lean", "x"),
         (".qed/x.json", "{}"), ("dist/app.js", "x"), ("node_modules/pkg/a.js", "x"), ("sub/node_modules/p/i.js", "x"), ("target/a.txt", "x")] fun (p, txt) => IO.FS.writeFile (root / p) txt
     withTempDir "qed-bundle-outside" fun outDir => do
       IO.FS.writeBinFile (System.FilePath.mk outDir / "outside.png") pngMagic
       withSymlink s!"{outDir}/outside.png" s!"{projDir}/public/escape.png" do
-        c.expectOk "collectSourceBundle bundles text + binary static assets and excludes secrets/symlinks" (← (Qed.Cli.collectSourceBundle root).run) fun b => do
+        c.expectOk "collectSourceBundle bundles text + binary static assets and excludes secrets/symlinks/lakefile.lean" (← (Qed.Cli.collectSourceBundle root).run) fun b => do
           let byPath (p : String) := b.files.find? (·.path == p)
           let hasBin (p : String) (want : ByteArray) := (byPath p).any fun f => f.encoding == "base64" && decodeBase64? f.content == some want
           c.checkAll [
             ("collectSourceBundle encodes png/woff2/ico as base64 with exact byte round-trip", hasBin "public/logo.png" pngMagic && hasBin "fonts/inter.woff2" woffBytes && hasBin "public/favicon.ico" icoBytes),
             ("collectSourceBundle keeps lean/robots.txt/manifest.json as utf8", ["App.lean", "robots.txt", "manifest.json"].all fun p => (byPath p).any (·.encoding == "utf8")),
-            ("collectSourceBundle excludes .env*, .git, .lake, .qed, dist, node_modules, target, and symlinks",
-              [".env", ".env.local", ".git/config.txt", ".lake/a.lean", ".qed/x.json", "dist/app.js", "node_modules/pkg/a.js", "sub/node_modules/p/i.js", "target/a.txt", "public/escape.png"].all fun p => (byPath p).isNone)]
+            ("collectSourceBundle excludes lakefile.lean, .env*, .git, .lake, .qed, dist, node_modules, target, and symlinks",
+              ["lakefile.lean", ".env", ".env.local", ".git/config.txt", ".lake/a.lean", ".qed/x.json", "dist/app.js", "node_modules/pkg/a.js", "sub/node_modules/p/i.js", "target/a.txt", "public/escape.png"].all fun p => (byPath p).isNone)]
     IO.FS.writeBinFile (root / "public" / "huge.png") (ByteArray.mk (Array.replicate (maxSourceFileBytes + 1) 0))
     c.checkErrContains "collectSourceBundle rejects >2 MiB file before reading" (← (Qed.Cli.collectSourceBundle root).run) "exceeds"
     IO.FS.removeFile (root / "public" / "huge.png")
@@ -637,7 +659,7 @@ private def testCloudProtocolAndCli (c : TestChecker) : IO Unit := do
     let (apiUrl, qedBin) := (s!"http://127.0.0.1:{port}", ← qedBinPath)
     withTempDir "qed-cloud-cli-e2e" fun tmpDir => do
       let credsFile := s!"{tmpDir}/credentials.json"
-      let baseEnv : Array (String × Option String) := #[("QED_CREDENTIALS_FILE", some credsFile), ("QED_CLOUD_TOKEN", none), ("QED_CLOUD_API", none), ("QED_SECRET_VALUE", none)]
+      let baseEnv : Array (String × Option String) := #[("QED_CACHE_DIR", some tmpDir), ("QED_CLOUD_TOKEN", none), ("QED_SECRET_VALUE", none)]
       let runCli (args : Array String) (extraEnv : Array (String × Option String) := #[]) : IO (UInt32 × String) := do
         let (code, o, e) ← runCmd qedBin args (env := baseEnv ++ extraEnv); return (code, o ++ e)
       let apiTok := #["--api", apiUrl, "--token", "tok_1"]

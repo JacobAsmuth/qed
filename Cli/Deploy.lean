@@ -10,22 +10,25 @@ open Qed.Cloud Qed.Server.Net
 namespace Qed.Cli
 
 private structure DeployCliOpts where
-  (dryRun checkDrift teardown skipBuild : Bool := false)
+  (dryRun checkDrift teardown skipBuild noVerifyCache : Bool := false)
   envStr : String := "prod"
   prStr  : String := "0"
-  (project? prodProject? nonProdProject? tenantStr? appIdStr? mod? deployName? image? apiBase? distDir? : Option String := none)
+  (project? prodProject? nonProdProject? tenantStr? appIdStr? mod? deployName? image? apiBase? distDir? edgeSa? builderSa? deployerSa? : Option String := none)
 
 private def parseDeployOpts (args : List String) : Except String DeployCliOpts :=
-  let bad (flag : String) := s!"unknown or incomplete `qed deploy` flag: `{flag}`"
+  let bad (flag : String) := s!"unknown or incomplete `qed deploy` flag: `{redactArg flag}`"
   Prod.fst <$> parseCliFlags {
     flags := [.bool ["--dry-run"] ({ · with dryRun := true }), .bool ["--check-drift"] ({ · with checkDrift := true }),
       .bool ["--teardown"] ({ · with teardown := true }), .bool ["--skip-build"] ({ · with skipBuild := true }),
+      .bool ["--no-verify-cache"] ({ · with noVerifyCache := true }),
       .valOk ["--env"] (fun o v => { o with envStr := v }), .valOk ["--pr"] (fun o v => { o with prStr := v }),
       .valOk ["--project"] (fun o v => { o with project? := some v }), .valOk ["--prod-project"] (fun o v => { o with prodProject? := some v }),
       .valOk ["--nonprod-project"] (fun o v => { o with nonProdProject? := some v }), .valOk ["--tenant"] (fun o v => { o with tenantStr? := some v }),
       .valOk ["--app-id"] (fun o v => { o with appIdStr? := some v }), .valOk ["--mod"] (fun o v => { o with mod? := some v }),
       .valOk ["--deploy"] (fun o v => { o with deployName? := some v }), .valOk ["--image"] (fun o v => { o with image? := some v }),
-      .valOk ["--api-base"] (fun o v => { o with apiBase? := some v }), .valOk ["--dist"] (fun o v => { o with distDir? := some v })],
+      .valOk ["--api-base"] (fun o v => { o with apiBase? := some v }), .valOk ["--dist"] (fun o v => { o with distDir? := some v }),
+      .valOk ["--edge-sa"] (fun o v => { o with edgeSa? := some v }), .valOk ["--builder-sa"] (fun o v => { o with builderSa? := some v }),
+      .valOk ["--deployer-sa"] (fun o v => { o with deployerSa? := some v })],
     allowEq := false, allowPos := false, unknownErr := bad, missingErr := bad } {} args
 
 private def isAllowedRemoteApiBase (u : String) : Bool :=
@@ -66,22 +69,21 @@ private def computeBuildHash (outDir : FilePath) (mod : String) : IO String := d
   return shortContentHash mod.toUTF8
 
 private def resolveGcpAuth (allowNone : Bool) : ExceptT String IO GcpAuthMode := do
-  if let some t ← nonEmptyEnv "QED_GCP_TOKEN" then return .bearerToken t
-  if let some s ← nonEmptyEnv "QED_GCP_SA_JSON" then return .serviceAccountJson s
   if let some credPath ← nonEmptyEnv "GOOGLE_APPLICATION_CREDENTIALS" then
     let p : FilePath := credPath; if ← p.pathExists then return .serviceAccountJson (← IO.FS.readFile p)
     throw s!"GOOGLE_APPLICATION_CREDENTIALS file not found: {p}"
   if allowNone then return .none
-  throw "missing GCP credentials: set GOOGLE_APPLICATION_CREDENTIALS, QED_GCP_SA_JSON, or QED_GCP_TOKEN"
+  throw "missing GCP credentials: set GOOGLE_APPLICATION_CREDENTIALS"
 
 private def emitCloudPlan (mod envStr prStr prodProject nonProdProject tenantStr appStr buildHash : String)
-    (outDir : FilePath) (deployName? : Option String) (needBuild : Bool) : ExceptT String IO GcpPlan := do
+    (outDir : FilePath) (deployName? : Option String) (needBuild : Bool) (noVerifyCache : Bool := false) : ExceptT String IO GcpPlan := do
   let expectedKey ← liftP (DeployKey.mkCheckedStr prodProject nonProdProject tenantStr appStr envStr prStr)
   let some q ← resolveQedjsEnv (needBuild := needBuild) | throw "could not locate qedjs binary"
   let planDir : FilePath := ".qed" / "plans"; IO.FS.createDirAll planDir; let planDirReal ← IO.FS.realPath planDir
   let planPath : FilePath := planDir / s!"cloud_plan_{← Qed.Server.Prim.randomHex 16}.json"
   if ← planPath.pathExists then throw s!"unexpected existing plan temp file `{planPath}`"
-  let args := #["--emit-cloud-plan", planPath.toString, mod, envStr, prStr, prodProject, nonProdProject, tenantStr, appStr, buildHash] ++
+  let args := (if noVerifyCache then #["--no-verify-cache"] else #[]) ++
+    #["--emit-cloud-plan", planPath.toString, mod, envStr, prStr, prodProject, nonProdProject, tenantStr, appStr, buildHash] ++
     (if ← outDir.pathExists then #["--assets-dir", outDir.toString] else #[]) ++ (deployName?.elim #[] fun d => #["--deploy", d]) ++ #[mod]
   let res ← liftIO <| try
     let out ← IO.Process.output { cmd := q.bin.toString, args, env := #[("LEAN_PATH", some q.leanPath)] }
@@ -111,7 +113,7 @@ private def emitCloudPlan (mod envStr prStr prodProject nonProdProject tenantStr
     liftIO (step lbl); if (← sh "docker" dArgs) != 0 then throw s!"docker {errLbl} failed for {imageUri}"
   return imageUri
 
-@[noinline] private def runDeploy (args : List String) (buildProd : String → FilePath → IO UInt32) : ExceptT String IO UInt32 := do
+@[noinline] private def runDeploy (args : List String) (buildProd : String → FilePath → Bool → IO UInt32) : ExceptT String IO UInt32 := do
   let opts ← liftP (parseDeployOpts args)
   if opts.checkDrift && opts.teardown then throw "`--check-drift` and `--teardown` cannot be combined"
   if let some d := opts.distDir? then if d.isEmpty || d.startsWith "-" then throw s!"invalid `--dist` directory `{d}`"
@@ -121,24 +123,22 @@ private def emitCloudPlan (mod envStr prStr prodProject nonProdProject tenantStr
   if let some apiUrl := opts.apiBase? then if !isLocalApi && !isAllowedRemoteApiBase apiUrl then
     throw s!"`--api-base` must be either a strict local loopback URL (`http://127.0.0.1[:port]`) or an `https://*.googleapis.com` endpoint (got `{apiUrl}`)"
   let (mod, outDir) := (← liftIO (opts.mod?.elim jsRoot pure), (opts.distDir?.map FilePath.mk).getD distDir)
-  let baseProj ← optOrEnv opts.project? "QED_GCP_PROJECT"
-  let prodProject := ((← optOrEnv opts.prodProject? "QED_GCP_PROD_PROJECT").orElse fun _ => baseProj).getD (if opts.dryRun || isLocalApi then "qed-local" else "")
-  if prodProject.isEmpty then throw "missing GCP project: pass `--project <gcp-project>` (or `--prod-project` / `--nonprod-project`) or set `QED_GCP_PROJECT`"
-  let nonProdProject := (← optOrEnv opts.nonProdProject? "QED_GCP_NONPROD_PROJECT").getD s!"{prodProject}-nonprod"
+  let prodProject := (opts.prodProject?.orElse fun _ => opts.project?).getD (if opts.dryRun || isLocalApi then "qed-local" else "")
+  if prodProject.isEmpty then throw "missing GCP project: pass `--project <gcp-project>` (or `--prod-project` / `--nonprod-project`)"
+  let nonProdProject := opts.nonProdProject?.getD s!"{prodProject}-nonprod"
   if nonProdProject.isEmpty || prodProject == nonProdProject then throw "prod and non-prod GCP projects must be distinct (pass distinct `--prod-project` and `--nonprod-project`)"
-  let (tenantStr, appStr) := ((← optOrEnv opts.tenantStr? "QED_TENANT_ID").getD "1", (← optOrEnv opts.appIdStr? "QED_APP_ID").getD "1")
+  let (tenantStr, appStr) := (opts.tenantStr?.getD "1", opts.appIdStr?.getD "1")
   if !opts.skipBuild then
     if opts.dryRun || opts.checkDrift || opts.teardown then if (← shLakeBuild #["build", mod]) != 0 then throw s!"failed to build `{mod}`"
-    else if (← buildProd mod outDir) != 0 then throw "production build failed"
-  let plan ← emitCloudPlan mod opts.envStr opts.prStr prodProject nonProdProject tenantStr appStr (← computeBuildHash outDir mod) outDir opts.deployName? (!opts.skipBuild)
+    else if (← buildProd mod outDir opts.noVerifyCache) != 0 then throw "production build failed"
+  let plan ← emitCloudPlan mod opts.envStr opts.prStr prodProject nonProdProject tenantStr appStr (← computeBuildHash outDir mod) outDir opts.deployName? (!opts.skipBuild) opts.noVerifyCache
   let region := plan.regions.headD .us_central1
   let auth ← if isLocalApi then pure GcpAuthMode.none else resolveGcpAuth (allowNone := opts.dryRun && !opts.checkDrift)
-  let healthIdToken? ← if isLocalApi then pure none else nonEmptyEnv "QED_HEALTH_ID_TOKEN"
   let cfg : GcpExecConfig := {
     endpoints := (opts.apiBase?.map GcpEndpoints.allLocal).getD {}, auth, region,
-    edgeSaEmail := (← nonEmptyEnv "QED_EDGE_SA_EMAIL").getD "qed-edge@qed-cloud.iam.gserviceaccount.com",
-    builderSaEmail := (← nonEmptyEnv "QED_BUILDER_SA_EMAIL").getD "qed-builder@qed-cloud.iam.gserviceaccount.com",
-    deployerSaEmail? := ← nonEmptyEnv "QED_DEPLOYER_SA_EMAIL", healthIdToken?,
+    edgeSaEmail := opts.edgeSa?.getD "qed-edge@qed-cloud.iam.gserviceaccount.com",
+    builderSaEmail := opts.builderSa?.getD "qed-builder@qed-cloud.iam.gserviceaccount.com",
+    deployerSaEmail? := opts.deployerSa?, healthIdToken? := none,
     ssrfGuard := !isLocalApi, healthBaseUrl? := if isLocalApi then opts.apiBase? else none }
   let observe : ExceptT String IO GcpLiveSnapshot :=
     if opts.apiBase?.isSome || (match auth with | .none => false | _ => true) then liftE (observeGcpState cfg plan.key plan.managedDbs plan.regions plan.assetsArePublic)
@@ -156,22 +156,21 @@ private def emitCloudPlan (mod envStr prStr prodProject nonProdProject tenantStr
     liftIO (IO.println (green s!"✓ preview teardown complete ({n} action(s))")); return 0
   let actions := planRollout (← observe).observed plan
   if opts.dryRun then liftIO (IO.println (formatRolloutPlan plan actions)); return 0
-  let imageUri ← match ← optOrEnv (opts.image?.filter (!·.cliTrim.isEmpty)) "QED_CLOUD_IMAGE" with
+  let imageUri ← match opts.image?.filter (!·.cliTrim.isEmpty) with
     | some img => if isLocalApi then pure img else liftP (validateContainerImageUri img (plan.key.shard.projectFor plan.key.env))
     | none     => if isLocalApi then pure s!"local/{plan.cloudRunName}:{plan.buildHash}" else buildAndPushContainer plan region outDir
   liftIO (step s!"deploying {plan.cloudRunName} ({plan.key.env.toDeployEnv}): {actions.length} action(s)")
   let n ← liftE (executeRollout cfg plan imageUri outDir actions fun a => IO.println s!"  ▸ [P{a.phase.rank}] {formatAction a}")
   liftIO (IO.println (green s!"✓ deploy complete: {plan.cloudRunName} ({n} action(s) across 4 phases)")); return 0
 
-private def isLocalGcpDeployInvocation (args : List String) : IO Bool := do
-  let localFlags := ["--local-gcp", "--dry-run", "--check-drift", "--teardown", "--skip-build", "--project", "--prod-project", "--nonprod-project", "--tenant", "--app-id", "--image", "--api-base", "--dist"]
-  if args.any (localFlags.contains ·) then return true
-  if args.any fun a => ["--api", "--app", "--token"].any (fun f => a == f || a.startsWith (f ++ "=")) || a == "--no-wait" then return false
-  let hasAny (ks : List String) : IO Bool := ks.anyM fun k => (·.isSome) <$> nonEmptyEnv k
-  andB (← hasAny ["QED_GCP_PROJECT", "QED_GCP_PROD_PROJECT"]) ((!·) <$> hasAny ["QED_CLOUD_API", "QED_CREDENTIALS_FILE", "QED_CLOUD_TOKEN"])
+private def isLocalGcpDeployInvocation (args : List String) : Bool :=
+  let localFlags := ["--local-gcp", "--dry-run", "--check-drift", "--teardown", "--skip-build", "--no-verify-cache",
+    "--project", "--prod-project", "--nonprod-project", "--tenant", "--app-id", "--image", "--api-base", "--dist",
+    "--edge-sa", "--builder-sa", "--deployer-sa"]
+  args.any (localFlags.contains ·)
 
-def cmdDeploy (args : List String) (buildProd : String → FilePath → IO UInt32) : IO UInt32 := do
-  if ← isLocalGcpDeployInvocation args then runExceptCmd (runDeploy (args.filter (· != "--local-gcp")) buildProd) else cmdHostedDeploy args
+def cmdDeploy (args : List String) (buildProd : String → FilePath → Bool → IO UInt32) : IO UInt32 := do
+  if isLocalGcpDeployInvocation args then runExceptCmd (runDeploy (args.filter (· != "--local-gcp")) buildProd) else cmdHostedDeploy args
 
 end Qed.Cli
 end

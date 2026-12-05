@@ -26,8 +26,11 @@ instance : ErrMsg ApiError where errMsg := ApiError.message
 def fmtDurationMs (ms : Nat) : String :=
   if ms < 1000 then s!"{ms}ms" else s!"{ms / 1000}.{(ms % 1000) / 100}s"
 
+private initialize timingEnabledRef : IO.Ref Bool ← IO.mkRef false
+def setTimingEnabled (b : Bool) : IO Unit := timingEnabledRef.set b
+
 def logTiming (tag : String) (t0 : Nat) : IO Unit := do
-  if (← IO.getEnv "QED_TEST_TIMING") == some "1" then
+  if ← timingEnabledRef.get then
     let dt := (← IO.monoMsNow) - t0
     IO.println s!"    [timing] {tag}: {fmtDurationMs dt}"
     (← IO.getStdout).flush
@@ -68,8 +71,8 @@ def getLeanPath : IO String := do
 private def buildDevApp (webRoot : String) : IO (Option String) := do
   let t0 ← IO.monoMsNow
   let cwd ← IO.currentDir; let outDir := (cwd / ".qed" / "test" / webRoot).toString
-  let (code, out, err) ← runCmd (← qedBinPath) #["build", "--dev"] (cwd := some cwd)
-    (env := #[("QED_HOME", some cwd.toString), ("QED_WEB_ROOT", some webRoot), ("QED_OUT_DIR", some outDir), ("QED_SKIP_VERIFY", some "1"), ("QED_PREBUILT", some "1")])
+  let (code, out, err) ← runCmd (← qedBinPath) #["build", "--dev", "--no-verify", "--prebuilt", "--out", outDir] (cwd := some cwd)
+    (env := #[("QED_HOME", some cwd.toString), ("QED_WEB_ROOT", some webRoot)])
   logTiming s!"buildDevApp({webRoot})" t0
   if code != 0 then IO.eprintln s!"buildDevApp({webRoot}) failed (exit {code}):\n{out}\n{err}"; return none
   return some outDir
@@ -85,8 +88,9 @@ def checkLeakGate (c : TestChecker) (modName : String) (decls : Array String) : 
     | none => c.check s!"leak gate blocks {decl}" false s!"exit={code}, missing result line: {(out ++ err).take 160}"
 
 private def signHmac (secret payload : String) : IO String := return s!"{payload}.{Qed.Proto.encodeHex (← Prim.hmacSha256 secret.toUTF8 payload.toUTF8)}"
-def signSessionToken (secret userId : String) : IO String := signHmac secret userId
+def signLegacySessionToken (secret userId : String) : IO String := signHmac secret userId
 def signExpiringSessionToken (secret userId : String) (expSec : Nat) : IO String := signHmac secret s!"v1.{expSec}.{userId}"
+def signSessionToken (secret userId : String) : IO String := do signExpiringSessionToken secret userId ((← Prim.nowMs).toNat / 1000 + 3600)
 def utf8Str (b : ByteArray) : String := (String.fromUTF8? b).getD ""
 def dropChars (s : String) (n : Nat := 1) : String := String.ofList (s.toList.drop n)
 def getHeader? (hdrs : Array (String × String)) (name : String) : Option String := let w := name.toLower; (hdrs.find? (·.1.toLower == w)).map Prod.snd
@@ -281,8 +285,10 @@ def withNativeBin (c : TestChecker) (label bin : String) (args : Array String) (
     | none => pure extraEnv
   let srv : NativeServerProc := { port, cmd := bin, args, env := effEnv, childRef := ← IO.mkRef (← spawnNullProc bin args effEnv) }
   try let ok ← waitHealth port; c.check label ok; if ok then k srv finally srv.stop
-def withNativeServer (c : TestChecker) (label dir : String) (extraEnv : Array (String × Option String) := #[]) (dev : Bool := true) (k : NativeServerProc → IO Unit) : IO Unit := do
-  let port ← Prim.freePort; withNativeBin c label (dir ++ "/server") (#[dir, toString port] ++ if dev then #["--dev"] else #[]) port extraEnv k
+def withNativeServer (c : TestChecker) (label dir : String) (extraEnv : Array (String × Option String) := #[]) (dev : Bool := true) (workers : Nat := 0) (k : NativeServerProc → IO Unit) : IO Unit := do
+  let port ← Prim.freePort
+  let args := #[dir, toString port] ++ (if dev then #["--dev"] else #[]) ++ (if workers > 0 then #["--workers", toString workers] else #[])
+  withNativeBin c label (dir ++ "/server") args port extraEnv k
 /-- Provision a fresh isolated PostgreSQL database on the shared test cluster. -/
 def mkTestPgDbUrl (dbPrefix : String) : IO (Except String String) := do
   let rand ← Prim.randomHex 4

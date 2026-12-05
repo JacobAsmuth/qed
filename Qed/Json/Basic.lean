@@ -15,8 +15,16 @@ namespace Qed
 structure JsonNumber where (mantissa : Int) (exponent : Int := 0) deriving Repr, BEq, DecidableEq, Inhabited
 
 def JsonNumber.toInt? (n : JsonNumber) : Option Int :=
-  if 0 ≤ n.exponent then some (n.mantissa * (10 ^ n.exponent.toNat))
-  else let d : Int := 10 ^ (-n.exponent).toNat; if n.mantissa % d == 0 then some (n.mantissa / d) else none
+  if n.exponent == 0 then some n.mantissa
+  else if 0 < n.exponent then
+    let e := n.exponent.toNat
+    if e ≤ 100 then some (n.mantissa * (10 ^ e)) else none
+  else
+    let e := (-n.exponent).toNat
+    if e ≤ 100 then
+      let d : Int := 10 ^ e
+      if n.mantissa % d == 0 then some (n.mantissa / d) else none
+    else none
 
 inductive Json where | null | bool (b : Bool) | num (n : JsonNumber) | str (s : String) | arr (elems : List Json) | obj (members : List (String × Json)) deriving Inhabited
 
@@ -714,6 +722,167 @@ abbrev parseFast (s : String) (maxDepth : Nat := 64) : Except String Json := Jso
 @[cbv_eval] theorem Json.parseFast_eq (s : String) (maxDepth : Nat) : Json.parseFast s maxDepth = Json.parse s maxDepth :=
   (congrFun (congrFun parse_eq_parseFast s) maxDepth).symm
 
+def takeDigitsAcc (acc : List Char) : List Char → List Char × List Char
+  | c :: cs => if isDigit c then takeDigitsAcc (c :: acc) cs else (acc.reverse, c :: cs)
+  | [] => (acc.reverse, [])
+
+private theorem takeDigitsAcc_eq : ∀ (cs acc : List Char), takeDigitsAcc acc cs = (acc.reverse ++ (takeDigits cs).1, (takeDigits cs).2)
+  | [], acc => by simp [takeDigitsAcc, takeDigits]
+  | c :: cs, acc => by
+      unfold takeDigitsAcc takeDigits
+      cases hd : isDigit c
+      · simp
+      · simp only [↓reduceIte, takeDigitsAcc_eq cs (c :: acc)]
+        cases takeDigits cs with
+        | mk ds r => simp only [List.reverse_cons, List.append_assoc, List.singleton_append]
+
+def takeDigitsFast (cs : List Char) : List Char × List Char := takeDigitsAcc [] cs
+
+@[csimp] theorem takeDigits_eq_fast : @takeDigits = @takeDigitsFast := by
+  funext cs; simp [takeDigitsFast, takeDigitsAcc_eq]
+
+mutual
+  def parseValAcc : Nat → Nat → List Char → Except String (Json × List Char)
+    | 0, _, _ => .error "out of fuel"
+    | fuel + 1, budget, cs => match skipWs cs with
+      | [] => .error "unexpected end of input"
+      | c :: r =>
+          if c == '"' then (parseStr r).map fun (s, r') => (.str s, r')
+          else if c == '[' then
+            match budget with
+            | 0 => .error "maximum depth exceeded"
+            | b + 1 => match skipWs r with
+              | [] => .error "unexpected end of input"
+              | c' :: r' => if c' == ']' then .ok (.arr [], r') else (parseElemsAcc fuel b (c' :: r') []).map fun (xs, r'') => (.arr xs, r'')
+          else if c == '{' then
+            match budget with
+            | 0 => .error "maximum depth exceeded"
+            | b + 1 => match skipWs r with
+              | [] => .error "unexpected end of input"
+              | c' :: r' => if c' == '}' then .ok (.obj [], r') else (parseMembersAcc fuel b (c' :: r') []).map fun (ms, r'') => (.obj ms, r'')
+          else if c == '-' || isDigit c then (parseNum (c :: r)).map fun (n, r') => (.num n, r')
+          else parseLit (c :: r)
+  def parseElemsAcc : Nat → Nat → List Char → List Json → Except String (List Json × List Char)
+    | 0, _, _, _ => .error "out of fuel"
+    | fuel + 1, budget, cs, acc =>
+        match parseValAcc fuel budget cs with
+        | .error e => .error e
+        | .ok (v, r) => match skipWs r with
+          | [] => .error "expected ',' or ']'"
+          | c :: r' =>
+              if c == ',' then parseElemsAcc fuel budget (skipWs r') (v :: acc)
+              else if c == ']' then .ok ((v :: acc).reverse, r')
+              else .error "expected ',' or ']'"
+  def parseMembersAcc : Nat → Nat → List Char → List (String × Json) → Except String (List (String × Json) × List Char)
+    | 0, _, _, _ => .error "out of fuel"
+    | fuel + 1, budget, cs, acc =>
+        match parseMember (parseValAcc fuel budget) cs with
+        | .error e => .error e
+        | .ok (kv, r) => match skipWs r with
+          | [] => .error "expected ',' or '}'"
+          | c :: r' =>
+              if c == ',' then parseMembersAcc fuel budget (skipWs r') (kv :: acc)
+              else if c == '}' then .ok ((kv :: acc).reverse, r')
+              else .error "expected ',' or '}'"
+end
+
+def parseSlowAcc (s : String) (maxDepth : Nat := 64) : Except String Json :=
+  let cs := Str.toChars s
+  match parseValAcc (cs.length + 1) maxDepth cs with
+  | .error e => .error e
+  | .ok (j, r) => if (skipWs r).isEmpty then .ok j else .error "trailing characters"
+
+private theorem parseValAcc_eq_all (fuel : Nat) :
+    (∀ budget cs, parseValAcc fuel budget cs = parseVal fuel budget cs) ∧
+    (∀ budget cs acc, parseElemsAcc fuel budget cs acc = (parseElems fuel budget cs).map fun (xs, r) => (acc.reverse ++ xs, r)) ∧
+    (∀ budget cs acc, parseMembersAcc fuel budget cs acc = (parseMembers fuel budget cs).map fun (ms, r) => (acc.reverse ++ ms, r)) := by
+  induction fuel with
+  | zero => exact ⟨fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl⟩
+  | succ f ih =>
+      obtain ⟨ihV, ihE, ihM⟩ := ih
+      refine ⟨?_, ?_, ?_⟩
+      · intro budget cs; unfold parseValAcc parseVal
+        cases skipWs cs with
+        | nil => rfl
+        | cons c r =>
+            dsimp only
+            by_cases h1 : (c == '"') = true; · rw [ite_eq_left h1, ite_eq_left h1]
+            rw [ite_eq_right h1, ite_eq_right h1]
+            by_cases h2 : (c == '[') = true
+            · rw [ite_eq_left h2, ite_eq_left h2]
+              cases budget with
+              | zero => rfl
+              | succ b =>
+                  unfold parseContainer; dsimp only; cases skipWs r with
+                  | nil => rfl
+                  | cons c' r' =>
+                      dsimp only; by_cases hcl : (c' == ']') = true
+                      · rw [ite_eq_left hcl, ite_eq_left hcl]
+                      · rw [ite_eq_right hcl, ite_eq_right hcl, ihE]
+                        cases parseElems f b (c' :: r') with
+                        | error _ => rfl
+                        | ok xsr => rcases xsr with ⟨xs, r''⟩; rfl
+            rw [ite_eq_right h2, ite_eq_right h2]
+            by_cases h3 : (c == '{') = true
+            · rw [ite_eq_left h3, ite_eq_left h3]
+              cases budget with
+              | zero => rfl
+              | succ b =>
+                  unfold parseContainer; dsimp only; cases skipWs r with
+                  | nil => rfl
+                  | cons c' r' =>
+                      dsimp only; by_cases hcl : (c' == '}') = true
+                      · rw [ite_eq_left hcl, ite_eq_left hcl]
+                      · rw [ite_eq_right hcl, ite_eq_right hcl, ihM]
+                        cases parseMembers f b (c' :: r') with
+                        | error _ => rfl
+                        | ok msr => rcases msr with ⟨ms, r''⟩; rfl
+            rw [ite_eq_right h3, ite_eq_right h3]
+      · intro budget cs acc; unfold parseElemsAcc parseElems parseSep
+        rw [ihV]; cases parseVal f budget cs with
+        | error _ => rfl
+        | ok vr =>
+            rcases vr with ⟨v, r⟩; dsimp only [Except.bind]
+            cases skipWs r with
+            | nil => rfl
+            | cons c r' =>
+                dsimp only
+                by_cases hcom : (c == ',') = true
+                · rw [ite_eq_left hcom, ite_eq_left hcom, ihE]
+                  cases parseElems f budget (skipWs r') with
+                  | error _ => rfl
+                  | ok vsr => rcases vsr with ⟨vs, r''⟩; simp only [Except.map, List.reverse_cons, List.append_assoc, List.singleton_append]
+                · rw [ite_eq_right hcom, ite_eq_right hcom]
+                  by_cases hcl : (c == ']') = true
+                  · rw [ite_eq_left hcl, ite_eq_left hcl]; simp only [Except.map, List.reverse_cons]
+                  · rw [ite_eq_right hcl, ite_eq_right hcl]; rfl
+      · intro budget cs acc; unfold parseMembersAcc parseMembers parseSep
+        rw [show parseValAcc f budget = parseVal f budget from funext (ihV budget)]
+        cases parseMember (parseVal f budget) cs with
+        | error _ => rfl
+        | ok kvr =>
+            rcases kvr with ⟨kv, r⟩; dsimp only [Except.bind]
+            cases skipWs r with
+            | nil => rfl
+            | cons c r' =>
+                dsimp only
+                by_cases hcom : (c == ',') = true
+                · rw [ite_eq_left hcom, ite_eq_left hcom, ihM]
+                  cases parseMembers f budget (skipWs r') with
+                  | error _ => rfl
+                  | ok msr => rcases msr with ⟨ms, r''⟩; simp only [Except.map, List.reverse_cons, List.append_assoc, List.singleton_append]
+                · rw [ite_eq_right hcom, ite_eq_right hcom]
+                  by_cases hcl : (c == '}') = true
+                  · rw [ite_eq_left hcl, ite_eq_left hcl]; simp only [Except.map, List.reverse_cons]
+                  · rw [ite_eq_right hcl, ite_eq_right hcl]; rfl
+
+@[csimp] theorem parseSlow_eq_acc : @parseSlow = @parseSlowAcc := by
+  funext s maxDepth; unfold parseSlow parseSlowAcc; dsimp only
+  rw [(parseValAcc_eq_all _).1]
+  cases parseVal ((Str.toChars s).length + 1) maxDepth (Str.toChars s) with
+  | error _ => rfl
+  | ok jr => rcases jr with ⟨j, r⟩; rfl
+
 instance : Repr Json where reprPrec j _ := Std.Format.text j.render
 
 def Json.bool? : Json → Option Bool                   | .bool b => some b | _ => none
@@ -758,7 +927,13 @@ instance : FromJson Int := ⟨fun | .num n => n.toInt?.elim (.error "expected an
 instance : ToJson Nat := ⟨fun n => .num ⟨(n : Int), 0⟩⟩
 instance : FromJson Nat := ⟨fun | .num n => n.toInt?.elim (.error "expected an integer") fun m => if 0 ≤ m then .ok m.toNat else .error "expected a non-negative integer" | _ => .error "expected a natural number"⟩
 instance : ToJson Float := ⟨fun f => (Json.parse (toString f)).toOption.getD (.num ⟨0, 0⟩)⟩
-instance : FromJson Float := ⟨fun | .num n => let mag := Float.ofScientific n.mantissa.natAbs (n.exponent < 0) n.exponent.natAbs; .ok (if n.mantissa < 0 then -mag else mag) | _ => .error "expected a number"⟩
+instance : FromJson Float := ⟨fun
+  | .num n =>
+      if n.exponent.natAbs ≤ 400 then
+        let mag := Float.ofScientific n.mantissa.natAbs (n.exponent < 0) n.exponent.natAbs
+        .ok (if n.mantissa < 0 then -mag else mag)
+      else .error "float exponent out of range"
+  | _ => .error "expected a number"⟩
 section
 variable {α β : Type}
 instance [ToJson α] : ToJson (List α) := ⟨fun xs => .arr (xs.map toJson)⟩

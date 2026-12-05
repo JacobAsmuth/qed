@@ -1081,11 +1081,26 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
       return qctx.runPure (Db.mkAppC `Qed.Server.SseEvent.mk #[← ev dataStx, ← optArg named "event" noneT (some ``String), ← optArg named "id" noneT (some ``String), retryT])
     modify fun s => { s with hasSseOp := true }; return (`Qed.Server.MonadServer.sendSse, argT, steps)
   let (argT, steps) ← withCollectedHoists do
-    let (pos, named) ← splitCallArgs fn rawArgs (if isClear then none else some ["name", "value", "path", "httpOnly", "secure", "sameSite", "maxAge", "domain"]) (errRef := stmt)
-    let some nameStx := pos[0]? |>.orElse (fun _ => findNamedArg? named "name") | lowerErr stmt (if isClear then "`clearCookie(name[, path = \"/\"])` requires a cookie name" else "`setCookie(name, value, ...)` requires a cookie name")
+    let (pos, named) ← splitCallArgs fn rawArgs (if isClear then some ["name", "path", "secure"] else some ["name", "value", "path", "httpOnly", "secure", "sameSite", "maxAge", "domain"]) (errRef := stmt)
+    let some nameStx := pos[0]? |>.orElse (fun _ => findNamedArg? named "name") | lowerErr stmt (if isClear then "`clearCookie(name[, path = \"/\", secure = true])` requires a cookie name" else "`setCookie(name, value, ...)` requires a cookie name")
     let nT ← ev nameStx
-    if isClear then return qctx.runPure (Db.mkAppC `Qed.Server.SetCookie.clear #[nT, ← match (findNamedArg? named "path").orElse (fun _ => pos[1]?) with | some s => ev s | none => pure (Syntax.mkStrLit "/")])
+    if isClear then
+      let pT ← match (findNamedArg? named "path").orElse (fun _ => pos[1]?) with | some s => ev s | none => pure (Syntax.mkStrLit "/")
+      let secT ← match (findNamedArg? named "secure").orElse (fun _ => pos[2]?) with | some s => ev s | none => pure (mkCIdent ``Bool.true)
+      return qctx.runPure (Db.mkAppC `Qed.Server.SetCookie.clear #[nT, pT, secT])
     let some valStx := pos[1]? |>.orElse (fun _ => findNamedArg? named "value") | lowerErr stmt "`setCookie(name, value, ...)` requires a cookie value"
+    let litStr? (s : Syntax) : Option String := let u := unwrapParens1 s; if u.getKind == ``qedLitStr then some (⟨u.getArg 0⟩ : TSyntax `str).getString else none
+    let isLitFalse (s : Syntax) : Bool := let u := unwrapParens1 s; u.getKind == ``qedIdent && (u.getArg 0).getId.eraseMacroScopes == `false
+    let (isHostLit, isSecLit) := (litStr? nameStx).elim (false, false) fun nm => (Qed.Server.isHostCookieName nm, Qed.Server.isSecureCookieName nm)
+    if isHostLit then
+      if let some domStx := findNamedArg? named "domain" then lowerErr domStx "`__Host-` cookies must not specify a `domain` attribute"
+      if let some pStx := findNamedArg? named "path" then if (litStr? pStx).any (· != "/") then lowerErr pStx "`__Host-` cookies must use `path = \"/\"`"
+      if let some sStx := findNamedArg? named "secure" then if isLitFalse sStx then lowerErr sStx "`__Host-` cookies must set `secure = true`"
+    if isSecLit then
+      if let some sStx := findNamedArg? named "secure" then if isLitFalse sStx then lowerErr sStx "`__Secure-` cookies must set `secure = true`"
+    if let some domStx := findNamedArg? named "domain" then
+      if let some domLit := litStr? domStx then
+        if !Qed.Server.isValidCookieDomain domLit then lowerErr domStx s!"invalid cookie `domain` \"{domLit}\": must be a valid multi-label domain"
     let maT : Term ← match findNamedArg? named "maxAge" with
       | none => pure noneT
       | some s => do
@@ -1093,7 +1108,7 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
           | .error e => lowerErr s e
           | .ok _ => let v ← ev s; pure <| qctx.runPure do Db.mkOptTerm (some (← `(($v : Qed.Duration).sec)))
     let (vT, pT, hoT, ssT, secT, domT) := (← ev valStx, ← optArg named "path" (Syntax.mkStrLit "/"), ← optArg named "httpOnly" (mkCIdent ``Bool.true),
-      ← optArg named "sameSite" (mkCIdent `Qed.Server.SameSite.lax), ← optArg named "secure" (mkCIdent ``Bool.false), ← optArg named "domain" noneT (some ``String))
+      ← optArg named "sameSite" (mkCIdent `Qed.Server.SameSite.lax), ← optArg named "secure" (mkCIdent (if isHostLit || isSecLit then ``Bool.true else ``Bool.false)), ← optArg named "domain" noneT (some ``String))
     return qctx.runPure do Db.mkAppC `Qed.Server.SetCookie.mk #[nT, vT, pT, hoT, ← `(($ssT : Qed.Server.SameSite)), secT, maT, domT]
   modify fun s => { s with hasCookieOp := true }; return (`Qed.Server.MonadServer.setCookie, argT, steps)
 

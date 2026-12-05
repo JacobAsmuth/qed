@@ -172,8 +172,11 @@ private def dedupClaimsFirst : List (String × String) → List String → List 
   | (k, v) :: rest, seen => if seen.contains k then dedupClaimsFirst rest seen else (k, v) :: dedupClaimsFirst rest (k :: seen)
 def rlsClaimsJson (tok : AuthToken) : String :=
   if tok.claims.isEmpty then "{}" else Json.render (.obj ((dedupClaimsFirst tok.claims []).map fun (k, v) => (k, .str v)))
-def rlsSessionTriple (tok : AuthToken) : String × String × String := (match tok.principal with | .user id => id | _ => "", tok.principal.toSqlTag, tok.rlsClaimsJson)
+def rlsSessionTriple (tok : AuthToken) : Option String × String × String :=
+  (match tok.principal with | .user id => if id.isEmpty then none else some id | _ => none, tok.principal.toSqlTag, tok.rlsClaimsJson)
 theorem rlsClaimsJson_anonymous : AuthToken.anonymous.rlsClaimsJson = "{}" := by unfold anonymous rlsClaimsJson; rfl
+theorem rlsSessionTriple_nonUser_none (name : String) :
+    AuthToken.anonymous.rlsSessionTriple.1 = none ∧ (AuthToken.ofPrincipal (.system name)).rlsSessionTriple.1 = none ∧ (AuthToken.ofUser "").rlsSessionTriple.1 = none := ⟨rfl, rfl, rfl⟩
 end AuthToken
 
 end Qed.Server
@@ -322,15 +325,16 @@ def sanitizeHeaderFast (s : String) : String := filterAsciiBytesFast isSafeHeade
 def defaultCsp : String := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
 def reservedEnvNames : List String :=
-  ["QED_DEPLOY_ENV", "PORT", "HOST", "PATH", "GOOGLE_APPLICATION_CREDENTIALS", "QED_INSECURE_SKIP_TLS_VERIFY", "QED_CA_CERT_FILE", "QED_GCP_TOKEN_URL", "QED_CSP",
-   "QED_PUBLIC_ORIGIN", "QED_RPC_ALLOWED_ORIGINS", "QED_WS_ALLOWED_ORIGINS", "QED_AUTH_SECRET", "QED_AUTH_SECRET_PREV", "QED_AUTH_REQUIRE_EXP", "QED_HOST", "QED_WORKERS", "QED_BLOCKING_THREADS", "QED_RATE_LIMIT_RPS", "QED_RATE_LIMIT_BURST"]
+  ["QED_DEPLOY_ENV", "PORT", "HOST", "PATH", "GOOGLE_APPLICATION_CREDENTIALS", "QED_INSECURE_SKIP_TLS_VERIFY", "QED_CA_CERT_FILE", "QED_GCP_TOKEN_URL", "QED_GCP_METADATA_URL",
+   "QED_GCP_TOKEN", "QED_CSP", "QED_PUBLIC_ORIGIN", "QED_ALLOWED_ORIGINS", "QED_RPC_ALLOWED_ORIGINS", "QED_WS_ALLOWED_ORIGINS", "QED_AUTH_SECRET", "QED_AUTH_SECRET_PREV",
+   "QED_AUTH_REQUIRE_EXP", "QED_HOST", "QED_WORKERS", "QED_BLOCKING_THREADS", "QED_RATE_LIMIT_RPS", "QED_RATE_LIMIT_BURST", "QED_AUTO_MIGRATE", "QED_PG_BIN_DIR", "QED_LOCAL_PG_URL"]
 def isValidEnvVarName (s : String) : Bool :=
   let isA (c : Char) := ('A' ≤ c && c ≤ 'Z') || ('a' ≤ c && c ≤ 'z') || c == '_'
   let u := Qed.Str.toUpper s
   match Qed.Str.toChars s with
   | [] => false
   | first :: rest => rest.length < 128 && isA first && rest.all (fun c => isA c || ('0' ≤ c && c ≤ '9')) &&
-      !(reservedEnvNames.contains u || ["K_", "LD_", "SSL_CERT_", "CLOUD_RUN_", "QED_EXT_"].any (Qed.Str.startsWith u ·))
+      !(reservedEnvNames.contains u || ["K_", "LD_", "DYLD_", "SSL_CERT_", "CLOUD_RUN_", "QED_EXT_"].any (Qed.Str.startsWith u ·))
 
 def NoCrlf (s : String) : Prop := ∀ c ∈ s.toList, c ≠ '\r' ∧ c ≠ '\n' ∧ c ≠ '\x00'
 private theorem noCrlf_of_bytePred (p : UInt8 → Bool) (hp : p 13 = false ∧ p 10 = false ∧ p 0 = false) (s : String) (hall : ∀ b ∈ s.toByteArray.data.toList, p b = true) : NoCrlf s :=
@@ -359,27 +363,47 @@ def sanitizeCookieValFast (s : String) : String := filterAsciiBytesFast isSafeCo
 @[inline] def pushSanitizedCookieName (dst : ByteArray) (s : String) : ByteArray := pushFilteredAscii isSafeCookieAtomByte dst s
 @[inline] def pushSanitizedCookieVal  (dst : ByteArray) (s : String) : ByteArray := pushFilteredAscii isSafeCookieValByte dst s
 
+def isHostCookieName (s : String) : Bool := s.utf8ByteSize >= 7 && eqCIRange s 0 7 "__host-" 0 7
+def isSecureCookieName (s : String) : Bool := s.utf8ByteSize >= 9 && eqCIRange s 0 9 "__secure-" 0 9
+def isValidCookieDomain (d : String) : Bool :=
+  let raw := match Qed.Str.toChars d with | '.' :: rest => rest | xs => xs
+  let rec splitDot (cur : List Char) : List Char → List (List Char)
+    | [] => [cur.reverse] | '.' :: rest => cur.reverse :: splitDot [] rest | c :: rest => splitDot (c :: cur) rest
+  let okLbl (ls : List Char) : Bool := !ls.isEmpty && ls.length ≤ 63 && ls.head? != some '-' && ls.getLast? != some '-' &&
+    ls.all fun c => ('A' ≤ c && c ≤ 'Z') || ('a' ≤ c && c ≤ 'z') || ('0' ≤ c && c ≤ '9') || c == '-'
+  !raw.isEmpty && raw.length ≤ 253 &&
+    let lbls := splitDot [] raw
+    lbls.length ≥ 2 && lbls.all okLbl && (lbls.getLast?.map fun ts => ts.length ≥ 2 && !ts.all fun c => '0' ≤ c && c ≤ '9').getD false
+
 structure SetCookie where
   (name value : String) (path : String := "/") (httpOnly : Bool := true)
   (sameSite : SameSite := .lax) (secure : Bool := false) (maxAge? : Option Nat := none) (domain? : Option String := none)
 deriving Inhabited
 
 namespace SetCookie
-def mkSafe (name value : String) (maxAge? : Option Nat := none) (secure : Bool := false)
-    (httpOnly : Bool := true) (sameSite : SameSite := .lax) (path : String := "/") : SetCookie :=
+def mkSafe (name value : String) (maxAge? : Option Nat := none) (secure : Bool := false) (httpOnly : Bool := true) (sameSite : SameSite := .lax) (path : String := "/") : SetCookie :=
   { name, value, path, httpOnly, sameSite, secure, maxAge? }
-def clear (name : String) (path : String := "/") : SetCookie := { name, value := "", path, maxAge? := some 0 }
+def clear (name : String) (path : String := "/") (secure : Bool := true) : SetCookie :=
+  let sName := sanitizeCookieName name; let isHost := isHostCookieName sName
+  { name, value := "", path := if isHost then "/" else path, httpOnly := true, sameSite := .lax, secure := secure || isHost || isSecureCookieName sName, maxAge? := some 0, domain? := none }
+def effectiveDomain? (c : SetCookie) : Option String :=
+  if isHostCookieName (sanitizeCookieName c.name) then none else c.domain?.bind fun d => let sd := sanitizeCookieVal d; if isValidCookieDomain sd then some sd else none
+def effectiveSecure (c : SetCookie) : Bool :=
+  let sName := sanitizeCookieName c.name; c.secure || isHostCookieName sName || isSecureCookieName sName || c.sameSite == .none
+def effectivePath (c : SetCookie) : String :=
+  if isHostCookieName (sanitizeCookieName c.name) || c.path.isEmpty || c.path == "/" then "/" else let sp := sanitizeCookieVal c.path; if sp.isEmpty then "/" else sp
+def isValid (c : SetCookie) : Bool :=
+  let sName := sanitizeCookieName c.name
+  !sName.isEmpty && (!isHostCookieName sName || (c.secure && c.domain?.isNone && (c.path.isEmpty || c.path == "/"))) &&
+    (!isSecureCookieName sName || c.secure) && (c.sameSite != .none || c.secure) && c.domain?.all fun d => isValidCookieDomain (sanitizeCookieVal d)
 abbrev defaultCookieTail : String := "; Path=/; HttpOnly; SameSite=Lax"
 
 def render (c : SetCookie) : String :=
-  let sName := sanitizeCookieName c.name; let sVal := sanitizeCookieVal c.value
-  let isDefPath := c.path.isEmpty || c.path == "/"
+  let (sName, sVal, effSec, effDom, effPath) := (sanitizeCookieName c.name, sanitizeCookieVal c.value, c.effectiveSecure, c.effectiveDomain?, c.effectivePath)
   let tail :=
-    if isDefPath && c.domain?.isNone && c.maxAge?.isNone && !c.secure && c.httpOnly && c.sameSite == .lax then defaultCookieTail
-    else
-      let dom := c.domain?.elim "" fun d => let sd := sanitizeCookieVal d; if sd.isEmpty then "" else "; Domain=" ++ sd
-      "; Path=" ++ (if isDefPath then "/" else sanitizeCookieVal c.path) ++ dom ++ c.maxAge?.elim "" ("; Max-Age=" ++ toString ·) ++
-        (if c.secure then "; Secure" else "") ++ (if c.httpOnly then "; HttpOnly" else "") ++ "; SameSite=" ++ c.sameSite.render
+    if effPath == "/" && effDom.isNone && c.maxAge?.isNone && !effSec && c.httpOnly && c.sameSite == .lax then defaultCookieTail
+    else "; Path=" ++ effPath ++ effDom.elim "" ("; Domain=" ++ ·) ++ c.maxAge?.elim "" ("; Max-Age=" ++ toString ·) ++
+      (if effSec then "; Secure" else "") ++ (if c.httpOnly then "; HttpOnly" else "") ++ "; SameSite=" ++ c.sameSite.render
   (sName ++ "=") ++ sVal ++ tail
 
 private theorem noCrlfEmpty : NoCrlf "" := fun _ h => nomatch h
@@ -389,15 +413,23 @@ private theorem noCrlfLit {s : String} (h : s.toByteArray.data.toList.all (fun b
   noCrlf_of_bytePred (fun b => b != 13 && b != 10 && b != 0) (by decide) s (List.all_eq_true.1 h)
 
 theorem render_no_crlf (c : SetCookie) : ∀ ch ∈ c.render.toList, ch ≠ '\r' ∧ ch ≠ '\n' ∧ ch ≠ '\x00' := by
-  rcases c with ⟨name, val, path, ho, ss, sec, age, dom⟩; unfold SetCookie.render; dsimp only
   have hVal (s : String) : NoCrlf (sanitizeCookieVal s) := filterAsciiChars_no_crlf isSafeCookieValByte (by decide) s
-  have hDom : NoCrlf (dom.elim "" fun d => let sd := sanitizeCookieVal d; if sd.isEmpty then "" else "; Domain=" ++ sd) := by
-    cases dom with | none => exact noCrlfEmpty | some d => exact noCrlfIte _ noCrlfEmpty (cat noCrlfLit (hVal d))
-  have hAge : NoCrlf (age.elim "" ("; Max-Age=" ++ toString ·)) := by
-    cases age with | none => exact noCrlfEmpty | some n =>
-      exact cat noCrlfLit fun c hc => let hb := Qed.Server.Db.nat_toString_digits n c hc; ⟨fun h => absurd (h ▸ hb) (by decide), fun h => absurd (h ▸ hb) (by decide), fun h => absurd (h ▸ hb) (by decide)⟩
-  exact cat (cat (cat (filterAsciiChars_no_crlf isSafeCookieAtomByte (by decide) name) noCrlfLit) (hVal val))
-    (noCrlfIte _ noCrlfLit (cat (cat (cat (cat (cat (cat (cat noCrlfLit (noCrlfIte _ noCrlfLit (hVal path))) hDom) hAge) (noCrlfIte sec noCrlfLit noCrlfEmpty)) (noCrlfIte ho noCrlfLit noCrlfEmpty)) noCrlfLit) (show NoCrlf ss.render by cases ss <;> exact noCrlfLit)))
+  have hPath : NoCrlf c.effectivePath := by unfold effectivePath; split; exact noCrlfLit; dsimp only; split; exact noCrlfLit; exact hVal c.path
+  have hDom : NoCrlf (c.effectiveDomain?.elim "" ("; Domain=" ++ ·)) := by
+    unfold effectiveDomain?; split; exact noCrlfEmpty
+    cases c.domain? with | none => exact noCrlfEmpty | some d => dsimp only [Option.bind]; split; exact cat noCrlfLit (hVal d); exact noCrlfEmpty
+  have hAge : NoCrlf (c.maxAge?.elim "" ("; Max-Age=" ++ toString ·)) := by
+    cases c.maxAge? with | none => exact noCrlfEmpty | some n =>
+      exact cat noCrlfLit fun ch hc => let hb := Qed.Server.Db.nat_toString_digits n ch hc; ⟨fun h => absurd (h ▸ hb) (by decide), fun h => absurd (h ▸ hb) (by decide), fun h => absurd (h ▸ hb) (by decide)⟩
+  unfold SetCookie.render
+  exact cat (cat (cat (filterAsciiChars_no_crlf isSafeCookieAtomByte (by decide) c.name) noCrlfLit) (hVal c.value))
+    (noCrlfIte _ noCrlfLit (cat (cat (cat (cat (cat (cat (cat noCrlfLit hPath) hDom) hAge) (noCrlfIte _ noCrlfLit noCrlfEmpty)) (noCrlfIte c.httpOnly noCrlfLit noCrlfEmpty)) noCrlfLit) (show NoCrlf c.sameSite.render by cases c.sameSite <;> exact noCrlfLit)))
+theorem effective_host_invariants (c : SetCookie) (h : isHostCookieName (sanitizeCookieName c.name) = true) :
+    c.effectiveDomain? = none ∧ c.effectivePath = "/" ∧ c.effectiveSecure = true := by simp [effectiveDomain?, effectivePath, effectiveSecure, h]
+theorem effectiveSecure_secure_prefix (c : SetCookie) (h : isSecureCookieName (sanitizeCookieName c.name) = true) : c.effectiveSecure = true := by simp [effectiveSecure, h]
+theorem clear_invariants (name path : String) : (clear name path).secure = true ∧ (clear name path).maxAge? = some 0 ∧ (clear name path).domain? = none := by simp [clear]
+theorem clear_host_invariants (name path : String) (sec : Bool) (h : isHostCookieName (sanitizeCookieName name) = true) :
+    (clear name path sec).secure = true ∧ (clear name path sec).path = "/" ∧ (clear name path sec).domain? = none := by simp [clear, h]
 end SetCookie
 
 /-! ## SSE Events & Custom HTTP Responses -/
@@ -648,8 +680,13 @@ instance : FromJson ProcRunResult := ⟨fun j => do
 /-- Compile-time RPC/service method metadata exposed for `invariant` checks. -/
 structure RpcMeta where (name : String) (requiresAuth isReadOnly : Bool) deriving Inhabited, DecidableEq, Repr
 
+def isMutatingHttpMethod (method : String) : Bool := method != "GET" && method != "HEAD" && method != "OPTIONS"
+
 /-- Compile-time HTTP route metadata exposed for `invariant` checks. -/
-structure RouteMeta where (method path : String) (requiresAuth : Bool) deriving Inhabited, DecidableEq, Repr
+structure RouteMeta where
+  (method path : String) (requiresAuth : Bool)
+  (acceptsCookieSession : Bool := true) (csrfProtected : Bool := false)
+deriving Inhabited, DecidableEq, Repr
 
 end Qed.Server
 

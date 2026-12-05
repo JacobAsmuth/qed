@@ -1,0 +1,23 @@
+{
+  "name": "create-qed",
+  "version": "0.1.0",
+  "description": "Scaffold a new verified Qed (.qed) web app via `npm create qed`.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JacobAsmuth/qed"
+  },
+  "bin": {
+    "create-qed": "./bin/create-qed.js"
+  },
+  "files": [
+    "bin",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "qed-cli": "0.1.0"
+  }
+}

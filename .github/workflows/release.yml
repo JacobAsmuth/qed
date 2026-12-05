@@ -1,0 +1,183 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0)'
+        required: true
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-sdk:
+    name: Build Prebuilt SDK (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            os: ubuntu-latest
+            elan_triple: x86_64-unknown-linux-gnu
+            elan_sha256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            elan_triple: aarch64-unknown-linux-gnu
+            elan_sha256: bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
+          - target: darwin-arm64
+            os: macos-14
+            elan_triple: aarch64-apple-darwin
+            elan_sha256: 168e74a381e01c4d6d322f04dc72ab08fec416cbfb3aaa7805f209231f61acf6
+          - target: darwin-x64
+            os: macos-15-intel
+            elan_triple: x86_64-apple-darwin
+            elan_sha256: bc2d0b6e303237480fe03080469f758748775a3f84d84c979e6ecce0517f425e
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            VER="$INPUT_VERSION"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release version: $VER" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/qed_server
+
+      - name: Install elan
+        run: |
+          ELAN_VERSION="v4.5.0"
+          (
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            archive="$tmp/elan-${{ matrix.elan_triple }}.tar.gz"
+            curl --proto '=https' --tlsv1.2 -sSfL \
+              "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-${{ matrix.elan_triple }}.tar.gz" \
+              -o "$archive"
+            if command -v sha256sum >/dev/null 2>&1; then
+              printf '%s  %s\n' "${{ matrix.elan_sha256 }}" "$archive" | sha256sum -c -
+            else
+              printf '%s  %s\n' "${{ matrix.elan_sha256 }}" "$archive" | shasum -a 256 -c -
+            fi
+            tar -xzf "$archive" -C "$tmp"
+            "$tmp/elan-init" -y --default-toolchain none
+          )
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+
+      - name: Build Rust server library and Qed SDK
+        env:
+          MIMALLOC_PURGE_DELAY: "0"
+          MIMALLOC_ARENA_EAGER_COMMIT: "0"
+        run: |
+          LEAN_INCLUDE_DIR="$(lean --print-prefix)/include" cargo build --release --manifest-path rust/qed_server/Cargo.toml
+          mkdir -p .lake/build/lib
+          cp rust/qed_server/target/release/libqed_server.a .lake/build/lib/libqed_server.a
+          strip -S .lake/build/lib/libqed_server.a 2>/dev/null || true
+          lake build qed qedjs QedElab Qed Qed.Ui Qed.Driver QedRuntime:static QedServer:static
+
+      - name: Stage stripped SDK and package tarball
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          TARGET="${{ matrix.target }}"
+          mkdir -p release-out
+          QED_HOME="$PWD" .lake/build/bin/qed stage-sdk --strip staged-sdk
+          cp staged-sdk/.lake/build/bin/qed "release-out/qed-${TARGET}"
+          tar -czf "release-out/qed-sdk-${VER}-${TARGET}.tar.gz" -C staged-sdk .
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-${{ matrix.target }}
+          path: release-out/*
+
+  publish:
+    name: Publish GitHub Release & npm Packages
+    needs: build-sdk
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Determine release version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            VER="$INPUT_VERSION"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release version: $VER" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum qed-sdk-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/qed-sdk-*.tar.gz
+            artifacts/SHA256SUMS.txt
+
+      - name: Pack and publish npm packages
+        if: env.NODE_AUTH_TOKEN != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          node scripts/pack_npm.mjs \
+            --version "$VER" \
+            --out npm-dist \
+            --bin "linux-x64=artifacts/qed-linux-x64" \
+            --bin "linux-arm64=artifacts/qed-linux-arm64" \
+            --bin "darwin-arm64=artifacts/qed-darwin-arm64" \
+            --bin "darwin-x64=artifacts/qed-darwin-x64"
+          for pkg in qed-cli-linux-x64 qed-cli-linux-arm64 qed-cli-darwin-arm64 qed-cli-darwin-x64 qed-cli create-qed; do
+            npm publish --access public "npm-dist/${pkg}"
+          done

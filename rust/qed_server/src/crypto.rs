@@ -20,14 +20,20 @@ extern "C" fn state_box_foreach(ptr: *mut c_void, f: *mut LeanObj) {
 struct OwnedFd(libc::c_int);
 impl Drop for OwnedFd { fn drop(&mut self) { close_fd(self.0); } }
 
+fn is_safe_rel_path(rel_path: &str) -> bool {
+    !rel_path.is_empty() && !rel_path.starts_with('/') && !rel_path.as_bytes().iter().any(|&b| b == 0 || b == b'\\')
+        && rel_path.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
 fn open_beneath_nofollow(dirfd: libc::c_int, rel_path: &str) -> Option<OwnedFd> {
-    if dirfd < 0 || rel_path.is_empty() || rel_path.starts_with('/') { return None; }
+    if dirfd < 0 || !is_safe_rel_path(rel_path) { return None; }
     #[cfg(target_os = "linux")]
     {
         #[repr(C)] struct OpenHow { flags: u64, mode: u64, resolve: u64 }
         let bytes = rel_path.as_bytes();
-        if bytes.contains(&0) { return None; }
-        let (how, mut stack, heap) = (OpenHow { flags: (libc::O_RDONLY | libc::O_CLOEXEC) as u64, mode: 0, resolve: 0x0C }, [0u8; 512], (bytes.len() >= 512).then(|| CString::new(bytes).ok()).flatten());
+        // O_NONBLOCK prevents blocking on FIFOs/device nodes before fstat verifies S_IFREG.
+        // 0x0E = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS.
+        let (how, mut stack, heap) = (OpenHow { flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64, mode: 0, resolve: 0x0E }, [0u8; 512], (bytes.len() >= 512).then(|| CString::new(bytes).ok()).flatten());
         let cptr = if bytes.len() < 512 { stack[..bytes.len()].copy_from_slice(bytes); stack.as_ptr() as *const libc::c_char } else { heap.as_ref()?.as_ptr() };
         let fd = unsafe { libc::syscall(libc::SYS_openat2, dirfd, cptr, &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
         if fd >= 0 { return Some(OwnedFd(fd as libc::c_int)); }
@@ -35,8 +41,8 @@ fn open_beneath_nofollow(dirfd: libc::c_int, rel_path: &str) -> Option<OwnedFd> 
     }
     let (mut segs, mut cur, mut owned) = (rel_path.split('/').peekable(), dirfd, false);
     while let Some(seg) = segs.next() {
-        let Some(cs) = (!seg.is_empty() && seg != "." && seg != "..").then(|| CString::new(seg).ok()).flatten() else { if owned { close_fd(cur); } return None; };
-        let next = unsafe { libc::openat(cur, cs.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | if segs.peek().is_none() { 0 } else { libc::O_DIRECTORY }) };
+        let Some(cs) = CString::new(seg).ok() else { if owned { close_fd(cur); } return None; };
+        let next = unsafe { libc::openat(cur, cs.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | if segs.peek().is_none() { 0 } else { libc::O_DIRECTORY }) };
         if owned { close_fd(cur); }
         if next < 0 { return None; }
         (cur, owned) = (next, true);
@@ -77,7 +83,7 @@ fn read_static_ba(fd: libc::c_int, meta_len: usize) -> Option<(usize, *mut LeanO
     }) { Ok((ba, len)) => Some((len, ba)), Err(ReadErr::Grew(out)) => Some((out.len(), mk_ba(&out))), Err(ReadErr::Io) => None }
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |d, (&x, &y)| d | (x ^ y))) == 0 }
+fn ct_eq(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (&x, &y)| std::hint::black_box(d | (x ^ y))) == 0 }
 
 struct KeyCacheEntry<V> { len: usize, raw: [u8; KEY_CACHE_MAX_KEY], val: V }
 struct KeyCache<V> { slots: Vec<KeyCacheEntry<V>>, order: [u8; KEY_CACHE_SLOTS] }
@@ -190,12 +196,18 @@ mod tests {
     }
 
     #[test]
-    fn static_open_beneath_blocks_escape_and_stats_regular() {
+    fn static_open_beneath_blocks_escape_symlinks_fifo_and_stats_regular() {
         let tmp = TempDir::new("static");
         std::fs::create_dir_all(tmp.0.join("sub")).unwrap(); std::fs::write(tmp.0.join("sub/ok.txt"), b"hello-static").unwrap();
+        let _ = std::os::unix::fs::symlink("/etc/passwd", tmp.0.join("sub/link.txt"));
+        let fifo = tmp.0.join("sub/pipe.fifo");
+        let fifo_c = CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
         let dir = std::fs::File::open(&tmp.0).unwrap();
         assert_eq!(stat_regular(open_beneath_nofollow(dir.as_raw_fd(), "sub/ok.txt").unwrap().0).unwrap().0, 12);
-        for bad in ["", "/etc/passwd", "../ok.txt", "sub/../../etc/passwd", "sub"] { assert!(open_beneath_nofollow(dir.as_raw_fd(), bad).and_then(|f| stat_regular(f.0)).is_none(), "expected reject for `{bad}`"); }
+        for bad in ["", "/etc/passwd", "../ok.txt", "sub/../../etc/passwd", "sub/../sub/ok.txt", "sub//ok.txt", "sub\\ok.txt", "sub/ok.txt/", "sub", "sub/link.txt", "sub/pipe.fifo"] {
+            assert!(open_beneath_nofollow(dir.as_raw_fd(), bad).and_then(|f| stat_regular(f.0)).is_none(), "expected reject for `{bad}`");
+        }
     }
     #[test]
     fn shared_key_cache_mru_eviction_and_oversized() {

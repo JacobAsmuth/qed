@@ -263,6 +263,7 @@ bad_db_tbl "`search` index column `t.n` must be a text (`String`) column" BadSea
 
 database RichTypesDb:
   url secret("QED_TEST_DB_URL")
+  migration_url local
 
   table docs:
     id          : Uuid primary_key immutable
@@ -381,6 +382,7 @@ bad_db_auth "read policy `RichTypesDb.docs.read` failed" RichTypesDb badColPolSc
 
 database AnalyticsDb:
   url secret("QED_TEST_DB_URL")
+  migration_url local
 
   table orgs:
     id      : String primary_key immutable where 1 <= id.length <= 64
@@ -883,6 +885,30 @@ bad_db_def "cannot compile `database` `fn badOp` to PostgreSQL `SECURITY DEFINER
   table accounts:
     id : String primary_key where 1 <= id.length <= 64
     policy read requires badOp(row.id)
+
+-- Single-role DBs declaring narrow `policy read(...)`, `policy count`, or `policy read_meta` fail closed requiring two-role `migration_url`
+bad_db_def "requires two-role `migration_url`" BadSingleRoleNarrowColDb :
+  table items:
+    id : String primary_key where 1 <= id.length <= 64
+    ownerId : String where 1 <= ownerId.length <= 64
+    secret : String where 1 <= secret.length <= 64
+    policy read requires some(row.ownerId) == ctx.userId
+    policy read(id) requires ctx.userId != none
+
+bad_db_def "requires two-role `migration_url`" BadSingleRoleNarrowCountDb :
+  table items:
+    id : String primary_key where 1 <= id.length <= 64
+    ownerId : String where 1 <= ownerId.length <= 64
+    policy read requires some(row.ownerId) == ctx.userId
+    policy count requires ctx.userId != none
+
+bad_db_def "requires two-role `migration_url`" BadSingleRoleNarrowMetaDb :
+  table items:
+    id : String primary_key where 1 <= id.length <= 64
+    ownerId : String where 1 <= ownerId.length <= 64
+    sec : encrypted(String, key = env("SM_KEY", "sm-dev-key-material-32bytes!")) where 1 <= sec.length <= 64
+    policy read requires some(row.ownerId) == ctx.userId
+    policy read_meta requires ctx.userId != none
 
 -- Parameterized `field` types in `database` columns and `database` `fn`
 field DbBoundedStr(maxLen: Nat) : String where s => 1 <= s.length <= maxLen

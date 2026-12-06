@@ -675,8 +675,10 @@ component InferredRouteComp:
   state items   : Resource String[] = .ok(["a", "b"])
   action onDown(k: String): lastKey = k
   action onUp(k: String): lastKey = k
+  action onHover(tag: String): lastKey = tag
   view:
-    <div>
+    <div onMouseOver={.onHover("mo")} onMouseOut={.onHover("mout")} onMouseEnter={.onHover("me")} onMouseLeave={.onHover("ml")}
+      onPointerOver={.onHover("po")} onPointerOut={.onHover("pout")} onPointerEnter={.onHover("pe")} onPointerLeave={.onHover("pl")}>
       <input onKeyDown={.onDown} onKeyUp={.onUp}/>
       <Await of={items} as={xs}>
         <h2>Items</h2>
@@ -813,7 +815,7 @@ component ErgLambdaComp:
       <input class="in1" onInput={v => note = v.trim()}/>
       <input class="in2" onChange={raw => count = raw.length; note = raw.toUpper()}/>
       <input class="in3" onInput={v => note = v; changed.emit(v.length)}/>
-      <span>{count}:{note}</span>
+      <span onPointerOver={() => note = "hover"} onPointerLeave={() => note = ""}>{count}:{note}</span>
     </div>
 
 -- 2. Footguns rejected + positive HTML/JSX ergonomics
@@ -1059,19 +1061,22 @@ example : (
       .element "input" [_, .onValue "input" fIn1] _,
       .element "input" [_, .onValue "input" fIn2] _,
       .element "input" [_, .onValue "input" fIn3] _,
-      _] =>
+      .element "span" [.on "pointerover" mOver, .on "pointerleave" mLeave] _] =>
       let (s1, o1) := u s0 mInc
       let (s2, o2) := u s1 mEm
       let (s3, _) := u s2 (fIn1 "  trim me  ")
       let (s4, _) := u s3 (fIn2 "abc")
       let (s5, o5) := u s4 (fIn3 "hello")
-      let (s6, _) := u s5 mRst
+      let (s6, _) := u s5 mOver
+      let (s7, _) := u s6 mLeave
+      let (s8, _) := u s7 mRst
       s1.count == 1 && s1.note == "inc" && o1.isNone &&
       o2 == some (.changed 1) &&
       s3.note == "trim me" &&
       s4.count == 3 && s4.note == "ABC" &&
       s5.note == "hello" && o5 == some (.changed 5) &&
-      s6.count == 0 && s6.note == ""
+      s6.note == "hover" && s7.note == "" &&
+      s8.count == 0 && s8.note == ""
   | _ => false) = true := by cbv
 
 check_decls [PureUnitFnComp.view, LoopAndCatchComp.app_view_eq, CachePolicySchema.shortCache, DurationColDb.timers.t1, durationArithmeticOk,

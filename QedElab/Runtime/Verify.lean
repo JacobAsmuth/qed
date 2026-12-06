@@ -22,7 +22,7 @@ def tagModeTable : Array (Name × TagMode) := #[
 def tagModeConst (m : TagMode) : Name := (tagModeTable.find? (·.2 == m)).map Prod.fst |>.getD ``TagMode.normal
 
 private def snuRaw : String := "data-testid data-qed-link data-invalid value placeholder name alt title style type class id for role aria-label aria-labelledby aria-invalid aria-live aria-busy aria-checked aria-hidden aria-describedby aria-modal aria-selected aria-expanded aria-current aria-haspopup aria-controls rows cols min max step tabindex target rel accept autocomplete"
-private def saRaw : String := "click input change keydown keyup escape submit blur focus dblclick mousedown mouseup disabled required checked readonly selected multiple hidden"
+private def saRaw : String := "click input change keydown keyup escape submit blur focus dblclick mousedown mouseup mouseover mouseout mouseenter mouseleave pointerover pointerout pointerenter pointerleave disabled required checked readonly selected multiple hidden"
 private def blockRaw : String := "div section article aside header footer main nav blockquote pre fieldset figure figcaption hr"
 private def headingRaw : String := "p h1 h2 h3 h4 h5 h6"
 private def modeBlockRaw : String := "ul ol table"
@@ -65,7 +65,10 @@ def qedAttrWrapperMap : Std.HashMap Name (Name × String × Name) :=
   {} |> add ``attr_nonUrl safeNonUrlAttrMap #[(``Qed.role, "role"), (``Qed.testId, "data-testid"), (``Qed.placeholder, "placeholder"), (``Qed.name, "name"),
           (``Qed.alt, "alt"), (``Qed.title, "title"), (``Qed.style, "style"), (``Qed.type', "type")]
      |> add ``on_safe safeAttrMap #[(``Qed.onClick, "click"), (``Qed.onSubmit, "submit"), (``Qed.onBlur, "blur"), (``Qed.onFocus, "focus"),
-          (``Qed.onDoubleClick, "dblclick"), (``Qed.onMouseDown, "mousedown"), (``Qed.onMouseUp, "mouseup"), (``Qed.onEscape, "escape")]
+          (``Qed.onDoubleClick, "dblclick"), (``Qed.onMouseDown, "mousedown"), (``Qed.onMouseUp, "mouseup"),
+          (``Qed.onMouseOver, "mouseover"), (``Qed.onMouseOut, "mouseout"), (``Qed.onMouseEnter, "mouseenter"), (``Qed.onMouseLeave, "mouseleave"),
+          (``Qed.onPointerOver, "pointerover"), (``Qed.onPointerOut, "pointerout"), (``Qed.onPointerEnter, "pointerenter"), (``Qed.onPointerLeave, "pointerleave"),
+          (``Qed.onEscape, "escape")]
      |> add ``onValue_safe safeAttrMap #[(``Qed.onInput, "input"), (``Qed.onChange, "input"), (``Qed.onKeyDown, "keydown"), (``Qed.onKeyUp, "keyup")]
      |> add ``flag_safe safeAttrMap #[(``Qed.disabled, "disabled"), (``Qed.required, "required"), (``Qed.checked, "checked"), (``Qed.readOnly, "readonly")]
 
@@ -168,7 +171,9 @@ private def isUnfoldableUserDef (env : Environment) (viewOnly : Bool) (n : Name)
 def qedHtmlHelperNames : Array Name := #[
   ``Qed.text, ``Qed.lazy, ``Qed.el, ``Qed.link, ``Qed.linkTo, ``Qed.cls, ``Qed.attr, ``Qed.optAttrMap, ``Qed.role, ``Qed.testId,
   ``Qed.on, ``Qed.onValue, ``Qed.onClick, ``Qed.onInput, ``Qed.onChange, ``Qed.onCheck, ``Qed.onKeyDown, ``Qed.onKeyUp,
-  ``Qed.onSubmit, ``Qed.onBlur, ``Qed.onFocus, ``Qed.onDoubleClick, ``Qed.onMouseDown, ``Qed.onMouseUp, ``Qed.onEscape,
+  ``Qed.onSubmit, ``Qed.onBlur, ``Qed.onFocus, ``Qed.onDoubleClick, ``Qed.onMouseDown, ``Qed.onMouseUp,
+  ``Qed.onMouseOver, ``Qed.onMouseOut, ``Qed.onMouseEnter, ``Qed.onMouseLeave,
+  ``Qed.onPointerOver, ``Qed.onPointerOut, ``Qed.onPointerEnter, ``Qed.onPointerLeave, ``Qed.onEscape,
   ``Qed.key, ``Qed.value, ``Qed.placeholder, ``Qed.name, ``Qed.href, ``Qed.src, ``Qed.action, ``Qed.alt, ``Qed.title,
   ``Qed.style, ``Qed.toStyleAttr, ``Qed.toStyleAttrs, ``Qed.inlineStyle, ``Qed.styleVars, ``Qed.type', ``Qed.disabled, ``Qed.required, ``Qed.checked, ``Qed.readOnly]
 def qedForEachHelperNames : Array Name := #[`Qed.ForEachItems.toList_array, `Qed.ForEachItems.toList_list, `Qed.ForEachItems.toArray, `Qed.mapList_eq]

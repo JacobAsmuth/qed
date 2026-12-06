@@ -74,6 +74,14 @@ def onFocus {msg : Type} (m : msg) : Attr msg := .on "focus" m
 def onDoubleClick {msg : Type} (m : msg) : Attr msg := .on "dblclick" m
 def onMouseDown {msg : Type} (m : msg) : Attr msg := .on "mousedown" m
 def onMouseUp {msg : Type} (m : msg) : Attr msg := .on "mouseup" m
+def onMouseOver {msg : Type} (m : msg) : Attr msg := .on "mouseover" m
+def onMouseOut {msg : Type} (m : msg) : Attr msg := .on "mouseout" m
+def onMouseEnter {msg : Type} (m : msg) : Attr msg := .on "mouseenter" m
+def onMouseLeave {msg : Type} (m : msg) : Attr msg := .on "mouseleave" m
+def onPointerOver {msg : Type} (m : msg) : Attr msg := .on "pointerover" m
+def onPointerOut {msg : Type} (m : msg) : Attr msg := .on "pointerout" m
+def onPointerEnter {msg : Type} (m : msg) : Attr msg := .on "pointerenter" m
+def onPointerLeave {msg : Type} (m : msg) : Attr msg := .on "pointerleave" m
 def onEscape {msg : Type} (m : msg) : Attr msg := .on "escape" m
 
 def onInput {msg : Type} (handler : String → msg) : Attr msg := .onValue "input" handler

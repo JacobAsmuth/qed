@@ -90,7 +90,7 @@ private def normalizeText (lead raw : String) : String :=
   String.ofList (go (lead ++ raw).toList [] [] true)
 
 private def helperAttrs : List String :=
-  "value placeholder name href src action alt title style key role testId onClick onInput onChange onCheck onKeyDown onKeyUp onSubmit onBlur onFocus onDoubleClick onMouseDown onMouseUp onEscape disabled required checked readOnly".splitOn " "
+  "value placeholder name href src action alt title style key role testId onClick onInput onChange onCheck onKeyDown onKeyUp onSubmit onBlur onFocus onDoubleClick onMouseDown onMouseUp onMouseOver onMouseOut onMouseEnter onMouseLeave onPointerOver onPointerOut onPointerEnter onPointerLeave onEscape disabled required checked readOnly".splitOn " "
 private def flagAttrMap : List (String × String) := [
   ("disabled", "disabled"), ("required", "required"), ("checked", "checked"),
   ("readOnly", "readonly"), ("readonly", "readonly"),

@@ -38,15 +38,16 @@ function ensureEvent(event) {
     return;
   }
   const onA = 'data-qed-on-' + event, rowA = 'data-qed-row-on-' + event, onvA = 'data-qed-onv-' + event;
+  const exactTarget = event === 'pointerenter' || event === 'pointerleave' || event === 'mouseenter' || event === 'mouseleave';
   root.addEventListener(event, (e) => {
     const et = active && e.target; if (!et?.closest) return;
     if (event === 'click' && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
       const a = et.closest('a[href], [data-qed-link]'), href = a && !a.target && !a.hasAttribute('download') && !a.hasAttribute('data-qed-external') ? (a.getAttribute('href') || '') : null;
       if (href !== null && !href.startsWith('/_qed/') && (a.hasAttribute('data-qed-link') || (href.startsWith('/') && !href.startsWith('//')))) { e.preventDefault(); history.pushState({}, '', href); active.urlChanged(href); return; }
     }
-    const nt = et.closest(`[${onA}]`);
+    const nt = exactTarget ? (et.hasAttribute(onA) ? et : null) : et.closest(`[${onA}]`);
     if (nt) { if (event === 'submit') e.preventDefault(); const id = intAttr(nt, onA); if (id !== null) active.fire(nt, id); }
-    const rt = et.closest(`[${rowA}]`), list = rt?.closest('[data-qed-list]');
+    const rt = exactTarget ? (et.hasAttribute(rowA) ? et : null) : et.closest(`[${rowA}]`), list = rt?.closest('[data-qed-list]');
     if (rt && event === 'submit') e.preventDefault();
     if (list) {
       const evIdx = rt.getAttribute(rowA), listId = intAttr(list, 'data-qed-list');

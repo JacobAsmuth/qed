@@ -171,8 +171,10 @@ theorem validate_rejects_unsafe_auth_callback (a : DeployAuthManifest)
     (validateAuthManifest a).isOk = false := by
   unfold validateAuthManifest checkAll; simp [hIss, hAud, beq_false_of_ne hTtl, hLogin, hCb]; rfl
 
+set_option maxRecDepth 1024 in
 theorem isValidCsp_default_ok : isValidCsp Qed.Server.defaultCsp = true := by cbv
 
+set_option maxRecDepth 1024 in
 theorem validate_default_ok : ({} : DeployManifest).validate = .ok () := by cbv
 
 /-! ### Deterministic JSON Serialization -/

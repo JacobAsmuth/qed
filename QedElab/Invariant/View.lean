@@ -187,107 +187,187 @@ private def mkBoolFoldSpec (kind : A11yFoldKind) : HtmlFoldSpec Unit :=
     mkCons := fun msgTy c cs _ _ hc hcs => some ((), mkAppN (mkConst ``a11y_foldBool_cons) #[msgTy, predE msgTy, c, cs, hc, hcs])
     mkAppend := fun msgTy l1 l2 _ _ ha hb => some ((), mkAppN (mkConst ``a11y_foldBool_append) #[msgTy, predE msgTy, l1, l2, ha, hb]) }
 
-private inductive IdAttrRes where | none | optId (v : Expr) | condId (p inst v : Expr)
-private def strOptNone : Expr := mkApp (mkConst ``Option.none [Level.zero]) (mkConst ``String)
-private def strListTy : Expr := mkApp (mkConst ``List [Level.zero]) (mkConst ``String)
-private def strListNil : Expr := mkApp (mkConst ``List.nil [Level.zero]) (mkConst ``String)
+private def mkStrList : List Expr → Expr
+  | [] => mkApp (mkConst ``List.nil [Level.zero]) (mkConst ``String)
+  | x :: xs => mkApp3 (mkConst ``List.cons [Level.zero]) (mkConst ``String) x (mkStrList xs)
 
-private def extractStrIdAttrVal? (e : Expr) : Option Expr :=
+private def splitStrSfx (e : Expr) : Expr × Option (Expr × String) :=
   let e := stripLetE 64 e; let a := e.getAppArgs
-  if e.isAppOfArity ``Attr.attr 3 && strLitVal? a[1]! == some "id" then some a[2]!
-  else if e.isAppOfArity ``Qed.attr 5 && a[2]!.getAppFn.constName? == some ``Qed.instToAttrValString && strLitVal? a[3]! == some "id" then some a[4]!
-  else none
+  let p? := if e.isAppOfArity ``HAppend.hAppend 6 then some (a[4]!, a[5]!) else if e.isAppOfArity ``String.append 2 then some (a[0]!, a[1]!) else none
+  if let some (b, sE) := p? then if let some s := strLitVal? sE then if !s.isEmpty then (b, some (sE, s)) else (e, none) else (e, none) else (e, none)
 
-@[noinline] private partial def proveAttrIdVal (msgTy attrs : Expr) (fuel : Nat := 128) : MetaM (Option (IdAttrRes × Expr)) := do
+private def proveStrNe (v w : Expr) : MetaM (Option Expr) := do
+  let v := stripLetE 64 v; let w := stripLetE 64 w
+  if !v.hasFVar && !w.hasFVar then if ← isRflEq (← Meta.mkAppM ``BEq.beq #[v, w]) (mkConst ``Bool.false) then return some rflBoolFalse
+  let (b1, s1?) := splitStrSfx v; let (b2, s2?) := splitStrSfx w
+  if let some (s2E, _) := s2? then if ← Meta.isDefEq v b2 then return some (mkApp3 (mkConst ``a11yStr_self_ne_append) v s2E rflBoolFalse)
+  if let some (s1E, s1) := s1? then
+    if ← Meta.isDefEq b1 w then return some (mkApp3 (mkConst ``a11yStr_append_ne_self) w s1E rflBoolFalse)
+    if let some (s2E, s2) := s2? then if s1 != s2 then if ← Meta.isDefEq b1 b2 then return some (mkApp4 (mkConst ``a11yStr_append_ne) b1 s1E s2E rflBoolFalse)
+  return none
+
+private def proveBoundRel (isSub : Bool) (a b : List Expr) : MetaM (Option Expr) := do
+  let bE := mkStrList b; let rE := mkConst (if isSub then ``Bool.true else ``Bool.false)
+  let rec inB (v : Expr) : List Expr → MetaM (Option Expr)
+    | [] => return none
+    | w :: ws => do
+        if ← Meta.isDefEq v w then return some (mkApp2 (mkConst ``a11yIn_here) w (mkStrList ws))
+        return (← inB v ws).map (mkApp4 (mkConst ``a11yIn_there) w (mkStrList ws) v)
+  let rec notInB (v : Expr) : List Expr → MetaM (Option Expr)
+    | [] => return some rflBoolFalse
+    | w :: ws => do
+        let some hne ← proveStrNe v w | return none
+        return (← notInB v ws).map (mkApp5 (mkConst ``a11yNotIn_cons) w (mkStrList ws) v hne)
+  let rec go : List Expr → MetaM (Option Expr)
+    | [] => return some (mkApp2 (mkConst ``a11yAllIn_nil) bE rE)
+    | v :: vs => do
+        let some hv ← (if isSub then inB v b else notInB v b) | return none
+        return (← go vs).map (mkAppN (mkConst ``a11yAllIn_cons) #[bE, rE, v, mkStrList vs, hv, ·])
+  go a
+
+@[noinline] private def proveIteBound (isAttr : Bool) (msgTy : Expr) (mkTgt : Expr → Expr) (expr : Expr)
+    (proveBr : Expr → MetaM (Option (List Expr × Expr))) : MetaM (Option (List Expr × Expr)) := do
+  let isD := expr.isAppOfArity ``dite 5; unless isD || expr.isAppOfArity ``ite 5 do return none
+  let a := expr.getAppArgs
+  if !a[1]!.hasFVar && !a[2]!.hasFVar then
+    let iw ← try Meta.whnf a[2]! catch _ => pure a[2]!
+    if iw.isAppOfArity ``Decidable.isTrue 2 then return ← proveBr (if isD then (mkApp a[3]! iw.appArg!).headBeta else a[3]!)
+    if iw.isAppOfArity ``Decidable.isFalse 2 then return ← proveBr (if isD then (mkApp a[4]! iw.appArg!).headBeta else a[4]!)
+  let brArg (i : Nat) (fv : Expr) := if isD then (mkApp a[i]! fv).headBeta else a[i]!
+  let notP := mkApp (mkConst ``Not) a[1]!
+  let runBr (hTy : Expr) (i : Nat) := Meta.withLocalDeclD `_h hTy fun fv => do
+    let some (b, p) ← proveBr (brArg i fv) | return none
+    if isD && b.any (·.containsFVar fv.fvarId!) then return none
+    return some (b, ← Meta.mkLambdaFVars #[fv] p)
+  let some (b1, pt) ← runBr a[1]! 3 | return none
+  let some (b2, pf) ← runBr notP 4 | return none
+  let b ← b2.foldlM (init := b1) fun acc x => do if ← acc.anyM (Meta.isDefEq x ·) then pure acc else pure (acc ++ [x])
+  let bE := mkStrList b
+  let lift (hTy : Expr) (i : Nat) (bi : List Expr) (pi : Expr) : MetaM (Option Expr) := do
+    if bi == b then return some pi
+    let some hsub ← proveBoundRel true bi b | return none
+    Meta.withLocalDeclD `_h hTy fun fv => do
+      let (tgt, p) := (mkTgt (brArg i fv), (mkApp pi fv).headBeta)
+      return some (← Meta.mkLambdaFVars #[fv] (if isAttr then mkAppN (mkConst ``a11yAttrIdIn_sub) #[msgTy, tgt, mkStrList bi, bE, p, hsub] else mkAppN (mkConst ``a11yIdsOk_sub) #[tgt, mkStrList bi, bE, p, hsub]))
+  let some pt' ← lift a[1]! 3 b1 pt | return none
+  let some pf' ← lift notP 4 b2 pf | return none
+  let predLam ← Meta.withLocalDeclD `_x a[0]! fun xv => Meta.mkLambdaFVars #[xv] (if isAttr then mkApp3 (mkConst ``a11yAttrIdIn) msgTy (mkTgt xv) bE else mkApp2 (mkConst ``a11yIdsOk) (mkTgt xv) bE)
+  return some (b, mkAppN (mkConst (if isD then ``a11y_prop_dite else ``a11y_prop_ite)) #[a[0]!, predLam, a[1]!, a[2]!, a[3]!, a[4]!, pt', pf'])
+
+@[noinline] private partial def proveAttrIdIn (msgTy attrs : Expr) (fuel : Nat := 128) : MetaM (Option (List Expr × Expr)) := do
   match fuel with
   | 0 => return none
   | fuel + 1 =>
-      let attrs := stripLetE 64 attrs; let a := attrs.getAppArgs
-      if attrs.isAppOfArity ``List.nil 1 then return some (.none, ← Meta.mkEqRefl strOptNone)
-      if attrs.isAppOfArity ``HAppend.hAppend 6 then
-        let some (.none, ha) ← proveAttrIdVal msgTy a[4]! fuel | return none
-        let some (rb, hb) ← proveAttrIdVal msgTy a[5]! fuel | return none
-        return some (rb, ← Meta.mkEqTrans (mkAppN (mkConst ``a11yAttrVal_append_none) #[msgTy, toExpr "id", a[4]!, a[5]!, ha]) hb)
-      if attrs.isAppOfArity ``List.cons 3 then
-        let hd := stripLetE 64 a[1]!; let tl := a[2]!; let hArgs := hd.getAppArgs
-        if hd.isAppOfArity ``Attr.opt 3 then
-          if let some ks := strLitVal? hArgs[1]! then
-            if ks != "id" then
-              let some (rt, ht) ← proveAttrIdVal msgTy tl fuel | return none
-              return some (rt, ← Meta.mkEqTrans (mkAppN (mkConst ``attrValue_opt_ne) #[msgTy, toExpr "id", hArgs[1]!, hArgs[2]!, tl, rflBoolFalse]) ht)
-            let some (.none, ht) ← proveAttrIdVal msgTy tl fuel | return none
-            return some (.optId hArgs[2]!, mkAppN (mkConst ``a11yAttrVal_opt_eq_none) #[msgTy, toExpr "id", hArgs[2]!, tl, ht])
-        if hd.isAppOfArity ``Qed.optAttrMap 5 then
-          if let some ks := strLitVal? hArgs[3]! then
-            if ks != "id" then
-              let some (rt, ht) ← proveAttrIdVal msgTy tl fuel | return none
-              return some (rt, ← Meta.mkEqTrans (mkAppN (mkConst ``attrValue_optAttrMap_ne) #[msgTy, hArgs[1]!, hArgs[2]!, toExpr "id", hArgs[3]!, hArgs[4]!, tl, rflBoolFalse]) ht)
-        if hd.isAppOfArity ``Qed.toStyleAttr 4 then
-          let stepPf? : Option Expr := match hArgs[2]!.getAppFn.constName? with
-            | some ``Qed.instToStyleAttrString => some (mkAppN (mkConst ``a11yAttrVal_toStyleAttr_string) #[msgTy, toExpr "id", hArgs[3]!, tl, rflBoolFalse])
-            | some ``Qed.instToStyleAttrOptionStyle => some (mkAppN (mkConst ``a11yAttrVal_toStyleAttr_optStyle) #[msgTy, toExpr "id", hArgs[3]!, tl])
-            | some ``Qed.instToStyleAttrOptionString => some (mkAppN (mkConst ``a11yAttrVal_toStyleAttr_optString) #[msgTy, toExpr "id", hArgs[3]!, tl, rflBoolFalse])
-            | _ => none
-          if let some hp := stepPf? then
-            let some (rt, ht) ← proveAttrIdVal msgTy tl fuel | return none
-            return some (rt, ← Meta.mkEqTrans hp ht)
-          if hArgs[2]!.getAppFn.constName? == some ``Qed.instToStyleAttrAttr then
-            let aTy := mkApp (mkConst ``Attr) msgTy
-            return ← proveAttrIdVal msgTy (mkApp3 (mkConst ``List.cons [Level.zero]) aTy hArgs[3]! tl) fuel
-        let skipOne (x : Expr) : MetaM (Option Expr) := do
-          if ← isRflEq (mkApp3 (mkConst ``attrValue) msgTy (toExpr "id") (mkSingletonAttr msgTy x)) strOptNone then
-            return some (mkAppN (mkConst ``a11yAttrVal_skip) #[msgTy, toExpr "id", x, tl, ← Meta.mkEqRefl strOptNone])
+    let attrs := stripLetE 64 attrs; let a := attrs.getAppArgs
+    if attrs.isAppOfArity ``List.nil 1 then return some ([], mkApp (mkConst ``a11yAttrIdIn_nil) msgTy)
+    if attrs.isAppOfArity ``HAppend.hAppend 6 then
+      let some (ba, ha) ← proveAttrIdIn msgTy a[4]! fuel | return none
+      let some (bb, hb) ← proveAttrIdIn msgTy a[5]! fuel | return none
+      return some (ba ++ bb, mkAppN (mkConst ``a11yAttrIdIn_append) #[msgTy, a[4]!, a[5]!, mkStrList ba, mkStrList bb, ha, hb])
+    if attrs.isAppOfArity ``ite 5 || attrs.isAppOfArity ``dite 5 then return ← proveIteBound true msgTy id attrs (proveAttrIdIn msgTy · fuel)
+    if attrs.isAppOfArity ``List.cons 3 then
+      let hd := stripLetE 64 a[1]!; let tl := a[2]!; let hArgs := hd.getAppArgs
+      let (aTy, idStr, noneStr) := (mkApp (mkConst ``Attr) msgTy, toExpr "id", mkApp (mkConst ``Option.none [Level.zero]) (mkConst ``String))
+      let consE (x : Expr) := mkApp3 (mkConst ``List.cons [Level.zero]) aTy x tl
+      let idVal? := if hd.isAppOfArity ``Attr.attr 3 && strLitVal? hArgs[1]! == some "id" then some hArgs[2]!
+        else if hd.isAppOfArity ``Qed.attr 5 && hArgs[2]!.getAppFn.constName? == some ``Qed.instToAttrValString && strLitVal? hArgs[3]! == some "id" then some hArgs[4]! else none
+      if let some vId := idVal? then let v := stripLetE 64 vId; return some ([v], mkApp3 (mkConst ``a11yAttrIdIn_attr) msgTy v tl)
+      let rec skipAttr (x : Expr) (f : Nat) : MetaM (Option Expr) := do
+        match f with
+        | 0 => return none
+        | f + 1 =>
+          let x := stripLetE 64 x; let xa := x.getAppArgs
+          if x.isAppOfArity ``Attr.opt 3 then if let some ks := strLitVal? xa[1]! then if ks != "id" then return some (mkAppN (mkConst ``attrValue_opt_ne) #[msgTy, idStr, xa[1]!, xa[2]!, tl, rflBoolFalse])
+          let optM? := if x.isAppOfArity ``Qed.optAttrMap 5 then some (xa[1]!, xa[2]!, xa[3]!, xa[4]!)
+            else if x.isAppOfArity ``Qed.attr 5 && xa[2]!.getAppFn.constName? == some ``Qed.instToAttrValOption && xa[2]!.getAppArgs.size == 2 then some (xa[2]!.getAppArgs[0]!, xa[2]!.getAppArgs[1]!, xa[3]!, xa[4]!) else none
+          if let some (αE, iE, kE, vE) := optM? then if let some ks := strLitVal? kE then if ks != "id" then return some (mkAppN (mkConst ``attrValue_optAttrMap_ne) #[msgTy, αE, iE, idStr, kE, vE, tl, rflBoolFalse])
+          if x.isAppOfArity ``Qed.toStyleAttr 4 then match xa[2]!.getAppFn.constName? with
+            | some ``Qed.instToStyleAttrString => return some (mkAppN (mkConst ``a11yAttrVal_toStyleAttr_string) #[msgTy, idStr, xa[3]!, tl, rflBoolFalse])
+            | some ``Qed.instToStyleAttrOptionStyle => return some (mkAppN (mkConst ``a11yAttrVal_toStyleAttr_optStyle) #[msgTy, idStr, xa[3]!, tl])
+            | some ``Qed.instToStyleAttrOptionString => return some (mkAppN (mkConst ``a11yAttrVal_toStyleAttr_optString) #[msgTy, idStr, xa[3]!, tl, rflBoolFalse])
+            | some ``Qed.instToStyleAttrAttr => return ← skipAttr xa[3]! f
+            | _ => pure ()
+          if x.isAppOfArity ``ite 5 || x.isAppOfArity ``dite 5 then
+            let fnE := Expr.lam `_a aTy (mkApp3 (mkConst ``attrValue) msgTy idStr (mkApp3 (mkConst ``List.cons [Level.zero]) aTy (.bvar 0) tl)) .default
+            if let some h ← proveIteEq fnE (mkApp3 (mkConst ``attrValue) msgTy idStr tl) x (skipAttr · f) then return some h
+          if ← isRflEq (mkApp3 (mkConst ``attrValue) msgTy idStr (mkSingletonAttr msgTy x)) noneStr then return some (mkAppN (mkConst ``a11yAttrVal_skip) #[msgTy, idStr, x, tl, ← Meta.mkEqRefl noneStr])
           return none
-        if hd.isAppOfArity ``ite 5 || hd.isAppOfArity ``dite 5 then
-          let isD := hd.isAppOfArity ``dite 5
-          let (bT?, bF?) := if isD then
-              match hArgs[3]!.consumeMData, hArgs[4]!.consumeMData with
-              | .lam _ _ bt _, .lam _ _ bf _ => if !bt.hasLooseBVars && !bf.hasLooseBVars then (some bt, some bf) else (none, none) | _, _ => (none, none)
-            else (some hArgs[3]!, some hArgs[4]!)
-          if let (some bt, some bf) := (bT?, bF?) then
-            if (stripLetE 64 bf).isAppOfArity ``Attr.empty 1 then
-              if let some vId := extractStrIdAttrVal? bt then
-                if let some (.none, ht) ← proveAttrIdVal msgTy tl fuel then
-                  let lem := if isD then ``a11yAttrVal_dite_opt_none else ``a11yAttrVal_ite_opt_none
-                  return some (.condId hArgs[1]! hArgs[2]! vId, mkAppN (mkConst lem) #[msgTy, toExpr "id", vId, hArgs[1]!, hArgs[2]!, tl, ht])
-          let some (rt, ht) ← proveAttrIdVal msgTy tl fuel | return none
-          let aTy := mkApp (mkConst ``Attr) msgTy
-          let fnE := Expr.lam `_a aTy (mkApp3 (mkConst ``attrValue) msgTy (toExpr "id") (mkApp3 (mkConst ``List.cons [Level.zero]) aTy (.bvar 0) tl)) .default
-          let some hite ← proveIteEq fnE (mkApp3 (mkConst ``attrValue) msgTy (toExpr "id") tl) hd skipOne | return none
-          return some (rt, ← Meta.mkEqTrans hite ht)
-        if let some hskip ← skipOne hd then
-          let some (rt, ht) ← proveAttrIdVal msgTy tl fuel | return none
-          return some (rt, ← Meta.mkEqTrans hskip ht)
+      if let some heq ← skipAttr hd 16 then
+        let some (bt, ht) ← proveAttrIdIn msgTy tl fuel | return none
+        return some (bt, mkAppN (mkConst ``a11yAttrIdIn_eq) #[msgTy, consE hd, tl, mkStrList bt, heq, ht])
+      if hd.isAppOfArity ``Attr.opt 3 && strLitVal? hArgs[1]! == some "id" then
+        let v := stripLetE 64 hArgs[2]!
+        if v.isAppOfArity ``ite 5 || v.isAppOfArity ``dite 5 then
+          let mkA (s : Expr) := consE (mkApp3 (mkConst ``Attr.opt) msgTy hArgs[1]! s)
+          return ← proveIteBound true msgTy mkA v (fun br => proveAttrIdIn msgTy (mkA br) fuel)
+        let some (bt, ht) ← proveAttrIdIn msgTy tl fuel | return none
+        return some (v :: bt, mkAppN (mkConst ``a11yAttrIdIn_opt) #[msgTy, v, tl, mkStrList bt, ht])
+      if hd.isAppOfArity ``ite 5 || hd.isAppOfArity ``dite 5 then return ← proveIteBound true msgTy consE hd (fun br => proveAttrIdIn msgTy (consE br) fuel)
+    return none
+
+mutual
+  @[noinline] private partial def proveIdsOk (msgTy node : Expr) (fuel : Nat := 256) : MetaM (Option (List Expr × Expr)) := do
+    match fuel with
+    | 0 => return none
+    | fuel + 1 =>
+      let node := stripLetE 64 node; let a := node.getAppArgs
+      let cid (m h : Expr) := mkApp2 (mkConst ``Html.collectIds) m h
+      let okEq (lhs rhs : Expr) (b : List Expr) (heq h : Expr) := mkAppN (mkConst ``a11yIdsOk_eq) #[lhs, rhs, mkStrList b, heq, h]
+      if node.isAppOfArity ``Html.text 2 || node.isAppOfArity ``Qed.text 4 || node.isAppOfArity ``Html.empty 1 then return some ([], mkConst ``a11yIdsOk_nil)
+      if node.isAppOfArity ``Html.ofOption 2 then
+        let opt := stripLetE 64 a[1]!
+        if opt.isAppOfArity ``Option.none 1 then return some ([], mkConst ``a11yIdsOk_nil)
+        if opt.isAppOfArity ``Option.some 2 then return ← proveIdsOk msgTy opt.getAppArgs[1]! fuel
+        if opt.isAppOfArity ``ite 5 || opt.isAppOfArity ``dite 5 then
+          return ← proveIteBound false msgTy (fun o => cid msgTy (mkApp2 (mkConst ``Html.ofOption) msgTy o)) opt (fun br => proveIdsOk msgTy (mkApp2 (mkConst ``Html.ofOption) msgTy br) fuel)
+        return none
+      if node.isAppOfArity ``Html.map 4 then
+        let some (b, h) ← proveIdsOk a[0]! a[3]! fuel | return none
+        return some (b, okEq (cid a[1]! node) (cid a[0]! a[3]!) b (mkAppN (mkConst ``Html.collectIds_map) #[a[0]!, a[1]!, a[2]!, a[3]!]) h)
+      if node.isAppOfArity ``Html.canonical 2 then
+        let some (b, h) ← proveIdsOk msgTy a[1]! fuel | return none
+        return some (b, okEq (cid msgTy node) (cid msgTy a[1]!) b (mkApp2 (mkConst ``Html.collectIds_canonical) msgTy a[1]!) h)
+      if node.isAppOfArity ``Qed.withKey 3 then
+        let some (b, h) ← proveIdsOk msgTy a[2]! fuel | return none
+        let heq ← Meta.mkEqTrans (← Meta.mkEqSymm (mkApp2 (mkConst ``Html.collectIds_canonical) msgTy node))
+          (← Meta.mkEqTrans (← Meta.mkCongrArg (mkApp (mkConst ``Html.collectIds) msgTy) (mkApp3 (mkConst ``Html.canonical_withKey) msgTy a[1]! a[2]!)) (mkApp2 (mkConst ``Html.collectIds_canonical) msgTy a[2]!))
+        return some (b, okEq (cid msgTy node) (cid msgTy a[2]!) b heq h)
+      if node.isAppOfArity ``Qed.withAttrs 3 then
+        let unf ← Meta.whnf node
+        if unf != node then return ← proveIdsOk msgTy unf fuel
+      if node.isAppOfArity ``Html.element 4 || node.isAppOfArity ``Qed.el 4 then
+        let some (ba, ha) ← proveAttrIdIn msgTy a[2]! 128 | return none
+        let some (bk, hk) ← proveIdsOkList msgTy a[3]! fuel | return none
+        let some hd ← proveBoundRel false ba bk | return none
+        return some (ba ++ bk, mkAppN (mkConst ``a11yIdsOk_elem) #[msgTy, a[1]!, a[2]!, a[3]!, mkStrList ba, mkStrList bk, ha, hk, hd])
+      if node.isAppOfArity ``ite 5 || node.isAppOfArity ``dite 5 then return ← proveIteBound false msgTy (cid msgTy) node (proveIdsOk msgTy · fuel)
       return none
 
-private inductive IdListRes where | nil | opt (v : Expr) | cond (p inst v : Expr)
-private def IdListRes.toExpr : IdListRes → Expr
-  | .nil => strListNil | .opt v => mkApp (mkConst ``a11yOptIdList) v
-  | .cond p inst v => mkApp3 (mkConst ``a11yCondIdList) p inst v
+  @[noinline] private partial def proveIdsOkList (msgTy kids : Expr) (fuel : Nat := 256) : MetaM (Option (List Expr × Expr)) := do
+    match fuel with
+    | 0 => return none
+    | fuel + 1 =>
+      let kids := stripLetE 64 kids; let a := kids.getAppArgs; let cidL (h : Expr) := mkApp2 (mkConst ``Html.collectIdsList) msgTy h
+      let join (ids1 ids2 : Expr) (r1 r2 : List Expr × Expr) : MetaM (Option (List Expr × Expr)) := do
+        let some hd ← proveBoundRel false r1.1 r2.1 | return none
+        return some (r1.1 ++ r2.1, mkAppN (mkConst ``a11yIdsOk_append) #[ids1, ids2, mkStrList r1.1, mkStrList r2.1, r1.2, r2.2, hd])
+      if kids.isAppOfArity ``List.nil 1 then return some ([], mkConst ``a11yIdsOk_nil)
+      if kids.isAppOfArity ``List.cons 3 then
+        let some r1 ← proveIdsOk msgTy a[1]! fuel | return none
+        let some r2 ← proveIdsOkList msgTy a[2]! fuel | return none
+        return ← join (mkApp2 (mkConst ``Html.collectIds) msgTy a[1]!) (cidL a[2]!) r1 r2
+      if kids.isAppOfArity ``HAppend.hAppend 6 then
+        let some r1 ← proveIdsOkList msgTy a[4]! fuel | return none
+        let some r2 ← proveIdsOkList msgTy a[5]! fuel | return none
+        let (idsA, idsB) := (cidL a[4]!, cidL a[5]!)
+        let some (b, hApp) ← join idsA idsB r1 r2 | return none
+        return some (b, mkAppN (mkConst ``a11yIdsOk_eq) #[cidL kids, mkApp3 (mkConst ``List.append [Level.zero]) (mkConst ``String) idsA idsB, mkStrList b, mkApp3 (mkConst ``a11yIds_list_append) msgTy a[4]! a[5]!, hApp])
+      if kids.isAppOfArity ``ite 5 || kids.isAppOfArity ``dite 5 then return ← proveIteBound false msgTy cidL kids (proveIdsOkList msgTy · fuel)
+      return none
+end
 
 @[noinline] private def proveNoDupIdsComp (msgTy hExpr : Expr) : MetaM (Option Expr) := do
-  let idSpec : HtmlFoldSpec IdListRes := {
-    fnNm := ``Html.collectIds, flistNm := ``Html.collectIdsList, rhsTy := strListTy, toRhs := IdListRes.toExpr,
-    baseRes := .nil, basePf := ← Meta.mkEqRefl strListNil,
-    mkElem := fun m tagE attrsE kidsE rk hk => do
-      let some (ra, ha) ← proveAttrIdVal m attrsE 128 | return none
-      return match ra, rk with
-        | .none, rk => some (rk, mkAppN (mkConst ``a11yIds_elem_none) #[m, tagE, attrsE, kidsE, rk.toExpr, ha, hk])
-        | .optId v, .nil => some (.opt v, mkAppN (mkConst ``a11yIds_elem_opt) #[m, tagE, v, attrsE, kidsE, ha, hk])
-        | .condId p inst v, .nil => some (.cond p inst v, mkAppN (mkConst ``a11yIds_elem_cond) #[m, tagE, v, p, inst, attrsE, kidsE, ha, hk])
-        | _, _ => none
-    mkCons := fun m c cs rc rcs hc hcs => match rc, rcs with
-      | .nil, rcs => some (rcs, mkAppN (mkConst ``a11yIds_cons_nil_l) #[m, c, cs, rcs.toExpr, hc, hcs])
-      | rc, .nil => some (rc, mkAppN (mkConst ``a11yIds_cons_nil_r) #[m, c, cs, rc.toExpr, hc, hcs])
-      | _, _ => none
-    mkAppend := fun m l1 l2 ra rb ha hb => match ra, rb with
-      | .nil, .nil => some (.nil, mkAppN (mkConst ``a11yIds_append_nil) #[m, l1, l2, ha, hb])
-      | _, _ => none }
-  match ← proveHtmlFold idSpec msgTy hExpr with
-  | some (.nil, heq) => return some (mkApp5 (mkConst ``a11yNoDupIds_of_eq) msgTy hExpr strListNil heq (mkConst ``listNoDups_nil))
-  | some (.opt v, heq) => return some (mkApp5 (mkConst ``a11yNoDupIds_of_eq) msgTy hExpr (IdListRes.opt v).toExpr heq (mkApp (mkConst ``a11yListNoDups_opt) v))
-  | some (.cond p inst v, heq) => return some (mkApp5 (mkConst ``a11yNoDupIds_of_eq) msgTy hExpr (IdListRes.cond p inst v).toExpr heq (mkApp3 (mkConst ``a11yListNoDups_cond) p inst v))
-  | none => return none
+  return (← proveIdsOk msgTy hExpr).map fun (b, hok) => mkApp4 (mkConst ``a11yNoDupIds_of_ok) msgTy hExpr (mkStrList b) hok
 
 @[noinline] private def proveHdOrderedComp (msgTy hExpr : Expr) : MetaM (Option Expr) := do
   let nilNat := mkApp (mkConst ``List.nil [Level.zero]) (mkConst ``Nat)

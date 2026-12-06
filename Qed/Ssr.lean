@@ -69,7 +69,7 @@ def renderStylesheetLinks (xs : List String) : String :=
   String.join (xs.map fun s => if isSafeUrl s then "<link rel=\"stylesheet\" href=\"" ++ escapeHtml s ++ "\">" else "")
 
 def docHeadPrefix (title extra : String) : String :=
-  "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>" ++ escapeHtml title ++ "</title>" ++ extra
+  "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>" ++ escapeHtml title ++ "</title>" ++ extra
 def docStyleTag (css : String) : String := if css.isEmpty then "" else "<style id=\"qed-styles\">" ++ escapeRawText css ++ "</style>"
 def docScriptTag (script : String) : String := "<script type=\"module\" src=\"" ++ safeScriptSrc script ++ "\"></script>\n</body>\n</html>"
 

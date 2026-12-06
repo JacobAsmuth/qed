@@ -1038,7 +1038,7 @@ example : (match StyleForwardShowcase.view StyleForwardShowcase.init with
       .element "button" [.attr "type" "button", .cls c2a, .cls c2b] [.text "Two"],
       .element "div" [.cls "hoisted", .cls c3] _,
       .element "div" [.attr "data-custom-style" "passed-as-prop"] [.text "ok"],
-      .element "div" formAttrs _,
+      .element "form" formAttrs _,
       .element "div" [] []] =>
       c1 == ergBase.className && c2a == ergBase.className && c2b == ergActive.className &&
       c3 == ergBase.className && formAttrs.any (fun | .cls c => c == ergBase.className | _ => false)

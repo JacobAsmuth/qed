@@ -212,15 +212,20 @@ def defaultReferrerPolicy    : String := "strict-origin-when-cross-origin"
 def defaultPermissionsPolicy : String := "camera=(), microphone=(), geolocation=()"
 def defaultXFrameOptions     : String := "DENY"
 def defaultHsts              : String := "max-age=31536000; includeSubDomains"
+def defaultCoop              : String := "same-origin-allow-popups"
+def defaultCorp              : String := "same-origin"
+def fetchMetadataVary        : String := "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site"
 
+private def defaultSecHdrLines : List (String × String) :=
+  [("Referrer-Policy", defaultReferrerPolicy), ("X-Frame-Options", defaultXFrameOptions),
+   ("Permissions-Policy", defaultPermissionsPolicy), ("Cross-Origin-Resource-Policy", defaultCorp)].map fun (k, v) => (k, k ++ ": " ++ v ++ "\r\n")
+private def defaultBaseSecLines : String := defaultSecHdrLines.foldl (init := "X-Content-Type-Options: nosniff\r\n") fun acc (_, l) => acc ++ l
 private def h200OkBA        : ByteArray := "HTTP/1.1 200 OK\r\n".toUTF8
 private def hCtBA           : ByteArray := "Content-Type: ".toUTF8
 private def hClBA           : ByteArray := "\r\nContent-Length: ".toUTF8
 private def hNosniffBA      : ByteArray := "X-Content-Type-Options: nosniff\r\n".toUTF8
-private def hBaseSecBA      : ByteArray :=
-  "X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\n".toUTF8
-private def hCrlfBaseSecBA  : ByteArray :=
-  "\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\n".toUTF8
+private def hBaseSecBA      : ByteArray := defaultBaseSecLines.toUTF8
+private def hCrlfBaseSecBA  : ByteArray := ("\r\n" ++ defaultBaseSecLines).toUTF8
 private def hSetCookieBA    : ByteArray := "Set-Cookie: ".toUTF8
 private def hCookieDefBA    : ByteArray := "; Path=/; HttpOnly; SameSite=Lax\r\n".toUTF8
 private def hConnKaBA       : ByteArray := "Connection: keep-alive\r\n\r\n".toUTF8
@@ -240,11 +245,8 @@ def mergeVaryHeader (hdrs : List (String × String)) (token : String) : List (St
 
 private def pushDefaultSecHeaders (dst : ByteArray) (extraHeaders : List (String × String)) : ByteArray :=
   if extraHeaders.isEmpty then appendByteSlice dst hBaseSecBA
-  else
-    let out := appendByteSlice dst hNosniffBA
-    let out := if extraHeaders.any (fun (k, _) => eqCI k "referrer-policy") then out else pushStr out "Referrer-Policy: strict-origin-when-cross-origin\r\n"
-    let out := if extraHeaders.any (fun (k, _) => eqCI k "x-frame-options") then out else pushStr out "X-Frame-Options: DENY\r\n"
-    if extraHeaders.any (fun (k, _) => eqCI k "permissions-policy") then out else pushStr out "Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n"
+  else defaultSecHdrLines.foldl (init := appendByteSlice dst hNosniffBA) fun out (lk, line) =>
+    if extraHeaders.any (fun (k, _) => eqCI k lk) then out else pushStr out line
 
 private def cookieCap (c : SetCookie) : Nat := c.name.utf8ByteSize + c.value.utf8ByteSize + c.path.utf8ByteSize + 80
 private def pushSetCookieLine (dst : ByteArray) (c : SetCookie) : ByteArray :=
@@ -314,20 +316,19 @@ def etagMatchesIfNoneMatch (headers : Array (String × String)) (etag : String) 
 private def okProtoHeadPfx   : ByteArray := "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: ".toUTF8
 private def okHtmlHeadPfx    : ByteArray := "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ".toUTF8
 private def okJsonHeadPfx    : ByteArray := "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ".toUTF8
-private def mkSecTail (keepAlive noStore hsts : Bool) : ByteArray :=
-  pushStr (ByteArray.emptyWithCapacity 320)
-    ("\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\n" ++
-     (if noStore then "Cache-Control: private, no-store\r\n" else "") ++
-     (if hsts then "Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n" else "") ++
-     (if keepAlive then "Connection: keep-alive\r\n\r\n" else "Connection: close\r\n\r\n"))
-private def okProtoTailKA        : ByteArray := mkSecTail true true false
-private def okProtoTailClose     : ByteArray := mkSecTail false true false
-private def okProtoTailHstsKA    : ByteArray := mkSecTail true true true
-private def okProtoTailHstsClose : ByteArray := mkSecTail false true true
+private def mkSecTail (keepAlive noStore hsts : Bool) (fetchVary : Bool := false) : ByteArray :=
+  ("\r\n" ++ defaultBaseSecLines ++ (if noStore then "Cache-Control: private, no-store\r\n" else "") ++
+   (if fetchVary then "Vary: " ++ fetchMetadataVary ++ "\r\n" else "") ++
+   (if hsts then "Strict-Transport-Security: " ++ defaultHsts ++ "\r\n" else "") ++
+   (if keepAlive then "Connection: keep-alive\r\n\r\n" else "Connection: close\r\n\r\n")).toUTF8
+private def okProtoTailKA        : ByteArray := mkSecTail true true false true
+private def okProtoTailClose     : ByteArray := mkSecTail false true false true
+private def okProtoTailHstsKA    : ByteArray := mkSecTail true true true true
+private def okProtoTailHstsClose : ByteArray := mkSecTail false true true true
 private def okJsonTailKA         : ByteArray := mkSecTail true false false
 private def okJsonTailClose      : ByteArray := mkSecTail false false false
 def formatHtmlTail (gzip keepAlive : Bool) (extraHeaders : List (String × String)) (authPrivate : Bool := false) : ByteArray :=
-  let out := pushStr (ByteArray.emptyWithCapacity 512) (if gzip then "\r\nContent-Encoding: gzip\r\n" else "\r\n")
+  let out := pushStr (ByteArray.emptyWithCapacity 768) (if gzip then "\r\nContent-Encoding: gzip\r\n" else "\r\n")
   let out := pushDefaultSecHeaders out extraHeaders
   let out := if authPrivate then pushStr out "Cache-Control: private, no-store\r\n" else out
   let vary := if authPrivate then "Vary: Accept-Encoding, Cookie\r\n" else "Vary: Accept-Encoding\r\n"
@@ -513,7 +514,10 @@ def corsResponseHeaders (req : ParsedReqHead) (allowedOrigins? : Option String) 
 
 def applyCorsHeaders (base cors : List (String × String)) : List (String × String) :=
   if cors.isEmpty then base
-  else cors.foldl (init := base) fun acc (k, v) => if eqCI k "vary" then mergeVaryHeader acc v else acc ++ [(k, v)]
+  else
+    let init := if base.any (fun (k, _) => eqCI k "cross-origin-resource-policy") then base
+      else mergeVaryHeader (base ++ [("Cross-Origin-Resource-Policy", "cross-origin")]) "Origin"
+    cors.foldl (init := init) fun acc (k, v) => if eqCI k "vary" then mergeVaryHeader acc v else acc ++ [(k, v)]
 
 private def validHeaderTokenListLoop (s : String) (pos : Nat) : Nat → Bool
   | 0 => false

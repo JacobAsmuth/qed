@@ -256,14 +256,15 @@ private def runWebEssentialsSuite (c : TestChecker) : IO Unit :=
         runStaticEdgeChecks c srv.port jsContent plainContent tinyContent
         c.checkHttp "[web-essentials] GET /robots.txt" (← httpReq srv.port "GET" "/robots.txt")
           (headers := [("strict-transport-security", some defaultHsts), ("referrer-policy", some defaultReferrerPolicy),
-            ("permissions-policy", some defaultPermissionsPolicy), ("x-frame-options", some defaultXFrameOptions)])
+            ("permissions-policy", some defaultPermissionsPolicy), ("x-frame-options", some defaultXFrameOptions),
+            ("cross-origin-resource-policy", some defaultCorp)])
           (bodyEq? := some "User-agent: *\nAllow: /\n")
         c.checkStatus "[web-essentials] unauth POST /webhook rejected 401" (← httpReq srv.port "POST" "/webhook" #[] "{}".toUTF8) 401
         forList [
             ("auth POST /webhook", "/webhook", #[("Authorization", s!"Bearer {aliceTok}")], "{}", "auth POST /webhook emitted Set-Cookie wh_seen=1", ["wh_seen=1", "HttpOnly", "SameSite=Lax"]),
             ("POST /echo-cookie", "/echo-cookie", #[], "val123\r\nX-Inject: bad", "POST /echo-cookie emitted sanitized HttpOnly SameSite=Lax cookie", ["echo_ck=val123X-Inject: bad", "HttpOnly", "SameSite=Lax"])] fun (lbl, path, hdrs, body, cLbl, ckFlags) => do
           c.checkHttp s!"[web-essentials] {lbl}" (← httpReq srv.port "POST" path hdrs body.toUTF8)
-            (headers := [("cache-control", some "private, no-store"), ("vary", some "Cookie")])
+            (headers := [("cache-control", some "private, no-store"), ("vary", some s!"Cookie, {fetchMetadataVary}")])
             (bodyEq? := some "{\"ok\":true}") (extra := (·.checkCookieFlag c s!"[web-essentials] {cLbl}" ckFlags))
         c.checkHttp "[web-essentials] RPC login" (← httpRpc srv.port "WebEssentialsSrv" "login" (Qed.Proto.encode "sess_tok_42"))
           (headers := [("cache-control", some "private, no-store"), ("strict-transport-security", some defaultHsts)])
@@ -292,8 +293,9 @@ private def runWebEssentialsSuite (c : TestChecker) : IO Unit :=
         c.checkHttp "[web-essentials] SSR GET / (public prod)" (← httpReq srv.port "GET" "/")
           (headers := [("strict-transport-security", some defaultHsts), ("referrer-policy", some defaultReferrerPolicy),
             ("permissions-policy", some defaultPermissionsPolicy), ("x-frame-options", some defaultXFrameOptions),
+            ("cross-origin-opener-policy", some defaultCoop), ("cross-origin-resource-policy", some defaultCorp),
             ("vary", some "Accept-Encoding"), ("cache-control", none)])
-          (contains := ["<title>Home &lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;</title>", "<meta name=\"description\" content=\"Verified &quot;SSR&quot; &lt;head&gt;\">", "<link rel=\"canonical\" href=\"https://example.com/\">"])
+          (contains := ["<meta name=\"color-scheme\" content=\"light dark\">", "<title>Home &lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;</title>", "<meta name=\"description\" content=\"Verified &quot;SSR&quot; &lt;head&gt;\">", "<link rel=\"canonical\" href=\"https://example.com/\">"])
           (notContains := ["<script>alert(1)</script>"]) (extra := (·.checkDefaultCsp c "[web-essentials] SSR GET / has strict default CSP"))
         c.checkHttp "[web-essentials] SSR GET / (authenticated prod)" (← httpReq srv.port "GET" "/" #[hostCk])
           (headers := [("strict-transport-security", some defaultHsts), ("cache-control", some "private, no-store"), ("vary", some "Accept-Encoding, Cookie")])

@@ -776,7 +776,7 @@ private def initHttpLoopCtx (staticDir : String) (devMode : Bool) (csp : String 
   let (cfg, staticDirFd) := (← loadServerConfig devMode, ← Prim.openStaticDir staticDir)
   let prodSecHdrs : List (String × String) := if devMode then [] else [("Strict-Transport-Security", defaultHsts)]
   let mkH (ka : Bool) := formatHttpResponse 200 "application/json" "{\"ok\":true}".toUTF8 false ka false (extraHeaders := prodSecHdrs)
-  return { cfg, staticDirFd, healthKA := mkH true, healthClose := mkH false, prodSecHdrs, htmlCspHdrs := prodSecHdrs ++ [("Content-Security-Policy", sanitizeHeader csp)] }
+  return { cfg, staticDirFd, healthKA := mkH true, healthClose := mkH false, prodSecHdrs, htmlCspHdrs := prodSecHdrs ++ [("Content-Security-Policy", sanitizeHeader csp), ("Cross-Origin-Opener-Policy", defaultCoop)] }
 
 structure FullstackMeta where
   (title serverShortName : String) (requiredSecrets : Array String := #[]) (port : UInt16) (staticDir : String)
@@ -816,7 +816,7 @@ private def apiErrWireParts (devMode : Bool) (req : ParsedReqHead) (pathOnly : S
 @[noinline] private def handleFsAuthRoute (fs : FullstackRt) (hooks : NativeOidcHooks) (rt : Qed.Auth.Oidc.OidcRuntime) (req : ParsedReqHead) (ctx : RequestCtx)
     (pathOnly : String) (isHead : Bool) (body : ByteArray) (corsHdrs : List (String × String)) : IO (Option WireParts) := do
   if ((req.method == "POST" || req.method == "GET") && pathOnly == rt.cfg.logoutPath) || (req.method == "POST" && pathOnly == "/_qed/auth/onetap") then
-    if let .error (code, msg) := checkOriginAndFetchSite req fs.allowedOrigins? false "auth endpoint" (!fs.fm.devMode) fs.allowDevLoopback then return some (formatTextParts code msg isHead req.keepAlive (applyCorsHeaders fs.loop.prodSecHdrs corsHdrs))
+    if let .error (code, msg) := checkOriginAndFetchSite req fs.allowedOrigins? false "auth endpoint" (!fs.fm.devMode) fs.allowDevLoopback then return some (formatTextParts code msg isHead req.keepAlive (mergeVaryHeader (applyCorsHeaders fs.loop.prodSecHdrs corsHdrs) fetchMetadataVary))
   let (hasOnCreate, hasOnSignIn) := fs.fm.authHookFlags
   let claimUser (sub : String) : IO (Except ApiError Bool) := match fs.fm.primaryDb?, fs.caps.db? with
     | some cfg, some db => db.claimAuthUser cfg sub
@@ -837,7 +837,7 @@ private def apiErrWireParts (devMode : Bool) (req : ParsedReqHead) (pathOnly : S
   (·.map (·, ByteArray.empty)) <$> hooks.handleRoute rt req pathOnly ctx.query ctx.cookies ctx.userId ctx.claims isHead onAuthCallback? body corsHdrs
 
 @[noinline] private def handleFsRpcRoute (fs : FullstackRt) (req : ParsedReqHead) (ctx : RequestCtx) (pathOnly : String) (isHead : Bool) (body : ByteArray) (corsHdrs : List (String × String)) : IO WireParts := do
-  let secCors := applyCorsHeaders fs.loop.prodSecHdrs corsHdrs
+  let secCors := mergeVaryHeader (applyCorsHeaders fs.loop.prodSecHdrs corsHdrs) fetchMetadataVary
   let isProtoCt (v : String) := let (lo, hi) := trimWsRange v 0 ((findByte v 0 59).getD v.utf8ByteSize); eqCIRange v lo hi "application/x-protobuf" 0 22
   if let .error (code, msg) := (do checkOriginAndFetchSite req fs.allowedOrigins? false "RPC" (!fs.fm.devMode) fs.allowDevLoopback; if req.dupCt || !req.contentType?.any isProtoCt then throw (415, "RPC requires Content-Type: application/x-protobuf") : Except (Nat × String) Unit) then
     return formatTextParts code msg isHead req.keepAlive secCors
@@ -900,17 +900,20 @@ private def isBlockingRpcPath (methods : Array String) (pathOnly : String) (pfxB
   if !pathOnly.startsWith "/_qed/" then if let some httpDispatchFn := fs.httpDispatchFn? then
     let effMethod := if isHead then "GET" else req.method
     let isNonCookie := fs.fm.nonCookieHttpRoutes?.any (isRouteIn · effMethod pathOnly)
-    if isMutatingHttpMethod effMethod && !isNonCookie then
+    let isCsrfGated := isMutatingHttpMethod effMethod && !isNonCookie
+    let routeSecCors := if isCsrfGated then mergeVaryHeader secCors fetchMetadataVary else secCors
+    if isCsrfGated then
       if let .error (code, msg) := checkOriginAndFetchSite req fs.allowedOrigins? false "HTTP route" (!fs.fm.devMode) fs.allowDevLoopback then
-        return formatTextParts code msg isHead req.keepAlive secCors
+        return formatTextParts code msg isHead req.keepAlive routeSecCors
     let routeCtx := if isNonCookie && ctx.authMethod == .session then ctx.withAuth AuthToken.anonymous else ctx
     let (hRes, cookies) ← httpDispatchFn routeCtx effMethod pathOnly
     match hRes with
-    | .error apiErr => return ← apiErrWireParts fs.fm.devMode req pathOnly apiErr cookies secCors
+    | .error apiErr => return ← apiErrWireParts fs.fm.devMode req pathOnly apiErr cookies routeSecCors
     | .ok (some resp) =>
         let baseHdrs := addMissingHdrs resp.headers (if startsWithCI resp.contentType "text/html" then fs.htmlSecHdrs else fs.loop.prodSecHdrs)
         let isPriv := routeCtx.isAuthenticated || !cookies.isEmpty || !resp.cookies.isEmpty
         let extraHdrs := applyCorsHeaders (if isPriv then mergeVaryHeader baseHdrs "Cookie" else baseHdrs) corsHdrs
+        let extraHdrs := if isCsrfGated then mergeVaryHeader extraHdrs fetchMetadataVary else extraHdrs
         let cc? := if isPriv && !resp.headers.any (fun (k, _) => eqCI k "cache-control") then some "private, no-store" else none
         return ← maybeGzipParts resp.status resp.contentType resp.body isHead req.keepAlive false req.acceptsGzip
           (!startsWithCI resp.contentType "text/event-stream" && isCompressibleMime resp.contentType) (cacheCtrl? := cc?) (extraHeaders := extraHdrs) (cookiesArr := cookies) (cookiesList := resp.cookies)
@@ -928,7 +931,7 @@ private def isBlockingRpcPath (methods : Array String) (pathOnly : String) (pfxB
     if !req.isHttp11 || (req.conn?.map (containsCI · "upgrade") != some true) || req.wsVer? != some "13" then return .doneClose (formatErrorResponse 400 "invalid WebSocket upgrade headers")
     let some acceptB64 := req.wsKey?.bind wsComputeAccept | return .doneClose (formatErrorResponse 400 "invalid Sec-WebSocket-Key")
     match checkOriginAndFetchSite req fs.allowedOrigins? true "WebSocket upgrade" (!fs.fm.devMode) fs.allowDevLoopback with
-    | .error (code, msg) => return .doneClose (formatErrorResponse code msg)
+    | .error (code, msg) => return .doneClose (formatTextResponse code msg false false [("Vary", fetchMetadataVary)])
     | .ok () =>
         if inline != 0 && fs.oidcRt?.isSome && req.auth?.isSome then return .deferHead
         return .wsUpgrade (formatWsUpgradeResponse acceptB64) { ← buildRequestCtxReq fs.loop.cfg fs.fm.devMode req clientIp ByteArray.empty fs.caps.oidc? fs.oidcRt? with connId := "ws-" ++ (← Prim.randomHex 12) }
@@ -971,8 +974,8 @@ private def isBlockingRpcPath (methods : Array String) (pathOnly : String) (pfxB
   let authOrigin? := Qed.Cloud.resolveAuthOrigin fm.authPublicOrigins fm.devMode activeEnv?
   let oidcRt? ← match fm.authSpec?, caps.oidc? with | some spec, some hooks => hooks.initRuntime spec loop.cfg.authSecrets fm.devMode authOrigin? | _, _ => pure none
   let htmlSecHdrs := if oidcRt?.any (·.cfg.googleOneTapEnabled) && fm.csp == defaultCsp then
-      loop.prodSecHdrs ++ [("Content-Security-Policy", "default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; frame-src 'self' https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"),
-       ("Cross-Origin-Opener-Policy", "same-origin-allow-popups")] else loop.htmlCspHdrs
+      loop.prodSecHdrs ++ [("Content-Security-Policy", "default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; frame-src 'self' https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; require-trusted-types-for 'script'"),
+       ("Cross-Origin-Opener-Policy", defaultCoop)] else loop.htmlCspHdrs
   let hostScript ← if fm.devMode then pure "/qed_host.mjs" else
     (fun r => (r.bind fun (_, _, bs) => (String.fromUTF8? bs).bind fun raw => (Json.parse raw).toOption.bind fun j => (j.strAt? "host").filter isSafeUrl).getD "/qed_host.mjs") <$> Prim.readStaticFile loop.staticDirFd "qed_manifest.json" 0
   let (rpcPrefix, hasBlockingMethods) := ("/_qed/rpc/" ++ fm.serverShortName ++ "/", fm.blockingMethods?.map (!·.isEmpty) |>.getD true)

@@ -21,17 +21,17 @@ def tagModeTable : Array (Name × TagMode) := #[
   (``TagMode.rawStyle, .rawStyle), (``TagMode.textarea, .textarea), (``TagMode.svg, .svg)]
 def tagModeConst (m : TagMode) : Name := (tagModeTable.find? (·.2 == m)).map Prod.fst |>.getD ``TagMode.normal
 
-private def snuRaw : String := "data-testid data-qed-link data-invalid value placeholder name alt title style type class id for role aria-label aria-labelledby aria-invalid aria-live aria-busy aria-checked aria-hidden aria-describedby aria-modal aria-selected aria-expanded aria-current aria-haspopup aria-controls rows cols min max step tabindex target rel accept autocomplete"
-private def saRaw : String := "click input change keydown keyup escape submit blur focus dblclick mousedown mouseup mouseover mouseout mouseenter mouseleave pointerover pointerout pointerenter pointerleave disabled required checked readonly selected multiple hidden"
+private def snuRaw : String := "data-testid data-qed-link data-invalid value placeholder name alt title style type class id for role aria-label aria-labelledby aria-invalid aria-live aria-busy aria-checked aria-hidden aria-describedby aria-modal aria-selected aria-expanded aria-current aria-haspopup aria-controls rows cols min max step tabindex target rel accept autocomplete popover closedby inputmode enterkeyhint autocorrect autocapitalize spellcheck data-qed-modal data-qed-popover-open data-qed-toasts"
+private def saRaw : String := "click input change keydown keyup escape submit blur focus dblclick mousedown mouseup mouseover mouseout mouseenter mouseleave pointerover pointerout pointerenter pointerleave disabled required checked readonly selected multiple hidden close cancel toggle open switch novalidate"
 private def blockRaw : String := "div section article aside header footer main nav blockquote pre fieldset figure figcaption hr"
 private def headingRaw : String := "p h1 h2 h3 h4 h5 h6"
 private def modeBlockRaw : String := "ul ol table"
-private def inlineRaw : String := "span strong em code small b i u s mark time kbd img br legend"
+private def inlineRaw : String := "span strong em code small b i u s mark time kbd img br legend dialog progress"
 private def interRaw : String := "button a summary"
 private def inputRaw : String := "input label"
 private def modeInterRaw : String := "textarea select"
 private def modeStepRaw : String := "li thead tbody tr td th option"
-private def nvRaw : String := "div span p a button form label ul ol li h1 h2 h3 h4 h5 h6 section article aside header footer main nav blockquote pre code strong em small b i u s mark time kbd table thead tbody tr td th select option textarea fieldset legend figure figcaption summary"
+private def nvRaw : String := "div span p a button form label ul ol li h1 h2 h3 h4 h5 h6 section article aside header footer main nav blockquote pre code strong em small b i u s mark time kbd table thead tbody tr td th select option textarea fieldset legend figure figcaption summary dialog details progress"
 
 private def mkNameMap (pfx raw : String) : Std.HashMap String Name :=
   (raw.splitOn " ").foldl (fun m s => m.insert s (validThmName pfx s)) {}
@@ -54,6 +54,7 @@ def proveStepHtmlCtx (ctxV : HtmlCtx) (tagS : String) (childCtxE : Expr) : Expr 
   | .normal =>
       if let some lm := if !ctxV.inP then stepBlockMap[tagS]? else none then mkApp2 (mkConst lm) bI bF
       else if !ctxV.inP && !ctxV.interactive && !ctxV.inForm && tagS == "form" then mkConst ``step_form
+      else if !ctxV.inP && !ctxV.interactive && tagS == "details" then mkApp (mkConst ``step_details) bF
       else if let some lm := if !ctxV.interactive then stepNonInterMap[tagS]? else none then mkApp2 (mkConst lm) bP bF
       else if let some lm := stepInlineMap[tagS]? then mkApp3 (mkConst lm) bP bI bF
       else rflStep
@@ -68,7 +69,7 @@ def qedAttrWrapperMap : Std.HashMap Name (Name × String × Name) :=
           (``Qed.onDoubleClick, "dblclick"), (``Qed.onMouseDown, "mousedown"), (``Qed.onMouseUp, "mouseup"),
           (``Qed.onMouseOver, "mouseover"), (``Qed.onMouseOut, "mouseout"), (``Qed.onMouseEnter, "mouseenter"), (``Qed.onMouseLeave, "mouseleave"),
           (``Qed.onPointerOver, "pointerover"), (``Qed.onPointerOut, "pointerout"), (``Qed.onPointerEnter, "pointerenter"), (``Qed.onPointerLeave, "pointerleave"),
-          (``Qed.onEscape, "escape")]
+          (``Qed.onEscape, "escape"), (``Qed.onClose, "close"), (``Qed.onCancel, "cancel"), (``Qed.onToggle, "toggle")]
      |> add ``onValue_safe safeAttrMap #[(``Qed.onInput, "input"), (``Qed.onChange, "input"), (``Qed.onKeyDown, "keydown"), (``Qed.onKeyUp, "keyup")]
      |> add ``flag_safe safeAttrMap #[(``Qed.disabled, "disabled"), (``Qed.required, "required"), (``Qed.checked, "checked"), (``Qed.readOnly, "readonly")]
 
@@ -173,7 +174,7 @@ def qedHtmlHelperNames : Array Name := #[
   ``Qed.on, ``Qed.onValue, ``Qed.onClick, ``Qed.onInput, ``Qed.onChange, ``Qed.onCheck, ``Qed.onKeyDown, ``Qed.onKeyUp,
   ``Qed.onSubmit, ``Qed.onBlur, ``Qed.onFocus, ``Qed.onDoubleClick, ``Qed.onMouseDown, ``Qed.onMouseUp,
   ``Qed.onMouseOver, ``Qed.onMouseOut, ``Qed.onMouseEnter, ``Qed.onMouseLeave,
-  ``Qed.onPointerOver, ``Qed.onPointerOut, ``Qed.onPointerEnter, ``Qed.onPointerLeave, ``Qed.onEscape,
+  ``Qed.onPointerOver, ``Qed.onPointerOut, ``Qed.onPointerEnter, ``Qed.onPointerLeave, ``Qed.onEscape, ``Qed.onClose, ``Qed.onCancel, ``Qed.onToggle,
   ``Qed.key, ``Qed.value, ``Qed.placeholder, ``Qed.name, ``Qed.href, ``Qed.src, ``Qed.action, ``Qed.alt, ``Qed.title,
   ``Qed.style, ``Qed.toStyleAttr, ``Qed.toStyleAttrs, ``Qed.inlineStyle, ``Qed.styleVars, ``Qed.type', ``Qed.disabled, ``Qed.required, ``Qed.checked, ``Qed.readOnly]
 def qedForEachHelperNames : Array Name := #[`Qed.ForEachItems.toList_array, `Qed.ForEachItems.toList_list, `Qed.ForEachItems.toArray, `Qed.mapList_eq]
@@ -539,10 +540,10 @@ mutual
           return some (mkAppNode `Qed.Resource.validIn_view_intro (#[a[0]!, msgTy, ctxE, r, a[3]!, a[4]!, a[5]!, a[6]!] ++ (← proveResBranches a[0]! a[3]! a[4]! a[5]! a[6]! recH)))
         else pure none
     | some fn, sz =>
-        if fn.toString.endsWith ".formView" && sz >= 4 && ctxV.mode == .normal && !ctxV.inP && !ctxV.interactive then
+        if fn.toString.endsWith ".formView" && sz >= 4 && ctxV.mode == .normal && !ctxV.inP && !ctxV.interactive && !ctxV.inForm then
           let lem := fn.getPrefix ++ `formView_validIn
           if env.contains lem then
-            let k := sz - 3; let pf := mkAppNode lem (a.extract 0 k ++ #[toExpr ctxV.inForm] ++ a.extract k sz)
+            let pf := mkAppNode lem a
             if ← Meta.isTypeCorrect pf then return some pf
         if let .str pfx "view" := fn then
           if sz == 1 || sz == 2 then
@@ -628,8 +629,8 @@ mutual
         | .html =>
             if let some pf ← proveWrapper? htmlListWrappers fn? a ctxE msgTy (proveNodeList fuel env .html ctxV ctxE) then return pf
             if cs.isAppOfArity ``View.renderEach 4 then return ← proveNodeList fuel env (.view a[0]! a[3]!) ctxV ctxE a[1]! a[2]!
-            if fn? == some `Qed.Codec.formFieldRow && a.size == 7 && env.contains `Qed.Codec.formFieldRow_validListIn && ctxV.mode == .normal && !ctxV.inP && !ctxV.interactive then
-              return mkAppNode `Qed.Codec.formFieldRow_validListIn #[msgTy, toExpr ctxV.inForm, a[1]!, a[2]!, a[3]!, a[4]!, a[5]!, a[6]!, ← proveNode fuel env .html ctxV ctxE msgTy a[6]!]
+            if fn? == some `Qed.Codec.formFieldRow && a.size == 10 && env.contains `Qed.Codec.formFieldRow_validListIn && ctxV.mode == .normal && !ctxV.inP && !ctxV.interactive then
+              return mkAppNode `Qed.Codec.formFieldRow_validListIn (#[msgTy, toExpr ctxV.inForm] ++ a.extract 1 10 ++ #[← proveNode fuel env .html ctxV ctxE msgTy a[9]!])
             if fn? == some `Qed.Resource.viewList && a.size == 7 && env.contains `Qed.Resource.validListIn_viewList_intro then
               let recH := proveNode fuel env .html ctxV ctxE msgTy; let recL := proveNodeList fuel env .html ctxV ctxE msgTy
               return mkAppNode `Qed.Resource.validListIn_viewList_intro

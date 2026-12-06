@@ -133,7 +133,7 @@ def HttpResp.bodyStr (r : HttpResp) : String := utf8Str r.body
 def HttpResp.cookies (r : HttpResp) : List String := r.headers.foldl (init := []) fun acc (k, v) => if k.toLower == "set-cookie" then acc ++ [v] else acc
 def HttpResp.cookie? (r : HttpResp) (name : String) : Option String := r.cookies.findSome? fun sc => let p := ((sc.splitOn ";").headD "").trimAscii.toString; if p.startsWith (name ++ "=") then some p else none
 def HttpResp.checkCookieFlag (r : HttpResp) (c : TestChecker) (label : String) (substrs : List String) : IO Unit := c.check label (r.cookies.any fun s => hasAll s substrs) ((r.header? "set-cookie").getD "")
-def HttpResp.checkDefaultCsp (r : HttpResp) (c : TestChecker) (label : String) : IO Unit := let csp := (r.header? "content-security-policy").getD ""; c.check label (hasAll csp ["default-src 'self'", "script-src 'self'", "object-src 'none'"]) csp
+def HttpResp.checkDefaultCsp (r : HttpResp) (c : TestChecker) (label : String) : IO Unit := let csp := (r.header? "content-security-policy").getD ""; c.check label (hasAll csp ["default-src 'self'", "script-src 'self'", "object-src 'none'", "base-uri 'none'", "form-action 'self'", "require-trusted-types-for 'script'"]) csp
 def HttpResp.check (r : HttpResp) (c : TestChecker) (label : String) (status? : Option Nat := none) (headers : List (String × Option String) := [])
     (bodyEq? : Option String := none) (contains : List String := []) (notContains : List String := []) : IO Unit := do
   if let some st := status? then c.checkEq s!"{label} status {st}" r.status st

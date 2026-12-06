@@ -366,10 +366,10 @@ private def filterSessionClaims (claimNames : List String) (c : JwtClaims) : Lis
     formatHttpResponse st "application/json" body.toUTF8 isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := applyCorsHeaders (hstsHdrs ++ hdrs) corsHdrs)
   let redirectResp (loc : String) (hdrs : List (String × String)) :=
     formatHttpResponse 302 "text/plain; charset=utf-8" ByteArray.empty isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := ("Location", loc) :: (hstsHdrs ++ hdrs))
-  let runRoute (m : ExceptT (Nat × String) IO ByteArray) : IO (Option ByteArray) := do
+  let runRoute (m : ExceptT (Nat × String) IO ByteArray) (errExtra : List (String × String) := []) : IO (Option ByteArray) := do
     match ← m.run with
     | .ok resp => return some resp
-    | .error (st, msg) => return some (formatHttpResponse st "text/plain; charset=utf-8" msg.toUTF8 isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := applyCorsHeaders hstsHdrs corsHdrs))
+    | .error (st, msg) => return some (formatHttpResponse st "text/plain; charset=utf-8" msg.toUTF8 isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := applyCorsHeaders (hstsHdrs ++ errExtra) corsHdrs))
   let requireSignKey : ExceptT (Nat × String) IO String := cfg.sessionSecrets.head?.elim (throw (500, "auth error: QED_AUTH_SECRET is not configured")) pure
   let liftErr {α : Type} (st : Nat) (x : IO (Except String α)) (fmt : String → String := id) : ExceptT (Nat × String) IO α := ExceptT.mk ((·.mapError fun e => (st, fmt e)) <$> x)
   let reqOpt {α : Type} (st : Nat) (msg : String) (o : Option α) : ExceptT (Nat × String) IO α := o.elim (throw (st, msg)) pure
@@ -419,18 +419,19 @@ private def filterSessionClaims (claimNames : List String) (c : JwtClaims) : Lis
       let (signKey, nonce) := (← requireSignKey, ← Prim.randomHex 24)
       return jsonResp 200 (Json.render (Json.obj [("enabled", .bool true), ("clientId", .str cfg.clientId), ("nonce", .str nonce)])) (← signEnvCookie signKey "ot1" otCkName nonce.toUTF8)
   else if req.method == "POST" && pathOnly == "/_qed/auth/onetap" then
-    if !cfg.googleOneTapEnabled then return some (jsonResp 404 "{\"error\":\"Google One Tap not enabled\"}")
-    runRoute do
+    let varyHdr := [("Vary", fetchMetadataVary)]
+    if !cfg.googleOneTapEnabled then return some (jsonResp 404 "{\"error\":\"Google One Tap not enabled\"}" varyHdr)
+    runRoute (errExtra := varyHdr) do
       let signKey ← requireSignKey
       let nonceB64 ← readEnvCookie "ot1" otCkName "missing One Tap nonce cookie" "invalid or expired One Tap nonce cookie"
       let expectedNonce ← reqOpt 400 "corrupt One Tap nonce cookie" ((base64UrlDecode nonceB64).toOption.bind String.fromUTF8?)
       let bodyJson ← reqOpt 400 "invalid JSON body" ((String.fromUTF8? reqBody).bind fun s => (Json.parse s).toOption)
       let credential ← reqOpt 400 "missing `credential`" (bodyJson.strAt? "credential")
-      return jsonResp 200 "{\"ok\":true}" (← verifyAndIssue signKey otCkName credential expectedNonce "Google One Tap verification failed")
+      return jsonResp 200 "{\"ok\":true}" (varyHdr ++ (← verifyAndIssue signKey otCkName credential expectedNonce "Google One Tap verification failed"))
   else if (req.method == "POST" || req.method == "GET") && pathOnly == cfg.logoutPath then
     let clearList := [SetCookie.clear sessCkName "/" (!cfg.devMode), SetCookie.clear txCkName "/" (!cfg.devMode), SetCookie.clear otCkName "/" (!cfg.devMode)] ++
       if cfg.devMode then [] else [SetCookie.clear "qed_session" "/" true]
-    let hdrs := setCookieHeaders clearList
+    let hdrs := [("Clear-Site-Data", "\"cookies\", \"storage\", \"cache\""), ("Vary", fetchMetadataVary)] ++ setCookieHeaders clearList
     return some <| match (parseQueryParams queryStr).lookup "returnTo" with | some rawRt => redirectResp (sanitizeReturnTo (some rawRt)) hdrs | none => jsonResp 200 "{\"ok\":true}" hdrs
   else if (req.method == "GET" || isHead) && pathOnly == cfg.mePath then
     let meHdrs := [("Vary", "Cookie, Authorization")]

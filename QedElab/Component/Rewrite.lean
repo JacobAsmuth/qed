@@ -404,7 +404,7 @@ def noEmitsErr (ref : Syntax) : CommandElabM Unit :=
 private def unitEvents : List String := [
   "onClick", "onSubmit", "onBlur", "onFocus", "onDoubleClick",
   "onMouseDown", "onMouseUp", "onMouseOver", "onMouseOut", "onMouseEnter", "onMouseLeave",
-  "onPointerOver", "onPointerOut", "onPointerEnter", "onPointerLeave", "onEscape"
+  "onPointerOver", "onPointerOut", "onPointerEnter", "onPointerLeave", "onEscape", "onClose", "onCancel", "onToggle"
 ]
 private def strEvents  : List String := ["onInput", "onChange", "onKeyDown", "onKeyUp"]
 

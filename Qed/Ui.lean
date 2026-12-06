@@ -85,10 +85,7 @@ style Theme:
 
   -- Zero-specificity base resets (`:where(...)` keeps user styles cleanly overridable)
   reset :root:
-    color-scheme: light
-  reset @media (prefers-color-scheme: dark):
-    :where(:root:not([data-theme="light"])):
-      color-scheme: dark
+    color-scheme: light dark
   reset [data-theme="dark"]:
     color-scheme: dark
   reset [data-theme="light"]:
@@ -101,15 +98,20 @@ style Theme:
     color: text
     font-family: fontSans
     line-height: lineHeight
+    overflow-wrap: break-word
   reset h1, h2:
     font-family: fontDisplay
     line-height: headingLineHeight
     letter-spacing: -0.015em
     margin-top: 0
+    text-wrap: balance
   reset h3, h4, h5, h6:
     font-family: fontSans
     line-height: 1.3
     margin-top: 0
+    text-wrap: balance
+  reset p:
+    text-wrap: pretty
   reset code, pre:
     font-family: fontMono
     font-variant-numeric: tabular-nums
@@ -136,12 +138,13 @@ style Theme:
       min-height: 2.75rem
       font-size: 1rem
 
-  -- Reduced motion (WCAG 2.2 SC 2.3.3)
-  reset @media (prefers-reduced-motion: reduce):
-    :where(*), :where(*)::before, :where(*)::after:
-      animation-duration: 0.01ms
-      animation-iteration-count: 1
-      transition-duration: 0.01ms
+  -- Windows High Contrast / Forced Colors support
+  reset @media (forced-colors: active):
+    :where([aria-selected="true"], [aria-current="page"], [aria-current="date"]):
+      outline: 2px solid Highlight
+      outline-offset: -2px
+    :where(:is(a, button, input, select, textarea, summary):focus-visible):
+      outline: 2px solid Highlight
 
   -- Default `<Schema.Form>` styling
   reset .qed-form:
@@ -175,6 +178,8 @@ style Theme:
     color: muted
   reset .qed-form textarea:
     min-height: 5.5rem
+    max-height: 20rem
+    field-sizing: content
     resize: vertical
   reset .qed-form input:not([type="checkbox"]):not([type="radio"])[aria-invalid="true"], .qed-form select[aria-invalid="true"], .qed-form textarea[aria-invalid="true"]:
     border-color: danger
@@ -208,8 +213,6 @@ style Theme:
     gap: spaceSm
     min-height: 2rem
     cursor: pointer
-  reset .qed-field:has(input[type="checkbox"]) input[type="checkbox"]:
-    order: -1
   reset .qed-field:has(input[type="checkbox"]) .qed-error:
     order: 1
     flex-basis: 100%
@@ -232,6 +235,8 @@ style Theme:
     font-weight: 600
     cursor: pointer
     transition: background-color fast ease
+    @media (forced-colors: active):
+      border-color: ButtonText
   reset .qed-submit:hover:not(:disabled):
     background-color: primaryHover
   reset .qed-submit:disabled:
@@ -316,12 +321,29 @@ style spinBase:
       transform: rotate(0deg)
     to:
       transform: rotate(360deg)
+  appearance: none
   display: inline-block
+  background-color: transparent
+  vertical-align: middle
   border-radius: Theme.radiusPill
   border: 2px solid currentColor
   border-right-color: transparent
   animation: qedSpin 650ms linear infinite
   flex-shrink: 0
+  &::-webkit-progress-bar:
+    background-color: transparent
+    display: none
+  &::-webkit-progress-value:
+    background-color: transparent
+    display: none
+  &::-moz-progress-bar:
+    background-color: transparent
+    display: none
+  @media (prefers-reduced-motion: reduce):
+    animation-duration: 6s
+  @media (forced-colors: active):
+    border-color: CanvasText
+    border-right-color: transparent
 
 style spinSm:
   width: 0.875rem
@@ -336,16 +358,13 @@ style spinLg:
   height: 1.5rem
   border-width: 2.5px
 
-def spinSizeStyle : Size → Style
-  | .sm => spinSm
-  | .md => spinMd
-  | .lg => spinLg
+def spinSizeStyle : Size → Style | .sm => spinSm | .md => spinMd | .lg => spinLg
 
 component Spinner:
   prop size  : Size   = .md
   prop label : String = "Loading..."
   view:
-    <span role="status" aria-label={label} style={[spinBase, spinSizeStyle(size)]}/>
+    <progress aria-label={label} style={[spinBase, spinSizeStyle(size)]}></progress>
   invariant accessible: a11yValid holdsIn view
 
 /-! ## Buttons & Typed Link Buttons (`Ui.Button`, `Ui.LinkButton`) -/
@@ -368,6 +387,8 @@ style btnBase:
     color: Theme.muted
     border-color: Theme.border
     cursor: not-allowed
+  @media (forced-colors: active):
+    border-color: ButtonText
 
 style btnSm:
   min-height: 2rem
@@ -424,16 +445,8 @@ style btnDanger extends btnBase:
     background-color: Theme.dangerHover
   invariant contrast >= 4.5
 
-def btnVariantStyle : ButtonVariant → Style
-  | .primary   => btnPrimary
-  | .secondary => btnSecondary
-  | .ghost     => btnGhost
-  | .danger    => btnDanger
-
-def btnSizeStyle : Size → Style
-  | .sm => btnSm
-  | .md => btnMd
-  | .lg => btnLg
+def btnVariantStyle : ButtonVariant → Style | .primary => btnPrimary | .secondary => btnSecondary | .ghost => btnGhost | .danger => btnDanger
+def btnSizeStyle : Size → Style | .sm => btnSm | .md => btnMd | .lg => btnLg
 
 component Button:
   prop variant   : ButtonVariant = .primary
@@ -485,6 +498,8 @@ style badgeBase:
   padding: 0.1rem 0.55rem
   border: 1px solid transparent
   white-space: nowrap
+  @media (forced-colors: active):
+    border-color: ButtonText
 
 style badgeNeutral extends badgeBase:
   background-color: Theme.subtle
@@ -516,12 +531,7 @@ style badgeDanger extends badgeBase:
   border-color: Theme.danger
   invariant contrast >= 4.5
 
-def badgeToneStyle : Tone → Style
-  | .neutral => badgeNeutral
-  | .info    => badgeInfo
-  | .success => badgeSuccess
-  | .warning => badgeWarning
-  | .danger  => badgeDanger
+def badgeToneStyle : Tone → Style | .neutral => badgeNeutral | .info => badgeInfo | .success => badgeSuccess | .warning => badgeWarning | .danger => badgeDanger
 
 component Badge:
   prop tone  : Tone   = .neutral
@@ -606,12 +616,7 @@ style alertTextStyle:
   invariant onDanger:  contrast >= 7.0 on Theme.dangerBg
   invariant onSubtle:  contrast >= 7.0 on Theme.subtle
 
-def alertToneStyle : Tone → Style
-  | .neutral => alertNeutral
-  | .info    => alertInfo
-  | .success => alertSuccess
-  | .warning => alertWarning
-  | .danger  => alertDanger
+def alertToneStyle : Tone → Style | .neutral => alertNeutral | .info => alertInfo | .success => alertSuccess | .warning => alertWarning | .danger => alertDanger
 
 component Alert:
   prop tone  : Tone   = .info
@@ -667,8 +672,7 @@ style cardBodyStyle:
 style cardBodyFlushStyle:
   padding: 0
 
-def cardBodyPadStyle (padded : Bool) : Style :=
-  if padded then cardBodyStyle else cardBodyFlushStyle
+def cardBodyPadStyle (padded : Bool) : Style := if padded then cardBodyStyle else cardBodyFlushStyle
 
 style cardFooterStyle:
   padding: 0.55rem 0.85rem
@@ -759,11 +763,8 @@ style fieldInlineColStyle:
   flex-direction: column
   gap: Theme.spaceXs
 
-def fieldWrapColStyle (inline : Bool) : Style :=
-  if inline then fieldInlineColStyle else fieldWrapStyle
-
-def fieldLabelWrapStyle (inline : Bool) : Style :=
-  if inline then fieldInlineWrapStyle else fieldWrapStyle
+def fieldWrapColStyle (inline : Bool) : Style := if inline then fieldInlineColStyle else fieldWrapStyle
+def fieldLabelWrapStyle (inline : Bool) : Style := if inline then fieldInlineWrapStyle else fieldWrapStyle
 
 style fieldLabelStyle:
   font-size: 0.8125rem
@@ -800,8 +801,7 @@ style controlInvalidStyle extends controlBaseStyle:
   padding: calc(0.4rem - 1px) calc(0.65rem - 1px)
   invariant contrast >= 4.5
 
-def controlStyle (err : String) : Style :=
-  if err == "" then controlBaseStyle else controlInvalidStyle
+def controlStyle (err : String) : Style := if err == "" then controlBaseStyle else controlInvalidStyle
 
 style controlFullStyle:
   width: 100%
@@ -810,8 +810,7 @@ style controlInlineStyle:
   width: auto
   min-width: 0
 
-def controlWidthStyle (inline : Bool) : Style :=
-  if inline then controlInlineStyle else controlFullStyle
+def controlWidthStyle (inline : Bool) : Style := if inline then controlInlineStyle else controlFullStyle
 
 style controlSmStyle:
   min-height: 2rem
@@ -829,13 +828,12 @@ style controlLgStyle:
   padding: 0.55rem 0.85rem
   font-size: 0.9375rem
 
-def controlSizeStyle : Size → Style
-  | .sm => controlSmStyle
-  | .md => controlMdStyle
-  | .lg => controlLgStyle
+def controlSizeStyle : Size → Style | .sm => controlSmStyle | .md => controlMdStyle | .lg => controlLgStyle
 
 style textareaExtraStyle:
   min-height: 5.5rem
+  max-height: 20rem
+  field-sizing: content
   resize: vertical
 
 style fieldErrorStyle:
@@ -857,46 +855,52 @@ def fieldFeedback {msg : Type} (error hint : String) : Html msg :=
     if hint == "" then .text "" else el "span" [fieldHintStyle] [.text hint]
   else el "span" [role "alert", fieldErrorStyle] [.text ("! " ++ error)]
 
-def wrapField {msg : Type} (label ariaLabel error hint : String) (inline : Bool := false)
-    (mkCtrl : String → Html msg) : Html msg :=
-  if error == "" then
-    if hint == "" then
-      if label == "" then mkCtrl ariaLabel
-      else el "label" [fieldLabelWrapStyle inline] [el "span" [fieldLabelStyle] [.text label], mkCtrl ""]
-    else
-      let hintEl := el "span" [fieldHintStyle] [.text hint]
-      if label == "" then el "div" [fieldWrapColStyle inline] [mkCtrl ariaLabel, hintEl]
-      else el "label" [fieldWrapStyle] [el "span" [fieldLabelStyle] [.text label], mkCtrl "", hintEl]
-  else
-    let errEl := el "span" [role "alert", fieldErrorStyle] [.text ("! " ++ error)]
-    if label == "" then el "div" [fieldWrapColStyle inline] [mkCtrl ariaLabel, errEl]
-    else el "label" [fieldWrapStyle] [el "span" [fieldLabelStyle] [.text label], mkCtrl "", errEl]
+def wrapField {msg : Type} (label ariaLabel error hint id : String) (inline : Bool := false)
+    (mkCtrl : String → String → Html msg) : Html msg :=
+  let hasId := id != ""
+  let descBy := if hasId && (error != "" || hint != "") then id ++ "-fb" else ""
+  let ctrl := if label == "" then mkCtrl ariaLabel descBy
+    else el "label" [Attr.opt "for" id, fieldLabelWrapStyle inline] [el "span" [fieldLabelStyle] [.text label], mkCtrl "" descBy]
+  let fbId := Attr.opt "id" (if hasId then id ++ "-fb" else "")
+  if error != "" then el "div" [fieldWrapColStyle inline] [ctrl, el "span" [fbId, role "alert", fieldErrorStyle] [.text ("! " ++ error)]]
+  else if hint != "" then el "div" [fieldWrapColStyle inline] [ctrl, el "span" [fbId, fieldHintStyle] [.text hint]]
+  else ctrl
 
 component Input:
-  prop label        : String = ""
-  prop ariaLabel    : String = ""
-  prop inputType    : String = "text"
-  prop placeholder  : String = ""
-  prop id           : String = ""
-  prop name         : String = ""
-  prop autocomplete : String = ""
-  prop size         : Size   = .md
-  prop inline       : Bool   = false
-  prop error        : String = ""
-  prop hint         : String = ""
-  prop disabled     : Bool   = false
-  prop required     : Bool   = false
-  prop value        : String
+  prop label          : String = ""
+  prop ariaLabel      : String = ""
+  prop inputType      : String = "text"
+  prop placeholder    : String = ""
+  prop id             : String = ""
+  prop name           : String = ""
+  prop autocomplete   : String = ""
+  prop inputmode      : String = ""
+  prop enterkeyhint   : String = ""
+  prop autocorrect    : String = ""
+  prop autocapitalize : String = ""
+  prop spellcheck     : String = ""
+  prop size           : Size   = .md
+  prop inline         : Bool   = false
+  prop error          : String = ""
+  prop hint           : String = ""
+  prop disabled       : Bool   = false
+  prop required       : Bool   = false
+  prop value          : String
   event onInput(value : String)
   view:
-    wrapField(label, ariaLabel, error, hint, inline, (lbl) =>
-      <input type={inputType} placeholder={placeholder}
-        disabled={disabled} required={required}
-        id={id if id != ""} name={name if name != ""} autocomplete={autocomplete if autocomplete != ""}
-        aria-label={lbl if lbl != ""}
-        aria-invalid={"false" if error == "" else "true"}
-        style={[controlStyle(error), controlSizeStyle(size), controlWidthStyle(inline)]}
-        value={value} onInput={onInput}/>)
+    wrapField(label, ariaLabel, error, hint, id, inline, (lbl, descBy) =>
+      el("input", [
+        Attr.attr("type", inputType), Attr.attr("placeholder", placeholder),
+        Attr.flag("disabled", disabled), Attr.flag("required", required),
+        Attr.opt("id", id), Attr.opt("name", name), Attr.opt("autocomplete", autocomplete),
+        Attr.opt("inputmode", inputmode), Attr.opt("enterkeyhint", enterkeyhint),
+        Attr.opt("autocorrect", autocorrect), Attr.opt("autocapitalize", autocapitalize),
+        Attr.opt("spellcheck", spellcheck),
+        Attr.opt("aria-label", lbl), Attr.opt("aria-describedby", descBy),
+        Attr.attr("aria-invalid", "false" if error == "" else "true"),
+        Attr.cls(controlStyle(error).className), Attr.cls(controlSizeStyle(size).className), Attr.cls(controlWidthStyle(inline).className),
+        Attr.attr("value", value), Qed.onInput(onInput)
+      ], []))
   invariant accessible: a11yValid holdsIn view
 
 component Textarea:
@@ -914,14 +918,16 @@ component Textarea:
   prop value        : String
   event onInput(value : String)
   view:
-    wrapField(label, ariaLabel, error, hint, false, (lbl) =>
-      <textarea rows={toString(rows)} placeholder={placeholder}
-        disabled={disabled} required={required}
-        id={id if id != ""} name={name if name != ""} autocomplete={autocomplete if autocomplete != ""}
-        aria-label={lbl if lbl != ""}
-        aria-invalid={"false" if error == "" else "true"}
-        style={[controlStyle(error), textareaExtraStyle]}
-        value={value} onInput={onInput}></textarea>)
+    wrapField(label, ariaLabel, error, hint, id, false, (lbl, descBy) =>
+      el("textarea", [
+        Attr.attr("rows", toString(rows)), Attr.attr("placeholder", placeholder),
+        Attr.flag("disabled", disabled), Attr.flag("required", required),
+        Attr.opt("id", id), Attr.opt("name", name), Attr.opt("autocomplete", autocomplete),
+        Attr.opt("aria-label", lbl), Attr.opt("aria-describedby", descBy),
+        Attr.attr("aria-invalid", "false" if error == "" else "true"),
+        Attr.cls(controlStyle(error).className), Attr.cls(textareaExtraStyle.className),
+        Attr.attr("value", value), Qed.onInput(onInput)
+      ], []))
   invariant accessible: a11yValid holdsIn view
 
 style checkRowStyle:
@@ -961,15 +967,16 @@ component Checkbox:
   prop checked  : Bool
   event onChange(checked : Bool)
   view:
-    <label style={checkRowStyle} title={title if title != ""}>
-      <input type="checkbox" disabled={disabled}
-        id={id if id != ""} name={name if name != ""}
-        style={checkBoxStyle} checked={checked} onCheck={onChange}/>
-      <span style={checkTextStyle}>
+    <div style={checkTextStyle}>
+      <label for={id if id != ""} style={checkRowStyle} title={title if title != ""}>
+        <input type="checkbox" disabled={disabled}
+          id={id if id != ""} name={name if name != ""}
+          aria-describedby={id ++ "-hint" if id != "" and hint != ""}
+          style={checkBoxStyle} checked={checked} onCheck={onChange}/>
         <span>{label}</span>
-        {if hint != "": <span style={fieldHintStyle}>{hint}</span>}
-      </span>
-    </label>
+      </label>
+      {if hint != "": <span id={id ++ "-hint" if id != ""} style={fieldHintStyle}>{hint}</span>}
+    </div>
   invariant accessible: a11yValid holdsIn view
 
 style switchRowStyle:
@@ -978,6 +985,7 @@ style switchRowStyle:
   justify-content: space-between
   gap: Theme.spaceMd
   min-height: Theme.ctrlHeight
+  cursor: pointer
   @media (pointer: coarse):
     min-height: 2.75rem
 
@@ -989,6 +997,8 @@ style switchLabelStyle:
   invariant onSurface: contrast >= 7.0 on Theme.surface
 
 style switchTrackOff:
+  appearance: none
+  margin: 0
   position: relative
   display: inline-flex
   align-items: center
@@ -1002,6 +1012,18 @@ style switchTrackOff:
   cursor: pointer
   flex-shrink: 0
   transition: background-color Theme.fast ease, border-color Theme.fast ease
+  &::before:
+    content: ""
+    display: block
+    width: 1rem
+    height: 1rem
+    border-radius: Theme.radiusPill
+    background-color: currentColor
+    transform: translateX(0.15rem)
+    @media (prefers-reduced-motion: no-preference):
+      transition: transform Theme.fast ease
+    @media (forced-colors: active):
+      border: 0.5rem solid CanvasText
   &:disabled:
     border-color: Theme.border
     cursor: not-allowed
@@ -1011,6 +1033,8 @@ style switchTrackOn extends switchTrackOff:
   background-color: Theme.primary
   border-color: Theme.primary
   color: Theme.primaryFg
+  &::before:
+    transform: translateX(1.35rem)
   &:hover:not(:disabled):
     background-color: Theme.primaryHover
     border-color: Theme.primaryHover
@@ -1020,23 +1044,7 @@ style switchTrackOn extends switchTrackOff:
     color: Theme.muted
   invariant contrast >= 4.5
 
-style switchThumbOff:
-  display: block
-  width: 1rem
-  height: 1rem
-  border-radius: Theme.radiusPill
-  background-color: currentColor
-  transform: translateX(0.15rem)
-  transition: transform Theme.fast ease
-
-style switchThumbOn extends switchThumbOff:
-  transform: translateX(1.35rem)
-
-def switchTrackStyle (checked : Bool) : Style :=
-  if checked then switchTrackOn else switchTrackOff
-
-def switchThumbStyle (checked : Bool) : Style :=
-  if checked then switchThumbOn else switchThumbOff
+def switchTrackStyle (checked : Bool) : Style := if checked then switchTrackOn else switchTrackOff
 
 component Switch:
   prop label    : String
@@ -1046,19 +1054,15 @@ component Switch:
   prop checked  : Bool
   event onChange(checked : Bool)
   view:
-    <div style={switchRowStyle} title={title if title != ""}>
-      <div style={checkTextStyle}>
+    <label style={switchRowStyle} title={title if title != ""}>
+      <span style={checkTextStyle}>
         <span style={switchLabelStyle}>{label}</span>
         {if hint != "": <span style={fieldHintStyle}>{hint}</span>}
-      </div>
-      <button type="button" role="switch" aria-label={label}
-        aria-checked={"true" if checked else "false"}
-        disabled={disabled}
-        style={switchTrackStyle(checked)}
-        onClick={onChange(not checked)}>
-        <span aria-hidden="true" style={switchThumbStyle(checked)}/>
-      </button>
-    </div>
+      </span>
+      <input type="checkbox" switch role="switch"
+        disabled={disabled} checked={checked}
+        style={switchTrackStyle(checked)} onCheck={onChange}/>
+    </label>
   invariant validAria: validAriaRoles holdsIn view
 
 /-! ## Phase 2: Interactive & Overlay Primitives -/
@@ -1087,6 +1091,7 @@ deriving Repr, BEq, DecidableEq
 structure TzOption where
   label     : String
   offsetMin : Int
+  iana      : String := ""
 deriving Repr, BEq, DecidableEq
 
 structure CalendarMonth where
@@ -1099,11 +1104,8 @@ structure CalendarCell where
   inMonth : Bool
 deriving Repr, BEq, DecidableEq
 
-def Toast.scheduleDismiss {msg : Type} (id : Nat) (onDismiss : Nat → msg) (ms : Nat := 4500) : Cmd msg :=
-  Cmd.after (Duration.ofMs ms) (onDismiss id)
-
-def pad2Str (n : Nat) : String :=
-  if n < 10 then "0" ++ toString n else toString n
+def Toast.scheduleDismiss {msg : Type} (id : Nat) (onDismiss : Nat → msg) (ms : Nat := 4500) : Cmd msg := Cmd.afterKeyed s!"toast:{id}" (Duration.ofMs ms) (onDismiss id)
+def pad2Str (n : Nat) : String := if n < 10 then "0" ++ toString n else toString n
 
 def natRangeGo (cur : Nat) : Nat → List Nat
   | 0 => []
@@ -1352,34 +1354,19 @@ def formatTzOffset (offsetMin : Int) : String :=
     s!"UTC{sign}{pad2Str (absMin / 60)}:{pad2Str (absMin % 60)}"
 
 def commonTimezones : Array TzOption := #[
-  { label := "UTC-08:00 (Pacific)", offsetMin := -480 },
-  { label := "UTC-07:00 (Mountain)", offsetMin := -420 },
-  { label := "UTC-06:00 (Central)", offsetMin := -360 },
-  { label := "UTC-05:00 (Eastern)", offsetMin := -300 },
-  { label := "UTC (Coordinated)", offsetMin := 0 },
-  { label := "UTC+01:00 (Central Europe)", offsetMin := 60 },
-  { label := "UTC+05:30 (India)", offsetMin := 330 },
-  { label := "UTC+08:00 (Singapore)", offsetMin := 480 },
-  { label := "UTC+09:00 (Tokyo)", offsetMin := 540 },
-  { label := "UTC+10:00 (Sydney)", offsetMin := 600 }
+  { label := "UTC-08:00 (Pacific)", offsetMin := -480, iana := "America/Los_Angeles" },
+  { label := "UTC-07:00 (Mountain)", offsetMin := -420, iana := "America/Denver" },
+  { label := "UTC-06:00 (Central)", offsetMin := -360, iana := "America/Chicago" },
+  { label := "UTC-05:00 (Eastern)", offsetMin := -300, iana := "America/New_York" },
+  { label := "UTC (Coordinated)", offsetMin := 0, iana := "UTC" },
+  { label := "UTC+01:00 (Central Europe)", offsetMin := 60, iana := "Europe/Berlin" },
+  { label := "UTC+05:30 (India)", offsetMin := 330, iana := "Asia/Kolkata" },
+  { label := "UTC+08:00 (Singapore)", offsetMin := 480, iana := "Asia/Singapore" },
+  { label := "UTC+09:00 (Tokyo)", offsetMin := 540, iana := "Asia/Tokyo" },
+  { label := "UTC+10:00 (Sydney)", offsetMin := 600, iana := "Australia/Sydney" }
 ]
 
 /-! ### Dialog & AlertDialog (`Ui.Dialog`) -/
-
-style dialogLayerStyle:
-  position: fixed
-  inset: 0
-  z-index: 50
-  display: flex
-  align-items: center
-  justify-content: center
-  padding: Theme.spaceLg
-
-style dialogScrimStyle:
-  position: absolute
-  inset: 0
-  background-color: rgba(9, 9, 11, 0.55)
-  backdrop-filter: blur(2px)
 
 style dialogPanelBase:
   @keyframes qedDialogIn:
@@ -1389,16 +1376,23 @@ style dialogPanelBase:
     to:
       opacity: 1
       transform: translateY(0)
-  position: relative
-  z-index: 1
-  width: 100%
+  margin: auto
+  padding: 0
+  width: calc(100% - 2rem)
   background-color: Theme.surface
   color: Theme.text
   border: 1px solid Theme.borderCtrl
   border-radius: Theme.radiusLg
   box-shadow: 0 14px 32px rgba(9, 9, 11, 0.2)
-  overflow: hidden
-  animation: qedDialogIn 140ms ease-out
+  overflow: auto
+  overscroll-behavior: contain
+  &::backdrop:
+    background-color: rgba(9, 9, 11, 0.55)
+    backdrop-filter: blur(2px)
+    overflow: hidden
+    overscroll-behavior: contain
+  @media (prefers-reduced-motion: no-preference):
+    animation: qedDialogIn 140ms ease-out
   invariant contrast >= 7.0
 
 style dialogSm extends dialogPanelBase:
@@ -1410,10 +1404,7 @@ style dialogMd extends dialogPanelBase:
 style dialogLg extends dialogPanelBase:
   max-width: 42rem
 
-def dialogSizeStyle : Size → Style
-  | .sm => dialogSm
-  | .md => dialogMd
-  | .lg => dialogLg
+def dialogSizeStyle : Size → Style | .sm => dialogSm | .md => dialogMd | .lg => dialogLg
 
 style dialogHeadStyle:
   padding: 0.75rem 1rem
@@ -1451,6 +1442,8 @@ style dialogCloseStyle:
   @media (pointer: coarse):
     min-width: 2.75rem
     min-height: 2.75rem
+  @media (forced-colors: active):
+    border-color: ButtonText
   invariant contrast >= 4.5 on Theme.surface
 
 style dialogBodyStyle:
@@ -1477,23 +1470,22 @@ component Dialog:
   event onClose
   view:
     if isOpen:
-      <div style={dialogLayerStyle}>
-        <div aria-hidden="true" style={dialogScrimStyle} onClick={onClose if closeOnBackdrop}/>
-        <div role={"alertdialog" if alert else "dialog"}
-          aria-modal="true" aria-label={title} tabindex="-1"
-          style={dialogSizeStyle(size)}
-          onEscape={onClose}>
-          <div style={dialogHeadStyle}>
-            <div>
-              <div style={dialogTitleStyle}>{title}</div>
-              {if subtitle != "": <div style={cardSubtitleStyle}>{subtitle}</div>}
-            </div>
-            <button type="button" aria-label="Close dialog" style={dialogCloseStyle} onClick={onClose}>×</button>
+      <dialog data-qed-modal="true"
+        closedby={"any" if closeOnBackdrop else "closerequest"}
+        role={"alertdialog" if alert}
+        aria-label={title}
+        style={dialogSizeStyle(size)}
+        onClose={onClose}>
+        <div style={dialogHeadStyle}>
+          <div>
+            <div role="heading" aria-level="1" style={dialogTitleStyle}>{title}</div>
+            {if subtitle != "": <div style={cardSubtitleStyle}>{subtitle}</div>}
           </div>
-          <div style={dialogBodyStyle}>{children}</div>
-          {if isNonEmptyHtml(footer): <div style={dialogFootStyle}>{footer}</div>}
+          <button type="button" aria-label="Close dialog" style={dialogCloseStyle} onClick={onClose}>×</button>
         </div>
-      </div>
+        <div style={dialogBodyStyle}>{children}</div>
+        {if isNonEmptyHtml(footer): <div style={dialogFootStyle}>{footer}</div>}
+      </dialog>
     else:
       ""
 
@@ -1503,7 +1495,7 @@ style tablistStyle:
   display: flex
   align-items: center
   gap: 0.15rem
-  box-shadow: inset 0 -1px 0 Theme.border
+  border-bottom: 1px solid Theme.border
   overflow-x: auto
   overflow-y: hidden
 
@@ -1522,6 +1514,7 @@ style tabBtnBase:
   border-bottom: 2px solid transparent
   cursor: pointer
   white-space: nowrap
+  flex-shrink: 0
   transition: color Theme.fast ease, border-color Theme.fast ease
   &:hover:not(:disabled):
     color: Theme.text
@@ -1539,12 +1532,12 @@ style tabBtnBase:
 style tabBtnActive extends tabBtnBase:
   color: Theme.primary
   border-bottom-color: Theme.primary
-  font-weight: 600
+  @media (forced-colors: active):
+    border-bottom-color: Highlight
   invariant contrast >= 4.5 on Theme.surface
   invariant onBg: contrast >= 4.5 on Theme.bg
 
-def tabBtnStyle (selected : Bool) : Style :=
-  if selected then tabBtnActive else tabBtnBase
+def tabBtnStyle (selected : Bool) : Style := if selected then tabBtnActive else tabBtnBase
 
 style tabPanelStyle:
   padding-top: Theme.spaceMd
@@ -1553,6 +1546,7 @@ component Tabs:
   prop tabs      : TabItem[]
   prop active    : String
   prop ariaLabel : String = "Tabs"
+  prop idPrefix  : String = "qed-tab"
   event onSelect(id : String)
   view:
     <div>
@@ -1560,6 +1554,7 @@ component Tabs:
         onKeyDown={k => onSelect((nextTabId(tabs, active, k)).getD(active))}>
         {for t in tabs:
           <button key={t.id} type="button" role="tab"
+            id={f"{idPrefix}-{t.id}"}
             aria-selected={"true" if active == t.id else "false"}
             tabindex={"0" if active == t.id else "-1"}
             disabled={t.disabled}
@@ -1569,7 +1564,7 @@ component Tabs:
             {if t.badge != "": <span style={badgeNeutral}>{t.badge}</span>}
           </button>}
       </div>
-      <div role="tabpanel" tabindex="0" style={tabPanelStyle}>{children}</div>
+      <div role="tabpanel" aria-labelledby={f"{idPrefix}-{active}"} tabindex="0" style={tabPanelStyle}>{children}</div>
     </div>
 
 /-! ### Accordion (`Ui.Accordion`, `Ui.AccordionItem`) -/
@@ -1584,6 +1579,16 @@ style accItemStyle:
   border-bottom: 1px solid Theme.border
   &:last-child:
     border-bottom: 0
+  &::details-content:
+    interpolate-size: allow-keywords
+    overflow: clip
+    contain: layout
+  &:not([open])::details-content:
+    block-size: 0
+  @media (prefers-reduced-motion: no-preference):
+    &::details-content:
+      transition: block-size 220ms ease-in-out, content-visibility 220ms ease-in-out, display 220ms ease-in-out
+      transition-behavior: allow-discrete
 
 style accTriggerStyle:
   width: 100%
@@ -1597,11 +1602,14 @@ style accTriggerStyle:
   background-color: Theme.surface
   color: Theme.text
   border: 0
+  list-style: none
   font-family: Theme.fontSans
   font-size: 0.875rem
   font-weight: 600
   cursor: pointer
   transition: background-color Theme.fast ease
+  &::-webkit-details-marker:
+    display: none
   &:hover:
     background-color: Theme.subtle
   @media (pointer: coarse):
@@ -1619,8 +1627,9 @@ style accChevClosed:
   display: inline-block
   color: Theme.muted
   font-size: 0.75rem
-  transition: transform Theme.fast ease
   flex-shrink: 0
+  @media (prefers-reduced-motion: no-preference):
+    transition: transform Theme.fast ease
   invariant contrast >= 4.5 on Theme.surface
 
 style accChevOpen extends accChevClosed:
@@ -1628,8 +1637,7 @@ style accChevOpen extends accChevClosed:
   color: Theme.primary
   invariant contrast >= 4.5 on Theme.surface
 
-def accChevStyle (isOpen : Bool) : Style :=
-  if isOpen then accChevOpen else accChevClosed
+def accChevStyle (isOpen : Bool) : Style := if isOpen then accChevOpen else accChevClosed
 
 style accPanelStyle:
   padding: 0.7rem 0.85rem 0.85rem
@@ -1647,19 +1655,19 @@ component AccordionItem:
   prop title  : String
   prop badge  : String = ""
   prop isOpen : Bool   = false
+  prop name   : String = ""
   event onToggle
   view:
-    <div style={accItemStyle}>
-      <button type="button" aria-expanded={"true" if isOpen else "false"}
-        style={accTriggerStyle} onClick={onToggle}>
+    <details style={accItemStyle} open={isOpen} name={name if name != ""} onToggle={onToggle}>
+      <summary style={accTriggerStyle}>
         <span style={accLeadStyle}>
           <span aria-hidden="true" style={accChevStyle(isOpen)}>▸</span>
           <span>{title}</span>
         </span>
         {if badge != "": <span style={badgeNeutral}>{badge}</span>}
-      </button>
-      {if isOpen: <div role="region" aria-label={title} style={accPanelStyle}>{children}</div>}
-    </div>
+      </summary>
+      <div style={accPanelStyle}>{children}</div>
+    </details>
 
 /-! ### Pagination (`Ui.Pagination`) -/
 
@@ -1725,8 +1733,7 @@ style pagBtnActive extends pagBtnBase:
     background-color: Theme.primaryHover
   invariant contrast >= 4.5
 
-def pagBtnStyle (current : Bool) : Style :=
-  if current then pagBtnActive else pagBtnBase
+def pagBtnStyle (current : Bool) : Style := if current then pagBtnActive else pagBtnBase
 
 style pagEllipsisStyle:
   display: inline-flex
@@ -1781,15 +1788,22 @@ component Pagination:
 
 style toastHostStyle:
   position: fixed
-  bottom: Theme.spaceLg
-  right: Theme.spaceLg
+  inset: auto Theme.spaceLg Theme.spaceLg auto
+  margin: 0
+  padding: 0
+  border: 0
+  background-color: transparent
   z-index: 60
-  display: flex
   flex-direction: column
   gap: Theme.spaceSm
   width: 22rem
   max-width: calc(100vw - 2rem)
   pointer-events: none
+  overflow: visible
+  &:popover-open:
+    display: flex
+  @supports not selector(:popover-open):
+    display: flex
 
 style toastCardBase:
   @keyframes qedToastIn:
@@ -1811,7 +1825,8 @@ style toastCardBase:
   border-left-width: 3px
   box-shadow: 0 10px 24px rgba(9, 9, 11, 0.16)
   font-size: 0.8125rem
-  animation: qedToastIn 150ms ease-out
+  @media (prefers-reduced-motion: no-preference):
+    animation: qedToastIn 150ms ease-out
   invariant contrast >= 7.0
 
 style toastNeutral extends toastCardBase:
@@ -1829,12 +1844,7 @@ style toastWarning extends toastCardBase:
 style toastDanger extends toastCardBase:
   border-left-color: Theme.danger
 
-def toastToneStyle : Tone → Style
-  | .neutral => toastNeutral
-  | .info    => toastInfo
-  | .success => toastSuccess
-  | .warning => toastWarning
-  | .danger  => toastDanger
+def toastToneStyle : Tone → Style | .neutral => toastNeutral | .info => toastInfo | .success => toastSuccess | .warning => toastWarning | .danger => toastDanger
 
 style toastIconNeutral extends alertIconStyle:
   color: Theme.text
@@ -1861,12 +1871,7 @@ style toastIconDanger extends alertIconStyle:
   background-color: Theme.dangerBg
   invariant contrast >= 4.5
 
-def toastIconStyle : Tone → Style
-  | .neutral => toastIconNeutral
-  | .info    => toastIconInfo
-  | .success => toastIconSuccess
-  | .warning => toastIconWarning
-  | .danger  => toastIconDanger
+def toastIconStyle : Tone → Style | .neutral => toastIconNeutral | .info => toastIconInfo | .success => toastIconSuccess | .warning => toastIconWarning | .danger => toastIconDanger
 
 style toastMsgStyle:
   color: Theme.muted
@@ -1878,7 +1883,7 @@ component ToastHost:
   prop toasts : ToastItem[]
   event onDismiss(id : Nat)
   view:
-    <div aria-live="polite" aria-label="Notifications" style={toastHostStyle}>
+    <div popover="manual" data-qed-toasts="true" role="region" aria-live="polite" aria-label="Notifications" style={toastHostStyle}>
       {for t in toasts:
         <div key={toString(t.id)}
           role={"alert" if t.tone == .danger or t.tone == .warning else "status"}
@@ -1990,6 +1995,8 @@ style calDayBase:
   @media (pointer: coarse):
     min-height: 2.4rem
     font-size: 0.875rem
+  @media (forced-colors: active):
+    border-color: ButtonText
   invariant contrast >= 7.0 on Theme.surface
 
 style calDayOut extends calDayBase:
@@ -2015,21 +2022,14 @@ style calDaySelected extends calDayBase:
   invariant contrast >= 4.5
 
 def calDayStyle (inMonth isSelected isToday : Bool) : Style :=
-  if isSelected then calDaySelected
-  else if isToday then calDayToday
-  else if inMonth then calDayBase
-  else calDayOut
+  if isSelected then calDaySelected else if isToday then calDayToday else if inMonth then calDayBase else calDayOut
 
 style calEmbedStyle:
   width: 100%
 
-def calWrapStyle (embedded : Bool) : Style :=
-  if embedded then calEmbedStyle else calInlineStyle
-
+def calWrapStyle (embedded : Bool) : Style := if embedded then calEmbedStyle else calInlineStyle
 def calWeekdayNames : List String := ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
-
-def calDayLabel (d : Date) : String :=
-  s!"{monthName d.month} {d.day}, {d.year}"
+def calDayLabel (d : Date) : String := s!"{monthName d.month} {d.day}, {d.year}"
 
 component Calendar:
   prop selected : Date? = none
@@ -2065,6 +2065,7 @@ component Calendar:
     </div>
 
 style dtTriggerStyle:
+  anchor-name: --qed-dp
   width: 100%
   min-height: Theme.ctrlHeight
   padding: 0.4rem 0.65rem
@@ -2095,8 +2096,7 @@ style dtTriggerInvalidStyle extends dtTriggerStyle:
   padding: calc(0.4rem - 1px) calc(0.65rem - 1px)
   invariant contrast >= 7.0
 
-def dtTriggerClass (err : String) : Style :=
-  if err == "" then dtTriggerStyle else dtTriggerInvalidStyle
+def dtTriggerClass (err : String) : Style := if err == "" then dtTriggerStyle else dtTriggerInvalidStyle
 
 style dtPlaceholderStyle:
   color: Theme.muted
@@ -2105,9 +2105,18 @@ style dtPlaceholderStyle:
 
 style dtPopoverWrapStyle:
   position: relative
+  anchor-scope: all
 
 style dtPopoverPosStyle:
-  margin-top: Theme.spaceXs
+  margin: auto
+  padding: 0
+  position-anchor: --qed-dp
+  @supports (position-area: block-end) and (anchor-scope: all):
+    inset: auto
+    margin: 0
+    margin-top: Theme.spaceXs
+    position-area: block-end span-inline-end
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline
 
 style dtTimeRowStyle:
   display: flex
@@ -2177,8 +2186,10 @@ component DatePopoverShell:
         <span aria-hidden="true">▾</span>
       </button>
       {if isOpen:
-        <div role="dialog" aria-label={"Choose date" if label == "" else label}
-          style={[calCardStyle, dtPopoverPosStyle]} onEscape={isOpen = false}>
+        <div popover="auto" data-qed-popover-open="true" role="dialog"
+          aria-label={"Choose date" if label == "" else label}
+          style={[calCardStyle, dtPopoverPosStyle]}
+          onToggle={isOpen = false} onEscape={isOpen = false}>
           {children}
           <div style={dtFootStyle}>
             <div style={dtFootLeftStyle}>
@@ -2212,11 +2223,8 @@ component DatePicker:
         onSelect={d => value = some(d)}/>
     </DatePopoverShell>
 
-def parseIntOr (raw : String) (fallback : Int) : Int :=
-  (raw.toInt?).getD fallback
-
-def parseNatOr (raw : String) (fallback : Nat) : Nat :=
-  (raw.toNat?).getD fallback
+def parseIntOr (raw : String) (fallback : Int) : Int := (raw.toInt?).getD fallback
+def parseNatOr (raw : String) (fallback : Nat) : Nat := (raw.toNat?).getD fallback
 
 component TimezoneSelect:
   prop options   : TzOption[] = commonTimezones
@@ -2229,14 +2237,9 @@ component TimezoneSelect:
         <option value={toString(opt.offsetMin)}>{opt.label}</option>}
     </select>
 
-def dtDate (v : Option Timestamp) (tzOffsetMin : Int) : Option Date :=
-  v.map fun ts => (ts.toDateTimeParts tzOffsetMin).1
-
-def dtHour (v : Option Timestamp) (tzOffsetMin : Int) : Nat :=
-  (v.map fun ts => (ts.toDateTimeParts tzOffsetMin).2.1).getD 9
-
-def dtMinute (v : Option Timestamp) (tzOffsetMin : Int) : Nat :=
-  (v.map fun ts => (ts.toDateTimeParts tzOffsetMin).2.2).getD 0
+def dtDate (v : Option Timestamp) (tzOffsetMin : Int) : Option Date := v.map fun ts => (ts.toDateTimeParts tzOffsetMin).1
+def dtHour (v : Option Timestamp) (tzOffsetMin : Int) : Nat := (v.map fun ts => (ts.toDateTimeParts tzOffsetMin).2.1).getD 9
+def dtMinute (v : Option Timestamp) (tzOffsetMin : Int) : Nat := (v.map fun ts => (ts.toDateTimeParts tzOffsetMin).2.2).getD 0
 
 def dtDisplay (v : Option Timestamp) (tzOffsetMin : Int) (tzLabel : String) : String :=
   match v with

@@ -83,6 +83,9 @@ def onPointerOut {msg : Type} (m : msg) : Attr msg := .on "pointerout" m
 def onPointerEnter {msg : Type} (m : msg) : Attr msg := .on "pointerenter" m
 def onPointerLeave {msg : Type} (m : msg) : Attr msg := .on "pointerleave" m
 def onEscape {msg : Type} (m : msg) : Attr msg := .on "escape" m
+def onClose {msg : Type} (m : msg) : Attr msg := .on "close" m
+def onCancel {msg : Type} (m : msg) : Attr msg := .on "cancel" m
+def onToggle {msg : Type} (m : msg) : Attr msg := .on "toggle" m
 
 def onInput {msg : Type} (handler : String → msg) : Attr msg := .onValue "input" handler
 def onChange {msg : Type} (handler : String → msg) : Attr msg := .onValue "input" handler

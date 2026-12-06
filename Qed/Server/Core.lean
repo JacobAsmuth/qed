@@ -322,7 +322,7 @@ def sanitizeHeaderFast (s : String) : String := filterAsciiBytesFast isSafeHeade
     simp only [isSafeHeaderByte, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne]
     exact ⟨UInt8.le_iff_toNat_le.2 (by change 32 ≤ b.toNat; omega), u8_ne_of_ge128 hb 127⟩) s).symm
 
-def defaultCsp : String := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+def defaultCsp : String := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; require-trusted-types-for 'script'"
 
 def reservedEnvNames : List String :=
   ["QED_DEPLOY_ENV", "PORT", "HOST", "PATH", "GOOGLE_APPLICATION_CREDENTIALS", "QED_INSECURE_SKIP_TLS_VERIFY", "QED_CA_CERT_FILE", "QED_GCP_TOKEN_URL", "QED_GCP_METADATA_URL",

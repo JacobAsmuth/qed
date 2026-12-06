@@ -38,6 +38,7 @@ Once tests pass and before replying to the user, run a dedicated self-review on 
   - Keep `Js/Main.lean`'s selective `.olean` loader and `initJsRuntimeMods` lean (avoid pulling full toolchain or `QedElab` private `.olean`s into `qedjs`).
   - Keep declarative `lakefile.toml` with Rust library builds via `Cli.Common.ensureRustServerLib` and `scripts/qed`, and preserve `MIMALLOC_PURGE_DELAY=0` / `MIMALLOC_ARENA_EAGER_COMMIT=0` defaults (`scripts/qed` and `Cli.Common.withMimallocDefaults`).
 - **Pure module boundaries & JS runtime V8 ICs**: Respect build-graph, import-cone, artifact-size, file-size, and dead-`private def` gates enforced by `./scripts/qed check` (keep `@[export]` and `@[extern]`/`opaque` declarations in their designated runtime/FFI modules). Keep JS runtime BigInt and Number arithmetic helpers monomorphic (never mix BigInt and Number in the same hot arithmetic function) and preserve exported runtime contracts.
+- **Browser support policy**: Target Baseline Widely Available features without external JS polyfills; adopt Baseline Newly Available and Limited Availability capabilities (`popover`, `light-dark()`, `::details-content`, `require-trusted-types-for`, `<dialog closedby>`, CSS Anchor Positioning, `<input type="checkbox" switch>`, `Temporal`, `interpolate-size`) with lightweight (`<= 20` LOC) feature-detected fallbacks or `@supports` progressive enhancement.
 
 ## 3. Repository Hygiene & Verification Gates
 - **No em/en dashes**: Never use U+2014 or U+2013 in repository files; use colons, commas, or periods.

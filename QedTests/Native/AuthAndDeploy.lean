@@ -124,6 +124,12 @@ private def testCryptoAndJwtCore (c : TestChecker) : IO Unit := do
       Http.isOriginMatchingHost "http://127.0.0.1:8000" "127.0.0.1:8000" true &&
       !(Http.checkOriginAndFetchSite wildReq (some "*") false "RPC").isOk &&
       (Http.checkOriginAndFetchSite { wildReq with hasCookie := false } (some "*") false "RPC").isOk),
+    ("applyCorsHeaders wildcard CORS adds CORP cross-origin + Vary: Origin",
+      let hdrs := Http.applyCorsHeaders [("Cache-Control", "public")] [("Access-Control-Allow-Origin", "*")]
+      let hdrs2 := Http.applyCorsHeaders [("Vary", "Accept-Encoding")] [("Access-Control-Allow-Origin", "*")]
+      hdrs.any (fun (k, v) => k == "Cross-Origin-Resource-Policy" && v == "cross-origin") &&
+      hdrs.any (fun (k, v) => k == "Vary" && v == "Origin") &&
+      hdrs2.any (fun (k, v) => k == "Vary" && v == "Accept-Encoding, Origin")),
     ("splitHttpsOriginAndPath strips fragment and splits query",
       Qed.Server.Webhook.splitHttpsOriginAndPath "https://api.example.com?a=1#frag" == ("https://api.example.com", "/?a=1") &&
       Qed.Server.Webhook.splitHttpsOriginAndPath "https://api.example.com/v1#frag" == ("https://api.example.com", "/v1"))]
@@ -257,8 +263,9 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
                 (contains := ["\"usr_prod\""])
               c.checkStatus "[prod-oidc] /_qed/auth/me rejects plain unprefixed qed_session (anti-fixation)"
                 (← httpReq prodProc.port "GET" "/_qed/auth/me" #[("Cookie", s!"qed_session={prodV2}")]) 401
-              c.checkHttp "[prod-oidc] POST logout clears __Host-qed_session with Secure"
+              c.checkHttp "[prod-oidc] POST logout clears __Host-qed_session with Secure + Clear-Site-Data"
                 (← httpReq prodProc.port "POST" "/_qed/auth/logout" #[("Cookie", hostSessCk), ("Origin", s!"http://127.0.0.1:{prodProc.port}")])
+                (headers := [("clear-site-data", some "\"cookies\", \"storage\", \"cache\""), ("vary", some Qed.Server.Http.fetchMetadataVary)])
                 (extra := (·.checkCookieFlag c "[prod-oidc] logout clear cookie has Secure" ["__Host-qed_session=", "Path=/", "Max-Age=0", "Secure"]))
             -- In-process prod-mode handleAuthRoute & fetchDiscovery checks (HTTPS issuer, __Host- cookies, discovery validation)
             c.expectOk "[prod-oidc-unit] ecP256Keygen" (← Prim.ecP256Keygen) fun (pkcs8, pubX, pubY) => do

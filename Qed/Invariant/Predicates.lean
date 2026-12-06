@@ -147,7 +147,6 @@ abbrev a11yPredBtns (tag : String) (attrs : List (Attr msg)) (kids : List (Html 
 abbrev a11yPredRoles (_ : String) (attrs : List (Attr msg)) (_ : List (Html msg)) : Bool := attrsValidAriaRoles attrs
 abbrev a11yPredLabels (tag : String) (attrs : List (Attr msg)) (kids : List (Html msg)) : Bool := tag != "label" || hasNonBlankAttr "for" attrs || Html.containsFormControlList kids
 abbrev a11yPredLang (tag : String) (attrs : List (Attr msg)) (_ : List (Html msg)) : Bool := tag != "html" || hasNonBlankAttr "lang" attrs
-abbrev a11yOptIdList (v : String) : List String := if v == "" then [] else [v]
 abbrev a11yFB (p : String → List (Attr msg) → List (Html msg) → Bool) := Html.fold (fun _ => true) (fun t a k r => p t a k && r) true (· && ·)
 abbrev a11yFBL (p : String → List (Attr msg) → List (Html msg) → Bool) := Html.foldList (fun _ => true) (fun t a k r => p t a k && r) true (· && ·)
 
@@ -160,6 +159,12 @@ theorem a11y_eq_ite {α β : Type} (f : α → β) {p : Prop} [Decidable p] {a b
   by_cases h : p <;> simp only [h, ↓reduceIte] <;> first | exact ht h | exact hf h
 theorem a11y_eq_dite {α β : Type} (f : α → β) {p : Prop} [Decidable p] {a : p → α} {b : ¬p → α} {y : β}
     (ht : ∀ h : p, f (a h) = y) (hf : ∀ h : ¬p, f (b h) = y) : f (if h : p then a h else b h) = y := by
+  by_cases h : p <;> simp only [h, ↓reduceDIte] <;> first | exact ht h | exact hf h
+theorem a11y_prop_ite {α : Type} (P : α → Prop) {p : Prop} [Decidable p] {a b : α}
+    (ht : p → P a) (hf : ¬p → P b) : P (if p then a else b) := by
+  by_cases h : p <;> simp only [h, ↓reduceIte] <;> first | exact ht h | exact hf h
+theorem a11y_prop_dite {α : Type} (P : α → Prop) {p : Prop} [Decidable p] {a : p → α} {b : ¬p → α}
+    (ht : ∀ h : p, P (a h)) (hf : ∀ h : ¬p, P (b h)) : P (if h : p then a h else b h) := by
   by_cases h : p <;> simp only [h, ↓reduceDIte] <;> first | exact ht h | exact hf h
 
 theorem a11y_foldBool_elem (p : String → List (Attr msg) → List (Html msg) → Bool) {tag : String} {attrs : List (Attr msg)} {kids : List (Html msg)}
@@ -192,49 +197,81 @@ theorem a11yAttrVal_skip {key : String} {a : Attr msg} {r : List (Attr msg)} (ha
       simp only [attrValue] at ha ⊢; split at ha; · cases ha
       · rename_i hne; simp only [hne, Bool.false_eq_true, ↓reduceIte]
   | _ => rfl
-theorem a11yAttrVal_opt_eq_none {k v : String} {r : List (Attr msg)} (hr : attrValue k r = none) : attrValue k (Attr.opt k v :: r) = if v == "" then none else some v := by rw [attrValue_opt_eq, hr]
-theorem a11yAttrVal_append_none {key : String} {a b : List (Attr msg)} (ha : attrValue key a = none) : attrValue key (a ++ b) = attrValue key b := by
-  induction a with
-  | nil => rfl
-  | cons x xs ih =>
-      cases x with
-      | attr k _ | signalAttr _ k _ =>
-          simp only [attrValue] at ha; split at ha; · cases ha
-          · rename_i hne; simp only [List.cons_append, attrValue, hne, Bool.false_eq_true, ↓reduceIte]; exact ih ha
-      | _ => exact ih ha
-
 theorem a11yHd_elem_none {tag : String} {attrs : List (Attr msg)} {kids : List (Html msg)} (ht : headingLevel? tag = none) (hk : Html.collectHeadingsList kids = []) : Html.collectHeadings (.element tag attrs kids) = [] := by
   change (match headingLevel? tag with | some lvl => lvl :: Html.collectHeadingsList kids | none => Html.collectHeadingsList kids) = []; simp only [ht, hk]
 theorem a11yHd_cons_nil {c : Html msg} {cs : List (Html msg)} (hc : Html.collectHeadings c = []) (hcs : Html.collectHeadingsList cs = []) : Html.collectHeadingsList (c :: cs) = [] := by change Html.collectHeadings c ++ Html.collectHeadingsList cs = []; simp only [hc, hcs, List.nil_append]
 theorem a11yHd_append_nil {a b : List (Html msg)} (ha : Html.collectHeadingsList a = []) (hb : Html.collectHeadingsList b = []) : Html.collectHeadingsList (a ++ b) = [] := a11y_foldList_append_nil _ a b ha hb
 theorem a11yHdOrdered_of_nil {h : Html msg} (hh : Html.collectHeadings h = []) : Html.headingsOrdered h = true := by simp only [Html.headingsOrdered, hh]; rfl
 
-theorem a11yIds_elem_none {tag : String} {attrs : List (Attr msg)} {kids : List (Html msg)} {ids : List String} (ha : attrValue "id" attrs = none) (hk : Html.collectIdsList kids = ids) : Html.collectIds (.element tag attrs kids) = ids := by
-  change (match attrValue "id" attrs with | some v => if v.isEmpty then Html.collectIdsList kids else v :: Html.collectIdsList kids | none => Html.collectIdsList kids) = ids; simp only [ha, hk]
-theorem a11yIds_elem_opt {tag v : String} {attrs : List (Attr msg)} {kids : List (Html msg)} (ha : attrValue "id" attrs = if v == "" then none else some v) (hk : Html.collectIdsList kids = []) : Html.collectIds (.element tag attrs kids) = a11yOptIdList v := by
-  change (match attrValue "id" attrs with | some x => if x.isEmpty then Html.collectIdsList kids else x :: Html.collectIdsList kids | none => Html.collectIdsList kids) = _
-  rw [ha, hk]; cases hv : (v == "") <;> simp only [a11yOptIdList, hv, Bool.false_eq_true, ↓reduceIte]
-  have hne : v.isEmpty = false := by simpa [String.isEmpty] using hv
-  simp only [hne, Bool.false_eq_true, ↓reduceIte]
-theorem a11yIds_cons_nil_l {c : Html msg} {cs : List (Html msg)} {ids : List String} (hc : Html.collectIds c = []) (hcs : Html.collectIdsList cs = ids) : Html.collectIdsList (c :: cs) = ids := by change Html.collectIds c ++ Html.collectIdsList cs = ids; simp only [hc, hcs, List.nil_append]
-theorem a11yIds_cons_nil_r {c : Html msg} {cs : List (Html msg)} {ids : List String} (hc : Html.collectIds c = ids) (hcs : Html.collectIdsList cs = []) : Html.collectIdsList (c :: cs) = ids := by change Html.collectIds c ++ Html.collectIdsList cs = ids; simp only [hc, hcs, List.append_nil]
-theorem a11yIds_append_nil {a b : List (Html msg)} (ha : Html.collectIdsList a = []) (hb : Html.collectIdsList b = []) : Html.collectIdsList (a ++ b) = [] := a11y_foldList_append_nil _ a b ha hb
-theorem a11yNoDupIds_of_eq {h : Html msg} {ids : List String} (heq : Html.collectIds h = ids) (hnd : listNoDups ids = true) : Html.noDuplicateIds h = true := by simp only [Html.noDuplicateIds, heq, hnd]
-theorem a11yListNoDups_opt (v : String) : listNoDups (a11yOptIdList v) = true := by unfold a11yOptIdList; cases (v == "") <;> rfl
-abbrev a11yCondIdList (p : Prop) [Decidable p] (v : String) : List String := if p then if v.isEmpty then [] else [v] else []
-theorem a11yListNoDups_cond (p : Prop) [Decidable p] (v : String) : listNoDups (a11yCondIdList p v) = true := by
-  unfold a11yCondIdList; by_cases h : p <;> simp only [h, ↓reduceIte]; cases v.isEmpty <;> rfl; rfl
-theorem a11yAttrVal_ite_opt_none {k v : String} {p : Prop} [Decidable p] {r : List (Attr msg)} (hr : attrValue k r = none) :
-    attrValue k ((if p then Attr.attr k v else Attr.empty) :: r) = if p then some v else none := by
-  by_cases h : p <;> simp only [h, ↓reduceIte, attrValue, beq_self_eq_true, Attr.empty, hr]
-theorem a11yAttrVal_dite_opt_none {k v : String} {p : Prop} [Decidable p] {r : List (Attr msg)} (hr : attrValue k r = none) :
-    attrValue k ((if _ : p then Attr.attr k v else Attr.empty) :: r) = if p then some v else none := by
-  by_cases h : p <;> simp only [h, ↓reduceDIte, ↓reduceIte, attrValue, beq_self_eq_true, Attr.empty, hr]
-theorem a11yIds_elem_cond {tag v : String} {p : Prop} [Decidable p] {attrs : List (Attr msg)} {kids : List (Html msg)}
-    (ha : attrValue "id" attrs = if p then some v else none) (hk : Html.collectIdsList kids = []) :
-    Html.collectIds (.element tag attrs kids) = a11yCondIdList p v := by
-  change (match attrValue "id" attrs with | some x => if x.isEmpty then Html.collectIdsList kids else x :: Html.collectIdsList kids | none => Html.collectIdsList kids) = _
-  rw [ha, hk]; by_cases h : p <;> simp only [a11yCondIdList, h, ↓reduceIte]
+def a11yIdsOk (ids bound : List String) : Prop := listNoDups ids = true ∧ ∀ x, ids.contains x = true → bound.contains x = true
+def a11yAttrIdIn (attrs : List (Attr msg)) (bound : List String) : Prop := ∀ x, attrValue "id" attrs = some x → x.isEmpty = false → bound.contains x = true
+
+theorem a11yNoDupIds_of_ok {h : Html msg} {bound : List String} (hok : a11yIdsOk (Html.collectIds h) bound) : Html.noDuplicateIds h = true := hok.1
+theorem a11yIdsOk_nil : a11yIdsOk [] [] := ⟨rfl, fun _ h => nomatch h⟩
+theorem a11yIdsOk_eq {a b bound : List String} (heq : a = b) (hb : a11yIdsOk b bound) : a11yIdsOk a bound := heq ▸ hb
+theorem a11yIdsOk_sub {ids b1 b2 : List String} (h : a11yIdsOk ids b1) (hsub : ∀ x, b1.contains x = true → b2.contains x = true) : a11yIdsOk ids b2 := ⟨h.1, fun x hx => hsub x (h.2 x hx)⟩
+theorem a11yIdsOk_append {a b ba bb : List String} (ha : a11yIdsOk a ba) (hb : a11yIdsOk b bb)
+    (hd : ∀ x, ba.contains x = true → bb.contains x = false) : a11yIdsOk (a ++ b) (ba ++ bb) := by
+  refine ⟨?_, fun x hx => by simp only [List.contains_append, Bool.or_eq_true] at hx ⊢; exact hx.elim (fun h => .inl (ha.2 x h)) (fun h => .inr (hb.2 x h))⟩
+  have hda : ∀ x, a.contains x = true → b.contains x = false := fun x hx => by
+    cases hbx : b.contains x with | false => rfl | true => have h1 := hd x (ha.2 x hx); have h2 := hb.2 x hbx; rw [h1] at h2; cases h2
+  have hnd := ha.1; clear ha
+  induction a with
+  | nil => exact hb.1
+  | cons y ys ih =>
+      simp only [listNoDups, Bool.and_eq_true, Bool.not_eq_true'] at hnd
+      simp only [List.cons_append, listNoDups, List.contains_append, Bool.or_eq_false_iff, Bool.and_eq_true, Bool.not_eq_true']
+      exact ⟨⟨hnd.1, hda y (by simp only [List.contains_cons, beq_self_eq_true, Bool.true_or])⟩,
+        ih (fun x hx => hda x (by simp only [List.contains_cons, hx, Bool.or_true])) hnd.2⟩
+theorem a11yIdsOk_elem {tag : String} {attrs : List (Attr msg)} {kids : List (Html msg)} {ba bk : List String}
+    (ha : a11yAttrIdIn attrs ba) (hk : a11yIdsOk (Html.collectIdsList kids) bk)
+    (hd : ∀ x, ba.contains x = true → bk.contains x = false) : a11yIdsOk (Html.collectIds (.element tag attrs kids)) (ba ++ bk) := by
+  change a11yIdsOk (match attrValue "id" attrs with | some v => if v.isEmpty then Html.collectIdsList kids else v :: Html.collectIdsList kids | none => Html.collectIdsList kids) (ba ++ bk)
+  have hsubR : a11yIdsOk (Html.collectIdsList kids) (ba ++ bk) := a11yIdsOk_sub hk fun x hx => by simp only [List.contains_append, hx, Bool.or_true]
+  cases hv : attrValue "id" attrs with
+  | none => exact hsubR
+  | some v =>
+      dsimp only; cases he : v.isEmpty with
+      | true => simp only [↓reduceIte]; exact hsubR
+      | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          exact a11yIdsOk_append (a := [v]) ⟨rfl, fun x hx => by simp only [List.contains_cons, List.contains_nil, Bool.or_false] at hx; rw [beq_iff_eq.1 hx]; exact ha v hv he⟩ hk hd
+theorem a11yIds_list_append (a b : List (Html msg)) : Html.collectIdsList (a ++ b) = Html.collectIdsList a ++ Html.collectIdsList b := by
+  induction a with | nil => rfl | cons c cs ih => change Html.collectIds c ++ Html.collectIdsList (cs ++ b) = (Html.collectIds c ++ Html.collectIdsList cs) ++ Html.collectIdsList b; rw [ih, List.append_assoc]
+
+theorem a11yAttrIdIn_nil : a11yAttrIdIn ([] : List (Attr msg)) [] := fun _ h => nomatch h
+theorem a11yAttrIdIn_eq {a b : List (Attr msg)} {bound : List String} (heq : attrValue "id" a = attrValue "id" b) (hb : a11yAttrIdIn b bound) : a11yAttrIdIn a bound := fun x hx => hb x (heq ▸ hx)
+theorem a11yAttrIdIn_sub {attrs : List (Attr msg)} {b1 b2 : List String} (h : a11yAttrIdIn attrs b1) (hsub : ∀ x, b1.contains x = true → b2.contains x = true) : a11yAttrIdIn attrs b2 := fun x hx hne => hsub x (h x hx hne)
+theorem a11yAttrIdIn_attr {v : String} {r : List (Attr msg)} : a11yAttrIdIn (Attr.attr "id" v :: r) [v] := by
+  intro x hx _; simp only [attrValue, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hx; simp only [List.contains_cons, hx, beq_self_eq_true, Bool.true_or]
+theorem a11yAttrIdIn_opt {v : String} {r : List (Attr msg)} {br : List String} (hr : a11yAttrIdIn r br) : a11yAttrIdIn (Attr.opt "id" v :: r) (v :: br) := by
+  intro x hx hne; rw [attrValue_opt_eq] at hx; cases hv : (v == "") <;> simp only [hv, Bool.false_eq_true, ↓reduceIte] at hx
+  · simp only [List.contains_cons, Option.some.inj hx, beq_self_eq_true, Bool.true_or]
+  · simp only [List.contains_cons, hr x hx hne, Bool.or_true]
+theorem a11yAttrIdIn_append {a b : List (Attr msg)} {ba bb : List String} (ha : a11yAttrIdIn a ba) (hb : a11yAttrIdIn b bb) : a11yAttrIdIn (a ++ b) (ba ++ bb) := by
+  intro x hx hne
+  have hval : attrValue "id" (a ++ b) = match attrValue "id" a with | some v => some v | none => attrValue "id" b := by
+    clear ha hb hx hne; induction a with
+    | nil => rfl
+    | cons y ys ih => cases y with | attr _ _ | signalAttr _ _ _ => simp only [List.cons_append, attrValue]; split <;> (first | rfl | exact ih) | _ => exact ih
+  rw [hval] at hx; cases h : attrValue "id" a with
+  | some _ => rw [h] at hx; simp only [List.contains_append, ha x (h.trans hx) hne, Bool.true_or]
+  | none => rw [h] at hx; simp only [List.contains_append, hb x hx hne, Bool.or_true]
+
+theorem a11yAllIn_nil (b : List String) (r : Bool) : ∀ x, ([] : List String).contains x = true → b.contains x = r := fun _ h => nomatch h
+theorem a11yAllIn_cons (b : List String) (r : Bool) {v : String} {vs : List String} (hv : b.contains v = r) (hvs : ∀ x, vs.contains x = true → b.contains x = r) :
+    ∀ x, (v :: vs).contains x = true → b.contains x = r := by intro x hx; simp only [List.contains_cons, Bool.or_eq_true] at hx; exact hx.elim (fun h => by rw [beq_iff_eq.1 h]; exact hv) (hvs x)
+theorem a11yIn_here (v : String) (ws : List String) : (v :: ws).contains v = true := by simp only [List.contains_cons, beq_self_eq_true, Bool.true_or]
+theorem a11yIn_there (w : String) {ws : List String} {v : String} (h : ws.contains v = true) : (w :: ws).contains v = true := by simp only [List.contains_cons, h, Bool.or_true]
+theorem a11yNotIn_cons {w : String} {ws : List String} {v : String} (hne : (v == w) = false) (hws : ws.contains v = false) : (w :: ws).contains v = false := by simp only [List.contains_cons, hne, hws, Bool.or_false]
+theorem a11yStr_append_ne (v s1 s2 : String) (hne : (s1 == s2) = false) : (v ++ s1 == v ++ s2) = false :=
+  beq_eq_false_iff_ne.2 fun h => (beq_eq_false_iff_ne.1 hne) (by
+    have h1 : v.toList ++ s1.toList = v.toList ++ s2.toList := by simpa [String.toList_append] using congrArg String.toList h
+    exact String.toList_inj.1 (List.append_cancel_left h1))
+theorem a11yStr_self_ne_append (v sfx : String) (hne : ("" == sfx) = false) : (v == v ++ sfx) = false := by
+  simpa [String.append_empty] using a11yStr_append_ne v "" sfx hne
+theorem a11yStr_append_ne_self (v sfx : String) (hne : (sfx == "") = false) : (v ++ sfx == v) = false := by
+  simpa [String.append_empty] using a11yStr_append_ne v sfx "" hne
 theorem a11yRoles_optAttrMap_ne {α : Type} [ToString α] {k : String} {v : Option α} {r : List (Attr msg)} (hk : (k == "role") = false) (hr : attrsValidAriaRoles r = true) :
     attrsValidAriaRoles (optAttrMap k v :: r) = true := by rw [attrsValidAriaRoles_optAttrMap_ne k v r hk]; exact hr
 theorem a11yRoles_toStyleAttr_string {s : String} {r : List (Attr msg)} (hr : attrsValidAriaRoles r = true) :

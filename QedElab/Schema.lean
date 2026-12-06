@@ -164,7 +164,12 @@ termination_by cbns.size - i
 
 @[noinline] private def mkSchemaFormCmdsPure (sc : SchemaCtx) (draftId : Ident) : PureQuotM (Array (TSyntax `command)) := do
   let (tId, cbns, cbts, tApp, fs, pairs) := (sc.t.getId, sc.cbns, sc.cbts, sc.tApp, sc.fs, sc.fs.zip sc.inputs)
-  let draftFields ← Lang.mapPQ fs fun f => return ({ ident := f, wireKey := f.getId.toString, valTy := ← `(String) } : StructFieldSpec)
+  let touchedId := mkIdent `_touched
+  let draftFs := fs.push touchedId
+  let draftFields := (← Lang.mapPQ fs fun f => return ({ ident := f, wireKey := f.getId.toString, valTy := ← `(String) } : StructFieldSpec)).push
+    { ident := touchedId, wireKey := "_touched", valTy := ← `(Option String) }
+  let draftBinders := (← Lang.mapPQ fs fun f => `(Lean.Parser.Command.structExplicitBinder| ($f:ident : String := ""))).push
+    (← `(Lean.Parser.Command.structExplicitBinder| ($touchedId:ident : Option String := none)))
   let runCalls ← Lang.mapPQ (pairs.zip sc.refined) fun ((f, inp), r) => if r then `(($inp).run (d.$f:ident)) else `(($inp).parse (d.$f:ident))
   let (parseId, canId, viewId) := (mkIdent (tId ++ `parse), mkIdent (tId ++ `canSubmit), mkIdent (tId ++ `formView))
   let (parseApp, canApp, viewApp) := (← sc.appToPure ⟨parseId.raw⟩, ← sc.appToPure ⟨canId.raw⟩, ← sc.appToPure ⟨viewId.raw⟩)
@@ -172,23 +177,31 @@ termination_by cbns.size - i
   let pf ← Lang.foldrPQ (runCalls.extract 0 (n - 1)) (← `(term| Qed.optionBind_pure_isSome_iff $(runCalls[n - 1]!) _)) fun rc acc => `(term| Qed.optionBind_isSome_iff $rc _ (fun _ => $acc))
   let canSubmitPf ← if n ≤ 2 then pure pf else do `(term| Iff.trans $pf $(← Lang.foldlPQ (Array.range (n - 2)) (← `(term| Iff.rfl)) fun acc _ => `(term| and_assoc.symm.trans $acc)))
   let rowGroups ← Lang.mapPQ (pairs.zip runCalls) fun ((f, inp), rc) =>
-    `(term| ($inp).renderFieldRow (d.$f:ident) ($rc).isNone $(Syntax.mkStrLit (toString f.getId)) $(Syntax.mkStrLit ("Please enter a valid " ++ toString f.getId)) (fun v => onEdit { d with $f:ident := v }))
-  let (viewBody, validBodyPf) := (← Lang.foldrPQ rowGroups (← `(term| [Codec.submitBtn ($parseApp d) submit])) fun g acc => `(term| $g ++ $acc),
-    ← Lang.foldrPQ sc.inputs (← `(term| Codec.submitBtn_validIn inForm ($parseApp d) submit)) fun _ acc => `(term| Codec.renderFieldRowCons_validIn inForm _ _ _ _ _ _ _ $acc))
+    let fname := toString f.getId; let fid := toString tId ++ "-" ++ fname; let fnameLit := Syntax.mkStrLit fname
+    `(term| ($inp).renderFieldRow (d.$f:ident) ($rc).isNone (d.$touchedId:ident) $(Syntax.mkStrLit fid) $fnameLit (fun v => onEdit { d with $f:ident := v }) (onEdit { d with $touchedId:ident := Qed.Codec.touchField (d.$touchedId:ident) $fnameLit }))
+  let (tailView, tailPf) ← match sc.invInfo? with
+    | none => pure (← `(term| [Qed.Codec.submitBtn]), ← `(term| Qed.Codec.submitBtn_validIn true))
+    | some _ =>
+        let allFieldsOk ← Lang.foldlPQ (runCalls.extract 1 n) (← `(term| ($(runCalls[0]!)).isSome)) fun acc rc => `(term| $acc && ($rc).isSome)
+        pure (← `(term| Qed.Codec.formInvErr (d.$touchedId:ident == some "*" && ($parseApp d).isNone && ($allFieldsOk)) ++ [Qed.Codec.submitBtn]),
+              ← `(term| Qed.Codec.formInvErrCons_validIn (Qed.Codec.submitBtn_validIn true)))
+  let (viewBody, validBodyPf) := (← Lang.foldrPQ rowGroups tailView fun g acc => `(term| $g ++ $acc),
+    ← Lang.foldrPQ sc.inputs tailPf fun _ acc => `(term| Qed.Codec.renderFieldRowCons_validIn $acc))
   let (parseBody, canSubmitCmd) ← match sc.invInfo? with
     | none => pure (← `(do $[let $fs:ident ← $runCalls:term]* return { $[$fs:ident],* }),
         ← `(command| theorem $(mkIdent (tId ++ `canSubmit_iff)) $[($cbns:ident : $cbts:term)]* (d : $draftId) : $canApp d = true ↔ $rhs := by unfold $canId $parseId; exact $canSubmitPf))
     | some info => pure (← `(do $[let $fs:ident ← $runCalls:term]* if _hInv : $(info.invAppInFs) then return { $[$fs:ident],*, _inv := _hInv } else none),
         ← `(command| theorem $(mkIdent (tId ++ `canSubmit_iff)) $[($cbns:ident : $cbts:term)]* (d : $draftId) : $canApp d = true ↔ ∃ _x : $tApp, $parseApp d = some _x := Option.isSome_iff_exists))
-  return #[← `(command| structure $draftId where $[$fs:ident : String := ""]* deriving Inhabited, Repr),
+  return #[← `(command| structure $draftId where $[$draftBinders:structExplicitBinder]* deriving Inhabited, Repr),
            ← `(command| def $(mkIdent (tId ++ `Draft ++ `empty)) : $draftId := {})] ++
-           (← mkStructBeqCmdsPure draftId.getId #[] #[] ⟨draftId.raw⟩ fs true) ++
+           (← mkStructBeqCmdsPure draftId.getId #[] #[] ⟨draftId.raw⟩ draftFs true) ++
            (← mkStructJsonCmdsPure draftId draftFields { fixedDepthBound := some 1 }) ++ #[
     ← `(command| def $parseId $[($cbns:ident : $cbts:term)]* (d : $draftId) : Option $tApp := $parseBody),
     ← `(command| def $canId $[($cbns:ident : $cbts:term)]* (d : $draftId) : Bool := ($parseApp d).isSome), canSubmitCmd,
-    ← `(command| def $viewId {msg : Type} $[($cbns:ident : $cbts:term)]* (d : $draftId) (onEdit : $draftId → msg) (submit : $tApp → msg) : Html msg := el "div" [cls "qed-form"] $viewBody),
-    ← `(command| @[simp] theorem $(mkIdent (tId ++ `formView_validIn)) {msg : Type} $[($cbns:ident : $cbts:term)]* (inForm : Bool) (d : $draftId) (onEdit : $draftId → msg) (submit : $tApp → msg) :
-          Html.validIn ⟨.normal, false, false, inForm⟩ ($viewApp d onEdit submit) = true := Codec.formDiv_validIn inForm _ $validBodyPf)]
+    ← `(command| def $viewId {msg : Type} $[($cbns:ident : $cbts:term)]* (d : $draftId) (onEdit : $draftId → msg) (submit : $tApp → msg) : Html msg :=
+          Qed.Codec.formElem (match ($parseApp d) with | some _p => submit _p | none => onEdit { d with $touchedId:ident := some "*" }) $viewBody),
+    ← `(command| @[simp] theorem $(mkIdent (tId ++ `formView_validIn)) {msg : Type} $[($cbns:ident : $cbts:term)]* (d : $draftId) (onEdit : $draftId → msg) (submit : $tApp → msg) :
+          Html.validIn ⟨.normal, false, false, false⟩ ($viewApp d onEdit submit) = true := Qed.Codec.formElem_validIn _ _ $validBodyPf)]
 
 private def collectStxLits {α : Type} [BEq α] (extract : Syntax → Option α) (stx : Syntax) (acc : Array α) (fuel : Nat := 2048) : Array α :=
   match fuel with

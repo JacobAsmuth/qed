@@ -123,21 +123,35 @@ open CssChecks SyntaxChecks
       (renderDocument "Demo" "" (stylesheets := StyledShowcase.app.stylesheets)).contains "<link rel=\"stylesheet\" href=\"/app.css\">"),
     ("[css] Qed.Ui.Theme & upgraded <Schema.Form> ARIA / styling",
       let uiCss := renderStyleSheet UiThemeFormDemo.app.styles
-      let badForm := UiDemoAccount.formView { email := "bad", role := "nope", agree := "false" } id (fun _ => UiDemoAccount.Draft.empty)
-      let okForm := UiDemoAccount.formView { email := "a@b.c", role := "reader", agree := "true" } id (fun _ => UiDemoAccount.Draft.empty)
+      let untouchedBad := UiDemoAccount.formView { email := "bad", role := "nope", agree := "false" } id (fun _ => UiDemoAccount.Draft.empty)
+      let badForm := UiDemoAccount.formView { email := "bad", role := "nope", agree := "false", _touched := some "*" } id (fun _ => UiDemoAccount.Draft.empty)
+      let okForm := UiDemoAccount.formView { email := "a@b.c", role := "reader", agree := "true", _touched := some "*" } id (fun _ => UiDemoAccount.Draft.empty)
+      let invBad := InvPosRange.formView { lo := "50", hi := "10", _touched := some "*" } id (fun _ => InvPosRange.Draft.empty)
+      let invUntouched := InvPosRange.formView { lo := "50", hi := "10" } id (fun _ => InvPosRange.Draft.empty)
+      let invFieldBad := InvPosRange.formView { lo := "0", hi := "10", _touched := some "*" } id (fun _ => InvPosRange.Draft.empty)
+      let untouchedHtml := Html.render untouchedBad
       let badHtml := Html.render badForm
       let okHtml := Html.render okForm
       !Ui.Theme.isGlobal && Ui.Theme.darkComplete &&
-      hasAll uiCss [":root {", ":root:not([data-theme=\"light\"])", "[data-theme=\"dark\"]", "color-scheme: light;", "color-scheme: dark;",
+      hasAll uiCss [":root {", ":root:not([data-theme=\"light\"])", "[data-theme=\"dark\"]", "color-scheme: light dark;", "color-scheme: dark;",
         "font-variant-numeric: tabular-nums;", "outline: 2px solid var(--focus);", "@media (pointer: coarse)",
-        "@media (prefers-reduced-motion: reduce)", ":where(.qed-form)", ":where(.qed-error)::before { content: \"! \"; font-weight: 700; }",
+        "@media (forced-colors: active)", "text-wrap: balance;", "field-sizing: content;",
+        ":where(.qed-form)", ":where(.qed-error)::before { content: \"! \"; font-weight: 700; }",
         ":where(.qed-submit)", ":where(.qed-submit:disabled)", numericSchemeBox.className] &&
       !uiCss.contains ":where(*, *::before" && !uiCss.contains ":where(.qed-error::before)" &&
-      Html.a11yValid badForm && Html.a11yValid okForm &&
-      hasAll badHtml ["data-invalid=\"true\"", "aria-invalid=\"true\"", "role=\"radiogroup\"", "role=\"alert\"", "class=\"qed-submit\"", "type=\"button\"", "disabled"] &&
-      !badHtml.contains "<label class=\"qed-field\" aria-invalid" &&
-      hasAll okHtml ["data-invalid=\"false\"", "aria-invalid=\"false\"", "class=\"qed-submit\"", "type=\"button\""] &&
-      !okHtml.contains "role=\"alert\""),
+      !uiCss.contains "animation-duration: 0.01ms;" &&
+      Html.a11yValid untouchedBad && Html.a11yValid badForm && Html.a11yValid okForm && Html.a11yValid invBad &&
+      !untouchedHtml.contains "aria-invalid=\"true\"" && !untouchedHtml.contains "class=\"qed-error\"" &&
+      hasAll badHtml ["<form class=\"qed-form\"", "data-qed-form=\"true\"", "novalidate=\"novalidate\"", "data-qed-on-submit=",
+        "data-invalid=\"true\"", "aria-invalid=\"true\"", "for=\"UiDemoAccount-email\"", "id=\"UiDemoAccount-email\"", "name=\"email\"",
+        "aria-describedby=\"UiDemoAccount-email-err\"", "id=\"UiDemoAccount-email-err\"", "data-qed-on-blur=",
+        "role=\"radiogroup\"", "class=\"qed-submit\"", "type=\"submit\""] &&
+      !badHtml.contains "<label class=\"qed-field\" aria-invalid" && !badHtml.contains "disabled=\"disabled\"" &&
+      hasAll okHtml ["<form class=\"qed-form\"", "data-invalid=\"false\"", "aria-invalid=\"false\"", "class=\"qed-submit\"", "type=\"submit\""] &&
+      !okHtml.contains "class=\"qed-error\"" &&
+      (UiDemoAccount.Draft.fromJson (Json.obj [("email", .str "bad"), ("role", .str "reader"), ("agree", .str "false")])).toOption == some { email := "bad", role := "reader", agree := "false" } &&
+      hasAll (Html.render invBad) ["role=\"alert\"", "Please check the form values and try again."] &&
+      !(Html.render invUntouched).contains "role=\"alert\"" && !(Html.render invFieldBad).contains "role=\"alert\""),
     ("[css] Qed.Ui Phase 1 primitives render, a11yValid, & per-component CSS tree-shaking",
       let badgeOnlyCss := renderStyleSheet UiBadgeOnly.app.styles
       let badgeOnlyHtml := Html.render (UiBadgeOnly.view UiBadgeOnly.init)
@@ -156,22 +170,25 @@ open CssChecks SyntaxChecks
       !badgeOnlyHtml.contains "title=" &&
       [Ui.switchTrackOn.className, Ui.cardStyle.className, Ui.emptyStateStyle.className, "@keyframes qedSpin"].all (!badgeOnlyCss.contains ·) &&
       -- Full auto-discovery on UiPrimitivesShowcase
-      hasAll primCss [":root {", "@keyframes qedSpin", Ui.btnPrimary.className, Ui.btnDanger.className, Ui.badgeSuccess.className,
+      hasAll primCss [":root {", "@keyframes qedSpin", "animation-duration: 6s;", Ui.btnPrimary.className, Ui.btnDanger.className, Ui.badgeSuccess.className,
         Ui.alertInfo.className, Ui.alertDanger.className, Ui.cardStyle.className, Ui.emptyStateStyle.className,
         Ui.controlBaseStyle.className, Ui.controlInvalidStyle.className, Ui.controlInlineStyle.className, Ui.controlSmStyle.className,
         Ui.switchTrackOff.className, Ui.switchTrackOn.className] &&
       -- Controlled onInput/onChange actions update state cleanly
       sEv4.search == "prod" && sEv4.pw == "s3cr3t" && sEv4.requireVerified && sEv4.accessLogs &&
-      -- Rendered HTML & a11yValid across both states (tooltips, id/name/autocomplete, bare inline input)
+      -- Rendered HTML & a11yValid across both states (tooltips, id/name/autocomplete, bare inline input, native switch & progress)
       Html.a11yValid v0 && Html.a11yValid v1 &&
       hasAll h0 ["href=\"/books/1\"", "href=\"https://lean-lang.org\"", "target=\"_blank\"", "rel=\"noopener noreferrer\"",
         "title=\"Protected production branch\"", "title=\"Save settings\"", "title=\"Open Lean docs\"", "title=\"Enforce verified email\"",
-        "type=\"password\"", "id=\"new-pw\"", "name=\"password\"", "autocomplete=\"new-password\"",
-        "id=\"access-logs\"", "name=\"access_logs\"", Ui.controlInlineStyle.className, Ui.controlSmStyle.className,
-        "role=\"switch\"", "aria-checked=\"false\"", "role=\"status\"", "aria-busy=\"false\"", "aria-label=\"Filter items\"",
-        "aria-label=\"Syncing\"", Ui.cardFooterStyle.className] &&
+        "type=\"password\"", "for=\"slug\"", "id=\"slug-fb\"", "aria-describedby=\"slug-fb\"",
+        "for=\"new-pw\"", "id=\"new-pw\"", "name=\"password\"", "autocomplete=\"new-password\"",
+        "for=\"access-logs\"", "id=\"access-logs\"", "name=\"access_logs\"", "id=\"access-logs-hint\"", "aria-describedby=\"access-logs-hint\"",
+        Ui.controlInlineStyle.className, Ui.controlSmStyle.className,
+        "type=\"checkbox\"", "switch=\"switch\"", "role=\"switch\"",
+        s!"<progress class=\"{Ui.spinBase.className} {Ui.spinSm.className}\" aria-label=\"Syncing\"></progress>", "aria-busy=\"false\"", "aria-label=\"Filter items\"",
+        Ui.cardFooterStyle.className] &&
       !h0.contains s!"<div class=\"{Ui.fieldWrapStyle.className}\"><input type=\"text\" placeholder=\"Search...\"" &&
-      hasAll h1 ["aria-checked=\"true\"", "aria-busy=\"true\"", "aria-invalid=\"true\"", "role=\"alert\"",
+      hasAll h1 ["checked=\"checked\"", "aria-busy=\"true\"", "aria-invalid=\"true\"", "role=\"alert\"",
         "! Invalid slug", "No items", Ui.emptyStateStyle.className]),
     ("[css] Qed.Ui palette, overlay/navigation components, DateTimePicker, & Codec.timestamp",
       let badgeOnlyCss := renderStyleSheet UiBadgeOnly.app.styles
@@ -192,7 +209,9 @@ open CssChecks SyntaxChecks
       let g24 := Ui.monthGrid 2024 2
       -- Neutral palette & overlay/picker CSS auto-discovery / tree-shaking
       hasAll p2Css ["#ffffff", "#09090b", "#18181b", "#fafafa", "#f4f4f5", "#27272a",
-        "@keyframes qedDialogIn", "@keyframes qedToastIn", Ui.dialogSm.className, Ui.tablistStyle.className,
+        "@keyframes qedDialogIn", "@keyframes qedToastIn", "overscroll-behavior: contain;", "::details-content",
+        "interpolate-size: allow-keywords;", "anchor-scope: all;", "position-area: block-end span-inline-end;",
+        Ui.dialogSm.className, Ui.tablistStyle.className,
         Ui.accTriggerStyle.className, Ui.pagBtnActive.className, Ui.toastHostStyle.className,
         Ui.calDaySelected.className, Ui.dtSelectStyle.className] &&
       [Ui.dialogSm.className, Ui.tablistStyle.className, Ui.pagBtnActive.className, Ui.calDaySelected.className,
@@ -212,6 +231,7 @@ open CssChecks SyntaxChecks
       (Timestamp.parse? "2026-12-01T14:30:00Z") == some tsUtc &&
       (Timestamp.parse? "not-a-timestamp").isNone &&
       Ui.formatTzOffset 0 == "UTC" && Ui.formatTzOffset (-480) == "UTC-08:00" && Ui.formatTzOffset 330 == "UTC+05:30" &&
+      (Ui.commonTimezones[0]?.map (·.iana) == some "America/Los_Angeles") &&
       p12 == [.page 1, .ellipsis, .page 5, .page 6, .page 7, .ellipsis, .page 12] &&
       Ui.paginationItems 1 1 1 == [.page 1] && Ui.paginationItems 3 5 1 == [.page 1, .page 2, .page 3, .page 4, .page 5] &&
       Ui.nextTabId phase2Tabs "overview" "ArrowRight" == some "proofs" &&
@@ -220,11 +240,14 @@ open CssChecks SyntaxChecks
       -- Codec.timestamp & Phase 2 rendered HTML + a11yValid
       Html.a11yValid evForm && hasAll evHtml ["type=\"datetime-local\"", "value=\"2026-12-08T14:30\""] &&
       Html.a11yValid vClosed && Html.a11yValid vOpen &&
-      hasAll hClosed ["role=\"tablist\"", "role=\"tab\"", "role=\"tabpanel\"", "aria-expanded=\"true\"",
-        "role=\"region\"", "aria-label=\"Pagination\"", "aria-current=\"page\"", "aria-live=\"polite\"",
+      hasAll hClosed ["role=\"tablist\"", "role=\"tab\"", "id=\"qed-tab-overview\"", "role=\"tabpanel\"", "aria-labelledby=\"qed-tab-overview\"",
+        "<details", "open=\"open\"", "<summary", "data-qed-on-toggle",
+        "popover=\"manual\"", "data-qed-toasts=\"true\"", "role=\"region\"", "aria-live=\"polite\"",
+        "aria-label=\"Pagination\"", "aria-current=\"page\"",
         "aria-haspopup=\"dialog\"", "2026-12-01 06:30 UTC-08:00"] &&
-      !hClosed.contains "role=\"alertdialog\"" &&
-      hasAll hOpen ["role=\"alertdialog\"", "aria-modal=\"true\"", "data-qed-on-escape", "role=\"dialog\"",
+      !hClosed.contains "<dialog" && !hClosed.contains "role=\"alertdialog\"" &&
+      hasAll hOpen ["<dialog", "data-qed-modal=\"true\"", "closedby=\"closerequest\"", "role=\"alertdialog\"", "data-qed-on-close",
+        "role=\"heading\"", "aria-level=\"1\"", "popover=\"auto\"", "data-qed-popover-open=\"true\"", "role=\"dialog\"",
         "aria-label=\"Hour\"", "aria-label=\"Minute\"", "aria-label=\"Timezone\"", "UTC-08:00 (Pacific)"])]
 
 @[noinline] private def runMovedVerChecks (c : TestChecker) : IO Unit := do
@@ -299,8 +322,9 @@ open CssChecks SyntaxChecks
       (Html.render (awaitSample .loading)).contains "<p>Wait</p>" && (Html.render (awaitSample (.failed "boom"))).contains "<p class=\"err\">boom</p>" &&
       (EarlyReturnCheck.app.rehydrate (EarlyReturnCheck.app.dehydrate { x := 5 })).map (·.x) == some 5 && (EarlyReturnCheck.app.rehydrate (EarlyReturnCheck.app.dehydrate { x := -1 })).isNone),
     ("[syn] SelfHostedForm, PythonicShowcase, Json.pathStr",
-      SelfHostedFormKeep.init.picked.isNone && SelfHostedFormKeep.init._form_0 == Ticket.Draft.empty && (Html.render (SelfHostedFormKeep.view SelfHostedFormKeep.init)).contains "disabled" &&
-      !(Html.render (SelfHostedFormKeep.view { picked := none, _form_0 := vd })).contains "disabled" &&
+      let initFormHtml := Html.render (SelfHostedFormKeep.view SelfHostedFormKeep.init)
+      SelfHostedFormKeep.init.picked.isNone && SelfHostedFormKeep.init._form_0 == Ticket.Draft.empty &&
+      hasAll initFormHtml ["<form class=\"qed-form\"", "type=\"submit\"", "data-qed-on-submit="] && !initFormHtml.contains "disabled" &&
       (match Ticket.parse vd with | some t => let sK := SelfHostedFormKeep.update { picked := none, _form_0 := vd } (.set_picked (some t)); let sR := SelfHostedFormReset.update { picked := none, _form_0 := vd } ._form_reset_0; sK.picked.map (·.title.val) == some t.title.val && sK._form_0 == vd && sR.picked.map (·.title.val) == some t.title.val && sR._form_0 == Ticket.Draft.empty | none => false) &&
       [(.classify 5, "low:5"), (.classify 25, "mid:25"), (.classify 80, "high:80"), (.addTag "qed", "tags:2"), (.usePick, "score=4"), (.describeTab (.tagged "ui"), "tag:ui"), (.exprBranches 3 (some 7), "pos:7"), (.exprBranches 0 none, "zero:none")].all (fun (m, want) => (updPy m).label == want) &&
       (updPy (.addTag "lean")).tags.size == 1 && (Html.render (PythonicShowcase.view PythonicShowcase.init)).contains "has-lean" &&

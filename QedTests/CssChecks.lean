@@ -347,14 +347,14 @@ component UiPrimitivesShowcase:
       <Ui.Card title="Settings" subtitle="Verified controls"
         headerAction={<Ui.Badge tone={.success} title="Protected production branch">Healthy</Ui.Badge>}
         footer={<Ui.Button variant={.primary} size={.sm} loading={loading} title="Save settings" onClick={.save}>Save</Ui.Button>}>
-        <Ui.Input label="Slug" placeholder="my-app" hint="Lowercase only" error={"Invalid slug" if showErr else ""} bind:value={slug}/>
+        <Ui.Input label="Slug" id="slug" placeholder="my-app" hint="Lowercase only" error={"Invalid slug" if showErr else ""} bind:value={slug}/>
         <Ui.Input inline={true} size={.sm} ariaLabel="Filter items" placeholder="Search..." value={search} onInput={.setSearch}/>
         <Ui.Input label="New password" inputType="password" id="new-pw" name="password" autocomplete="new-password" value={pw} onInput={.setPw}/>
         <Ui.Textarea label="Summary" rows={3} bind:value={bio}/>
         <Ui.Switch label="Strict tokens" hint="Reject raw hex" bind:checked={strictOn}/>
         <Ui.Switch label="Require verified" title="Enforce verified email" checked={requireVerified} onChange={.setRequireVerified}/>
         <Ui.Checkbox label="Extract CSS" bind:checked={autoCss}/>
-        <Ui.Checkbox label="Access logs" id="access-logs" name="access_logs" checked={accessLogs} onChange={_ => .toggleAccessLogs}/>
+        <Ui.Checkbox label="Access logs" id="access-logs" name="access_logs" hint="Store request logs" checked={accessLogs} onChange={_ => .toggleAccessLogs}/>
       </Ui.Card>
       <Ui.Card title="Links & Feedback">
         <Ui.LinkButton href={UiDemoRoute.detail(1)} variant={.secondary}>Book 1</Ui.LinkButton>

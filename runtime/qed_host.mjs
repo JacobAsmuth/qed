@@ -7,15 +7,35 @@ const resolveWsUrl = (u) => u.startsWith('/') ? (location.protocol === 'https:' 
 const tryRun = (fn, fb) => { try { return fn(); } catch (_) { return fb; } };
 const intAttr = (el, a) => { const n = parseInt(el.getAttribute(a), 10); return Number.isNaN(n) ? null : n; };
 const int0 = (s) => parseInt(s, 10) || 0;
-const payloadFor = (ev, t, e) => (ev === 'keydown' || ev === 'keyup' || ev === 'keypress') ? e.key
+const isIme = (e) => !!(e.isComposing || e.keyCode === 229);
+const EXACT_EV = new Set(['pointerenter', 'pointerleave', 'mouseenter', 'mouseleave', 'close', 'cancel', 'toggle', 'beforetoggle']);
+const TAB_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End']);
+const isKeyEv = (ev) => ev === 'keydown' || ev === 'keyup' || ev === 'keypress';
+const payloadFor = (ev, t, e) => isKeyEv(ev) ? e.key
+  : (ev === 'toggle' || ev === 'beforetoggle') ? (e.newState || (t.open ? 'open' : 'closed'))
   : (ev === 'change' && t.type === 'checkbox') ? (t.checked ? 'true' : 'false') : (t.value != null ? String(t.value) : '');
+const tzOffsetAt = (tz, iso) => tryRun(() => {
+  if (!tz) return '0';
+  const raw = String(iso || '').trim().replace(/[ t]/, 'T'), hasT = raw.includes('T');
+  const hasOff = hasT && /(?:Z|[+-]\d\d(?::?\d\d)?)$/i.test(raw), s = hasOff ? raw.replace(/[+-]\d\d$/, '$&:00') : raw, T = globalThis.Temporal;
+  if (T?.ZonedDateTime) return String(Math.round((hasOff ? T.Instant.from(s).toZonedDateTimeISO(tz) : T.ZonedDateTime.from(`${s}[${tz}]`)).offsetNanoseconds / 6e10));
+  const fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'shortOffset' });
+  const offAt = (ms) => {
+    const m = /GMT([+\-\u2212])(\d+)(?::(\d+))?/.exec(fmt.formatToParts(new Date(ms)).find((x) => x.type === 'timeZoneName')?.value || '');
+    return m ? (m[1] === '+' ? 1 : -1) * (int0(m[2]) * 60 + int0(m[3])) : 0;
+  };
+  const u = Date.parse(hasOff ? s : (hasT ? s + 'Z' : s + 'T00:00:00Z'));
+  if (Number.isNaN(u)) return '0'; if (hasOff) return String(offAt(u));
+  const g = u - offAt(u) * 6e4, cs = [...new Set([offAt(g), offAt(g - 36e5), offAt(g + 36e5)])].sort((a, b) => b - a);
+  return String(cs.find((o) => offAt(u - o * 6e4) === o) ?? cs[0]);
+}, '0');
 
-let active = null, currentApp = null, listenersBound = false;
+let active = null, currentApp = null, listenersBound = false, lastPopParent = null;
 const attached = new Set();
 const remount = (app = currentApp, stateJson, localsJson, isTimeTravel = false) => {
   if (!app) return null;
-  active?.teardown();
-  const root = document.getElementById('app'); if (root) root.innerHTML = '';
+  active?.teardown(); lastPopParent = null;
+  const root = document.getElementById('app'); if (root) root.replaceChildren();
   document.getElementById('qed-state')?.remove();
   if (typeof stateJson === 'string' && stateJson.length > 0) globalThis.__qedHmrState = stateJson;
   const next = mountApp(app, isTimeTravel);
@@ -28,34 +48,64 @@ function ensureEvent(event) {
   const root = document.getElementById('app');
   if (!root || attached.has(event)) return;
   attached.add(event);
-  if (event === 'escape') {
-    window.addEventListener('keydown', (e) => {
-      if (e.key !== 'Escape' || !active) return;
-      const targets = root.querySelectorAll('[data-qed-on-escape]');
-      const top = targets[targets.length - 1];
-      if (top) { const id = intAttr(top, 'data-qed-on-escape'); if (id !== null) { e.preventDefault(); active.fire(top, id); } }
-    });
-    return;
-  }
+  if (event === 'escape') return window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || isIme(e) || !active) return;
+    const ts = root.querySelectorAll?.('[data-qed-on-escape]') || [], top = ts[ts.length - 1], id = top ? intAttr(top, 'data-qed-on-escape') : null;
+    if (id !== null) { e.preventDefault(); active.fire(top, id); }
+  });
   const onA = 'data-qed-on-' + event, rowA = 'data-qed-row-on-' + event, onvA = 'data-qed-onv-' + event;
-  const exactTarget = event === 'pointerenter' || event === 'pointerleave' || event === 'mouseenter' || event === 'mouseleave';
-  root.addEventListener(event, (e) => {
-    const et = active && e.target; if (!et?.closest) return;
-    if (event === 'click' && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
-      const a = et.closest('a[href], [data-qed-link]'), href = a && !a.target && !a.hasAttribute('download') && !a.hasAttribute('data-qed-external') ? (a.getAttribute('href') || '') : null;
-      if (href !== null && !href.startsWith('/_qed/') && (a.hasAttribute('data-qed-link') || (href.startsWith('/') && !href.startsWith('//')))) { e.preventDefault(); history.pushState({}, '', href); active.urlChanged(href); return; }
-    }
-    const nt = exactTarget ? (et.hasAttribute(onA) ? et : null) : et.closest(`[${onA}]`);
-    if (nt) { if (event === 'submit') e.preventDefault(); const id = intAttr(nt, onA); if (id !== null) active.fire(nt, id); }
-    const rt = exactTarget ? (et.hasAttribute(rowA) ? et : null) : et.closest(`[${rowA}]`), list = rt?.closest('[data-qed-list]');
-    if (rt && event === 'submit') e.preventDefault();
+  const exactTarget = EXACT_EV.has(event), isKey = isKeyEv(event);
+  const findT = (et, a) => exactTarget ? (et.hasAttribute(a) ? et : null) : et.closest(`[${a}]`);
+  const dispatchEl = (et, e) => {
+    let fired = false;
+    const nt = findT(et, onA);
+    if (nt) { if (event === 'submit') e.preventDefault?.(); const id = intAttr(nt, onA); if (id !== null) { active.fire(nt, id); fired = true; } }
+    const rt = findT(et, rowA), list = rt?.closest('[data-qed-list]');
+    if (rt && event === 'submit') e.preventDefault?.();
     if (list) {
       const evIdx = rt.getAttribute(rowA), listId = intAttr(list, 'data-qed-list');
       let row = rt, rowIdx = 0; while (row && row.parentNode !== list) row = row.parentNode;
-      if (evIdx !== null && row && listId !== null) { for (let p = row.previousSibling; p; p = p.previousSibling) rowIdx++; active.fire(rt, listId, evIdx + ':' + rowIdx); }
+      if (evIdx !== null && row && listId !== null) { for (let p = row.previousSibling; p; p = p.previousSibling) rowIdx++; active.fire(rt, listId, evIdx + ':' + rowIdx); fired = true; }
     }
-    const vt = et.closest(`[${onvA}]`);
-    if (vt) { const id = intAttr(vt, onvA); if (id !== null) active.fire(vt, id, payloadFor(event, vt, e)); }
+    const vt = findT(et, onvA);
+    if (vt) { const id = intAttr(vt, onvA); if (id !== null) { active.fire(vt, id, payloadFor(event, vt, e)); fired = true; } }
+    return fired;
+  };
+  root.addEventListener(event, (e) => {
+    if (isKey && isIme(e)) return;
+    const et = active && e.target; if (!et?.closest) return;
+    if (event === 'close' && et.localName === 'dialog' && et.__qedClosing) { et.__qedClosing = false; return; }
+    if (event === 'toggle') {
+      if (et.localName === 'details') {
+        if (et.__qedOpen === et.open) return;
+        const nm = !et.open && et.getAttribute('name');
+        if (nm) {
+          const esc = globalThis.CSS?.escape?.(nm) ?? nm.replace(/["\\]/g, '\\$&');
+          if ([...(document.querySelectorAll?.(`details[name="${esc}"]`) || [])].some((o) => o !== et && o.open && !o.__qedOpen))
+            return setTimeout(() => { if (active && et.isConnected && et.__qedOpen !== et.open) { et.__qedOpen = et.open; dispatchEl(et, e); } }, 0);
+        }
+        et.__qedOpen = et.open;
+      } else if (et.hasAttribute('popover')) {
+        if (e.newState !== 'closed' || !et.__qedPopOpen) return;
+        et.__qedPopOpen = false; const pp = lastPopParent = et.parentNode; setTimeout(() => { if (lastPopParent === pp) lastPopParent = null; }, 0);
+      }
+    }
+    if (event === 'click') {
+      if (lastPopParent && et.closest('[aria-haspopup="dialog"]')?.parentNode === lastPopParent) { lastPopParent = null; return; }
+      if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+        const a = et.closest('a[href], [data-qed-link]'), href = a && !a.target && !a.hasAttribute('download') && !a.hasAttribute('data-qed-external') ? (a.getAttribute('href') || '') : null;
+        if (href !== null && !href.startsWith('/_qed/') && (a.hasAttribute('data-qed-link') || (href.startsWith('/') && !href.startsWith('//')))) { e.preventDefault(); history.pushState({}, '', href); active.urlChanged(href); return; }
+      }
+    }
+    const tablist = event === 'keydown' && !e.altKey && !e.ctrlKey && !e.metaKey && TAB_KEYS.has(e.key) && et.closest('[role="tab"]') ? et.closest('[role="tablist"]') : null;
+    const qedForm = event === 'submit' ? et.closest('form[data-qed-form]') : null;
+    if (qedForm) e.preventDefault?.();
+    const fired = dispatchEl(et, e);
+    if (fired && tablist) {
+      const sel = tablist.querySelector?.('[role="tab"][aria-selected="true"]');
+      if (sel) { e.preventDefault?.(); sel.focus?.(); sel.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }); }
+    }
+    if (fired && qedForm) { const inv = qedForm.querySelector?.('[aria-invalid="true"]'); (inv?.matches?.('input,select,textarea,button,[tabindex]') ? inv : inv?.querySelector?.('input,select,textarea,button'))?.focus?.(); }
   }, true);
 }
 
@@ -64,6 +114,7 @@ function mountApp(app, isTimeTravel = false) {
   if (!listenersBound) {
     listenersBound = true;
     window.addEventListener('pagehide', () => active?.teardown());
+    window.addEventListener('pageshow', (e) => { if (e.persisted && currentApp) remount(currentApp, tryRun(() => active?.dehydrate(), ''), tryRun(() => active?.snapshot(), '')); });
     window.addEventListener('popstate', () => active?.urlChanged(location.pathname + location.search));
   }
   let disposed = false;
@@ -118,7 +169,7 @@ function mountApp(app, isTimeTravel = false) {
       case 'history.back': case 'history.forward': history[kind.slice(8)](); break;
       case 'clipboard.write': navigator.clipboard?.writeText(a).catch(() => {}); break;
       case 'dom.focus': case 'dom.blur': case 'dom.select': document.getElementById(a)?.[kind.slice(4)]?.(); break;
-      case 'dom.scrollIntoView': document.getElementById(a)?.scrollIntoView({ behavior: 'smooth' }); break;
+      case 'dom.scrollIntoView': document.getElementById(a)?.scrollIntoView?.({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ? 'instant' : 'smooth' }); break;
       case 'document.title': document.title = a; break;
       case 'signal.set': g.setSignal(a, b); break;
       case 'event.listen': ensureEvent(a); break;
@@ -153,6 +204,8 @@ function mountApp(app, isTimeTravel = false) {
       case 'timer.afterKeyed': clearKeyed(a); timers.set(a, setTimeout(() => { timers.delete(a); if (!disposed) effectDone(id, ''); }, int0(b))); break;
       case 'random.int': { const lo = int0(a), hi = int0(b); effectDone(id, String(lo + Math.floor(Math.random() * (hi - lo + 1)))); break; }
       case 'tz.offset': effectDone(id, String(-new Date().getTimezoneOffset())); break;
+      case 'tz.iana': effectDone(id, tryRun(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', 'UTC')); break;
+      case 'tz.offsetAt': effectDone(id, tzOffsetAt(a, b)); break;
       case 'file.pick': pickFile(a, id, 0, false); break;
       case 'file.pickBytes': pickFile(a, id, int0(b), true); break;
       default: console.warn('qed: unknown result effect', kind);
@@ -196,7 +249,7 @@ function mountApp(app, isTimeTravel = false) {
   return active;
 }
 
-let oneTapStarted = false;
+let oneTapStarted = false, gsiPol = null;
 function initGoogleOneTap() {
   if (oneTapStarted || typeof document === 'undefined' || !document.querySelector('a[href^="/_qed/auth/login"]')) return;
   oneTapStarted = true;
@@ -210,7 +263,10 @@ function initGoogleOneTap() {
       gsi.prompt();
     };
     if (globalThis.google?.accounts?.id) return start();
-    document.head.appendChild(Object.assign(document.createElement('script'), { src: 'https://accounts.google.com/gsi/client', async: true, defer: true, onload: start }));
+    const url = 'https://accounts.google.com/gsi/client';
+    gsiPol ||= tryRun(() => globalThis.trustedTypes?.createPolicy('qed-gsi', { createScriptURL: (u) => { if (u === url) return u; throw new TypeError('blocked script URL'); } }), null);
+    const s = Object.assign(document.createElement('script'), { async: true, defer: true, onload: start });
+    s.src = gsiPol ? gsiPol.createScriptURL(url) : url; document.head.appendChild(s);
   }).catch(() => {});
 }
 

@@ -168,12 +168,16 @@ qedGenSnu (snu_dataTestid, "data-testid") (snu_dataQedLink, "data-qed-link") (sn
   (snu_ariaHaspopup, "aria-haspopup") (snu_ariaControls, "aria-controls") (snu_rows, "rows") (snu_cols, "cols")
   (snu_min, "min") (snu_max, "max") (snu_step, "step") (snu_tabindex, "tabindex") (snu_target, "target")
   (snu_rel, "rel") (snu_accept, "accept") (snu_autocomplete, "autocomplete")
+  (snu_popover, "popover") (snu_closedby, "closedby") (snu_inputmode, "inputmode") (snu_enterkeyhint, "enterkeyhint")
+  (snu_autocorrect, "autocorrect") (snu_autocapitalize, "autocapitalize") (snu_spellcheck, "spellcheck")
+  (snu_dataQedModal, "data-qed-modal") (snu_dataQedPopoverOpen, "data-qed-popover-open") (snu_dataQedToasts, "data-qed-toasts")
 qedGenSa (sa_click, "click") (sa_input, "input") (sa_change, "change") (sa_keydown, "keydown") (sa_keyup, "keyup")
   (sa_escape, "escape") (sa_submit, "submit") (sa_blur, "blur") (sa_focus, "focus") (sa_dblclick, "dblclick")
   (sa_mousedown, "mousedown") (sa_mouseup, "mouseup") (sa_mouseover, "mouseover") (sa_mouseout, "mouseout")
   (sa_mouseenter, "mouseenter") (sa_mouseleave, "mouseleave") (sa_pointerover, "pointerover") (sa_pointerout, "pointerout")
   (sa_pointerenter, "pointerenter") (sa_pointerleave, "pointerleave") (sa_disabled, "disabled") (sa_required, "required")
   (sa_checked, "checked") (sa_readonly, "readonly") (sa_selected, "selected") (sa_multiple, "multiple") (sa_hidden, "hidden")
+  (sa_close, "close") (sa_cancel, "cancel") (sa_toggle, "toggle") (sa_open, "open") (sa_switch, "switch") (sa_novalidate, "novalidate")
 qedGenNv (nv_div, "div") (nv_span, "span") (nv_p, "p") (nv_a, "a") (nv_button, "button") (nv_form, "form") (nv_label, "label")
   (nv_ul, "ul") (nv_ol, "ol") (nv_li, "li") (nv_h1, "h1") (nv_h2, "h2") (nv_h3, "h3") (nv_h4, "h4") (nv_h5, "h5") (nv_h6, "h6")
   (nv_section, "section") (nv_article, "article") (nv_aside, "aside") (nv_header, "header") (nv_footer, "footer") (nv_main, "main")
@@ -181,7 +185,7 @@ qedGenNv (nv_div, "div") (nv_span, "span") (nv_p, "p") (nv_a, "a") (nv_button, "
   (nv_small, "small") (nv_b, "b") (nv_i, "i") (nv_u, "u") (nv_s, "s") (nv_mark, "mark") (nv_time, "time") (nv_kbd, "kbd")
   (nv_table, "table") (nv_thead, "thead") (nv_tbody, "tbody") (nv_tr, "tr") (nv_td, "td") (nv_th, "th") (nv_select, "select")
   (nv_option, "option") (nv_textarea, "textarea") (nv_fieldset, "fieldset") (nv_legend, "legend") (nv_figure, "figure")
-  (nv_figcaption, "figcaption") (nv_summary, "summary")
+  (nv_figcaption, "figcaption") (nv_summary, "summary") (nv_dialog, "dialog") (nv_details, "details") (nv_progress, "progress")
 qedGenStepP .normal false (step_div, "div") (step_section, "section") (step_article, "article") (step_aside, "aside")
   (step_header, "header") (step_footer, "footer") (step_main, "main") (step_nav, "nav") (step_blockquote, "blockquote")
   (step_pre, "pre") (step_fieldset, "fieldset") (step_figure, "figure") (step_figcaption, "figcaption") (step_hr, "hr")
@@ -190,7 +194,7 @@ qedGenStepP .ulOl false (step_ul, "ul") (step_ol, "ol")
 qedGenStepP .table false (step_table, "table")
 qedGenStepPI (step_span, "span") (step_strong, "strong") (step_em, "em") (step_code, "code") (step_small, "small")
   (step_b, "b") (step_i, "i") (step_u, "u") (step_s, "s") (step_mark, "mark") (step_time, "time") (step_kbd, "kbd")
-  (step_img, "img") (step_br, "br") (step_legend, "legend")
+  (step_img, "img") (step_br, "br") (step_legend, "legend") (step_dialog, "dialog") (step_progress, "progress")
 qedGenStepI .normal true (step_button, "button") (step_a, "a") (step_summary, "summary")
 qedGenStepI .normal false (step_input, "input") (step_label, "label")
 qedGenStepI .textarea true (step_textarea, "textarea")
@@ -208,6 +212,8 @@ theorem valid_onCheck {msg : Type} (f : Bool → msg) : (Qed.onCheck f).valid = 
 theorem valid_vOnCheck {σ msg : Type} (s : σ) (f : σ → Bool → msg) : (VAttr.eval s (V.onCheck' f)).valid = true := sa_change
 theorem step_form : stepHtmlCtx { mode := .normal, inP := false, interactive := false, inForm := false } "form" =
     some { mode := .normal, inP := false, interactive := false, inForm := true } := rfl
+theorem step_details (f : Bool) : stepHtmlCtx { mode := .normal, inP := false, interactive := false, inForm := f } "details" =
+    some { mode := .normal, inP := false, interactive := false, inForm := f } := mk_normalStep "details" .normal false false false false rfl false false f false false rfl rfl rfl rfl
 
 end ValidLemmas
 end Qed

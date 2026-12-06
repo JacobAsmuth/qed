@@ -5,15 +5,24 @@
   if (window.__qedDevClientActive) return;
   window.__qedDevClientActive = true;
 
-  let lastId = null, lastStatus = null, lastError = '', overlayDismissedFor = null, toastTimer = null, inFlight = false, offlineCount = 0;
+  let lastId = null, lastStatus = null, lastError = '', overlayDismissedFor = null, hidingOverlay = false, toastTimer = null, inFlight = false, offlineCount = 0;
   let sseUrl = document.querySelector('meta[name="qed-dev-sse"]')?.getAttribute('content') || '', eventSource = null, sseConnected = false, pollTimer = null;
   let drawerOpen = false, stateFilter = '', history = [], activeSnapIdx = -1, timeTravelActive = false, prevInFlightHttp = 0, pendingPredictIdx = -1;
   const MAX_HISTORY = 200;
 
-  const host = Object.assign(document.createElement('div'), { id: '__qed-dev-ui' }), shadow = host.attachShadow({ mode: 'open' });
-  shadow.innerHTML = `<style>
+  const h = (tag, props, ...kids) => {
+    const el = document.createElement(tag);
+    if (typeof props === 'string') el.className = props;
+    else if (props) for (const [k, v] of Object.entries(props)) if (v != null && v !== false) {
+      if (k === 'class') el.className = v; else if (k === 'style') el.style.cssText = v;
+      else if (k.startsWith('data-') || k.startsWith('aria-') || k === 'closedby') el.setAttribute(k, String(v)); else el[k] = v;
+    }
+    for (const k of kids) if (k != null && k !== false) el.append(k);
+    return el;
+  };
+  const CSS_TEXT = `
     :host{all:initial;--bg:rgba(15,23,42,.94);--bd:rgba(148,163,184,.28);--bds:rgba(148,163,184,.14);--fg:#e2e8f0;--hi:#f8fafc;--mut:#94a3b8;--dim:#64748b;--acc:#7dd3fc;--abg:rgba(56,189,248,.16);--ok:#86efac;--warn:#fcd34d;--err:#fca5a5;--sans:ui-sans-serif,system-ui,-apple-system,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-    *{box-sizing:border-box} .drawer.open,.backdrop.open,.dt-pane.active,.dt-tt-banner.show{display:flex}
+    *{box-sizing:border-box} .drawer.open,.dt-pane.active,.dt-tt-banner.show{display:flex}
     .dt-brand,.dt-toolbar,.dt-row-title,.dt-row-meta,.hdr-actions,.title{display:flex;align-items:center}
     .dt-hdr,.hdr,.dt-row-top,.dt-tt-banner{display:flex;align-items:center;justify-content:space-between;gap:8px}
     .dt-list,.dt-row,.dt-pane{display:flex;flex-direction:column} .dt-pane{display:none;flex:1;min-height:0}
@@ -39,44 +48,63 @@
     .dt-row-top,.dt-row-title,.dt-row-meta{gap:6px} .dt-row-title{font-size:12px;font-weight:600;color:#f1f5f9;min-width:0} .dt-idx,.dt-time{font-family:var(--mono);font-size:10.5px} .dt-idx{color:var(--mut)} .dt-time{color:var(--dim)} .dt-diff{font:11px/1.4 var(--mono);color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     .dt-pred{padding:1px 5px;border-radius:4px} .dt-pred.pending{background:rgba(245,158,11,.2);color:var(--warn)} .dt-pred.hit{background:rgba(34,197,94,.18);color:var(--ok)} .dt-pred.rollback{background:rgba(239,68,68,.22);color:var(--err)}
     .dt-ftr,.ftr{display:flex;justify-content:space-between;border-top:1px solid var(--bds)} .dt-ftr{padding:6px 10px;font-size:10.5px;color:var(--dim)}
-    .backdrop{position:fixed;inset:0;z-index:2147483647;background:rgba(15,23,42,.78);backdrop-filter:blur(4px);display:none;align-items:flex-start;justify-content:center;padding:48px 20px;overflow:auto;font-family:var(--sans)}
-    .card{width:min(860px,100%);background:#0f172a;border:1px solid rgba(239,68,68,.45)} .hdr{padding:14px 18px;background:rgba(239,68,68,.14);border-bottom:1px solid rgba(239,68,68,.28)} .hdr-actions,.title{gap:8px} .title{font-size:14px;font-weight:600;color:var(--err)}
-    .body{padding:18px;max-height:70vh;font-size:13px;line-height:1.55;color:#f1f5f9} .file-link{color:var(--acc);text-decoration:underline dotted;cursor:pointer;border-radius:3px;padding:0 2px} .file-link:hover{background:var(--abg);color:#bae6fd} .ftr{padding:10px 18px;font-size:12px;color:var(--mut);gap:12px;flex-wrap:wrap}
-  </style>
-  <div class="toast" id="toast"><span class="dot" id="dot"></span><span id="msg"></span></div>
-  <button class="pill" id="pill" title="Toggle Qed DevTools (Alt+Shift+Q)"><span class="dot ok" id="pill-dot"></span><span>Qed</span><span class="pill-badge" id="pill-badge">0</span></button>
-  <aside class="drawer" id="drawer" aria-label="Qed DevTools">
-    <div class="dt-hdr"><div class="dt-brand"><span>Qed DevTools</span><span class="dt-chip poll" id="dt-transport">Poll</span></div><button class="dt-btn" id="dt-close" title="Close (Alt+Shift+Q)">Close</button></div>
-    <div class="dt-tabs"><button class="dt-tab active" id="tab-state">State</button><button class="dt-tab" id="tab-actions">Actions &amp; Time-Travel <span class="dt-count" id="tab-count">0</span></button></div>
-    <div class="dt-tt-banner" id="tt-banner"><span id="tt-label">Time-travel active</span><button class="dt-btn warn" id="tt-resume">Resume Latest</button></div>
-    <div class="dt-pane active" id="pane-state"><div class="dt-toolbar"><input class="dt-search" id="state-filter" type="search" placeholder="Filter state keys or values…" /><button class="dt-btn" id="copy-state">Copy JSON</button></div><pre class="dt-json" id="state-json">{}</pre></div>
-    <div class="dt-pane" id="pane-actions"><div class="dt-toolbar"><span style="font-size:11.5px;color:#94a3b8;flex:1">Snapshots are rehydrated via verified Lean codecs</span><button class="dt-btn" id="clear-actions">Clear</button></div><div class="dt-list" id="action-list"><div class="dt-empty">No actions recorded yet.</div></div></div>
-    <div class="dt-ftr"><span>Alt+Shift+Q to toggle</span><span id="dt-meta">Dev only · excluded from dist/</span></div>
-  </aside>
-  <div class="backdrop" id="backdrop" role="dialog" aria-modal="true" aria-label="Qed build error"><div class="card">
-    <div class="hdr"><div class="title"><span class="dot error"></span><span>Build / Proof Error</span></div><div class="hdr-actions"><button class="close" id="copy-err">Copy Error</button><button class="close" id="close">Dismiss (Esc)</button></div></div>
-    <pre class="body" id="errbody"></pre>
-    <div class="ftr"><span>Fix the error and save: Qed will hot-reload automatically.</span><span>Click any file:line to open in editor or copy location.</span></div>
-  </div></div>`;
+    .backdrop{margin:48px auto auto;padding:0;border:0;background:transparent;width:min(860px,calc(100vw - 40px));max-width:none;max-height:calc(100vh - 96px);overflow:visible;font-family:var(--sans)}
+    .backdrop:modal{overscroll-behavior:contain} .backdrop::backdrop{background:rgba(15,23,42,.78);backdrop-filter:blur(4px);overflow:hidden;overscroll-behavior:contain}
+    .card{width:100%;background:#0f172a;border:1px solid rgba(239,68,68,.45)} .hdr{padding:14px 18px;background:rgba(239,68,68,.14);border-bottom:1px solid rgba(239,68,68,.28)} .hdr-actions,.title{gap:8px} .title{font-size:14px;font-weight:600;color:var(--err)}
+    .body{padding:18px;max-height:70vh;font-size:13px;line-height:1.55;color:#f1f5f9} .file-link{color:var(--acc);text-decoration:underline dotted;cursor:pointer;border-radius:3px;padding:0 2px} .file-link:hover{background:var(--abg);color:#bae6fd} .ftr{padding:10px 18px;font-size:12px;color:var(--mut);gap:12px;flex-wrap:wrap}`;
+
+  const btn = (cls, id, ...a) => h('button', { class: cls, id, type: 'button' }, ...a);
+  const host = Object.assign(document.createElement('div'), { id: '__qed-dev-ui' }), shadow = host.attachShadow({ mode: 'open' });
+  shadow.replaceChildren(
+    h('style', null, CSS_TEXT),
+    h('div', { class: 'toast', id: 'toast' }, h('span', { class: 'dot', id: 'dot' }), h('span', { id: 'msg' })),
+    h('button', { class: 'pill', id: 'pill', type: 'button', title: 'Toggle Qed DevTools (Alt+Shift+Q)' }, h('span', { class: 'dot ok', id: 'pill-dot' }), h('span', null, 'Qed'), h('span', { class: 'pill-badge', id: 'pill-badge' }, '0')),
+    h('aside', { class: 'drawer', id: 'drawer', 'aria-label': 'Qed DevTools' },
+      h('div', 'dt-hdr', h('div', 'dt-brand', h('span', null, 'Qed DevTools'), h('span', { class: 'dt-chip poll', id: 'dt-transport' }, 'Poll')), h('button', { class: 'dt-btn', id: 'dt-close', type: 'button', title: 'Close (Alt+Shift+Q)' }, 'Close')),
+      h('div', 'dt-tabs', btn('dt-tab active', 'tab-state', 'State'), btn('dt-tab', 'tab-actions', 'Actions & Time-Travel ', h('span', { class: 'dt-count', id: 'tab-count' }, '0'))),
+      h('div', { class: 'dt-tt-banner', id: 'tt-banner' }, h('span', { id: 'tt-label' }, 'Time-travel active'), btn('dt-btn warn', 'tt-resume', 'Resume Latest')),
+      h('div', { class: 'dt-pane active', id: 'pane-state' },
+        h('div', 'dt-toolbar', h('input', { class: 'dt-search', id: 'state-filter', type: 'search', placeholder: 'Filter state keys or values…' }), btn('dt-btn', 'copy-state', 'Copy JSON')),
+        h('pre', { class: 'dt-json', id: 'state-json' }, '{}')),
+      h('div', { class: 'dt-pane', id: 'pane-actions' },
+        h('div', 'dt-toolbar', h('span', { style: 'font-size:11.5px;color:#94a3b8;flex:1' }, 'Snapshots are rehydrated via verified Lean codecs'), btn('dt-btn', 'clear-actions', 'Clear')),
+        h('div', { class: 'dt-list', id: 'action-list' }, h('div', 'dt-empty', 'No actions recorded yet.'))),
+      h('div', 'dt-ftr', h('span', null, 'Alt+Shift+Q to toggle'), h('span', { id: 'dt-meta' }, 'Dev only · excluded from dist/'))),
+    h('dialog', { class: 'backdrop', id: 'backdrop', closedby: 'any', 'aria-label': 'Qed build error' },
+      h('div', 'card',
+        h('div', 'hdr', h('div', 'title', h('span', 'dot error'), h('span', null, 'Build / Proof Error')), h('div', 'hdr-actions', btn('close', 'copy-err', 'Copy Error'), btn('close', 'close', 'Dismiss (Esc)'))),
+        h('pre', { class: 'body', id: 'errbody' }),
+        h('div', 'ftr', h('span', null, 'Fix the error and save: Qed will hot-reload automatically.'), h('span', null, 'Click any file:line to open in editor or copy location.')))));
 
   const mountUi = () => { if (document.body && !host.isConnected) document.body.appendChild(host); };
   document.body ? mountUi() : document.addEventListener('DOMContentLoaded', mountUi, { once: true });
   const $ = (id) => shadow.getElementById(id), tryCall = (fn, fb) => { try { return fn(); } catch (_) { return fb; } };
-  const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }, esc = (s) => String(s).replace(/[&<>"]/g, (c) => ESC[c]);
   const setChip = (id, textContent, className) => Object.assign($(id), { textContent, className });
-  const copyText = (text, onDone) => navigator.clipboard?.writeText ? navigator.clipboard.writeText(text).then(onDone, () => {}) : tryCall(() => {
-    const ta = Object.assign(document.createElement('textarea'), { value: text }); ta.style.cssText = 'position:fixed;opacity:0';
-    document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); onDone();
-  });
-  const copyFromBtn = (text, btn, orig) => copyText(text, () => { btn.textContent = 'Copied!'; setTimeout(() => { btn.textContent = orig; }, 1200); });
+  const copyText = (text, onDone) => navigator.clipboard?.writeText?.(text).then(onDone, () => {});
+  const copyFromBtn = (text, btnEl, orig) => copyText(text, () => { btnEl.textContent = 'Copied!'; setTimeout(() => { btnEl.textContent = orig; }, 1200); });
   const hideToast = () => { clearTimeout(toastTimer); toastTimer = null; $('toast').classList.remove('show'); };
   const showToast = (kind, text, ms = 0) => { mountUi(); hideToast(); $('dot').className = $('pill-dot').className = 'dot ' + kind; $('msg').textContent = text; $('toast').classList.add('show'); if (ms > 0) toastTimer = setTimeout(hideToast, ms); };
-  const showOverlay = (errText) => {
-    mountUi(); $('backdrop').classList.add('open');
-    $('errbody').innerHTML = esc(errText || 'Build failed. Check terminal output for details.').replace(/([A-Za-z0-9_./-]+\.(?:lean|mjs|rs|css)):(\d+)(?::(\d+))?/g,
-      (full, f, l, c) => `<a class="file-link" data-loc="${full}" href="vscode://file/${encodeURI(f)}:${l}:${c || '1'}" title="Click to open ${full} (Alt+click to copy)">${full}</a>`);
+  const dlg = $('backdrop');
+  dlg.addEventListener('close', () => { if (hidingOverlay) hidingOverlay = false; else overlayDismissedFor = lastError; });
+  if (!('closedBy' in (globalThis.HTMLDialogElement?.prototype || {}))) {
+    const out = (e) => { const r = e.target === dlg && dlg.getBoundingClientRect(); return r && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom); };
+    let down = false; dlg.addEventListener('pointerdown', (e) => { down = out(e); });
+    dlg.addEventListener('pointerup', (e) => { if (down && out(e) && dlg.open) dlg.close(); down = false; });
+  }
+  const splitRe = (s, re, mk) => {
+    const out = []; let last = 0, m; re.lastIndex = 0;
+    while ((m = re.exec(s)) !== null) { if (m.index > last) out.push(s.slice(last, m.index)); out.push(mk(m)); last = m.index + m[0].length; }
+    if (last < s.length) out.push(s.slice(last)); return out;
   };
-  const hideOverlay = () => $('backdrop').classList.remove('open'), dismissOverlay = () => { overlayDismissedFor = lastError; hideOverlay(); };
+  const showOverlay = (errText) => {
+    mountUi(); hidingOverlay = false;
+    $('errbody').replaceChildren(...splitRe(errText || 'Build failed. Check terminal output for details.',
+      /([A-Za-z0-9_./-]+\.(?:lean|mjs|rs|css)):(\d+)(?::(\d+))?/g,
+      ([full, f, l, c]) => h('a', { class: 'file-link', 'data-loc': full, href: `vscode://file/${encodeURI(f)}:${l}:${c || '1'}`, title: `Click to open ${full} (Alt+click to copy)` }, full)));
+    if (!dlg.open) tryCall(() => dlg.showModal ? dlg.showModal() : dlg.setAttribute('open', ''));
+  };
+  const hideOverlay = () => { if (dlg.open) { if (dlg.close) { hidingOverlay = true; tryCall(() => dlg.close()); } else dlg.removeAttribute('open'); } };
+  const dismissOverlay = () => { overlayDismissedFor = lastError; hideOverlay(); };
 
   const tryJson = (s) => s ? tryCall(() => JSON.parse(s), null) : null;
   const fmtShort = (v) => v === null ? 'null' : v === undefined ? '∅' : typeof v === 'string' ? JSON.stringify(v.length > 22 ? v.slice(0, 20) + '…' : v)
@@ -107,7 +135,7 @@
     const matched = text.split('\n').filter((ln) => ln.toLowerCase().includes(q));
     if (!matched.length) return (el.textContent = `(no matches for "${stateFilter}")`);
     const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
-    el.innerHTML = matched.map((ln) => esc(ln).replace(re, (m) => `<mark>${m}</mark>`)).join('\n');
+    el.replaceChildren(...matched.flatMap((ln, i) => (i ? ['\n'] : []).concat(splitRe(ln, re, (m) => h('mark', null, m[0])))));
   };
   const updateBadge = () => setChip('pill-badge', timeTravelActive ? `TT #${activeSnapIdx}` : String(history.length), timeTravelActive ? 'pill-badge tt' : 'pill-badge');
   const renderActionsPane = () => {
@@ -115,10 +143,15 @@
     const showTt = timeTravelActive && activeSnapIdx >= 0 && activeSnapIdx < history.length;
     if (showTt) $('tt-label').textContent = `Time-travel: snapshot #${activeSnapIdx} of #${history.length - 1}`;
     $('tt-banner').classList.toggle('show', showTt);
-    $('action-list').innerHTML = !history.length ? '<div class="dt-empty">No actions recorded yet.</div>' : history.map((e, i) => {
-      const cur = i === activeSnapIdx, diff = esc(e.diff), pred = e.predict ? `<span class="dt-pred ${e.predict}">${PRED_TEXT[e.predict] || e.predict}</span>` : '';
-      return `<div class="dt-row${cur ? ' current' : ''}"><div class="dt-row-top"><div class="dt-row-title"><span class="dt-idx">#${i}</span><span>${esc(e.label)}</span>${pred}</div><div class="dt-row-meta"><span class="dt-time">${fmtTime(e.ts)}</span><button class="dt-btn${cur ? '' : ' primary'}" data-jump="${i}">${cur ? 'Current' : 'Jump'}</button></div></div><div class="dt-diff" title="${diff}">${diff}</div></div>`;
-    }).reverse().join('');
+    if (!history.length) return $('action-list').replaceChildren(h('div', 'dt-empty', 'No actions recorded yet.'));
+    $('action-list').replaceChildren(...history.map((e, i) => {
+      const cur = i === activeSnapIdx;
+      return h('div', cur ? 'dt-row current' : 'dt-row',
+        h('div', 'dt-row-top',
+          h('div', 'dt-row-title', h('span', 'dt-idx', `#${i}`), h('span', null, e.label), e.predict ? h('span', `dt-pred ${e.predict}`, PRED_TEXT[e.predict] || e.predict) : null),
+          h('div', 'dt-row-meta', h('span', 'dt-time', fmtTime(e.ts)), h('button', { class: cur ? 'dt-btn' : 'dt-btn primary', type: 'button', 'data-jump': i }, cur ? 'Current' : 'Jump'))),
+        h('div', { class: 'dt-diff', title: e.diff }, e.diff));
+    }).reverse());
   };
   const renderDevTools = () => drawerOpen ? (renderStatePane(), renderActionsPane()) : updateBadge();
   const jumpToSnapshot = (idx) => {
@@ -190,16 +223,12 @@
     'copy-state': () => copyFromBtn(prettyState(), $('copy-state'), 'Copy JSON'), 'tt-resume': () => history.length && jumpToSnapshot(history.length - 1),
     'clear-actions': () => { const c = curSnap(); history = c ? [{ ...c, label: 'snapshot', diff: 'baseline' }] : []; pendingPredictIdx = -1; resetToLatest(); },
     'copy-err': () => copyFromBtn(lastError || $('errbody').textContent || '', $('copy-err'), 'Copy Error'), close: dismissOverlay,
-    backdrop: (e) => e.target === $('backdrop') && dismissOverlay(),
     'action-list': (e) => { const idx = parseInt(e.target?.closest?.('button[data-jump]')?.getAttribute('data-jump'), 10); if (!Number.isNaN(idx)) jumpToSnapshot(idx); },
     errbody: (e) => { const a = e.target?.closest?.('a.file-link'); if (a && (e.altKey || e.metaKey || e.ctrlKey)) { e.preventDefault(); const loc = a.getAttribute('data-loc') || ''; copyText(loc, () => showToast('ok', `Copied ${loc}`, 1400)); } },
   };
   for (const [id, fn] of Object.entries(clicks)) $(id).addEventListener('click', fn);
   $('state-filter').addEventListener('input', (e) => { stateFilter = e.target.value || ''; renderStatePane(); });
-  window.addEventListener('keydown', (e) => {
-    if (e.altKey && e.shiftKey && (e.key === 'Q' || e.key === 'q')) { e.preventDefault(); toggleDrawer(); }
-    else if (e.key === 'Escape' && $('backdrop').classList.contains('open')) dismissOverlay();
-  });
+  window.addEventListener('keydown', (e) => { if (e.altKey && e.shiftKey && (e.key === 'Q' || e.key === 'q')) { e.preventDefault(); toggleDrawer(); } else if (e.key === 'Escape' && dlg.open && !dlg.matches?.(':modal')) dismissOverlay(); });
 
   const updateTransport = () => setChip('dt-transport', sseConnected ? 'SSE' : 'Poll', sseConnected ? 'dt-chip' : 'dt-chip poll');
   async function applyUpdate(st) {
@@ -230,7 +259,7 @@
   }
   const pollIfVisible = () => !document.hidden && !sseConnected && poll();
   const startPoll = () => { if (!pollTimer) pollTimer = setInterval(pollIfVisible, 180); }, stopPoll = () => { clearInterval(pollTimer); pollTimer = null; };
-  const closeSse = () => { if (eventSource) { tryCall(() => eventSource.close()); eventSource = null; } }, onSseDown = () => { sseConnected = false; updateTransport(); startPoll(); };
+  const closeSse = () => { if (eventSource) { tryCall(() => eventSource.close()); eventSource = null; } sseConnected = false; }, onSseDown = () => { sseConnected = false; updateTransport(); startPoll(); };
   function connectSse() {
     if (!sseUrl || typeof EventSource === 'undefined') return startPoll();
     closeSse();
@@ -247,6 +276,7 @@
     catch (_) { if (++offlineCount >= 2 && lastStatus !== 'reconnecting') { lastStatus = 'reconnecting'; showToast('building', 'Restarting server…'); } }
     finally { inFlight = false; }
   }
-  document.addEventListener('visibilitychange', pollIfVisible); window.addEventListener('beforeunload', () => { stopPoll(); closeSse(); });
-  sseUrl ? connectSse() : startPoll(); poll();
+  const startDev = () => { sseUrl ? connectSse() : startPoll(); poll(); };
+  document.addEventListener('visibilitychange', pollIfVisible); window.addEventListener('pagehide', () => { stopPoll(); closeSse(); });
+  window.addEventListener('pageshow', (e) => { if (e.persisted) startDev(); }); startDev();
 })();

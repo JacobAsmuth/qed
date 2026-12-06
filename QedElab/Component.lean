@@ -496,7 +496,7 @@ private def wrapStyleAndKeyPure (style? key? : Option Term) (core : Term) : Pure
     let some sInfo ← lookupSchemaForm? cName
       | throwErrorAt stx s!"unknown schema form `<{tag}>`; check that `schema {String.ofList (tag.toList.take (tag.length - 5))}:` is defined and imported"
     if hasKids then throwErrorAt stx s!"<{tag}> takes no children; write it self-closing (<{tag} …/>)"
-    checkParentNesting stx pPath tag "div"
+    checkParentNesting stx pPath tag "form"
     let (ctxProps, specials) := splitCompProps propNodes ["key", "bind", "onSubmit", "reset", "style"]
     if let some (resetRef, _) := specials["reset"]? then throwErrorAt resetRef s!"<{tag}>: `reset` is only supported inside a `component` view"
     let some (_, b) := specials["bind"]? | throwErrorAt stx s!"<{tag}> requires `bind=\{draft}` when used outside a `component` view"

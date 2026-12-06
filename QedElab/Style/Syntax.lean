@@ -98,9 +98,9 @@ private def isGlobalOrVar (a : String) : Bool := a.startsWith "var(" || commonGl
 
 private def cssPropTableRaw : String := "\
 color|color background-color border-color border-top-color border-right-color border-bottom-color border-left-color outline-color text-decoration-color fill stroke accent-color caret-color;\
-len|width height min-width max-width min-height max-height padding padding-top padding-right padding-bottom padding-left padding-inline padding-block padding-inline-start padding-inline-end margin margin-top margin-right margin-bottom margin-left margin-inline margin-block margin-inline-start margin-inline-end inset top right bottom left gap row-gap column-gap font-size border-radius border-width outline-offset letter-spacing flex-basis;\
-border|border border-top border-right border-bottom border-left outline;num|font-weight line-height opacity z-index;time|animation-duration transition-duration;\
-any|aspect-ratio isolation float clear content vertical-align object-position flex flex-flow flex-grow flex-shrink justify-items align-content place-items place-content place-self order grid grid-template grid-template-columns grid-template-rows grid-template-areas grid-column grid-row grid-area grid-auto-flow grid-auto-columns grid-auto-rows font font-family font-variant word-spacing text-decoration text-decoration-thickness text-underline-offset text-indent text-shadow overflow-wrap hyphens tab-size background background-image background-position background-size background-repeat background-clip background-origin border-top-width border-right-width border-bottom-width border-left-width border-top-left-radius border-top-right-radius border-bottom-left-radius border-bottom-right-radius border-collapse border-spacing outline-width outline-style box-shadow filter backdrop-filter mix-blend-mode clip-path mask mask-image transform transform-origin perspective rotate scale translate transition transition-property transition-timing-function transition-delay animation animation-name animation-timing-function animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state will-change resize appearance touch-action list-style list-style-type list-style-position table-layout caption-side empty-cells stroke-width stroke-linecap stroke-linejoin stroke-dasharray scroll-margin scroll-padding scroll-snap-type scroll-snap-align overscroll-behavior container-type container-name container;\
+len|width height min-width max-width min-height max-height inline-size block-size min-inline-size max-inline-size min-block-size max-block-size padding padding-top padding-right padding-bottom padding-left padding-inline padding-block padding-inline-start padding-inline-end margin margin-top margin-right margin-bottom margin-left margin-inline margin-block margin-inline-start margin-inline-end inset inset-inline inset-block top right bottom left gap row-gap column-gap font-size border-radius border-width outline-offset letter-spacing flex-basis;\
+border|border border-top border-right border-bottom border-left border-block border-block-start border-block-end border-inline border-inline-start border-inline-end outline;num|font-weight line-height opacity z-index;time|animation-duration transition-duration;\
+any|aspect-ratio isolation float clear content vertical-align object-position flex flex-flow flex-grow flex-shrink justify-items align-content place-items place-content place-self order grid grid-template grid-template-columns grid-template-rows grid-template-areas grid-column grid-row grid-area grid-auto-flow grid-auto-columns grid-auto-rows font font-family font-variant font-size-adjust word-spacing text-decoration text-decoration-thickness text-underline-offset text-indent text-shadow text-wrap text-box text-box-trim text-box-edge overflow-wrap hyphens tab-size field-sizing interpolate-size content-visibility contain contain-intrinsic-size contain-intrinsic-block-size contain-intrinsic-inline-size scrollbar-color scrollbar-width scrollbar-gutter forced-color-adjust overlay background background-image background-position background-size background-repeat background-clip background-origin border-top-width border-right-width border-bottom-width border-left-width border-top-left-radius border-top-right-radius border-bottom-left-radius border-bottom-right-radius border-collapse border-spacing outline-width outline-style box-shadow filter backdrop-filter mix-blend-mode clip-path mask mask-image transform transform-origin perspective rotate scale translate transition transition-property transition-timing-function transition-delay transition-behavior animation animation-name animation-timing-function animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-timeline animation-range view-transition-name view-transition-class anchor-name anchor-scope position-anchor position-area position-try position-try-fallbacks position-try-order position-visibility will-change resize appearance touch-action list-style list-style-type list-style-position table-layout caption-side empty-cells stroke-width stroke-linecap stroke-linejoin stroke-dasharray scroll-margin scroll-padding scroll-padding-inline scroll-padding-block scroll-snap-type scroll-snap-align overscroll-behavior container-type container-name container;\
 enum:display|flex inline-flex grid inline-grid block inline inline-block table table-row table-cell flow-root contents none list-item;enum:position|static relative absolute fixed sticky;enum:text-align|left right center justify start end;\
 enum:flex-direction|row column row-reverse column-reverse;enum:flex-wrap|nowrap wrap wrap-reverse;enum:justify-content|flex-start flex-end start end center space-between space-around space-evenly stretch normal;\
 enum:align-items|flex-start flex-end start end center stretch baseline normal;enum:align-self|auto flex-start flex-end start end center stretch baseline;enum:justify-self|auto start end center stretch;\
@@ -119,10 +119,12 @@ private def cssPropMap : Std.HashMap String CssPropKind :=
         props.foldl (fun acc p => acc.insert p kind) m
     | _ => m
 
-private def knownCssProps  : List String := cssPropMap.keys
-private def namedCssColors : List String := ws "transparent currentcolor currentColor black white red green blue yellow orange purple pink gray grey cyan magenta navy teal maroon olive silver lime aqua fuchsia indigo violet gold coral crimson salmon tomato khaki plum orchid tan beige ivory linen snow azure mintcream honeydew lavender aliceblue whitesmoke gainsboro lightgray lightgrey darkgray darkgrey dimgray dimgrey slategray slategrey none"
-private def validUnits     : List String := ws "px rem em % vh vw dvh svh lvh dvw svw lvw fr ch ex vmin vmax pt cm mm in cqw cqh cqi cqb"
-private def anyReservedKws : List String := ws "none auto normal all text inset outset solid dashed dotted double ease ease-in ease-out ease-in-out linear infinite alternate forwards backwards both running paused cover contain repeat no-repeat center top bottom left right"
+private def knownCssProps   : List String := cssPropMap.keys
+private def namedCssColors  : List String := ws "transparent currentcolor currentColor black white red green blue yellow orange purple pink gray grey cyan magenta navy teal maroon olive silver lime aqua fuchsia indigo violet gold coral crimson salmon tomato khaki plum orchid tan beige ivory linen snow azure mintcream honeydew lavender aliceblue whitesmoke gainsboro lightgray lightgrey darkgray darkgrey dimgray dimgrey slategray slategrey none"
+private def systemCssColors : List String := ws "canvas canvastext buttontext buttonface buttonborder highlight highlighttext graytext linktext mark marktext field fieldtext"
+private def isNamedColor (tok : String) : Bool := namedCssColors.contains tok || systemCssColors.contains tok.toLower
+private def validUnits      : List String := ws "px rem em % vh vw dvh svh lvh dvw svw lvw fr ch ex vmin vmax pt cm mm in cqw cqh cqi cqb lh rlh cap ic"
+private def anyReservedKws  : List String := ws "none auto normal all text inset outset solid dashed dotted double ease ease-in ease-out ease-in-out linear infinite alternate forwards backwards both running paused cover contain repeat no-repeat center top bottom left right"
 
 private def isValidLenAtom (tok : String) : Bool :=
   isGlobalOrVar tok || lenKeywords.contains tok ||
@@ -133,22 +135,31 @@ private def isValidTimeAtom (tok : String) : Bool :=
 private def isLocalTokShadowed (propKind : CssPropKind) (a : String) : Bool :=
   isGlobalOrVar a || match propKind with
   | .enum _  => true
-  | .color   => namedCssColors.contains a
+  | .color   => isNamedColor a
   | .len     => lenKeywords.contains a
   | .border  => a == "none" || borderStyleVals.contains a
   | .num | .time => false
   | .any     => cssPropMap.contains a || anyReservedKws.contains a
 
-private def validateColorLiteral (tok : String) : Except String (Option (Nat × Nat × Nat)) := do
+private def validateColorLiteral (tok : String) (fuel : Nat := 1) : Except String (Option (Nat × Nat × Nat)) := do
   if tok.startsWith "#" then
     if !Qed.isValidHexColor tok then throw s!"invalid hex color `{tok}` (expected 3, 4, 6, or 8 hex digits, e.g. `#06c` or `#2563eb`)"
     return Qed.parseHexRgb? tok
-  if namedCssColors.contains tok || commonGlobalKw.contains tok then return Qed.parseCssColorRgb? tok
+  if isNamedColor tok || commonGlobalKw.contains tok then return Qed.parseCssColorRgb? tok
   if tok.startsWith "var(" then return none
   let some (fn, args) := Qed.parseFuncCall? tok | throw s!"invalid CSS color value `{tok}`"
   match fn with
   | "rgb" | "rgba" => Qed.validateRgbArgs fn args
-  | "hsl" | "hsla" | "oklch" | "oklab" | "lab" | "lch" | "color-mix" | "light-dark" => return none
+  | "light-dark" =>
+      match fuel with
+      | 0 => throw s!"nested `light-dark(...)` is not allowed in `{tok}`"
+      | fuel' + 1 =>
+          let [c1, c2] := Qed.splitTopLevel ',' args
+            | throw s!"`light-dark(...)` expects exactly 2 color arguments, got `{tok}`"
+          let _ ← validateColorLiteral c1 fuel'
+          let _ ← validateColorLiteral c2 fuel'
+          return none
+  | "hsl" | "hsla" | "oklch" | "oklab" | "lab" | "lch" | "color-mix" => return none
   | _ => throw s!"unknown color function `{fn}(...)` in `{tok}`"
 
 private structure CssCtx where
@@ -177,10 +188,18 @@ private structure ResolvedCssValue where mk :: (cssText : String) (usedTokens ex
   let forAtoms (f : String → CoreM Unit) := foldlCore atoms () fun _ => f
   if strict then
     let failStrict (what a : String) : CoreM Unit := throwErrorAt ref s!"`strictTokens` violation on `{p}`: raw {what} `{a}` is disallowed; use a typed {what} token instead"
+    let isStrictColor (a : String) : Bool :=
+      isGlobalOrVar a || ["transparent", "currentColor", "currentcolor"].contains a || systemCssColors.contains a.toLower
+    let isStrictLightDark (a : String) : Bool :=
+      match Qed.parseFuncCall? a with
+      | some ("light-dark", args) => let parts := Qed.splitTopLevel ',' args; parts.length == 2 && parts.all isStrictColor
+      | _ => false
     forAtoms fun a => do match kind with
-      | .color  => unless isGlobalOrVar a || ["transparent", "currentColor", "currentcolor"].contains a do failStrict "color" a
+      | .color  => unless isStrictColor a || isStrictLightDark a do failStrict "color" a
       | .len    => unless isGlobalOrVar a || ["0", "auto", "none", "100%"].contains a do failStrict "length" a
-      | .border => if ["#", "rgb(", "rgba(", "hsl(", "oklch("].any (a.startsWith ·) then failStrict "color" a
+      | .border =>
+          if ["#", "rgb(", "rgba(", "hsl(", "oklch("].any (a.startsWith ·) || (a.startsWith "light-dark(" && !isStrictLightDark a) then
+            failStrict "color" a
       | _ => pure ()
   match kind with
   | .enum allowed => forAtoms fun a => unless allowed.contains a || isGlobalOrVar a do throwErrorAt ref s!"invalid value `{a}` for CSS property `{p}` (expected one of: {String.intercalate ", " allowed})"
@@ -206,18 +225,27 @@ private structure ResolvedCssValue where mk :: (cssText : String) (usedTokens ex
   let isCustom := p.startsWith "--"
   let propKind ← if isCustom then pure CssPropKind.any else match cssPropMap[p]? with | some k => pure k | none => throwErrorAt ref s!"unknown CSS property `{p}`{Qed.Diag.didYouMean p knownCssProps}"
   let (tokReg, kfReg) := (tokenMetaRegistry.getState ctx.env, keyframesMetaRegistry.getState ctx.env)
-  let lookupTok (a : String) : Option TokenMetaInfo :=
-    (ctx.resolve tokReg a).orElse fun _ =>
-      if !a.contains '.' && !isLocalTokShadowed propKind a then (ctx.localToks.find? (·.1 == a)).map (·.2) else none
+  let pushTok (k : CssPropKind) (outs : Array String) (ts : List String) (deps : List Name) (a : String) :
+      CoreM (Option (Array String × List String × List Name)) := do
+    if !isIdentLike a then return none
+    let tok? := (ctx.resolve tokReg a).orElse fun _ =>
+      if !a.contains '.' && !isLocalTokShadowed k a then (ctx.localToks.find? (·.1 == a)).map (·.2) else none
+    let some tInfo := tok? | return none
+    if tInfo.kind != "any" then
+      if let some exp := match k with | .color => some "color" | .len => some "len" | .num => some "num" | .time => some "time" | _ => none then
+        if tInfo.kind != exp then throwErrorAt ref s!"type mismatch in CSS `{p}`: token `{tInfo.fullName}` has kind `{tInfo.kind}`, expected `{exp}`"
+    return some (outs.push s!"var(--{tInfo.cssName})", ts ++ [tInfo.cssName], deps ++ tInfo.ownerStyle?.toList)
   let (outs, usedToks, extraRules, usedDeps) ← foldlCore (Qed.splitTopLevel ' ' v) (#[], [], [], []) fun (outs, ts, rs, deps) a => do
-    if isIdentLike a then
-      if let some tInfo := lookupTok a then
-        if tInfo.kind != "any" then
-          if let some exp := match propKind with | .color => some "color" | .len => some "len" | .num => some "num" | .time => some "time" | _ => none then
-            if tInfo.kind != exp then throwErrorAt ref s!"type mismatch in CSS `{p}`: token `{tInfo.fullName}` has kind `{tInfo.kind}`, expected `{exp}`"
-        return (outs.push s!"var(--{tInfo.cssName})", ts ++ [tInfo.cssName], rs, deps ++ tInfo.ownerStyle?.toList)
-      if p == "animation" || p == "animation-name" then
-        if let some kfInfo := ctx.resolve kfReg a then return (outs.push kfInfo.kfName, ts, rs ++ [kfInfo.rule], deps)
+    if let some (outs', ts', deps') ← pushTok propKind outs ts deps a then
+      return (outs', ts', rs, deps')
+    if isIdentLike a && (p == "animation" || p == "animation-name") then
+      if let some kfInfo := ctx.resolve kfReg a then return (outs.push kfInfo.kfName, ts, rs ++ [kfInfo.rule], deps)
+    if let some ("light-dark", args) := Qed.parseFuncCall? a then
+      let (rArgs, ts', deps') ← foldlCore (Qed.splitTopLevel ',' args) (#[], ts, deps) fun (ra, ts1, d1) arg => do
+        match ← pushTok .color ra ts1 d1 arg with
+        | some next => return next
+        | none => return (ra.push arg, ts1, d1)
+      return (outs.push s!"light-dark({String.intercalate ", " rArgs.toList})", ts', rs, deps')
     return (outs.push a, ts, rs, deps)
   let resolvedAtoms := outs.toList; let resolvedVal := String.intercalate " " resolvedAtoms
   if !isCustom then checkStrictAndValidate ref strictTokens p resolvedVal propKind resolvedAtoms
@@ -420,7 +448,7 @@ private def resolveColorArg (ctx : CssCtx) (ref : Syntax) (whereDesc raw0 : Stri
 private structure ParsedStyleBody where
   (tokens : Array StyleTokEntry := #[]) (darkStxs : Array Syntax := #[])
   (resetBlocks : Array (String × Array Syntax) := #[]) (kfBlocks : Array (String × Array Syntax) := #[])
-  (cssStxs : Array Syntax := #[]) (invs : Array StyleInv := #[])
+  (layerRules : Array String := #[]) (cssStxs : Array Syntax := #[]) (invs : Array StyleInv := #[])
 
 private def partitionStyleBody (styleNm : Name) (bodyStxs : Array Syntax) : CoreM ParsedStyleBody :=
   foldlCore bodyStxs.toList {} fun acc stx => match stx.getKind with
@@ -428,6 +456,10 @@ private def partitionStyleBody (styleNm : Name) (bodyStxs : Array Syntax) : Core
         let lineRef := stx.getArg 0; let line := (atomText lineRef).trimmed
         if line.startsWith "invariant " then
           return { acc with invs := acc.invs.push (← parseStyleInvLine lineRef line) }
+        else if line.startsWith "@layer " then
+          let clean := (Qed.sanitizeCssAtom (line.drop 7).toString).trimmed
+          if clean.isEmpty then throwErrorAt lineRef "empty layer list in `@layer`"
+          return { acc with layerRules := acc.layerRules.push s!"@layer {clean};" }
         else if isTokenDeclLine line || ((splitFirstChar ':' line).isNone && (splitFirstChar '=' line).isSome) then
           let (kind, nm, cleanVal, rgb?) ← parseAndValidateTokenLine lineRef line
           if acc.tokens.any (·.ident == nm) then throwErrorAt lineRef s!"duplicate token `{nm}` in style `{styleNm}`"
@@ -437,11 +469,11 @@ private def partitionStyleBody (styleNm : Name) (bodyStxs : Array Syntax) : Core
         let hdrRef := stx.getArg 0; let hdr := stripTrailingColon hdrRef; let kids := (stx.getArg 1).getArgs
         if hdr == "dark" then return { acc with darkStxs := acc.darkStxs ++ kids }
         else if hdr.startsWith "reset " then
-          let sel := (String.ofList (hdr.toList.drop 6)).trimmed
+          let sel := (hdr.drop 6).toString.trimmed
           if sel.isEmpty then throwErrorAt hdrRef "empty selector in `reset <selector>:`"
           return { acc with resetBlocks := acc.resetBlocks.push (sel, kids) }
         else if hdr.startsWith "@keyframes " then
-          let kfRaw := (String.ofList (hdr.toList.drop 11)).trimmed
+          let kfRaw := (hdr.drop 11).toString.trimmed
           unless !kfRaw.isEmpty && kfRaw.toList.all Qed.isSafeCssIdentChar do throwErrorAt hdrRef s!"invalid `@keyframes` name `{kfRaw}`"
           return { acc with kfBlocks := acc.kfBlocks.push (Qed.sanitizeCssIdent kfRaw, kids) }
         else return { acc with cssStxs := acc.cssStxs.push stx }
@@ -496,14 +528,13 @@ private def applyDarkOverrides (tokens : Array StyleTokEntry) (darkStxs : Array 
   let baseGlobalDeps := baseL.filterMap fun bm => if bm.hasGlobal then some bm.fullName else none
   let allDeps := ((compiled.depStyles ++ resetDeps ++ kfDeps ++ baseL.flatMap (·.depStyles) ++ baseGlobalDeps).filter (· != styleDecl)).eraseDups
   let clean := Qed.sanitizeCssIdent styleNm.getString!
-  let (isGlobal, cls, rawCss, allExtra) :=
+  let (isGlobal, cls, rawCss, extraHead, extraTail) :=
     if finalItems.isEmpty then
-      (true, s!"__qed_style_{Qed.sanitizeCssIdent styleDecl.toString}", Qed.Style.renderGlobal lightDecls darkDecls resets,
-       (kfRules ++ baseL.flatMap (·.extraRules) ++ resetExtra).eraseDups)
+      (true, s!"__qed_style_{Qed.sanitizeCssIdent styleDecl.toString}", Qed.Style.renderGlobal lightDecls darkDecls resets, [], [])
     else
       let raw := Qed.Item.renderList finalItems
-      (false, s!"qed-{if clean.isEmpty then "" else clean ++ "-"}{Qed.shortHexHash (Qed.cssHash raw)}", raw,
-       (globalParts ++ kfRules ++ baseL.flatMap (·.extraRules) ++ compiled.extraRules ++ resetExtra).eraseDups)
+      (false, s!"qed-{if clean.isEmpty then "" else clean ++ "-"}{Qed.shortHexHash (Qed.cssHash raw)}", raw, globalParts, compiled.extraRules)
+  let allExtra := (parsed.layerRules.toList ++ extraHead ++ kfRules ++ baseL.flatMap (·.extraRules) ++ extraTail ++ resetExtra).eraseDups
   let baked : Qed.Style := {
     className := cls, raw := rawCss, items := finalItems, usedTokens := allToks, extraRules := allExtra,
     isGlobal, colorChecks := Qed.collectStyleColorChecks none none false "" finalItems,

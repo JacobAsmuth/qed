@@ -106,52 +106,100 @@ def radios (group : String) (options : List (String × String)) : Codec String :
 @[simp] theorem render_valid_simp {α msg : Type} (c : Codec α) (inForm : Bool) (raw : String) (set : String → msg) :
     Html.validIn ⟨.normal, false, false, inForm⟩ (c.render raw set) = true := c.render_valid inForm raw set
 
-def withAriaInvalid {msg : Type} (bad : Bool) : Html msg → Html msg
-  | .element tag attrs kids => .element tag (attrs ++ [attr "aria-invalid" (if bad then "true" else "false")]) kids
+def appendRootAttrs {msg : Type} (extra : List (Attr msg)) : Html msg → Html msg
+  | .element tag attrs kids => .element tag (attrs ++ extra) kids
   | other => other
 
-theorem withAriaInvalid_validIn {msg : Type} (ctx : HtmlCtx) (bad : Bool) :
-    ∀ (h : Html msg), Html.validIn ctx h = true → Html.validIn ctx (withAriaInvalid bad h) = true
+private theorem appendRootAttrs_validIn {msg : Type} (ctx : HtmlCtx) (extra : List (Attr msg))
+    (ha : Attr.validList extra = true) (hl : Attr.hasLocalCell extra = false) :
+    ∀ (h : Html msg), Html.validIn ctx h = true → Html.validIn ctx (appendRootAttrs extra h) = true
   | .text _, hv => hv
   | .element _ _ _, hv => by
-      simp only [withAriaInvalid, Html.validIn, Attr.validList_append, Attr.hasLocalCell_append] at hv ⊢
-      have ha : Attr.validList (msg := msg) [attr "aria-invalid" (if bad then "true" else "false")] = true := av_cons (av_kv "aria-invalid" _)
-      have hl : Attr.hasLocalCell (msg := msg) [attr "aria-invalid" (if bad then "true" else "false")] = false := rfl
-      rw [ha, hl, Bool.and_true, Bool.or_false]; exact hv
+      simp only [appendRootAttrs, Html.validIn, Attr.validList_append, Attr.hasLocalCell_append, ha, hl, Bool.and_true, Bool.or_false] at hv ⊢
+      exact hv
 
-def formFieldRow {msg : Type} (inForm wrapLabel bad : Bool) (label err : String) (ctrl : Html msg) : List (Html msg) :=
+def withAriaInvalid {msg : Type} (bad : Bool) : Html msg → Html msg :=
+  appendRootAttrs [attr "aria-invalid" (if bad then "true" else "false")]
+
+theorem withAriaInvalid_validIn {msg : Type} (ctx : HtmlCtx) (bad : Bool) :
+    ∀ (h : Html msg), Html.validIn ctx h = true → Html.validIn ctx (withAriaInvalid bad h) = true :=
+  appendRootAttrs_validIn ctx [attr "aria-invalid" (if bad then "true" else "false")] (av_cons (av_kv "aria-invalid" _)) rfl
+
+def fieldTouched (touched : Option String) (field : String) : Bool :=
+  match touched with | none => false | some s => s == "*" || Str.contains s ("," ++ field ++ ",")
+
+def touchField (touched : Option String) (field : String) : Option String :=
+  if fieldTouched touched field then touched else some ((touched.getD ",") ++ field ++ ",")
+
+def formFieldRow {msg : Type} (inForm wrapLabel bad : Bool) (fid fname label err : String) (onBlurMsg : msg) (ctrl : Html msg) : List (Html msg) :=
   if inForm then
-    [el (if wrapLabel then "label" else "fieldset") [cls "qed-field", attr "data-invalid" (if bad then "true" else "false")]
-      ([el (if wrapLabel then "span" else "legend") [cls "qed-label"] [label], withAriaInvalid bad ctrl] ++
-       if bad then [el "span" [cls "qed-error", role "alert"] [err]] else [])]
+    let errId := fid ++ "-err"
+    let baseExtra := if bad then [attr "aria-invalid" "true", attr "aria-describedby" errId, onBlur onBlurMsg]
+      else [attr "aria-invalid" "false", onBlur onBlurMsg]
+    let ctrl' := appendRootAttrs (if wrapLabel then attr "id" fid :: name fname :: baseExtra else baseExtra) ctrl
+    let errTail := if bad then [el "span" [cls "qed-error", attr "id" errId] [err]] else []
+    let rowAttrs := [cls "qed-field", attr "data-invalid" (if bad then "true" else "false")]
+    if wrapLabel then
+      let lbl := el "label" [cls "qed-label", attr "for" fid] [label]
+      let isChk := match ctrl with | .element "input" attrs _ => attrValue "type" attrs == some "checkbox" | _ => false
+      [el "div" rowAttrs ((if isChk then [ctrl', lbl] else [lbl, ctrl']) ++ errTail)]
+    else
+      [el "fieldset" rowAttrs ([el "legend" [cls "qed-label"] [label], ctrl'] ++ errTail)]
   else []
 
 @[simp] theorem formFieldRow_validListIn {msg : Type} (ctxInForm inForm wrapLabel bad : Bool)
-    (label err : String) (ctrl : Html msg) (hctrl : Html.validIn ⟨.normal, false, false, ctxInForm⟩ ctrl = true) :
-    Html.validListIn ⟨.normal, false, false, ctxInForm⟩ (formFieldRow inForm wrapLabel bad label err ctrl) = true := by
+    (fid fname label err : String) (onBlurMsg : msg) (ctrl : Html msg) (hctrl : Html.validIn ⟨.normal, false, false, ctxInForm⟩ ctrl = true) :
+    Html.validListIn ⟨.normal, false, false, ctxInForm⟩ (formFieldRow inForm wrapLabel bad fid fname label err onBlurMsg ctrl) = true := by
   cases inForm with | false => rfl | true =>
-    have hLbl : Html.validIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (el (if wrapLabel then "span" else "legend") [cls "qed-label"] [label]) = true := by cases wrapLabel <;> exact validIn_nf ctxInForm rfl
-    have hTail : Html.validListIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (if bad then [el "span" [cls "qed-error", role "alert"] [err]] else []) = true := by
-      cases bad with | false => rfl | true => simp only [ite_true, Html.validListIn, Bool.and_true]; exact validIn_nf ctxInForm rfl (hv := av_cons rfl (av_cons (av_kv "role" _)))
-    have hStep : stepHtmlCtx ⟨.normal, false, false, ctxInForm⟩ (if wrapLabel then "label" else "fieldset") = some ⟨.normal, false, false, ctxInForm⟩ := by cases wrapLabel <;> exact step_inForm ctxInForm rfl rfl
-    have hVoid : isVoidTag (if wrapLabel then "label" else "fieldset") = false := by cases wrapLabel <;> rfl
-    simp only [formFieldRow, ite_true, Html.validListIn, Bool.and_true]
-    exact validIn_el hStep (.inl hVoid) (av_cons rfl (av_cons (av_kv "data-invalid" _))) rfl (by simp only [List.cons_append, List.nil_append, Html.validListIn, hLbl, withAriaInvalid_validIn _ bad ctrl hctrl, hTail, Bool.and_self])
+    have hRowAttrs : Attr.validList (msg := msg) [cls "qed-field", attr "data-invalid" (if bad then "true" else "false")] = true := av_cons rfl (av_cons (av_kv "data-invalid" _))
+    have hTail : Html.validListIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (if bad then [el "span" [cls "qed-error", attr "id" (fid ++ "-err")] [err]] else []) = true := by
+      cases bad with | false => rfl | true => simp only [ite_true, Html.validListIn, Bool.and_true]; exact validIn_nf ctxInForm rfl (hv := av_cons rfl (av_cons (av_kv "id" _)))
+    have hBadV : Attr.validList (msg := msg) (if bad then [attr "aria-invalid" "true", attr "aria-describedby" (fid ++ "-err"), onBlur onBlurMsg] else [attr "aria-invalid" "false", onBlur onBlurMsg]) = true := by
+      cases bad with
+      | false => exact av_cons (av_kv "aria-invalid" _) (av_cons rfl)
+      | true => exact av_cons (av_kv "aria-invalid" _) (av_cons (av_kv "aria-describedby" _) (av_cons rfl))
+    have hBadL : Attr.hasLocalCell (msg := msg) (if bad then [attr "aria-invalid" "true", attr "aria-describedby" (fid ++ "-err"), onBlur onBlurMsg] else [attr "aria-invalid" "false", onBlur onBlurMsg]) = false := by cases bad <;> rfl
+    cases wrapLabel with
+    | true =>
+      have hCtrl' := appendRootAttrs_validIn ⟨.normal, false, false, ctxInForm⟩
+        (attr "id" fid :: name fname :: (if bad then [attr "aria-invalid" "true", attr "aria-describedby" (fid ++ "-err"), onBlur onBlurMsg] else [attr "aria-invalid" "false", onBlur onBlurMsg]))
+        (av_cons (av_kv "id" fid) (av_cons (av_kv "name" fname) hBadV)) hBadL ctrl hctrl
+      have hLbl : Html.validIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (el "label" [cls "qed-label", attr "for" fid] [label]) = true :=
+        validIn_nf ctxInForm rfl (hv := av_cons rfl (av_cons (av_kv "for" _)))
+      simp only [formFieldRow, ite_true, Html.validListIn, Bool.and_true]
+      exact validIn_nf (m := .normal) (p := false) (inter := false) ctxInForm rfl (hv := hRowAttrs) (hk := by
+        rw [Html.validListIn_append, hTail]
+        simp only [Bool.and_true, Html.validListIn_ite, Html.validListIn, hLbl, hCtrl', Bool.and_self, ite_self])
+    | false =>
+      have hCtrl' := appendRootAttrs_validIn ⟨.normal, false, false, ctxInForm⟩ _ hBadV hBadL ctrl hctrl
+      have hLeg : Html.validIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (el "legend" [cls "qed-label"] [label]) = true := validIn_nf ctxInForm rfl
+      simp only [formFieldRow, Bool.false_eq_true, ↓reduceIte, Html.validListIn, Bool.and_true]
+      exact validIn_nf (m := .normal) (p := false) (inter := false) ctxInForm rfl (hv := hRowAttrs) (hk := by
+        rw [Html.validListIn_append, hTail]
+        simp only [Bool.and_true, Html.validListIn, hLeg, hCtrl', Bool.and_self])
 
-theorem formDiv_validIn {msg : Type} (inForm : Bool) (kids : List (Html msg)) (hk : Html.validListIn ⟨.normal, false, false, inForm⟩ kids = true) :
-    Html.validIn ⟨.normal, false, false, inForm⟩ (el "div" [cls "qed-form"] kids) = true := validIn_nf inForm rfl (hk := hk)
-def renderFieldRow {α msg : Type} (c : Codec α) (raw : String) (parsedIsNone : Bool) (label err : String) (set : String → msg) : List (Html msg) :=
-  formFieldRow c.inForm c.wrapLabel (raw != "" && parsedIsNone) label err (c.render raw set)
-theorem renderFieldRowCons_validIn {α msg : Type} (ctxInForm : Bool) (c : Codec α) (raw : String) (parsedIsNone : Bool) (label err : String) (set : String → msg)
-    (rest : List (Html msg)) (hrest : Html.validListIn ⟨.normal, false, false, ctxInForm⟩ rest = true) :
-    Html.validListIn ⟨.normal, false, false, ctxInForm⟩ (c.renderFieldRow raw parsedIsNone label err set ++ rest) = true := by
-  rw [renderFieldRow, Html.validListIn_append, formFieldRow_validListIn ctxInForm _ _ _ _ _ _ (c.render_valid ctxInForm raw set), hrest]; rfl
-def submitBtn {msg α : Type} (o : Option α) (submit : α → msg) : Html msg :=
-  match o with
-  | some p => el "button" [cls "qed-submit", type' "button", onClick (submit p)] "Submit"
-  | none   => el "button" [cls "qed-submit", type' "button", disabled true] "Submit"
-theorem submitBtn_validIn {msg α : Type} (inForm : Bool) (o : Option α) (submit : α → msg) : Html.validListIn ⟨.normal, false, false, inForm⟩ [submitBtn o submit] = true := by
-  cases o <;> (simp only [submitBtn, Html.validListIn, Bool.and_true]; exact validIn_el (step_inForm inForm (tag := "button") rfl rfl) (.inl rfl) (av_cons rfl (av_cons (av_kv "type" _) (av_cons rfl))))
+def formElem {msg : Type} (onSub : msg) (kids : List (Html msg)) : Html msg :=
+  el "form" [cls "qed-form", attr "data-qed-form" "true", .flag "novalidate" true, onSubmit onSub] kids
+theorem formElem_validIn {msg : Type} (onSub : msg) (kids : List (Html msg)) (hk : Html.validListIn ⟨.normal, false, false, true⟩ kids = true) :
+    Html.validIn ⟨.normal, false, false, false⟩ (formElem onSub kids) = true :=
+  validIn_el rfl (.inl rfl) (av_cons rfl (av_cons (av_kv "data-qed-form" _) (av_cons rfl (av_cons rfl)))) rfl hk
+def renderFieldRow {α msg : Type} (c : Codec α) (raw : String) (parsedIsNone : Bool) (touched : Option String) (fid fname : String) (set : String → msg) (onBlurMsg : msg) : List (Html msg) :=
+  formFieldRow c.inForm c.wrapLabel (fieldTouched touched fname && parsedIsNone) fid fname fname ("Please enter a valid " ++ fname) onBlurMsg (c.render raw set)
+theorem renderFieldRowCons_validIn {α msg : Type} {ctxInForm : Bool} {c : Codec α} {raw : String} {parsedIsNone : Bool}
+    {touched : Option String} {fid fname : String} {set : String → msg} {onBlurMsg : msg} {rest : List (Html msg)}
+    (hrest : Html.validListIn ⟨.normal, false, false, ctxInForm⟩ rest = true) :
+    Html.validListIn ⟨.normal, false, false, ctxInForm⟩ (c.renderFieldRow raw parsedIsNone touched fid fname set onBlurMsg ++ rest) = true := by
+  rw [renderFieldRow, Html.validListIn_append, formFieldRow_validListIn ctxInForm _ _ _ _ _ _ _ _ _ (c.render_valid ctxInForm raw set), hrest]; rfl
+def formInvErr {msg : Type} (showErr : Bool) : List (Html msg) :=
+  if showErr then [el "div" [cls "qed-error", role "alert"] ["Please check the form values and try again."]] else []
+theorem formInvErrCons_validIn {msg : Type} {ctxInForm : Bool} {showErr : Bool} {rest : List (Html msg)}
+    (hrest : Html.validListIn ⟨.normal, false, false, ctxInForm⟩ rest = true) :
+    Html.validListIn ⟨.normal, false, false, ctxInForm⟩ (formInvErr showErr ++ rest) = true := by
+  cases showErr with | false => exact hrest | true => simp only [formInvErr, ite_true, List.cons_append, List.nil_append, Html.validListIn, hrest, Bool.and_true]; exact validIn_nf ctxInForm rfl (hv := av_cons rfl (av_cons (av_kv "role" _)))
+def submitBtn {msg : Type} : Html msg := el "button" [cls "qed-submit", type' "submit"] "Submit"
+theorem submitBtn_validIn {msg : Type} (inForm : Bool) : Html.validListIn ⟨.normal, false, false, inForm⟩ [submitBtn (msg := msg)] = true := by
+  simp only [submitBtn, Html.validListIn, Bool.and_true]
+  exact validIn_el (step_inForm inForm (tag := "button") rfl rfl) (.inl rfl) (av_cons rfl (av_cons (av_kv "type" _)))
 def ofField {α : Type} (c : Codec α) (p : α → Prop) [DecidablePred p] : Codec (Field p) :=
   { c with parse := fun s => (c.parse s).bind (Field.parse? p), valid := fun _ => True, dec := fun _ => inferInstance }
 

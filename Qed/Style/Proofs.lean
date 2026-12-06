@@ -119,8 +119,8 @@ theorem Style.keyframesRule_no_closeSeq (name : String) (steps : List (String ×
 theorem Style.rule_no_lt (s : Style) : ∀ c ∈ (Style.rule s).toList, c ≠ '<' := by
   unfold Style.rule; split; exact sanitizeNoLt_no_lt s.raw; exact app5 (lit_no_lt ".") (sanitizeNoLt_no_lt s.className) (lit_no_lt " { ") (sanitizeNoLt_no_lt s.raw) (lit_no_lt " }")
 theorem renderStyleSheet_no_lt (styles : List Style) : ∀ c ∈ (renderStyleSheet styles).toList, c ≠ '<' := by
-  apply cssJoinLines_no_lt; intro r hr; simp only [List.mem_append, List.mem_map] at hr
-  rcases hr with (⟨s, _, rfl⟩ | ⟨e, _, rfl⟩) | ⟨s, _, rfl⟩ <;> first | exact Style.rule_no_lt _ | exact sanitizeNoLt_no_lt _
+  apply cssJoinLines_no_lt; intro r hr; simp only [List.mem_append, List.mem_filter, List.mem_map] at hr
+  rcases hr with ((⟨⟨e, _, rfl⟩, _⟩ | ⟨s, _, rfl⟩) | ⟨⟨e, _, rfl⟩, _⟩) | ⟨s, _, rfl⟩ <;> first | exact Style.rule_no_lt _ | exact sanitizeNoLt_no_lt _
 theorem renderStyleSheet_no_closeSeq (styles : List Style) : containsCloseSeq (renderStyleSheet styles).toList = false := containsCloseSeq_of_no_lt (renderStyleSheet_no_lt styles)
 
 theorem inlineStyleItem_safe : ∀ (i : Item), ∀ c ∈ (inlineStyleItem i).toList, c ≠ '<' ∧ c ≠ '>' ∧ c ≠ '"' ∧ c ≠ '\''

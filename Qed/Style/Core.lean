@@ -214,7 +214,8 @@ def renderStyleSheet (styles : List Style) : String :=
   let globalRules := (globals.filter (!·.raw.isEmpty)).map Style.rule
   let extraRules  := (dedupStrings (seen.flatMap (·.extraRules))).map sanitizeNoLt
   let localRules  := (localStyles.filter (!·.raw.isEmpty)).map Style.rule
-  cssJoinLines (globalRules ++ extraRules ++ localRules)
+  let isLayer (r : String) : Bool := r.startsWith "@layer " && !Str.containsBytes r "{"
+  cssJoinLines (extraRules.filter isLayer ++ globalRules ++ extraRules.filter (!isLayer ·) ++ localRules)
 
 def inlineStyleItem : Item → String | .decl p v => sanitizeInlineCssAtom p ++ ": " ++ sanitizeInlineCssAtom v ++ ";" | .nest _ _ => ""
 def inlineStyleStr : List Item → String

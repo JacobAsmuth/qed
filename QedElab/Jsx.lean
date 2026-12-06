@@ -90,7 +90,7 @@ private def normalizeText (lead raw : String) : String :=
   String.ofList (go (lead ++ raw).toList [] [] true)
 
 private def helperAttrs : List String :=
-  "value placeholder name href src action alt title style key role testId onClick onInput onChange onCheck onKeyDown onKeyUp onSubmit onBlur onFocus onDoubleClick onMouseDown onMouseUp onMouseOver onMouseOut onMouseEnter onMouseLeave onPointerOver onPointerOut onPointerEnter onPointerLeave onEscape disabled required checked readOnly".splitOn " "
+  "value placeholder name href src action alt title style key role testId onClick onInput onChange onCheck onKeyDown onKeyUp onSubmit onBlur onFocus onDoubleClick onMouseDown onMouseUp onMouseOver onMouseOut onMouseEnter onMouseLeave onPointerOver onPointerOut onPointerEnter onPointerLeave onEscape onClose onCancel onToggle disabled required checked readOnly".splitOn " "
 private def flagAttrMap : List (String × String) := [
   ("disabled", "disabled"), ("required", "required"), ("checked", "checked"),
   ("readOnly", "readonly"), ("readonly", "readonly"),
@@ -105,7 +105,7 @@ private def flagAttrMap : List (String × String) := [
   ("allowfullscreen", "allowfullscreen"), ("allowFullScreen", "allowfullscreen"),
   ("ismap", "ismap"), ("isMap", "ismap"),
   ("itemscope", "itemscope"), ("itemScope", "itemscope"),
-  ("nomodule", "nomodule"), ("noModule", "nomodule")
+  ("nomodule", "nomodule"), ("noModule", "nomodule"), ("switch", "switch")
 ]
 private def flagAttrKey? (name : String) : Option String := (flagAttrMap.find? (·.1 == name)).map Prod.snd
 private def dynOptAttrNames : List String := ["placeholder", "name", "alt", "title", "type"]

@@ -65,8 +65,20 @@ private def proveIteEq (fnExpr rhs expr : Expr) (proveRec : Expr → MetaM (Opti
         if hd.isAppOfArity ``Attr.opt 3 then
           if let some ks := strLitVal? hArgs[1]! then
             if ks != "role" then return some (mkAppN (mkConst ``a11yRoles_opt_ne) #[msgTy, hArgs[1]!, hArgs[2]!, tl, rflBoolFalse, hr])
+        if hd.isAppOfArity ``Qed.optAttrMap 5 then
+          if let some ks := strLitVal? hArgs[3]! then
+            if ks != "role" then return some (mkAppN (mkConst ``a11yRoles_optAttrMap_ne) #[msgTy, hArgs[1]!, hArgs[2]!, hArgs[3]!, hArgs[4]!, tl, rflBoolFalse, hr])
+        if hd.isAppOfArity ``Qed.toStyleAttr 4 then
+          match hArgs[2]!.getAppFn.constName? with
+          | some ``Qed.instToStyleAttrString => return some (mkAppN (mkConst ``a11yRoles_toStyleAttr_string) #[msgTy, hArgs[3]!, tl, hr])
+          | some ``Qed.instToStyleAttrOptionStyle => return some (mkAppN (mkConst ``a11yRoles_toStyleAttr_optStyle) #[msgTy, hArgs[3]!, tl, hr])
+          | some ``Qed.instToStyleAttrOptionString => return some (mkAppN (mkConst ``a11yRoles_toStyleAttr_optString) #[msgTy, hArgs[3]!, tl, hr])
+          | some ``Qed.instToStyleAttrAttr =>
+              let aTy := mkApp (mkConst ``Attr) msgTy
+              return ← proveAttrsValidRoles msgTy (mkApp3 (mkConst ``List.cons [Level.zero]) aTy hArgs[3]! tl) fuel
+          | _ => pure ()
         let roleV? := if hd.isAppOfArity ``Attr.attr 3 && strLitVal? hArgs[1]! == some "role" then some hArgs[2]!
-          else if hd.isAppOfArity ``Qed.ariaRole 2 then some hArgs[1]! else none
+          else if hd.isAppOfArity ``Qed.role 2 then some hArgs[1]! else none
         if let some rv := roleV? then
           if let some hv ← proveValidAriaRoleVal rv 16 then return some (mkAppN (mkConst ``a11yRoles_attr_role) #[msgTy, rv, tl, hv, hr])
         if hd.isAppOfArity ``ite 5 || hd.isAppOfArity ``dite 5 then
@@ -130,7 +142,7 @@ mutual
           return ← spec.mkElem msgTy a[1]! a[2]! a[3]! rk hk
         if node.isAppOfArity ``ite 5 || node.isAppOfArity ``dite 5 then
           return ← proveIteFold (mkApp (mkConst spec.fnNm) msgTy) spec.rhsTy spec.toRhs node (proveHtmlFold spec msgTy · fuel)
-        if spec.mapCanon?.isSome && node.isAppOfArity ``Qed.withKey 3 then
+        if (spec.mapCanon?.isSome && node.isAppOfArity ``Qed.withKey 3) || node.isAppOfArity ``Qed.withAttrs 3 then
           if let some unf ← Meta.unfoldDefinition? node then return ← proveHtmlFold spec msgTy unf fuel
         return none
 
@@ -175,10 +187,16 @@ private def mkBoolFoldSpec (kind : A11yFoldKind) : HtmlFoldSpec Unit :=
     mkCons := fun msgTy c cs _ _ hc hcs => some ((), mkAppN (mkConst ``a11y_foldBool_cons) #[msgTy, predE msgTy, c, cs, hc, hcs])
     mkAppend := fun msgTy l1 l2 _ _ ha hb => some ((), mkAppN (mkConst ``a11y_foldBool_append) #[msgTy, predE msgTy, l1, l2, ha, hb]) }
 
-private inductive IdAttrRes where | none | optId (v : Expr)
+private inductive IdAttrRes where | none | optId (v : Expr) | condId (p inst v : Expr)
 private def strOptNone : Expr := mkApp (mkConst ``Option.none [Level.zero]) (mkConst ``String)
 private def strListTy : Expr := mkApp (mkConst ``List [Level.zero]) (mkConst ``String)
 private def strListNil : Expr := mkApp (mkConst ``List.nil [Level.zero]) (mkConst ``String)
+
+private def extractStrIdAttrVal? (e : Expr) : Option Expr :=
+  let e := stripLetE 64 e; let a := e.getAppArgs
+  if e.isAppOfArity ``Attr.attr 3 && strLitVal? a[1]! == some "id" then some a[2]!
+  else if e.isAppOfArity ``Qed.attr 5 && a[2]!.getAppFn.constName? == some ``Qed.instToAttrValString && strLitVal? a[3]! == some "id" then some a[4]!
+  else none
 
 @[noinline] private partial def proveAttrIdVal (msgTy attrs : Expr) (fuel : Nat := 128) : MetaM (Option (IdAttrRes × Expr)) := do
   match fuel with
@@ -199,11 +217,39 @@ private def strListNil : Expr := mkApp (mkConst ``List.nil [Level.zero]) (mkCons
               return some (rt, ← Meta.mkEqTrans (mkAppN (mkConst ``attrValue_opt_ne) #[msgTy, toExpr "id", hArgs[1]!, hArgs[2]!, tl, rflBoolFalse]) ht)
             let some (.none, ht) ← proveAttrIdVal msgTy tl fuel | return none
             return some (.optId hArgs[2]!, mkAppN (mkConst ``a11yAttrVal_opt_eq_none) #[msgTy, toExpr "id", hArgs[2]!, tl, ht])
+        if hd.isAppOfArity ``Qed.optAttrMap 5 then
+          if let some ks := strLitVal? hArgs[3]! then
+            if ks != "id" then
+              let some (rt, ht) ← proveAttrIdVal msgTy tl fuel | return none
+              return some (rt, ← Meta.mkEqTrans (mkAppN (mkConst ``attrValue_optAttrMap_ne) #[msgTy, hArgs[1]!, hArgs[2]!, toExpr "id", hArgs[3]!, hArgs[4]!, tl, rflBoolFalse]) ht)
+        if hd.isAppOfArity ``Qed.toStyleAttr 4 then
+          let stepPf? : Option Expr := match hArgs[2]!.getAppFn.constName? with
+            | some ``Qed.instToStyleAttrString => some (mkAppN (mkConst ``a11yAttrVal_toStyleAttr_string) #[msgTy, toExpr "id", hArgs[3]!, tl, rflBoolFalse])
+            | some ``Qed.instToStyleAttrOptionStyle => some (mkAppN (mkConst ``a11yAttrVal_toStyleAttr_optStyle) #[msgTy, toExpr "id", hArgs[3]!, tl])
+            | some ``Qed.instToStyleAttrOptionString => some (mkAppN (mkConst ``a11yAttrVal_toStyleAttr_optString) #[msgTy, toExpr "id", hArgs[3]!, tl, rflBoolFalse])
+            | _ => none
+          if let some hp := stepPf? then
+            let some (rt, ht) ← proveAttrIdVal msgTy tl fuel | return none
+            return some (rt, ← Meta.mkEqTrans hp ht)
+          if hArgs[2]!.getAppFn.constName? == some ``Qed.instToStyleAttrAttr then
+            let aTy := mkApp (mkConst ``Attr) msgTy
+            return ← proveAttrIdVal msgTy (mkApp3 (mkConst ``List.cons [Level.zero]) aTy hArgs[3]! tl) fuel
         let skipOne (x : Expr) : MetaM (Option Expr) := do
           if ← isRflEq (mkApp3 (mkConst ``attrValue) msgTy (toExpr "id") (mkSingletonAttr msgTy x)) strOptNone then
             return some (mkAppN (mkConst ``a11yAttrVal_skip) #[msgTy, toExpr "id", x, tl, ← Meta.mkEqRefl strOptNone])
           return none
         if hd.isAppOfArity ``ite 5 || hd.isAppOfArity ``dite 5 then
+          let isD := hd.isAppOfArity ``dite 5
+          let (bT?, bF?) := if isD then
+              match hArgs[3]!.consumeMData, hArgs[4]!.consumeMData with
+              | .lam _ _ bt _, .lam _ _ bf _ => if !bt.hasLooseBVars && !bf.hasLooseBVars then (some bt, some bf) else (none, none) | _, _ => (none, none)
+            else (some hArgs[3]!, some hArgs[4]!)
+          if let (some bt, some bf) := (bT?, bF?) then
+            if (stripLetE 64 bf).isAppOfArity ``Attr.empty 1 then
+              if let some vId := extractStrIdAttrVal? bt then
+                if let some (.none, ht) ← proveAttrIdVal msgTy tl fuel then
+                  let lem := if isD then ``a11yAttrVal_dite_opt_none else ``a11yAttrVal_ite_opt_none
+                  return some (.condId hArgs[1]! hArgs[2]! vId, mkAppN (mkConst lem) #[msgTy, toExpr "id", vId, hArgs[1]!, hArgs[2]!, tl, ht])
           let some (rt, ht) ← proveAttrIdVal msgTy tl fuel | return none
           let aTy := mkApp (mkConst ``Attr) msgTy
           let fnE := Expr.lam `_a aTy (mkApp3 (mkConst ``attrValue) msgTy (toExpr "id") (mkApp3 (mkConst ``List.cons [Level.zero]) aTy (.bvar 0) tl)) .default
@@ -214,9 +260,10 @@ private def strListNil : Expr := mkApp (mkConst ``List.nil [Level.zero]) (mkCons
           return some (rt, ← Meta.mkEqTrans hskip ht)
       return none
 
-private inductive IdListRes where | nil | opt (v : Expr)
+private inductive IdListRes where | nil | opt (v : Expr) | cond (p inst v : Expr)
 private def IdListRes.toExpr : IdListRes → Expr
   | .nil => strListNil | .opt v => mkApp (mkConst ``a11yOptIdList) v
+  | .cond p inst v => mkApp3 (mkConst ``a11yCondIdList) p inst v
 
 @[noinline] private def proveNoDupIdsComp (msgTy hExpr : Expr) : MetaM (Option Expr) := do
   let idSpec : HtmlFoldSpec IdListRes := {
@@ -227,6 +274,7 @@ private def IdListRes.toExpr : IdListRes → Expr
       return match ra, rk with
         | .none, rk => some (rk, mkAppN (mkConst ``a11yIds_elem_none) #[m, tagE, attrsE, kidsE, rk.toExpr, ha, hk])
         | .optId v, .nil => some (.opt v, mkAppN (mkConst ``a11yIds_elem_opt) #[m, tagE, v, attrsE, kidsE, ha, hk])
+        | .condId p inst v, .nil => some (.cond p inst v, mkAppN (mkConst ``a11yIds_elem_cond) #[m, tagE, v, p, inst, attrsE, kidsE, ha, hk])
         | _, _ => none
     mkCons := fun m c cs rc rcs hc hcs => match rc, rcs with
       | .nil, rcs => some (rcs, mkAppN (mkConst ``a11yIds_cons_nil_l) #[m, c, cs, rcs.toExpr, hc, hcs])
@@ -238,6 +286,7 @@ private def IdListRes.toExpr : IdListRes → Expr
   match ← proveHtmlFold idSpec msgTy hExpr with
   | some (.nil, heq) => return some (mkApp5 (mkConst ``a11yNoDupIds_of_eq) msgTy hExpr strListNil heq (mkConst ``listNoDups_nil))
   | some (.opt v, heq) => return some (mkApp5 (mkConst ``a11yNoDupIds_of_eq) msgTy hExpr (IdListRes.opt v).toExpr heq (mkApp (mkConst ``a11yListNoDups_opt) v))
+  | some (.cond p inst v, heq) => return some (mkApp5 (mkConst ``a11yNoDupIds_of_eq) msgTy hExpr (IdListRes.cond p inst v).toExpr heq (mkApp3 (mkConst ``a11yListNoDups_cond) p inst v))
   | none => return none
 
 @[noinline] private def proveHdOrderedComp (msgTy hExpr : Expr) : MetaM (Option Expr) := do
@@ -384,21 +433,27 @@ private def a11yLeafNames : Array Name := #[
   ``Qed.isNonBlank, ``Qed.isValidAriaRole, ``Qed.headingLevel?, ``Qed.headingLevelsOrderedFrom, ``Qed.listNoDups,
   ``Qed.listNoDups_nil, ``Qed.listNoDups_singleton, ``Qed.listNoDups_ite, ``Qed.collectIdOpt_eq, ``ite_self]
 
-private def styleLeafCoreNames : Array Name := #[``Qed.everyElement, ``Qed.everyElementL, ``Qed.attrClasses, ``Qed.attrRole, ``Qed.hasOneClass,
-  ``Qed.Attr.opt_map, ``Qed.attrValue_opt_ne, ``Qed.attrValue_opt_eq, ``Qed.attrsValidAriaRoles_opt_ne]
+private def styleLeafCoreNames : Array Name := #[``Qed.everyElement, ``Qed.everyElementL, ``Qed.attrClasses, ``Qed.attrTestId, ``Qed.hasOneClass,
+  ``Qed.Attr.opt_map, ``Qed.attrValue_opt_ne, ``Qed.attrValue_opt_eq, ``Qed.attrsValidAriaRoles_opt_ne,
+  ``Qed.attrValue_optAttrMap_ne, ``Qed.attrsValidAriaRoles_optAttrMap_ne,
+  ``Qed.toAttr_string, ``Qed.toAttr_toString, ``Qed.toAttr_option,
+  ``Qed.toStyleAttr_style, ``Qed.toStyleAttr_attr, ``Qed.toStyleAttr_string, ``Qed.toStyleAttr_optStyle, ``Qed.toStyleAttr_optString,
+  ``Qed.toStyleAttrs_listAttr, ``Qed.toStyleAttrs_listStyle, ``Qed.toStyleAttrs_one]
 private def styleReduceCoreNames : Array Name := #[
-  ``Qed.roleHasOneOf, ``Qed.tagHasOneOf, ``Qed.roleHas, ``Qed.roleHasOnly, ``Qed.roleLacks, ``Qed.tagLacks, ``Qed.roleHasAll, ``Qed.tagHas,
-  ``Qed.noConflictingStyles, ``Qed.hasRole, ``Qed.hasTag, ``Qed.both, ``Qed.either, ``Qed.exactlyOne, ``Qed.allRolesOff, ``Qed.exactlyOneOf,
+  ``Qed.testIdHasOneOf, ``Qed.tagHasOneOf, ``Qed.testIdHas, ``Qed.testIdHasOnly, ``Qed.testIdLacks, ``Qed.tagLacks, ``Qed.testIdHasAll, ``Qed.tagHas,
+  ``Qed.noConflictingStyles, ``Qed.hasTestId, ``Qed.hasTag, ``Qed.both, ``Qed.either, ``Qed.exactlyOne, ``Qed.allTestIdsOff, ``Qed.exactlyOneOf,
   ``Qed.exactlyOneOf.go] ++ styleLeafCoreNames ++ a11yReduceNames ++ #[
   ``Qed.Html.imgsHaveAlt_map, ``Qed.Html.buttonsAccessible_map, ``Qed.Html.validAriaRoles_map, ``Qed.Html.labelsAssociated_map,
   ``Qed.Html.noDuplicateIds_map, ``Qed.Html.headingsOrdered_map, ``Qed.Html.htmlHasLang_map, ``Qed.Html.a11yValid_map,
   ``Qed.Html.map, ``Qed.Html.mapChildren, ``Qed.Html.mapAttrs, ``Qed.Html.mapAttrsList, ``Qed.Attr.map, ``Qed.Lang.QedVal.val_id,
   ``Qed.Lang.QedSeqLit.ofList_array, ``Qed.Lang.QedSeqLit.ofList_list, ``Qed.Lang.QedMem.mem_array, ``Qed.Lang.QedMem.mem_list,
-  ``Qed.Lang.QedMem.mem_string, ``Qed.Lang.QedMemProp.memProp_array, ``Qed.Lang.QedMemProp.memProp_list, ``Qed.Lang.QedMemProp.memProp_string,
+  ``Qed.Lang.QedMem.mem_string, ``Qed.Lang.QedMem.mem_string_str, ``Qed.Lang.QedMemProp.memProp_array, ``Qed.Lang.QedMemProp.memProp_list,
+  ``Qed.Lang.QedMemProp.memProp_string, ``Qed.Lang.QedMemProp.memProp_string_str,
   ``beq_self_eq_true, ``eq_self, ``decide_true, ``decide_false] ++ boolConstSimpNames
 private def styleReduceOptNames : Array Name := Qed.viewCoreUnfolds ++ #[
   `Qed.View.mapScope, `Qed.View.mapScopeEach, `Qed.VAttr.mapScope, `Qed.View.memo,
-  `Qed.Attr.empty, `Qed.Html.ofOption, `Qed.toString_string, `Qed.withKey, `Qed.ToHref.toHref] ++ Qed.qedForEachHelperNames ++ Qed.qedHtmlHelperNames
+  `Qed.Attr.empty, `Qed.Html.ofOption, `Qed.toString_string, `Qed.withKey, `Qed.withAttrs, `Qed.ToHref.toHref,
+  `Qed.toStyleAttr, `Qed.toStyleAttrs] ++ Qed.qedForEachHelperNames ++ Qed.qedHtmlHelperNames
 private def styleLeafFastNames : Array Name := styleLeafCoreNames ++ boolConstSimpNames ++ #[
   ``Bool.and_eq_true, ``Bool.or_eq_true, ``Bool.false_eq_true, ``List.all_cons, ``List.all_nil, ``List.any_cons, ``List.any_nil, ``beq_self_eq_true, ``eq_self, ``decide_true, ``decide_false]
 
@@ -461,10 +516,10 @@ private def diagnoseStyling (predStr : String) (vName : Name) : String × String
   match a11yDiagTable.find? (fun (k, _) => predStr.contains k) with
   | some (_, tmpl) => ("Accessibility invariant", tmpl.replace "{v}" vName.toString)
   | none => ("Styling invariant",
-      if predStr.contains "roleLacks" || predStr.contains "tagLacks" then s!"A matching element in `{vName}` carries a forbidden style class in some branch. Remove that style from the matching element or guard it so it cannot apply there."
-      else if predStr.contains "exactlyOne" then s!"In some branch of `{vName}`, either none or more than one of the listed roles carries the active style, a role is missing the inactive style, or one of the roles is not rendered."
-      else if (predStr.contains "hasRole" || predStr.contains "hasTag") && !(predStr.contains "roleHas" || predStr.contains "tagHas") then s!"No element with the required `role`/tag is rendered in some branch of `{vName}`. Check every conditional branch of `{vName}`."
-      else s!"Check that the matching `role`/tag is rendered and receives exactly one allowed style in every branch of `{vName}`.")
+      if predStr.contains "testIdLacks" || predStr.contains "tagLacks" then s!"A matching element in `{vName}` carries a forbidden style class in some branch. Remove that style from the matching element or guard it so it cannot apply there."
+      else if predStr.contains "exactlyOne" then s!"In some branch of `{vName}`, either none or more than one of the listed `testId`s carries the active style, a `testId` is missing the inactive style, or one of the `testId`s is not rendered."
+      else if (predStr.contains "hasTestId" || predStr.contains "hasTag") && !(predStr.contains "testIdHas" || predStr.contains "tagHas") then s!"No element with the required `testId`/tag is rendered in some branch of `{vName}`. Check every conditional branch of `{vName}`."
+      else s!"Check that the matching `testId`/tag is rendered and receives exactly one allowed style in every branch of `{vName}`.")
 
 @[noinline] private def runDischargeStyling (view nm : Ident) (predLit : StrLit) : TacticM Unit := do
   let (_, g1) ← (← getMainGoal).intro `m
@@ -477,8 +532,8 @@ private def diagnoseStyling (predStr : String) (vName : Name) : String × String
         let tgt ← instantiateMVars (← g3.getType)
         if let some (_, lhs, _) := tgt.eq? then
           let (fn, args) := (lhs.getAppFn, lhs.getAppArgs)
-          if (fn.isConstOf ``Qed.roleHasOneOf || fn.isConstOf ``Qed.tagHasOneOf) && args.size == 4 then
-            let gHas ← Meta.mkFreshExprSyntheticOpaqueMVar (mkBoolEqTrue (← Meta.mkAppM (if fn.isConstOf ``Qed.roleHasOneOf then ``Qed.hasRole else ``Qed.hasTag) #[args[1]!, args[3]!]))
+          if (fn.isConstOf ``Qed.testIdHasOneOf || fn.isConstOf ``Qed.tagHasOneOf) && args.size == 4 then
+            let gHas ← Meta.mkFreshExprSyntheticOpaqueMVar (mkBoolEqTrue (← Meta.mkAppM (if fn.isConstOf ``Qed.testIdHasOneOf then ``Qed.hasTestId else ``Qed.hasTag) #[args[1]!, args[3]!]))
             let gMain ← Meta.mkFreshExprSyntheticOpaqueMVar tgt; g3.assign gMain; return [gHas.mvarId!, gMain.mvarId!]
         return [g3]
   withOptions (fun o => maxRecDepth.set o (max (maxRecDepth.get o) 16384)) do forEachGoal fun _ => withFreshHeartbeatsT (runStyleReduce view)
@@ -501,7 +556,7 @@ open Lean Parser Qed.Lang
 def invariantCmd : Parser := opaqueP (node `Qed.invariantCmd (
   optional Command.docComment >> withPosition (
     atomic (optional (symbol "private") >> identEq `invariant >> ident >> ":") >> sepBy1 (categoryParser `qedExpr 0) "," >>
-    optional (node `Qed.invHoldsIn (atomic (identEq `holds_in) >> ident >> optional (atomic (identEq `assuming) >> categoryParser `qedExpr 0))) >>
+    optional (node `Qed.invHoldsIn (atomic (identEq `holdsIn) >> ident >> optional (atomic (identEq `assuming) >> categoryParser `qedExpr 0))) >>
     qedOptProof)))
 end InvariantViewParsers
 

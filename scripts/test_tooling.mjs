@@ -40,7 +40,7 @@ function hostTarget() {
 
 function cleanEnv(overrides = {}) {
   const env = { ...process.env };
-  for (const k of ['QED_HOME', 'QED_WEB_ROOT', 'LEAN_PATH', 'QED_CACHE_DIR']) {
+  for (const k of ['QED_HOME', 'LEAN_PATH', 'QED_CACHE_DIR']) {
     delete env[k];
   }
   const elanBin = path.join(os.homedir(), '.elan', 'bin');

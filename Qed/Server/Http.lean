@@ -404,16 +404,38 @@ def isOriginExplicitlyAllowed (allowed origin : String) (allowWildcard : Bool :=
   if aLo >= aHi then false else if aHi - aLo == 1 && eqBytesAt allowed aLo "*" then allowWildcard
   else let (oLo, oHi) := trimWsRange origin 0 origin.utf8ByteSize; oLo < oHi && originAllowMatchesLoop allowed aLo origin oLo oHi (aHi - aLo + 2)
 
-def checkOriginAndFetchSite (req : ParsedReqHead) (allowedOrigins? : Option String) (allowEmptyOrigin : Bool) (label : String) (requireHttps : Bool := false) : Except (Nat × String) Unit :=
+def isStrictLoopbackOriginFast (orig : String) : Bool :=
+  let (lo, hi) := trimWsRange orig 0 orig.utf8ByteSize
+  if lo >= hi || hasCtlOrCrlf orig false then false
+  else
+    let authLo? :=
+      if hi - lo > 7 && eqCIRange orig lo (lo + 7) "http://" 0 7 then some (lo + 7)
+      else if hi - lo > 8 && eqCIRange orig lo (lo + 8) "https://" 0 8 then some (lo + 8)
+      else none
+    match authLo? with
+    | none => false
+    | some aLo =>
+        let checkHost (h : String) : Bool :=
+          let hLen := h.utf8ByteSize
+          if hi - aLo == hLen then eqCIRange orig aLo hi h 0 hLen
+          else if hi - aLo > hLen + 1 && eqCIRange orig aLo (aLo + hLen) h 0 hLen && eqBytesAt orig (aLo + hLen) ":" then
+            let pLo := aLo + hLen + 1
+            !eqBytesAt orig pLo "0" && (parseStrictU64Range orig pLo hi 65535).any (· > 0)
+          else false
+        checkHost "localhost" || checkHost "127.0.0.1" || checkHost "[::1]"
+
+def checkOriginAndFetchSite (req : ParsedReqHead) (allowedOrigins? : Option String) (allowEmptyOrigin : Bool) (label : String)
+    (requireHttps : Bool := false) (allowDevLoopback : Bool := false) : Except (Nat × String) Unit :=
   if req.dupOrigin || req.dupSfs then .error (400, "duplicate origin or fetch-metadata header")
   else if req.origin?.isSome || req.secFetchSite?.isSome then
     let allowWild := !req.hasCookie && req.auth?.isNone
     let allowed? := allowedOrigins?.bind fun s => let t := trimWs s; if t.isEmpty then none else some t
-    let originExplicitOk := match req.origin?, allowed? with | some orig, some allow => isOriginExplicitlyAllowed allow orig allowWild | _, _ => false
+    let devLoopbackOk := allowDevLoopback && req.origin?.any fun o => isStrictLoopbackOriginFast (trimWs o)
+    let originExplicitOk := devLoopbackOk || match req.origin?, allowed? with | some orig, some allow => isOriginExplicitlyAllowed allow orig allowWild | _, _ => false
     let originFail := match req.origin? with
       | some orig =>
           let ot := trimWs orig
-          !(allowEmptyOrigin && ot.isEmpty) && !(match allowed? with | some allow => isOriginExplicitlyAllowed allow ot allowWild | none => req.host?.any (isOriginMatchingHost ot · requireHttps))
+          !(allowEmptyOrigin && ot.isEmpty) && !(devLoopbackOk || match allowed? with | some allow => isOriginExplicitlyAllowed allow ot allowWild | none => req.host?.any (isOriginMatchingHost ot · requireHttps))
       | none => false
     if originFail then .error (403, s!"cross-origin {label} rejected")
     else match req.secFetchSite? with
@@ -461,6 +483,131 @@ theorem checkOriginAndFetchSite_rejects_wildcard_with_cookie (req : ParsedReqHea
     (hdupO : req.dupOrigin = false) (hdupS : req.dupSfs = false) (hck : req.hasCookie = true) (horig : req.origin? = some orig) :
     checkOriginAndFetchSite req (some "*") false label = .error (403, s!"cross-origin {label} rejected") := by
   simp [checkOriginAndFetchSite, hdupO, hdupS, hck, horig, trimWs_star, isOriginExplicitlyAllowed_star_false]
+
+/-! ## Formally Verified CORS Preflight & Response Policy -/
+
+def corsOriginForRequest (req : ParsedReqHead) (allowedOrigins? : Option String) (allowDevLoopback : Bool := false) : Option (String × Bool) :=
+  if req.dupOrigin then none
+  else match req.origin? with
+    | none => none
+    | some rawOrig =>
+        let orig := trimWs rawOrig
+        if orig.isEmpty || orig == "*" || hasCtlOrCrlf orig false then none
+        else if allowDevLoopback && isStrictLoopbackOriginFast orig then some (orig, true)
+        else match allowedOrigins? with
+          | none => none
+          | some rawAllow =>
+              let allow := trimWs rawAllow
+              if allow.isEmpty then none
+              else if allow == "*" then
+                if !req.hasCookie && req.auth?.isNone then some ("*", false) else none
+              else if isOriginExplicitlyAllowed allow orig false then some (orig, true)
+              else none
+
+def corsResponseHeaders (req : ParsedReqHead) (allowedOrigins? : Option String) (allowDevLoopback : Bool := false) : List (String × String) :=
+  match corsOriginForRequest req allowedOrigins? allowDevLoopback with
+  | none => []
+  | some (orig, creds) =>
+      if creds then [("Access-Control-Allow-Origin", orig), ("Access-Control-Allow-Credentials", "true"), ("Vary", "Origin")]
+      else [("Access-Control-Allow-Origin", orig)]
+
+def applyCorsHeaders (base cors : List (String × String)) : List (String × String) :=
+  if cors.isEmpty then base
+  else cors.foldl (init := base) fun acc (k, v) => if eqCI k "vary" then mergeVaryHeader acc v else acc ++ [(k, v)]
+
+private def validHeaderTokenListLoop (s : String) (pos : Nat) : Nat → Bool
+  | 0 => false
+  | fuel + 1 =>
+      let n := s.utf8ByteSize
+      if pos >= n then true
+      else
+        let segEnd := (findByteInRange s pos n 44).getD n
+        let (tLo, tHi) := trimWsRange s pos segEnd
+        if tLo >= tHi then false
+        else if !isValidHttpToken (String.Pos.Raw.extract s ⟨tLo⟩ ⟨tHi⟩) then false
+        else if segEnd >= n then true
+        else validHeaderTokenListLoop s (segEnd + 1) fuel
+
+private def safeCorsAllowHeaders (req : ParsedReqHead) : String :=
+  let base := "Content-Type, Authorization, Accept, X-Requested-With"
+  match req.headers.find? (fun (k, _) => eqCI k "access-control-request-headers") with
+  | none => base
+  | some (_, v) =>
+      let tv := trimWs v
+      if !tv.isEmpty && tv.utf8ByteSize ≤ 512 && !hasCtlOrCrlf tv false && validHeaderTokenListLoop tv 0 (tv.utf8ByteSize + 2) then
+        base ++ ", " ++ tv
+      else base
+
+def handleCorsPreflight (req : ParsedReqHead) (allowedOrigins? : Option String) (extraSecHdrs : List (String × String) := [])
+    (allowDevLoopback : Bool := false) : Option (ByteArray × ByteArray) :=
+  if req.method != "OPTIONS" || req.origin?.isNone then none
+  else match corsOriginForRequest req allowedOrigins? allowDevLoopback with
+    | some (orig, creds) =>
+        let hdrs := extraSecHdrs ++ [("Access-Control-Allow-Origin", orig)] ++
+          (if creds then [("Access-Control-Allow-Credentials", "true")] else []) ++
+          [("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+           ("Access-Control-Allow-Headers", safeCorsAllowHeaders req),
+           ("Access-Control-Max-Age", "600"),
+           ("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")]
+        some (formatNoContentResponse req.keepAlive none hdrs, ByteArray.empty)
+    | none => some (formatTextParts 403 "cross-origin preflight rejected" false req.keepAlive extraSecHdrs)
+
+theorem corsOriginForRequest_none_without_allowlist (req : ParsedReqHead) :
+    corsOriginForRequest req none false = none := by
+  unfold corsOriginForRequest; split
+  · rfl
+  · cases req.origin?
+    · rfl
+    · dsimp only; split <;> rfl
+
+theorem corsOriginForRequest_never_wildcard_with_credentials (req : ParsedReqHead) (allowed? : Option String) (devLb : Bool) :
+    corsOriginForRequest req allowed? devLb ≠ some ("*", true) := by
+  unfold corsOriginForRequest
+  split; · decide
+  cases req.origin?
+  · dsimp only; decide
+  · rename_i rawOrig; dsimp only
+    by_cases hbad : ((trimWs rawOrig).isEmpty || (trimWs rawOrig == "*") || hasCtlOrCrlf (trimWs rawOrig) false) = true
+    · rw [ite_eq_left hbad]; decide
+    · rw [ite_eq_right hbad]
+      have hne : trimWs rawOrig ≠ "*" := fun heq => hbad (by simp [heq])
+      by_cases hlb : (devLb && isStrictLoopbackOriginFast (trimWs rawOrig)) = true
+      · rw [ite_eq_left hlb]; intro heq; injection heq with hp; exact hne (congrArg Prod.fst hp)
+      · rw [ite_eq_right hlb]
+        cases allowed?
+        · dsimp only; decide
+        · rename_i rawAllow; dsimp only
+          split; · decide
+          · split
+            · split <;> decide
+            · split
+              · intro heq; injection heq with hp; exact hne (congrArg Prod.fst hp)
+              · decide
+
+theorem corsOriginForRequest_rejects_wildcard_with_cookie (req : ParsedReqHead) (hck : req.hasCookie = true) :
+    corsOriginForRequest req (some "*") false = none := by
+  unfold corsOriginForRequest
+  split; · rfl
+  cases req.origin?
+  · rfl
+  · rename_i rawOrig; dsimp only
+    split; · rfl
+    · simp [trimWs_star, hck]
+
+theorem corsOriginForRequest_rejects_crlf (req : ParsedReqHead) (allowed? : Option String) (devLb : Bool) (orig : String)
+    (horig : req.origin? = some orig) (hcrlf : hasCtlOrCrlf (trimWs orig) false = true) :
+    corsOriginForRequest req allowed? devLb = none := by
+  unfold corsOriginForRequest
+  split; · rfl
+  rw [horig]; simp [hcrlf]
+
+theorem isStrictLoopbackOriginFast_spec :
+    isStrictLoopbackOriginFast "http://localhost:5173" = true ∧
+    isStrictLoopbackOriginFast "http://127.0.0.1:3000" = true ∧
+    isStrictLoopbackOriginFast "http://[::1]:5173" = true ∧
+    isStrictLoopbackOriginFast "https://evil.example.com" = false ∧
+    isStrictLoopbackOriginFast "http://localhost.evil.com:5173" = false ∧
+    isStrictLoopbackOriginFast "http://localhost:5173/path" = false := by decide
 
 structure StaticTarget where (relPath mime : String) (isHead noStore isBuildId : Bool) (isHashed : Bool := false) deriving BEq
 

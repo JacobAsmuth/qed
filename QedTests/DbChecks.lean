@@ -21,20 +21,20 @@ fullstack VaultApp:
 database SqlExtDb:
   local
   table orgs:
-    id      : String primary_key immutable where 1 <= id.length <= 64
+    id      : String primaryKey immutable where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 64
     name    : String where 1 <= name.length <= 120
     policy read, write requires some(row.ownerId) == ctx.userId
 
   table coupons:
-    id      : String primary_key immutable where 1 <= id.length <= 64
+    id      : String primaryKey immutable where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 64
     code    : String where 1 <= code.length <= 64
     pctOff  : Nat where pctOff <= 100
     policy read, write requires some(row.ownerId) == ctx.userId
 
   table orders:
-    id       : String primary_key immutable where 1 <= id.length <= 64
+    id       : String primaryKey immutable where 1 <= id.length <= 64
     ownerId  : String immutable where 1 <= ownerId.length <= 64
     orgId    : String references orgs(id)
     couponId : String? references coupons(id)
@@ -65,51 +65,51 @@ server stateless SqlExtApi:
     requires auth(uid), all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.title.length <= 120 and r.status in ["open", "claimed", "done"] and r.ownerId == uid
     return await db.orders.where(r => any o in orgs: o.id == r.orgId and o.ownerId == uid).insertManyOrIgnore(rows, on = "id")?
 
-  read_only rpc listMultiOrder() -> SqlExtDb.orders[]!:
+  readOnly rpc listMultiOrder() -> SqlExtDb.orders[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).orderBy(["-price", "title"]).select()?
 
-  read_only rpc searchLowerEq(q: String) -> SqlExtDb.orders[]!:
+  readOnly rpc searchLowerEq(q: String) -> SqlExtDb.orders[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid and r.title.toLower() == q.toLower()).orderBy("id").select()?
 
-  read_only rpc searchUpperContains(q: String) -> SqlExtDb.orders[]!:
+  readOnly rpc searchUpperContains(q: String) -> SqlExtDb.orders[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid and r.title.toUpper().contains(q.toUpper())).orderBy("id").select()?
 
-  read_only rpc searchIlike(pat: String) -> SqlExtDb.orders[]!:
+  readOnly rpc searchIlike(pat: String) -> SqlExtDb.orders[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid and r.title.ilike(pat)).orderBy("id").select()?
 
-  read_only rpc distinctOrgs() -> String[]!:
+  readOnly rpc distinctOrgs() -> String[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).columns("orgId").distinct().orderBy("orgId").select()?
 
-  read_only rpc countDistinctOrgStatus() -> Nat!:
+  readOnly rpc countDistinctOrgStatus() -> Nat!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).columns(["orgId", "status"]).distinct().count()?
 
-  read_only rpc countDistinctCoupons() -> Nat!:
+  readOnly rpc countDistinctCoupons() -> Nat!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).columns("couponId").distinct().count()?
 
-  read_only rpc activeOrgsHavingCount(minN: Nat) -> (String, Nat)[]!:
+  readOnly rpc activeOrgsHavingCount(minN: Nat) -> (String, Nat)[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).groupBy("orgId").having(g => g.count >= minN).orderBy(["-count", "orgId"]).count()?
 
-  read_only rpc topOrgsHavingSum(minSum: Nat) -> (String, Nat)[]!:
+  readOnly rpc topOrgsHavingSum(minSum: Nat) -> (String, Nat)[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).groupBy("orgId").having(g => g.sum >= minSum and g.orgId != "").orderBy(["-sum", "orgId"]).sum("price")?
 
-  read_only rpc ordersLeftJoinCoupons() -> (SqlExtDb.orders, SqlExtDb.coupons?)[]!:
+  readOnly rpc ordersLeftJoinCoupons() -> (SqlExtDb.orders, SqlExtDb.coupons?)[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).leftJoin(coupons, c => c.ownerId == uid).orderBy("id").select()?
 
-  read_only rpc ordersThreeTableJoin() -> (SqlExtDb.orders, SqlExtDb.orgs, SqlExtDb.coupons?)[]!:
+  readOnly rpc ordersThreeTableJoin() -> (SqlExtDb.orders, SqlExtDb.orgs, SqlExtDb.coupons?)[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).join(orgs, o => o.ownerId == uid).leftJoin(coupons, c => c.ownerId == uid, from = "orders").orderBy("id").select()?
 
-  read_only rpc topOrderThreeTable() -> (SqlExtDb.orders, SqlExtDb.orgs, SqlExtDb.coupons?)?!:
+  readOnly rpc topOrderThreeTable() -> (SqlExtDb.orders, SqlExtDb.orgs, SqlExtDb.coupons?)?!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).join(orgs, o => o.ownerId == uid).leftJoin(coupons, c => c.ownerId == uid, from = "orders").orderBy(["-price", "id"]).findOne()?
 
@@ -189,7 +189,7 @@ database CompositeIdxDb:
     role      : String where role in ["owner", "admin", "member"]
     deletedAt : String?
 
-    primary_key (orgId, userId)
+    primaryKey (orgId, userId)
     unique (orgId, slug)
     unique (orgId, email.toLower()) where deletedAt == none
     index (orgId, role) where deletedAt == none
@@ -198,7 +198,7 @@ database CompositeIdxDb:
     policy read, write requires some(row.ownerId) == ctx.userId
 
   table articles:
-    id      : String primary_key immutable where 1 <= id.length <= 64
+    id      : String primaryKey immutable where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 64
     title   : String where 1 <= title.length <= 200
     body    : String where 1 <= body.length <= 4000
@@ -231,7 +231,7 @@ server stateless CompositeIdxApi:
     requires auth(uid)
     return await db.memberships.where(r => r.ownerId == uid and r.orgId == orgId and r.userId == userId).updateOne({ deletedAt = some(ts) })?
 
-  read_only rpc listActiveMembers(orgId: String) -> CompositeIdxDb.memberships[]!:
+  readOnly rpc listActiveMembers(orgId: String) -> CompositeIdxDb.memberships[]!:
     requires auth(uid)
     return await db.memberships.where(r => r.ownerId == uid and r.orgId == orgId and r.deletedAt == none).orderBy("userId").select()?
 
@@ -251,22 +251,22 @@ server stateless CompositeIdxApi:
       { orgId = "org1", userId = "u2", ownerId = "alice", email = "bob@ex.com", slug = "bob", role = "member", deletedAt = none }
     ])
 
-bad_db_auth "must match `primary_key` or a `unique` constraint" CompositeIdxDb badPartialPkUpsert() -> CompositeIdxDb.memberships! :
+bad_db_auth "must match `primaryKey` or a `unique` constraint" CompositeIdxDb badPartialPkUpsert() -> CompositeIdxDb.memberships! :
   return await db.memberships.where(r => r.ownerId == uid).upsert(on = "orgId", orgId = "o1", userId = "u1", ownerId = uid, email = "a@b.c", slug = "a", role = "owner", deletedAt = none)?
 
-bad_db_tbl "cannot combine column-level `primary_key` with table-level `primary_key (...)`" BadCompositePkMix t : a : String primary_key || b : String || primary_key (a, b)
-bad_db_tbl "nullable column `t.b` cannot be part of `primary_key (...)`" BadNullablePk t : a : String || b : String? || primary_key (a, b)
-bad_db_tbl "cannot index encrypted column `t.secretEmail`" BadEncExprIdx t : id : String primary_key || secretEmail : encrypted(String, key = secret("K")) || index (secretEmail.toLower())
-bad_db_tbl "`search` index column `t.n` must be a text (`String`) column" BadSearchIdxNonText t : id : String primary_key || n : Nat || index (n) search
+bad_db_tbl "cannot combine column-level `primaryKey` with table-level `primaryKey (...)`" BadCompositePkMix t : a : String primaryKey || b : String || primaryKey (a, b)
+bad_db_tbl "nullable column `t.b` cannot be part of `primaryKey (...)`" BadNullablePk t : a : String || b : String? || primaryKey (a, b)
+bad_db_tbl "cannot index encrypted column `t.secretEmail`" BadEncExprIdx t : id : String primaryKey || secretEmail : encrypted(String, key = secret("K")) || index (secretEmail.toLower())
+bad_db_tbl "`search` index column `t.n` must be a text (`String`) column" BadSearchIdxNonText t : id : String primaryKey || n : Nat || index (n) search
 
 /-! ## Phase 2: Native PostgreSQL Types (`Timestamp`, `Uuid`, `Float`, `Json`, `T[]`, `Vector(N)`), FTS, Trigrams & `.withScore` -/
 
 database RichTypesDb:
   url secret("QED_TEST_DB_URL")
-  migration_url local
+  migrationUrl local
 
   table docs:
-    id          : Uuid primary_key immutable
+    id          : Uuid primaryKey immutable
     ownerId     : String immutable where 1 <= ownerId.length <= 64
     title       : String where 1 <= title.length <= 200
     body        : String where 1 <= body.length <= 4000
@@ -306,14 +306,14 @@ server stateless RichTypesApi:
     let now = Timestamp.now()
     return await db.docs.where(r => r.ownerId == uid and r.id == docId).updateOne({ deletedAt = some(now) })?
 
-  read_only rpc findByTagAndJson(tag: String, reqTags: String[], anyTags: String[], minTagCount: Int, kind: String, subProps: Json) -> RichTypesDb.docs[]!:
+  readOnly rpc findByTagAndJson(tag: String, reqTags: String[], anyTags: String[], minTagCount: Int, kind: String, subProps: Json) -> RichTypesDb.docs[]!:
     requires auth(uid)
     return await db.docs
-      .where(r => r.ownerId == uid and tag in r.tags and r.tags.containsAll(reqTags) and r.tags.overlaps(anyTags) and r.tags.size >= minTagCount and r.props.getText("kind") == some(kind) and r.props.hasKey("kind") and r.props.contains(subProps))
+      .where(r => r.ownerId == uid and tag in r.tags and r.tags.containsAll(reqTags) and r.tags.overlaps(anyTags) and r.tags.size >= minTagCount and r.tags.length >= minTagCount and r.props.getText("kind") == some(kind) and r.props.hasKey("kind") and r.props.contains(subProps))
       .orderBy("title")
       .select()?
 
-  read_only rpc searchFts(q: String) -> (RichTypesDb.docs, Float)[]!:
+  readOnly rpc searchFts(q: String) -> (RichTypesDb.docs, Float)[]!:
     requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid and r.search(["title", "body"], q))
@@ -321,7 +321,7 @@ server stateless RichTypesApi:
       .withScore(r => r.searchRank(["title", "body"], q))
       .select()?
 
-  read_only rpc searchFuzzy(q: String) -> (RichTypesDb.docs, Float)[]!:
+  readOnly rpc searchFuzzy(q: String) -> (RichTypesDb.docs, Float)[]!:
     requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid and r.title.similar(q) > 0.2)
@@ -329,7 +329,7 @@ server stateless RichTypesApi:
       .withScore(r => r.title.similar(q))
       .select()?
 
-  read_only rpc searchVectorOwned(qVec: Vector(3), topK: Nat) -> (RichTypesDb.docs, Float)[]!:
+  readOnly rpc searchVectorOwned(qVec: Vector(3), topK: Nat) -> (RichTypesDb.docs, Float)[]!:
     requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid)
@@ -338,7 +338,7 @@ server stateless RichTypesApi:
       .limit(topK)
       .select()?
 
-  read_only rpc searchVectorPublic(qVec: Vector(3), topK: Nat) -> (Uuid, String, Float)[]!:
+  readOnly rpc searchVectorPublic(qVec: Vector(3), topK: Nat) -> (Uuid, String, Float)[]!:
     requires auth
     return await db.docs
       .columns(["id", "title"])
@@ -347,21 +347,21 @@ server stateless RichTypesApi:
       .limit(topK)
       .select()?
 
-  read_only rpc searchVectorIp(qVec: Vector(3)) -> RichTypesDb.docs[]!:
+  readOnly rpc searchVectorIp(qVec: Vector(3)) -> RichTypesDb.docs[]!:
     requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid)
       .orderBy(r => r.embedding.innerProduct(qVec))
       .select()?
 
-  read_only rpc listOrderedNullsLast() -> RichTypesDb.docs[]!:
+  readOnly rpc listOrderedNullsLast() -> RichTypesDb.docs[]!:
     requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid)
-      .orderBy(["deletedAt nulls_last", "title"])
+      .orderBy(["deletedAt nullsLast", "title"])
       .select()?
 
-  read_only rpc filterRegexAndCoalesce(pat: String) -> RichTypesDb.docs[]!:
+  readOnly rpc filterRegexAndCoalesce(pat: String) -> RichTypesDb.docs[]!:
     requires auth(uid)
     return await db.docs
       .where(r => r.ownerId == uid and r.title.imatches(pat) and (r.props.getText("alias") ?? r.title) != "")
@@ -369,8 +369,8 @@ server stateless RichTypesApi:
       .select()?
 
 -- Phase 2 compile-time negative tests
-bad_db_tbl "`hnsw` index column `t.title` must be a `Vector(N)` column" BadHnswNonVec t : id : String primary_key || title : String || index (title) hnsw(cosine)
-bad_db_tbl "`trgm` index column `t.n` must be a text (`String`) column" BadTrgmNonText t : id : String primary_key || n : Nat || index (n) trgm
+bad_db_tbl "`hnsw` index column `t.title` must be a `Vector(N)` column" BadHnswNonVec t : id : String primaryKey || title : String || index (title) hnsw(cosine)
+bad_db_tbl "`trgm` index column `t.n` must be a text (`String`) column" BadTrgmNonText t : id : String primaryKey || n : Nat || index (n) trgm
 bad_db_auth "Application type mismatch" RichTypesDb badVectorDimMismatch(q: Vector(2)) -> RichTypesDb.docs[]! :
   return await db.docs.where(r => r.ownerId == uid).orderBy(r => r.embedding.cosineDistance(q)).select()?
 bad_db_auth "read policy `RichTypesDb.docs.read` failed" RichTypesDb badColPolOrderByLeak() -> (Uuid, String)[]! :
@@ -382,29 +382,29 @@ bad_db_auth "read policy `RichTypesDb.docs.read` failed" RichTypesDb badColPolSc
 
 database AnalyticsDb:
   url secret("QED_TEST_DB_URL")
-  migration_url local
+  migrationUrl local
 
   table orgs:
-    id      : String primary_key immutable where 1 <= id.length <= 64
+    id      : String primaryKey immutable where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 64
     name    : String where 1 <= name.length <= 120
     policy read, write requires some(row.ownerId) == ctx.userId
 
   table employees:
-    id        : String primary_key immutable where 1 <= id.length <= 64
+    id        : String primaryKey immutable where 1 <= id.length <= 64
     ownerId   : String immutable where 1 <= ownerId.length <= 64
     managerId : String?
     name      : String where 1 <= name.length <= 120
     policy read, write requires some(row.ownerId) == ctx.userId
 
   table rates:
-    code    : String primary_key immutable where 1 <= code.length <= 16
+    code    : String primaryKey immutable where 1 <= code.length <= 16
     ownerId : String immutable where 1 <= ownerId.length <= 64
     usdMult : Float
     policy read, write requires some(row.ownerId) == ctx.userId
 
   table orders:
-    id         : String primary_key immutable where 1 <= id.length <= 64
+    id         : String primaryKey immutable where 1 <= id.length <= 64
     ownerId    : String immutable where 1 <= ownerId.length <= 64
     orgId      : String where 1 <= orgId.length <= 64
     currency   : String where 1 <= currency.length <= 16
@@ -417,14 +417,14 @@ database AnalyticsDb:
     policy write requires some(row.ownerId) == ctx.userId
 
   table targets:
-    id      : String primary_key immutable where 1 <= id.length <= 64
+    id      : String primaryKey immutable where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 64
     orgId   : String where 1 <= orgId.length <= 64
     goal    : Nat
     policy read, write requires some(row.ownerId) == ctx.userId
 
   table folders:
-    id       : String primary_key immutable where 1 <= id.length <= 64
+    id       : String primaryKey immutable where 1 <= id.length <= 64
     ownerId  : String immutable where 1 <= ownerId.length <= 64
     parentId : String?
     name     : String where 1 <= name.length <= 120
@@ -457,16 +457,16 @@ server stateless AnalyticsApi:
     requires auth(uid), all r in rows: 1 <= r.id.length <= 64 and 1 <= r.ownerId.length <= 64 and 1 <= r.name.length <= 120 and r.ownerId == uid
     return await db.folders.insertMany(rows)?
 
-  -- 3A: Self-join + explicit aliases + non-FK `on` + joined `orderBy` with `nulls_last`
-  read_only rpc employeesWithManager() -> (AnalyticsDb.employees, AnalyticsDb.employees?)[]!:
+  -- 3A: Self-join + explicit aliases + non-FK `on` + joined `orderBy` with `nullsLast`
+  readOnly rpc employeesWithManager() -> (AnalyticsDb.employees, AnalyticsDb.employees?)[]!:
     requires auth(uid)
     return await db.employees.as("emp").where(r => r.ownerId == uid)
       .leftJoin(employees, as = "mgr", p => p.ownerId == uid, on = (e, m) => e.managerId == some(m.id))
-      .orderBy(["mgr.name nulls_last", "emp.name"])
+      .orderBy(["mgr.name nullsLast", "emp.name"])
       .select()?
 
   -- 3A: Non-FK inner join + joined `orderBy`
-  read_only rpc ordersWithRates() -> (AnalyticsDb.orders, AnalyticsDb.rates)[]!:
+  readOnly rpc ordersWithRates() -> (AnalyticsDb.orders, AnalyticsDb.rates)[]!:
     requires auth(uid)
     return await db.orders.where(o => o.ownerId == uid)
       .join(rates, r => r.ownerId == uid, on = (o, r) => o.currency == r.code)
@@ -474,43 +474,43 @@ server stateless AnalyticsApi:
       .select()?
 
   -- 3A: FULL OUTER JOIN under RLS (preserves unmatched left AND unmatched right rows)
-  read_only rpc orgsFullJoinTargets() -> (AnalyticsDb.orgs?, AnalyticsDb.targets?)[]!:
+  readOnly rpc orgsFullJoinTargets() -> (AnalyticsDb.orgs?, AnalyticsDb.targets?)[]!:
     requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid)
       .fullJoin(targets, t => t.ownerId == uid, on = (o, t) => o.id == t.orgId)
-      .orderBy(["orgs.id nulls_last", "targets.id nulls_last"])
+      .orderBy(["orgs.id nullsLast", "targets.id nullsLast"])
       .select()?
 
   -- 3A: Set operations (union, unionAll, intersect, except, full-row union)
-  read_only rpc allNamesUnion() -> String[]!:
+  readOnly rpc allNamesUnion() -> String[]!:
     requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid).columns("name")
       .union(db.employees.where(e => e.ownerId == uid).columns("name"))
       .orderBy("name")
       .select()?
 
-  read_only rpc allNamesUnionAll() -> String[]!:
+  readOnly rpc allNamesUnionAll() -> String[]!:
     requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid).columns("name")
       .unionAll(db.employees.where(e => e.ownerId == uid).columns("name"))
       .orderBy("name")
       .select()?
 
-  read_only rpc sharedNamesIntersect() -> String[]!:
+  readOnly rpc sharedNamesIntersect() -> String[]!:
     requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid).columns("name")
       .intersect(db.employees.where(e => e.ownerId == uid).columns("name"))
       .orderBy("name")
       .select()?
 
-  read_only rpc orgOnlyNamesExcept() -> String[]!:
+  readOnly rpc orgOnlyNamesExcept() -> String[]!:
     requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid).columns("name")
       .except(db.employees.where(e => e.ownerId == uid).columns("name"))
       .orderBy("name")
       .select()?
 
-  read_only rpc paidOrBigOrders(minPrice: Nat) -> AnalyticsDb.orders[]!:
+  readOnly rpc paidOrBigOrders(minPrice: Nat) -> AnalyticsDb.orders[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid and r.status == "paid")
       .union(db.orders.where(r => r.ownerId == uid and r.price >= minPrice))
@@ -518,20 +518,20 @@ server stateless AnalyticsApi:
       .select()?
 
   -- 3B: Standalone avg / arrayAgg / stringAgg
-  read_only rpc avgOrderPrice() -> Float?!:
+  readOnly rpc avgOrderPrice() -> Float?!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).avg("price")?
 
-  read_only rpc allOrderTitlesArr() -> String[]!:
+  readOnly rpc allOrderTitlesArr() -> String[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).arrayAgg("title")?
 
-  read_only rpc allOrderTitlesCsv() -> String?!:
+  readOnly rpc allOrderTitlesCsv() -> String?!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid).stringAgg("title", ", ")?
 
   -- 3B: Multi-aggregate groupBy + conditional aggregates + having + lambda orderBy
-  read_only rpc orgStatsMulti(minCount: Nat) -> (String, Nat, Nat, Float?, Nat, Nat, String[], String?)[]!:
+  readOnly rpc orgStatsMulti(minCount: Nat) -> (String, Nat, Nat, Float?, Nat, Nat, String[], String?)[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid)
       .groupBy("orgId")
@@ -548,7 +548,7 @@ server stateless AnalyticsApi:
       ))?
 
   -- 3B: Multi-aggregate under ColReadPolicy (cross-owner safe projection)
-  read_only rpc publicOrgTotals() -> (String, Nat, Nat)[]!:
+  readOnly rpc publicOrgTotals() -> (String, Nat, Nat)[]!:
     requires auth
     return await db.orders
       .groupBy("orgId")
@@ -556,7 +556,7 @@ server stateless AnalyticsApi:
       .aggregate(g => (g.count(), g.sum("price")))?
 
   -- 3B: Window functions + .qualify(...) on full rows
-  read_only rpc top2OrdersPerOrg() -> (AnalyticsDb.orders, Nat, Nat, Nat, Nat, Nat?, Nat?)[]!:
+  readOnly rpc top2OrdersPerOrg() -> (AnalyticsDb.orders, Nat, Nat, Nat, Nat, Nat?, Nat?)[]!:
     requires auth(uid)
     return await db.orders.where(r => r.ownerId == uid)
       .window(w => (
@@ -572,7 +572,7 @@ server stateless AnalyticsApi:
       .select()?
 
   -- 3B: Window functions + .columns(...) under ColReadPolicy
-  read_only rpc publicTopOrderPerOrg() -> (String, String, Nat, Nat)[]!:
+  readOnly rpc publicTopOrderPerOrg() -> (String, String, Nat, Nat)[]!:
     requires auth
     return await db.orders
       .columns(["orgId", "id", "price"])
@@ -582,7 +582,7 @@ server stateless AnalyticsApi:
       .select()?
 
   -- 3C: Verified Recursive CTE (tree + cycle safety + RLS step proof)
-  read_only rpc folderSubtree(rootId: String) -> AnalyticsDb.folders[]!:
+  readOnly rpc folderSubtree(rootId: String) -> AnalyticsDb.folders[]!:
     requires auth(uid)
     return await db.folders.where(r => r.ownerId == uid and r.id == rootId)
       .recurse(on = (cur, next) => next.parentId == some(cur.id), where = next => next.ownerId == uid, maxDepth = 16)
@@ -590,7 +590,7 @@ server stateless AnalyticsApi:
       .select()?
 
   -- 3C: Non-recursive grouped CTE leftJoin
-  read_only rpc orgsWithOrderStats() -> (AnalyticsDb.orgs, (String, Nat, Nat)?)[]!:
+  readOnly rpc orgsWithOrderStats() -> (AnalyticsDb.orgs, (String, Nat, Nat)?)[]!:
     requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid)
       .leftJoin(
@@ -602,7 +602,7 @@ server stateless AnalyticsApi:
       .select()?
 
   -- 3C: Non-recursive filtered/projected CTE inner join
-  read_only rpc orgsWithPaidTitles() -> (AnalyticsDb.orgs, (String, String))[]!:
+  readOnly rpc orgsWithPaidTitles() -> (AnalyticsDb.orgs, (String, String))[]!:
     requires auth(uid)
     return await db.orgs.where(o => o.ownerId == uid)
       .join(
@@ -635,7 +635,7 @@ external TxGuardExt:
 
 service TxGuardSvc:
   use db : ShopDb
-  read_only fn localStamp(x: String) -> (String, Nat):
+  readOnly fn localStamp(x: String) -> (String, Nat):
     return (Crypto.sha256Hex(x), Time.nowMs())
   fn insertAuthorInTx(tx: db.Tx, aid: String, aname: String) -> ShopDb.authors!:
     requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120
@@ -651,7 +651,7 @@ server TxSafetyApi:
   state txCount : Nat = 0
   invariant txCountNonNeg: txCount >= 0
   channel updates() -> String:
-    on_join: pass
+    onJoin: pass
 
   rpc createCleanTx(aid: String, aname: String) -> (String, String)!:
     requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120
@@ -757,10 +757,10 @@ bad_srv "cannot `await` non-transactional operation `pg.listSchemas()` inside `d
   use db : ShopDb || rpc f(u: String) -> String[]!: let pg = Db.postgres(u); db.transaction: return await pg.listSchemas()?
 
 bad_srv "cannot call `emit` inside `db.transaction:`" BadTxEmit :
-  use db : ShopDb || channel ev() -> String: on_join: pass || rpc f() -> Unit!: db.transaction: ev.emit("x"); return ()
+  use db : ShopDb || channel ev() -> String: onJoin: pass || rpc f() -> Unit!: db.transaction: ev.emit("x"); return ()
 
 bad_srv "cannot call `emit` inside `db.transaction:`" BadTxEmitInAtomic :
-  use db : ShopDb || state n : Nat = 0 || channel ev() -> String: on_join: pass || rpc f() -> Unit!: db.transaction: atomic: n += 1; ev.emit("x"); return ()
+  use db : ShopDb || state n : Nat = 0 || channel ev() -> String: onJoin: pass || rpc f() -> Unit!: db.transaction: atomic: n += 1; ev.emit("x"); return ()
 
 bad_srv "cannot call `send(...)` inside `db.transaction:`" BadTxSseSend :
   use db : ShopDb || stream "/tx-sse": db.transaction: send("hi")
@@ -792,11 +792,11 @@ bad_srv "cannot query database `db` directly inside transactional `fn badTxParam
 bad_srv "nested database transactions are not supported (already inside transactional `fn badTxParamNested`)" BadTxParamNested :
   use db : ShopDb || fn badTxParamNested(tx: db.Tx) -> Unit!: db.transaction: return () || rpc f() -> Unit!: return ()
 
-/-! ## Issue #23 Item 2: Opt-In Two-Role `migration_url` + `SECURITY DEFINER` Mode -/
+/-! ## Issue #23 Item 2: Opt-In Two-Role `migrationUrl` + `SECURITY DEFINER` Mode -/
 
 database TwoRoleCloudDb:
   url secret("QED_TWO_ROLE_APP_URL")
-  migration_url secret("QED_TWO_ROLE_MIG_URL")
+  migrationUrl secret("QED_TWO_ROLE_MIG_URL")
   dev local
 
   fn isOperator() -> Bool:
@@ -810,21 +810,21 @@ database TwoRoleCloudDb:
     (any r in secret_roles: some(r.userId) == ctx.userId and r.level >= minLevel)
 
   table accounts:
-    id   : String primary_key immutable where 1 <= id.length <= 64
+    id   : String primaryKey immutable where 1 <= id.length <= 64
     isOp : Bool
     -- Self-referencing RLS via SECURITY DEFINER `isOperator()` (zero 42P17 in two-role mode!)
     policy read requires some(row.id) == ctx.userId or isOperator()
     policy insert, update, delete requires some(row.id) == ctx.userId or isOperator()
 
   table secret_roles:
-    userId : String primary_key immutable where 1 <= userId.length <= 64
+    userId : String primaryKey immutable where 1 <= userId.length <= 64
     level  : Nat
     -- Default-deny `policy read` (`USING (FALSE)`): runtime role cannot read `secret_roles` directly,
     -- yet `SECURITY DEFINER` helpers evaluate against the full table (matching Lean `Snap` semantics)!
     policy insert, delete requires ctx.principal == .system("ops")
 
   table secret_docs:
-    id      : String primary_key immutable where 1 <= id.length <= 64
+    id      : String primaryKey immutable where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 64
     title   : String where 1 <= title.length <= 120
     policy read requires canManageDoc(row.ownerId, 2)
@@ -847,15 +847,15 @@ server stateless TwoRoleCloudApi:
     requires auth(uid), 1 <= id.length <= 64, 1 <= uid.length <= 64, 1 <= title.length <= 120
     return await db.secret_docs.insert(id = id, ownerId = uid, title = title)?
 
-  read_only rpc listAllAccountsAsOp() -> TwoRoleCloudDb.accounts[]!:
+  readOnly rpc listAllAccountsAsOp() -> TwoRoleCloudDb.accounts[]!:
     requires auth
     return await db.accounts.where(r => db.isOperator()).orderBy("id").select()?
 
-  read_only rpc listDocsForManager() -> TwoRoleCloudDb.secret_docs[]!:
+  readOnly rpc listDocsForManager() -> TwoRoleCloudDb.secret_docs[]!:
     requires auth
     return await db.secret_docs.where(r => db.canManageDoc(r.ownerId, 2)).orderBy("id").select()?
 
-  read_only rpc listDocsAsSecretAdmin() -> TwoRoleCloudDb.secret_docs[]!:
+  readOnly rpc listDocsAsSecretAdmin() -> TwoRoleCloudDb.secret_docs[]!:
     requires auth
     return await db.secret_docs.where(r => db.canManageDoc(r.ownerId, 2) and db.isSecretAdmin()).orderBy("id").select()?
 
@@ -871,44 +871,44 @@ server stateless TwoRoleCloudApi:
 
 -- Inline self-cycle (NOT wrapped in `database fn`) is STILL rejected even in two-role mode
 bad_db_def "Wrap the cross-table `any ... in ...:` check inside a `database` `fn` helper" BadTwoRoleInlineCycleDb :
-  migration_url local ||
+  migrationUrl local ||
   table accounts:
-    id : String primary_key where 1 <= id.length <= 64
+    id : String primaryKey where 1 <= id.length <= 64
     isOp : Bool
     policy read requires some(row.id) == ctx.userId or (any a in accounts: some(a.id) == ctx.userId and a.isOp)
 
 -- Unrenderable `database fn` in two-role mode fails closed at compile time
 bad_db_def "cannot compile `database` `fn badOp` to PostgreSQL `SECURITY DEFINER` SQL" BadTwoRoleUnrenderableFnDb :
-  migration_url local ||
+  migrationUrl local ||
   fn badOp(x: String) -> Bool:
     (any a in accounts: a.id == x) and customOpaqueCheck(x) ||
   table accounts:
-    id : String primary_key where 1 <= id.length <= 64
+    id : String primaryKey where 1 <= id.length <= 64
     policy read requires badOp(row.id)
 
--- Single-role DBs declaring narrow `policy read(...)`, `policy count`, or `policy read_meta` fail closed requiring two-role `migration_url`
-bad_db_def "requires two-role `migration_url`" BadSingleRoleNarrowColDb :
+-- Single-role DBs declaring narrow `policy read(...)`, `policy count`, or `policy readMeta` fail closed requiring two-role `migrationUrl`
+bad_db_def "requires two-role `migrationUrl`" BadSingleRoleNarrowColDb :
   table items:
-    id : String primary_key where 1 <= id.length <= 64
+    id : String primaryKey where 1 <= id.length <= 64
     ownerId : String where 1 <= ownerId.length <= 64
     secret : String where 1 <= secret.length <= 64
     policy read requires some(row.ownerId) == ctx.userId
     policy read(id) requires ctx.userId != none
 
-bad_db_def "requires two-role `migration_url`" BadSingleRoleNarrowCountDb :
+bad_db_def "requires two-role `migrationUrl`" BadSingleRoleNarrowCountDb :
   table items:
-    id : String primary_key where 1 <= id.length <= 64
+    id : String primaryKey where 1 <= id.length <= 64
     ownerId : String where 1 <= ownerId.length <= 64
     policy read requires some(row.ownerId) == ctx.userId
     policy count requires ctx.userId != none
 
-bad_db_def "requires two-role `migration_url`" BadSingleRoleNarrowMetaDb :
+bad_db_def "requires two-role `migrationUrl`" BadSingleRoleNarrowMetaDb :
   table items:
-    id : String primary_key where 1 <= id.length <= 64
+    id : String primaryKey where 1 <= id.length <= 64
     ownerId : String where 1 <= ownerId.length <= 64
     sec : encrypted(String, key = env("SM_KEY", "sm-dev-key-material-32bytes!")) where 1 <= sec.length <= 64
     policy read requires some(row.ownerId) == ctx.userId
-    policy read_meta requires ctx.userId != none
+    policy readMeta requires ctx.userId != none
 
 -- Parameterized `field` types in `database` columns and `database` `fn`
 field DbBoundedStr(maxLen: Nat) : String where s => 1 <= s.length <= maxLen
@@ -919,7 +919,7 @@ database ParamFieldDb:
   fn titleMatches(t: DbBoundedStr 64, lim: DbBoundedNat 100) -> Bool:
     t.val.length <= lim.val
   table notes:
-    id     : DbBoundedStr 32 primary_key immutable
+    id     : DbBoundedStr 32 primaryKey immutable
     title  : DbBoundedStr 64 unique where title.val.length >= 2
     score  : DbBoundedNat 100
     optTag : (DbBoundedStr 16)?

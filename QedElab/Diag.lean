@@ -79,10 +79,10 @@ def rootCaseTag (tag : Lean.Name) : String :=
   String.intercalate "." (match parts with | [] => [] | first :: rest => first :: rest.takeWhile (!isSplitSuffix ·))
 
 private def caseTagPrefixes : Array (String × (String → String)) := #[
-  ("_query_", (s!"query `{·}`")), ("_wsJoin_", (s!"subscribe `{·}` (`on_join`)")), ("_wsMsg_", (s!"subscribe `{·}` (`on_event`)")),
-  ("_wsStatus_", (s!"subscribe `{·}` (status)")), ("_specRollback_", fun _ => "`rollback` branch"), ("_specConfirm_", fun _ => "`on_confirm` branch"),
+  ("_query_", (s!"query `{·}`")), ("_wsJoin_", (s!"subscribe `{·}` (`onJoin`)")), ("_wsMsg_", (s!"subscribe `{·}` (`onMessage`)")),
+  ("_wsStatus_", (s!"subscribe `{·}` (`onStatus`)")), ("_specRollback_", fun _ => "`rollback` branch"), ("_specConfirm_", fun _ => "`onConfirm` branch"),
   ("_specCont_", fun _ => "speculative `predict` update"), ("_specPre_", fun _ => "before speculative `await`"), ("_specRes_", fun _ => "speculative resolution"),
-  ("_cont_", fun _ => "continuation after `await`"), ("_form_reset_", fun _ => "form `reset`"), ("_sub_", fun _ => "child component update"), ("set_", (s!"handler updating `{·}`"))]
+  ("_cont_", fun _ => "continuation after `await`"), ("_form_reset_", fun _ => "form `reset`"), ("_sub_", fun _ => "child component update"), ("_inline", fun _ => "inline JSX handler"), ("set_", (s!"handler updating `{·}`"))]
 
 def formatCaseTag (tag : Lean.Name) : String :=
   match rootCaseTag tag with

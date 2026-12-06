@@ -15,6 +15,7 @@ syntax (name := qedRecUpdStx) "qedRecUpd(" term " with " "[" ident,* "]" "[" ter
 syntax (name := qedGetAtStx) "qedGetAt(" term ", " term ")" : term
 syntax (name := qedSetAtStx) "qedSetAt(" term ", " term ", " term ")" : term
 syntax (name := qedNamedCallStx) "qedNamedCall(" term "," "[" ident,* "]" "," "[" term,* "]" ")" : term
+syntax (name := qedLengthStx) "qedLength(" term ("," ident)? ")" : term
 end Qed.Lang
 
 namespace Qed
@@ -62,6 +63,8 @@ namespace Qed.Jsx
 syntax qedCompProp := str "=" term
 syntax (name := qedCompTerm) "qedComp%" str str num "[" qedCompProp,* "]" term : term
 syntax (name := qedCheckUrlValTerm) "qedCheckUrlVal%" str term:max : term
+syntax (name := qedStyleAttrTerm) "qedStyleAttr%" term:max : term
+syntax (name := qedStyleAttrsTerm) "qedStyleAttrs%" term:max : term
 end Qed.Jsx
 
 namespace Qed.Verify.Core
@@ -83,6 +86,7 @@ end Qed.Server.Db
 
 namespace Qed.Server
 syntax (name := qedServerMainCmd) "qedServerMain " ident : command
+syntax (name := qedServerMainDevCmd) "qedServerMainDev " ident : command
 syntax (name := srvEnsureUnitStx) "srvEnsureUnit(" term ")" : term
 syntax (name := srvRejectErrStx)  "srvRejectUnhandledErr(" term ")" : term
 syntax (name := srvAwaitPlainStx) "srvAwaitPlain(" term ")" : term

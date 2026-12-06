@@ -25,6 +25,7 @@ const MAX_TRUSTED_HOPS: usize = 16;
 const RL_SHARDS: usize = 16;
 const RL_MAX_ENTRIES_PER_SHARD: usize = 4096;
 const RL_EVICT_BATCH: usize = 256;
+const MAX_RL_RULES: usize = 8;
 
 #[derive(Copy, Clone)]
 struct ServerTimeouts {
@@ -68,38 +69,68 @@ impl ProxyTrust {
     #[inline] fn hops_for(&self, peer_ip: IpAddr) -> usize { if self.hops > 0 && is_trusted_proxy_peer(peer_ip) { self.hops } else { 0 } }
 }
 
-/// Parses `QED_RATE_LIMIT_RPS` (`rps`, `rps:burst`, or `rps:burst:proxy_hops`) and `K_SERVICE` default proxy hops.
-fn parse_rate_limit_spec(raw: Option<&str>, k_service: Option<&str>) -> (Option<(u64, u64)>, ProxyTrust) {
-    let default_hops = usize::from(k_service.is_some_and(|s| !s.trim().is_empty()));
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else { return (None, ProxyTrust::new(default_hops)); };
-    let mut parts = s.split(':');
-    let Some(rps) = parts.next().and_then(|p| p.trim().parse::<u64>().ok()).filter(|&r| r > 0) else { return (None, ProxyTrust::new(default_hops)); };
-    let burst = match parts.next().map(str::trim) {
-        None | Some("") => rps.saturating_mul(2).max(1),
-        Some(b) => match b.parse::<u64>().ok().filter(|&v| v > 0) { Some(v) => v, None => return (None, ProxyTrust::new(default_hops)) },
-    };
-    let hops = match parts.next().map(str::trim) {
-        None | Some("") => default_hops,
-        Some(h) => match h.parse::<usize>().ok() { Some(v) => v.min(MAX_TRUSTED_HOPS), None => return (None, ProxyTrust::new(default_hops)) },
-    };
-    if parts.next().is_some() { return (None, ProxyTrust::new(default_hops)); }
-    (Some((rps, burst)), ProxyTrust::new(hops))
+fn decode_rate_limit_rules(bytes: &[u8]) -> Vec<(u64, u64, u64)> {
+    bytes.chunks_exact(24).take(MAX_RL_RULES).filter_map(|c| {
+        let req = u64::from_le_bytes(c[0..8].try_into().ok()?);
+        let win = u64::from_le_bytes(c[8..16].try_into().ok()?);
+        let burst = u64::from_le_bytes(c[16..24].try_into().ok()?);
+        (req > 0 && win > 0).then_some((req, win, burst.max(1)))
+    }).collect()
 }
 
-// ---- Sharded Per-IP Token-Bucket Rate Limiter ----
+/// Resolves compiled-in rate-limit rules and `proxy_hops` (`proxy_hops == u8::MAX` auto-detects Cloud Run `K_SERVICE`).
+fn resolve_rate_limit_config(rl_rules: &[(u64, u64, u64)], proxy_hops: u8, k_service: Option<&str>) -> (Vec<(u64, u64, u64)>, ProxyTrust) {
+    let hops = if proxy_hops == u8::MAX {
+        usize::from(k_service.is_some_and(|s| !s.trim().is_empty()))
+    } else {
+        (proxy_hops as usize).min(MAX_TRUSTED_HOPS)
+    };
+    let rules = rl_rules.iter().copied().filter(|&(r, w, _)| r > 0 && w > 0).take(MAX_RL_RULES)
+        .map(|(r, w, b)| (r, w, b.max(1))).collect();
+    (rules, ProxyTrust::new(hops))
+}
 
-struct IpBucket { tokens_milli: u64, last_ms: u64 }
+// ---- Sharded Per-IP Multi-Scale Token-Bucket Rate Limiter ----
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct RlRule { requests: u64, window_ms: u64, burst_units: u64 }
+struct IpBucket { last_ms: u64, tokens: [u64; MAX_RL_RULES] }
 struct RlShard { map: HashMap<IpAddr, IpBucket>, last_prune_ms: u64 }
-struct RateLimiter { rps: u64, burst_milli: u64, epoch: Instant, shards: [Mutex<RlShard>; RL_SHARDS] }
+/// Multi-scale token bucket using `1 request = window_ms` sub-tokens per scale, so `elapsed_ms` refills
+/// `elapsed_ms * requests` sub-tokens with exact integer rational arithmetic. Checks all scales atomically
+/// before deducting so a rejection at one time scale never consumes tokens from another.
+struct RateLimiter {
+    rules: [RlRule; MAX_RL_RULES],
+    rule_count: usize,
+    init_tokens: [u64; MAX_RL_RULES],
+    prune_idle_ms: u64,
+    epoch: Instant,
+    shards: [Mutex<RlShard>; RL_SHARDS],
+}
 impl RateLimiter {
-    fn new(rps: u64, burst: u64) -> Self {
-        Self { rps, burst_milli: burst.saturating_mul(1000), epoch: Instant::now(), shards: std::array::from_fn(|_| Mutex::new(RlShard { map: HashMap::new(), last_prune_ms: 0 })) }
+    fn new_multi(specs: &[(u64, u64, u64)]) -> Self {
+        let mut rules = [RlRule { requests: 1, window_ms: 1, burst_units: 1 }; MAX_RL_RULES];
+        let mut init_tokens = [0u64; MAX_RL_RULES];
+        let mut prune_idle_ms = 60_000u64;
+        let rule_count = specs.len().clamp(1, MAX_RL_RULES);
+        for (i, &(r, w, b)) in specs.iter().take(MAX_RL_RULES).enumerate() {
+            let (requests, window_ms, burst) = (r.max(1), w.max(1), b.max(1));
+            let burst_units = (burst as u128).saturating_mul(window_ms as u128).min(u64::MAX as u128) as u64;
+            let full_refill_ms = (burst_units as u128).div_ceil(requests as u128).min(86_400_000) as u64;
+            rules[i] = RlRule { requests, window_ms, burst_units };
+            init_tokens[i] = burst_units;
+            if full_refill_ms > prune_idle_ms { prune_idle_ms = full_refill_ms; }
+        }
+        Self {
+            rules, rule_count, init_tokens, prune_idle_ms,
+            epoch: Instant::now(), shards: std::array::from_fn(|_| Mutex::new(RlShard { map: HashMap::new(), last_prune_ms: 0 })),
+        }
     }
-    fn from_env() -> (Option<Arc<Self>>, ProxyTrust) {
-        let raw = std::env::var("QED_RATE_LIMIT_RPS").ok();
+    fn from_config(rl_bytes: &[u8], proxy_hops: u8) -> (Option<Arc<Self>>, ProxyTrust) {
         let ksvc = std::env::var("K_SERVICE").ok();
-        let (spec, trust) = parse_rate_limit_spec(raw.as_deref(), ksvc.as_deref());
-        (spec.map(|(rps, burst)| Arc::new(Self::new(rps, burst))), trust)
+        let decoded = decode_rate_limit_rules(rl_bytes);
+        let (rules, trust) = resolve_rate_limit_config(&decoded, proxy_hops, ksvc.as_deref());
+        ((!rules.is_empty()).then(|| Arc::new(Self::new_multi(&rules))), trust)
     }
     #[inline] fn shard_idx(ip: IpAddr) -> usize {
         let fnv = |bs: &[u8]| bs.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
@@ -111,7 +142,7 @@ impl RateLimiter {
         let mut shard = lock_unpoison(&self.shards[Self::shard_idx(ip)]);
         if !shard.map.contains_key(&ip) && shard.map.len() >= RL_MAX_ENTRIES_PER_SHARD {
             if now_ms >= shard.last_prune_ms.saturating_add(1_000) {
-                let cutoff = now_ms.saturating_sub(60_000);
+                let cutoff = now_ms.saturating_sub(self.prune_idle_ms);
                 shard.map.retain(|_, b| b.last_ms >= cutoff);
                 shard.last_prune_ms = now_ms;
             }
@@ -122,10 +153,31 @@ impl RateLimiter {
                 for &(_, k) in &entries[..batch] { shard.map.remove(&k); }
             }
         }
-        let b = shard.map.entry(ip).or_insert(IpBucket { tokens_milli: self.burst_milli, last_ms: now_ms });
+        let b = shard.map.entry(ip).or_insert(IpBucket { last_ms: now_ms, tokens: self.init_tokens });
         let elapsed = now_ms.saturating_sub(b.last_ms);
-        if elapsed > 0 { b.tokens_milli = b.tokens_milli.saturating_add(elapsed.saturating_mul(self.rps)).min(self.burst_milli); b.last_ms = now_ms; }
-        if b.tokens_milli >= 1000 { b.tokens_milli -= 1000; Ok(()) } else { Err((1000 - b.tokens_milli).div_ceil(self.rps.saturating_mul(1000).max(1)).max(1)) }
+        if elapsed > 0 {
+            for i in 0..self.rule_count {
+                let r = self.rules[i];
+                let added = (elapsed as u128).saturating_mul(r.requests as u128);
+                b.tokens[i] = (b.tokens[i] as u128).saturating_add(added).min(r.burst_units as u128) as u64;
+            }
+            b.last_ms = now_ms;
+        }
+        let mut max_wait_ms: u128 = 0;
+        for i in 0..self.rule_count {
+            let r = self.rules[i];
+            if b.tokens[i] < r.window_ms {
+                let wait_ms = ((r.window_ms - b.tokens[i]) as u128).div_ceil(r.requests as u128);
+                if wait_ms > max_wait_ms { max_wait_ms = wait_ms; }
+            }
+        }
+        if max_wait_ms > 0 {
+            return Err(max_wait_ms.div_ceil(1000).max(1) as u64);
+        }
+        for i in 0..self.rule_count {
+            b.tokens[i] -= self.rules[i].window_ms;
+        }
+        Ok(())
     }
 }
 
@@ -1000,6 +1052,7 @@ ffi_export! {
     };
     qed_server_run(
         host_obj: *mut LeanObj, port_in: u16, num_workers_in: u32,
+        rl_rules_obj: *mut LeanObj, proxy_hops: u8,
         init_frag: *mut LeanObj, on_head: *mut LeanObj, on_body: *mut LeanObj, on_ws_bytes: *mut LeanObj, on_ws_leave: *mut LeanObj, on_ws_project_opt: *mut LeanObj,
     ) => {
         let ([init_frag, on_head, on_body, on_ws_bytes, on_ws_leave], opt_ref) = ([init_frag, on_head, on_body, on_ws_bytes, on_ws_leave].map(LeanRef), LeanRef(on_ws_project_opt));
@@ -1018,7 +1071,7 @@ ffi_export! {
         let inboxes = Arc::new((0..num_workers).map(|_| Arc::new(WorkerInbox::new())).collect::<Vec<_>>()); *write_unpoison(&INBOXES) = Some(inboxes.clone());
         let pools = Arc::new((0..num_workers).map(|_| BlockingPool::new(per_w, cbs.clone())).collect::<Vec<_>>());
         println!("▸ qed native server listening on http://{}:{port} ({num_workers} I/O worker{}, {} handler threads)", match bind_ip { IpAddr::V4(v4) => v4.to_string(), IpAddr::V6(v6) => format!("[{v6}]") }, if num_workers == 1 { "" } else { "s" }, per_w * (num_workers as usize));
-        let (_fl, (rl, proxy_trust)) = (io::stdout().flush(), RateLimiter::from_env());
+        let (_fl, (rl, proxy_trust)) = (io::stdout().flush(), RateLimiter::from_config(val(rl_rules_obj).as_bytes(), proxy_hops));
         let handles: Vec<_> = (1..num_workers as usize).map(|idx| {
             let (all_inbs, ps, cbs_c, rl_c) = (inboxes.clone(), pools.clone(), cbs.clone(), rl.clone());
             #[cfg(not(target_os = "linux"))] let dup_fd = unsafe { libc::dup(first_fd) };
@@ -1066,15 +1119,40 @@ mod tests {
     }
     #[test]
     fn rate_limiter_burst_429_refill_v4mapped_and_batch_eviction() {
-        let rl = RateLimiter::new(10, 2);
+        let rl = RateLimiter::new_multi(&[(10, 1000, 2)]);
         let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
         let v4_mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped());
         assert_eq!((rl.check_at(v4, 0), rl.check_at(v4_mapped, 0), rl.check_at(v4, 0).is_err(), rl.check_at(v4, 100), rl.check_at(v4_mapped, 100).is_err()), (Ok(()), Ok(()), true, Ok(()), true));
         let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
         assert_eq!((rl.check_at(v6, 0), rl.check_at(v6, 0), rl.check_at(v6, 0).is_err()), (Ok(()), Ok(()), true));
 
+        // Arbitrary duration windows: 10/m (6s/req), 1/h (3600s/req), 5/ms, and 10/500ms (50ms/req)
+        let rl_min = RateLimiter::new_multi(&[(10, 60_000, 2)]);
+        assert_eq!((rl_min.check_at(v4, 0), rl_min.check_at(v4, 0), rl_min.check_at(v4, 0)), (Ok(()), Ok(()), Err(6)));
+        assert_eq!(rl_min.check_at(v4, 5_999), Err(1));
+        assert_eq!((rl_min.check_at(v4, 6_000), rl_min.check_at(v4, 6_000)), (Ok(()), Err(6)));
+        let rl_hr = RateLimiter::new_multi(&[(1, 3_600_000, 1)]);
+        assert_eq!((rl_hr.check_at(v4, 0), rl_hr.check_at(v4, 0), rl_hr.check_at(v4, 1_800_000), rl_hr.check_at(v4, 3_600_000)), (Ok(()), Err(3600), Err(1800), Ok(())));
+        let rl_ms = RateLimiter::new_multi(&[(5, 1, 2)]);
+        assert_eq!((rl_ms.check_at(v4, 0), rl_ms.check_at(v4, 0), rl_ms.check_at(v4, 0), rl_ms.check_at(v4, 1)), (Ok(()), Ok(()), Err(1), Ok(())));
+        let rl_half = RateLimiter::new_multi(&[(10, 500, 1)]);
+        assert_eq!((rl_half.check_at(v4, 0), rl_half.check_at(v4, 49), rl_half.check_at(v4, 50)), (Ok(()), Err(1), Ok(())));
+
+        // Multi-scale atomic enforcement: 2/s burst 2 + 3/m burst 3 + 4/h burst 4
+        let rl_multi = RateLimiter::new_multi(&[(2, 1000, 2), (3, 60_000, 3), (4, 3_600_000, 4)]);
+        assert_eq!((rl_multi.check_at(v4, 0), rl_multi.check_at(v4, 0)), (Ok(()), Ok(())));
+        // 3rd req at t=0 rejected by 2/s (wait 500ms -> 1s) and MUST NOT consume /m or /h tokens!
+        assert_eq!(rl_multi.check_at(v4, 0), Err(1));
+        assert_eq!(rl_multi.check_at(v4, 0), Err(1));
+        // After 1s, 2/s refilled to 2; 3rd successful req consumes the last /m token (leaving 1s of refill -> 19s wait); 4th rejected without burning /s or /h
+        assert_eq!(rl_multi.check_at(v4, 1_000), Ok(()));
+        assert_eq!(rl_multi.check_at(v4, 1_000), Err(19));
+        // After 20s total, /m refilled 1 token -> 4th successful req exhausts /h (880s wait); next req returns max wait (880s, not 20s)
+        assert_eq!(rl_multi.check_at(v4, 20_000), Ok(()));
+        assert_eq!(rl_multi.check_at(v4, 20_000), Err(880));
+
         // Flood shard 0 beyond cap within <1s and verify bounded size + recent rate-limited attacker is NOT evicted
-        let rl_ev = RateLimiter::new(100, 1);
+        let rl_ev = RateLimiter::new_multi(&[(100, 1000, 1)]);
         let mut shard0_ips = (1u32..).map(|n| IpAddr::V4(Ipv4Addr::from(0x0A00_0000 | n))).filter(|&ip| RateLimiter::shard_idx(ip) == 0);
         let first_batch: Vec<IpAddr> = (&mut shard0_ips).take(RL_MAX_ENTRIES_PER_SHARD - 1).collect();
         for (i, &ip) in first_batch.iter().enumerate() { assert_eq!(rl_ev.check_at(ip, i as u64), Ok(())); }
@@ -1087,15 +1165,20 @@ mod tests {
         assert!(rl_ev.check_at(attacker, atk_t).is_err(), "recent rate-limited attacker must survive eviction");
     }
     #[test]
-    fn rate_limit_env_spec_and_xff_anti_spoofing() {
-        assert_eq!(parse_rate_limit_spec(None, None), (None, ProxyTrust::new(0)));
-        assert_eq!(parse_rate_limit_spec(None, Some("my-svc")), (None, ProxyTrust::new(1)));
-        assert_eq!(parse_rate_limit_spec(Some("10"), None), (Some((10, 20)), ProxyTrust::new(0)));
-        assert_eq!(parse_rate_limit_spec(Some("1:2"), None), (Some((1, 2)), ProxyTrust::new(0)));
-        assert_eq!(parse_rate_limit_spec(Some("5:15"), Some("cr-svc")), (Some((5, 15)), ProxyTrust::new(1)));
-        assert_eq!(parse_rate_limit_spec(Some("5:15:2"), Some("cr-svc")), (Some((5, 15)), ProxyTrust::new(2)));
-        assert_eq!(parse_rate_limit_spec(Some("5:15:0"), Some("cr-svc")), (Some((5, 15)), ProxyTrust::new(0)));
-        for bad in ["0", "abc", "1:0", "1:2:x", "1:2:3:4"] { assert_eq!(parse_rate_limit_spec(Some(bad), None).0, None); }
+    fn rate_limit_config_and_xff_anti_spoofing() {
+        assert_eq!(resolve_rate_limit_config(&[], u8::MAX, None), (vec![], ProxyTrust::new(0)));
+        assert_eq!(resolve_rate_limit_config(&[(0, 1000, 0)], u8::MAX, Some("my-svc")), (vec![], ProxyTrust::new(1)));
+        assert_eq!(resolve_rate_limit_config(&[(10, 0, 20)], u8::MAX, None), (vec![], ProxyTrust::new(0)));
+        assert_eq!(resolve_rate_limit_config(&[(10, 1000, 20), (100, 60_000, 100)], u8::MAX, None), (vec![(10, 1000, 20), (100, 60_000, 100)], ProxyTrust::new(0)));
+        assert_eq!(resolve_rate_limit_config(&[(5, 1000, 15)], u8::MAX, Some("cr-svc")), (vec![(5, 1000, 15)], ProxyTrust::new(1)));
+        assert_eq!(resolve_rate_limit_config(&[(5, 1000, 15)], 2, Some("cr-svc")), (vec![(5, 1000, 15)], ProxyTrust::new(2)));
+        assert_eq!(resolve_rate_limit_config(&[(5, 1000, 15)], 0, Some("cr-svc")), (vec![(5, 1000, 15)], ProxyTrust::new(0)));
+        assert_eq!(resolve_rate_limit_config(&[(5, 1000, 0)], 99, None), (vec![(5, 1000, 1)], ProxyTrust::new(MAX_TRUSTED_HOPS)));
+        let mut raw = Vec::new();
+        for (r, w, b) in [(2u64, 1000u64, 2u64), (3, 60_000, 3)] {
+            raw.extend_from_slice(&r.to_le_bytes()); raw.extend_from_slice(&w.to_le_bytes()); raw.extend_from_slice(&b.to_le_bytes());
+        }
+        assert_eq!(decode_rate_limit_rules(&raw), vec![(2, 1000, 2), (3, 60_000, 3)]);
 
         let proxy_peer = IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1));
         let public_peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));

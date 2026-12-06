@@ -274,13 +274,17 @@ def isLocalhostUrl (s : String) : Bool :=
   else if host == "localhost" || (let hcs := Qed.Str.toChars host; hcs.head? != some '.' && hcs.length > 10 && hcs.drop (hcs.length - 10) == Qed.Str.toChars ".localhost") then true
   else match parseIpv4UInt32 host with | some ip => isLoopbackIpv4 ip | none => isLoopbackIpv6 host
 
+def isLoopbackAuthChars (strictPort : Bool) (cs : List Char) : Bool :=
+  ["127.0.0.1", "localhost", "[::1]"].any fun exp =>
+    let ecs := Qed.Str.toChars exp
+    cs == ecs || (cs.take ecs.length == ecs && match cs.drop ecs.length with
+      | ':' :: pc => (!strictPort || pc.head? != some '0') && (parsePort? pc).isSome
+      | _ => false)
+
 def isStrictLoopbackUrl (u : String) : Bool :=
   match Qed.Str.toChars u with
   | 'h' :: 't' :: 't' :: 'p' :: ':' :: '/' :: '/' :: rest =>
-      let trimmed := match rest.reverse with | '/' :: r => r.reverse | _ => rest
-      ["127.0.0.1", "localhost", "[::1]"].any fun exp =>
-        let ecs := Qed.Str.toChars exp
-        trimmed == ecs || (trimmed.take ecs.length == ecs && match trimmed.drop ecs.length with | ':' :: pc => (parsePort? pc).isSome | _ => false)
+      isLoopbackAuthChars false (match rest.reverse with | '/' :: r => r.reverse | _ => rest)
   | _ => false
 
 /-- Parse an `https://<host>[:<port>]` authority (rejecting paths, credentials, queries, fragments,
@@ -305,6 +309,149 @@ def parseHttpsHostPort? (raw : String) (allowTrailingSlash : Bool := false)
               | _, _ => none
         | _ => none
   | _ => none
+
+/-- True iff `raw` is a strict loopback origin (`http(s)://localhost|127.0.0.1|[::1][:<port>]`, no path/trailing slash). -/
+def isLoopbackOrigin (raw : String) : Bool :=
+  match Qed.Str.toChars raw with
+  | 'h' :: 't' :: 't' :: 'p' :: ':' :: '/' :: '/' :: rest
+  | 'h' :: 't' :: 't' :: 'p' :: 's' :: ':' :: '/' :: '/' :: rest => isLoopbackAuthChars true rest
+  | _ => false
+
+/-- Validate a declarative CORS origin for `env`. Wildcards, paths, trailing slashes, credentials,
+    and control chars are rejected in all environments; non-`dev` environments require non-loopback `https://`. -/
+def isValidCorsOrigin (env : DeployEnv) (raw : String) : Bool :=
+  match env with
+  | .dev =>
+      isLoopbackOrigin raw || (parseHttpsHostPort? raw (allowTrailingSlash := false)).isSome
+  | .preview | .staging | .prod =>
+      match parseHttpsHostPort? raw (allowTrailingSlash := false) with
+      | some (host, _) => !isLocalhostUrl raw && !isReservedLocalDomain host
+      | none => false
+
+/-- Validate a declarative Content-Security-Policy header value: non-empty, bounded length, no control chars,
+    forbids `'unsafe-eval'`, plaintext `http:` sources, and wildcard `*` in `default-src`/`script-src`/`object-src`/`base-uri`. -/
+def splitWsTokensAux : List Char → List Char → List (List Char)
+  | [], [] => []
+  | [], cur => [cur.reverse]
+  | c :: cs, cur =>
+      if c == ' ' || c == '\t' then
+        if cur.isEmpty then splitWsTokensAux cs [] else cur.reverse :: splitWsTokensAux cs []
+      else splitWsTokensAux cs (c :: cur)
+
+def isValidCsp (raw : String) : Bool :=
+  let cs := Qed.Str.toChars raw
+  if cs.isEmpty || cs.length > 4096 || cs.any (fun c => c.toNat < 0x20 || c.toNat == 0x7F) then false
+  else
+    let dirs := (splitCharAux ';' cs []).filterMap fun seg =>
+      match splitWsTokensAux seg [] with
+      | [] => none
+      | name :: toks => some (name.map asciiToLower, toks.map (·.map asciiToLower))
+    !dirs.isEmpty && dirs.all fun (name, toks) =>
+      let strictDir := [Qed.Str.toChars "default-src", Qed.Str.toChars "script-src",
+        Qed.Str.toChars "object-src", Qed.Str.toChars "base-uri"].contains name
+      !toks.isEmpty && toks.all fun tok =>
+        tok != Qed.Str.toChars "'unsafe-eval'" &&
+        tok != Qed.Str.toChars "http:" &&
+        tok.take 7 != Qed.Str.toChars "http://" &&
+        (!strictDir || tok != ['*'])
+
+structure RateLimitSpec where
+  (requests : Nat)
+  (windowMs : Nat := 1000)
+  (burst : Nat)
+deriving Inhabited, DecidableEq
+
+def maxRateLimitWindowMs : Nat := 86400000 * 30
+def maxRateLimitRules : Nat := 8
+def maxTrustedProxyHops : Nat := 8
+def isValidRateLimit (rl : RateLimitSpec) : Bool :=
+  1 ≤ rl.requests && rl.requests ≤ 1000000 &&
+  1 ≤ rl.windowMs && rl.windowMs ≤ maxRateLimitWindowMs &&
+  1 ≤ rl.burst && rl.burst ≤ 10000000
+def noDupNats : List Nat → Bool
+  | [] => true
+  | x :: xs => !xs.contains x && noDupNats xs
+def isValidRateLimits (rls : List RateLimitSpec) : Bool :=
+  rls.length ≤ maxRateLimitRules && rls.all isValidRateLimit && noDupNats (rls.map (·.windowMs))
+def isValidProxyHops (h : Nat) : Bool := h ≤ maxTrustedProxyHops
+
+/-- Resolve the active compiled-in auth public origin for the current execution mode and environment.
+    In production binaries, `origins.dev` is compiled as `none`, so even `--dev` cannot enable dev origins. -/
+def resolveAuthOrigin (origins : EnvMap (Option String)) (devMode : Bool) (activeEnv? : Option DeployEnv) : Option String :=
+  if devMode then origins.dev
+  else match activeEnv? with
+    | some .preview => origins.preview
+    | some .staging => origins.staging
+    | _ => origins.prod
+
+/-- Validate a safe project-relative path (no leading `/`/`-`, no `..`/`.`/`~` segments, no trailing `/`, no control/query/backslash chars). -/
+def isValidRelProjectPath (raw : String) : Bool :=
+  let cs := Qed.Str.toChars raw
+  if cs.isEmpty || Env.hasCtrlOrWs raw "\\?#" (forbidWs := false) then false
+  else match cs with
+    | '/' :: _ | '-' :: _ => false
+    | _ =>
+        let segs := splitCharAux '/' cs []
+        !segs.isEmpty && segs.all fun seg =>
+          !seg.isEmpty && seg != ['.'] && seg != ['.', '.'] && seg != ['~']
+
+def isValidTsClientPath (raw : String) : Bool :=
+  isValidRelProjectPath raw &&
+  match (splitCharAux '/' (Qed.Str.toChars raw) []).getLast? with
+  | some last => last.length > 3 && last.drop (last.length - 3) == ['.', 't', 's']
+  | none => false
+
+/-- Resolve the active compiled-in CORS allowlist for the current execution mode and environment.
+    In production binaries, `origins.dev` is compiled as `#[]`, so even `--dev` cannot enable dev origins. -/
+def resolveCorsOrigins (origins : EnvMap (Array String)) (devMode : Bool) (activeEnv? : Option DeployEnv) : Option String :=
+  let arr :=
+    if devMode then origins.dev
+    else match activeEnv? with
+      | some .preview => origins.preview
+      | some .staging => origins.staging
+      | _ => origins.prod
+  if arr.isEmpty then none else some (Qed.Str.intercalate "," arr.toList)
+
+theorem isValidCorsOrigin_rejects_wildcard (e : DeployEnv) : isValidCorsOrigin e "*" = false := by
+  cases e <;> decide
+
+theorem isValidCorsOrigin_prod_rejects_http_localhost :
+    isValidCorsOrigin .prod "http://localhost:5173" = false ∧
+    isValidCorsOrigin .prod "https://localhost:5173" = false ∧
+    isValidCorsOrigin .dev "http://localhost:5173" = true := by decide
+
+theorem isValidRelProjectPath_rejects_traversal :
+    isValidRelProjectPath "../escape.ts" = false ∧
+    isValidRelProjectPath "/etc/passwd" = false ∧
+    isValidTsClientPath ".ts" = false ∧
+    isValidTsClientPath "web/src/api.ts" = true := by decide
+
+theorem resolveCorsOrigins_dev_stripped_even_with_devFlag (m : EnvMap (Array String)) (e? : Option DeployEnv)
+    (hdev : m.dev = #[]) : resolveCorsOrigins m true e? = none := by
+  simp [resolveCorsOrigins, hdev]
+
+theorem resolveCorsOrigins_nondev_ignores_dev_env (m : EnvMap (Array String)) :
+    resolveCorsOrigins m false (some .dev) = resolveCorsOrigins m false (some .prod) := rfl
+
+theorem isValidCsp_rejects_unsafe_eval_and_wildcards :
+    isValidCsp "default-src 'self'; script-src 'unsafe-eval'" = false ∧
+    isValidCsp "script-src *" = false ∧
+    isValidCsp "default-src http://example.com" = false ∧
+    isValidCsp "default-src 'self'\r\nX-Bad: 1" = false ∧
+    isValidCsp "default-src 'none'" = true := by decide
+
+theorem resolveAuthOrigin_dev_stripped (m : EnvMap (Option String)) (e? : Option DeployEnv)
+    (hdev : m.dev = none) : resolveAuthOrigin m true e? = none := by
+  simp [resolveAuthOrigin, hdev]
+
+theorem resolveAuthOrigin_nondev_ignores_dev_env (m : EnvMap (Option String)) :
+    resolveAuthOrigin m false (some .dev) = resolveAuthOrigin m false (some .prod) := rfl
+
+theorem isValidRateLimits_rejects_dup_window_and_zero :
+    isValidRateLimits [{ requests := 10, windowMs := 1000, burst := 10 }, { requests := 20, windowMs := 1000, burst := 20 }] = false ∧
+    isValidRateLimits [{ requests := 0, windowMs := 1000, burst := 1 }] = false ∧
+    isValidRateLimits [{ requests := 10, windowMs := 0, burst := 10 }] = false ∧
+    isValidRateLimits [{ requests := 10, windowMs := 1000, burst := 10 }, { requests := 100, windowMs := 60000, burst := 100 }] = true := by cbv
 
 end Qed.Cloud
 

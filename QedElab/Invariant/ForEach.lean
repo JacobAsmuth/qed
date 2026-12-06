@@ -10,7 +10,7 @@ open Lean Elab Tactic Qed.Verify.Core
 
 def extractViewInvPred (childStyled : Ident) : Term.TermElabM Term := do
   Meta.forallTelescope (← getConstInfo (← realizeGlobalConstNoOverload childStyled)).type fun _ body => do
-    let some lhs := body.eq?.map (·.2.1) | throwErrorAt childStyled "`{childStyled}` doesn't look like a `… holds_in …` invariant, so its predicate can't be inferred, write it explicitly (`<pred> for_each … using {childStyled}`)."
+    let some lhs := body.eq?.map (·.2.1) | throwErrorAt childStyled "`{childStyled}` doesn't look like a `… holdsIn …` invariant, so its predicate can't be inferred, write it explicitly (`<pred> forEach … using {childStyled}`)."
     PrettyPrinter.delab lhs.appFn!
 
 private inductive FeOp where | exactH | direct (lem : Name) | elem (lem : Name) | map | mod | updateKeyed
@@ -94,7 +94,7 @@ private def feFallbackOps : List FeOp :=
   unless goals.isEmpty do
     let predStr := (pred.raw.reprint.getD "the contract").trimmed
     Qed.Diag.throwUnsolvedGoals m!"Invariant `{nm.getId}` failed to lift `{predStr}` across `{upd.getId}`:"
-      m!"\n\nHint: Ensure newly inserted elements satisfy `{predStr}`, or prove only the remaining branch:\n  invariant {nm.getId} : {predStr} for_each ... using {childInv.getId}\n    prove:\n      forEachLift {upd.getId} {childInv.getId} {predStr}\n      case {← goals[0]!.getTag} => ..."
+      m!"\n\nHint: Ensure newly inserted elements satisfy `{predStr}`, or prove only the remaining branch:\n  invariant {nm.getId} : {predStr} forEach ... using {childInv.getId}\n    prove:\n      forEachLift {upd.getId} {childInv.getId} {predStr}\n      case {← goals[0]!.getTag} => ..."
       (ref? := some nm) (goals? := some goals)
       (formatGoal? := some fun g => g.withContext do
         let ty ← instantiateMVars (← g.getType); let s ← Qed.Diag.ppQedExpr ty ["m"]
@@ -116,8 +116,8 @@ private def a11yForEachLiftPairs : List (Name × Name × Name) := [
   (``Qed.Html.validAriaRolesList_mapList, ``Qed.Html.validAriaRoles_map, ``Qed.Html.validAriaRoles_canonical),
   (``Qed.Html.labelsAssociatedList_mapList, ``Qed.Html.labelsAssociated_map, ``Qed.Html.labelsAssociated_canonical),
   (``Qed.Html.htmlHasLangList_mapList, ``Qed.Html.htmlHasLang_map, ``Qed.Html.htmlHasLang_canonical)]
-private def mapSimpNames : Array Name := #[``Qed.attrRole_map, ``Qed.attrClasses_map, ``Qed.hasOneClass]
-private def attrSimpNames : Array Name := #[``Qed.attrRole, ``Qed.attrValue, ``Qed.attrClasses, ``Qed.hasOneClass,
+private def mapSimpNames : Array Name := #[``Qed.attrTestId_map, ``Qed.attrClasses_map, ``Qed.hasOneClass]
+private def attrSimpNames : Array Name := #[``Qed.attrTestId, ``Qed.attrValue, ``Qed.attrClasses, ``Qed.hasOneClass,
   ``Qed.Attr.opt_map, ``Qed.attrValue_opt_ne, ``Qed.attrValue_opt_eq, ``beq_self_eq_true, ``eq_self] ++ boolConstSimpNames
 
 @[noinline] private def applyWithMVars (g : MVarId) (tgt : Expr) (c : Name) (vals : List (Nat × Expr)) (subIdx? : Option Nat := none) : MetaM (Option (Option MVarId)) :=
@@ -155,17 +155,17 @@ private def attrSimpNames : Array Name := #[``Qed.attrRole, ``Qed.attrValue, ``Q
 @[noinline] private def runForEachStyleLift (view childStyled : Ident) : TacticM Unit := do
   let (mapCtx, _) ← mkCachedSimpCtx "feMap" mapSimpNames; let fullMapCtx ← mkSimpCtxWithBase mapSimpNames (cacheKey? := some "feMapFull")
   let (everyCtx, _) ← mkCachedSimpCtx "feEvery" #[``Qed.everyElement, ``Qed.everyElementL, ``Bool.and_eq_true]
-  let (attrCtx, _) ← mkCachedSimpCtx "feAttr" attrSimpNames; let fullAttrCtx ← mkSimpCtxWithBase #[``Qed.attrRole, ``Qed.attrClasses, ``Qed.hasOneClass] (cacheKey? := some "feAttrFull")
+  let (attrCtx, _) ← mkCachedSimpCtx "feAttr" attrSimpNames; let fullAttrCtx ← mkSimpCtxWithBase #[``Qed.attrTestId, ``Qed.attrClasses, ``Qed.hasOneClass] (cacheKey? := some "feAttrFull")
   let childExpr ← Term.elabTerm childStyled none; let (_, g1) ← (← getMainGoal).intro `m; setGoals [g1]; runStyleReduce view
   forEachGoal fun g => do setGoals (← filterUnsolvedM (liftOneStyleGoal mapCtx fullMapCtx everyCtx attrCtx fullAttrCtx childExpr) (← splitGoalAnds g))
 
 @[noinline] private def runDischargeStyledForEach (view field childStyled nm : Ident) (pred : Term) : TacticM Unit := withFreshHeartbeatsT do
   runForEachStyleLift view childStyled; let predStr := (pred.raw.reprint.getD "the rule").trimmed
   Qed.Diag.throwUnsolvedGoals m!"Styling invariant `{nm.getId}` failed to lift `{predStr}` over `{field.getId}` in `{view.getId}`:"
-    m!"\n\nHint: Finish the remaining branch with `forEachStyleLift`:\n  invariant {nm.getId} : {predStr} for_each {field.getId} using {childStyled.getId}\n    prove:\n      forEachStyleLift {view.getId} {childStyled.getId}\n      ..."
+    m!"\n\nHint: Finish the remaining branch with `forEachStyleLift`:\n  invariant {nm.getId} : {predStr} forEach {field.getId} using {childStyled.getId}\n    prove:\n      forEachStyleLift {view.getId} {childStyled.getId}\n      ..."
     (ref? := some nm) (formatGoal? := some fun g => g.withContext do
       let s ← Qed.Diag.ppQedExpr (← g.getType) ["m"]
-      let why := if s.contains "everyElementL" then s!"child list didn't match `{childStyled.getId}`: check that both use the same role and styles." else "an element outside the collection wasn't covered: check if the parent view also renders that role."
+      let why := if s.contains "everyElementL" then s!"child list didn't match `{childStyled.getId}`: check that both use the same testId and styles." else "an element outside the collection wasn't covered: check if the parent view also renders that testId."
       return some s!"  • {why}\n    must satisfy:  {s}")
 
 def elabForEachStyleLift : Tactic := fun stx => match stx with

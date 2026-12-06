@@ -988,7 +988,7 @@ private def runCloudPolicySuite (c : TestChecker) (migUrl appUrl : String) : IO 
       (← PgWire.execParameterizedWithSession appUrl "SELECT \"id\" FROM \"accounts\"" #[] "dave" "user:dave" false "{}" true) (·.rows.size) 1
     c.checkOkBy "[cloud-pol] base SELECT app_dbs as dave returns only db1 (not widened by policy count)"
       (← PgWire.execParameterizedWithSession appUrl "SELECT \"id\" FROM \"app_dbs\"" #[] "dave" "user:dave" false "{}" true) (·.rows.size) 1
-    c.checkOkBy "[cloud-pol] base SELECT app_secrets as dave returns 0 rows (not widened by read_meta)"
+    c.checkOkBy "[cloud-pol] base SELECT app_secrets as dave returns 0 rows (not widened by readMeta)"
       (← PgWire.execParameterizedWithSession appUrl "SELECT \"secret\" FROM \"app_secrets\"" #[] "dave" "user:dave" false "{}" true) (·.rows.size) 0
     c.checkProtoBy (α := Option DbChecks.CloudPolicyDb.apps) "[cloud-pol] admin charlie renames a1" (← asUser "charlie" "renameApp" (Qed.Proto.encode ("a1", "Alpha Renamed"))) (·.map (·.name)) (some "Alpha Renamed")
     -- Two-state BEFORE UPDATE trigger blocks unauthorized raw SQL updates with SQLSTATE 42501
@@ -1090,8 +1090,8 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
     return (code, out ++ err)
   let fixtureSrc :=
     "import Qed\nopen Qed Qed.Server Qed.Server.Db\n" ++
-    "database GateDb:\n  local\n  migration_url local\n  table notes:\n" ++
-    "    id : String primary_key where 1 <= id.length <= 64\n" ++
+    "database GateDb:\n  local\n  migrationUrl local\n  table notes:\n" ++
+    "    id : String primaryKey where 1 <= id.length <= 64\n" ++
     "    ownerId : String immutable where 1 <= ownerId.length <= 64\n" ++
     "    body : String where 1 <= body.length <= 200\n" ++
     "    policy read, write requires some(row.ownerId) == ctx.userId\n" ++
@@ -1524,7 +1524,7 @@ private def runAnalyticsPgSuite (c : TestChecker) (migUrl appUrl : String) : IO 
   let checkBackend (pfx : String) (aliceCall : String → ByteArray → IO (Except ApiError ByteArray)) : IO Unit := do
     -- 3A: Self-join + non-FK join + FULL OUTER JOIN + Set ops
     c.checkProtoBy (α := Array (DbChecks.AnalyticsDb.employees × Option DbChecks.AnalyticsDb.employees))
-      s!"[{pfx}] self-join employeesWithManager with nulls_last"
+      s!"[{pfx}] self-join employeesWithManager with nullsLast"
       (← aliceCall "employeesWithManager" ByteArray.empty) (·.map fun (e, m?) => (e.id, m?.map (·.name)))
       #[("e2", some "Alice"), ("e3", some "Alice"), ("e4", some "Beta"), ("e1", none)]
     c.checkProtoBy (α := Array (DbChecks.AnalyticsDb.orders × DbChecks.AnalyticsDb.rates))
@@ -1932,14 +1932,14 @@ private def runTwoRoleSecDefPgSuite (c : TestChecker) : IO Unit := do
       hasSubstr DbChecks.DefaultDenyLockedDb.rlsDdl "FORCE ROW LEVEL SECURITY" && !(hasSubstr DbChecks.DefaultDenyLockedDb.rlsDdl "NO FORCE ROW LEVEL SECURITY"))]
   withTestTwoRolePgDb c "[two-role-pg] provision two-role local DB (qed_migrator + qed_app)" "two_role" fun migUrl appUrl => do
       let twoRoleCfg := withTwoRoleCfg DbChecks.TwoRoleCloudDb.config migUrl appUrl
-      -- 1. Fail-closed: same role for migration_url and url MUST be rejected before applying DDL
+      -- 1. Fail-closed: same role for migrationUrl and url MUST be rejected before applying DDL
       let sameRoleCfg : DbConfig := { twoRoleCfg with endpoint := .postgresUrl migUrl false }
       c.checkErrContains "[two-role-pg] migrateDatabase rejects identical migrator and runtime role"
         (← Native.migrateDatabase sameRoleCfg) "same PostgreSQL role"
       -- 2. Apply schema + SECURITY DEFINER helpers + runtime grants via qed_migrator
       c.expectOk "[two-role-pg] migrateDatabase succeeds with distinct migrator/runtime roles"
         (← Native.migrateDatabase twoRoleCfg) fun _ => do
-          -- 3. Read-only prod startup verification via runtime qed_app passes (zero migration_url needed)
+          -- 3. Read-only prod startup verification via runtime qed_app passes (zero migrationUrl needed)
           c.expectOk "[two-role-pg] verifyDatabaseSchema passes as NOBYPASSRLS non-owner qed_app"
             (← MigrateExec.verifyDatabaseSchema appUrl false twoRoleCfg) fun () => pure ()
           -- 4. Read-only startup verification FAILS CLOSED if runtime accidentally uses owner role (qed_migrator)

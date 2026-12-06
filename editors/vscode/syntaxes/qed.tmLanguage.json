@@ -20,6 +20,11 @@
           "match": "--.*$"
         },
         {
+          "name": "comment.block.jsx.qed",
+          "begin": "\\{/\\*",
+          "end": "\\*/\\}"
+        },
+        {
           "include": "#block-comment"
         }
       ]
@@ -293,7 +298,7 @@
         },
         {
           "name": "keyword.control.verify.qed",
-          "match": "\\b(?:invariant|requires|ensures|policy|atomic|predict|rollback|on_confirm|fail|example|rejects|prove|for_each|holds_in|assuming|using|transition|old|mutating|where|expect|emits|by)\\b"
+          "match": "\\b(?:invariant|requires|ensures|ensuresFails|noHttp|noDecrypt|noCrypto|noDbWrite|noProc|noFs|strictTokens|policy|atomic|predict|rollback|onConfirm|fail|example|rejects|prove|forEach|holdsIn|assuming|using|transition|old|mutating|where|expect|emits|by)\\b"
         },
         {
           "name": "keyword.operator.logical.qed",
@@ -301,7 +306,7 @@
         },
         {
           "name": "keyword.other.clause.qed",
-          "match": "\\b(?:import|public|private|open|module|prelude|view|head|title|description|canonical|meta|redirect|stylesheet|route|start|key|on_join|on_message|on_status|reconnect|use|env|secret|dev|local|url|base|provider|client|primary_key|immutable|unique|index|references|read|write|insert|update|delete|extends|status)\\b"
+          "match": "\\b(?:import|public|private|open|module|prelude|view|head|title|description|canonical|meta|redirect|stylesheet|route|start|key|readOnly|onJoin|onSend|onLeave|onMessage|onStatus|reconnect|use|env|secret|dev|local|url|migrationUrl|base|ssrfGuard|provider|client|origins|origin|loopback|static|csp|rateLimit|burst|proxyHops|primaryKey|immutable|unique|index|references|onDelete|setNull|read|readMeta|write|insert|update|delete|extends|status|onPr|teamOnly)\\b"
         },
         {
           "name": "storage.type.qed",

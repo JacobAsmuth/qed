@@ -19,7 +19,7 @@ private def mkTypedLetStmt (info : SourceInfo) (varId : Ident) (rawTy? : Option 
   let tyNode := match rawTy? with | some tyStx => Syntax.node info nullKind #[Syntax.atom info ":", tyStx] | none => Syntax.node info nullKind #[]
   Syntax.node info ``qedStmtLet #[Syntax.atom info "let", varId.raw, tyNode, Syntax.atom info "=", rhsExpr, Syntax.node info nullKind #[]]
 private def mkLetRawSt (i : SourceInfo) (id : Ident) (ty? : Option Term) (rhsExpr : Syntax) : Syntax :=
-  mkTypedLetStmt i id (ty?.map fun (ty : Term) => Syntax.node i ``qedTypeAtom #[mkIdentFrom ty ty.raw.getId, Syntax.node i nullKind #[]]) rhsExpr
+  mkTypedLetStmt i id (ty?.map fun (ty : Term) => Syntax.node i ``qedTypeAtom #[mkIdentFrom ty ty.raw.getId]) rhsExpr
 private def mkCaseStx (st patS : Syntax) (bStmts : Array Syntax) : Syntax :=
   let i := SourceInfo.fromRef st; Syntax.node i ``qedStmtCase #[Syntax.atom i "case", Syntax.node i nullKind #[patS], Syntax.atom i ":", packSuite st bStmts]
 private def mkWildPassCase (st : Syntax) : Syntax := let i := SourceInfo.fromRef st; mkCaseStx st (mkPatWild i) #[mkPassSt i]
@@ -34,8 +34,9 @@ private structure ParsedLetClauses where mk ::
   (rollback? : Option (Syntax × Option Syntax × Array Syntax) := none) (catch? : Option (Syntax × Syntax) := none)
 
 private structure AwaitCallCtx where mk ::
-  (st : Syntax) (xId : Ident) (optTy? : Option Term) (rpcId : Ident) (rawArgs : Array Term)
-  (srvInfo : ServerInfo) (mInfo : ServerMethodInfo) (parsedCatch : Array (CatchPatKind × Array Syntax))
+  (st : Syntax) (xId : Ident) (optTy? : Option Term) (rawTy? : Option Syntax) (rpcId : Ident) (rawArgs : Array Term)
+  (srvInfo : ServerInfo) (mInfo : ServerMethodInfo) (parsedCatch : Array (CatchPatKind × Syntax × Array Syntax))
+  (isSingleCatch : Bool) (isAutoResAssign : Bool)
   (outerParams : Array (Ident × Term)) (localNames : Array Name)
 
 private structure PreparedAwait where mk ::
@@ -45,26 +46,48 @@ private structure PreparedAwait where mk ::
 
 structure RewriteResult where mk ::
   (accum : RewriteAccum) (route? : Option RouteDecl) (starts : Array Term) (body : Term)
-  (fns : Array CompFnDecl) (subscriptions : Array SubDecl)
+  (lets : Array CompLetDecl) (fns : Array CompFnDecl) (subscriptions : Array SubDecl)
 
-private def classifyCatchCase (validTags : Array String) (isOption : Bool) (cStx : Syntax) : CommandElabM (Array (CatchPatKind × Array Syntax)) := do
+private def isClientEffectExpr (spec : ComponentSpec) (e : Syntax) : Bool :=
+  let u := unwrapParens1 e
+  isCollMutExpr u ||
+  isPlainCallTo (spec.fns.filter CompFnDecl.isMut |>.map (·.id.getId.eraseMacroScopes)) u ||
+  (!spec.queries.isEmpty && (matchInvalidateCall? u).isSome) ||
+  match matchIdentMethodCall? u with
+  | some (id, "emit", _) => spec.events.any (·.id.getId == id.getId.eraseMacroScopes)
+  | some (id, "send", _) =>
+      let nm := id.getId.eraseMacroScopes
+      spec.subscriptions.any (·.id.getId == nm) || spec.portOuts.any (·.id.getId == nm)
+  | some (id, m, _) =>
+      ["refetch", "invalidate", "update", "set"].contains m && spec.queries.any (·.id.getId == id.getId.eraseMacroScopes)
+  | _ =>
+      let isCmdChain (s : Syntax) : Bool := match extractDottedChain? s with
+        | some ("Cmd" :: _) | some ("Qed" :: "Cmd" :: _) => true | _ => false
+      isCmdChain u || (u.getKind == ``qedCall && isCmdChain (u.getArg 0))
+
+private def classifyCatchCase (validTags : Array String) (isOption : Bool) (cStx : Syntax) : CommandElabM (Array (CatchPatKind × Syntax × Array Syntax)) := do
   let body := suiteStmts (cStx.getArg 3)
-  let checkTag (tagRef : Syntax) (tag : String) (binder? : Option Syntax) : CommandElabM (CatchPatKind × Array Syntax) := do
-    if tag == "failed" then return (.dotTag "failed" binder?, body)
+  let checkTag (tagRef : Syntax) (tag : String) (binder? : Option Syntax) : CommandElabM (CatchPatKind × Syntax × Array Syntax) := do
+    if tag == "failed" then return (.dotTag "failed" binder?, cStx, body)
     if tag == "none" then
-      unless isOption do throwErrorAt tagRef "`.none` catch case is only valid when the awaited RPC returns an `Option` (`T?`)"
-      if binder?.isSome then throwErrorAt tagRef "`.none` takes no error message argument"
-      return (.dotTag "none" none, body)
+      unless isOption do throwErrorAt tagRef "`none` catch case is only valid when the awaited RPC returns an `Option` (`T?`)"
+      if binder?.isSome then throwErrorAt tagRef "`none` takes no error message argument"
+      return (.dotTag "none" none, cStx, body)
     unless validTags.contains tag do
-      let validList := validTags.toList.map (s!".{·}") ++ (if isOption then [".none"] else []) ++ [".failed"]
+      let validList := validTags.toList.map (s!".{·}") ++ (if isOption then ["none"] else []) ++ [".failed"]
       throwErrorAt tagRef s!"unknown error tag `.{tag}` in `catch` (valid patterns: {String.intercalate ", " validList})"
-    return (.dotTag tag binder?, body)
+    return (.dotTag tag binder?, cStx, body)
   Lang.mapCmd (extractCasePatAlts (cStx.getArg 1)) fun pats => do
-    if pats.size != 1 then throwErrorAt cStx "each `catch` case must match a single pattern (`case .tag:`, `case .tag(err):`, `case .failed(err):`, or `case _:`)"
+    if pats.size != 1 then throwErrorAt cStx "each `catch` case must match a single pattern (`case .tag:`, `case .tag(err):`, `case .failed(err):`, `case none:`, or `case _:`)"
     let pat := pats[0]!
-    if pat.getKind == ``qedPatWild then return (.wildcard, body)
+    if pat.getKind == ``qedPatWild then return (.wildcard, cStx, body)
+    if pat.getKind == ``qedPatIdent && (pat.getArg 0).getId.eraseMacroScopes == `none then
+      if (pat.getArg 1).getNumArgs != 0 then throwErrorAt pat "`none` takes no error message argument"
+      return ← checkTag pat "none" none
     if pat.getKind == ``qedPatDot then
       let tag := (pat.getArg 1).getId.toString
+      if tag == "none" then
+        throwErrorAt pat "use `case none:` (without a leading dot) instead of `case .none:` in `catch:`"
       if (pat.getArg 2).getNumArgs != 3 then return ← checkTag pat tag none
       let args := ((pat.getArg 2).getArg 1).getSepArgs
       if args.size == 1 then
@@ -72,7 +95,7 @@ private def classifyCatchCase (validTags : Array String) (isOption : Bool) (cStx
         unless b.getKind == ``qedPatWild || (b.getKind == ``qedPatIdent && (b.getArg 1).getNumArgs == 0) do
           throwErrorAt b "error message pattern in `catch` must be an identifier or `_`"
         return ← checkTag pat tag (some b)
-    throwErrorAt pat "unsupported `catch` pattern; expected `.tag`, `.tag(msg)`, `.failed(err)`, `.none`, or `_`"
+    throwErrorAt pat "unsupported `catch` pattern; expected `.tag`, `.tag(msg)`, `.failed(err)`, `none`, or `_`"
 
 private def stmtContainsAwait (st : Syntax) : Bool := stxAny isAwaitStmt st
 
@@ -97,11 +120,11 @@ private def parseLetClauses (clausesNode : Syntax) : CommandElabM ParsedLetClaus
   let acc ← Lang.foldlCmd clausesNode.getArgs ({} : ParsedLetClauses) fun acc cl => do
     match cl.getKind with
     | `Qed.Lang.letPredictBlock | `Qed.Lang.letPredictExpr => dup cl "predict" acc.predict?; return { acc with predict? := some (← parsePredictClauseNode cl) }
-    | `Qed.Lang.letOnConfirm => dup cl "on_confirm" acc.onConfirm?; return { acc with onConfirm? := some (cl, suiteStmts (cl.getArg 2)) }
+    | `Qed.Lang.letOnConfirm => dup cl "onConfirm" acc.onConfirm?; return { acc with onConfirm? := some (cl, suiteStmts (cl.getArg 2)) }
     | `Qed.Lang.letRollback  => dup cl "rollback" acc.rollback?; return { acc with rollback? := some (cl, if (cl.getArg 1).getNumArgs == 3 then some ((cl.getArg 1).getArg 1) else none, suiteStmts (cl.getArg 3)) }
     | `Qed.Lang.letCatch     => dup cl "catch" acc.catch?; return { acc with catch? := some (cl, cl.getArg 1) }
     | _ => return acc
-  for (lbl, ref?) in #[("on_confirm", acc.onConfirm?.map (·.1)), ("rollback", acc.rollback?.map (·.1))] do
+  for (lbl, ref?) in #[("onConfirm", acc.onConfirm?.map (·.1)), ("rollback", acc.rollback?.map (·.1))] do
     if let some ref := ref? then unless acc.predict?.isSome do throwErrorAt ref s!"`{lbl}` requires a `predict` clause on the same `await`"
   return acc
 
@@ -116,28 +139,28 @@ private partial def checkPureSpecStmts (ctx : RewriteCtx) (isPredict : Bool) (st
         else throwErrorAt st "unexpected bare expression in `predict:`; use `return <expr>` to return a predicted response"
     | true, ``qedStmtLet =>
         if (unwrapParens1 (st.getArg 4)).getKind == ``qedAwait then throwErrorAt st "cannot use `await` inside a `predict:` block"
-        if (st.getArg 5).getNumArgs > 0 then throwErrorAt ((st.getArg 5).getArg 0) "cannot attach `predict`/`on_confirm`/`rollback`/`catch` clauses inside a `predict:` block"
+        if (st.getArg 5).getNumArgs > 0 then throwErrorAt ((st.getArg 5).getArg 0) "cannot attach `predict`/`onConfirm`/`rollback`/`catch` clauses inside a `predict:` block"
     | true, ``qedStmtReturn => if (st.getArg 1).getNumArgs == 0 then throwErrorAt st "`return` inside `predict:` must return a predicted value"
     | false, ``qedStmtExpr =>
         if !isCollMutExpr (st.getArg 0) && !isPlainCallTo pureMut (st.getArg 0) then
-          throwErrorAt st "cannot run side effects or emit events inside a speculative continuation after `predict` (side effects cannot be rolled back); move it into `on_confirm:`"
+          throwErrorAt st "cannot run side effects or emit events inside a speculative continuation after `predict` (side effects cannot be rolled back); move it into `onConfirm:`"
     | false, k =>
-        if isAwaitStmt st then throwErrorAt st "cannot `await` inside a speculative continuation after `predict`; move sequential `await` calls into `on_confirm:`"
+        if isAwaitStmt st then throwErrorAt st "cannot `await` inside a speculative continuation after `predict`; move sequential `await` calls into `onConfirm:`"
         else if k == ``qedStmtAssign && (st.getArg 0).getKind == ``qedIdent then
           let fname := ((st.getArg 0).getArg 0).getId.eraseMacroScopes
-          if ctx.spec.bindNames.contains fname then throwErrorAt st s!"cannot assign `bind` field `{fname}` inside a speculative continuation after `predict` (emits an output event); move it into `on_confirm:`"
+          if ctx.spec.bindNames.contains fname then throwErrorAt st s!"cannot assign `bind` field `{fname}` inside a speculative continuation after `predict` (emits an output event); move it into `onConfirm:`"
         else forEachControlSubSuite st (checkPureSpecStmts ctx false)
     | true, _ => forEachControlSubSuite st (checkPureSpecStmts ctx true)
 
-private def stmtHasStateMutation (st : Syntax) : Bool := [``qedStmtAssign, ``qedStmtExpr, ``qedStmtIf, ``qedStmtIfLet, ``qedStmtMatch, ``qedStmtFor].contains st.getKind
+private def stmtHasStateMutation (st : Syntax) : Bool := [``qedStmtAssign, ``qedStmtExpr, ``qedStmtIf, ``qedStmtMatch, ``qedStmtFor].contains st.getKind
 private def shadowOuter (outer : Array (Ident × Term)) (id : Ident) (ty? : Option Term) : Array (Ident × Term) :=
   let f := outer.filter (·.1.getId.eraseMacroScopes != id.getId.eraseMacroScopes)
   match ty? with | some ty => f.push (id, ty) | none => f
 
 @[noinline] private def prepareAwaitCall (ctx : RewriteCtx) (ac : AwaitCallCtx) (captureStmts : Array Syntax) : CommandElabM PreparedAwait := do
   let info := SourceInfo.fromRef ac.st
-  let hasTag (t : String) := ac.parsedCatch.any fun (pk, _) => match pk with | .dotTag t' _ => t' == t | _ => false
-  unless ac.mInfo.domainErrTags.isEmpty || ac.parsedCatch.any (fun (pk, _) => pk matches .wildcard) do
+  let hasTag (t : String) := ac.parsedCatch.any fun (pk, _, _) => match pk with | .dotTag t' _ => t' == t | _ => false
+  unless ac.mInfo.domainErrTags.isEmpty || ac.parsedCatch.any (fun (pk, _, _) => pk matches .wildcard) do
     let missing := ac.mInfo.domainErrTags.filter (!hasTag ·)
     unless missing.isEmpty do
       throwErrorAt ac.st s!"`await {ac.rpcId.getId}(...)` has unhandled domain error(s): {String.intercalate ", " (missing.toList.map (s!".{·}"))}; handle them with `catch: case .{missing[0]!}: ...`"
@@ -148,7 +171,7 @@ private def shadowOuter (outer : Array (Ident × Term)) (id : Ident) (ty? : Opti
   let (capturedParams, callArgs, preLetStmts, rpcCallArgs, hoistDefs) :=
     ac.rawArgs.zipIdx.foldl (init := (capturedOuter, capturedOuter.map (⟨·.1.raw⟩ : _ → Term), (#[] : Array Syntax), (#[] : Array Term), (#[] : Array (Ident × Term × Term))))
       fun (cp, ca, pl, ra, hd) (argT, i) =>
-        if ac.mInfo.hasEnsures && (ctx.stateFields.any (mentionsIdent argT.raw) || ctx.spec.bindNames.any (mentionsIdent argT.raw) || ac.localNames.any (mentionsIdent argT.raw)) then
+        if ac.mInfo.hasEnsures && (ctx.stateFields.any (mentionsIdent argT.raw) || ctx.spec.bindNames.any (mentionsIdent argT.raw) || ctx.spec.letNames.any (mentionsIdent argT.raw) || ac.localNames.any (mentionsIdent argT.raw)) then
           let (tmpId, paramTyId) := (mkIdentFrom argT.raw (Name.mkSimple s!"_rpcArg_{kIdx}_{i}"), mkIdentFrom argT.raw ac.mInfo.paramTypeConsts[i]!)
           (cp.push (tmpId, paramTyId), ca.push tmpId, pl.push (mkLetRawSt info tmpId (some paramTyId) (mkRawExpr argT)), ra.push tmpId, hd.push (tmpId, paramTyId, argT))
         else (cp, ca, pl, ra.push argT, hd)
@@ -183,41 +206,59 @@ private def prependOptTyPure (info : SourceInfo) (xId : Ident) (optTy? : Option 
 
 private abbrev LiftRecFn := Array (Ident × Term) → Array (Ident × Term) → Array Name → Array Syntax → CommandElabM (Array Syntax × Option (Array Syntax))
 
-@[noinline] private def buildCatchArms (liftRec : LiftRecFn) (ac : AwaitCallCtx) (forCtorParams : Array (Ident × Term)) :
-    CommandElabM (Array Syntax × Array Syntax × Bool × Bool) := do
+@[noinline] private def buildCatchArms (ctx : RewriteCtx) (liftRec : LiftRecFn) (ac : AwaitCallCtx) (prep : PreparedAwait)
+    (forCtorParams : Array (Ident × Term)) (restStmts? : Option (Array Syntax)) :
+    CommandElabM (Array Syntax × Array Syntax × Bool) := do
   let info := SourceInfo.fromRef ac.st; let pfx := outcomePrefix ac.mInfo; let strTy ← Lang.runPQ `(String)
-  Lang.foldlCmd ac.parsedCatch (#[], #[], false, false) fun (arms, wildArms, covFailed, covNone) (pk, bodyRaw) => do
+  let processArm (armOuter : Array (Ident × Term)) (ref : Syntax) (bodyRaw : Array Syntax) : CommandElabM (Array Syntax) := do
+    if ac.isAutoResAssign || compBlockAlwaysReturns bodyRaw then
+      return (← liftRec forCtorParams armOuter ac.localNames bodyRaw).1
+    let isFallback := bodyRaw.back?.any fun last => last.getKind == ``qedStmtExpr && !isClientEffectExpr ctx.spec (last.getArg 0)
+    if isFallback then
+      let some restArr := restStmts?
+        | throwErrorAt ref "`catch` arms on a `predict` `await` run after rollback and must end with `return`"
+      let prefixStmts := bodyRaw.extract 0 (bodyRaw.size - 1)
+      let valExpr := bodyRaw.back!.getArg 0
+      let bindVal := mkTypedLetStmt (SourceInfo.fromRef ref) ac.xId ac.rawTy? valExpr
+      let armNextOuter := shadowOuter armOuter ac.xId prep.xBinderTy?
+      let armNextLocals := if prep.xBinderTy?.isSome then ac.localNames else ac.localNames.push ac.xId.getId.eraseMacroScopes
+      return (← liftRec forCtorParams armNextOuter armNextLocals (prefixStmts ++ #[bindVal] ++ restArr)).1
+    let lbl := if ac.isSingleCatch then "the `catch` block" else "each `catch` `case` arm"
+    throwErrorAt ref s!"{lbl} must either `return` on all paths or end with a fallback value expression"
+  Lang.foldlCmd ac.parsedCatch (#[], #[], false) fun (arms, wildArms, covFailed) (pk, armRef, bodyRaw) => do
     match pk with
     | .wildcard =>
-        let (bLifted, _) ← liftRec forCtorParams ac.outerParams ac.localNames bodyRaw
-        return (arms, wildArms.push (mkCaseStx ac.st (mkPatWild info) bLifted), covFailed, covNone)
+        let bLifted ← processArm ac.outerParams armRef bodyRaw
+        return (arms, wildArms.push (mkCaseStx ac.st (mkPatWild info) bLifted), covFailed)
     | .dotTag tag bOpt? =>
         let bOuter := match bOpt? with
           | some b => if b.getKind == ``qedPatIdent then shadowOuter ac.outerParams ⟨b.getArg 0⟩ (some strTy) else ac.outerParams
           | none   => ac.outerParams
-        let (bLifted, _) ← liftRec forCtorParams bOuter ac.localNames bodyRaw
+        let bLifted ← processArm bOuter armRef bodyRaw
         let msgPat := bOpt?.getD (mkPatWild info)
         let patS := if tag == "failed" then mkPatIdent info (pfx ++ `failed) #[msgPat]
           else if tag == "none" then mkPatIdent info (pfx ++ `ok) #[mkPatIdent info `none]
           else mkPatIdent info (pfx ++ `err) #[mkPatDot info (Name.mkSimple tag), msgPat]
-        return (arms.push (mkCaseStx ac.st patS bLifted), wildArms, covFailed || tag == "failed", covNone || tag == "none")
+        return (arms.push (mkCaseStx ac.st patS bLifted), wildArms, covFailed || tag == "failed")
 
 private def pushSite (ctx : RewriteCtx) (keyPfx : String) (ctor : Name) (params : Array (Ident × Term)) (stmts : Array Syntax)
-    (assigns : Array SiteAssign := #[]) : IO Unit :=
-  ctx.accum.modify fun a => { a with sites := a.sites.push { key := s!"{keyPfx}:{ctor}", ctor, params, assigns, stmts? := some stmts } }
+    (assigns : Array SiteAssign := #[]) (viewFrames : Array ViewBinderFrame := #[]) : IO Unit :=
+  let hasPending := params.any fun (_, ty) => ty.raw.isIdent && ty.raw.getId.eraseMacroScopes == pendingCapTyName
+  ctx.accum.modify fun a => { a with sites := a.sites.push { key := s!"{keyPfx}:{ctor}", ctor, params, assigns, stmts? := some stmts, viewFrames := if hasPending then viewFrames else #[] } }
 
 private def pushSpecDisp (ctx : RewriteCtx) (ctor : Name) (params : Array (Ident × Term)) (stmts : Array Syntax) : IO Unit :=
   ctx.accum.modify fun a => { a with specDispatches := a.specDispatches.push (.mk ctor params stmts) }
 
-@[noinline] private def registerAwaitContSite (ctx : RewriteCtx) (liftRec : LiftRecFn) (ac : AwaitCallCtx) (prep : PreparedAwait)
+@[noinline] private def registerAwaitContSite (ctx : RewriteCtx) (viewFrames : Array ViewBinderFrame) (liftRec : LiftRecFn) (ac : AwaitCallCtx) (prep : PreparedAwait)
+    (restForFallback? : Option (Array Syntax))
     (mkOkStmts : Array (Ident × Term) → CommandElabM (Array Syntax × Option (Array Syntax))) : CommandElabM Syntax := do
   let contCtor := Name.mkSimple s!"_cont_{prep.kIdx}"; let outVarId := mkIdentFrom ac.st (Name.mkSimple s!"_qedOut_{prep.kIdx}")
   let contParams := prep.capturedParams.push (outVarId, prep.outTyTerm)
   let (okStmts, restCls?) ← mkOkStmts contParams
   let (okPat, okBody) ← Lang.runPQ (mkOkPatAndBodyPure ac prep okStmts)
-  let (catchArms, wildArms, covFailed, covNone) ← buildCatchArms liftRec ac contParams
-  let tail := if wildArms.isEmpty && (!covFailed || (ac.mInfo.isOption && !covNone)) then #[mkWildPassCase ac.st] else #[]
-  pushSite ctx "cont" contCtor contParams #[mkMatchStx ac.st outVarId (#[mkCaseStx ac.st okPat okBody] ++ catchArms ++ wildArms ++ tail)]
+  let (catchArms, wildArms, covFailed) ← buildCatchArms ctx liftRec ac prep contParams restForFallback?
+  let tail := if wildArms.isEmpty && !covFailed then #[mkWildPassCase ac.st] else #[]
+  pushSite ctx "cont" contCtor contParams #[mkMatchStx ac.st outVarId (#[mkCaseStx ac.st okPat okBody] ++ catchArms ++ wildArms ++ tail)] (viewFrames := viewFrames)
   if let some restCls := restCls? then pushSpecDisp ctx contCtor contParams #[mkMatchStx ac.st outVarId #[mkCaseStx ac.st okPat restCls, mkWildPassCase ac.st]]
   mkRpcPerformStmt ctx ac.st ac.rpcId ac.srvInfo ac.mInfo contCtor prep.callArgs prep.rpcCallArgs
 
@@ -229,7 +270,7 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
   | .plain, some bId => return if bId.getId.eraseMacroScopes != valVarId.getId.eraseMacroScopes then #[mkLetRawSt info bId none (Syntax.node info ``qedIdent #[valVarId.raw])] ++ out else out
   | _, none => return out
 
-@[noinline] private def liftPredictedAwait (ctx : RewriteCtx) (actionParams : Array (Ident × Term)) (liftRec : LiftRecFn) (ac : AwaitCallCtx)
+@[noinline] private def liftPredictedAwait (ctx : RewriteCtx) (viewFrames : Array ViewBinderFrame) (actionParams : Array (Ident × Term)) (liftRec : LiftRecFn) (ac : AwaitCallCtx)
     (predBody : PredictBody) (onConfirm? : Option (Syntax × Array Syntax)) (rollback? : Option (Syntax × Option Syntax × Array Syntax))
     (catchCasesForCapture preStmts unpredPreStmts : Array Syntax) (rest : List Syntax) : CommandElabM (Array Syntax × Option (Array Syntax)) := do
   let info := SourceInfo.fromRef ac.st; let restArr := rest.toArray
@@ -250,13 +291,13 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
       | .ensured, some ec    => `(Qed.Ensured $rawValTy ($(← mkAppTermsPure (mkIdent ec) prep.rpcCallArgs)))
       | _, _                 => pure rawValTy
     return (ty, ← `(Nat), ← mkUnpackedBodyPure ac.st wrapKind specValId (some ac.xId) (← prependOptTyPure info ac.xId ac.optTy? restArr))
-  let preCtor? : Option Name ← if preStmts.any stmtHasStateMutation then let c := mkNm "specPre"; pushSite ctx "specPre" c actionParams preStmts; pure (some c) else pure none
-  pushSite ctx "specCont" specContCtor (prep.capturedParams.push (specValId, contPayloadTy)) specContBody
+  let preCtor? : Option Name ← if preStmts.any stmtHasStateMutation then let c := mkNm "specPre"; pushSite ctx "specPre" c actionParams preStmts (viewFrames := viewFrames); pure (some c) else pure none
+  pushSite ctx "specCont" specContCtor (prep.capturedParams.push (specValId, contPayloadTy)) specContBody (viewFrames := viewFrames)
   let nextOuter := shadowOuter ac.outerParams ac.xId (some rawValTy)
   let regSubBranch (pfx valPfx : String) (bId? : Option Ident) (bOuter : Array (Ident × Term)) (bStmts : Array Syntax) : CommandElabM Name := do
     let (ctor, valId) := (mkNm pfx, mkId valPfx); let bParams := prep.capturedParams.push (valId, contPayloadTy)
     let (lifted, cls?) ← liftRec bParams bOuter ac.localNames bStmts
-    pushSite ctx pfx ctor bParams (← Lang.runPQ (mkUnpackedBodyPure ac.st wrapKind valId bId? lifted))
+    pushSite ctx pfx ctor bParams (← Lang.runPQ (mkUnpackedBodyPure ac.st wrapKind valId bId? lifted)) (viewFrames := viewFrames)
     if let some cls := cls? then pushSpecDisp ctx ctor bParams cls
     return ctor
   let confirmCtor? ← onConfirm?.mapM fun (_, ocStmts) => regSubBranch "specConfirm" "specConfVal" (some ac.xId) nextOuter ocStmts
@@ -267,19 +308,19 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
     regSubBranch "specRollback" "specRbVal" rbId? rbOuter rbStmts
   let catchCtor? : Option Name ← if ac.parsedCatch.isEmpty then pure none else do
     let (cCtor, cOutId) := (mkNm "specCatch", mkId "specCatchOut"); let cParams := prep.capturedParams.push (cOutId, prep.outTyTerm)
-    let (cArms, cWilds, _, _) ← buildCatchArms liftRec ac cParams
-    pushSite ctx "specCatch" cCtor cParams #[mkMatchStx ac.st cOutId (cArms ++ cWilds ++ (if cWilds.isEmpty then #[mkWildPassCase ac.st] else #[]))]
+    let (cArms, cWilds, _) ← buildCatchArms ctx liftRec ac prep cParams none
+    pushSite ctx "specCatch" cCtor cParams #[mkMatchStx ac.st cOutId (cArms ++ cWilds ++ (if cWilds.isEmpty then #[mkWildPassCase ac.st] else #[]))] (viewFrames := viewFrames)
     pure (some cCtor)
   let (specResCtor, txIdParam, predParam, outParam) := (mkNm "specRes", mkId "specTxId", mkId "specPred", mkId "specOut")
-  pushSite ctx "specRes" specResCtor (#[(txIdParam, natTy)] ++ prep.capturedParams ++ #[(predParam, rawValTy), (outParam, prep.outTyTerm)]) #[mkPassSt info]
+  pushSite ctx "specRes" specResCtor (#[(txIdParam, natTy)] ++ prep.capturedParams ++ #[(predParam, rawValTy), (outParam, prep.outTyTerm)]) #[mkPassSt info] (viewFrames := viewFrames)
   ctx.accum.modify fun a => { a with specResolves := a.specResolves.push (.mk specResCtor txIdParam prep.capturedParams predParam outParam ac.mInfo prep.catchHasNone specContCtor confirmCtor? rollbackCtor? catchCtor? ac.st) }
-  let fbPerfSt ← registerAwaitContSite ctx liftRec ac prep fun fbParams => do
+  let fbPerfSt ← registerAwaitContSite ctx viewFrames liftRec ac prep none fun fbParams => do
     let (ocFbLifted, _) ← if onConfirmStmts.isEmpty then pure (#[], none) else liftRec fbParams nextOuter ac.localNames onConfirmStmts
     return (restArr ++ ocFbLifted, none)
   let nodeIdx ← ctx.accum.modifyGet fun a => (a.specNodes.size, { a with specNodes := a.specNodes.push (.mk ac.st preCtor? (actionParams.map (⟨·.1.raw⟩)) prep.callArgs prep.rpcCallArgs prep.hoistDefs ac.srvInfo ac.mInfo prep.catchHasNone rawValTy innerEnsTy? predBody specContCtor specResCtor) })
   return (unpredPreStmts ++ prep.preLetStmts.push fbPerfSt, some #[mkSpecDispatchMarker info nodeIdx])
 
-@[noinline] private def liftOneAwait (ctx : RewriteCtx) (actionParams outerParams : Array (Ident × Term)) (localNames : Array Name)
+@[noinline] private def liftOneAwait (ctx : RewriteCtx) (viewFrames : Array ViewBinderFrame) (actionParams outerParams : Array (Ident × Term)) (localNames : Array Name)
     (liftRec : LiftRecFn) (goCont : Array Syntax → List Syntax → CommandElabM (Array Syntax × Option (Array Syntax)))
     (isAssign : Bool) (preStmts : Array Syntax) (st : Syntax) (rest : List Syntax) : CommandElabM (Array Syntax × Option (Array Syntax)) := do
   let info := SourceInfo.fromRef st
@@ -297,9 +338,9 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
       let (xId, errId) := (mkIdentFrom st `_qedResPred, mkIdentFrom st `_qedResErr); let errPat := mkPatIdent info errId.getId
       let (failT, notFoundT, loadingT, okT) ← Lang.runPQ do return (← `(Qed.Resource.failed $errId), ← `(Qed.Resource.failed "Not found"), ← `(Qed.Resource.loading), ← `(Qed.Resource.ok $xId))
       let (failAssign, notFoundAssign) := (mkResAssign failT, mkResAssign notFoundT)
-      let parsedCatch := mInfo.domainErrTags.map (fun tag => (.dotTag tag (some errPat), #[failAssign])) ++
-        (if mInfo.isOption then #[(.dotTag "none" none, #[notFoundAssign])] else #[]) ++ #[(.dotTag "failed" (some errPat), #[failAssign])]
-      return ← liftPredictedAwait ctx actionParams liftRec (.mk st xId none rpcId rawArgs srvInfo mInfo parsedCatch outerParams localNames)
+      let parsedCatch := mInfo.domainErrTags.map (fun tag => (.dotTag tag (some errPat), st, #[failAssign])) ++
+        (if mInfo.isOption then #[(.dotTag "none" none, st, #[notFoundAssign])] else #[]) ++ #[(.dotTag "failed" (some errPat), st, #[failAssign])]
+      return ← liftPredictedAwait ctx viewFrames actionParams liftRec (.mk st xId none none rpcId rawArgs srvInfo mInfo parsedCatch false true outerParams localNames)
         predBody none none #[] preStmts #[mkResAssign loadingT] (mkResAssign okT :: rest)
     let assignSt := mkResAssign (← Lang.runPQ `(Qed.Resource.loading))
     let perfSt ← mkRpcPerformStmt ctx st rpcId srvInfo mInfo (← registerSite ctx.accum #[.mk fname path none] none) #[] rawArgs
@@ -307,34 +348,35 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
     return (#[assignSt, perfSt] ++ tail, tailCls?)
   let bStx := st.getArg 1; let isTuple := bStx.getKind == ``qedLetPatTuple
   let xId : Ident := if bStx.isIdent then ⟨bStx⟩ else mkIdentFrom st `_qedAwaitRes
+  let rawTy? := if (st.getArg 2).getNumArgs == 2 then some ((st.getArg 2).getArg 1) else none
   let optTy? ← lowerOptType (st.getArg 2)
   let (rpcId, rawArgs, srvInfo, mInfo) ← resolveAwaitRpc ctx st (unwrapParens1 (st.getArg 4))
   let clauses ← parseLetClauses (st.getArg 5)
-  let (catchForCapture, parsedCatch) : Array Syntax × Array (CatchPatKind × Array Syntax) ← match clauses.catch? with
-    | none => pure (#[], #[])
-    | some (_, cNode) =>
+  let (catchForCapture, parsedCatch, isSingleCatch) : Array Syntax × Array (CatchPatKind × Syntax × Array Syntax) × Bool ← match clauses.catch? with
+    | none => pure (#[], #[], false)
+    | some (catchRef, cNode) =>
         if cNode.getKind == `Qed.Lang.catchArms then
           let cases := (cNode.getArg 1).getArgs
-          pure (cases, ← Lang.foldlCmd cases #[] fun acc c => return acc ++ (← classifyCatchCase mInfo.domainErrTags mInfo.isOption c))
+          pure (cases, ← Lang.foldlCmd cases #[] fun acc c => return acc ++ (← classifyCatchCase mInfo.domainErrTags mInfo.isOption c), false)
         else
-          if !mInfo.domainErrTags.isEmpty || mInfo.isOption then
-            let tags := mInfo.domainErrTags.toList.map (s!".{·}") ++ (if mInfo.isOption then [".none"] else []) ++ [".failed"]
-            throwErrorAt cNode s!"`await {rpcId.getId}(...)` has multiple error/empty outcomes ({String.intercalate ", " tags}); use `catch:` with explicit `case` arms (e.g. `catch:\n  case {tags.head!}: ...`)"
+          if !mInfo.domainErrTags.isEmpty then
+            let tags := mInfo.domainErrTags.toList.map (s!".{·}") ++ (if mInfo.isOption then ["none"] else []) ++ [".failed"]
+            throwErrorAt cNode s!"`await {rpcId.getId}(...)` has multiple error outcomes ({String.intercalate ", " tags}); use `catch:` with explicit `case` arms (e.g. `catch:\n  case {tags.head!}: ...`)"
           let binderStx := cNode.getArg 0
           let bPat := if binderStx.isIdent then mkPatIdent (SourceInfo.fromRef binderStx) binderStx.getId.eraseMacroScopes else mkPatWild (SourceInfo.fromRef binderStx)
           let cStmts := suiteStmts (cNode.getArg 2)
-          pure (cStmts, #[(.dotTag "failed" (some bPat), cStmts)])
-  let ac : AwaitCallCtx := .mk st xId optTy? rpcId rawArgs srvInfo mInfo parsedCatch outerParams localNames
+          pure (cStmts, #[(.dotTag "failed" (some bPat), catchRef, cStmts)], true)
+  let ac : AwaitCallCtx := .mk st xId optTy? rawTy? rpcId rawArgs srvInfo mInfo parsedCatch isSingleCatch false outerParams localNames
   let rest' := if isTuple then Syntax.node info ``qedStmtLet #[Syntax.atom info "let", bStx, Syntax.node info nullKind #[], Syntax.atom info "=", Syntax.node info ``qedIdent #[xId.raw], Syntax.node info nullKind #[]] :: rest else rest
   if let some (_, predBody) := clauses.predict? then
-    return ← liftPredictedAwait ctx actionParams liftRec ac predBody clauses.onConfirm? clauses.rollback? catchForCapture preStmts #[] rest'
+    return ← liftPredictedAwait ctx viewFrames actionParams liftRec ac predBody clauses.onConfirm? clauses.rollback? catchForCapture preStmts #[] rest'
   let restArr := rest'.toArray; let prep ← prepareAwaitCall ctx ac (restArr ++ catchForCapture)
   let (nextOuter, nextLocals) := (shadowOuter outerParams xId prep.xBinderTy?, if prep.xBinderTy?.isSome then localNames else localNames.push xId.getId.eraseMacroScopes)
-  return (prep.preLetStmts.push (← registerAwaitContSite ctx liftRec ac prep (liftRec · nextOuter nextLocals restArr)), none)
+  return (prep.preLetStmts.push (← registerAwaitContSite ctx viewFrames liftRec ac prep (some restArr) (liftRec · nextOuter nextLocals restArr)), none)
 
 @[noinline] private partial def liftAwaitStmts (ctx : RewriteCtx) (actionParams outerParams : Array (Ident × Term))
-    (localLetNames : Array Name) (stmts : Array Syntax) (initPreStmts : Array Syntax := #[]) : CommandElabM (Array Syntax × Option (Array Syntax)) := do
-  let liftRec : LiftRecFn := liftAwaitStmts ctx
+    (localLetNames : Array Name) (stmts : Array Syntax) (initPreStmts : Array Syntax := #[]) (viewFrames : Array ViewBinderFrame := #[]) : CommandElabM (Array Syntax × Option (Array Syntax)) := do
+  let liftRec : LiftRecFn := fun ap op ln ss => liftAwaitStmts ctx ap op ln ss #[] viewFrames
   let rec go (outerParams : Array (Ident × Term)) (localNames : Array Name) (preStmts : Array Syntax) : List Syntax → CommandElabM (Array Syntax × Option (Array Syntax))
   | [] => return (#[], none)
   | st :: rest => do
@@ -343,13 +385,13 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
         return (#[st] ++ tail, tailCls?.map (#[st] ++ ·))
       match st.getKind with
       | ``qedStmtAssign =>
-          if (unwrapParens1 (st.getArg 2)).getKind == ``qedAwait then liftOneAwait ctx actionParams outerParams localNames liftRec (go outerParams localNames) true preStmts st rest
+          if (unwrapParens1 (st.getArg 2)).getKind == ``qedAwait then liftOneAwait ctx viewFrames actionParams outerParams localNames liftRec (go outerParams localNames) true preStmts st rest
           else if st.getNumArgs > 3 && (st.getArg 3).getNumArgs > 0 then throwErrorAt ((st.getArg 3).getArg 0) "`predict` can only be used on an `await` server RPC call"
           else pushAndGo outerParams localNames
       | ``qedStmtLet =>
-          if (unwrapParens1 (st.getArg 4)).getKind == ``qedAwait then liftOneAwait ctx actionParams outerParams localNames liftRec (go outerParams localNames) false preStmts st rest
+          if (unwrapParens1 (st.getArg 4)).getKind == ``qedAwait then liftOneAwait ctx viewFrames actionParams outerParams localNames liftRec (go outerParams localNames) false preStmts st rest
           else
-            if (st.getArg 5).getNumArgs > 0 then throwErrorAt ((st.getArg 5).getArg 0) "`predict`, `on_confirm`, `rollback`, and `catch` can only be used on an `await` server RPC call"
+            if (st.getArg 5).getNumArgs > 0 then throwErrorAt ((st.getArg 5).getArg 0) "`predict`, `onConfirm`, `rollback`, and `catch` can only be used on an `await` server RPC call"
             let bStx := st.getArg 1
             let (outer', locals') ← if bStx.isIdent then
               let lId : Ident := ⟨bStx⟩; let optTy? ← lowerOptType (st.getArg 2)
@@ -382,11 +424,12 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
             let (elseL, elseC?) ← go outerParams localNames preStmts elseStmts.toList
             let info := st.getHeadInfo
             let mkIfL (t e : Array Syntax) :=
-              Syntax.node info ``qedStmtIfLet #[Syntax.atom info "if", Syntax.atom info "let", patStx, Syntax.atom info "=", st.getArg 3, Syntax.atom info ":",
+              let cond := Syntax.node info ``qedIfCondLet #[Syntax.atom info "let", patStx, Syntax.atom info "=", st.getArg 3]
+              Syntax.node info ``qedStmtIf #[Syntax.atom info "if", cond, Syntax.atom info ":",
                 packSuite st t, Syntax.node info nullKind #[], Syntax.node info nullKind #[Syntax.atom info "else", Syntax.atom info ":", packSuite st e]]
             return (#[mkIfL thenL elseL], if thenC?.isNone && elseC?.isNone then none else some #[mkIfL (thenC?.getD #[]) (elseC?.getD #[])])
           else pushAndGo outer' locals'
-      | ``qedStmtIf | ``qedStmtIfLet | ``qedStmtMatch =>
+      | ``qedStmtIf | ``qedStmtMatch =>
           if stmtContainsAwait st || (hasReturnStmt st && rest.any stmtContainsAwait) then
             unless rest.isEmpty || hasReturnStmt st do
               throwErrorAt st "statements after an `if`/`match` containing `await` are not supported unless the branch `return`s; move trailing statements inside the branches"
@@ -459,7 +502,7 @@ private def checkCompParams (spec : ComponentSpec) (kindLabel : String) (ownerNa
   discard <| Lang.foldlCmd params (#[] : Array Name) fun seen (pId, _) => do
     let pn := pId.getId
     if seen.contains pn then throwErrorAt pId s!"duplicate parameter `{pn}` in {kindLabel} `{ownerName}`"
-    if spec.allNames.contains pn then throwErrorAt pId s!"parameter `{pn}` in {kindLabel} `{ownerName}` shadows a component field; rename the parameter"
+    if spec.scopeNames.contains pn then throwErrorAt pId s!"parameter `{pn}` in {kindLabel} `{ownerName}` shadows a component field; rename the parameter"
     pure (seen.push pn)
 
 private partial def checkPureCompFnStmts (fnId : Ident) (stateAndBindNames evNames mutFnNames mutLocals : Array Name)
@@ -521,7 +564,7 @@ private partial def checkPureCompFnStmts (fnId : Ident) (stateAndBindNames evNam
     checkCompParams spec "action" name params
     registerActionOrPort spec baseCtx asyncMap cntRef "action" "action" "action" (a.getArg 1) a name params (a.getArg 4) true
   Lang.foldlCmd spec.portIns () fun _ p => do
-    if spec.allNames.contains p.argId.getId then throwErrorAt p.argId s!"port parameter `{p.argId.getId}` on `port {p.id.getId}` shadows a component field; rename the parameter"
+    if spec.scopeNames.contains p.argId.getId then throwErrorAt p.argId s!"port parameter `{p.argId.getId}` on `port {p.id.getId}` shadows a component field; rename the parameter"
     registerActionOrPort spec baseCtx asyncMap cntRef "port" "port/action" "port" p.id p.id p.id.getId #[(p.argId, p.argTy)] p.body false
   let route'? ← spec.route?.mapM fun rd => do
     let (rParamId, rParams) := (mkIdent `_r, #[(mkIdent `_r, rd.ty)])
@@ -541,9 +584,23 @@ private partial def checkPureCompFnStmts (fnId : Ident) (stateAndBindNames evNam
     onJoin? := ← sub.onJoin?.mapM fun (b?, ss) => return (b?, ← rwSubBranch ss)
     onMsg? := ← sub.onMsg?.mapM fun (b, ss) => return (b, ← rwSubBranch ss)
     onStatus? := ← sub.onStatus?.mapM fun (b, ss) => return (b, ← rwSubBranch ss) }
+  let lets' ← Lang.mapCmd spec.lets fun ld => do
+    let e ← lowerCompExpr .val (← rewriteIn baseCtx false ld.rawExpr)
+    return { ld with expr := e }
   let starts' ← Lang.mapCmd spec.starts fun s => do lowerCompExpr .val (← rewriteIn { baseCtx with inPerform := true } false s)
   let body' ← lowerCompExpr .val (← rewriteIn { baseCtx with allowHoist := true, wrapMsg? := if spec.hasSlotsOrKids then some (mkIdent `_wrap) else none } false spec.body)
-  return .mk (← baseCtx.accum.get) route'? starts' body' rwFns rwSubs
+  let initSites := (← baseCtx.accum.get).sites
+  for (site, idx) in initSites.zipIdx do
+    if site.isInline then
+      if let some stmts := site.stmts? then
+        let expanded ← inlineAsyncMutFns asyncMap cntRef 32 stmts
+        let lifted ← if expanded.any stmtContainsAwait then
+            let (ls, dispCls?) ← liftAwaitStmts baseCtx site.params site.params #[] expanded (viewFrames := site.viewFrames)
+            if let some dispStmts := dispCls? then pushSpecDisp baseCtx site.ctor site.params dispStmts
+            pure ls
+          else pure expanded
+        baseCtx.accum.modify fun a => { a with sites := a.sites.setIfInBounds idx { site with stmts? := some lifted } }
+  return .mk (← baseCtx.accum.get) route'? starts' body' lets' rwFns rwSubs
 
 end CompElab
 end Qed

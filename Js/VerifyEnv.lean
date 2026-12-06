@@ -834,13 +834,13 @@ private def sqlExprMatchesLean (c : SqlMatchCtx) (sqlE leanE : Expr) : Nat → B
             (lFn.isConstOf ``String.length || lFn.isConstOf ``ByteArray.size || lFn.isConstOf ``String.utf8ByteSize) &&
             sqlExprMatchesLean c sArgs[0]! lArgs[0]! f
         | .const `Qed.Server.Db.SqlExpr.lower _ =>
-            sArgs.size == 1 && lArgs.size == 1 &&
-            (lFn.isConstOf ``String.toLower || lFn.isConstOf `Qed.Str.toLower) &&
-            sqlExprMatchesLean c sArgs[0]! lArgs[0]! f
+            sArgs.size == 1 &&
+            ((lArgs.size == 1 && (lFn.isConstOf ``String.toLower || lFn.isConstOf `Qed.Str.toLower) && sqlExprMatchesLean c sArgs[0]! lArgs[0]! f) ||
+             (lArgs.size == 3 && lFn.isConstOf `Qed.QedCaseConv.toLower && sqlExprMatchesLean c sArgs[0]! lArgs[2]! f))
         | .const `Qed.Server.Db.SqlExpr.upper _ =>
-            sArgs.size == 1 && lArgs.size == 1 &&
-            (lFn.isConstOf ``String.toUpper || lFn.isConstOf `Qed.Str.toUpper) &&
-            sqlExprMatchesLean c sArgs[0]! lArgs[0]! f
+            sArgs.size == 1 &&
+            ((lArgs.size == 1 && (lFn.isConstOf ``String.toUpper || lFn.isConstOf `Qed.Str.toUpper) && sqlExprMatchesLean c sArgs[0]! lArgs[0]! f) ||
+             (lArgs.size == 3 && lFn.isConstOf `Qed.QedCaseConv.toUpper && sqlExprMatchesLean c sArgs[0]! lArgs[2]! f))
         | .const `Qed.Server.Db.SqlExpr.param _ =>
             sArgs.size == 1 && (unwrapSqlParamVal? sArgs[0]!).any fun v => outerExprEq c 0 v leanE 512
         | .const `Qed.Server.Db.SqlExpr.not _ =>
@@ -866,8 +866,11 @@ private def sqlExprMatchesLean (c : SqlMatchCtx) (sqlE leanE : Expr) : Nat → B
             sArgs.size == 2 && (extractStrPred2? `Qed.Str.startsWith ``String.startsWith lFn lArgs).any fun (a, b) =>
               sqlExprMatchesLean c sArgs[0]! a f && sqlExprMatchesLean c sArgs[1]! b f
         | .const `Qed.Server.Db.SqlExpr.contains _ =>
-            sArgs.size == 2 && (extractStrPred2? `Qed.Str.contains `String.contains lFn lArgs).any fun (a, b) =>
-              sqlExprMatchesLean c sArgs[0]! a f && sqlExprMatchesLean c sArgs[1]! b f
+            sArgs.size == 2 &&
+            (((extractStrPred2? `Qed.Str.contains `String.contains lFn lArgs <|> extractStrPred2? `Qed.Str.containsBytes `String.contains lFn lArgs).any fun (a, b) =>
+                sqlExprMatchesLean c sArgs[0]! a f && sqlExprMatchesLean c sArgs[1]! b f) ||
+             (lFn.isConstOf `Qed.Lang.QedMem.mem && lArgs.size == 5 &&
+                sqlExprMatchesLean c sArgs[0]! lArgs[4]! f && sqlExprMatchesLean c sArgs[1]! lArgs[3]! f))
         | .const `Qed.Server.Db.SqlExpr.like _ =>
             sArgs.size == 2 &&
             match extractStrPred2? `Qed.Str.endsWith ``String.endsWith lFn lArgs with
@@ -962,7 +965,8 @@ private def sqlExprMatchesLean (c : SqlMatchCtx) (sqlE leanE : Expr) : Nat → B
               | some `Qed.Server.Db.SqlFn2.jsonbHasKey =>
                   lFn.isConstOf `Qed.Json.hasKey && lArgs.size == 2 && sqlExprMatchesLean c sl lArgs[0]! f && sqlExprMatchesLean c sr lArgs[1]! f
               | some `Qed.Server.Db.SqlFn2.jsonbContains =>
-                  lFn.isConstOf `Qed.Json.contains && lArgs.size == 2 && sqlExprMatchesLean c sl lArgs[0]! f && sqlExprMatchesLean c sr lArgs[1]! f
+                  (lFn.isConstOf `Qed.Json.contains && lArgs.size == 2 && sqlExprMatchesLean c sl lArgs[0]! f && sqlExprMatchesLean c sr lArgs[1]! f) ||
+                  (lFn.isConstOf `Qed.Lang.QedMem.mem && lArgs.size == 5 && sqlExprMatchesLean c sl lArgs[4]! f && sqlExprMatchesLean c sr lArgs[3]! f)
               | some `Qed.Server.Db.SqlFn2.arrElemIn =>
                   if (lFn.isConstOf `Qed.QedMem.mem || lFn.isConstOf `Qed.Lang.QedMem.mem) && lArgs.size == 5 then
                     sqlExprMatchesLean c sl lArgs[3]! f && sqlExprMatchesLean c sr lArgs[4]! f

@@ -118,11 +118,11 @@ public def run : IO Bool := do
             c.checkStatus "broadcastSecret RPC status 200" (← hubRpc "broadcastSecret" (Qed.Proto.encode ((1 : Nat), ("Casino", "bob"))) (some aliceTok)) 200
             expectEvent (α := LiveRoom.SecretView) "alice projected" wsA (some 3) (·.secret) (some "Casino")
             expectEvent (α := LiveRoom.SecretView) "bob projected" wsB (some 4) (·.secret) none
-            -- Extended 16-bit frame lengths (126..65535): ~1KB client->server & server->client via WsMuxFrame.send (on_send)
+            -- Extended 16-bit frame lengths (126..65535): ~1KB client->server & server->client via WsMuxFrame.send (onSend)
             let bigChat := String.ofList (List.replicate 260 '🚀')
             wsA.sendBin (WsMuxFrame.encode (.send 1 (Qed.Proto.encode bigChat)))
-            expectChat "alice 1KB extended on_send" wsA (some 1) bigChat
-            expectChat "bob 1KB extended on_send" wsB (some 2) bigChat
+            expectChat "alice 1KB extended onSend" wsA (some 1) bigChat
+            expectChat "bob 1KB extended onSend" wsB (some 2) bigChat
             -- Extended 16-bit frame length: 4KB server->client broadcast + 4KB client->server masked frame
             let bigSecret := String.ofList (List.replicate 4096 'S')
             c.checkStatus "broadcastSecret 4KB status 200" (← hubRpc "broadcastSecret" (Qed.Proto.encode ((1 : Nat), (bigSecret, "bob"))) (some aliceTok)) 200
@@ -170,7 +170,47 @@ public def run : IO Bool := do
             | other => c.check s!"protocol error ({lbl}) closes with 1002" false (toString other.isSome)
         withWsConn c "anon" srv.port sameOrigin #[] fun _ wsAnon => do
           wsAnon.sendBin (WsMuxFrame.encode (.sub 9 "room" (Qed.Proto.encode (1 : Nat))))
-          match ← wsAnon.recvMux with | some (.err sid _) => c.checkEq "unauth room subscribe rejected with mux err" sid 9 | _ => c.check "unauth room subscribe rejected" false]
+          match ← wsAnon.recvMux with | some (.err sid _) => c.checkEq "unauth room subscribe rejected with mux err" sid 9 | _ => c.check "unauth room subscribe rejected" false,
+      withNativeServer c "LiveRoom TS client server healthy" dir
+          #[("QED_AUTH_SECRET", some authSecret)] (dev := true) (workers := 2) fun srv => do
+        let tsPath := s!"{dir}/hub_client.ts"
+        let (cgCode, cgOut, cgErr) ← runCmd (← qedBinPath) #["client", tsPath, "--mod", "Examples.LiveRoom"]
+        let tsExists ← (System.FilePath.mk tsPath).pathExists
+        c.check "qed client emits LiveRoom TS client" (cgCode == 0 && tsExists) (cgOut ++ cgErr)
+        if cgCode == 0 then
+          let driverPath := s!"{dir}/ts_ws_driver.mjs"
+          IO.FS.writeFile driverPath <|
+            "import assert from 'node:assert/strict';\n" ++
+            s!"import \{ createHubClient, QedRpcError } from '{tsPath}';\n" ++
+            "const [baseUrl, aliceTok, bobTok] = process.argv.slice(2);\n" ++
+            "const origin = baseUrl;\n" ++
+            "const mkWs = (url, headers) => new WebSocket(url, { headers: { ...headers, Origin: origin } });\n" ++
+            "const alice = createHubClient({ baseUrl, token: aliceTok, headers: { Origin: origin }, createWebSocket: mkWs });\n" ++
+            "const bob = createHubClient({ baseUrl, token: () => bobTok, headers: { Origin: origin }, createWebSocket: mkWs });\n" ++
+            "const anon = createHubClient({ baseUrl, headers: { Origin: origin } });\n" ++
+            "assert.equal(await alice.onlineCount(), 0);\n" ++
+            "await assert.rejects(() => anon.announce(1, 'hi'), (e) => e instanceof QedRpcError && e.status === 401);\n" ++
+            "const okRes = await alice.announce(1, 'hello from ts');\n" ++
+            "assert.equal(okRes.ok, true); assert.equal(okRes.value.body, 'hello from ts'); assert.equal(okRes.value.author, 'alice');\n" ++
+            "const errRes = await alice.announce(1, 'ROLLBACK');\n" ++
+            "assert.equal(errRes.ok, false); assert.equal(errRes.tag, 'rejected');\n" ++
+            "const wait = (fn) => new Promise((res, rej) => { const t = setTimeout(() => rej(new Error('timeout')), 5000); fn((v) => { clearTimeout(t); res(v); }, rej); });\n" ++
+            "const aliceRoomEvs = []; const bobRoomEvs = []; let aliceSnap = null;\n" ++
+            "const aRoom = await wait((res, rej) => { const h = alice.channels.room(1, { onJoin: (s) => { aliceSnap = s; res(h); }, onEvent: (e) => aliceRoomEvs.push(e), onError: (m) => rej(new Error(m)) }); });\n" ++
+            "assert.equal(aliceSnap.roomId, 1); assert.equal(aliceSnap.online, 1); assert.ok(aliceSnap.history.length >= 1);\n" ++
+            "const bRoom = await wait((res, rej) => { const h = bob.channels.room(1, { onJoin: () => res(h), onEvent: (e) => bobRoomEvs.push(e), onError: (m) => rej(new Error(m)) }); });\n" ++
+            "aRoom.send('ts-ws-msg');\n" ++
+            "await wait((res) => { const iv = setInterval(() => { if (aliceRoomEvs.some((e) => e.body === 'ts-ws-msg') && bobRoomEvs.some((e) => e.body === 'ts-ws-msg')) { clearInterval(iv); res(null); } }, 15); });\n" ++
+            "const aSec = []; const bSec = [];\n" ++
+            "await wait((res, rej) => { alice.channels.secretFeed(1, { onJoin: () => res(null), onEvent: (e) => aSec.push(e), onError: (m) => rej(new Error(m)) }); });\n" ++
+            "await wait((res, rej) => { bob.channels.secretFeed(1, { onJoin: () => res(null), onEvent: (e) => bSec.push(e), onError: (m) => rej(new Error(m)) }); });\n" ++
+            "await alice.broadcastSecret(1, 'TopSecret', 'bob');\n" ++
+            "await wait((res) => { const iv = setInterval(() => { if (aSec.length >= 1 && bSec.length >= 1) { clearInterval(iv); res(null); } }, 15); });\n" ++
+            "assert.equal(aSec[0].secret, 'TopSecret'); assert.equal(bSec[0].secret, null);\n" ++
+            "aRoom.unsubscribe(); bRoom.unsubscribe(); alice.close(); bob.close(); anon.close();\n" ++
+            "console.log('TS_WS_OK');\n"
+          let (nc, no, ne) ← runCmd "node" #["--experimental-strip-types", driverPath, s!"http://127.0.0.1:{srv.port}", aliceTok, bobTok]
+          c.check "Node 22 executes generated LiveRoom TS client (RPC + domain errors + WsMux + project)" (nc == 0 && no.contains "TS_WS_OK") (no ++ ne)]
   c.finish
 
 end QedTests.Native.WebSocket

@@ -221,6 +221,41 @@ def inlineStyleStr : List Item → String
   | [] => "" | [i] => inlineStyleItem i | i :: is => let h := inlineStyleItem i; let t := inlineStyleStr is; if h.isEmpty then t else if t.isEmpty then h else h ++ " " ++ t
 def inlineStyle (items : List Item) : Attr msg := .attr "style" (inlineStyleStr items)
 def styleVars (vars : List Item) : Attr msg := inlineStyle vars
+
+class ToStyleAttr (α msg : Type) where
+  toStyleAttr : α → Attr msg
+
+@[reducible] instance instToStyleAttrStyle {msg : Type} : ToStyleAttr Style msg := ⟨fun s => .cls s.className⟩
+@[reducible] instance instToStyleAttrAttr {msg : Type} : ToStyleAttr (Attr msg) msg := ⟨id⟩
+@[reducible] instance instToStyleAttrString {msg : Type} : ToStyleAttr String msg := ⟨fun s => if s == "" then .empty else .attr "style" s⟩
+@[reducible] instance instToStyleAttrOptionStyle {msg : Type} : ToStyleAttr (Option Style) msg := ⟨fun | some s => .cls s.className | none => .empty⟩
+@[reducible] instance instToStyleAttrOptionString {msg : Type} : ToStyleAttr (Option String) msg := ⟨fun | some s => if s == "" then .empty else .attr "style" s | none => .empty⟩
+
+@[inline] def toStyleAttr {α msg : Type} [ToStyleAttr α msg] (a : α) : Attr msg := ToStyleAttr.toStyleAttr a
+
+class ToStyleAttrs (α msg : Type) where
+  toStyleAttrs : α → List (Attr msg)
+
+@[reducible] instance (priority := high) instToStyleAttrsListAttr {msg : Type} : ToStyleAttrs (List (Attr msg)) msg := ⟨id⟩
+@[reducible] instance (priority := high) instToStyleAttrsListStyle {msg : Type} : ToStyleAttrs (List Style) msg := ⟨fun ss => ss.map fun s => .cls s.className⟩
+@[reducible] instance (priority := low) instToStyleAttrsOne {α msg : Type} [ToStyleAttr α msg] : ToStyleAttrs α msg := ⟨fun a => [ToStyleAttr.toStyleAttr a]⟩
+
+@[inline] def toStyleAttrs {α msg : Type} [ToStyleAttrs α msg] (a : α) : List (Attr msg) := ToStyleAttrs.toStyleAttrs a
+
+@[simp] theorem toStyleAttr_style {msg : Type} (s : Style) : (ToStyleAttr.toStyleAttr s : Attr msg) = .cls s.className := rfl
+@[simp] theorem toStyleAttr_attr {msg : Type} (a : Attr msg) : (ToStyleAttr.toStyleAttr a : Attr msg) = a := rfl
+@[simp] theorem toStyleAttr_string {msg : Type} (s : String) :
+    (ToStyleAttr.toStyleAttr s : Attr msg) = (if s == "" then .empty else .attr "style" s) := rfl
+@[simp] theorem toStyleAttr_optStyle {msg : Type} (s : Option Style) :
+    (ToStyleAttr.toStyleAttr s : Attr msg) = (match s with | some x => .cls x.className | none => .empty) := rfl
+@[simp] theorem toStyleAttr_optString {msg : Type} (s : Option String) :
+    (ToStyleAttr.toStyleAttr s : Attr msg) = (match s with | some x => (if x == "" then .empty else .attr "style" x) | none => .empty) := rfl
+@[simp] theorem toStyleAttrs_listAttr {msg : Type} (xs : List (Attr msg)) : (ToStyleAttrs.toStyleAttrs xs : List (Attr msg)) = xs := rfl
+@[simp] theorem toStyleAttrs_listStyle {msg : Type} (ss : List Style) :
+    (ToStyleAttrs.toStyleAttrs ss : List (Attr msg)) = ss.map (fun s => .cls s.className) := rfl
+@[simp] theorem toStyleAttrs_one {α msg : Type} [inst : ToStyleAttr α msg] (a : α) :
+    (@ToStyleAttrs.toStyleAttrs α msg (@instToStyleAttrsOne α msg inst) a) = [ToStyleAttr.toStyleAttr a] := rfl
+
 end Qed
 
 end

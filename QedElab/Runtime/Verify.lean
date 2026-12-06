@@ -21,7 +21,7 @@ def tagModeTable : Array (Name × TagMode) := #[
   (``TagMode.rawStyle, .rawStyle), (``TagMode.textarea, .textarea), (``TagMode.svg, .svg)]
 def tagModeConst (m : TagMode) : Name := (tagModeTable.find? (·.2 == m)).map Prod.fst |>.getD ``TagMode.normal
 
-private def snuRaw : String := "data-role data-qed-link data-invalid value placeholder name alt title style type class id for role aria-label aria-labelledby aria-invalid aria-live aria-busy aria-checked aria-hidden aria-describedby aria-modal aria-selected aria-expanded aria-current aria-haspopup aria-controls rows cols min max step tabindex target rel accept autocomplete"
+private def snuRaw : String := "data-testid data-qed-link data-invalid value placeholder name alt title style type class id for role aria-label aria-labelledby aria-invalid aria-live aria-busy aria-checked aria-hidden aria-describedby aria-modal aria-selected aria-expanded aria-current aria-haspopup aria-controls rows cols min max step tabindex target rel accept autocomplete"
 private def saRaw : String := "click input change keydown keyup escape submit blur focus dblclick mousedown mouseup disabled required checked readonly selected multiple hidden"
 private def blockRaw : String := "div section article aside header footer main nav blockquote pre fieldset figure figcaption hr"
 private def headingRaw : String := "p h1 h2 h3 h4 h5 h6"
@@ -62,7 +62,7 @@ def proveStepHtmlCtx (ctxV : HtmlCtx) (tagS : String) (childCtxE : Expr) : Expr 
 def qedAttrWrapperMap : Std.HashMap Name (Name × String × Name) :=
   let add (comb : Name) (tbl : Std.HashMap String Name) (ps : Array (Name × String)) (m : Std.HashMap Name (Name × String × Name)) :=
     ps.foldl (fun m (fn, key) => match tbl[key]? with | some lm => m.insert fn (comb, key, lm) | none => m) m
-  {} |> add ``attr_nonUrl safeNonUrlAttrMap #[(``Qed.role, "data-role"), (``Qed.placeholder, "placeholder"), (``Qed.name, "name"),
+  {} |> add ``attr_nonUrl safeNonUrlAttrMap #[(``Qed.role, "role"), (``Qed.testId, "data-testid"), (``Qed.placeholder, "placeholder"), (``Qed.name, "name"),
           (``Qed.alt, "alt"), (``Qed.title, "title"), (``Qed.style, "style"), (``Qed.type', "type")]
      |> add ``on_safe safeAttrMap #[(``Qed.onClick, "click"), (``Qed.onSubmit, "submit"), (``Qed.onBlur, "blur"), (``Qed.onFocus, "focus"),
           (``Qed.onDoubleClick, "dblclick"), (``Qed.onMouseDown, "mousedown"), (``Qed.onMouseUp, "mouseup"), (``Qed.onEscape, "escape")]
@@ -84,6 +84,14 @@ def fastAttrValidProof? (msgTy a : Expr) : Option Expr :=
     | ``Qed.onCheck, 2 => some (mkApp2 (mkConst ``valid_onCheck) args[0]! args[1]!)
     | ``Qed.attr, 5 => (strLitVal? args[3]! >>= (safeNonUrlAttrMap[·]?)).map fun lem =>
         mkAppN (mkConst ``valid_attr_nonUrl) #[args[0]!, args[1]!, args[2]!, args[3]!, args[4]!, mkConst lem]
+    | ``Qed.optAttrMap, 5 => (strLitVal? args[3]! >>= (safeNonUrlAttrMap[·]?)).map fun lem =>
+        mkAppN (mkConst ``Attr.valid_optAttrMap) #[args[0]!, args[1]!, args[2]!, args[3]!, args[4]!, mkConst lem]
+    | ``Qed.toStyleAttr, 4 =>
+        match args[2]!.getAppFn.constName? with
+        | some ``Qed.instToStyleAttrString => some (mkApp2 (mkConst ``valid_toStyleAttr_string) msgTy args[3]!)
+        | some ``Qed.instToStyleAttrOptionStyle => some (mkApp2 (mkConst ``valid_toStyleAttr_optStyle) msgTy args[3]!)
+        | some ``Qed.instToStyleAttrOptionString => some (mkApp2 (mkConst ``valid_toStyleAttr_optString) msgTy args[3]!)
+        | _ => none
     | _, 2 => qedAttrWrapperMap[fn]?.map fun (comb, key, lem) => mkApp4 (mkConst comb) msgTy (toExpr key) args[1]! (mkConst lem)
     | _, sz => fastAttrCtorMap[fn]?.bind fun (arity, keyIdx, nonUrl, thm) =>
         if sz != arity then none else (strLitVal? args[keyIdx]! >>= ((if nonUrl then safeNonUrlAttrMap else safeAttrMap)[·]?)).map fun lem =>
@@ -158,11 +166,11 @@ private def isUnfoldableUserDef (env : Environment) (viewOnly : Bool) (n : Name)
         c == ``Qed.Html || c == ``Qed.View || c == ``Qed.Attr || c == ``Qed.VAttr || c == `Qed.Component
 
 def qedHtmlHelperNames : Array Name := #[
-  ``Qed.text, ``Qed.lazy, ``Qed.el, ``Qed.link, ``Qed.linkTo, ``Qed.cls, ``Qed.attr, ``Qed.role,
+  ``Qed.text, ``Qed.lazy, ``Qed.el, ``Qed.link, ``Qed.linkTo, ``Qed.cls, ``Qed.attr, ``Qed.optAttrMap, ``Qed.role, ``Qed.testId,
   ``Qed.on, ``Qed.onValue, ``Qed.onClick, ``Qed.onInput, ``Qed.onChange, ``Qed.onCheck, ``Qed.onKeyDown, ``Qed.onKeyUp,
   ``Qed.onSubmit, ``Qed.onBlur, ``Qed.onFocus, ``Qed.onDoubleClick, ``Qed.onMouseDown, ``Qed.onMouseUp, ``Qed.onEscape,
   ``Qed.key, ``Qed.value, ``Qed.placeholder, ``Qed.name, ``Qed.href, ``Qed.src, ``Qed.action, ``Qed.alt, ``Qed.title,
-  ``Qed.style, ``Qed.inlineStyle, ``Qed.styleVars, ``Qed.type', ``Qed.disabled, ``Qed.required, ``Qed.checked, ``Qed.readOnly]
+  ``Qed.style, ``Qed.toStyleAttr, ``Qed.toStyleAttrs, ``Qed.inlineStyle, ``Qed.styleVars, ``Qed.type', ``Qed.disabled, ``Qed.required, ``Qed.checked, ``Qed.readOnly]
 def qedForEachHelperNames : Array Name := #[`Qed.ForEachItems.toList_array, `Qed.ForEachItems.toList_list, `Qed.ForEachItems.toArray, `Qed.mapList_eq]
 private def viewEquivHelperNames (env : Environment) : Array Name :=
   #[``V.bindAttr, ``V.dynAttr, ``V.onClick', ``V.onInput', ``V.onCheck'] ++ qedHtmlHelperNames ++
@@ -228,10 +236,13 @@ private def classifyAttr (a : Expr) : AttrKind :=
   match a.getAppFn.constName? with
   | some ``Attr.cls | some ``Qed.cls | some ``Attr.key | some ``Qed.key | some ``Attr.empty | some ``Attr.signalBind => .zeroCostNonCell
   | some ``Attr.localCell | some `Qed.localMount | some `Qed.localMountWith => .zeroCostCell
-  | some ``Qed.onCheck | some ``Qed.value | some ``Qed.ariaRole => .nonCellSafe
+  | some ``Qed.onCheck | some ``Qed.value => .nonCellSafe
   | some ``Attr.flag | some ``Attr.on | some ``Attr.onValue => .nonCellCheck (args.size >= 3 && isSafeKeyLit args[1]!)
   | some ``Attr.attr | some ``Attr.signalAttr => .nonCellCheck (args.size >= 3 && isSafeKeyValLit args[args.size - 2]! args[args.size - 1]!)
-  | some ``Qed.attr => .nonCellCheck (args.size == 5 && isSafeKeyValLit args[3]! args[4]!)
+  | some ``Qed.attr =>
+      if args.size == 5 && args[2]!.getAppFn.constName? != some ``Qed.instToAttrValOption then .nonCellCheck (isSafeKeyValLit args[3]! args[4]!) else .unknown
+  | some ``Qed.toStyleAttr =>
+      if args.size == 4 && args[2]!.getAppFn.constName? == some ``Qed.instToStyleAttrStyle then .zeroCostNonCell else .unknown
   | some ``Qed.href | some ``Qed.src | some ``Qed.action => .nonCellCheck false
   | some fn =>
       if qedAttrWrapperMap.contains fn || (fn == ``VAttr.eval && args.size == 4 && args[3]!.consumeMData.getAppFn.constName? == some ``V.onCheck') then .nonCellSafe else .unknown
@@ -248,6 +259,15 @@ private def evalVAttrExpr (sigmaTy msgTy sExpr va : Expr) : Expr :=
   | some ``VAttr.dynOn, 4 => mkApp3 (mkConst ``Attr.on) a[1]! a[2]! (mkApp a[3]! sExpr)
   | some ``V.onClick', 3 => mkApp3 (mkConst ``Attr.on) a[1]! (toExpr "click") (mkApp a[2]! sExpr)
   | some ``V.onInput', 3 => mkApp3 (mkConst ``Attr.onValue) a[1]! (toExpr "input") (mkApp a[2]! sExpr)
+  | some ``ToVAttr.toVAttr, 6 =>
+      match a[1]!.getAppFn.constName? with
+      | some ``Qed.instToVAttrString => mkApp3 (mkConst ``Attr.attr) a[3]! a[4]! (mkApp a[5]! sExpr)
+      | some ``Qed.instToVAttrToString => mkApp3 (mkConst ``Attr.attr) a[3]! a[4]! (mkApp3 (mkConst ``toString [Level.zero]) a[0]! a[1]!.appArg! (mkApp a[5]! sExpr))
+      | some ``Qed.instToVAttrOption =>
+          let iArgs := a[1]!.getAppArgs
+          if iArgs.size == 2 then mkAppN (mkConst ``Qed.optAttrMap) #[a[3]!, iArgs[0]!, iArgs[1]!, a[4]!, mkApp a[5]! sExpr]
+          else mkApp4 (mkConst ``VAttr.eval) sigmaTy msgTy sExpr va
+      | _ => mkApp4 (mkConst ``VAttr.eval) sigmaTy msgTy sExpr va
   | _, _ => mkApp4 (mkConst ``VAttr.eval) sigmaTy msgTy sExpr va
 
 private def expandVAttrMap (sigmaTy msgTy sExpr : Expr) : Nat → Expr → Expr
@@ -323,6 +343,8 @@ private structure ListCombinatorSpec where
       | some ``Qed.href, 4 => return mkAppNode ``Qed.Attr.valid_href args
       | some ``Qed.src, 4 => return mkAppNode ``Qed.Attr.valid_src args
       | some ``Qed.action, 4 => return mkAppNode ``Qed.Attr.valid_action args
+      | some ``Qed.toStyleAttr, 4 =>
+          if args[2]!.getAppFn.constName? == some ``Qed.instToStyleAttrAttr then return ← proveAttrValid env msgTy args[3]! fuel
       | some `Qed.Attr.localProps, 5 | some `Qed.Attr.localInit, 5 =>
           let lem := if a.getAppFn.constName? == some `Qed.Attr.localProps then `Qed.Attr.valid_localProps_intro else `Qed.Attr.valid_localInit_intro
           if env.contains lem then return mkAppNode lem (args.push (← proveAttrValid env msgTy args[3]! fuel))
@@ -332,10 +354,23 @@ private structure ListCombinatorSpec where
       if let some pf ← proveCtrlFlow? env { iteLem? := some ``Qed.Attr.valid_ite_intro, diteLem? := some ``ValidLemmas.attr_valid_dite_intro, prefixArgs := #[msgTy], allowSplit := false } a (proveAttrValid env msgTy · fuel) (emitValidMVar goalTy) then return pf
       emitValidMVar goalTy
 
+private def unwrapToStyleAttrsExpr (msgTy attrs : Expr) : Expr :=
+  let attrs := attrs.consumeMData.headBeta
+  if attrs.isAppOfArity ``Qed.toStyleAttrs 4 then
+    let a := attrs.getAppArgs
+    match a[2]!.getAppFn.constName? with
+    | some ``Qed.instToStyleAttrsListAttr => a[3]!
+    | some ``Qed.instToStyleAttrsOne =>
+        let aTy := mkApp (mkConst ``Attr) msgTy
+        let inner := mkAppN (mkConst ``Qed.toStyleAttr) #[a[0]!, msgTy, a[2]!.appArg!, a[3]!]
+        mkApp3 (mkConst ``List.cons [Level.zero]) aTy inner (mkApp (mkConst ``List.nil [Level.zero]) aTy)
+    | _ => attrs
+  else attrs
+
 private def proveAttrValidList (env : Environment) (msgTy attrs : Expr) : Nat → ProveValidM Expr
   | 0 => emitValidMVar (mkBoolEqTrue (mkApp2 (mkConst ``Attr.validList) msgTy attrs))
   | fuel + 1 => do
-      let attrs := normalizeAttrsExpr attrs
+      let attrs := unwrapToStyleAttrsExpr msgTy (normalizeAttrsExpr attrs)
       if allAttrList AttrKind.isZeroCost 128 attrs then return rflBoolTrue
       if let some pf ← proveListCombinator? { consLem := ``Qed.Attr.validList_cons_intro, appendLem? := some ``Qed.Attr.validList_append_intro, prefixArgs := #[msgTy] } attrs (proveAttrValid env msgTy · fuel) (proveAttrValidList env msgTy · fuel) then return pf
       emitValidMVar (mkBoolEqTrue (mkApp2 (mkConst ``Attr.validList) msgTy attrs))
@@ -347,6 +382,16 @@ private def proveAttrIsLocalCellFalse (msgTy a : Expr) : Nat → Option Expr
       if (classifyAttr a).isNonCell then some rflBoolFalse
       else if a.isAppOfArity ``Attr.opt 3 then
         let args := a.getAppArgs; some (mkApp3 (mkConst ``Attr.opt_isLocalCell) args[0]! args[1]! args[2]!)
+      else if a.isAppOfArity ``Qed.attr 5 then some (mkAppN (mkConst ``Attr.isLocalCell_qedAttr) a.getAppArgs)
+      else if a.isAppOfArity ``Qed.optAttrMap 5 then some (mkAppN (mkConst ``Attr.isLocalCell_optAttrMap) a.getAppArgs)
+      else if a.isAppOfArity ``Qed.toStyleAttr 4 then
+        let args := a.getAppArgs
+        match args[2]!.getAppFn.constName? with
+        | some ``Qed.instToStyleAttrString => some (mkApp2 (mkConst ``isLocalCell_toStyleAttr_string) msgTy args[3]!)
+        | some ``Qed.instToStyleAttrOptionStyle => some (mkApp2 (mkConst ``isLocalCell_toStyleAttr_optStyle) msgTy args[3]!)
+        | some ``Qed.instToStyleAttrOptionString => some (mkApp2 (mkConst ``isLocalCell_toStyleAttr_optString) msgTy args[3]!)
+        | some ``Qed.instToStyleAttrAttr => proveAttrIsLocalCellFalse msgTy args[3]! fuel
+        | _ => none
       else
         let args := a.getAppArgs
         let branch? := if a.isAppOfArity ``ite 5 then some (``Qed.Attr.isLocalCell_ite_eq_false, `_qed_h, `_qed_h, args[3]!, args[4]!)
@@ -359,7 +404,7 @@ private def proveAttrIsLocalCellFalse (msgTy a : Expr) : Nat → Option Expr
 private def proveAttrHasLocalCellFalse (msgTy attrs : Expr) : Nat → Option Expr
   | 0 => none
   | fuel + 1 =>
-      let attrs := normalizeAttrsExpr attrs; let a := attrs.getAppArgs
+      let attrs := unwrapToStyleAttrsExpr msgTy (normalizeAttrsExpr attrs); let a := attrs.getAppArgs
       if allAttrList AttrKind.isNonCell 128 attrs then some rflBoolFalse
       else if attrs.isAppOfArity ``List.cons 3 then do return mkAppNode ``Qed.Attr.hasLocalCell_cons_eq_false #[msgTy, a[1]!, a[2]!, ← proveAttrIsLocalCellFalse msgTy a[1]! fuel, ← proveAttrHasLocalCellFalse msgTy a[2]! fuel]
       else if attrs.isAppOfArity ``HAppend.hAppend 6 then do return mkAppNode ``Qed.Attr.hasLocalCell_append_eq_false #[msgTy, a[4]!, a[5]!, ← proveAttrHasLocalCellFalse msgTy a[4]! fuel, ← proveAttrHasLocalCellFalse msgTy a[5]! fuel]
@@ -463,6 +508,12 @@ mutual
     let a := node.getAppArgs; let fn? := node.getAppFn.constName?; let recH := proveNode fuel env .html ctxV ctxE msgTy
     if let some pf ← proveWrapper? htmlNodeWrappers fn? a ctxE msgTy (proveNode fuel env .html ctxV ctxE) then return some pf
     match fn?, a.size with
+    | some ``Qed.withAttrs, 3 =>
+        let he ← proveAttrValidList env msgTy a[1]! 128
+        let hl ← match proveAttrHasLocalCellFalse msgTy a[1]! 128 with
+          | some pf => pure pf
+          | none => emitValidMVar (mkBoolEq (mkApp2 (mkConst ``Attr.hasLocalCell) msgTy a[1]!) (mkConst ``Bool.false))
+        return some (mkAppNode ``Qed.Html.validIn_withAttrs_intro #[msgTy, ctxE, a[1]!, a[2]!, he, hl, ← recH a[2]!])
     | some ``Html.text, 2 => some <$> proveTextValidIn ctxV a[1]! goalTy
     | some ``Qed.text, 4 => pure (match ctxV.mode with | .normal | .option | .textarea | .svg => some rflBoolTrue | _ => none)
     | some ``Html.ofOption, 2 =>
@@ -741,7 +792,12 @@ private def tryFastFullDehydrateInv (tgt : Expr) : MetaM (Option Expr) := do
   Qed.Diag.throwUnsolvedGoals hdr hint (stripPrefixes := ["_qed_m", "m"]) (bulletPrefix := bullet)
 
 private def viewEquivCoreNames : Array Name :=
-  (viewCoreUnfolds.filter fun n => n != ``V.render_forEach && n != ``View.isDyn) ++ #[``View.render_mapScope, ``View.renderEach_mapScopeEach, ``List.map_cons, ``List.map_nil]
+  (viewCoreUnfolds.filter fun n => n != ``V.render_forEach && n != ``View.isDyn) ++ #[
+    ``View.render_mapScope, ``View.renderEach_mapScopeEach, ``List.map_cons, ``List.map_nil,
+    ``Qed.toVAttr_string, ``Qed.toVAttr_toString, ``Qed.toVAttr_option,
+    ``Qed.toAttr_string, ``Qed.toAttr_toString, ``Qed.toAttr_option,
+    ``Qed.toStyleAttr_style, ``Qed.toStyleAttr_attr, ``Qed.toStyleAttr_string, ``Qed.toStyleAttr_optStyle, ``Qed.toStyleAttr_optString,
+    ``Qed.toStyleAttrs_listAttr, ``Qed.toStyleAttrs_listStyle, ``Qed.toStyleAttrs_one]
 
 private def viewEquivBaseNames : Array Name :=
   viewEquivCoreNames ++ #[

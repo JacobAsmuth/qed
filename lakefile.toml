@@ -47,7 +47,7 @@ roots = ["Js.Proofs"]
 
 [[lean_lib]]
 name = "Js"
-roots = ["Js.Backend", "Js.VerifyEnv"]
+roots = ["Js.Backend", "Js.VerifyEnv", "Js.TsClient"]
 
 [[lean_exe]]
 name = "qedjs"

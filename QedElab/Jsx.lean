@@ -13,26 +13,60 @@ private def mkTokenParserFn (kind : Name) (pred : Char → Bool) (desc : String)
   let startPos := s.pos; let s := takeWhile1Fn pred desc c s
   if s.hasError then s else mkNodeToken kind startPos true c s
 
+private def jsxCommentFn : ParserFn := fun c s =>
+  let startPos := s.pos; let input := c.inputString; let n := input.utf8ByteSize
+  let rec skipWs : Nat → String.Pos.Raw → String.Pos.Raw
+    | 0, p => p
+    | fuel + 1, p => if p.byteIdx < n && (p.get input).isWhitespace then skipWs fuel (p.next input) else p
+  let rec findEnd : Nat → String.Pos.Raw → Option String.Pos.Raw
+    | 0, _ => none
+    | fuel + 1, p =>
+        if p.byteIdx >= n then none
+        else
+          let ch := p.get input; let p1 := p.next input
+          if ch == '*' && p1.byteIdx < n && p1.get input == '/' then some (p1.next input)
+          else findEnd fuel p1
+  let fuel := n - startPos.byteIdx + 1
+  if startPos.byteIdx >= n || startPos.get input != '{' then s.mkError "JSX comment"
+  else
+    let p1 := skipWs fuel (startPos.next input)
+    if p1.byteIdx >= n || p1.get input != '/' then s.mkError "JSX comment"
+    else
+      let p2 := p1.next input
+      if p2.byteIdx >= n || p2.get input != '*' then s.mkError "JSX comment"
+      else match findEnd fuel (p2.next input) with
+        | none => s.mkError "unterminated JSX comment `{/* ... */}`"
+        | some pAfter =>
+            let p3 := skipWs fuel pAfter
+            if p3.byteIdx >= n || p3.get input != '}' then s.mkError "expected `}` to close JSX comment `{/* ... */}`"
+            else mkNodeToken `Qed.Jsx.jsxComment startPos true c (s.setPos (p3.next input))
+
+def jsxComment : Parser := { fn := jsxCommentFn }
 def jsxText : Parser := { fn := mkTokenParserFn `Qed.Jsx.jsxText (fun ch => ch != '<' && ch != '{' && ch != '}') "JSX text" }
 def jsxName : Parser := { fn := mkTokenParserFn `Qed.Jsx.jsxName (fun ch => ch.isAlphanum || ch == '-' || ch == '_' || ch == '.' || ch == ':') "tag or attribute name" }
 
 def qedExprJsx : Parser := opaqueP (leadingNode `Qed.Jsx.qedExprJsx maxPrec (atomic (categoryParser `jsxElement 0)))
-def jsxAssignOp   : Parser := Qed.Lang.qedAssignOp
-def jsxAssignItem : Parser := node `Qed.Jsx.jsxAssignItem (ident >> jsxAssignOp >> categoryParser `qedExpr 0)
+def jsxLamParams : Parser :=
+  node `Qed.Jsx.jsxLamMany (atomic ("(" >> commaSep (node `Qed.Lang.lamParam (qedLetBinder >> optional (":" >> categoryParser `qedType 0))) >> ")" >> "=>")) <|>
+  node `Qed.Jsx.jsxLamOne  (atomic (qedBinder >> "=>"))
+def jsxStmtRow   : Parser := node `Qed.Jsx.jsxStmtRow (sepBy1 (categoryParser `qedStmt 0) ";" (symbol ";") true)
+def jsxStmtsBody : Parser := withPosition (many1 (notFollowedBy (symbol "}") "closing brace" >> checkColEq "expected aligned statement" >> jsxStmtRow))
 
-def attrValStr    : Parser := opaqueP (leadingNode `Qed.Jsx.attrValStr maxPrec strLit)
-def attrValAssign : Parser := opaqueP (leadingNode `Qed.Jsx.attrValAssign maxPrec (
-  "{" >> atomic (ident >> jsxAssignOp) >> categoryParser `qedExpr 0 >>
-  many (atomic (";" >> jsxAssignItem)) >> optional (atomic (";" >> categoryParser `qedExpr 0)) >> "}"))
-def attrValExpr   : Parser := opaqueP (leadingNode `Qed.Jsx.attrValExpr maxPrec (withPosition ("{" >> categoryParser `qedExpr 0 >> "}")))
+def attrValStr   : Parser := node `Qed.Jsx.attrValStr strLit
+def attrValStmts : Parser := node `Qed.Jsx.attrValStmts ("{" >> optional jsxLamParams >> jsxStmtsBody >> "}")
+def attrValExpr  : Parser := node `Qed.Jsx.attrValExpr (withPosition ("{" >> categoryParser `qedExpr 0 >> "}"))
+def jsxAttrValP  : Parser := opaqueP (attrValStr <|> atomic attrValExpr <|> attrValStmts)
 
-def attrNamed  : Parser := opaqueP (leadingNode `Qed.Jsx.attrNamed maxPrec (jsxName >> optional ("=" >> categoryParser `jsxAttrVal 0)))
-def attrSplice : Parser := opaqueP (leadingNode `Qed.Jsx.attrSplice maxPrec (withPosition ("{" >> categoryParser `qedExpr 0 >> "}")))
+def attrNamed  : Parser := node `Qed.Jsx.attrNamed (jsxName >> optional ("=" >> jsxAttrValP))
+def attrSplice : Parser := node `Qed.Jsx.attrSplice (withPosition ("{" >> categoryParser `qedExpr 0 >> "}"))
+def jsxAttrP   : Parser := opaqueP (attrNamed <|> attrSplice)
 -- Ordered `<|>` (not a syntax category) so `jsxText` runs before tokenizing non-token chars like `•`.
-def jsxChild : Parser := node `Qed.Jsx.jsxChild (jsxText <|> group (withPosition ("{" >> categoryParser `qedExpr 0 >> "}")) <|> categoryParser `jsxElement 0)
-def jsxFragment  : Parser := opaqueP (leadingNode `Qed.Jsx.jsxFragment maxPrec (atomic ("<" >> ">") >> many jsxChild >> "</" >> ">"))
-def selfClosing  : Parser := opaqueP (leadingNode `Qed.Jsx.selfClosing maxPrec ("<" >> jsxName >> many (categoryParser `jsxAttr 0) >> "/>"))
-def withChildren : Parser := opaqueP (leadingNode `Qed.Jsx.withChildren maxPrec ("<" >> jsxName >> many (categoryParser `jsxAttr 0) >> ">" >> many jsxChild >> "</" >> jsxName >> ">"))
+def jsxChild : Parser := node `Qed.Jsx.jsxChild (jsxText <|> atomic jsxComment <|> group (withPosition ("{" >> categoryParser `qedExpr 0 >> "}")) <|> categoryParser `jsxElement 0)
+def jsxFragment : Parser := opaqueP (leadingNode `Qed.Jsx.jsxFragment maxPrec (atomic ("<" >> ">") >> many jsxChild >> "</" >> ">"))
+def jsxTag : Parser := opaqueP (leadingNode `Qed.Jsx.jsxTag maxPrec (
+  "<" >> jsxName >> many jsxAttrP >> (
+    node `Qed.Jsx.tagSelfClose (symbol "/>") <|>
+    node `Qed.Jsx.tagChildren (">" >> many jsxChild >> "</" >> jsxName >> ">"))))
 def jsxTerm : Parser := opaqueP (leadingNode `Qed.Jsx.jsxTerm maxPrec (atomic (categoryParser `jsxElement 0)))
 
 open Lean Meta Elab Term in
@@ -56,8 +90,25 @@ private def normalizeText (lead raw : String) : String :=
   String.ofList (go (lead ++ raw).toList [] [] true)
 
 private def helperAttrs : List String :=
-  "value placeholder name href src action alt title style key role ariaRole onClick onInput onChange onCheck onKeyDown onKeyUp onSubmit onBlur onFocus onDoubleClick onMouseDown onMouseUp onEscape disabled required checked readOnly".splitOn " "
-private def flagAttrs : List String := ["disabled", "required", "checked", "readOnly"]
+  "value placeholder name href src action alt title style key role testId onClick onInput onChange onCheck onKeyDown onKeyUp onSubmit onBlur onFocus onDoubleClick onMouseDown onMouseUp onEscape disabled required checked readOnly".splitOn " "
+private def flagAttrMap : List (String × String) := [
+  ("disabled", "disabled"), ("required", "required"), ("checked", "checked"),
+  ("readOnly", "readonly"), ("readonly", "readonly"),
+  ("open", "open"), ("hidden", "hidden"), ("selected", "selected"), ("multiple", "multiple"),
+  ("controls", "controls"), ("muted", "muted"), ("loop", "loop"), ("reversed", "reversed"),
+  ("inert", "inert"), ("async", "async"), ("defer", "defer"), ("default", "default"),
+  ("autoplay", "autoplay"), ("autoPlay", "autoplay"),
+  ("autofocus", "autofocus"), ("autoFocus", "autofocus"),
+  ("playsinline", "playsinline"), ("playsInline", "playsinline"),
+  ("novalidate", "novalidate"), ("noValidate", "novalidate"),
+  ("formnovalidate", "formnovalidate"), ("formNoValidate", "formnovalidate"),
+  ("allowfullscreen", "allowfullscreen"), ("allowFullScreen", "allowfullscreen"),
+  ("ismap", "ismap"), ("isMap", "ismap"),
+  ("itemscope", "itemscope"), ("itemScope", "itemscope"),
+  ("nomodule", "nomodule"), ("noModule", "nomodule")
+]
+private def flagAttrKey? (name : String) : Option String := (flagAttrMap.find? (·.1 == name)).map Prod.snd
+private def dynOptAttrNames : List String := ["placeholder", "name", "alt", "title", "type"]
 private def attrHelper? : String → Option Name
   | "class" => some `Qed.cls | "type" => some `Qed.type'
   | n => if helperAttrs.contains n then some (Name.mkStr2 "Qed" n) else none
@@ -80,7 +131,8 @@ private def checkSafeAttrName (ref : Syntax) (name : String) : MacroM Unit := do
     else Macro.throwErrorAt ref s!"invalid HTML attribute name `{name}`: attribute names must be non-empty ASCII without whitespace, quotes, `<`, `>`, `/`, or `=`"
 
 private def isJsxTextKid (k : Syntax) : Bool := (k.getArg 0).getKind == `Qed.Jsx.jsxText
-private def isJsxElementKid (k : Syntax) : Bool := [``selfClosing, ``withChildren, ``jsxFragment].contains (k.getArg 0).getKind
+private def isJsxCommentKid (k : Syntax) : Bool := (k.getArg 0).getKind == `Qed.Jsx.jsxComment
+private def isJsxElementKid (k : Syntax) : Bool := [``jsxTag, ``jsxFragment].contains (k.getArg 0).getKind
 
 private def validateHtmlTag (ref : Syntax) (tag : String) (parentCtx? : Option (String × HtmlCtx)) : MacroM HtmlCtx := do
   if !isSafeTagName tag then Macro.throwErrorAt ref s!"invalid HTML tag name `<{tag}>`: HTML tags must start with a lowercase ASCII letter and contain only letters, digits, or `-`"
@@ -142,8 +194,8 @@ private def trimWsParts (parts : Array KidPart) : Array KidPart :=
 
 mutual
 private partial def isMultiChildAwait (el : Syntax) : Bool :=
-  if el.getKind == ``withChildren && tokenVal (el.getArg 1) == "Await" then
-    let kids := (el.getArg 4).getArgs.filter fun k => !(isJsxTextKid k && (tokenVal (k.getArg 0)).all Char.isWhitespace)
+  if el.getKind == ``jsxTag && (el.getArg 3).getKind == `Qed.Jsx.tagChildren && tokenVal (el.getArg 1) == "Await" then
+    let kids := ((el.getArg 3).getArg 1).getArgs.filter fun k => !(isJsxCommentKid k || (isJsxTextKid k && (tokenVal (k.getArg 0)).all Char.isWhitespace))
     kids.size > 1 || (kids.size == 1 && (
       let inner := kids[0]!.getArg 0
       inner.getKind == ``jsxFragment || (!isJsxTextKid kids[0]! && !isJsxElementKid kids[0]! && isListJsxExpr (inner.getArg 1))))
@@ -153,20 +205,24 @@ private partial def isListJsxExpr (stx : Syntax) : Bool :=
   match stx.getKind with
   | ``qedExprJsx => let el := stx.getArg 0; el.getKind == ``jsxFragment || isMultiChildAwait el
   | ``Qed.Lang.qedRawTerm => isListLowered (stx.getArg 1)
-  | ``Qed.Lang.qedParen => (stx.getArg 1).getSepArgs.size == 1 && isListJsxExpr (stx.getArg 1).getSepArgs[0]!
+  | ``Qed.Lang.qedParen => match unwrapParenElems? stx with | some #[e] => isListJsxExpr e | _ => false
   | ``Qed.Lang.qedIdent => (stx.getArg 0).getId.eraseMacroScopes == `children
   | ``Qed.Lang.qedTernary => isListJsxExpr (stx.getArg 0) || (extractOptElseExpr? (stx.getArg 3)).any isListJsxExpr
   | ``Qed.Lang.qedExprLet => isListJsxExpr (stx.getArg 6)
   | ``Qed.Lang.qedExprIf => isListJsxExpr (stx.getArg 3) || (desugarExprElifs? (stx.getArg 4).getArgs (stx.getArg 5)).any isListJsxExpr
-  | ``Qed.Lang.qedExprIfLet => isListJsxExpr (stx.getArg 6) || (desugarExprElifs? (stx.getArg 7).getArgs (stx.getArg 8)).any isListJsxExpr
   | ``Qed.Lang.qedExprMatch => (stx.getArg 3).getArgs.any fun c => isListJsxExpr (c.getArg 3)
   | ``Qed.Lang.qedCall => (stx.getArg 0).getKind == ``Qed.Lang.qedProj && ((stx.getArg 0).getArg 2).isIdent && ((stx.getArg 0).getArg 2).getId.eraseMacroScopes == `map
   | ``Qed.Lang.qedExprFor => true
   | _ => false
 end
 
+private partial def hasOmittedElseAttr (stx : Syntax) : Bool :=
+  let u := unwrapParens1 stx
+  (u.getKind == ``Qed.Lang.qedTernary && (u.getArg 3).getNumArgs == 0) ||
+  (u.getKind == ``Qed.Lang.qedExprIf && (u.getArg 5).getNumArgs == 0)
+
 mutual
-@[noinline] partial def expandJsxExpr (pPath : String) (parentCtx? : Option (String × HtmlCtx)) (fallback : MacroM Term) (stx : Syntax) : MacroM (Term × Bool) := do
+@[noinline] partial def expandJsxExprMode (pPath : String) (parentCtx? : Option (String × HtmlCtx)) (fallback : MacroM Term) (mode : ExprMode) (stx : Syntax) : MacroM (Term × Bool) := do
   let hooks : LowerHooks MacroM := { LowerHooks.mkDefault Macro.throwErrorAt with
     lowerJsx := fun j _ => do
       if j.getKind == ``qedExprJsx then elementToTerm pPath parentCtx? (j.getArg 0)
@@ -174,40 +230,109 @@ mutual
     lowerType := fun s => return (← lowerQedType s false).1, lowerPat := lowerQedPat, allowOptElse := true
     optElseFallback := fun thenStx thenT => if isListJsxExpr thenStx || isListLowered thenT.raw then `([]) else fallback
     wrapForMap := fun bodyStx bodyT mapT => if isListJsxExpr bodyStx || isListLowered bodyT.raw then `(($mapT).flatten) else pure mapT }
-  let exp ← lowerQedExpr hooks .val stx
+  let exp ← lowerQedExpr hooks mode stx
   return (exp, isListJsxExpr stx || isListLowered exp.raw)
+
+@[noinline] partial def expandJsxExpr (pPath : String) (parentCtx? : Option (String × HtmlCtx)) (fallback : MacroM Term) (stx : Syntax) : MacroM (Term × Bool) :=
+  expandJsxExprMode pPath parentCtx? fallback .val stx
+
+@[noinline] partial def expandCondAttr (mkLeaf : Syntax → Term → MacroM Term) (stx : Syntax) : MacroM Term := do
+  let u := unwrapParens1 stx
+  let mkElse (next? : Option Syntax) : MacroM Term := match next? with | some e => expandCondAttr mkLeaf e | none => runPQMacro `(Qed.Attr.empty)
+  if u.getKind == ``Qed.Lang.qedTernary && (u.getArg 3).getNumArgs == 0 then
+    let condT := (← expandJsxExprMode "" none (`(false)) .propGuard (u.getArg 2)).1
+    let thenT ← expandCondAttr mkLeaf (u.getArg 0)
+    runPQMacro `(if $(mkIdent `_qedIf):ident : $condT then $thenT else Qed.Attr.empty)
+  else if u.getKind == ``Qed.Lang.qedExprIf && (u.getArg 5).getNumArgs == 0 then
+    let thenT ← expandCondAttr mkLeaf (u.getArg 3)
+    let elseT ← mkElse (desugarExprElifs? (u.getArg 4).getArgs (u.getArg 5))
+    match matchIfCondLet? (u.getArg 1) with
+    | some (patStx, scrutStx) =>
+        let patT ← lowerQedPat patStx
+        let scrutT := (← expandJsxExpr "" none (`(none)) scrutStx).1
+        runPQMacro `(match $scrutT:term with | $patT:term => $thenT | _ => $elseT)
+    | none =>
+        let condT := (← expandJsxExprMode "" none (`(false)) .propGuard (u.getArg 1)).1
+        runPQMacro `(if $(mkIdent `_qedIf):ident : $condT then $thenT else $elseT)
+  else
+    let vT := (← expandJsxExpr "" none (`("")) u).1
+    mkLeaf u vT
+
+@[noinline] partial def expandStyleLeaf (rawStx : Syntax) (vT : Term) : MacroM Term :=
+  if rawStx.getKind == ``Qed.Lang.qedLitStr || rawStx.getKind == ``Qed.Lang.qedFStr then runPQMacro `(Qed.style $vT)
+  else runPQMacro `(qedStyleAttr% ($vT))
+
+@[noinline] partial def expandStyleExprs (exprStx : Syntax) : MacroM (Array Term) := do
+  let u := unwrapParens1 exprStx
+  if u.getKind == ``Qed.Lang.qedArrLit then
+    mapArrM (u.getArg 1).getSepArgs (expandCondAttr expandStyleLeaf)
+  else
+    return #[← expandCondAttr expandStyleLeaf u]
 
 @[noinline] partial def expandAttrVal (valNode : Syntax) (fallback : MacroM Term) : MacroM Term := do
   let inner := valNode.getArg 1
   match inner.getKind with
   | ``attrValStr => pure ⟨inner.getArg 0⟩
-  | ``attrValAssign => Macro.throwErrorAt inner "`field = …` / `+=` / `-=` mutates component state; it only has meaning inside a `component … view:` body"
+  | ``attrValStmts => Macro.throwErrorAt inner "inline statement handler mutates component state; it only has meaning inside a `component … view:` body"
   | ``attrValExpr => return (← expandJsxExpr "" none fallback (inner.getArg 1)).1
   | _ => Macro.throwUnsupported
 
 @[noinline] private partial def expandOneAttr (isCheck : Bool) (textEvt : Name) (stx : Syntax) : MacroM (Array Term) := withRef stx do
-  if stx.getKind == ``attrSplice then return #[(← expandJsxExpr "" none (`(Qed.Attr.empty)) (stx.getArg 1)).1]
-  let (name, valNode) := (tokenVal (stx.getArg 0), stx.getArg 1); let isUrl := isUrlAttrName name
+  if stx.getKind == ``attrSplice then
+    Macro.throwErrorAt stx "bare attribute splices (`{...}`) are not supported in Qed; use `style={myStyle}` / `style={[s1, s2 if cond]}` for styles, or `attr={val if cond}` for conditional attributes"
+  let (nameRef, name, valNode) := (stx.getArg 0, tokenVal (stx.getArg 0), stx.getArg 1); let isUrl := isUrlAttrName name
+  if name == "className" then
+    Macro.throwErrorAt nameRef "`className` is not an HTML attribute in Qed; use `class=\"...\"` (or `style={myStyle}` for scoped Qed styles)"
+  if name == "htmlFor" then
+    Macro.throwErrorAt nameRef "`htmlFor` is not an HTML attribute in Qed; use standard HTML `for=\"...\"`"
+  if name == "ariaRole" then
+    Macro.throwErrorAt nameRef "`ariaRole` was removed; use standard HTML `role=\"...\"` for WAI-ARIA roles and `testId=\"...\"` for invariant test markers"
   if name == "bind" then
     if valNode.getNumArgs == 0 then Macro.throwErrorAt stx "`bind` requires `{field}` (in a component) or `{(value, onEdit)}`"
     let vT ← expandAttrVal valNode (`(""))
     if vT.raw.isIdent then Macro.throwErrorAt vT s!"`bind=\{{vT.raw.getId}}` shorthands state binding inside a `component`; outside a `component` view, pass `bind=\{({vT.raw.getId}, onEdit)}`"
     return ← runPQMacro (mkBindAttrsPure isCheck textEvt vT)
+  let h? := attrHelper? name
+  let flagKey? := flagAttrKey? name
   if valNode.getNumArgs == 0 then
-    if flagAttrs.contains name then return #[← runPQMacro `($(mkCIdent (Name.mkStr2 "Qed" name)) true)]
-    checkSafeAttrName (stx.getArg 0) name
-    if isUrl then Macro.throwErrorAt (stx.getArg 0) s!"URL attribute `{name}` requires a value (a `Router` route or `Url`, e.g. `{name}=\{Route.home}` or `{name}=\{url(\"/path\")}`)"
+    if let some h := h? then
+      if flagKey?.isSome then return #[← runPQMacro `($(mkCIdent h) true)]
+    if let some htmlKey := flagKey? then return #[← runPQMacro `(Qed.Attr.flag $(Syntax.mkStrLit htmlKey) true)]
+    checkSafeAttrName nameRef name
+    if isUrl then Macro.throwErrorAt nameRef s!"URL attribute `{name}` requires a value (a `Router` route, safe literal `\"/path\"`, or `Url`)"
     return #[← runPQMacro `(Qed.attr $(Syntax.mkStrLit name) "")]
-  if isUrl && (valNode.getArg 1).getKind == ``attrValStr then
-    let raw := (⟨(valNode.getArg 1).getArg 0⟩ : TSyntax `str).getString
-    Macro.throwErrorAt ((valNode.getArg 1).getArg 0) s!"URL attribute `{name}` cannot take raw string literal `\"{raw}\"` (raw strings are disallowed to prevent XSS and broken links).\nPass a typed `Router` route or a compile-time checked literal: `{name}=\{url(\"{raw}\")}`."
-  let vT ← expandAttrVal valNode (`("")); let h? := attrHelper? name
-  if h?.isNone then checkSafeAttrName (stx.getArg 0) name
-  return #[← runPQMacro do
-    let vChecked ← if isUrl then withRef (valNode.getArg 1) `(qedCheckUrlVal% $(Syntax.mkStrLit name) ($vT)) else pure vT
-    match h? with
-    | some h => `($(mkCIdent h) $vChecked)
-    | none => if isUrl then `(Qed.attr $(Syntax.mkStrLit name) (Qed.ToHref.toHref $vChecked)) else `(Qed.attr $(Syntax.mkStrLit name) $vT)]
+  let inner := valNode.getArg 1
+  if name == "style" then
+    if inner.getKind == ``attrValStr then return #[← runPQMacro `(Qed.style $(⟨inner.getArg 0⟩))]
+    if inner.getKind == ``attrValExpr then return ← expandStyleExprs (inner.getArg 1)
+    let vT ← expandAttrVal valNode (`(""))
+    return #[← runPQMacro `(qedStyleAttr% ($vT))]
+  if isUrl && inner.getKind == ``attrValStr then
+    let strStx : TSyntax `str := ⟨inner.getArg 0⟩; let raw := strStx.getString
+    unless Qed.isSafeUrl raw do
+      Macro.throwErrorAt strStx s!"unsafe URL literal `\"{raw}\"` in `{name}`: URLs must be root-relative (`/path`, not `//`), `#fragment`, `?query`, or explicit `https://`, `http://`, `mailto:`, `tel:` with no whitespace or control characters"
+    return #[← runPQMacro do
+      let urlT ← `(Qed.Url.mk $strStx (by decide))
+      match h? with
+      | some h => `($(mkCIdent h) $urlT)
+      | none => `(Qed.attr $(Syntax.mkStrLit name) (Qed.ToHref.toHref $urlT))]
+  if h?.isNone && flagKey?.isNone then checkSafeAttrName nameRef name
+  let mkAttrLeaf (isStaticLit : Bool) (rawStx : Syntax) (vT : Term) : MacroM Term := runPQMacro do
+    let vChecked ← if isUrl then withRef rawStx `(qedCheckUrlVal% $(Syntax.mkStrLit name) ($vT)) else pure vT
+    if isStaticLit && name == "hidden" then `(Qed.attr "hidden" $vT)
+    else if !isStaticLit && dynOptAttrNames.contains name then `(Qed.attr $(Syntax.mkStrLit name) $vChecked)
+    else match h? with
+      | some h => `($(mkCIdent h) $vChecked)
+      | none =>
+          if let some htmlKey := flagKey? then `(Qed.Attr.flag $(Syntax.mkStrLit htmlKey) $vT)
+          else if isUrl then `(Qed.attr $(Syntax.mkStrLit name) (Qed.ToHref.toHref $vChecked))
+          else `(Qed.attr $(Syntax.mkStrLit name) $vT)
+  if inner.getKind == ``attrValStr then
+    return #[← mkAttrLeaf true inner ⟨inner.getArg 0⟩]
+  if inner.getKind == ``attrValExpr && hasOmittedElseAttr (inner.getArg 1) then
+    return #[← expandCondAttr (mkAttrLeaf false) (inner.getArg 1)]
+  let vT ← expandAttrVal valNode (`(""))
+  return #[← mkAttrLeaf false inner vT]
 
 @[noinline] partial def attrsToTerms (rawAttrs : Array Syntax) (tag : String := "") : MacroM (Array Term) := do
   let (isCheck, textEvt) := (isCheckboxAttrs rawAttrs, if tag == "select" then ``Qed.onChange else ``Qed.onInput)
@@ -220,6 +345,8 @@ private partial def expandKidExpr (pPath : String) (parentCtx? : Option (String 
 @[noinline] partial def collectKidParts (pPath : String) (parentCtx? : Option (String × HtmlCtx)) (opener : Syntax) (kids : Array Syntax) : MacroM (Array KidPart) := do
   let mut parts : Array KidPart := #[]; let mut prev := opener
   for k in kids do
+    if isJsxCommentKid k then
+      prev := k; continue
     if isJsxTextKid k then
       let s := normalizeText (trailingWs prev) (tokenVal (k.getArg 0))
       if !s.isEmpty then
@@ -242,8 +369,9 @@ private partial def expandKidExpr (pPath : String) (parentCtx? : Option (String 
   return parts
 
 @[noinline] partial def childrenToTerm (pPath : String) (parentCtx? : Option (String × HtmlCtx)) (opener : Syntax) (kids : Array Syntax) : MacroM Term := do
-  if kids.size == 1 && !isJsxTextKid kids[0]! && !isJsxElementKid kids[0]! then
-    match ← expandKidExpr pPath parentCtx? kids[0]![0][1] with | .many t => return t | .single t => return ← runPQMacro `([$t])
+  let activeKids := kids.filter (!isJsxCommentKid ·)
+  if activeKids.size == 1 && !isJsxTextKid activeKids[0]! && !isJsxElementKid activeKids[0]! then
+    match ← expandKidExpr pPath parentCtx? activeKids[0]![0][1] with | .many t => return t | .single t => return ← runPQMacro `([$t])
   runPQMacro (mkKidListsPure (← collectKidParts pPath parentCtx? opener kids))
 
 @[noinline] partial def expandAwaitTag (pPath : String) (parentCtx? : Option (String × HtmlCtx)) (stx opener : Syntax) (attrStxs kids : Array Syntax) : MacroM Term := withRef stx do
@@ -269,13 +397,27 @@ private partial def expandKidExpr (pPath : String) (parentCtx? : Option (String 
       if asId?.isNone then Macro.throwErrorAt stx "<Await> with multiple children requires `as={val}` (or pass a single lambda `{val => ...}`)"
       runPQMacro do mkAwaitCallPure `viewList ofT (← mkKidListsPure parts) asId? errId? attrs
 
+@[noinline] partial def expandStylePropVal (valNode : Syntax) : MacroM Term := do
+  let inner := valNode.getArg 1
+  if inner.getKind == ``attrValExpr then
+    let u := unwrapParens1 (inner.getArg 1)
+    if u.getKind == ``Qed.Lang.qedArrLit then
+      let items ← expandStyleExprs u
+      return ← runPQMacro `([$items,*])
+    if hasOmittedElseAttr u then
+      return ← expandCondAttr expandStyleLeaf u
+  expandAttrVal valNode (`(""))
+
 @[noinline] partial def componentToTerm (pPath : String) (parentCtx? : Option (String × HtmlCtx)) (stx opener : Syntax) (tag : String) (attrStxs kids : Array Syntax) : MacroM Term := withRef stx do
   if tag == "Await" then return ← expandAwaitTag pPath parentCtx? stx opener attrStxs kids
   let propVals ← mapArrM attrStxs fun a => do
     if a.getKind == ``attrSplice then
-      Macro.throwErrorAt a s!"<{tag}>: component tags do not accept spliced attributes (`\{...}`); pass named props (`prop=\{...}`) instead, or apply styles/attributes on an HTML element inside `{tag}`"
-    let v : Term ← if (a.getArg 1).getNumArgs == 0 then runPQMacro `(Bool.true) else expandAttrVal (a.getArg 1) (`(""))
-    pure (Syntax.mkStrLit (tokenVal (a.getArg 0)) (info := (a.getArg 0).getHeadInfo), v)
+      Macro.throwErrorAt a s!"<{tag}>: component tags do not accept spliced attributes (`\{...}`); pass `style=\{...}` or named props (`prop=\{...}`) instead"
+    let nm := tokenVal (a.getArg 0)
+    let v : Term ← if (a.getArg 1).getNumArgs == 0 then runPQMacro `(Bool.true)
+      else if nm == "style" then expandStylePropVal (a.getArg 1)
+      else expandAttrVal (a.getArg 1) (`(""))
+    pure (Syntax.mkStrLit nm (info := (a.getArg 0).getHeadInfo), v)
   let kidsT ← if kids.isEmpty then runPQMacro `([]) else childrenToTerm "" none opener kids
   runPQMacro do
     let compProps ← Lang.mapPQ propVals fun (nameLit, v) => `(qedCompProp| $nameLit:str = $v)
@@ -283,17 +425,17 @@ private partial def expandKidExpr (pPath : String) (parentCtx? : Option (String 
 
 @[noinline] partial def elementToTerm (pPath : String) (parentCtx? : Option (String × HtmlCtx)) (stx : Syntax) : MacroM Term := withRef stx do
   if stx.getKind == ``jsxFragment then childrenToTerm pPath parentCtx? (stx.getArg 1) (stx.getArg 2).getArgs
-  else if stx.getKind == ``selfClosing || stx.getKind == ``withChildren then
-    let hasKids := stx.getKind == ``withChildren; let tag := tokenVal (stx.getArg 1)
+  else if stx.getKind == ``jsxTag then
+    let tail := stx.getArg 3; let hasKids := tail.getKind == `Qed.Jsx.tagChildren; let tag := tokenVal (stx.getArg 1)
     if hasKids then
-      let closeTag := tokenVal (stx.getArg 6)
-      if tag != closeTag then Macro.throwErrorAt (stx.getArg 6) s!"mismatched closing tag: expected </{tag}>, found </{closeTag}>"
+      let closeTag := tokenVal (tail.getArg 3)
+      if tag != closeTag then Macro.throwErrorAt (tail.getArg 3) s!"mismatched closing tag: expected </{tag}>, found </{closeTag}>"
     if !tag.isEmpty && tag.front.isUpper then
-      return ← componentToTerm pPath parentCtx? stx (if hasKids then stx.getArg 3 else stx.getArg 1) tag (stx.getArg 2).getArgs (if hasKids then (stx.getArg 4).getArgs else #[])
+      return ← componentToTerm pPath parentCtx? stx (if hasKids then tail.getArg 0 else stx.getArg 1) tag (stx.getArg 2).getArgs (if hasKids then (tail.getArg 1).getArgs else #[])
     if hasKids && isVoidTag tag then Macro.throwErrorAt stx s!"<{tag}> is an HTML5 void element and cannot have children; write it self-closing (<{tag} …/>)"
     let childCtx ← validateHtmlTag (stx.getArg 1) tag parentCtx?
     let attrs ← attrsToTerms (stx.getArg 2).getArgs tag
-    let kids ← if hasKids then childrenToTerm (if pPath.isEmpty then tag else pPath ++ "/" ++ tag) (some (tag, childCtx)) (stx.getArg 3) (stx.getArg 4).getArgs else runPQMacro `([])
+    let kids ← if hasKids then childrenToTerm (if pPath.isEmpty then tag else pPath ++ "/" ++ tag) (some (tag, childCtx)) (tail.getArg 0) (tail.getArg 1).getArgs else runPQMacro `([])
     runPQMacro `(Qed.el $(Syntax.mkStrLit tag) [$attrs,*] $kids)
   else Macro.throwUnsupported
 end
@@ -311,21 +453,46 @@ def expandQedUrlLit : Macro := fun stx => do
     Macro.throwErrorAt s s!"unsafe URL literal `{s.getString}`: URLs must be root-relative (`/path`, not `//`), `#fragment`, `?query`, or explicit `https://`, `http://`, `mailto:`, `tel:` with no whitespace or control characters"
   runPQMacro `(Qed.Url.mk $s (by decide))
 
+@[noinline] private def elabStyleAttrCommon (isList : Bool) (valStx : Syntax) (expectedType? : Option Expr) : Elab.Term.TermElabM Expr := do
+  let e ← Elab.Term.elabTerm valStx none
+  let eTy ← Meta.whnf (← instantiateMVars (← Meta.inferType e))
+  if !isList && eTy.isAppOfArity ``Qed.Attr 1 then return ← Elab.Term.ensureHasType expectedType? e
+  if isList && eTy.isAppOfArity ``List 1 then
+    if (← Meta.whnf eTy.appArg!).isAppOfArity ``Qed.Attr 1 then return ← Elab.Term.ensureHasType expectedType? e
+  let msgTy ← match expectedType? with
+    | some ty =>
+        let ty ← Meta.whnf (← instantiateMVars ty)
+        if !isList && ty.isAppOfArity ``Qed.Attr 1 then pure ty.appArg!
+        else if isList && ty.isAppOfArity ``List 1 then
+          let inner ← Meta.whnf ty.appArg!
+          if inner.isAppOfArity ``Qed.Attr 1 then pure inner.appArg! else Meta.mkFreshTypeMVar
+        else Meta.mkFreshTypeMVar
+    | none => Meta.mkFreshTypeMVar
+  if isList && eTy.isAppOfArity ``Qed.Attr 1 then
+    let attrTy := Lean.mkApp (Lean.mkConst ``Qed.Attr) msgTy
+    let e' ← Elab.Term.ensureHasType (some attrTy) e
+    return Lean.mkApp3 (Lean.mkConst ``List.cons [Level.zero]) attrTy e' (Lean.mkApp (Lean.mkConst ``List.nil [Level.zero]) attrTy)
+  let clsNm := if isList then ``Qed.ToStyleAttrs else ``Qed.ToStyleAttr
+  let fnNm  := if isList then ``Qed.toStyleAttrs else ``Qed.toStyleAttr
+  let inst ← Meta.synthInstance (Lean.mkApp2 (Lean.mkConst clsNm) eTy msgTy)
+  Elab.Term.ensureHasType expectedType? (Lean.mkApp4 (Lean.mkConst fnNm) eTy msgTy inst e)
+
+@[noinline] def elabQedStyleAttr : Elab.Term.TermElab := fun stx expectedType? =>
+  elabStyleAttrCommon false (stx.getArg 1) expectedType?
+
+@[noinline] def elabQedStyleAttrs : Elab.Term.TermElab := fun stx expectedType? =>
+  elabStyleAttrCommon true (stx.getArg 1) expectedType?
+
 initialize do
-  for cat in #[`jsxElement, `jsxAttr, `jsxAttrVal] do
-    Qed.Diag.addBuiltinCat cat
+  Qed.Diag.addBuiltinCat `jsxElement
   Qed.Diag.addBuiltinLead `qedExpr ``qedExprJsx qedExprJsx
-  Qed.Diag.addBuiltinLead `jsxAttrVal ``attrValStr attrValStr
-  Qed.Diag.addBuiltinLead `jsxAttrVal ``attrValAssign attrValAssign
-  Qed.Diag.addBuiltinLead `jsxAttrVal ``attrValExpr attrValExpr
-  Qed.Diag.addBuiltinLead `jsxAttr ``attrNamed attrNamed
-  Qed.Diag.addBuiltinLead `jsxAttr ``attrSplice attrSplice
   Qed.Diag.addBuiltinLead `jsxElement ``jsxFragment jsxFragment
-  Qed.Diag.addBuiltinLead `jsxElement ``selfClosing selfClosing
-  Qed.Diag.addBuiltinLead `jsxElement ``withChildren withChildren
+  Qed.Diag.addBuiltinLead `jsxElement ``jsxTag jsxTag
   Qed.Diag.addBuiltinLead `term ``jsxTerm jsxTerm
   Qed.Diag.addBuiltinLead `term ``qedUrlLit qedUrlLit
   Lean.Elab.Term.termElabAttribute.addBuiltin ``qedCheckUrlValTerm ``elabQedCheckUrlVal elabQedCheckUrlVal
+  Lean.Elab.Term.termElabAttribute.addBuiltin ``qedStyleAttrTerm ``elabQedStyleAttr elabQedStyleAttr
+  Lean.Elab.Term.termElabAttribute.addBuiltin ``qedStyleAttrsTerm ``elabQedStyleAttrs elabQedStyleAttrs
   Lean.Elab.macroAttribute.addBuiltin ``jsxTerm ``expandJsxTerm expandJsxTerm
   Lean.Elab.macroAttribute.addBuiltin ``qedUrlLit ``expandQedUrlLit expandQedUrlLit
 

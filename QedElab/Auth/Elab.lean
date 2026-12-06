@@ -11,15 +11,19 @@ namespace Qed.Auth
 
 section AuthParsers
 open Lean Parser Qed.Lang
-private def kwNode (k kw : Name) (p : Parser) : Parser := node k (withPosition (atomic (identEq kw) >> p))
-private def authClaimLineP : Parser := node `Qed.Auth.authClaimLine (withPosition (ident >> ":" >> categoryParser `qedType 91 >> optional (checkLineEq >> "=" >> categoryParser `qedExpr 0)))
+private def authClaimLineP : Parser := posNode `Qed.Auth.authClaimLine (ident >> ":" >> categoryParser `qedType 91 >> optional (checkLineEq >> "=" >> pExpr))
+private def authOriginEntryP : Parser := posNode `Qed.Auth.authOriginEntry (atomic deployEnvName >> strLit)
+private def authOriginClauseP : Parser := kwNode `Qed.Auth.authOriginClause `origin (
+  node `Qed.Auth.authOriginStr strLit <|>
+  node `Qed.Auth.authOriginMap (indentedBlock "expected indented `origin:` entries (`prod`, `staging`, `preview`, `dev`)" authOriginEntryP))
 private def authClauseP : Parser :=
-  node `Qed.Auth.authEnvClause (withPosition (atomic (identEq `issuer <|> identEq `audience <|> identEq `clientId <|> identEq `clientSecret) >> qedEnvRef)) <|>
+  posNode `Qed.Auth.authEnvClause (atomic (identEq `issuer <|> identEq `audience <|> identEq `clientId <|> identEq `clientSecret) >> qedEnvRef) <|>
   kwNode `Qed.Auth.authManagedClause `managed ("[" >> commaSep1 ident >> "]") <|> kwNode `Qed.Auth.authProvidersClause `providers ("[" >> commaSep ident >> "]") <|>
   kwNode `Qed.Auth.authSessionClause `session (identEq `ttl >> qedDurationLit) <|>
-  kwNode `Qed.Auth.authClaimsClause `claims (":" >> checkColGt "expected indented `claims:` fields" >> many1Indent authClaimLineP) <|>
-  node `Qed.Auth.authInvClause (withPosition (atomic (identEq `invariant >> ident >> ":") >> sepBy1 (categoryParser `qedExpr 0) ","))
-def authCmd : Parser := opaqueP (node `Qed.Auth.authCmd (optional Command.docComment >> withPosition (atomic (identEq `auth >> ident >> ":") >> checkColGt "expected indented `auth` clauses" >> many1Indent authClauseP)))
+  authOriginClauseP <|>
+  kwNode `Qed.Auth.authClaimsClause `claims (indentedBlock "expected indented `claims:` fields" authClaimLineP) <|>
+  posNode `Qed.Auth.authInvClause namedInvBody
+def authCmd : Parser := topBlockCmd `Qed.Auth.authCmd (identEq `auth >> ident) "expected indented `auth` clauses" authClauseP
 end AuthParsers
 
 open Lean Elab Command Qed.Lang Qed.Server
@@ -49,7 +53,8 @@ private def claimTypeSpecs : Array (String × AuthClaimKind × String × String)
   let claimTms ← mapPQ s.claims.toArray fun cl => mkAppC ``Qed.Auth.AuthClaimSpec.mk #[quote cl.name, quote cl.typeName, quote cl.defaultValue]
   mkAppC ``Qed.Auth.OidcAuthSpec.mk #[quote s.name, quote s.isManaged, quote s.issuerEnv, quote s.issuerDefault?, quote s.audienceEnv, quote s.audienceDefault?,
     quote s.clientIdEnv?, quote s.clientIdDefault?, quote s.clientSecretEnv?, ← mkListLitPure (s.providers.toArray.map quote),
-    quote s.sessionTtlSec, quote s.loginPath, quote s.callbackPath, quote s.logoutPath, quote s.mePath, ← mkListLitPure claimTms]
+    quote s.sessionTtlSec, quote s.loginPath, quote s.callbackPath, quote s.logoutPath, quote s.mePath, ← mkListLitPure claimTms,
+    quote s.originDev?, quote s.originPreview?, quote s.originStaging?, quote s.originProd?]
 
 @[noinline] private def claimExtractTermPure (c : ParsedClaimDecl) (lookupFn : Term) : PureQuotM Term := do
   let lk ← mkAppTermsPure lookupFn #[Syntax.mkStrLit c.name]
@@ -90,7 +95,17 @@ private def claimTypeSpecs : Array (String × AuthClaimKind × String × String)
 
 private structure AuthParseAcc where
   (isManaged hasExplicitOidc : Bool := false) (sessionTtlSec : Nat := 86400) (envRefs : Array (Name × String × Option String) := #[])
+  (origins : Qed.Cloud.EnvMap (Option String) := Qed.Cloud.EnvMap.ofDefault none)
   (seen : Array Name := #[]) (providers secrets : Array String := #[]) (claims : Array ParsedClaimDecl := #[]) (invs : Array (Ident × Array Syntax) := #[])
+
+@[noinline] private def checkAuthOrigin (authShort envLabel : String) (env : Qed.Cloud.DeployEnv) (stx : Syntax) : CommandElabM String := do
+  let raw := (⟨stx⟩ : TSyntax `str).getString
+  unless Qed.Cloud.isValidCorsOrigin env raw do
+    let hint := if env != .dev && Qed.Cloud.isValidCorsOrigin .dev raw then " (loopback/local origins are only allowed under `dev` inside `origin:`)"
+      else if env == .dev then " (expected strict loopback or `https://<host>[:port]` with no path or trailing slash)"
+      else " (expected non-local `https://<host>[:port]` with no path or trailing slash)"
+    errAt stx s!"invalid `{envLabel}` origin `{raw}` in `auth {authShort}`{hint}"
+  return raw
 
 @[noinline] private def parseOneAuthClause (authShort : String) (acc : AuthParseAcc) (c : Syntax) : CommandElabM AuthParseAcc := do
   let k := c.getKind; let seenKey := if k == `Qed.Auth.authEnvClause then (c.getArg 0).getId.eraseMacroScopes else k
@@ -113,6 +128,18 @@ private structure AuthParseAcc where
         | .ok r => pure r | .error e => errAt durStx e
       if ttl == 0 then errAt durStx s!"`auth {authShort}` session `ttl` must be positive"
       return { acc with sessionTtlSec := ttl }
+  | `Qed.Auth.authOriginClause =>
+      let body := c.getArg 1
+      if body.getKind == `Qed.Auth.authOriginStr then
+        let raw ← checkAuthOrigin authShort "origin" .prod (body.getArg 0)
+        return { acc with origins := { dev := none, preview := some raw, staging := some raw, prod := some raw } }
+      else
+        let (mp, _) ← foldlCmd (body.getArg 1).getArgs (Qed.Cloud.EnvMap.ofDefault none, (#[] : Array Qed.Cloud.DeployEnv)) fun (m, seenE) ent => do
+          let envId := ent.getArg 0; let envStr := envId.getId.eraseMacroScopes.toString
+          let some e := Qed.Cloud.DeployEnv.parse? envStr | errAt envId s!"unknown environment `{envStr}` in `origin:`"
+          if seenE.contains e then errAt envId s!"duplicate `{envStr}` entry in `origin:` of `auth {authShort}`"
+          return (m.set e (some (← checkAuthOrigin authShort envStr e (ent.getArg 1))), seenE.push e)
+        return { acc with origins := mp }
   | `Qed.Auth.authClaimsClause =>
       return { acc with claims := ← foldlCmd (c.getArg 2).getArgs acc.claims fun cs cl => do
         let decl ← parseClaimDecl cl
@@ -136,13 +163,15 @@ private structure AuthParseAcc where
     audienceEnv := aud?.map (·.1) |>.getD "QED_AUTH_AUDIENCE", audienceDefault? := if acc.isManaged then none else aud?.elim (some authShort) (·.2),
     clientIdEnv? := some (cid?.map (·.1) |>.getD "QED_AUTH_CLIENT_ID"), clientIdDefault? := if acc.isManaged then none else cid?.elim (some authShort) (·.2),
     clientSecretEnv? := if acc.isManaged then some "QED_AUTH_CLIENT_SECRET" else csec?.map (·.1),
-    providers := acc.providers.toList, sessionTtlSec := acc.sessionTtlSec, claims := acc.claims.toList.map fun cl => { name := cl.name, typeName := cl.typeName, defaultValue := cl.defaultStr } }
+    providers := acc.providers.toList, sessionTtlSec := acc.sessionTtlSec,
+    claims := acc.claims.toList.map fun cl => { name := cl.name, typeName := cl.typeName, defaultValue := cl.defaultStr },
+    originDev? := acc.origins.dev, originPreview? := acc.origins.preview, originStaging? := acc.origins.staging, originProd? := acc.origins.prod }
   elabPureCmds (mkAuthCmdsPure doc? authIdent authName acc.claims acc.secrets spec)
   if !acc.invs.isEmpty then
     let (cfgId, secId) : Term × Term := (mkCIdent (fullAuthName ++ `config), mkCIdent (fullAuthName ++ `secrets))
     let (provT, ttlT, mgdT, clmT) ← runPQ do return (← `(($cfgId).providers), ← `(($cfgId).sessionTtl), ← `(($cfgId).isManaged), ← `(($cfgId).claims))
     foldlCmd acc.invs () fun () (invId, exprs) => Qed.Verify.Core.elabStaticMetaInv authShort (fullAuthName ++ invId.getId.eraseMacroScopes)
-      #[("secrets", secId), ("config", cfgId), ("providers", provT), ("session_ttl", ttlT), ("is_managed", mgdT), ("claims", clmT)] #[fullAuthName ++ `secrets, fullAuthName ++ `config] invId exprs
+      #[("secrets", secId), ("config", cfgId), ("providers", provT), ("sessionTtl", ttlT), ("isManaged", mgdT), ("claims", clmT)] #[fullAuthName ++ `secrets, fullAuthName ++ `config] invId exprs
   modifyEnv fun env => authRegistry.addEntry env { authName := fullAuthName, shortName := authShort, configConst := fullAuthName ++ `config, secrets := acc.secrets, spec }
 
 initialize do

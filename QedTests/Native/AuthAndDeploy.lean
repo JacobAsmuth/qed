@@ -136,10 +136,12 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
     if existsM then
       c.expectOk "qed_deploy.json valid JSON" (Qed.Json.parse (← IO.FS.readFile manifestPath)) fun j => do
         forList [("mode is fullstack", "mode", "fullstack"), ("csp matches defaultCsp", "csp", Qed.Server.defaultCsp),
-            ("auth.name", "auth.name", "CloudAuth"), ("auth.callbackPath", "auth.callbackPath", "/_qed/auth/callback")] fun (lbl, p, want) => c.checkJsonStr s!"manifest {lbl}" j p want
+            ("auth.name", "auth.name", "CloudAuth"), ("auth.callbackPath", "auth.callbackPath", "/_qed/auth/callback"),
+            ("auth.origins.preview", "auth.origins.preview", "https://preview.auth.test")] fun (lbl, p, want) => c.checkJsonStr s!"manifest {lbl}" j p want
         forList [("auth.claims has 4 typed claims", "auth.claims", fun xs : List Qed.Json => xs.length == 4),
             ("auth.providers has 3 providers", "auth.providers", (·.length == 3)), ("egress contains BillingApi origin", "egress", (·.any (·.str? == some "https://billing.example.com"))),
-            ("databases contains AuthNotesDb", "databases", (·.any (·.pathStr? "name" == some "AuthNotesDb"))), ("secrets contains AUTH_NOTES_DB_URL", "secrets", (·.any (·.str? == some "AUTH_NOTES_DB_URL")))] fun (lbl, p, pred) =>
+            ("databases contains AuthNotesDb", "databases", (·.any (·.pathStr? "name" == some "AuthNotesDb"))), ("secrets contains AUTH_NOTES_DB_URL", "secrets", (·.any (·.str? == some "AUTH_NOTES_DB_URL"))),
+            ("server.origins.preview contains app.allowed.test", "server.origins.preview", (·.any (·.str? == some "https://app.allowed.test")))] fun (lbl, p, pred) =>
           c.checkJsonArr s!"manifest {lbl}" j p pred
     runTasks [
       checkLeakGate c "QedTests.AuthChecks" #["AuthChecks.CloudAuth.config", "AuthChecks.CloudAuth.secrets"],
@@ -269,6 +271,8 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
               let badDiscHttp : HttpExecFn := fun _ _ _ _ _ => pure (.ok (200, "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"http://idp.example.com/jwks\"}".toUTF8, #[]))
               c.check "[prod-oidc-unit] fetchDiscovery rejects http:// endpoint in prod" (!(← fetchDiscovery badDiscHttp rtBad2 true).isOk)
               let rtProd ← mkProdRt "https://idp.example.com"
+              let rtWithOrigin ← initOidcRuntime { AuthChecks.CloudAuth.config with issuerDefault? := some "https://idp.example.com" } [prodSecret] false (some "https://preview.auth.test")
+              c.checkEq "[prod-oidc-unit] initOidcRuntime uses compiled publicOrigin? (not QED_PUBLIC_ORIGIN)" (rtWithOrigin.bind (·.cfg.publicOrigin?)) (some "https://preview.auth.test")
               let discJson := "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/jwks\"}"
               let jwksJson := s!"\{\"keys\":[\{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":\"pk1\",\"x\":\"{kp.xB64}\",\"y\":\"{kp.yB64}\"}]}"
               let nonceRef ← IO.mkRef ""
@@ -311,15 +315,17 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
                         ("[prod-oidc-unit] callback clears __Host-qed_auth_tx with Secure",
                           cbTxt.contains "Set-Cookie: __Host-qed_auth_tx=; Path=/; Max-Age=0; Secure")]),
       (do
-        -- Live expiring HMAC & QED_ALLOWED_ORIGINS server checks (parallel with OIDC flow)
-        let (strictSec, nowS) := ("strict-exp-and-origin-secret", (← Prim.nowMs).toNat / 1000)
+        -- Live expiring HMAC & compiled-in preview `origins:` server checks (parallel with OIDC flow)
+        let (strictSec, nowS) := ("strict-exp-and-origin-secret-32b", (← Prim.nowMs).toNat / 1000)
         let (legacyTok, validV1, expiredV1) := (← signLegacySessionToken strictSec "usr_legacy", ← signExpiringSessionToken strictSec "usr_v1" (nowS + 3600), ← signExpiringSessionToken strictSec "usr_exp" 1)
         let mintInst := withMockEnvInst (inferInstance : MonadServer IO) fun v => pure (if v == "QED_AUTH_SECRET" then some strictSec else none)
         let validV3 := match ← @Qed.Server.mintBearerToken IO _ mintInst "usr_v3" 3600 "QED_AUTH_SECRET" with | .ok t => t | .error _ => ""
         withTestPgDb c "strict AuthApp test PostgreSQL database provisioned" "auth_strict" fun strictDbUrl =>
           withNativeServer c "strict AuthApp native server healthy" outDir
-              #[("QED_AUTH_SECRET", some strictSec),
-                ("QED_ALLOWED_ORIGINS", some "https://app.allowed.test, https://admin.allowed.test"), ("AUTH_NOTES_DB_URL", some strictDbUrl)] (dev := true) (workers := 1) fun sProc => do
+              #[("QED_DEPLOY_ENV", some "preview"), ("QED_AUTH_ISSUER", some "https://idp.example.com"),
+                ("QED_AUTH_SECRET", some strictSec), ("QED_ALLOWED_ORIGINS", some "https://evil.test"),
+                ("QED_PUBLIC_ORIGIN", some "https://evil.test"),
+                ("AUTH_NOTES_DB_URL", some strictDbUrl)] (dev := false) (workers := 1) fun sProc => do
             let callWho (tok : String) (hdrs : Array (String × String) := #[]) := httpRpc sProc.port "AuthApi" "whoamiUser" (Qed.Proto.encode ()) (some tok) hdrs
             c.checkStatusAll [
               ("[strict-exp] legacy non-expiring HMAC token rejected 401", callWho legacyTok, 401),
@@ -331,7 +337,34 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
               ("[rpc-origins] duplicate allowlisted Origin rejected 400", callWho validV1 #[("Origin", "https://app.allowed.test"), ("Origin", "https://app.allowed.test")], 400),
               ("[rpc-origins] duplicate Sec-Fetch-Site rejected 400", callWho validV1 #[("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "same-origin")], 400)]
             c.checkRpcProto "[strict-exp] expiring v1 token accepted" (← callWho validV1) "usr_v1:member"
-            c.checkRpcProto "[strict-exp] expiring v3 token accepted" (← callWho validV3) "usr_v3:member")]
+            c.checkRpcProto "[strict-exp] expiring v3 token accepted" (← callWho validV3) "usr_v3:member"
+            c.checkHttp "[cors-auth] GET /_qed/auth/me emits CORS + merged Vary headers"
+              (← httpReq sProc.port "GET" "/_qed/auth/me" #[("Origin", "https://app.allowed.test"), ("Authorization", s!"Bearer {validV3}")])
+              (headers := [("access-control-allow-origin", some "https://app.allowed.test"), ("access-control-allow-credentials", some "true")])
+              (contains := ["\"authenticated\":true", "\"id\":\"usr_v3\""])
+              (extra := fun r => c.check "[cors-auth] Vary merges Cookie, Authorization, and Origin" (((r.header? "vary").getD "").contains "Origin" && ((r.header? "vary").getD "").contains "Authorization"))
+            let authTs := s!"{outDir}/auth_api_client.ts"
+            let (acCode, acOut, acErr) ← runCmd (← qedBinPath) #["client", authTs, "--mod", "QedTests.AuthChecks", "--server", "AuthApi"]
+            let authTsExists ← (System.FilePath.mk authTs).pathExists
+            c.check "[ts-auth] qed client emits AuthApi TS client" (acCode == 0 && authTsExists) (acOut ++ acErr)
+            if acCode == 0 then
+              let driver := s!"{outDir}/ts_auth_driver.mjs"
+              IO.FS.writeFile driver <|
+                "import assert from 'node:assert/strict';\n" ++
+                s!"import \{ createAuthApiClient } from '{authTs}';\n" ++
+                "const [baseUrl, tok] = process.argv.slice(2);\n" ++
+                "const hdrs = { Origin: 'https://app.allowed.test' };\n" ++
+                "const authed = createAuthApiClient({ baseUrl, token: tok, headers: hdrs });\n" ++
+                "const anon = createAuthApiClient({ baseUrl, headers: hdrs });\n" ++
+                "assert.equal(await anon.auth.me(), null);\n" ++
+                "const me = await authed.auth.me();\n" ++
+                "assert.ok(me !== null && me.id === 'usr_v3');\n" ++
+                "assert.equal(authed.auth.loginUrl('/dash'), `${baseUrl}/_qed/auth/login?returnTo=%2Fdash`);\n" ++
+                "assert.equal(await authed.whoamiUser(), 'usr_v3:member');\n" ++
+                "await authed.auth.logout();\n" ++
+                "console.log('TS_AUTH_OK');\n"
+              let (nc, no, ne) ← runCmd "node" #["--experimental-strip-types", driver, s!"http://127.0.0.1:{sProc.port}", validV3]
+              c.check "[ts-auth] Node 22 executes generated AuthApi TS client (auth.me + logout + RPC)" (nc == 0 && no.contains "TS_AUTH_OK") (no ++ ne))]
 
 private def testRoadmapRuntimeFeatures (c : TestChecker) : IO Unit := do
   let inst := Native.withStateBox (← Prim.mkStateBox ServerChecks.GuardedApi.initState)

@@ -53,15 +53,18 @@ private def elabCmdsNoInfo (cs : Array CmdStx) : CommandElabM Unit :=
     elabCmds (← mkPureCompFnCmds { spec with fns := rwPureFns } pureFieldTys)
   Lang.elabPureCmd do
     let propReadNames := spec.propNames ++ spec.slots.map (·.id.getId) ++ spec.binds.map (·.id.getId) ++ spec.events.map (·.id.getId) ++ (if spec.hasChildren then #[`children] else #[])
-    let viewBody ← Lang.foldrPQ propReadNames body' fun g acc => if mentionsIdent acc.raw g then let gId := mkIdent g; `(let $gId:ident := (p.$gId:ident); $acc) else pure acc
+    let bodyWithLets ← bindMentionedLetsPure spec.lets body'
+    let viewBody ← Lang.foldrPQ propReadNames bodyWithLets fun g acc => if mentionsIdent acc.raw g then let gId := mkIdent g; `(let $gId:ident := (p.$gId:ident); $acc) else pure acc
     `(command| $[$(spec.doc?):docComment]? @[inline] def $(spec.viewId) $[$viewBinders:bracketedBinder]* : Html $msgV := $viewBody)
   Lang.foldlCmd spec.invariants () fun _ invStx => do
-    if invStx.getKind == ``compForEachInvClause || invStx.getKind == ``compExampleClause then
-      throwErrorAt invStx "a pure component has no local state; `for_each` and `example` apply to stateful components"
-    if (invStx.getArg 5).getNumArgs > 0 then throwErrorAt (invStx.getArg 5) "per-action `prove:` applies to stateful components, not pure `view` components"
-    let invId := resolveInvIdent invStx spec.t.getId; let rawClauses := (invStx.getArg 2).getSepArgs
+    if invStx.getKind == ``compExampleClause || (invStx.getKind == ``compInvariantClause && (invStx.getArg 3).getKind == `Qed.compForEachTail) then
+      throwErrorAt invStx "a pure component has no local state; `forEach` and `example` apply to stateful components"
+    let tail := invStx.getArg 3
+    let (prove?, pf?) ← parseInvProve (tail.getArg 3)
+    if prove?.isSome then throwErrorAt (tail.getArg 3) "per-action `prove:` applies to stateful components, not pure `view` components"
+    let invId := resolveInvIdent invStx spec.t.getId
+    let rawClauses := #[invStx.getArg 2] ++ (tail.getArg 0).getArgs.map (·.getArg 1)
     let (vPred, predStr) ← mkViewPredAndStr invStx rawClauses (← Lang.mapCmd rawClauses (lowerCompExpr .val)) "empty view invariant"
-    let pf? : Option Term := if (invStx.getArg 6).getNumArgs == 2 then some ⟨(invStx.getArg 6).getArg 1⟩ else none
     elabIsolatedTheorem (← Lang.runPQ do
       let vCall ← if needsProps then `($(spec.viewId) p) else `(($(spec.viewId) : Html $msgV))
       let rhs ← pf?.getDM `(by let _qed_hv := fun (_ : Unit) => $vCall; suffices ∀ u, ($vPred) (_qed_hv u) = true from this (); qedDischargeStyling _qed_hv $invId $(Syntax.mkStrLit predStr))
@@ -224,12 +227,13 @@ private def mkViewEqThmPure (thmId appId viewId stateId : Ident) : PureQuotM Cmd
 
 @[noinline] private def applyOneHeadDir (hmId stId : Ident) (acc : Term) (d : Syntax) : CommandElabM Term := do
   match d.getKind with
-  | `Qed.compHeadTitle | `Qed.compHeadDescription =>
-      let v ← lowerCompExpr .val (d.getArg 1); let fId := mkIdent <| if d.getKind == `Qed.compHeadTitle then `title else `description
-      Lang.runPQ `(let $hmId:ident := { $hmId with $fId:ident := Option.some ($v : String) }; $acc)
-  | `Qed.compHeadCanonical => let v ← lowerCompExpr .val (d.getArg 1); Lang.runPQ `(let $hmId:ident := { $hmId with canonical := Option.some (($v : Qed.HrefTarget).raw) }; $acc)
+  | `Qed.compHeadSimple =>
+      let kwNm := (d.getArg 0).getId.eraseMacroScopes; let v ← lowerCompExpr .val (d.getArg 1)
+      match kwNm with
+      | `title | `description => Lang.runPQ `(let $hmId:ident := { $hmId with $(mkIdent kwNm):ident := Option.some ($v : String) }; $acc)
+      | `canonical => Lang.runPQ `(let $hmId:ident := { $hmId with canonical := Option.some (($v : Qed.HrefTarget).raw) }; $acc)
+      | _          => Lang.runPQ `(let $stId:ident : Nat := $v; $acc)
   | `Qed.compHeadMeta      => let (k, v) := (← lowerCompExpr .val (d.getArg 1), ← lowerCompExpr .val (d.getArg 3)); Lang.runPQ `(let $hmId:ident := { $hmId with metaTags := ($hmId).metaTags ++ [(($k : String), ($v : String))] }; $acc)
-  | `Qed.compHeadStatus    => let v ← lowerCompExpr .val (d.getArg 1); Lang.runPQ `(let $stId:ident : Nat := $v; $acc)
   | `Qed.compHeadRedirect  =>
       let v ← lowerCompExpr .val (d.getArg 1)
       let stT ← if (d.getArg 2).getNumArgs == 4 then lowerCompExpr .val ((d.getArg 2).getArg 3) else Lang.runPQ `((302 : Nat))
@@ -285,7 +289,8 @@ private def mkViewEqThmPure (thmId appId viewId stateId : Ident) : PureQuotM Cmd
 
 @[noinline] private def mkCompAppCmds (spec : ComponentSpec) (body' : Term) (hasStart : Bool) (stateInvEntries : Array (Term × Option Ident)) : CommandElabM (Array CmdStx × CmdStx) := do
   let expandedBody ← liftMacroM <| Qed.Jsx.expandJsxIn body'.raw
-  let templateTerm0 : Term := ⟨← liftMacroM <| Qed.Internal.liftViewWithFields (mkIdent `_qed_s) (spec.states.map (·.id)) expandedBody⟩
+  let viewLets := spec.lets.map fun ld => Qed.ViewLetBind.mk ld.binder ld.names ld.ty? ld.expr
+  let templateTerm0 : Term := ⟨← liftMacroM <| Qed.Internal.liftViewWithFields (mkIdent `_qed_s) (spec.states.map (·.id)) expandedBody viewLets⟩
   let stateInvPreds := stateInvEntries.map (·.1)
   let compInv? : Option Term ← if stateInvPreds.isEmpty then pure none else Lang.runPQ do
     if stateInvPreds.size == 1 then some <$> `(($(stateInvPreds[0]!) : $(spec.stateId) → Prop))
@@ -330,9 +335,10 @@ private def withOpenNs {α : Type} (ns : Name) (k : CommandElabM α) : CommandEl
       rawSpec.sessionField?.isNone && rawSpec.portOuts.isEmpty && rawSpec.portIns.isEmpty &&
       rawSpec.queries.isEmpty && rawSpec.subscriptions.isEmpty && rawSpec.headClause?.isNone then
     let rCtx ← mkRewriteCtx rawSpec true (allowHoist := true)
+    let lets' ← Lang.mapCmd rawSpec.lets fun ld => do pure { ld with expr := ← lowerCompExpr .val (← rewriteIn rCtx false ld.rawExpr) }
     let body' ← lowerCompExpr .val (← rewriteIn rCtx false rawSpec.body)
     let acc ← rCtx.accum.get
-    if acc.hoisted.isEmpty && acc.formDrafts.isEmpty && acc.resetForms.isEmpty then elabPureComponent rawSpec body'; return
+    if acc.hoisted.isEmpty && acc.formDrafts.isEmpty && acc.resetForms.isEmpty then elabPureComponent { rawSpec with lets := lets' } body'; return
   let rw ← collectSitesAndRewriteStateful rawSpec; let acc := rw.accum
   if let some rs0 := acc.specResolves[0]? then checkTopLevelMountable rawSpec rs0.callRef "speculative `predict`"
   if let some hc := rawSpec.headClause? then checkTopLevelMountable rawSpec hc "`head:`"
@@ -340,7 +346,7 @@ private def withOpenNs {α : Type} (ns : Name) (k : CommandElabM α) : CommandEl
   let ownChans := rawSpec.subscriptions.foldl (init := #[]) fun a sub => match sub.chInfo.kind with | .fullstack _ srvShort _ => pushUnique a (srvShort, sub.chInfo.channelName) | _ => a
   let allUsedChannels := acc.hoisted.foldl (fun a h => h.info.usedChannels.foldl pushUnique a) ownChans
   let eventNames := rawSpec.events.map (·.id.getId)
-  let specWithRwFns := { rawSpec with fns := rw.fns, subscriptions := rw.subscriptions }
+  let specWithRwFns := { rawSpec with lets := rw.lets, fns := rw.fns, subscriptions := rw.subscriptions }
   let pureMut := specWithRwFns.pureMutFnNames
   let ownHasEffects := !rw.starts.isEmpty || !rawSpec.portOuts.isEmpty || !rawSpec.portIns.isEmpty ||
     !rawSpec.queries.isEmpty || !rawSpec.subscriptions.isEmpty || !acc.specResolves.isEmpty ||
@@ -354,7 +360,8 @@ private def withOpenNs {α : Type} (ns : Name) (k : CommandElabM α) : CommandEl
   currentCompSessionRef.set spec.sessionField?
   let errsBefore ← getErrorCount
   if !spec.pureFns.isEmpty then elabCmds (← mkPureCompFnCmds spec ((spec.states ++ spec.props).map fun d => (d.id.getId, d.ty)))
-  let msgAndUpd ← mkMsgAndUpdateCmds spec acc.sites
+  let (sites, spec) ← resolveInlineSiteCaptures spec acc.sites
+  let msgAndUpd ← mkMsgAndUpdateCmds spec sites
   Lang.elabPureCmds (mkViewCmdsPure spec rw.body msgAndUpd)
   if (← getErrorCount) > errsBefore then return
   let (mountCmds, hasStart, hasLocalDef) ← mkCodecAndMountCmds spec rw.starts (Syntax.mkStrLit compNs.toString)
@@ -420,9 +427,13 @@ private def throwNoChildren (stx : Syntax) (tag : String) : TermElabM Unit :=
 private def mkPropsRecPure (pairs : Array (Ident × Term)) (ty : Term) : PureQuotM Term :=
   let (fids, vals) := (pairs.map (·.1), pairs.map (·.2)); `( ({ $[$fids:ident := $vals],* } : $ty) )
 
+private def wrapStyleAndKeyPure (style? key? : Option Term) (core : Term) : PureQuotM Term := do
+  let styled ← match style? with | some s => `(Qed.withAttrs (qedStyleAttrs% ($s)) $core) | none => pure core
+  match key? with | some k => `(Qed.withKey (toString $k) $styled) | none => pure styled
+
 @[noinline] private def elabInlineCompTag (stx : Syntax) (expectedType? : Option Expr) (info : ComponentInfo)
     (cId : Name → Term) (pPath tag : String) (props : Array (Syntax × String × Term)) (kidsT : Term)
-    (hasKids : Bool) (key? hPair? : Option Term) : TermElabM Expr := do
+    (hasKids : Bool) (style? key? hPair? : Option Term) : TermElabM Expr := do
   if let some rtag := info.rootTag? then checkParentNesting stx pPath tag rtag
   if hasKids && !info.hasChildren then throwNoChildren stx tag
   let callT ← runPureQuot do
@@ -440,12 +451,12 @@ private def mkPropsRecPure (pairs : Array (Ident × Term)) (ty : Term) : PureQuo
           let (wrapA, subSA) := (← `(Lean.Parser.Term.argument| ($hPair).1), ← `(Lean.Parser.Term.argument| ($hPair).2))
           let baseArgs ← if info.hasProps then pure #[← `(Lean.Parser.Term.argument| $(← mkPropsRecPure dataPairs (cId `Props)):term), wrapA, subSA] else pure #[wrapA, subSA]
           pure (⟨Syntax.node .none ``Lean.Parser.Term.app #[(cId `_qed_render).raw, Syntax.node .none nullKind ((baseArgs ++ slotArgs).map (·.raw))]⟩ : Term)
-    match key? with | some k => `(Qed.withKey (toString $k) $core) | none => pure core
+    wrapStyleAndKeyPure style? key? core
   elabTerm callT expectedType?
 
 @[noinline] private def elabStatefulCompTag (stx : Syntax) (expectedType? : Option Expr) (info? : Option ComponentInfo)
     (baseName : Name) (cId : Name → Term) (tag pPath : String) (posNum : Nat)
-    (props : Array (Syntax × String × Term)) (key? state? initial? onMsg? : Option Term) : TermElabM Expr := do
+    (props : Array (Syntax × String × Term)) (style? key? state? initial? onMsg? : Option Term) : TermElabM Expr := do
   let (dataPairs, evArms) ← runPureQuot (partitionBindPropsPure props (info?.map (·.events) |>.getD #[]) true info?)
   if let some st := state? then
     if initial?.isSome then throwErrorAt stx s!"<{tag}>: `initial` seeds local state and cannot be combined with parent-owned `state=\{...}`"
@@ -455,7 +466,10 @@ private def mkPropsRecPure (pairs : Array (Ident × Term)) (ty : Term) : PureQuo
       | throwErrorAt stx s!"<{tag} state=…> requires `onMsg=\{...}`: pass the parent message constructor `(k : String) (msg : {tag}.Msg)` (or declare `collection <field> : {tag}` so Qed wires `onMsg` automatically)"
     return ← elabTerm (← runPureQuot do
       let pv ← mkPropsRecPure dataPairs (cId `Props)
-      match key? with | some k => `(Qed.withKey (toString $k) ($(cId `_qed_renderTag) $pv $route $st (toString $k))) | none => `($(cId `_qed_renderTag) $pv $route $st)) expectedType?
+      let core ← match key? with
+        | some k => `($(cId `_qed_renderTag) $pv $route $st (toString $k))
+        | none => `($(cId `_qed_renderTag) $pv $route $st)
+      wrapStyleAndKeyPure style? key? core) expectedType?
   if onMsg?.isSome then throwErrorAt stx s!"<{tag}>: `onMsg` routes a parent-owned row; pass `state=\{...}` alongside `onMsg`, or remove `onMsg` and pass named event props"
   if info?.any (!·.hasLocalDef) then
     throwErrorAt stx s!"<{tag}> uses effects, `Html` props, `children`, or non-JSON props and cannot be mounted dynamically via `LocalDef`; mount `<{tag} …/>` directly inside a parent `component` view so Qed hoists its state"
@@ -468,7 +482,8 @@ private def mkPropsRecPure (pairs : Array (Ident × Term)) (ty : Term) : PureQuo
       let mTerm ← mkOutMatchTermPure baseName ((info?.map fun i => i.events.size + i.bindNames.size).getD 999) evArms outVar
       `($(cId `_qed_mountWithOpt) $keyT (fun $outVar:ident => $mTerm))
     let mountBase ← match initial? with | none => pure mount0 | some seed => `(Qed.Attr.localInit $mount0 ($seed : $(cId `State)))
-    `(Qed.el "div" [Qed.key $keyT, Qed.Attr.localProps $mountBase $pv] [])) expectedType?
+    let baseDiv ← `(Qed.el "div" [Qed.key $keyT, Qed.Attr.localProps $mountBase $pv] [])
+    match style? with | some s => `(Qed.withAttrs (qedStyleAttrs% ($s)) $baseDiv) | none => pure baseDiv) expectedType?
 
 @[noinline] def elabQedCompTerm : TermElab := fun stx expectedType? => do
   let (tag, pPath, posNum) := ((⟨stx.getArg 1⟩ : TSyntax `str).getString, (⟨stx.getArg 2⟩ : TSyntax `str).getString, (⟨stx.getArg 3⟩ : TSyntax `num).getNat)
@@ -482,14 +497,14 @@ private def mkPropsRecPure (pairs : Array (Ident × Term)) (ty : Term) : PureQuo
       | throwErrorAt stx s!"unknown schema form `<{tag}>`; check that `schema {String.ofList (tag.toList.take (tag.length - 5))}:` is defined and imported"
     if hasKids then throwErrorAt stx s!"<{tag}> takes no children; write it self-closing (<{tag} …/>)"
     checkParentNesting stx pPath tag "div"
-    let (ctxProps, specials) := splitCompProps propNodes ["key", "bind", "onSubmit", "reset"]
+    let (ctxProps, specials) := splitCompProps propNodes ["key", "bind", "onSubmit", "reset", "style"]
     if let some (resetRef, _) := specials["reset"]? then throwErrorAt resetRef s!"<{tag}>: `reset` is only supported inside a `component` view"
     let some (_, b) := specials["bind"]? | throwErrorAt stx s!"<{tag}> requires `bind=\{draft}` when used outside a `component` view"
     let some (_, submitVal) := specials["onSubmit"]? | throwErrorAt stx s!"<{tag}> requires `onSubmit=\{...}`"
     let ctxArgs ← liftMacroM <| resolveSchemaCtxArgs stx tag sInfo.ctxBinders ctxProps
     return ← elabTerm (← runPureQuot do
       let callT ← mkAppTermsPure ⟨mkIdentFrom stx sInfo.formViewName⟩ (ctxArgs ++ #[← `(($b).1), ← `(($b).2), submitVal])
-      match specials["key"]?.map (·.2) with | some k => `(Qed.withKey (toString $k) $callT) | none => pure callT) expectedType?
+      wrapStyleAndKeyPure (specials["style"]?.map (·.2)) (specials["key"]?.map (·.2)) callT) expectedType?
   if info?.isNone then
     if ← isFailedComponent cName then return ← elabTerm (← runPureQuot `(Qed.Html.empty)) expectedType?
     let env ← getEnv
@@ -497,15 +512,18 @@ private def mkPropsRecPure (pairs : Array (Ident × Term)) (ty : Term) : PureQuo
       throwErrorAt stx s!"unknown component `<{tag}>`; check the spelling or import the module defining `component {tag}:`{if !tag.contains '.' then s!" (HTML elements must be lowercase, e.g. `<{tag.toLower}>`)" else ""}"
   if let some info := info? then
     if info.kind == .pureView then
-      let (otherProps, specials) := splitCompProps propNodes ["key"]
-      return ← elabInlineCompTag stx expectedType? info cId pPath tag otherProps kidsT hasKids (specials["key"]?.map (·.2)) none
-  let (props, specials) := splitCompProps propNodes ["key", "state", "initial", "onMsg", "_hoist"]
+      let fwdStyle := !info.propNames.contains `style
+      let (otherProps, specials) := splitCompProps propNodes (if fwdStyle then ["key", "style"] else ["key"])
+      return ← elabInlineCompTag stx expectedType? info cId pPath tag otherProps kidsT hasKids (if fwdStyle then specials["style"]?.map (·.2) else none) (specials["key"]?.map (·.2)) none
+  let fwdStyle := !(info?.any (·.propNames.contains `style))
+  let (props, specials) := splitCompProps propNodes (if fwdStyle then ["key", "state", "initial", "onMsg", "_hoist", "style"] else ["key", "state", "initial", "onMsg", "_hoist"])
   let sp (k : String) := specials[k]?.map (·.2)
+  let style? := if fwdStyle then sp "style" else none
   if let some hPair := sp "_hoist" then
     let some info := info? | throwErrorAt stx s!"internal: missing ComponentInfo for hoisted <{tag}>"
-    return ← elabInlineCompTag stx expectedType? info cId pPath tag props kidsT hasKids (sp "key") (some hPair)
+    return ← elabInlineCompTag stx expectedType? info cId pPath tag props kidsT hasKids style? (sp "key") (some hPair)
   if hasKids then throwNoChildren stx tag
-  elabStatefulCompTag stx expectedType? info? baseName cId tag pPath posNum props (sp "key") (sp "state") (sp "initial") (sp "onMsg")
+  elabStatefulCompTag stx expectedType? info? baseName cId tag pPath posNum props style? (sp "key") (sp "state") (sp "initial") (sp "onMsg")
 
 end CompElab
 

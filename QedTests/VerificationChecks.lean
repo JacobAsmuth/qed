@@ -73,10 +73,10 @@ style a11yPrimary:
 component AccessibleCard:
   state openMenu : Bool = false
   action toggle: openMenu = not openMenu
-  view: <main ariaRole="main" id="main-content"><h1>Dashboard</h1><nav ariaRole="navigation" id="primary-nav"><a href={url("/home")}><img src={url("/logo.png")} alt="Home"/></a><img src={url("/divider.png")} alt=""/></nav><section><h2>Controls</h2><button role="primary" {a11yPrimary} aria-label="Toggle menu" onClick={.toggle}>{"Close" if openMenu else "Open"}</button><label for="email-input">Email</label><input id="email-input" type="email"/><label><span>Notes</span><textarea id="notes-box"></textarea></label><h3>Details</h3></section><h2>Summary</h2></main>
+  view: <main role="main" id="main-content"><h1>Dashboard</h1><nav role="navigation" id="primary-nav"><a href={url("/home")}><img src={url("/logo.png")} alt="Home"/></a><img src={url("/divider.png")} alt=""/></nav><section><h2>Controls</h2><button testId="primary" style={a11yPrimary} aria-label="Toggle menu" onClick={.toggle}>{"Close" if openMenu else "Open"}</button><label for="email-input">Email</label><input id="email-input" type="email"/><label><span>Notes</span><textarea id="notes-box"></textarea></label><h3>Details</h3></section><h2>Summary</h2></main>
   invariant accessible: a11yValid
   invariant granular: imgsHaveAlt, buttonsAccessible, validAriaRoles, labelsAssociated, noDuplicateIds, headingsOrdered
-  invariant styledToo: roleHas("primary", a11yPrimary)
+  invariant styledToo: testIdHas("primary", a11yPrimary)
 component PhotoTile:
   state id : Nat
   state title : String
@@ -87,13 +87,13 @@ component PhotoTile:
 component PhotoGallery:
   collection tiles : PhotoTile
   view: <section>{for tile in tiles: <PhotoTile state={tile}/>}</section>
-  invariant allImgsOk: PhotoTile.imgsOk for_each tiles
-  invariant allBtnsOk: PhotoTile.btnsOk for_each tiles
+  invariant allImgsOk: PhotoTile.imgsOk forEach tiles
+  invariant allBtnsOk: PhotoTile.btnsOk forEach tiles
 example : (∀ m, Qed.a11yValid (AccessibleCard.app.view m) = true) ∧ Qed.htmlHasLang (el "html" [attr "lang" "en"] [el "body" [] ["Hello"]] : Html Unit) = true ∧
     Qed.a11yValid ((el "div" [] [el "img" [alt "Ok"] []] : Html Nat).map (· + 1)) = true := ⟨AccessibleCard.accessible_app, rfl, (Html.a11yValid_map _ _).trans rfl⟩
 bad_a11y imgsHaveAlt       : <div><img src={url("/banner.png")}/></div>
 bad_a11y buttonsAccessible : <div><button></button></div>
-bad_a11y validAriaRoles    : <div ariaRole="definitely-not-a-role">Hi</div>
+bad_a11y validAriaRoles    : <div role="definitely-not-a-role">Hi</div>
 bad_a11y labelsAssociated  : <div><label>Orphan label</label></div>
 bad_a11y noDuplicateIds    : <div><span id="dup">A</span><span id="dup">B</span></div>
 bad_a11y headingsOrdered   : <div><h1>Title</h1><h3>Skipped h2</h3></div>
@@ -278,9 +278,9 @@ component AsyncLaunchPanel:
       busy = true
       errMsg = ""
       let rel = await LaunchRpcSrv.trigger(appId) catch:
-        case .quota(msg): busy = false; errMsg = f"quota:{msg}"
-        case .forbidden: busy = false; errMsg = "forbidden"
-        case .failed(msg): busy = false; errMsg = msg
+        case .quota(msg): busy = false; errMsg = f"quota:{msg}"; return
+        case .forbidden: busy = false; errMsg = "forbidden"; return
+        case .failed(msg): busy = false; errMsg = msg; return
       busy = false
       lastRel = rel
       launched.emit(rel)
@@ -288,9 +288,9 @@ component AsyncLaunchPanel:
     let some(_) = user else: return
     busy = true
     let rel = await LaunchRpcSrv.trigger(appId) catch:
-      case .quota(msg): busy = false; errMsg = f"quota:{msg}"
-      case .forbidden: busy = false; errMsg = "forbidden"
-      case .failed(msg): busy = false; errMsg = msg
+      case .quota(msg): busy = false; errMsg = f"quota:{msg}"; return
+      case .forbidden: busy = false; errMsg = "forbidden"; return
+      case .failed(msg): busy = false; errMsg = msg; return
     busy = false
     lastRel = rel
     launched.emit(rel)
@@ -368,7 +368,7 @@ component BadCompExUnmatchedRpc:
   action start:
     if user != none:
       let _ = await LaunchRpcSrv.trigger(appId) catch:
-        case _: pass
+        case _: return
       busy = false
   example danglingReply:
     with props = { appId = "web" }

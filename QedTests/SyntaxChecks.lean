@@ -26,7 +26,7 @@ schema ContextualKwFields:
   component : String = "app"
   keyframes : String = "fade"
   invariant : String = "ok"
-  holds_in  : String = "v"
+  holdsIn  : String = "v"
   assuming  : String = "p"
 
 fn contextualKwParams(schema: String, style: String, theme: String, server: String, database: String, router: String) -> String:
@@ -230,7 +230,7 @@ private invariant badQuantInv:
   all x : PrivateShiftIn: privateShiftEnc(x).val == x.val
 
 /-- Documented private view invariant. -/
-private invariant privateElifHasDiv: hasTag("div") holds_in ElifAndCompoundComp.view
+private invariant privateElifHasDiv: hasTag("div") holdsIn ElifAndCompoundComp.view
 
 check_decls [exprElifDemo_example_z, exprElifDemo_example_s, exprElifDemo_example_m, exprElifDemo_example_l,
   exprElifLetDemo_example_hitA, exprElifLetDemo_example_hitB, exprElifLetDemo_example_hitFlag, exprElifLetDemo_example_hitElse,
@@ -532,6 +532,7 @@ component LoopAndCatchComp:
   action runSimpleCatch(s: String):
     let res = await SimpleEchoSrv.echo(s) catch e:
       err = e
+      return
     err = res
   action bumpHelper: addOne()
   example loopWorks: .sumFiltered([0, 3, 5, 200, 99]) -> total == 19 and items == [3, 5] and box.a == 2
@@ -543,8 +544,8 @@ bad_comp "`mut fn badRet` mutates component state and cannot declare `-> ReturnT
 bad_comp "cannot mutate component field `n` inside pure `fn forgotMut`; declare it `mut fn forgotMut(...):`" BadForgotMut : state n : Nat = 0 || fn forgotMut(): n += 1 || view: <span>{n}</span>
 bad_comp "cannot call `mut fn bump` inside pure `fn badCaller`; declare it `mut fn badCaller(...):`" BadPureCallsMut : state n : Nat = 0 || mut fn bump(): n += 1 || fn badCaller(): bump() || view: <span>{n}</span>
 bad_comp "cannot emit event `ping` inside pure `fn badEmit`; declare it `mut fn badEmit(...):`" BadPureEmits : state n : Nat = 0 || event ping() || fn badEmit(): ping.emit() || view: <span>{n}</span>
-bad_comp "`await SimpleEchoSrv.tagged(...)` has multiple error/empty outcomes (.zero, .failed); use `catch:` with explicit `case` arms" BadCatchSingleTagged : state err : String = "" || action go: let _ = await SimpleEchoSrv.tagged(1) catch e: err = e || view: <span>{err}</span>
-bad_comp "`await SimpleEchoSrv.optVal(...)` has multiple error/empty outcomes (.none, .failed); use `catch:` with explicit `case` arms" BadCatchSingleOpt : state err : String = "" || action go: let _ = await SimpleEchoSrv.optVal(1) catch e: err = e || view: <span>{err}</span>
+bad_comp "`await SimpleEchoSrv.tagged(...)` has multiple error outcomes (.zero, .failed); use `catch:` with explicit `case` arms" BadCatchSingleTagged : state err : String = "" || action go: let _ = await SimpleEchoSrv.tagged(1) catch e: err = e; return || view: <span>{err}</span>
+bad_comp "the `catch` block must either `return` on all paths or end with a fallback value expression" BadCatchNoReturn : state err : String = "" || action go: let _ = await SimpleEchoSrv.echo("a") catch e: err = e || view: <span>{err}</span>
 bad_comp "`break` can only be used inside a `for` loop" BadCompBreakOutside : state n : Nat = 0 || action go: break || view: <span>{n}</span>
 bad_comp "`await` inside a `for` loop is not supported in client components" BadCompAwaitInFor : state n : Nat = 0 || action go: for i in range(0, 2): let _ = await SimpleEchoSrv.echo("a") catch _: pass || view: <span>{n}</span>
 expect_err "loop `invariant` clauses are only supported in pure `fn` functions" in
@@ -576,7 +577,7 @@ schema CachePolicySchema:
 database DurationColDb:
   local "dur_col_test"
   table timers:
-    id  : Nat      primary_key
+    id  : Nat      primaryKey
     ttl : Duration where 1s <= ttl, ttl <= 7d
     policy read, write requires true
     example t1: id = 1, ttl = 5m
@@ -768,9 +769,317 @@ example : WideCheckRouter.parse ["p", "hello", "42"] = some (.pair "hello" 42) :
 def wideDraftDecEqCheck (d : Wide24Schema.Draft) : Bool := if d = Wide24Schema.Draft.empty then true else false
 theorem wideDraftLawfulBeqCheck (a b : Wide24Schema.Draft) (h : (a == b) = true) : a = b := eq_of_beq h
 
+/-! ## Ergonomics Overhaul Checks (JSX Lambdas, Footguns, Component `let`, `style=`, Unified `catch`, `String` Methods) -/
+
+style ergTheme:
+  color accent = #1d4ed8
+style ergBase:
+  padding: 4px 8px
+style ergActive:
+  background-color: ergTheme.accent
+  color: #ffffff
+
+-- 1. JSX event handler lambdas + pure `ev.emit(...)`
+component ErgPureControls:
+  prop label : String
+  bind picked : Nat?
+  event onAction(tag : String)
+  let upper = label.trim().toUpper()
+  fn greet() -> String:
+    return f"Hi {upper}"
+  view:
+    <div>
+      <button class="e1" onClick={onAction.emit(upper)}>{greet()}</button>
+      <button class="e2" onClick={() => onAction.emit("zero")}>Z</button>
+      <input class="e3" onInput={v => onAction.emit(v.trim())}/>
+      <button class="e4" onClick={() => picked = some(7)}>Pick7</button>
+      <button class="e5" onClick={() => picked = none}>Clear</button>
+      <input class="e6" onInput={raw => picked = raw.toNat?}/>
+    </div>
+
+component ErgLambdaComp:
+  state count : Nat    = 0
+  state note  : String = ""
+  event changed(n : Nat)
+  action reset:
+    count = 0
+    note = ""
+  view:
+    <div>
+      {/* JSX comment ignored at compile time */}
+      <button class="inc" onClick={() => count += 1; note = "inc"}>+</button>
+      <button class="rst" onClick={() => .reset}>R</button>
+      <button class="em" onClick={() => changed.emit(count)}>E</button>
+      <input class="in1" onInput={v => note = v.trim()}/>
+      <input class="in2" onChange={raw => count = raw.length; note = raw.toUpper()}/>
+      <input class="in3" onInput={v => note = v; changed.emit(v.length)}/>
+      <span>{count}:{note}</span>
+    </div>
+
+-- 2. Footguns rejected + positive HTML/JSX ergonomics
+expect_err "`className` is not an HTML attribute in Qed; use `class=\"...\"`" in def badClassName : Html Unit := <div className="x">hi</div>
+expect_err "`htmlFor` is not an HTML attribute in Qed; use standard HTML `for=\"...\"`" in def badHtmlFor : Html Unit := <label htmlFor="a">hi</label>
+expect_err "`ariaRole` was removed; use standard HTML `role=\"...\"`" in def badAriaRole : Html Unit := <div ariaRole="alert">hi</div>
+expect_err "bare attribute splices (`{...}`) are not supported in Qed" in def badBareStyleSplice : Html Unit := <div {ergBase}>hi</div>
+expect_err "unsafe URL literal `\"javascript:alert(1)\"` in `src`" in def badStaticJsSrc : Html Unit := <img src="javascript:alert(1)" alt="x"/>
+expect_err "unsafe URL literal `\"//evil.example/post\"` in `action`" in def badStaticProtoAction : Html Unit := <form action="//evil.example/post"/>
+
+def ergStaticUrlsView : Html Unit :=
+  <div>
+    {/* leading comment */}
+    <a href="/docs">Docs</a>
+    <a href="#top">Top</a>
+    <a href="https://example.com">Ext</a>
+    <img src="/logo.png" alt="Logo"/>
+    <form action="/submit"><button type="submit">Go</button></form>
+    {/* trailing comment */}
+  </div>
+
+def ergOptAttrsView (ext : Bool) (optTitle optId : Option String) (optSty : Option Style) (rawCss : String) : Html Unit :=
+  <a href="/x"
+    target={"_blank" if ext}
+    rel={"noopener" if ext}
+    title={optTitle}
+    id={if let some(k) = optId: k}
+    style={[ergBase, ergActive if ext, optSty, rawCss]}>
+    {/* inline comment */}Link
+  </a>
+
+-- 3. Component-level `let` bindings + fine-grained lifting + invariants/examples
+component ErgDerivedComp:
+  state draft : String = "  hello  "
+  state items : Nat[]  = [1, 2]
+  let cleaned = draft.trim()
+  let canSave : Bool = not cleaned.isEmpty
+  let (itemCount, label) = (items.size, cleaned.toUpper())
+  fn summary() -> String:
+    return f"{label} ({itemCount})"
+  action pushIfValid:
+    if canSave:
+      items.push(cleaned.length)
+      draft = ""
+  invariant nonNegItems: itemCount >= 2
+  example pushWorks: .pushIfValid -> items == [1, 2, 5] and draft == ""
+  view:
+    <section>
+      <span testId="sum" style={ergActive if canSave else ergBase}>{summary()}</span>
+      {<p>ready</p> if canSave else <p>empty</p>}
+      <ul>{for n in items: <li key={n}>{n}</li>}</ul>
+    </section>
+  invariant sumPresent: hasTestId("sum")
+
+component ErgDerivedStyled:
+  state draft : String = ""
+  let canSave = not draft.trim().isEmpty
+  view:
+    <span testId="sum" style={ergActive if canSave else ergBase}>{draft}</span>
+  invariant sumStyled: testIdHasOneOf("sum", [ergActive, ergBase])
+
+bad_comp "component-level `let` bindings are derived values and cannot be `mut`" BadCompLetMut :
+  state n : Nat = 0 || let mut x = n + 1 || view: <span>{x}</span>
+bad_comp "`doubled` is a derived `let` binding and cannot be assigned" BadAssignLetAction :
+  state n : Nat = 0 || let doubled = n * 2 || action go: doubled = 5 || view: <span>{doubled}</span>
+bad_comp "`doubled` is a derived `let` binding and cannot be assigned" BadAssignLetJsx :
+  state n : Nat = 0 || let doubled = n * 2 || view: <button onClick={() => doubled = 5}>{doubled}</button>
+bad_comp "duplicate declaration name `n`" BadDupLetName :
+  state n : Nat = 0 || let n = 1 || view: <span>{n}</span>
+bad_comp "pure components cannot combine a `bind` assignment and `.emit(...)`" BadPureBindAndEmit :
+  bind v : Nat || event ping() || view: <button onClick={() => v = 1; ping.emit()}>x</button>
+
+-- 4. Component `style=` forwarding (pure, hoisted stateful, collection, Schema.Form) + explicit `prop style` bypass
+component FwdPureBtn:
+  prop label : String
+  view: <button type="button">{label}</button>
+
+component FwdHoistedBox:
+  state clicks : Nat = 0
+  action inc: clicks += 1
+  view: <div class="hoisted"><button onClick={.inc}>{clicks}</button></div>
+
+component FwdRow:
+  state id : Nat
+  state text : String
+  key id
+  view: <span class="row">{text}</span>
+
+component ExplicitStyleProp:
+  prop style : String = ""
+  view: <div data-custom-style={style}>ok</div>
+
+component StyleForwardShowcase:
+  collection rows : FwdRow
+  state active : Bool = true
+  state saved : Ticket?
+  action toggle: active = not active
+  view:
+    <main style="margin: 0">
+      <FwdPureBtn label="One" style={ergBase}/>
+      <FwdPureBtn label="Two" style={[ergBase, ergActive if active]}/>
+      <FwdHoistedBox style={ergBase}/>
+      <ExplicitStyleProp style="passed-as-prop"/>
+      <Ticket.Form style={ergBase} onSubmit={t => saved = some(t)}/>
+      <div>{for r in rows: <FwdRow state={r} style={ergBase}/>}</div>
+    </main>
+
+-- 5. Unified client `catch` semantics (explicit return, fallback values, `case none:`, single-arm on `T?`)
+component UnifiedCatchComp:
+  state num : Nat = 0
+  state msg : String = ""
+  action runFallbackSingle(s: String):
+    let res = await SimpleEchoSrv.echo(s) catch e:
+      msg = f"err:{e}"
+      "fallback"
+    msg = f"{msg}|{res}"
+  action runFallbackTagged(n: Nat):
+    let res = await SimpleEchoSrv.tagged(n) catch:
+      case .zero:
+        msg = "was-zero"
+        100
+      case .failed(e):
+        msg = e
+        200
+    num = res + 1
+  action runOptCaseNone(n: Nat):
+    let res = await SimpleEchoSrv.optVal(n) catch:
+      case none:
+        msg = "empty"
+        return
+      case .failed(e):
+        msg = e
+        return
+    num = res
+  action runOptSingleCatch(n: Nat):
+    let res? = await SimpleEchoSrv.optVal(n) catch e:
+      msg = e
+      return
+    match res?:
+      case some(v): num = v
+      case none: msg = "got-none"
+  example fallbackSingleErr:
+    .runFallbackSingle("hi")
+    on SimpleEchoSrv.echo => error("down")
+    expect msg == "err:down|fallback"
+  example fallbackTaggedZero:
+    .runFallbackTagged(0)
+    on SimpleEchoSrv.tagged => error(.zero)
+    expect msg == "was-zero" and num == 101
+  example optCaseNoneWorks:
+    .runOptCaseNone(0)
+    on SimpleEchoSrv.optVal => ok(none)
+    expect msg == "empty" and num == 0
+  example optSingleNoneWorks:
+    .runOptSingleCatch(0)
+    on SimpleEchoSrv.optVal => ok(none)
+    expect msg == "got-none" and num == 0
+  example optSingleSomeWorks:
+    .runOptSingleCatch(5)
+    on SimpleEchoSrv.optVal => ok(some(5))
+    expect num == 5 and msg == ""
+  view: <span>{num}:{msg}</span>
+
+bad_comp "use `case none:` (without a leading dot) instead of `case .none:` in `catch:`" BadCatchDotNone :
+  state msg : String = "" ||
+  action go:
+    let _ = await SimpleEchoSrv.optVal(1) catch:
+      case .none: msg = "n"; return
+      case .failed(e): msg = e; return
+  || view: <span>{msg}</span>
+
+bad_comp "`catch` arms on a `predict` `await` run after rollback and must end with `return`" BadPredictCatchFallback :
+  state msg : String = "" ||
+  action go:
+    let r = await SimpleEchoSrv.echo("a") predict "a" catch _: "fb"
+    msg = r
+  || view: <span>{msg}</span>
+
+invariant strDotMethodsOk1:
+  "  hi \t\n".trim() == "hi",
+  "  hi  ".trimLeft() == "hi  ",
+  "  hi  ".trimRight() == "  hi",
+  "AbC".toLower() == "abc",
+  "AbC".toUpper() == "ABC"
+
+invariant strDotMethodsOk2:
+  'A'.toLower() == 'a',
+  'a'.toUpper() == 'A',
+  "Hello World".startsWith("He"),
+  "Hello World".endsWith("ld"),
+  "Hello World".contains("llo"),
+  "Hello World".containsCI("world")
+
+-- Verify Char containment disambiguation (`String.contains`) elaborates cleanly
+fn strContainsCharCheck(s: String, c: Char) -> Bool:
+  return s.contains(c)
+
+invariant strDotMethodsOk3:
+  "a,b,c".split(",") == ["a", "b", "c"],
+  "foo bar foo".replace("foo", "baz") == "baz bar baz",
+  "abcdef".truncate(4) == "a...",
+  "abcdef".truncate(5, "!") == "abcd!",
+  "ab".truncate(5) == "ab",
+  [1, 2, 3].contains(2),
+  ({"k": 1} : {String: Nat}).contains("k"),
+  Json.arr([Json.str("x")]).contains(Json.arr([Json.str("x")]))
+
+example :
+  Html.render (ergOptAttrsView false none none none "") = "<a class=\"" ++ ergBase.className ++ "\" href=\"/x\">Link</a>" ∧
+  Html.render (ergOptAttrsView true (some "Tip") (some "link-1") (some ergBase) "opacity: 1") =
+    "<a class=\"" ++ ergBase.className ++ " " ++ ergActive.className ++ " " ++ ergBase.className ++
+      "\" href=\"/x\" target=\"_blank\" rel=\"noopener\" title=\"Tip\" id=\"link-1\" style=\"opacity: 1\">Link</a>" ∧
+  Html.render ergStaticUrlsView =
+    "<div><a href=\"/docs\">Docs</a><a href=\"#top\">Top</a><a href=\"https://example.com\">Ext</a><img src=\"/logo.png\" alt=\"Logo\"><form action=\"/submit\"><button type=\"submit\">Go</button></form></div>" := by cbv
+
+-- Verify automatic component `style=` forwarding on pure, hoisted stateful, Schema.Form, and explicit `prop style` bypass
+example : (match StyleForwardShowcase.view StyleForwardShowcase.init with
+  | .element "main" [.attr "style" "margin: 0"] [
+      .element "button" [.attr "type" "button", .cls c1] [.text "One"],
+      .element "button" [.attr "type" "button", .cls c2a, .cls c2b] [.text "Two"],
+      .element "div" [.cls "hoisted", .cls c3] _,
+      .element "div" [.attr "data-custom-style" "passed-as-prop"] [.text "ok"],
+      .element "div" formAttrs _,
+      .element "div" [] []] =>
+      c1 == ergBase.className && c2a == ergBase.className && c2b == ergActive.className &&
+      c3 == ergBase.className && formAttrs.any (fun | .cls c => c == ergBase.className | _ => false)
+  | _ => false) = true := by cbv
+
+-- Verify fine-grained lifting preserves signals when using component-level `let`
+example : (match ErgDerivedComp.app.template with
+  | .element "section" _ [.element "span" _ [.dyn _], .ifElse _ _ _, .keyedList "ul" _ _ _ _ _ _ (some _)] => true
+  | _ => false) = true := by cbv
+
+-- Verify inline JSX lambda handlers in ErgLambdaComp update state and emit events properly
+example : (
+  let u := ErgLambdaComp.update
+  let s0 := ErgLambdaComp.init
+  match ErgLambdaComp.view s0 with
+  | .element "div" _ [
+      .element "button" [_, .on "click" mInc] _,
+      .element "button" [_, .on "click" mRst] _,
+      .element "button" [_, .on "click" mEm] _,
+      .element "input" [_, .onValue "input" fIn1] _,
+      .element "input" [_, .onValue "input" fIn2] _,
+      .element "input" [_, .onValue "input" fIn3] _,
+      _] =>
+      let (s1, o1) := u s0 mInc
+      let (s2, o2) := u s1 mEm
+      let (s3, _) := u s2 (fIn1 "  trim me  ")
+      let (s4, _) := u s3 (fIn2 "abc")
+      let (s5, o5) := u s4 (fIn3 "hello")
+      let (s6, _) := u s5 mRst
+      s1.count == 1 && s1.note == "inc" && o1.isNone &&
+      o2 == some (.changed 1) &&
+      s3.note == "trim me" &&
+      s4.count == 3 && s4.note == "ABC" &&
+      s5.note == "hello" && o5 == some (.changed 5) &&
+      s6.count == 0 && s6.note == ""
+  | _ => false) = true := by cbv
+
 check_decls [PureUnitFnComp.view, LoopAndCatchComp.app_view_eq, CachePolicySchema.shortCache, DurationColDb.timers.t1, durationArithmeticOk,
   namedCalcCaller_ensures, InferredRouteComp.app_view_eq, NamedInferredRouteComp.app_view_eq, roughEdgesOk,
-  WideCheckRouter.round_trip, wideDraftDecEqCheck, wideDraftLawfulBeqCheck]
+  WideCheckRouter.round_trip, wideDraftDecEqCheck, wideDraftLawfulBeqCheck,
+  ErgPureControls.view, ErgLambdaComp.view, ErgDerivedComp.app_view_eq, ErgDerivedComp.nonNegItems, ErgDerivedComp.sumPresent,
+  ErgDerivedStyled.app_view_eq, ErgDerivedStyled.sumStyled, StyleForwardShowcase.app_view_eq, UnifiedCatchComp.app_view_eq,
+  strDotMethodsOk1, strDotMethodsOk2, strDotMethodsOk3, strContainsCharCheck]
 end SyntaxChecks
 
 end

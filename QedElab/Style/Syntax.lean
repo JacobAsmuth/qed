@@ -176,7 +176,7 @@ private structure ResolvedCssValue where mk :: (cssText : String) (usedTokens ex
   let checkOrThrow {α : Type} : Except String α → CoreM Unit | .ok _ => pure () | .error msg => throwErrorAt ref s!"in `{p}`: {msg}"
   let forAtoms (f : String → CoreM Unit) := foldlCore atoms () fun _ => f
   if strict then
-    let failStrict (what a : String) : CoreM Unit := throwErrorAt ref s!"`strict_tokens` violation on `{p}`: raw {what} `{a}` is disallowed; use a typed {what} token instead"
+    let failStrict (what a : String) : CoreM Unit := throwErrorAt ref s!"`strictTokens` violation on `{p}`: raw {what} `{a}` is disallowed; use a typed {what} token instead"
     forAtoms fun a => do match kind with
       | .color  => unless isGlobalOrVar a || ["transparent", "currentColor", "currentcolor"].contains a do failStrict "color" a
       | .len    => unless isGlobalOrVar a || ["0", "auto", "none", "100%"].contains a do failStrict "length" a
@@ -329,7 +329,7 @@ private def parseStyleInvLine (ref : Syntax) (line : String) : CoreM StyleInv :=
         unless isIdentLike nm && !nm.contains '.' do throwErrorAt ref s!"invalid invariant name `{nm}` in `style`"
         pure (some nm, rhs)
     | none => pure (none, rest)
-  if exprStr == "strict_tokens" then return .strictTokens
+  if exprStr == "strictTokens" then return .strictTokens
   if exprStr.startsWith "contrast(" then
     let [c, t] := exprStr.splitOn ">=" | throwErrorAt ref s!"expected `contrast(fg, bg) >= <ratio>`, got `{exprStr}`"
     let some ("contrast", argsStr) := Qed.parseFuncCall? c.trimmed | throwErrorAt ref s!"expected `contrast(fg, bg)`, got `{c.trimmed}`"
@@ -345,7 +345,7 @@ private def parseStyleInvLine (ref : Syntax) (line : String) : CoreM StyleInv :=
         | _ => throwErrorAt ref s!"expected `contrast >= <ratio> [on <bg>]`, got `{exprStr}`"
       let some minX100 := parseDecimalX100 ratioRaw | throwErrorAt ref s!"invalid WCAG contrast threshold `{ratioRaw}` (expected e.g. `4.5`, `3.0`, or `7.0`)"
       return .selfContrast ref invName? minX100 bgRaw?
-  throwErrorAt ref s!"unknown style invariant `{exprStr}` (expected `strict_tokens`, `contrast >= <ratio> [on <bg>]`, or `contrast(fg, bg) >= <ratio>`)"
+  throwErrorAt ref s!"unknown style invariant `{exprStr}` (expected `strictTokens`, `contrast >= <ratio> [on <bg>]`, or `contrast(fg, bg) >= <ratio>`)"
 
 private def resolveColorArg (ctx : CssCtx) (ref : Syntax) (whereDesc raw0 : String) : CoreM (Sum TokenMetaInfo (String × (Nat × Nat × Nat))) := do
   let raw := stripQuotes raw0.trimmed

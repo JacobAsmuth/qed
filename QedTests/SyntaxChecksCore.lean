@@ -59,20 +59,20 @@ style navOn:
 style navOff:
   font-weight: 400
 def navView (s : Section) : Html Unit :=
-  <nav><a role="nav-overview" {navOn if s == .overview else navOff}>{"Overview"}</a><a role="nav-arch" {navOn if s == .architecture else navOff}>{"Arch"}</a><a role="nav-bench" {navOn if s == .benchmarks else navOff}>{"Bench"}</a></nav>
-invariant navExclusive : exactlyOneOf(["nav-overview", "nav-arch", "nav-bench"], navOn, navOff) holds_in navView
+  <nav><a testId="nav-overview" style={navOn if s == .overview else navOff}>{"Overview"}</a><a testId="nav-arch" style={navOn if s == .architecture else navOff}>{"Arch"}</a><a testId="nav-bench" style={navOn if s == .benchmarks else navOff}>{"Bench"}</a></nav>
+invariant navExclusive : exactlyOneOf(["nav-overview", "nav-arch", "nav-bench"], navOn, navOff) holdsIn navView
 component RoutedDehydrated:
   route r : DocRoute = .home
   view: <div>{Router.toURL(r)}</div>
-expect_err "Styling invariant `badVacuousRole` failed in `navView`:\n  • `roleHasOneOf(\"nonexistent\", [navOn, navOff])` does not hold in every state" in invariant badVacuousRole : roleHasOneOf("nonexistent", [navOn, navOff]) holds_in navView
-def bothStylesView (b : Bool) : Html Unit := <button role="btn" {navOn} {navOff if b else navOff}>{"x"}</button>
-expect_err "Styling invariant `badDualStyle` failed in `bothStylesView`:\n  • `roleHasOneOf(\"btn\", [navOn, navOff])` does not hold in every state" in invariant badDualStyle : roleHasOneOf("btn", [navOn, navOff]) holds_in bothStylesView
+expect_err "Styling invariant `badVacuousRole` failed in `navView`:\n  • `testIdHasOneOf(\"nonexistent\", [navOn, navOff])` does not hold in every state" in invariant badVacuousRole : testIdHasOneOf("nonexistent", [navOn, navOff]) holdsIn navView
+def bothStylesView (b : Bool) : Html Unit := <button testId="btn" style={[navOn, navOff if b else navOff]}>{"x"}</button>
+expect_err "Styling invariant `badDualStyle` failed in `bothStylesView`:\n  • `testIdHasOneOf(\"btn\", [navOn, navOff])` does not hold in every state" in invariant badDualStyle : testIdHasOneOf("btn", [navOn, navOff]) holdsIn bothStylesView
 structure AppModel where route : DocRoute deriving DecidableEq
 def activeSection : DocRoute → Section | .home => .overview | .sec s _ => s
 def compositeNav (m : AppModel) : Html Unit := <div>{navView(activeSection(m.route))}</div>
-invariant compositeNavExclusive : exactlyOneOf(["nav-overview", "nav-arch", "nav-bench"], navOn, navOff) holds_in compositeNav
-def validCountView (n : Nat) : Html Unit := <span role="pos" {navOn if n > 0 else navOff}>{toString(n)}</span>
-invariant posStyledFromInv : roleHas("pos", navOn) holds_in validCountView assuming (n => n > 0)
+invariant compositeNavExclusive : exactlyOneOf(["nav-overview", "nav-arch", "nav-bench"], navOn, navOff) holdsIn compositeNav
+def validCountView (n : Nat) : Html Unit := <span testId="pos" style={navOn if n > 0 else navOff}>{toString(n)}</span>
+invariant posStyledFromInv : testIdHas("pos", navOn) holdsIn validCountView assuming (n => n > 0)
 component PositiveCard:
   state id    : Nat = 0
   state score : Nat = 1
@@ -113,8 +113,8 @@ component ModernCounter:
   action increase: if quantity < 10: let step = 1; quantity += step
   action decrease: if 1 < quantity: quantity -= 1
   invariant inRange: 1 <= quantity <= 10
-  invariant qtyStyled: roleHasOneOf("qty", [chipStyle])
-  view: <div><button onClick={.decrease}>−</button><span role="qty" {chipStyle}>{quantity}</span><button onClick={.increase}>+</button><button onClick={quantity = 5; draft = "five"}>Five</button><input bind={draft}/><input type="checkbox" bind={active}/></div>
+  invariant qtyStyled: testIdHasOneOf("qty", [chipStyle])
+  view: <div><button onClick={.decrease}>−</button><span testId="qty" style={chipStyle}>{quantity}</span><button onClick={.increase}>+</button><button onClick={quantity = 5; draft = "five"}>Five</button><input bind={draft}/><input type="checkbox" bind={active}/></div>
 router RepoRoute:
   index = "/"
   blob  = "/orgs/:org/repos/:repo"
@@ -127,7 +127,7 @@ schema Ticket:
   urgent   : Bool
   kind     : select([("bug", "Bug"), ("feat", "Feature")])
 def jsxErgonomicsView (items : Array Nat) (note? : Option String) (highlight : Bool) : Html Unit :=
-  <div {chipStyle if highlight} data-tag={"hi" if highlight}><><span>Header</span>{<em>!</em> if highlight}{if let some(note) = note?: <p>{note}</p>}</><ul><li key="head">Top</li>{for n in items: <li key={n}>{n}</li>}{for n in ([3, 4] : List Nat): <li key={f"l{n}"}>{n}</li>}</ul></div>
+  <div style={chipStyle if highlight} data-tag={"hi" if highlight}><><span>Header</span>{<em>!</em> if highlight}{if let some(note) = note?: <p>{note}</p>}</><ul><li key="head">Top</li>{for n in items: <li key={n}>{n}</li>}{for n in ([3, 4] : List Nat): <li key={f"l{n}"}>{n}</li>}</ul></div>
 def jsxElseBranchesView (note? : Option String) (highlight : Bool) (extra : List (Html Unit)) : Html Unit :=
   <div>{if highlight: <span>yes</span> else: <span>no</span>}{if let some(note) = note?: <p>{note}</p> else: <p>empty</p>}{if highlight: extra else: <><b>f1</b><b>f2</b></>}{if let some(_) = note?: extra else: <><i>m1</i><i>m2</i></>}</div>
 inductive FilterTab | all | tagged (tag : String) deriving DecidableEq
@@ -153,7 +153,10 @@ example : (let ids := HelperApp.app.locals.map (·.id)
   ids.length == 3 && ["SyntaxChecks.HelperApp", "SyntaxChecks.LocalNested.Widget", "SyntaxChecks.LocalNested.Tag"].all ids.contains) = true := by cbv
 
 -- Compile-time rejection checks
-expect_err "URL attribute `href` cannot take raw string literal `\"/raw\"`" in def badRawHref : Html Unit := <a href="/raw">bad</a>
+def okStaticSafeHref : Html Unit := <a href="/raw">ok</a>
+expect_err "unsafe URL literal `\"javascript:alert(1)\"` in `href`" in def badRawJsHref : Html Unit := <a href="javascript:alert(1)">bad</a>
+expect_err "unsafe URL literal `\"//evil.example/x\"` in `href`" in def badRawProtoRelHref : Html Unit := <a href="//evil.example/x">bad</a>
+expect_err "URL attribute `href` requires a typed `Router` route or `Url`, got `String`" in def badDynRawHref (s : String) : Html Unit := <a href={s}>bad</a>
 expect_err "unsafe URL literal `javascript:alert(1)`" in def badJsUrl : Url := url("javascript:alert(1)")
 expect_err "unsafe URL literal `data:text/html,<script>alert(1)</script>`" in def badDataUrl : Url := url("data:text/html,<script>alert(1)</script>")
 expect_err "unsafe URL literal `//evil.example/x`" in def badProtocolRelativeUrl : Url := url("//evil.example/x")
@@ -243,9 +246,9 @@ style dangerBtnStyle:
   background-color: #999
 component StyleLacksGood:
   state ok : Bool = true
-  view: <div><button role="submit" {safeBtnStyle}>OK</button><span>safe</span></div>
-  invariant noDanger: roleLacks("submit", dangerBtnStyle), tagLacks("span", dangerBtnStyle)
-bad_comp "Styling invariant `BadRoleLacks.noDanger` failed in `BadRoleLacks.view`:\n  • `roleLacks(\"submit\", dangerBtnStyle)` does not hold in every state" BadRoleLacks : state ok : Bool = true || view: <button role="submit" {dangerBtnStyle}>Bad</button> || invariant noDanger: roleLacks("submit", dangerBtnStyle)
+  view: <div><button testId="submit" style={safeBtnStyle}>OK</button><span>safe</span></div>
+  invariant noDanger: testIdLacks("submit", dangerBtnStyle), tagLacks("span", dangerBtnStyle)
+bad_comp "Styling invariant `BadRoleLacks.noDanger` failed in `BadRoleLacks.view`:\n  • `testIdLacks(\"submit\", dangerBtnStyle)` does not hold in every state" BadRoleLacks : state ok : Bool = true || view: <button testId="submit" style={dangerBtnStyle}>Bad</button> || invariant noDanger: testIdLacks("submit", dangerBtnStyle)
 bad_comp "Invariant `BadPropInit.nonNeg` failed on initial state `BadPropInit.init`:\n  • initial state must satisfy:  0 <= -1" BadPropInit : prop offset : Int = 0 || state count : Int = -1 || action nop: pass || invariant nonNeg: 0 <= count || view: <span>{count}</span>
 bad_comp "SSR rehydration can violate the component's state invariant:\n  • after rehydration must satisfy:  5 <= shown + 0" BadEphemeralInv : state shown : Int = 5 || ephemeral cache : Int = 0 || action shift: shown = 0; cache = 5 || invariant totalMin: 5 <= shown + cache || view: <span>{shown}</span>
 
@@ -298,7 +301,7 @@ bad_srv "`if cond: ...` expression requires `else:` here" BadExprIfNoElse : rpc 
 bad_srv "`if let pat = expr: ...` expression requires `else:` here" BadExprIfLetNoElse : rpc go(opt: Nat?) -> Nat: return if let some(v) = opt: v
 expect_err "invalid HTML5 nesting: <div> is not allowed inside <p>" in def badElseBranchNesting : Html Unit := <p>{if true: <span>ok</span> else: <div>bad</div>}</p>
 
--- Automated Quantified, Collection-Query, Nonlinear & Extended `for_each` Invariants
+-- Automated Quantified, Collection-Query, Nonlinear & Extended `forEach` Invariants
 schema LineItem:
   id    : Nat
   price : Nat
@@ -347,7 +350,7 @@ component ExtendedDeck:
   action swapCards(i: Nat, j: Nat): cards = cards.swapIfInBounds(i, j)
   action replaceAt(i: Nat, nid: Nat): cards = cards.setIfInBounds(i, PositiveCard.State(id=nid, score=5))
   action boostAt(i: Nat): cards = cards.modify(i, c => PositiveCard.State(id=c.id, score=c.score + 1))
-  invariant deckSafe: PositiveCard.positive for_each cards
+  invariant deckSafe: PositiveCard.positive forEach cards
   view: <div>{for c in cards: <PositiveCard state={c}/>}</div>
 
 -- `enum`, `record`, `schema` Option/Bare-Type Lawfulness & Proto Mapping
@@ -487,14 +490,14 @@ bad_comp "`mut fn reset` mutates component state, but `BadMutFnInPure` has no `s
 -- Keyed / conditional hoisted sub-components with lifecycle reset, `start`, and lifted `subscribe`
 server SubHostSrv:
   channel feed(code: String) -> String:
-    on_join -> String: return code
+    onJoin -> String: return code
 component SubRoomChild:
   prop code : String
   state ticks : Nat = 0
   state latest : String = ""
   start Cmd.after(10ms, .tick)
   subscribe ws = SubHostSrv.feed(code):
-    on_message(msg): latest = msg
+    onMessage(msg): latest = msg
   action tick: ticks += 1
   view: <div><span>{code}</span><span>{ticks}</span><span>{latest}</span></div>
 component SubHostShell:
@@ -605,7 +608,7 @@ component SessionParentShell:
       canonical PolishRoute.home
   mut fn doSave(label: String):
     let res = await PolishRpcSrv.saveItem(label) catch:
-      case .badInput(e) | .failed(e): lastSaved = f"err:{e}"
+      case .badInput(e) | .failed(e): lastSaved = f"err:{e}"; return
     lastSaved = f"{label}->{res}"
     items.refetch()
   action saveCurrent: doSave(flt.search)
@@ -633,14 +636,14 @@ style spliceActiveBtn:
 component MultiStyleSpliceDemo:
   state active : Bool = false
   action toggle: active = not active
-  view: <button {spliceBaseBtn} {spliceActiveBtn if active} onClick={.toggle}>Go</button>
+  view: <button style={[spliceBaseBtn, spliceActiveBtn if active]} onClick={.toggle}>Go</button>
 bad_style "duplicate CSS property `padding` in the same style block" BadDupCssProp :
   padding: 4px
   padding: 8px
 bad_comp "recursive `await` call cycle in component `mut fn ping`" BadAsyncCycleComp : state x : String = "" ||
   mut fn ping():
     let _r = await PolishRpcSrv.saveItem("a") catch:
-      case _: pass
+      case _: return
     pong()
   || mut fn pong(): ping() || action go: ping() || view: <span>{x}</span>
 bad_comp "cannot use `await` inside pure component `fn pureBad`; declare it `mut fn pureBad(...):` for an async mutating helper, or perform `await` in the calling `action`" BadPureAwaitComp : state x : String = "" || fn pureBad() -> String: let r = await PolishRpcSrv.saveItem("a"); return r || view: <span>{x}</span>
@@ -677,5 +680,220 @@ schema Wide24Schema:
 example : Qed.LawfulJson Wide24Schema × Qed.LawfulProto Wide24Schema × Qed.LawfulJson Wide24Schema.Draft :=
   (inferInstance, inferInstance, inferInstance)
 
+/-! ## HTML5 Boolean `flagAttrs`, Unified `.length`, & Unified Inline JSX Statement Handlers -/
+
+-- 1. HTML5 boolean flag attributes (bare, dynamic, camelCase normalization, static hidden="until-found")
+def html5FlagsView (isOpen isHidden af ro mult : Bool) : Html Unit :=
+  <div>
+    <details open={isOpen}><summary>Toggle</summary></details>
+    <details open><summary>Always</summary></details>
+    <div hidden={isHidden}>Secret</div>
+    <div hidden="until-found">Searchable</div>
+    <input autoFocus={af} readonly={ro} multiple={mult} required/>
+    <video controls muted loop autoPlay playsInline/>
+    <form noValidate><button formNoValidate>Send</button></form>
+  </div>
+
+example :
+  Html.render (html5FlagsView false false false false false) =
+    "<div><details><summary>Toggle</summary></details><details open=\"open\"><summary>Always</summary></details><div>Secret</div><div hidden=\"until-found\">Searchable</div><input required=\"required\"><video controls=\"controls\" muted=\"muted\" loop=\"loop\" autoplay=\"autoplay\" playsinline=\"playsinline\"></video><form novalidate=\"novalidate\"><button formnovalidate=\"formnovalidate\">Send</button></form></div>" ∧
+  Html.render (html5FlagsView true true true true true) =
+    "<div><details open=\"open\"><summary>Toggle</summary></details><details open=\"open\"><summary>Always</summary></details><div hidden=\"hidden\">Secret</div><div hidden=\"until-found\">Searchable</div><input autofocus=\"autofocus\" readonly=\"readonly\" multiple=\"multiple\" required=\"required\"><video controls=\"controls\" muted=\"muted\" loop=\"loop\" autoplay=\"autoplay\" playsinline=\"playsinline\"></video><form novalidate=\"novalidate\"><button formnovalidate=\"formnovalidate\">Send</button></form></div>" := by cbv
+
+component Html5FlagsValidComp:
+  state expanded : Bool = false
+  state locked : Bool = true
+  view:
+    <section>
+      <details open={expanded}><summary>Info</summary><p>Body</p></details>
+      <input autoFocus readonly={locked} disabled={locked}/>
+      <button onClick={() => expanded = not expanded}>Toggle</button>
+    </section>
+
+expect_err "type mismatch" in def badFlagStr : Html Unit := <details open="yes"><summary>X</summary></details>
+
+-- 2. Unified `.length` across Array, Bytes, Dict, List, String, Vector, Field, function values, & user structs
+structure CustomLenBox where
+  length : Nat
+
+field NonEmptyArr : Nat[] where xs => xs.length > 0
+field NonEmptyBytes : Bytes where bs => bs.length > 0
+
+fn unifiedLengthCheck(arr : Nat[], bs : Bytes, d : {String: Nat}, ls : List Nat, s : String, v : Vector(3), box : CustomLenBox) -> Nat:
+  let f1 = [1, 2, 3].length
+  let f2 = arr.filter(x => x > 0).length
+  let f3 = ["a", "bb"].map(String.length)
+  let f4 = [[1], [2, 3]].map(Array.length)
+  return arr.length + bs.length + d.length + ls.length + s.length + v.length + box.length + f1 + f2 + f3.length + f4.length
+
+fn fieldLengthCheck(fa : NonEmptyArr, fb : NonEmptyBytes) -> Nat:
+  return fa.length + fb.length
+
+example : unifiedLengthCheck #[1, 0, 2] (ByteArray.mk #[1, 2]) (Dict.ofList [("k", 9)]) [10, 20] "abc" (Vector.zeros 3) ⟨7⟩ = 30 := by cbv
+
+component LengthInvComp:
+  state items : Nat[] = [1, 2]
+  action pushBounded(x : Nat):
+    if items.length < 5:
+      items.push(x)
+  action setAt(i : Nat, v : Nat):
+    if i < items.length:
+      items[i] = v
+  invariant capped: items.length <= 5
+  view:
+    <div>
+      <span>{items.length}</span>
+      <button onClick={() =>
+        if items.length < 5:
+          items.push(9)
+      }>Add</button>
+    </div>
+
+-- 3. Unified JSX inline statement handlers (control flow, loops, mut fn, captures, child events, await, pure)
+enum InlineMode:
+  idle
+  edit(tag : String)
+
+component InlineEventChild:
+  event picked(a : Nat, b : String)
+  view: <button onClick={picked.emit(42, "ok")}>Pick</button>
+
+component InlinePureStmtComp:
+  bind picked : Nat?
+  event ping(n : Nat)
+  view:
+    <div>
+      <button onClick={() =>
+        let base = 5
+        if picked.isNone:
+          picked = some(base)
+        else:
+          picked = none
+      }>Toggle</button>
+      <button onClick={() =>
+        match picked:
+          case none: ping.emit(0)
+          case some(n): ping.emit(n + 1)
+      }>Ping</button>
+    </div>
+
+component UnifiedInlineComp:
+  state count : Nat = 0
+  state items : String[] = ["a", "b"]
+  state scores : {String: Nat} = {}
+  state selected : String? = none
+  state mode : InlineMode = .idle
+  state draft : String = ""
+  state res : Resource String = .ok("loaded")
+  event notif(msg : String)
+  mut fn bumpBy(delta : Nat):
+    count += delta
+  invariant nonNeg: count >= 0
+  view:
+    <div>
+      <button class="ifElse" onClick={if count > 0: count -= 1 else: count = 5}>DecOr5</button>
+      <button class="multiline" onClick={() =>
+        let mut acc = 0
+        for i in range(3):
+          acc += i
+        if acc > 0:
+          count += acc
+        else:
+          pass
+      }>Multi</button>
+      <button class="exprPush" onClick={() => items.push("z")}>Push</button>
+      <button class="exprMutFn" onClick={() => bumpBy(2)}>Bump</button>
+      <button class="exprIfEmit" onClick={() => if count > 0: notif.emit("pos")}>CondEmit</button>
+      <button class="dictMut" onClick={() =>
+        scores["k"] = count
+        if count == 0:
+          scores.remove("k")
+      }>Dict</button>
+      <button class="letElse" onClick={() =>
+        let some(sel) = selected else: return
+        draft = sel
+      }>CopySel</button>
+      <InlineEventChild picked={(a, b) =>
+        if a > 0:
+          count = a
+          draft = b
+      }/>
+      <ul>
+        {for (it, idx) in items.zipIdx:
+          <li key={idx}>
+            <button onClick={() =>
+              selected = some(it)
+              if idx < items.length:
+                items[idx] = it ++ "!"
+            }>{it}</button>
+          </li>
+        }
+      </ul>
+      <div>{items.map(it => <button key={it} onClick={() => draft = it}>{it}</button>)}</div>
+      {if let some(cur) = selected:
+        <button class="ifLetCap" onClick={() => draft = cur}>Use</button>
+      }
+      {match mode:
+        case .idle: <span>idle</span>
+        case .edit(tag): <button class="matchCap" onClick={() => draft = tag}>{tag}</button>
+      }
+      {let doubled = count * 2; <button class="letCap" onClick={() => count = doubled}>Double</button>}
+      <Await of={res} as={loadedVal}>
+        <button class="awaitCap" onClick={() => draft = loadedVal}>{loadedVal}</button>
+      </Await>
+    </div>
+
+component InlineAwaitComp:
+  state items : String[] = ["hello"]
+  state status : String = ""
+  view:
+    <div>
+      {for item in items:
+        <button key={item} onClick={() =>
+          let saved = await PolishRpcSrv.saveItem(item) catch:
+            case _: return
+          status = saved
+        }>{item}</button>
+      }
+    </div>
+
+-- Runtime verification of unified inline handlers
+example : (
+  let u := UnifiedInlineComp.update
+  let s0 := UnifiedInlineComp.init
+  match UnifiedInlineComp.view s0 with
+  | .element "div" _ [
+      .element "button" [_, .on "click" mIfElse] _,
+      .element "button" [_, .on "click" mMulti] _,
+      .element "button" [_, .on "click" mPush] _,
+      .element "button" [_, .on "click" mBump] _,
+      .element "button" [_, .on "click" mCondEmit0] _,
+      .element "button" [_, .on "click" mDict] _,
+      .element "button" [_, .on "click" mLetElse] _,
+      _,
+      .element "ul" _ [.element "li" _ [.element "button" [.on "click" mLoop0] _], _],
+      _, _, _, _, _] =>
+      let (s1, _) := u s0 mIfElse
+      let (s2, _) := u s1 mMulti
+      let (s3, _) := u s2 mPush
+      let (s4, _) := u s3 mBump
+      let (s5, o5) := u s4 mCondEmit0
+      let (s6, _) := u s5 mDict
+      let (s7, _) := u s6 mLoop0
+      let (s8, _) := u s7 mLetElse
+      s1.count == 5 && s2.count == 8 && s3.items.length == 3 && s4.count == 10 &&
+      o5 == some (.notif "pos") && s6.scores["k"] == some 10 &&
+      s7.selected == some "a" && s7.items[0]! == "a!" && s8.draft == "a"
+  | _ => false) = true := by cbv
+
+bad_comp "`onClick` provides no event arguments, but this handler declares 1" BadExtraClickArg :
+  state n : Nat = 0 || view: <button onClick={x => n += 1}>{n}</button>
+bad_comp "inline `if` handler in a pure component requires an `else:` branch" BadPureIfNoElse :
+  bind v : Nat || view: <button onClick={() => if v > 0: v = 0}>{v}</button>
+bad_comp "inline JSX handler" BadInlineInvFail :
+  state n : Nat = 1 || invariant pos: n > 0 || view: <button onClick={() => if n > 0: n = 0}>{n}</button>
+
+check_decls [Html5FlagsValidComp.app_view_eq, LengthInvComp.capped, LengthInvComp.app_view_eq,
+  InlinePureStmtComp.view, UnifiedInlineComp.nonNeg, UnifiedInlineComp.view, InlineAwaitComp.app_view_eq]
 
 end SyntaxChecks

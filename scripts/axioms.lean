@@ -54,7 +54,7 @@ Qed: diff_apply diffChildren_apply applyChildrenTR_toList renderNode_eq_renderNo
   hydrateViewM_spec sanitizeCssAtom_no_comment sanitizeCssSelector_no_comment
   sanitizeInlineCssAtom_no_comment renderStyleSheet_no_lt renderStyleSheet_no_closeSeq
   inlineStyleStr_no_lt inlineStyleStr_no_quote inlineStyleStr_no_closeSeq wcagAAA_implies_wcagAA
-  wcagAA_implies_wcagAALarge roleLacks_canonical tagLacks_canonical roleHasAll_canonical
+  wcagAA_implies_wcagAALarge testIdLacks_canonical tagLacks_canonical testIdHasAll_canonical
   tagHas_canonical noConflictingStyles_canonical ssr_rpc_endpoint_routed ssr_rpc_closure_complete
   rpcQueryKey_injective wsTopicKey_injective safeCanonicalHref_no_markup_or_quote
   escapeHeadMetaValue_no_markup_or_quote renderHeadMeta_empty
@@ -105,6 +105,14 @@ Qed.Server.Http: parseRequestHead_rejects_nul parseOneHeaderLine_rejects_bad_nam
   isOriginMatchingHost_rejects_empty_host isOriginMatchingHost_rejects_bad_scheme
   checkOriginAndFetchSite_rejects_dup checkOriginAndFetchSite_rejects_cross_origin
   checkOriginAndFetchSite_rejects_cross_site
+  corsOriginForRequest_none_without_allowlist corsOriginForRequest_never_wildcard_with_credentials
+  corsOriginForRequest_rejects_wildcard_with_cookie corsOriginForRequest_rejects_crlf
+  isStrictLoopbackOriginFast_spec
+Qed.Cloud: isValidCorsOrigin_rejects_wildcard isValidCorsOrigin_prod_rejects_http_localhost
+  isValidRelProjectPath_rejects_traversal resolveCorsOrigins_dev_stripped_even_with_devFlag
+  resolveCorsOrigins_nondev_ignores_dev_env isValidCsp_rejects_unsafe_eval_and_wildcards
+  resolveAuthOrigin_dev_stripped resolveAuthOrigin_nondev_ignores_dev_env
+  isValidRateLimits_rejects_dup_window_and_zero
 CloudBooks.Catalog: inv_init list_readOnly findAt_readOnly cover_inv order_inv order_twoInv0
   order_mutInv0 addBook_inv addBook_twoInv0 addBook_mutInv0 concurrent_linearizable findAt_ensures
   order_ensures addBook_ensures
@@ -173,7 +181,7 @@ Qed.Auth.Oidc: envelopeTagInfo_domain_separation parseEnvelopeBounds_domain_sepa
   checkNotExpired_rejects_expired parseEnvelopeBounds_rejects_expired
   verifyHmacEnvelopePrepared_rejects_expired verifyHmacEnvelope_rejects_expired
   verifySessionCookieV2Prepared_rejects_expired verifySessionCookieV2_rejects_expired
-Qed.Deploy: validate_rejects_bad_version validate_rejects_unsafe_auth_callback validate_default_ok
+Qed.Deploy: validate_rejects_bad_version validate_rejects_unsafe_auth_callback validate_default_ok isValidCsp_default_ok
 Qed.Base64: decode_encode encode_length encodeUrl_length encode_eq_fast encodeUrl_eq_fast
   decode_eq_fast decodeUrl_eq_fast
 Qed.Str: nat_toString_injective int_toString_injective str_split_sep_inj str_append_ne_of_diff_prefix
@@ -268,6 +276,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 640 do
-    throwError "expected 640 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 655 do
+    throwError "expected 655 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

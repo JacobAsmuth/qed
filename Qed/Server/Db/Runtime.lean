@@ -1072,7 +1072,7 @@ private def rewriteCteForConfig (cfg : DbConfig) (d : SqlCteDef) : SqlCteDef :=
           having? := d.having?.map (·.rewriteQualTbl d.table v.sqlName), orderBy := rewriteOrderSpecsTbl d.table v.sqlName d.orderBy }
   | none => d
 
-/-- Compiles `q` against `cfg`, routing narrow `policy read_meta` / `policy read(cols)` / `policy read(cols) by (...)` /
+/-- Compiles `q` against `cfg`, routing narrow `policy readMeta` / `policy read(cols)` / `policy read(cols) by (...)` /
     `policy count` queries to their locked-down column-restricted views or `SECURITY DEFINER` helpers when present. -/
 def SqlQuery.compileForConfig (cfg : DbConfig) (q : SqlQuery) : String × Array SqlVal :=
   match q with

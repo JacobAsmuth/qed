@@ -21,7 +21,17 @@ theorem flag_safe {msg : Type} (k : String) (p : Bool) (h : isSafeAttrName k = t
 theorem on_safe {msg : Type} (e : String) (m : msg) (h : isSafeAttrName e = true) : (Attr.on e m).valid = true := h
 theorem signalOn_safe {msg : Type} (n e : String) (m : msg) (h : isSafeAttrName e = true) : (Attr.signalOn n e m).valid = true := h
 theorem onValue_safe {msg : Type} (e : String) (f : String → msg) (h : isSafeAttrName e = true) : (Attr.onValue e f).valid = true := h
-theorem valid_attr_nonUrl {msg α : Type} [ToString α] (k : String) (v : α) (h : isSafeAttrName k = true ∧ isUrlAttrName k = false) : (Qed.attr k v : Attr msg).valid = true := attr_nonUrl k (toString v) h
+theorem valid_attr_nonUrl {msg α : Type} [ToAttrVal α] (k : String) (v : α) (h : isSafeAttrName k = true ∧ isUrlAttrName k = false) : (Qed.attr k v : Attr msg).valid = true := ToAttrVal.valid_toAttr k v h.1 h.2
+theorem valid_toStyleAttr_string {msg : Type} (s : String) : (Qed.toStyleAttr (msg := msg) s).valid = true := by
+  unfold Qed.toStyleAttr ToStyleAttr.toStyleAttr instToStyleAttrString; dsimp only; split <;> first | rfl | exact attr_nonUrl "style" s ⟨isSafeAttrName_of_bytes "style" rfl, rfl⟩
+theorem valid_toStyleAttr_optStyle {msg : Type} (o : Option Style) : (Qed.toStyleAttr (msg := msg) o).valid = true := by cases o <;> rfl
+theorem valid_toStyleAttr_optString {msg : Type} (o : Option String) : (Qed.toStyleAttr (msg := msg) o).valid = true := by
+  cases o with | none => rfl | some s => exact valid_toStyleAttr_string s
+theorem isLocalCell_toStyleAttr_string {msg : Type} (s : String) : (Qed.toStyleAttr (msg := msg) s).isLocalCell = false := by
+  unfold Qed.toStyleAttr ToStyleAttr.toStyleAttr instToStyleAttrString; dsimp only; split <;> rfl
+theorem isLocalCell_toStyleAttr_optStyle {msg : Type} (o : Option Style) : (Qed.toStyleAttr (msg := msg) o).isLocalCell = false := by cases o <;> rfl
+theorem isLocalCell_toStyleAttr_optString {msg : Type} (o : Option String) : (Qed.toStyleAttr (msg := msg) o).isLocalCell = false := by
+  cases o with | none => rfl | some s => exact isLocalCell_toStyleAttr_string s
 
 private theorem dite_eq_intro {α β : Type} (f : α → β) (v : β) (c : Prop) [Decidable c]
     (a : c → α) (b : ¬c → α) (ha : ∀ h, f (a h) = v) (hb : ∀ h, f (b h) = v) : f (dite c a b) = v := by by_cases h : c <;> simp [h, ha, hb]
@@ -49,7 +59,7 @@ def normalStepTagOk (t : String) (m2 : TagMode) (reqNoCloseP reqNonInter wantHea
   if m2 == .normal then
     !(tagEqSz 8 "textarea" t || tagEqSz 6 "select" t || tagEqSz 2 "ul" t || tagEqSz 2 "ol" t || tagEqSz 5 "table" t) &&
     ((tagEqSz 1 "p" t || isHeadingTag t) == wantHead) &&
-    ((tagEqSz 1 "a" t || tagEqSz 6 "button" t || tagEqSz 7 "details" t || tagEqSz 7 "summary" t) == wantInter)
+    ((tagEqSz 1 "a" t || tagEqSz 6 "button" t || tagEqSz 7 "summary" t) == wantInter)
   else
     !wantHead &&
     (if tagEqSz 8 "textarea" t then m2 == .textarea && wantInter
@@ -64,7 +74,7 @@ private theorem mk_normalStep (t : String) (m2 : TagMode) (reqNoCloseP reqNonInt
     stepHtmlCtx { mode := .normal, inP := p, interactive := i, inForm := f } t = some { mode := m2, inP := p', interactive := i', inForm := f } := by
   simp only [normalStepTagOk, tagEqSz_eq 3 "svg" rfl, tagEqSz_eq 2 "dl" rfl, tagEqSz_eq 4 "form" rfl,
     tagEqSz_eq 5 "label" rfl, tagEqSz_eq 8 "textarea" rfl, tagEqSz_eq 6 "select" rfl, tagEqSz_eq 2 "ul" rfl, tagEqSz_eq 2 "ol" rfl,
-    tagEqSz_eq 5 "table" rfl, tagEqSz_eq 1 "p" rfl, tagEqSz_eq 1 "a" rfl, tagEqSz_eq 6 "button" rfl, tagEqSz_eq 7 "details" rfl,
+    tagEqSz_eq 5 "table" rfl, tagEqSz_eq 1 "p" rfl, tagEqSz_eq 1 "a" rfl, tagEqSz_eq 6 "button" rfl,
     tagEqSz_eq 7 "summary" rfl, Bool.and_eq_true] at h
   rcases h with ⟨⟨⟨⟨⟨⟨hsB, hfb⟩, hc⟩, hsp⟩, hcp⟩, hni⟩, hm⟩
   have hs := isSafeTagName_of_bytes t hsB
@@ -77,7 +87,7 @@ private theorem mk_normalStep (t : String) (m2 : TagMode) (reqNoCloseP reqNonInt
     simp only [Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_false_iff, beq_iff_eq] at hm
     rcases hm with ⟨⟨⟨⟨⟨⟨hta, hsel⟩, hul⟩, hol⟩, htbl⟩, hhd⟩, hint⟩
     have hP : (p || t == "p" || isHeadingTag t) = p' := by rw [Bool.or_assoc, hhd, hp']
-    have hI : (i || t == "a" || t == "button" || t == "details" || t == "summary") = i' := by simp only [Bool.or_assoc] at hint ⊢; rw [hint, hi']
+    have hI : (i || t == "a" || t == "button" || t == "summary") = i' := by simp only [Bool.or_assoc] at hint ⊢; rw [hint, hi']
     simp only [hta, hsel, hul, hol, htbl, hP, hI, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
   · simp only [Bool.and_eq_true, Bool.not_eq_true'] at hm; rcases hm with ⟨rfl, hstep⟩; simp only [Bool.or_false] at hp'; subst hp'
     repeat (split at hstep <;> first
@@ -148,7 +158,7 @@ local macro_rules
             some { mode := $m2, inP := if $rst then false else p, interactive := i, inForm := f } :=
           mk_modeStep $m1 $m2 $s $rst rfl rfl rfl p i f)
 
-qedGenSnu (snu_dataRole, "data-role") (snu_dataQedLink, "data-qed-link") (snu_dataInvalid, "data-invalid")
+qedGenSnu (snu_dataTestid, "data-testid") (snu_dataQedLink, "data-qed-link") (snu_dataInvalid, "data-invalid")
   (snu_value, "value") (snu_placeholder, "placeholder") (snu_name, "name") (snu_alt, "alt") (snu_title, "title")
   (snu_style, "style") (snu_type, "type") (snu_class, "class") (snu_id, "id") (snu_for, "for") (snu_role, "role")
   (snu_ariaLabel, "aria-label") (snu_ariaLabelledby, "aria-labelledby") (snu_ariaInvalid, "aria-invalid")

@@ -127,7 +127,7 @@ private def migrateUsage : String :=
   "Options:\n" ++
   "  --env <env>               dev | preview | staging | prod (shorthand: --dev; auto-uses dev locally if no prod URL set)\n" ++
   "  --url <pg-url>            Explicit PostgreSQL connection URL\n" ++
-  "  --runtime-role <role>     Runtime PostgreSQL role for two-role `migration_url` grants\n" ++
+  "  --runtime-role <role>     Runtime PostgreSQL role for two-role `migrationUrl` grants\n" ++
   "  --db <name>               Target a specific `database` block\n" ++
   "  --mod <module>            Root Lean module (default: auto-detected)\n" ++
   "  --deploy <name>           Select a `deploy` block when multiple exist\n" ++

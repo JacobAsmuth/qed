@@ -14,7 +14,7 @@ private theorem isPreview_imp_not_isProd {e : EnvInstance} (h : e.isPreview = tr
 
 private theorem compileInfra_binding_mem {key : DeployKey} {buildHash : String} {spec : DeploySpec} {m : Qed.Deploy.DeployManifest} {b : GcpIamBinding}
     (hb : b ∈ (compileInfra key buildHash spec m).bindings) :
-    let assetIsPublic := !(key.env.isPreview && spec.preview.protection == .team_only)
+    let assetIsPublic := !(key.env.isPreview && spec.preview.protection == .teamOnly)
     (∃ s ∈ (m.footprintFor key.env.toDeployEnv).secrets.map (·.envVar), b = { principal := .runtimeSa key, role := .secretManagerAccessor, resource := .secret key s }) ∨
     (∃ dbName ∈ (m.footprintFor key.env.toDeployEnv).managedDbs.map Prod.fst, b = { principal := .runtimeSa key, role := .cloudSqlClient, resource := .cloudSqlDb (clusterForEnv key.env) key dbName }) ∨
     b = { principal := .edgeRouter, role := .runInvoker, resource := .cloudRun key } ∨
@@ -105,7 +105,7 @@ private theorem mapped_no_public_non_assets {plans : List GcpPlan} {st : GcpPoli
     ¬ st.canReach p perm r := fun hreach => by
   rcases mapped_canReach_elim hcompiled hB hreach with ⟨key, _, spec, _, b, _, hbPlan, hbp, hbr, _⟩; rw [hpr b] at hbp
   rcases compileInfra_binding_mem hbPlan with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩ | rfl | rfl | rfl <;> try (rcases hpub with rfl | rfl <;> cases hbp)
-  rw [hasset] at hbr; dsimp only at hbp hbr; cases hpubA : !(key.env.isPreview && spec.preview.protection == .team_only)
+  rw [hasset] at hbr; dsimp only at hbp hbr; cases hpubA : !(key.env.isPreview && spec.preview.protection == .teamOnly)
   · simp [hpubA] at hbp; rcases hpub with rfl | rfl <;> cases hbp
   · simp [hpubA] at hbr; rcases hbr with rfl | hProj; (simp [GcpResource.isPublicAsset] at hnotAsset); cases hProj
 

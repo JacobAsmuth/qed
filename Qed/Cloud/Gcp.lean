@@ -64,12 +64,12 @@ theorem ScaleSpec.validate_default_ok : ({} : ScaleSpec).validate = .ok () := rf
 
 /-! ### 2. Preview & Top-Level `DeploySpec` -/
 
-inductive PreviewProtection where | team_only | pub
+inductive PreviewProtection where | teamOnly | pub
 deriving Inhabited, DecidableEq
 
 structure PreviewSpec where
   (enabled : Bool := true) (subdomain? : Option String := some "preview") (host? : Option HostPattern := none)
-  (protection : PreviewProtection := .team_only) (ttlSec : Nat := 7 * 86400)
+  (protection : PreviewProtection := .teamOnly) (ttlSec : Nat := 7 * 86400)
 deriving Inhabited, DecidableEq
 
 abbrev PreviewSpec.subdomain (p : PreviewSpec) : Option String := p.subdomain?

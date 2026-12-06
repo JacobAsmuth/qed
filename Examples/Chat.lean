@@ -46,9 +46,6 @@ style botBubble extends bubbleBase:
   border: 1px solid Ui.Theme.border
   invariant contrast >= 7.0
 
-@[expose] public def bubbleStyle (role : String) : Style :=
-  if role == "user" then userBubble else botBubble
-
 style composer:
   display: flex
   align-items: flex-start
@@ -59,7 +56,7 @@ style composerInput:
 
 component Bubble:
   prop turn : Turn
-  view: <div {bubbleStyle(turn.role)}>{turn.content}</div>
+  view: <div style={userBubble if turn.role == "user" else botBubble}>{turn.content}</div>
 
 end Chat
 
@@ -67,36 +64,33 @@ component Chat:
   state turns   : Turn[]
   state draft   = ""
   state pending = false
+  let trimmed   = draft.trim()
 
   action send:
-    if not draft.trimmed.isEmpty:
-      let convo = turns.push(Turn(role="user", content=draft.trimmed))
+    if not trimmed.isEmpty:
+      let convo = turns.push(Turn(role="user", content=trimmed))
       turns = convo.push(Turn(role="assistant", content=""))
       draft = ""
       pending = true
       Cmd.streamJson("/v1/chat/completions", ChatReq(model="qed-mock", stream=true, messages=convo), .chunk, .done)
   action chunk(raw: String):
     let d = Json.pathStr(raw, "choices.0.delta.content")
-    turns = turns.modify(turns.size - 1, t => { t with content = t.content ++ d })
+    turns = turns.modify(turns.length - 1, t => { t with content = t.content ++ d })
   action done: pending = false
 
-  invariant streamSafe: pending -> turns.size > 0
+  invariant streamSafe: pending -> turns.length > 0
 
   view:
-    <main {Ui.Theme} {Chat.shell}>
+    <main style={[Ui.Theme, Chat.shell]}>
       <Ui.Card title="Streaming Chat" subtitle="SSE token stream with verified non-empty turns"
         headerAction={<Ui.Badge tone={.info if pending else .neutral}>{"Streaming" if pending else "Ready"}</Ui.Badge>}>
         {if turns.isEmpty:
-          <div {Chat.logStyle}>
-            <Ui.EmptyState title="No messages yet" description="Send a prompt below to start a streamed conversation."/>
-          </div>
+          <Ui.EmptyState title="No messages yet" description="Send a prompt below to start a streamed conversation." style={Chat.logStyle}/>
         else:
-          <div {Chat.logStyle}>{for t in turns: <Bubble turn={t}/>}</div>}
-        <div {Chat.composer}>
-          <div {Chat.composerInput}>
-            <Ui.Input ariaLabel="Message" placeholder="Message the model..." bind:value={draft}/>
-          </div>
-          <Ui.Button variant={.primary} loading={pending} disabled={draft.trimmed.isEmpty} onClick={.send}>Send</Ui.Button>
+          <div style={Chat.logStyle}>{for t in turns: <Bubble turn={t}/>}</div>}
+        <div style={Chat.composer}>
+          <Ui.Input ariaLabel="Message" placeholder="Message the model..." bind:value={draft} style={Chat.composerInput}/>
+          <Ui.Button variant={.primary} loading={pending} disabled={trimmed.isEmpty} onClick={.send}>Send</Ui.Button>
         </div>
       </Ui.Card>
     </main>

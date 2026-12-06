@@ -236,6 +236,7 @@ structure OidcAuthSpec where
   (providers : List String := []) (sessionTtlSec : Nat := 86400)
   (loginPath : String := "/_qed/auth/login") (callbackPath : String := "/_qed/auth/callback")
   (logoutPath : String := "/_qed/auth/logout") (mePath : String := "/_qed/auth/me") (claims : List AuthClaimSpec := [])
+  (originDev? originPreview? originStaging? originProd? : Option String := none)
 deriving Inhabited
 
 abbrev OidcAuthSpec.sessionTtl (s : OidcAuthSpec) : Qed.Duration := Qed.Duration.ofSec s.sessionTtlSec

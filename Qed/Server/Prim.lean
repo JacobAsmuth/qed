@@ -170,7 +170,7 @@ structure WsStepOut (Frag : Type) where
   (consumed : Nat) (outWire : ByteArray) (closeFlag : Nat) (fragState : Frag) (subOps : Array WsSubOp)
 
 @[extern "qed_server_run"] opaque serveNativeCore {Req Ctx Frag : Type}
-    (host : @& String) (port : UInt16) (numWorkers : UInt32) (initFrag : Frag)
+    (host : @& String) (port : UInt16) (numWorkers : UInt32) (rlRules : @& ByteArray) (proxyHops : UInt8) (initFrag : Frag)
     (onHead : ByteArray → ByteArray → String → Nat → IO (HttpHeadAction Req Ctx))
     (onBody : Req → ByteArray → String → IO (ByteArray × ByteArray))
     (onWsBytes : Ctx → ByteArray → Frag → Array (Nat × String × ByteArray) → Nat → IO (WsStepOut Frag))
@@ -182,7 +182,7 @@ def serveNative {Req Ctx Frag : Type} (host : String) (port : UInt16) (numWorker
     (onWsBytes : Ctx → ByteArray → Frag → Array (Nat × String × ByteArray) → IO (WsStepOut Frag))
     (onWsLeave : Ctx → String → ByteArray → IO Unit)
     (onWsProject : Option (Ctx → String → ByteArray → ByteArray → Option (Option ByteArray))) : IO UInt32 :=
-  serveNativeCore host port numWorkers initFrag (fun h _ ip inl => onHead h ip inl)
+  serveNativeCore host port numWorkers ByteArray.empty 255 initFrag (fun h _ ip inl => onHead h ip inl)
     (fun r b ip => return (← onBody r b ip, ByteArray.empty)) (fun ctx rx frag subs _ => onWsBytes ctx rx frag subs) onWsLeave onWsProject
 
 end Qed.Server.Prim

@@ -40,28 +40,25 @@ open Lean Parser Qed.Lang
 private abbrev pExpr (p : Nat := 0) : Parser := categoryParser `qedExpr p
 private abbrev pType : Parser := withPosition (categoryParser `qedType 0)
 private abbrev pPat  : Parser := categoryParser `qedPat 0
-@[noinline] private def pNode (k : Name) (p : Parser) : Parser := node k (withPosition p)
-@[noinline] private def kwNode (k kw : Name) (p : Parser) : Parser := node k (withPosition (atomic (identEq kw) >> p))
-private def compParam     : Parser := node `Qed.componentParam (ident >> ":" >> pType)
+private def compParam     : Parser := typedParam `Qed.componentParam
 private def compParamsOpt : Parser := optional (checkLineEq >> "(" >> commaSep compParam >> ")")
 def compIfLet             : Parser := node `Qed.compIfLet (atomic (symbol "let" >> pPat >> "=") >> pExpr >> optional ("," >> sepBy1 pExpr ","))
 private def compIfCond    : Parser := node `Qed.compIfCond (atomic (symbol "if") >> (compIfLet <|> sepBy1 pExpr ","))
 private def compInvName   : Parser := node `Qed.compInvName (ident >> ":")
 private def compInvProveCaseP : Parser :=
-  pNode `Qed.compInvProveCase (atomic (kw "case" >> sepBy1 ident "," >> ":") >> checkColGt "expected indented proof tactics" >> Parser.Tactic.tacticSeq)
+  posNode `Qed.compInvProveCase (atomic (kw "case" >> sepBy1 ident "," >> ":") >> checkColGt "expected indented proof tactics" >> Parser.Tactic.tacticSeq)
 private def compInvProveClause : Parser :=
   node `Qed.compInvProveClause (
     atomic (checkColGt "expected indented `prove:` block" >> identEq `prove >> ":") >>
     checkColGt "expected indented proof tactics or `case <action>:` proofs" >>
     (node `Qed.compInvProveCases (many1Indent compInvProveCaseP) <|> node `Qed.compInvProveTac Parser.Tactic.tacticSeq))
-def compForEachInvClause : Parser := pNode `Qed.compForEachInvClause (
-  atomic (identEq `invariant >> compInvName >> pExpr >> kw "for_each" >> ident) >>
-  optional (kw "holds_in" >> identEq `view) >> optional (kw "using" >> ident) >> qedOptProof)
-def compInvariantClause : Parser := pNode `Qed.compInvariantClause (
-  atomic (identEq `invariant >> compInvName) >> sepBy1 pExpr "," >>
-  optional (kw "holds_in" >> identEq `view >> optional (kw "assuming" >> pExpr)) >>
-  optional (kw "using" >> "[" >> sepBy termParser "," >> "]") >>
-  optional compInvProveClause)
+def compInvariantClause : Parser := posNode `Qed.compInvariantClause (
+  atomic (identEq `invariant >> compInvName) >> pExpr >> (
+    node `Qed.compForEachTail (atomic (kw "forEach") >> ident >> optional (kw "holdsIn" >> identEq `view) >> optional (kw "using" >> ident) >> qedOptProof) <|>
+    node `Qed.compInvTail (many ("," >> pExpr) >>
+      optional (kw "holdsIn" >> identEq `view >> optional (kw "assuming" >> pExpr)) >>
+      optional (kw "using" >> "[" >> sepBy termParser "," >> "]") >>
+      optional compInvProveClause)))
 private def compExRecord : Parser := node `Qed.compExRecord ("{" >> commaSep (node `Qed.compExAssign (ident >> "=" >> pExpr)) >> "}")
 private def compExStep : Parser :=
   node `Qed.compExOnReply (atomic (identEq `on >> ident >> "=>") >> (
@@ -70,12 +67,11 @@ private def compExStep : Parser :=
     node `Qed.compExReplyErr (atomic (identEq `error) >> checkNoWsBefore "" >> "(" >> pExpr >> ")"))) <|>
   pExpr 55
 private def compExBlockItem : Parser :=
-  pNode `Qed.compExWithProps   (atomic (symbol "with" >> identEq `props >> "=") >> (atomic compExRecord <|> pExpr)) <|>
-  pNode `Qed.compExWithState   (atomic (symbol "with" >> identEq `state >> "=") >> (atomic compExRecord <|> pExpr)) <|>
-  pNode `Qed.compExExpectEmits (atomic (identEq `expect >> identEq `emits) >> pExpr) <|>
-  pNode `Qed.compExExpect      (atomic (identEq `expect >> notFollowedBy (identEq `emits) "emits") >> pExpr) <|>
-  pNode `Qed.compExStepItem    (notFollowedBy (symbol "with" <|> identEq `expect <|> identEq `prove) "step" >> sepBy1 compExStep ",")
-def compExampleClause : Parser := pNode `Qed.compExampleClause (
+  posNode `Qed.compExWithProps (atomic (symbol "with" >> identEq `props >> "=") >> (atomic compExRecord <|> pExpr)) <|>
+  posNode `Qed.compExWithState (atomic (symbol "with" >> identEq `state >> "=") >> (atomic compExRecord <|> pExpr)) <|>
+  posNode `Qed.compExExpect    (atomic (identEq `expect) >> optional (identEq `emits) >> pExpr) <|>
+  posNode `Qed.compExStepItem  (notFollowedBy (symbol "with" <|> identEq `expect <|> identEq `prove) "step" >> sepBy1 compExStep ",")
+def compExampleClause : Parser := posNode `Qed.compExampleClause (
   atomic (symbol "example" >> ident) >>
   optional (checkNoWsBefore "" >> "(" >> commaSep1 compParam >> ")") >>
   optional (symbol "where" >> sepBy1 pExpr ",") >> ":" >>
@@ -85,38 +81,39 @@ def compExampleClause : Parser := pNode `Qed.compExampleClause (
   qedOptProof)
 
 private def compHeadDirective : Parser :=
-  kwNode `Qed.compHeadTitle `title pExpr <|> kwNode `Qed.compHeadDescription `description pExpr <|>
-  kwNode `Qed.compHeadCanonical `canonical pExpr <|> kwNode `Qed.compHeadStatus `status pExpr <|>
-  pNode `Qed.compHeadMeta (atomic (symbol "meta") >> pExpr >> "," >> pExpr) <|>
+  posNode `Qed.compHeadSimple (atomic (identEq `title <|> identEq `description <|> identEq `canonical <|> identEq `status) >> pExpr) <|>
+  posNode `Qed.compHeadMeta (atomic (symbol "meta") >> pExpr >> "," >> pExpr) <|>
   kwNode `Qed.compHeadRedirect `redirect (pExpr >> optional ("," >> identEq `status >> "=" >> pExpr))
 
-def compInvAny : Parser := compForEachInvClause <|> compInvariantClause <|> compExampleClause
+def compInvAny : Parser := compInvariantClause <|> compExampleClause
 def compClause : Parser :=
   kwNode `Qed.compSessionClause `session (ident >> optional (":" >> pType)) <|>
-  pNode `Qed.compFieldClause (
+  posNode `Qed.compFieldClause (
     (atomic (identEq `state) <|> atomic (identEq `ephemeral) <|> atomic (identEq `prop) <|> atomic (identEq `bind) <|> atomic (identEq `collection)) >>
     ident >> optional (":" >> pType) >> optional ("=" >> pExpr)) <|>
+  posNode `Qed.compLetClause (atomic (symbol "let" >> optional (kw "mut") >> qedLetBinder >> optional (":" >> pType) >> "=") >> pExpr) <|>
   kwNode `Qed.compKeyClause `key ident <|>
   kwNode `Qed.compEventClause `event (ident >> compParamsOpt) <|>
   kwNode `Qed.compStartClause `start ((checkLineEq <|> checkColGt) >> pExpr) <|>
   kwNode `Qed.compRouteClause `route (optional ident >> optional (":" >> pType) >> "=" >> pExpr >> optional (":" >> many1 (checkColGt >> qedStmtCase))) <|>
-  pNode `Qed.compPortOutClause (atomic (identEq `port >> ident >> ":") >> pType) <|>
-  pNode `Qed.compPortInClause (atomic (identEq `port >> ident >> "(") >> ident >> ":" >> pType >> ")" >> ":" >> qedSuite) <|>
-  pNode `Qed.compRpcQueryClause (atomic (identEq `query >> ident >> optional (":" >> pType) >> "=") >> ident >> "(" >> commaSep pExpr >> ")" >> optional compIfCond) <|>
-  pNode `Qed.compSubscribeClause (
+  posNode `Qed.compPortClause (atomic (identEq `port >> ident) >> (
+    node `Qed.compPortOutTail (":" >> pType) <|>
+    node `Qed.compPortInTail ("(" >> ident >> ":" >> pType >> ")" >> ":" >> qedSuite))) <|>
+  posNode `Qed.compRpcQueryClause (atomic (identEq `query >> ident >> optional (":" >> pType) >> "=") >> ident >> "(" >> commaSep pExpr >> ")" >> optional compIfCond) <|>
+  posNode `Qed.compSubscribeClause (
     atomic (identEq `subscribe >> ident >> "=") >> ident >> "(" >> commaSep pExpr >> ")" >> optional compIfCond >>
-    optional (":" >> checkColGt "expected indented `subscribe` handlers" >> many1Indent (
-      pNode `Qed.compSubReconnect (atomic (kw "reconnect") >> pExpr) <|>
-      kwNode `Qed.compSubOnJoin `on_join (optional (checkLineEq >> "(" >> qedBinder >> ")") >> ":" >> qedSuite) <|>
-      kwNode `Qed.compSubOnMsg `on_message ("(" >> qedBinder >> ")" >> ":" >> qedSuite) <|>
-      kwNode `Qed.compSubOnStatus `on_status ("(" >> qedBinder >> ")" >> ":" >> qedSuite)))) <|>
-  pNode `Qed.compStyleClause (
+    optional (indentedBlock "expected indented `subscribe` handlers" (
+      reconnectClause `Qed.compSubReconnect <|>
+      kwNode `Qed.compSubOnJoin `onJoin (optional (checkLineEq >> "(" >> qedBinder >> ")") >> ":" >> qedSuite) <|>
+      kwNode `Qed.compSubOnMsg `onMessage ("(" >> qedBinder >> ")" >> ":" >> qedSuite) <|>
+      kwNode `Qed.compSubOnStatus `onStatus ("(" >> qedBinder >> ")" >> ":" >> qedSuite)))) <|>
+  posNode `Qed.compStyleClause (
     atomic (identEq `style >> ident) >> optional Qed.StyleDsl.styleExtendsClause >> ":" >> Qed.StyleDsl.cssBlockItems) <|>
   kwNode `Qed.compStylesheetClause `stylesheet strLit <|>
-  pNode `Qed.compHeadClause (
-    atomic (identEq `head >> ":") >> checkColGt "expected indented `head` directives" >>
-    many1Indent (pNode `Qed.compHeadCase (atomic (kw "case") >> qedCasePats >> ":" >> checkColGt "expected indented `head` directives" >> many1Indent compHeadDirective) <|> compHeadDirective)) <|>
-  pNode `Qed.compFnClause (atomic (optional (kw "mut") >> identEq `fn) >> ident >> compParamsOpt >> optional ("->" >> pType) >> ":" >> qedSuite) <|>
+  posNode `Qed.compHeadClause (
+    atomic (identEq `head) >> indentedBlock "expected indented `head` directives"
+      (posNode `Qed.compHeadCase (atomic (kw "case") >> qedCasePats >> indentedBlock "expected indented `head` directives" compHeadDirective) <|> compHeadDirective)) <|>
+  posNode `Qed.compFnClause (atomic (optional (kw "mut") >> identEq `fn) >> ident >> compParamsOpt >> optional ("->" >> pType) >> ":" >> qedSuite) <|>
   kwNode `Qed.compActionClause `action (ident >> compParamsOpt >> ":" >> qedSuite) <|>
   compInvAny
 
@@ -204,7 +201,7 @@ def matchSpecDispatchMarker? (st : Syntax) : Option Nat := if st.getKind == qedS
 def staticRootTag? (body : Syntax) : Option String :=
   if body.getKind == ``Qed.Jsx.qedExprJsx || body.getKind == ``Qed.Jsx.jsxTerm then
     let el := body.getArg 0
-    if el.getKind == ``Qed.Jsx.selfClosing || el.getKind == ``Qed.Jsx.withChildren then
+    if el.getKind == ``Qed.Jsx.jsxTag then
       let tag := atomStr (el.getArg 1); if !tag.isEmpty && !tag.front.isUpper then some tag else none
     else none
   else none
@@ -215,9 +212,8 @@ def mkJsxAttrExpr (name : String) (val : Term) : Syntax :=
   Syntax.node .none ``Qed.Jsx.attrNamed #[Syntax.node .none `Qed.Jsx.jsxName #[Syntax.atom .none name], Syntax.node .none nullKind #[Syntax.atom .none "=", mkJsxAttrValNode val]]
 def rebuildJsxEl (stx : Syntax) (attrs : Array Syntax) (kids? : Option Syntax) : Syntax :=
   let info := stx.getHeadInfo; let aNode := Syntax.node info nullKind attrs
-  match kids? with
-  | none    => Syntax.node info stx.getKind #[stx.getArg 0, stx.getArg 1, aNode, stx.getArg 3]
-  | some kn => Syntax.node info stx.getKind #[stx.getArg 0, stx.getArg 1, aNode, stx.getArg 3, kn, stx.getArg 5, stx.getArg 6]
+  let tail := match kids? with | none => stx.getArg 3 | some kn => setStxArg (stx.getArg 3) 1 kn
+  Syntax.node info stx.getKind #[stx.getArg 0, stx.getArg 1, aNode, tail]
 
 inductive ClassifiedCompProp where
   | bindProp (name : Name) (valTerm setTerm : Term)
@@ -235,6 +231,63 @@ def classifyCompPropPure (evSigs : Array CompEventSig) (nm : String) (v : Term) 
     `(Lean.Parser.Term.matchAltExpr| | $(mkIdent (baseName ++ `Out ++ arm.ctor)) $patTerms* => some ($(← Qed.Lang.mkAppTermsPure arm.handler patTerms)))
   if arms.size < totalCtors then alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => none))
   `(match $outVar:ident with $[$alts:matchAlt]*)
+
+def mkPassSt (info : SourceInfo) : Syntax := Syntax.node info ``qedStmtPass #[Syntax.atom info "pass"]
+def packSuite (refStx : Syntax) (stmts : Array Syntax) : Syntax :=
+  let i := SourceInfo.fromRef refStx; Syntax.node i `Qed.Lang.suite #[Syntax.node i nullKind (if stmts.isEmpty then #[mkPassSt i] else stmts)]
+
+inductive ViewBinderFrame where
+  | forIter (pat scrut : Syntax) (names : Array Name)
+  | ifLet (pat scrut : Syntax) (names : Array Name)
+  | matchArm (scruts : Array Syntax) (allArmPats : Array (Array (Array Syntax))) (activeIdx : Nat) (names : Array Name)
+  | letBind (binder : Syntax) (ty? : Option Syntax) (val : Syntax) (names : Array Name)
+  | awaitAs (ofStx : Syntax) (asId : Ident)
+  | awaitErr (errId : Ident)
+  | lamInCall (callStx : Syntax) (argIdx : Nat) (params : Array (Syntax × Option Syntax)) (names : Array Name)
+  | lamBind (params : Array (Syntax × Option Syntax)) (names : Array Name)
+
+def ViewBinderFrame.boundNames : ViewBinderFrame → Array Name
+  | .forIter _ _ ns | .ifLet _ _ ns | .matchArm _ _ _ ns | .letBind _ _ _ ns | .lamInCall _ _ _ ns | .lamBind _ ns => ns
+  | .awaitAs _ id | .awaitErr id => #[id.getId.eraseMacroScopes]
+
+def pendingCapTyName : Name := `_qed_pending_cap_ty
+
+def extractLamParamList (lamStx : Syntax) : Array (Syntax × Option Syntax) :=
+  match lamStx.getKind with
+  | `Qed.Jsx.jsxLamMany | ``qedLamN =>
+      (lamStx.getArg 1).getSepArgs.map fun p => (p.getArg 0, if (p.getArg 1).getNumArgs == 2 then some ((p.getArg 1).getArg 1) else none)
+  | `Qed.Jsx.jsxLamOne | ``qedLam1 => #[(lamStx.getArg 0, none)]
+  | _ => #[]
+
+def extractJsxLamParams (optNode : Syntax) : Array (Syntax × Option Syntax) :=
+  if optNode.getNumArgs == 0 then #[] else extractLamParamList (optNode.getArg 0)
+
+def stripExprLam (e : Syntax) : Array (Syntax × Option Syntax) × Syntax :=
+  let u := unwrapParens1 e
+  if u.getKind == ``qedLam1 then (extractLamParamList u, u.getArg 2)
+  else if u.getKind == ``qedLamN then (extractLamParamList u, u.getArg 4)
+  else (#[], u)
+
+partial def exprToHandlerStmts (e : Syntax) : Array Syntax :=
+  let u := unwrapParens1 e; let i := SourceInfo.fromRef u
+  match u.getKind with
+  | ``qedExprLet =>
+      #[Syntax.node i ``qedStmtLet #[u.getArg 0, u.getArg 1, u.getArg 2, u.getArg 3, u.getArg 4, Syntax.node i nullKind #[]]] ++ exprToHandlerStmts (u.getArg 6)
+  | ``qedExprIf =>
+      let elifs' := (u.getArg 4).getArgs.map fun el =>
+        Syntax.node (SourceInfo.fromRef el) `Qed.Lang.elifClause #[el.getArg 0, el.getArg 1, el.getArg 2, packSuite el (exprToHandlerStmts (el.getArg 3))]
+      let optE := u.getArg 5
+      let optE' := if optE.getNumArgs == 3 then Syntax.node i nullKind #[optE.getArg 0, optE.getArg 1, packSuite u (exprToHandlerStmts (optE.getArg 2))] else optE
+      #[Syntax.node i ``qedStmtIf #[u.getArg 0, u.getArg 1, u.getArg 2, packSuite u (exprToHandlerStmts (u.getArg 3)), Syntax.node i nullKind elifs', optE']]
+  | ``qedExprMatch =>
+      let cases' := (u.getArg 3).getArgs.map fun c =>
+        Syntax.node (SourceInfo.fromRef c) ``qedStmtCase #[c.getArg 0, c.getArg 1, c.getArg 2, packSuite c (exprToHandlerStmts (c.getArg 3))]
+      #[Syntax.node i ``qedStmtMatch #[u.getArg 0, u.getArg 1, u.getArg 2, Syntax.node i nullKind cases']]
+  | ``qedExprFor =>
+      match patToLetBinder? true (u.getArg 1) with
+      | some b => #[Syntax.node i ``qedStmtFor #[u.getArg 0, b, u.getArg 2, u.getArg 3, u.getArg 4, packSuite u (exprToHandlerStmts (u.getArg 5))]]
+      | none => #[Syntax.node i ``qedStmtExpr #[u]]
+  | _ => #[Syntax.node i ``qedStmtExpr #[u]]
 
 end CompElab
 

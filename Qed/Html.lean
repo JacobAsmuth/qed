@@ -1278,7 +1278,7 @@ def stepHtmlCtx (ctx : HtmlCtx) (tag : String) : Option HtmlCtx :=
         else if tag == "svg" then some { ctx with mode := .svg } else if isStyleTag tag then some { ctx with mode := .rawStyle }
         else if tag == "textarea" then some { ctx with mode := .textarea, interactive := true } else if tag == "select" then some { ctx with mode := .select, interactive := true }
         else if tag == "ul" || tag == "ol" then some { ctx with mode := .ulOl } else if tag == "dl" then some { ctx with mode := .dl } else if tag == "table" then some { ctx with mode := .table }
-        else some { mode := .normal, inP := ctx.inP || tag == "p" || isHeadingTag tag, interactive := ctx.interactive || tag == "a" || tag == "button" || tag == "details" || tag == "summary", inForm := ctx.inForm || tag == "form" }
+        else some { mode := .normal, inP := ctx.inP || tag == "p" || isHeadingTag tag, interactive := ctx.interactive || tag == "a" || tag == "button" || tag == "summary", inForm := ctx.inForm || tag == "form" }
 
 def validTextIn (ctx : HtmlCtx) (s : String) : Bool := match ctx.mode with | .normal | .option | .textarea | .svg => true | .rawStyle => !containsCloseSeq (Str.toChars s) | _ => s == ""
 

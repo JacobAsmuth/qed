@@ -97,7 +97,7 @@ def select (options : List (String × String)) : Codec String :=
 
 def radios (group : String) (options : List (String × String)) : Codec String :=
   mkSimpleCodec (fun s => if options.any (·.1 == s) then some s else none)
-    (fun raw set => el "div" [cls "qed-radios", ariaRole "radiogroup"] (options.map fun (v, lbl) => el "label" [] [el "input" [type' "radio", Qed.name group, value v, checked (raw == v), onChange set], lbl]))
+    (fun raw set => el "div" [cls "qed-radios", role "radiogroup"] (options.map fun (v, lbl) => el "label" [] [el "input" [type' "radio", Qed.name group, value v, checked (raw == v), onChange set], lbl]))
     (fun inForm _ _ => validIn_nf (m := .normal) (p := false) (inter := false) inForm rfl (hv := av_cons rfl (av_cons (av_kv "role" _))) (hk := Html.validListIn_map_intro _ _ _ fun _ =>
       validIn_nf (m := .normal) (p := false) (inter := false) inForm rfl (hk := by
         simp only [Html.validListIn, Bool.and_true, Bool.and_eq_true]
@@ -123,7 +123,7 @@ def formFieldRow {msg : Type} (inForm wrapLabel bad : Bool) (label err : String)
   if inForm then
     [el (if wrapLabel then "label" else "fieldset") [cls "qed-field", attr "data-invalid" (if bad then "true" else "false")]
       ([el (if wrapLabel then "span" else "legend") [cls "qed-label"] [label], withAriaInvalid bad ctrl] ++
-       if bad then [el "span" [cls "qed-error", ariaRole "alert"] [err]] else [])]
+       if bad then [el "span" [cls "qed-error", role "alert"] [err]] else [])]
   else []
 
 @[simp] theorem formFieldRow_validListIn {msg : Type} (ctxInForm inForm wrapLabel bad : Bool)
@@ -131,7 +131,7 @@ def formFieldRow {msg : Type} (inForm wrapLabel bad : Bool) (label err : String)
     Html.validListIn ⟨.normal, false, false, ctxInForm⟩ (formFieldRow inForm wrapLabel bad label err ctrl) = true := by
   cases inForm with | false => rfl | true =>
     have hLbl : Html.validIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (el (if wrapLabel then "span" else "legend") [cls "qed-label"] [label]) = true := by cases wrapLabel <;> exact validIn_nf ctxInForm rfl
-    have hTail : Html.validListIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (if bad then [el "span" [cls "qed-error", ariaRole "alert"] [err]] else []) = true := by
+    have hTail : Html.validListIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (if bad then [el "span" [cls "qed-error", role "alert"] [err]] else []) = true := by
       cases bad with | false => rfl | true => simp only [ite_true, Html.validListIn, Bool.and_true]; exact validIn_nf ctxInForm rfl (hv := av_cons rfl (av_cons (av_kv "role" _)))
     have hStep : stepHtmlCtx ⟨.normal, false, false, ctxInForm⟩ (if wrapLabel then "label" else "fieldset") = some ⟨.normal, false, false, ctxInForm⟩ := by cases wrapLabel <;> exact step_inForm ctxInForm rfl rfl
     have hVoid : isVoidTag (if wrapLabel then "label" else "fieldset") = false := by cases wrapLabel <;> rfl
@@ -158,6 +158,8 @@ def ofField {α : Type} (c : Codec α) (p : α → Prop) [DecidablePred p] : Cod
 end Codec
 
 @[reducible] instance : DefaultCodec String := ⟨Codec.text⟩
+@[inline] instance : Qed.Lang.QedMem Json Json := ⟨fun sub j => Qed.Json.contains j sub⟩
+@[simp] theorem QedMem.mem_json (sub j : Json) : Qed.Lang.QedMem.mem sub j = Qed.Json.contains j sub := rfl
 @[reducible] instance : DefaultCodec Nat    := ⟨Codec.nat⟩
 @[reducible] instance : DefaultCodec Int    := ⟨Codec.int⟩
 @[reducible] instance : DefaultCodec Bool   := ⟨Codec.checkbox⟩

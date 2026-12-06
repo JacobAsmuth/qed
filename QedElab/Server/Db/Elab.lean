@@ -41,76 +41,67 @@ open Lean Meta Elab Tactic in
 section DbParsers
 open Lean Parser Qed.Lang
 
-private def dbEnvName : Parser := identEq `dev <|> identEq `preview <|> identEq `staging <|> identEq `prod
 private def dbExpr : Parser := categoryParser `qedExpr 0
-private def dbIndented (msg : String) (p : Parser) : Parser := ":" >> checkColGt msg >> many1Indent p
 private def dbEp1 (k n : Name) (p : Parser) : Parser := node k (atomic (identEq n) >> p)
-private def dbNode (k : Name) (p : Parser) : Parser := node k (withPosition p)
 
+private def dbLocalEp : Parser := node `Qed.Server.Db.epLocal (atomic (symbol "local") >> optional (checkLineEq >> strLit))
 private def dbEndpointSpec : Parser :=
-  dbEp1 `Qed.Server.Db.epUrl `url qedEnvRef <|> dbEp1 `Qed.Server.Db.epPostgres `postgres qedEnvRef <|>
-  node `Qed.Server.Db.epLocal (atomic (symbol "local") >> optional (checkLineEq >> strLit))
-
+  dbEp1 `Qed.Server.Db.epUrl `url qedEnvRef <|> dbEp1 `Qed.Server.Db.epPostgres `postgres qedEnvRef <|> dbLocalEp
 private def dbMigrationSpec : Parser :=
-  node `Qed.Server.Db.epMigrationLocal (atomic (identEq `migration_url >> symbol "local") >> optional (checkLineEq >> strLit)) <|>
-  dbEp1 `Qed.Server.Db.epMigrationUrl `migration_url qedEnvRef
+  dbEp1 `Qed.Server.Db.epMigration `migrationUrl (dbLocalEp <|> qedEnvRef)
 
 private def dbColMod : Parser :=
-  node `Qed.Server.Db.modSimple (atomic (identEq `primary_key <|> identEq `immutable <|> identEq `unique)) <|>
+  node `Qed.Server.Db.modSimple (atomic (identEq `primaryKey <|> identEq `immutable <|> identEq `unique)) <|>
   node `Qed.Server.Db.modRefs (atomic (identEq `references) >> ident >> "(" >> ident >> ")" >>
-    optional (checkLineEq >> identEq `on_delete >> (identEq `cascade <|> identEq `set_null <|> identEq `restrict)))
+    optional (checkLineEq >> identEq `onDelete >> (identEq `cascade <|> identEq `setNull <|> identEq `restrict)))
 
 private def dbPolicyOp : Parser := node `Qed.Server.Db.policyOp
-  (identEq `read <|> identEq `write <|> identEq `insert <|> identEq `update <|> identEq `delete <|> identEq `count <|> identEq `read_meta)
+  (identEq `read <|> identEq `write <|> identEq `insert <|> identEq `update <|> identEq `delete <|> identEq `count <|> identEq `readMeta)
 private def dbTransEdge : Parser := node `Qed.Server.Db.transEdge (sepBy1 (categoryParser `qedExpr 55) "->")
 private def dbEncColTy : Parser := node `Qed.Server.Db.encColTy
   (atomic (identEq `encrypted >> checkNoWsBefore "" >> "(") >> withPosition (categoryParser `qedType 0) >> "," >> identEq `key >> "=" >> qedEnvRef >>
     optional ("," >> identEq `prevKeys >> "=" >> "[" >> sepBy qedEnvRef "," >> "]") >> ")" >> optional "?")
 private def dbAssignItem : Parser := node `Qed.Server.Db.assignItem (ident >> "=" >> dbExpr)
-private def dbFnParam : Parser := node `Qed.Server.Db.dbFnParam (ident >> ":" >> withPosition (categoryParser `qedType 0))
-private def dbColStopKw : Parser := identEq `primary_key <|> identEq `immutable <|> identEq `unique <|> identEq `references <|> symbol "where"
+private def dbFnParam : Parser := typedParam `Qed.Server.Db.dbFnParam
+private def dbColStopKw : Parser := identEq `primaryKey <|> identEq `immutable <|> identEq `unique <|> identEq `references <|> symbol "where"
 private def dbColTy : Parser := node `Qed.Server.Db.colTyApp (categoryParser `qedType 91 >> many (checkLineEq >> notFollowedBy dbColStopKw "column modifier" >> categoryParser `qedType 91))
 private def dbPolicyExItem : Parser :=
-  node `Qed.Server.Db.polExKv (withPosition (atomic ((identEq `user <|> identEq `role <|> identEq `session <|> identEq `principal <|> identEq `ctx <|> identEq `row <|> identEq `old) >> "=") >> dbExpr)) <|>
-  node `Qed.Server.Db.polExDb (withPosition (atomic (identEq `db >> ident >> "=") >> dbExpr))
+  posNode `Qed.Server.Db.polExKv (atomic ((identEq `user <|> identEq `role <|> identEq `session <|> identEq `principal <|> identEq `ctx <|> identEq `row <|> identEq `old) >> "=") >> dbExpr) <|>
+  posNode `Qed.Server.Db.polExDb (atomic (identEq `db >> ident >> "=") >> dbExpr)
 private def dbIndexMethod : Parser := node `Qed.Server.Db.idxMethod (ident >> optional (checkNoWsBefore "" >> "(" >> ident >> ")"))
 
 def dbTableClauseP : Parser := opaqueP (
-  dbNode `Qed.Server.Db.tblColReadPolicy (atomic (identEq `policy >> identEq `read >> checkNoWsBefore "" >> "(") >>
-    sepBy1 ident "," >> ")" >> optional (symbol "by" >> sepBy1 ident ",") >> kw "requires" >> sepBy1 dbExpr ",") <|>
-  dbNode `Qed.Server.Db.tblPolicy (atomic (identEq `policy) >> sepBy1 dbPolicyOp "," >> kw "requires" >> sepBy1 dbExpr ",") <|>
-  dbNode `Qed.Server.Db.tblTransInv (atomic (identEq `invariant >> ident >> ":" >> identEq `transition) >> categoryParser `qedExpr 90 >> ":" >> sepBy1 dbTransEdge ",") <|>
-  dbNode `Qed.Server.Db.tblInv (atomic (identEq `invariant >> ident >> ":") >> notFollowedBy (identEq `transition) "transition" >> sepBy1 dbExpr ",") <|>
-  dbNode `Qed.Server.Db.tblPrimaryKey (atomic (identEq `primary_key >> "(") >> sepBy1 ident "," >> ")") <|>
-  dbNode `Qed.Server.Db.tblUnique (atomic (identEq `unique >> "(") >> sepBy1 dbExpr "," >> ")" >> optional (checkLineEq >> symbol "where" >> sepBy1 dbExpr ",")) <|>
-  dbNode `Qed.Server.Db.tblIndex (atomic (identEq `index >> "(") >> sepBy1 dbExpr "," >> ")" >>
+  kwNode `Qed.Server.Db.tblPolicy `policy (
+    node `Qed.Server.Db.tblColReadBody (atomic (identEq `read >> checkNoWsBefore "" >> "(") >> sepBy1 ident "," >> ")" >> optional (symbol "by" >> sepBy1 ident ",") >> kw "requires" >> sepBy1 dbExpr ",") <|>
+    node `Qed.Server.Db.tblOpPolBody   (sepBy1 dbPolicyOp "," >> kw "requires" >> sepBy1 dbExpr ",")) <|>
+  posNode `Qed.Server.Db.tblInv (atomic (identEq `invariant >> ident >> ":") >> (
+    node `Qed.Server.Db.tblTransBody (atomic (identEq `transition) >> categoryParser `qedExpr 90 >> ":" >> sepBy1 dbTransEdge ",") <|>
+    node `Qed.Server.Db.tblInvBody   (sepBy1 dbExpr ","))) <|>
+  posNode `Qed.Server.Db.tblPrimaryKey (atomic (identEq `primaryKey >> "(") >> sepBy1 ident "," >> ")") <|>
+  posNode `Qed.Server.Db.tblUnique (atomic (identEq `unique >> "(") >> sepBy1 dbExpr "," >> ")" >> optional (checkLineEq >> symbol "where" >> sepBy1 dbExpr ",")) <|>
+  posNode `Qed.Server.Db.tblIndex (atomic (identEq `index >> "(") >> sepBy1 dbExpr "," >> ")" >>
     optional (checkLineEq >> notFollowedBy (symbol "where") "where" >> dbIndexMethod) >> optional (checkLineEq >> symbol "where" >> sepBy1 dbExpr ",")) <|>
-  dbNode `Qed.Server.Db.tblTransEx (atomic ((symbol "example" <|> identEq `rejects) >> identEq `transition >> ident >> ":") >>
-    categoryParser `qedExpr 55 >> "->" >> (sepBy1 (atomic dbAssignItem) "," <|> dbExpr)) <|>
-  dbNode `Qed.Server.Db.tblPolEx (atomic ((symbol "example" <|> identEq `rejects) >> dbPolicyOp >> ident >> ":") >>
-    qedInlineOrIndent "expected policy example clauses" dbPolicyExItem) <|>
-  dbNode `Qed.Server.Db.tblRowEx (atomic ((symbol "example" <|> identEq `rejects) >> ident) >> optional (symbol "from" >> ident) >> ":" >> qedInlineOrIndent "expected table example fields" dbAssignItem) <|>
-  dbNode `Qed.Server.Db.tblCol (notFollowedBy (identEq `policy <|> identEq `index <|> atomic (identEq `primary_key >> "(") <|> atomic (identEq `unique >> "(") <|> identEq `invariant <|> symbol "example" <|> identEq `rejects) "column" >>
+  posNode `Qed.Server.Db.tblExample (atomic (symbol "example" <|> identEq `rejects) >> (
+    node `Qed.Server.Db.tblTransEx (atomic (identEq `transition >> ident >> ":") >> categoryParser `qedExpr 55 >> "->" >> (sepBy1 (atomic dbAssignItem) "," <|> dbExpr)) <|>
+    node `Qed.Server.Db.tblPolEx   (atomic (dbPolicyOp >> ident >> ":") >> qedInlineOrIndent "expected policy example clauses" dbPolicyExItem) <|>
+    node `Qed.Server.Db.tblRowEx   (atomic ident >> optional (symbol "from" >> ident) >> ":" >> qedInlineOrIndent "expected table example fields" dbAssignItem))) <|>
+  posNode `Qed.Server.Db.tblCol (notFollowedBy (identEq `policy <|> identEq `index <|> atomic (identEq `primaryKey >> "(") <|> atomic (identEq `unique >> "(") <|> identEq `invariant <|> symbol "example" <|> identEq `rejects) "column" >>
     ident >> ":" >> (dbEncColTy <|> dbColTy) >> many (checkLineEq >> dbColMod) >> optional (checkLineEq >> symbol "where" >> sepBy1 dbExpr ",")))
 
 private def dbManagedSubClause : Parser :=
-  dbNode `Qed.Server.Db.managedPreviewEphemeral (atomic (identEq `preview >> identEq `ephemeral)) <|>
-  dbNode `Qed.Server.Db.managedEnvOverride (atomic (dbEnvName >> notFollowedBy (identEq `ephemeral) "ephemeral") >> dbEndpointSpec)
+  posNode `Qed.Server.Db.managedPreviewEphemeral (atomic (identEq `preview >> identEq `ephemeral)) <|>
+  posNode `Qed.Server.Db.managedEnvOverride (atomic (deployEnvName >> notFollowedBy (identEq `ephemeral) "ephemeral") >> dbEndpointSpec)
 
 def dbClauseP : Parser := opaqueP (
-  dbNode `Qed.Server.Db.dbManaged (atomic (identEq `managed >> identEq `postgres) >> optional (dbIndented "expected indented `managed postgres:` clauses" dbManagedSubClause)) <|>
-  dbNode `Qed.Server.Db.dbEnvMigrationEp (atomic (dbEnvName >> identEq `migration_url) >> (node `Qed.Server.Db.epLocal (atomic (symbol "local") >> optional (checkLineEq >> strLit)) <|> qedEnvRef)) <|>
-  dbNode `Qed.Server.Db.dbPrimaryMigrationEp dbMigrationSpec <|>
-  dbNode `Qed.Server.Db.dbEnvEp (atomic dbEnvName >> dbEndpointSpec) <|>
-  dbNode `Qed.Server.Db.dbPrimaryEp dbEndpointSpec <|>
-  dbNode `Qed.Server.Db.dbBackfill (atomic (identEq `backfill) >> ident >> identEq `set >> "{" >> sepBy1 dbAssignItem "," >> "}" >> optional (checkLineEq >> symbol "where" >> dbExpr)) <|>
-  dbNode `Qed.Server.Db.dbInv (atomic (identEq `invariant >> ident >> ":") >> sepBy1 dbExpr ",") <|>
-  dbNode `Qed.Server.Db.dbFn (atomic (identEq `fn >> ident >> checkNoWsBefore "" >> "(") >> sepBy dbFnParam "," >> ")" >>
+  posNode `Qed.Server.Db.dbManaged (atomic (identEq `managed >> identEq `postgres) >> optional (indentedBlock "expected indented `managed postgres:` clauses" dbManagedSubClause)) <|>
+  posNode `Qed.Server.Db.dbEpClause (optional (atomic deployEnvName) >> (dbMigrationSpec <|> dbEndpointSpec)) <|>
+  kwNode `Qed.Server.Db.dbBackfill `backfill (ident >> identEq `set >> "{" >> sepBy1 dbAssignItem "," >> "}" >> optional (checkLineEq >> symbol "where" >> dbExpr)) <|>
+  posNode `Qed.Server.Db.dbInv namedInvBody <|>
+  posNode `Qed.Server.Db.dbFn (atomic (identEq `fn >> ident >> checkNoWsBefore "" >> "(") >> sepBy dbFnParam "," >> ")" >>
     optional ("->" >> identEq `Bool) >> ":" >> (checkLineEq <|> checkColGt "expected indented `database` `fn` body") >> optional (symbol "return") >> dbExpr) <|>
-  dbNode `Qed.Server.Db.dbTable (atomic (identEq `table) >> ident >> dbIndented "expected indented `table` columns/policies" (categoryParser `dbTableClause 0)))
+  kwNode `Qed.Server.Db.dbTable `table (ident >> indentedBlock "expected indented `table` columns/policies" (categoryParser `dbTableClause 0)))
 
-def databaseCmd : Parser := opaqueP (
-  node `Qed.Server.Db.databaseCmd (optional Command.docComment >> withPosition (atomic (identEq `database >> ident >> ":") >> checkColGt "expected indented `database` clauses" >> many1Indent (categoryParser `dbClause 0))))
+def databaseCmd : Parser := topBlockCmd `Qed.Server.Db.databaseCmd (identEq `database >> ident) "expected indented `database` clauses" (categoryParser `dbClause 0)
 end DbParsers
 
 /-! ## `database` Command Elaborator -/
@@ -184,22 +175,13 @@ private def mkSqlIdListPure (xs : Array String) : PureQuotM Term := do mkListTer
   | _ => mkDbErr stx "unexpected database endpoint specification"
 
 @[noinline] private def parseMigrationEndpointSpec (qctx : PureQuotCtx) (defaultLocalName : String) (stx : Syntax) : CommandElabM Term := do
-  let mkEp (ctor : Name) (args : Array Term) := qctx.runPure (mkAppC ctor args)
-  match stx.getKind with
-  | `Qed.Server.Db.epMigrationUrl =>
-      let er ← parseQedEnvRef "database" (stx.getArg 1)
-      return mkEp `Qed.Server.Db.DbEndpoint.urlEnv #[quote er.envKey]
-  | `Qed.Server.Db.epMigrationLocal =>
-      let optName := stx.getArg 2
-      let nm := if optName.getNumArgs == 1 then (⟨optName.getArg 0⟩ : TSyntax `str).getString else defaultLocalName
-      return mkEp `Qed.Server.Db.DbEndpoint.localPostgres #[Syntax.mkStrLit nm]
-  | `Qed.Server.Db.epLocal =>
-      let optName := stx.getArg 1
-      let nm := if optName.getNumArgs == 1 then (⟨optName.getArg 0⟩ : TSyntax `str).getString else defaultLocalName
-      return mkEp `Qed.Server.Db.DbEndpoint.localPostgres #[Syntax.mkStrLit nm]
-  | _ =>
-      let er ← parseQedEnvRef "database" stx
-      return mkEp `Qed.Server.Db.DbEndpoint.urlEnv #[quote er.envKey]
+  let inner := if stx.getKind == `Qed.Server.Db.epMigration then stx.getArg 1 else stx
+  if inner.getKind == `Qed.Server.Db.epLocal then
+    let optName := inner.getArg 1
+    let nm := if optName.getNumArgs == 1 then (⟨optName.getArg 0⟩ : TSyntax `str).getString else defaultLocalName
+    return qctx.runPure (mkAppC `Qed.Server.Db.DbEndpoint.localPostgres #[Syntax.mkStrLit nm])
+  let er ← parseQedEnvRef "database" inner
+  return qctx.runPure (mkAppC `Qed.Server.Db.DbEndpoint.urlEnv #[quote er.envKey])
 
 @[noinline] private def unwrapFieldTypeNameAux : Nat → Expr → MetaM Name
   | 0, e => pure (e.constName?.getD .anonymous)
@@ -226,12 +208,12 @@ private def inferScalarSqlType (base : Name) (vectorDim? : Option Nat) : SqlColT
   let (sqlTy, isN, isB) := inferScalarSqlType base pty.vectorDim?
   pure (sqlTy, pty.isOption, isN, isB)
 
-private def exprHasAnyIn (stx : Syntax) : Bool := stxAny (·.getKind == ``qedAnyIn) stx
+private def exprHasAnyIn (stx : Syntax) : Bool := stxAny isAnyInNode stx
 
 @[noinline] private def validateCrossTableAnyInAux (tables : Array ParsedTable) : Nat → Syntax → CommandElabM Unit
   | 0, stx => mkDbErr stx "cross-table predicate nesting depth limit exceeded"
   | fuel + 1, stx => do
-      if stx.getKind == ``qedAnyIn then
+      if isAnyInNode stx then
         unless (stx.getArg 1).isIdent do mkDbErr (stx.getArg 1) "cross-table `any <alias> in <table>:` expects a plain table alias identifier"
         let aliasId : Ident := ⟨stx.getArg 1⟩; let aliasStr := stxIdStr aliasId
         unless isSafeSqlIdent aliasStr do mkDbErr aliasId s!"invalid SQL alias `{aliasStr}` in `any {aliasStr} in ...`"
@@ -332,9 +314,12 @@ private def mergeUnique (a b : Array String) : Array String := b.foldl pushUniqu
 private def isAnonDot (s : Syntax) : Bool :=
   let u := unwrapParens1 s; u.getKind == ``qedDotIdent && (u.getArg 1).getId.eraseMacroScopes == `anonymous
 
-private def rlsBinOps : Array (Name × String × String × String) := #[
-  (``qedAdd, "(", " + ", ")"), (``qedSub, "(", " - ", ")"), (``qedMul, "(", " * ", ")"),
-  (``qedAnd, "(", " AND ", ")"), (``qedOr, "(", " OR ", ")"), (``qedCoalesce, "COALESCE(", ", ", ")")]
+private def rlsBinOp? (stx : Syntax) : Option (String × String × String) :=
+  match stx.getKind with
+  | ``qedAddOp => match (stx.getArg 1).getAtomVal with | "+" => some ("(", " + ", ")") | "-" => some ("(", " - ", ")") | _ => none
+  | ``qedMulOp => if (stx.getArg 1).getAtomVal == "*" then some ("(", " * ", ")") else none
+  | ``qedAnd => some ("(", " AND ", ")") | ``qedOr => some ("(", " OR ", ")") | ``qedCoalesce => some ("COALESCE(", ", ", ")")
+  | _ => none
 private def rlsStrMethods : Array (String × String × String × String) := #[
   ("startsWith", "STARTS_WITH(", ", ", ")"), ("contains", "(STRPOS(", ", ", ") > 0)"), ("ilike", "(", " ILIKE ", " ESCAPE '!')")]
 private def rlsUnaryProj? : Name → Option String
@@ -352,7 +337,7 @@ private def rlsCtxChains : Array (List String × Bool × String) := #[
   | fuel + 1, rc, stx =>
       let recR := renderSqlPredCoreGo fuel rc; let k := stx.getKind
       if k == ``qedLitNum || k == ``qedLitDur || k == ``qedLitStr || k == ``qedDotIdent then (renderSqlLit? stx).map (·, #[])
-      else if rc.forRls && k == ``qedAnyIn then do
+      else if rc.forRls && isAnyInNode stx then do
         guard (stx.getArg 1).isIdent; let aliasStr := stxIdStr (stx.getArg 1); guard (isSafeSqlIdent aliasStr)
         let tgt := unwrapParens1 (stx.getArg 3); guard (tgt.getKind == ``qedIdent)
         let subTblName := stxIdStr (tgt.getArg 0); let subTbl ← rc.tables.find? (·.tableName == subTblName)
@@ -399,8 +384,8 @@ private def rlsCtxChains : Array (List String × Bool × String) := #[
                   (recR recv).bind fun (s1, r1) => (extractStrLitNoNul? arg0).map fun raw => (s!"({s1} LIKE {quoteSqlLit ("%" ++ escapeLikePattern raw)} ESCAPE '!')", r1)
                 else none
               else none
-      else if k == ``qedParen then
-        let args := (stx.getArg 1).getSepArgs; if args.size == 1 then (recR args[0]!).map fun (s, r) => ("(" ++ s ++ ")", r) else none
+      else if let some #[e] := unwrapParenElems? stx then
+        (recR e).map fun (s, r) => ("(" ++ s ++ ")", r)
       else if k == ``qedIdent || k == ``qedProj then
         let qualCol (c : String) (forceOld : Bool := false) :=
           if rc.triggerMode then (if forceOld || rc.inOld then "OLD.\"" else "NEW.\"") ++ c ++ "\""
@@ -423,7 +408,7 @@ private def rlsCtxChains : Array (List String × Bool × String) := #[
               if pNm == `val then recR (stx.getArg 0)
               else (rlsUnaryProj? pNm).bind fun fn => (recR (stx.getArg 0)).map fun (s, r) => (fn ++ "(" ++ s ++ ")", r)
             else none
-      else if let some (_, pre, mid, suf) := rlsBinOps.find? (·.1 == k) then do
+      else if let some (pre, mid, suf) := rlsBinOp? stx then do
         let (s1, r1) ← recR (stx.getArg 0); let (s2, r2) ← recR (stx.getArg 2); return (pre ++ s1 ++ mid ++ s2 ++ suf, mergeUnique r1 r2)
       else if k == ``qedNeg || k == ``qedNot then (recR (stx.getArg 1)).map fun (s, r) => ((if k == ``qedNeg then "(-" else "(NOT ") ++ s ++ ")", r)
       else if k == ``qedCmp then do
@@ -470,7 +455,7 @@ private def renderSqlPredCore? (rc : RlsRenderCtx) (stx : Syntax) : Option (Stri
   if u.getKind != ``qedCmp then acc else
   let metric? (s : Syntax) : Option (Nat × Nat) := match extractDottedChain? (unwrapParens1 s) with
     | some [c, m] | some ["row", c, m] =>
-        if c != colName then none else if m == "utf8ByteSize" || (isBytes && m == "size") then some (1, 1)
+        if c != colName then none else if m == "utf8ByteSize" || (isBytes && (m == "size" || m == "length")) then some (1, 1)
         else if !isBytes && m == "length" then some (1, 4) else none
     | _ => none
   let litNat? (s : Syntax) : Option Nat := let v := unwrapParens1 s; if v.getKind == ``qedLitNum then some (⟨v.getArg 0⟩ : TSyntax `num).getNat else none
@@ -498,7 +483,7 @@ private def renderSqlPredCore? (rc : RlsRenderCtx) (stx : Syntax) : Option (Stri
   Lang.foldlCmd mods (false, false, false, none, OnDeleteAction.noAction) fun (isPk, isImm, isUniq, refs?, onDelete) m => do
     match m.getKind with
     | `Qed.Server.Db.modSimple => match (m.getArg 0).getId.eraseMacroScopes with
-        | `primary_key => if isEnc then mkDbErr m s!"encrypted column `{tName}.{colName}` cannot be `primary_key`" else return (true, isImm, isUniq, refs?, onDelete)
+        | `primaryKey => if isEnc then mkDbErr m s!"encrypted column `{tName}.{colName}` cannot be `primaryKey`" else return (true, isImm, isUniq, refs?, onDelete)
         | `immutable => return (isPk, true, isUniq, refs?, onDelete)
         | `unique => if isEnc then mkDbErr m s!"encrypted column `{tName}.{colName}` cannot be `unique` (AES-256-GCM uses randomized nonces)" else return (isPk, isImm, true, refs?, onDelete)
         | _ => return (isPk, isImm, isUniq, refs?, onDelete)
@@ -507,8 +492,8 @@ private def renderSqlPredCore? (rc : RlsRenderCtx) (stx : Syntax) : Option (Stri
         let odOpt := m.getArg 5
         let od ← if odOpt.getNumArgs == 2 then match (odOpt.getArg 1).getId.eraseMacroScopes with
             | `cascade => pure .cascade | `restrict => pure .restrict
-            | `set_null => if !isNullable then mkDbErr (odOpt.getArg 1) s!"`on_delete set_null` on `{tName}.{colName}` requires a nullable column (`T?`)" else pure .setNull
-            | other => mkDbErr (odOpt.getArg 1) s!"unknown `on_delete` action `{other}` (expected `cascade`, `set_null`, or `restrict`)"
+            | `setNull => if !isNullable then mkDbErr (odOpt.getArg 1) s!"`onDelete setNull` on `{tName}.{colName}` requires a nullable column (`T?`)" else pure .setNull
+            | other => mkDbErr (odOpt.getArg 1) s!"unknown `onDelete` action `{other}` (expected `cascade`, `setNull`, or `restrict`)"
           else pure onDelete
         return (isPk, isImm, isUniq, some (⟨m.getArg 1⟩, ⟨m.getArg 3⟩), od)
     | _ => return (isPk, isImm, isUniq, refs?, onDelete)
@@ -547,22 +532,25 @@ private def renderSqlPredCore? (rc : RlsRenderCtx) (stx : Syntax) : Option (Stri
   | `Qed.Server.Db.tblCol =>
       let (col, encSec?) ← parseTableColClause qctx t.tableName t.cols sc
       return { t with cols := t.cols.push col, encSecrets := encSec?.elim t.encSecrets (pushUnique t.encSecrets ·) }
-  | `Qed.Server.Db.tblColReadPolicy =>
-      return { t with colReadPols := t.colReadPols.push { cols := (sc.getArg 3).getSepArgs.map (⟨·⟩), byCols := (optSep1 (sc.getArg 5)).map (⟨·⟩), exprs := (sc.getArg 7).getSepArgs } }
   | `Qed.Server.Db.tblPolicy =>
-      let es := (sc.getArg 3).getSepArgs
-      return (sc.getArg 1).getSepArgs.foldl (init := t) fun acc opNode => match (opNode.getArg 0).getId.eraseMacroScopes with
+      let body := sc.getArg 1
+      if body.getKind == `Qed.Server.Db.tblColReadBody then
+        return { t with colReadPols := t.colReadPols.push { cols := (body.getArg 2).getSepArgs.map (⟨·⟩), byCols := (optSep1 (body.getArg 4)).map (⟨·⟩), exprs := (body.getArg 6).getSepArgs } }
+      let es := (body.getArg 2).getSepArgs
+      return (body.getArg 0).getSepArgs.foldl (init := t) fun acc opNode => match (opNode.getArg 0).getId.eraseMacroScopes with
         | `read => { acc with readPols := acc.readPols ++ es } | `insert => { acc with insertPols := acc.insertPols ++ es }
         | `update => { acc with updatePols := acc.updatePols ++ es } | `delete => { acc with deletePols := acc.deletePols ++ es }
-        | `count => { acc with countPols := acc.countPols ++ es } | `read_meta => { acc with readMetaPols := acc.readMetaPols ++ es }
+        | `count => { acc with countPols := acc.countPols ++ es } | `readMeta => { acc with readMetaPols := acc.readMetaPols ++ es }
         | `write => { acc with insertPols := acc.insertPols ++ es, updatePols := acc.updatePols ++ es, deletePols := acc.deletePols ++ es } | _ => acc
-  | `Qed.Server.Db.tblTransInv =>
-      let chains := (sc.getArg 6).getSepArgs.map fun ch => (ch.getArg 0).getSepArgs
-      if chains.any (·.size < 2) then mkDbErr sc "`transition` invariant expects at least one `a -> b` transition arrow"
-      return { t with transChains := t.transChains.push (sc.getArg 4, chains) }
-  | `Qed.Server.Db.tblInv => return { t with rawNamedInvs := t.rawNamedInvs.push (⟨sc.getArg 1⟩, (sc.getArg 3).getSepArgs) }
+  | `Qed.Server.Db.tblInv =>
+      let body := sc.getArg 3
+      if body.getKind == `Qed.Server.Db.tblTransBody then
+        let chains := (body.getArg 3).getSepArgs.map fun ch => (ch.getArg 0).getSepArgs
+        if chains.any (·.size < 2) then mkDbErr sc "`transition` invariant expects at least one `a -> b` transition arrow"
+        return { t with transChains := t.transChains.push (body.getArg 1, chains) }
+      return { t with rawNamedInvs := t.rawNamedInvs.push (⟨sc.getArg 1⟩, (body.getArg 0).getSepArgs) }
   | `Qed.Server.Db.tblPrimaryKey =>
-      if !t.tablePrimaryKey.isEmpty then mkDbErr sc s!"duplicate `primary_key (...)` in `table {t.tableName}`"
+      if !t.tablePrimaryKey.isEmpty then mkDbErr sc s!"duplicate `primaryKey (...)` in `table {t.tableName}`"
       return { t with tablePrimaryKey := (sc.getArg 2).getSepArgs.map (⟨·⟩) }
   | `Qed.Server.Db.tblUnique | `Qed.Server.Db.tblIndex =>
       let isUnique := sc.getKind == `Qed.Server.Db.tblUnique
@@ -573,8 +561,9 @@ private def renderSqlPredCore? (rc : RlsRenderCtx) (stx : Syntax) : Option (Stri
           some (⟨mn.getArg 0⟩, if argOpt.getNumArgs == 3 then some ⟨argOpt.getArg 1⟩ else none)
         else none
       return { t with indexes := t.indexes.push { ref := sc, exprStxs := (sc.getArg 2).getSepArgs, isUnique, method? := meth?, whereExprs := optSep1 (sc.getArg (if isUnique then 4 else 5)) } }
-  | `Qed.Server.Db.tblRowEx => return if (sc.getArg 0).isIdent then { t with otherExs := t.otherExs.push sc } else { t with examples := t.examples.push sc }
-  | `Qed.Server.Db.tblTransEx | `Qed.Server.Db.tblPolEx => return { t with otherExs := t.otherExs.push sc }
+  | `Qed.Server.Db.tblExample =>
+      let isRowPos := !(sc.getArg 0).isIdent && (sc.getArg 1).getKind == `Qed.Server.Db.tblRowEx
+      return if isRowPos then { t with examples := t.examples.push sc } else { t with otherExs := t.otherExs.push sc }
   | _ => mkDbErr sc s!"unexpected clause in `table {t.tableName}`"
 
 @[noinline] private def parseTableClause (qctx : PureQuotCtx) (dbName : Name) (existing : Array ParsedTable) (c : Syntax) : CommandElabM ParsedTable := do
@@ -585,18 +574,18 @@ private def renderSqlPredCore? (rc : RlsRenderCtx) (stx : Syntax) : Option (Stri
   if t0.cols.isEmpty then mkDbErr tIdent s!"`table {tName}` must declare at least one column"
   let inlinePks := t0.cols.filter (·.isPrimaryKey)
   let t0 ← if !t0.tablePrimaryKey.isEmpty then do
-      if !inlinePks.isEmpty then mkDbErr t0.tablePrimaryKey[0]! s!"`table {tName}` cannot combine column-level `primary_key` with table-level `primary_key (...)`"
+      if !inlinePks.isEmpty then mkDbErr t0.tablePrimaryKey[0]! s!"`table {tName}` cannot combine column-level `primaryKey` with table-level `primaryKey (...)`"
       let pkNames ← Lang.foldlCmd t0.tablePrimaryKey (#[] : Array String) fun seen pkId => do
         let cn := stxIdStr pkId
-        let some col := t0.cols.find? (·.colName == cn) | mkDbErr pkId s!"`primary_key` on `table {tName}` references unknown column `{cn}`"
-        if seen.contains cn then mkDbErr pkId s!"duplicate column `{cn}` in `primary_key (...)` on `table {tName}`"
-        if col.isNullable then mkDbErr pkId s!"nullable column `{tName}.{cn}` cannot be part of `primary_key (...)`"
-        if col.encKey?.isSome then mkDbErr pkId s!"encrypted column `{tName}.{cn}` cannot be part of `primary_key (...)`"
+        let some col := t0.cols.find? (·.colName == cn) | mkDbErr pkId s!"`primaryKey` on `table {tName}` references unknown column `{cn}`"
+        if seen.contains cn then mkDbErr pkId s!"duplicate column `{cn}` in `primaryKey (...)` on `table {tName}`"
+        if col.isNullable then mkDbErr pkId s!"nullable column `{tName}.{cn}` cannot be part of `primaryKey (...)`"
+        if col.encKey?.isSome then mkDbErr pkId s!"encrypted column `{tName}.{cn}` cannot be part of `primaryKey (...)`"
         return seen.push cn
       pure { t0 with cols := t0.cols.map fun col => if pkNames.contains col.colName then { col with isPrimaryKey := true } else col }
     else do
       if let some pk1 := inlinePks[1]? then
-        mkDbErr pk1.ident s!"`table {tName}` declares multiple column-level `primary_key` modifiers; use table-level `primary_key ({String.intercalate ", " (inlinePks.toList.map (·.colName))})` instead"
+        mkDbErr pk1.ident s!"`table {tName}` declares multiple column-level `primaryKey` modifiers; use table-level `primaryKey ({String.intercalate ", " (inlinePks.toList.map (·.colName))})` instead"
       pure t0
   let rowNames := (t0.cols.map (·.colName)).push "row"; let metaNames : Array String := #["metaColNames", "policies"]
   return t0.rawNamedInvs.foldl (init := t0) fun acc (invId, exprs) =>
@@ -742,8 +731,8 @@ private def combineOrSql (a b : String) : String :=
     else (String.intercalate " OR " (readBranches.toList.map fun b => "(" ++ b ++ ")"), readRefs)
   let requireTwoRoleNarrow (lbl sql : String) : CommandElabM Unit := do
     if !twoRole && sql != "FALSE" && sql != rlsRead then
-      mkDbErr t.ident <| s!"narrow `policy {lbl}` on `table {t.tableName}` requires two-role `migration_url` (e.g. `migration_url secret(\"MIGRATION_DATABASE_URL\")` or `migration_url local`).\n\n" ++
-        "Narrow `policy count`, `policy read(...)`, and `policy read_meta` are enforced via locked-down views and `SECURITY DEFINER` helpers instead of widening base-table `FOR SELECT` RLS."
+      mkDbErr t.ident <| s!"narrow `policy {lbl}` on `table {t.tableName}` requires two-role `migrationUrl` (e.g. `migrationUrl secret(\"MIGRATION_DATABASE_URL\")` or `migrationUrl local`).\n\n" ++
+        "Narrow `policy count`, `policy read(...)`, and `policy readMeta` are enforced via locked-down views and `SECURITY DEFINER` helpers instead of widening base-table `FOR SELECT` RLS."
   let colTys (ns : Array String) : Array (String × SqlColType) :=
     ns.filterMap fun cn => (t.cols.find? (·.colName == cn)).map fun c => (c.colName, c.sqlColType)
   let plainCols := (t.cols.filter (·.encKey?.isNone)).map fun c => (c.colName, c.sqlColType)
@@ -751,7 +740,7 @@ private def combineOrSql (a b : String) : String :=
   let colSqls ← Lang.mapCmd (colReadInfos.zip colReadPolsRls) fun (ci, es) => do
     let (s, _) ← renderRlsOpSql rc "read(...)" es; requireTwoRoleNarrow "read(...)" s; return (ci, s)
   let metaSql? ← if readMetaPolsRls.isEmpty then pure none else do
-    let (s, _) ← renderRlsOpSql rc "read_meta" readMetaPolsRls; requireTwoRoleNarrow "read_meta" s; pure (some s)
+    let (s, _) ← renderRlsOpSql rc "readMeta" readMetaPolsRls; requireTwoRoleNarrow "readMeta" s; pure (some s)
   let cntSql? ← if countPolsRls.isEmpty then pure none else do
     let (s, _) ← renderRlsOpSql rc "count" countPolsRls; requireTwoRoleNarrow "count" s; pure (some s)
   let mergeSuper (targetCols : Array String) (baseSql : String) : String :=
@@ -788,7 +777,7 @@ private def formatRlsCycleErr (dbName : Name) (cycleDesc : String) (twoRole : Bo
   if twoRole then
     "  3. Wrap the cross-table `any ... in ...:` check inside a `database` `fn` helper so it compiles to a locked-down `SECURITY DEFINER` function."
   else
-    "  3. Or configure two-role `migration_url` on this `database` and wrap the cross-table check in a `database` `fn` (`SECURITY DEFINER`)."
+    "  3. Or configure two-role `migrationUrl` on this `database` and wrap the cross-table check in a `database` `fn` (`SECURITY DEFINER`)."
 
 @[noinline] private def dfsReadGraph (byName : Std.HashMap String TableRlsGraphNode)
     (target? : Option String) (cur : String) (path : Array String) (visited : Std.HashSet String) :
@@ -895,7 +884,7 @@ private def formatRlsCycleErr (dbName : Name) (cycleDesc : String) (twoRole : Bo
 private def tablePolicyNames (t : ParsedTable) : Array String :=
   let (hasI, hasU, hasD) := (!t.insertPols.isEmpty, !t.updatePols.isEmpty, !t.deletePols.isEmpty)
   #[(!t.readPols.isEmpty, "read"), (hasI, "insert"), (hasU, "update"), (hasD, "delete"),
-    (!t.countPols.isEmpty, "count"), (!t.readMetaPols.isEmpty, "read_meta"),
+    (!t.countPols.isEmpty, "count"), (!t.readMetaPols.isEmpty, "readMeta"),
     (!t.colReadPols.isEmpty, "read_cols"), (hasI && hasU && hasD, "write")].foldl
       (init := #[]) fun acc (b, s) => if b then acc.push s else acc
 
@@ -947,7 +936,7 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
     Elab.withEnableInfoTree false <| Lang.elabPureCmds do return #[
       ← `(command| def $(mkSub `metaColumns) : List Qed.Server.Db.SqlIdent := $(← mkSqlIdListPure (metaCols.map (·.colName)))),
       ← mkDecodeRowCmdPure (mkSub `decodeMetaRow) metaTyId metaCols]
-  if !t.readMetaPols.isEmpty && !hasMeta then mkDbErr t.ident s!"`policy read_meta` on `table {t.tableName}` requires both encrypted and non-encrypted columns"
+  if !t.readMetaPols.isEmpty && !hasMeta then mkDbErr t.ident s!"`policy readMeta` on `table {t.tableName}` requires both encrypted and non-encrypted columns"
   let tblFull := fullDbName ++ t.ident.getId
   Lang.foldlCmd t.metaInvs () fun _ (invId, exprs) =>
     Elab.withEnableInfoTree false <| Qed.Verify.Core.elabStaticMetaInv s!"{dbName}.{t.tableName}" (tblFull ++ invId.getId.eraseMacroScopes)
@@ -1057,12 +1046,13 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
   let rowTypeName := dbName ++ t.ident.getId; let rowTyId := mkIdentFrom t.ident rowTypeName
   let mkSub (ref : Syntax) (s : Name) := mkIdentFrom ref (rowTypeName ++ s)
   let mkMaybeNot (pos : Bool) (p : Term) : PureQuotM Term := if pos then pure p else mkAppC ``Not #[p]
-  match stx.getKind with
+  let (isRejects, body) := ((stx.getArg 0).isIdent, stx.getArg 1); let isAllows := !isRejects
+  match body.getKind with
   | `Qed.Server.Db.tblRowEx =>
-      let isRejects := (stx.getArg 0).isIdent; let id : Ident := ⟨stx.getArg 1⟩; let nm := id.getId.eraseMacroScopes
+      let id : Ident := ⟨body.getArg 0⟩; let nm := id.getId.eraseMacroScopes
       let clauseKind := if isRejects then "rejects" else "example"
-      let (fIds, fVals, seen) ← parseTableAssigns dbName t allEx clauseKind id (Lang.extractInlineOrIndent (stx.getArg 4))
-      let baseOpt := stx.getArg 2
+      let (fIds, fVals, seen) ← parseTableAssigns dbName t allEx clauseKind id (Lang.extractInlineOrIndent (body.getArg 3))
+      let baseOpt := body.getArg 1
       let baseTerm? : Option Term := if baseOpt.getNumArgs == 2 then
           let baseId : Ident := ⟨baseOpt.getArg 1⟩; let bn := baseId.getId.eraseMacroScopes
           some (if (allEx.getD t.tableName #[]).contains bn then mkIdentFrom baseId (rowTypeName ++ bn) else ⟨baseId.raw⟩)
@@ -1081,9 +1071,9 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
         elabTableCheckThm qctx id (mkSub id (Name.mkSimple s!"{nm}_valid")) (qctx.runPure (mkAppTermsPure rowInvId #[defId])) #[rowInvId, defId]
           s!"Database `example {nm}` on table `{t.tableName}` does not satisfy row invariants"
   | `Qed.Server.Db.tblTransEx =>
-      let isAllows := !(stx.getArg 0).isIdent; let trId : Ident := ⟨stx.getArg 2⟩; let nm := trId.getId.eraseMacroScopes
+      let trId : Ident := ⟨body.getArg 1⟩; let nm := trId.getId.eraseMacroScopes
       let transInvId := mkSub t.ident `TransInv
-      let oldTerm ← lowerDbExExpr dbName t allEx (stx.getArg 4); let rhsNode := stx.getArg 6
+      let oldTerm ← lowerDbExExpr dbName t allEx (body.getArg 3); let rhsNode := body.getArg 5
       let newTerm ← if rhsNode.getNumArgs > 0 && (rhsNode.getArg 0).getKind == `Qed.Server.Db.assignItem then
           let (fIds, fVals, _) ← parseTableAssigns dbName t allEx "transition" trId rhsNode.getSepArgs false
           pure (qctx.runPure (mkStructWithPure oldTerm rowTyId fIds fVals))
@@ -1092,8 +1082,8 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
       elabTableCheckThm qctx trId (mkSub trId (Name.mkSimple s!"{if isAllows then "trans_" else "trans_rejects_"}{nm}")) goal #[transInvId]
         s!"Database `{if isAllows then "example" else "rejects"} transition {nm}` on table `{t.tableName}` failed transition invariant check"
   | `Qed.Server.Db.tblPolEx =>
-      let isAllows := !(stx.getArg 0).isIdent; let opName := ((stx.getArg 1).getArg 0).getId.eraseMacroScopes; let pId : Ident := ⟨stx.getArg 2⟩
-      let (kvs, user?, snaps) ← Lang.foldlCmd (Lang.extractInlineOrIndent (stx.getArg 4)) (({} : Std.HashMap Name Term), (none : Option Syntax), ({} : Std.HashMap String Term)) fun (kvs, user?, snaps) item => do
+      let opName := ((body.getArg 0).getArg 0).getId.eraseMacroScopes; let pId : Ident := ⟨body.getArg 1⟩
+      let (kvs, user?, snaps) ← Lang.foldlCmd (Lang.extractInlineOrIndent (body.getArg 3)) (({} : Std.HashMap Name Term), (none : Option Syntax), ({} : Std.HashMap String Term)) fun (kvs, user?, snaps) item => do
         match item.getKind with
         | `Qed.Server.Db.polExKv =>
             let k := (item.getArg 0).getId.eraseMacroScopes; let rhs := item.getArg 2
@@ -1119,7 +1109,7 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
         | `read => #[mkSpec `ReadPolicy tInfo.hasCrossReadPolicy] | `insert => #[mkSpec `InsertPolicy tInfo.hasCrossInsertPolicy]
         | `update => #[mkSpec `UpdatePolicy tInfo.hasCrossUpdatePolicy tInfo.hasTwoStateUpdatePolicy] | `delete => #[mkSpec `DeletePolicy tInfo.hasCrossDeletePolicy]
         | `count => #[if tInfo.hasCountPolicy then mkSpec `CountPolicy tInfo.hasCrossCountPolicy else mkSpec `ReadPolicy tInfo.hasCrossReadPolicy]
-        | `read_meta => #[if tInfo.hasReadMetaPolicy then mkSpec `ReadMetaPolicy tInfo.hasCrossReadMetaPolicy else mkSpec `ReadPolicy tInfo.hasCrossReadPolicy]
+        | `readMeta => #[if tInfo.hasReadMetaPolicy then mkSpec `ReadMetaPolicy tInfo.hasCrossReadMetaPolicy else mkSpec `ReadPolicy tInfo.hasCrossReadPolicy]
         | `write => #[mkSpec `InsertPolicy tInfo.hasCrossInsertPolicy, mkSpec `UpdatePolicy tInfo.hasCrossUpdatePolicy tInfo.hasTwoStateUpdatePolicy, mkSpec `DeletePolicy tInfo.hasCrossDeletePolicy]
         | _ => #[]
       if polSpecs.any (·.2.1) && snapTyId?.isNone then mkDbErr stx "internal error: missing Snap for cross-table policy example"
@@ -1154,7 +1144,7 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
     (tableInfos : Array DbTableInfo) (snapTyId? : Option Ident) : CommandElabM Unit := do
   let allEx ← Lang.foldlCmd tables ({} : Std.HashMap String (Array Name)) fun acc t => do
     let names ← Lang.foldlCmd t.examples #[] fun ns exStx => do
-      let exId : Ident := ⟨exStx.getArg 1⟩; let n := exId.getId.eraseMacroScopes
+      let exId : Ident := ⟨(exStx.getArg 1).getArg 0⟩; let n := exId.getId.eraseMacroScopes
       if ns.contains n then mkDbErr exId s!"duplicate `example {n}` in `table {t.tableName}`"
       return ns.push n
     return acc.insert t.tableName names
@@ -1239,28 +1229,30 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
           | _ => mkDbErr dbIdent s!"internal error lowering managed database target in `database {dbName}`"
         return { s with envSlots := s.envSlots.set e (some (epT, sp)) }
       return { s with secrets := targets.prod.secrets.foldl (fun acc sr => pushUnique acc sr.envVar) s.secrets }
-  | `Qed.Server.Db.dbPrimaryMigrationEp =>
-      if st.isManaged then mkDbErr c s!"cannot combine `migration_url` with `managed postgres` in `database {dbName}`"
-      if st.primaryMigEp?.isSome || st.migEnvSlots.prod.isSome then mkDbErr c s!"duplicate `migration_url` in `database {dbName}`"
-      let epT ← parseMigrationEndpointSpec qctx dbShort (c.getArg 0)
-      return { st with primaryMigEp? := some epT }
-  | `Qed.Server.Db.dbEnvMigrationEp =>
-      let envStr := stxIdStr (c.getArg 0)
-      if st.isManaged then mkDbErr c s!"cannot combine `{envStr} migration_url` with `managed postgres` in `database {dbName}`"
-      let some env := Qed.Cloud.DeployEnv.parse? envStr | mkDbErr c s!"unexpected environment `{envStr}` in `database {dbName}`"
-      if env == .prod && st.primaryMigEp?.isSome then mkDbErr c s!"cannot combine a default `migration_url` with `prod migration_url` in `database {dbName}`"
-      if (st.migEnvSlots.get env).isSome then mkDbErr c s!"duplicate `{envStr} migration_url` in `database {dbName}`"
-      let epT ← parseMigrationEndpointSpec qctx dbShort (c.getArg 2)
-      return { st with migEnvSlots := st.migEnvSlots.set env (some epT), hasExplicitMigEnv := true }
-  | `Qed.Server.Db.dbPrimaryEp =>
-      if st.isManaged || st.primaryEp?.isSome || st.envSlots.prod.isSome then mkDbErr c s!"duplicate endpoint specification in `database {dbName}`"
-      let (epT, secs, spec) ← parseEndpointSpec qctx dbShort (c.getArg 0) none
-      return { st with primaryEp? := some (epT, spec), secrets := secs.foldl pushUnique st.secrets }
-  | `Qed.Server.Db.dbEnvEp =>
-      let envStr := stxIdStr (c.getArg 0)
-      if st.isManaged then mkDbErr c s!"cannot combine `managed postgres` with top-level `{envStr}` endpoint in `database {dbName}` (nest overrides under `managed postgres:`)"
-      if envStr == "prod" && st.primaryEp?.isSome then mkDbErr c s!"cannot combine a default endpoint with `prod` in `database {dbName}`"
-      setDbEnvSlot qctx dbName dbShort c envStr (c.getArg 1) false { st with hasExplicitEnv := st.hasExplicitEnv || envStr != "dev" }
+  | `Qed.Server.Db.dbEpClause =>
+      let (optEnv, spec) := (c.getArg 0, c.getArg 1)
+      let envStr? := if optEnv.getNumArgs == 1 then some (stxIdStr (optEnv.getArg 0)) else none
+      if spec.getKind == `Qed.Server.Db.epMigration then
+        match envStr? with
+        | none =>
+            if st.isManaged then mkDbErr c s!"cannot combine `migrationUrl` with `managed postgres` in `database {dbName}`"
+            if st.primaryMigEp?.isSome || st.migEnvSlots.prod.isSome then mkDbErr c s!"duplicate `migrationUrl` in `database {dbName}`"
+            return { st with primaryMigEp? := some (← parseMigrationEndpointSpec qctx dbShort spec) }
+        | some envStr =>
+            if st.isManaged then mkDbErr c s!"cannot combine `{envStr} migrationUrl` with `managed postgres` in `database {dbName}`"
+            let some env := Qed.Cloud.DeployEnv.parse? envStr | mkDbErr c s!"unexpected environment `{envStr}` in `database {dbName}`"
+            if env == .prod && st.primaryMigEp?.isSome then mkDbErr c s!"cannot combine a default `migrationUrl` with `prod migrationUrl` in `database {dbName}`"
+            if (st.migEnvSlots.get env).isSome then mkDbErr c s!"duplicate `{envStr} migrationUrl` in `database {dbName}`"
+            return { st with migEnvSlots := st.migEnvSlots.set env (some (← parseMigrationEndpointSpec qctx dbShort spec)), hasExplicitMigEnv := true }
+      else match envStr? with
+        | none =>
+            if st.isManaged || st.primaryEp?.isSome || st.envSlots.prod.isSome then mkDbErr c s!"duplicate endpoint specification in `database {dbName}`"
+            let (epT, secs, sp) ← parseEndpointSpec qctx dbShort spec none
+            return { st with primaryEp? := some (epT, sp), secrets := secs.foldl pushUnique st.secrets }
+        | some envStr =>
+            if st.isManaged then mkDbErr c s!"cannot combine `managed postgres` with top-level `{envStr}` endpoint in `database {dbName}` (nest overrides under `managed postgres:`)"
+            if envStr == "prod" && st.primaryEp?.isSome then mkDbErr c s!"cannot combine a default endpoint with `prod` in `database {dbName}`"
+            setDbEnvSlot qctx dbName dbShort c envStr spec false { st with hasExplicitEnv := st.hasExplicitEnv || envStr != "dev" }
   | `Qed.Server.Db.dbFn =>
       let fnId : Ident := ⟨c.getArg 1⟩; let fnName := stxIdStr fnId
       if st.fns.any (·.name == fnName) then mkDbErr fnId s!"duplicate `fn {fnName}` in `database {dbName}`"
@@ -1301,7 +1293,7 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
   Lang.foldlCmd st.fns () fun _ f =>
     if st.tables.any (·.tableName == f.name) then mkDbErr f.ident s!"`database` `fn {f.name}` conflicts with `table {f.name}` in `database {dbName}`" else pure ()
   let twoRole := st.primaryMigEp?.isSome || Qed.Cloud.DeployEnv.all.any (st.migEnvSlots.get · |>.isSome)
-  if twoRole && st.isManaged then mkDbErr dbIdent s!"cannot combine `migration_url` with `managed postgres` in `database {dbName}`"
+  if twoRole && st.isManaged then mkDbErr dbIdent s!"cannot combine `migrationUrl` with `managed postgres` in `database {dbName}`"
   let (migEp?, migEnvMap?) : Option Term × Option (Qed.Cloud.EnvMap Term) ←
     if !twoRole then pure (none, none)
     else if !st.hasExplicitMigEnv then pure (st.primaryMigEp?, none)
@@ -1310,7 +1302,7 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
         | some t => pure t
         | none =>
             if e == .dev && (match resolved.dev.2 with | .localPostgres _ => true | _ => false) then pure resolved.dev.1
-            else mkDbErr dbIdent s!"`database {dbName}` is missing a `{e} migration_url` (specify `{e} migration_url ...` or a default `migration_url ...`)"
+            else mkDbErr dbIdent s!"`database {dbName}` is missing a `{e} migrationUrl` (specify `{e} migrationUrl ...` or a default `migrationUrl ...`)"
       pure (some resolvedMig.prod, some resolvedMig)
   let rawFnInfos : Array DbFnInfo := st.fns.map fun f => { name := f.name, params := f.params.map (·.2.1), bodyStx := f.bodyStx }
   let (resolvedFnInfos, rlsFns, definerFns) ← Lang.foldlCmd st.fns ((#[] : Array DbFnInfo), (#[] : Array RlsFnSchema), (#[] : Array (String × String × Nat))) fun (fis, rFns, dFns) f => do

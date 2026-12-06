@@ -39,19 +39,19 @@ example : (Qed.fromJson (α := Qed.Server.Db.SqlIdent) (.str "bad;ident")).isOk 
 example : (Qed.FromProto.fromProtoMsg (α := Qed.Server.Db.SqlIdent) (Qed.ToProto.toProtoMsg sql!"audit_logs")) = .ok sql!"audit_logs" := rfl
 
 server stateless PgBrowserApi:
-  read_only rpc listSchemas(url: String) -> String[]!:
-    no_db_write, no_http
+  readOnly rpc listSchemas(url: String) -> String[]!:
+    noDbWrite, noHttp
     let pg = Db.postgres(url)
     return await pg.listSchemas()?
 
-  read_only rpc listPublicTables(url: String) -> PgTableInfo[]!:
-    no_db_write, no_http
-    let pg = Db.postgres(url, ssrf_guard = true)
+  readOnly rpc listPublicTables(url: String) -> PgTableInfo[]!:
+    noDbWrite, noHttp
+    let pg = Db.postgres(url, ssrfGuard = true)
     return await pg.listTables("public")?
 
-  read_only rpc inspectTable(url: String, scName: String, tblName: String) -> (PgColumnInfo[], PgIndexInfo[], PgConstraintInfo[], PgTableStat[], Nat)!:
-    no_db_write, no_http
-    let pg = Db.postgres(url, ssrf_guard = true, name = "browser_pg")
+  readOnly rpc inspectTable(url: String, scName: String, tblName: String) -> (PgColumnInfo[], PgIndexInfo[], PgConstraintInfo[], PgTableStat[], Nat)!:
+    noDbWrite, noHttp
+    let pg = Db.postgres(url, ssrfGuard = true, name = "browser_pg")
     let sc = Db.sqlIdent?(scName)?
     let tn = Db.sqlIdent?(tblName)?
     let cols = await pg.listColumns(tn, scName)?
@@ -61,19 +61,19 @@ server stateless PgBrowserApi:
     let n = await pg.countRowsInSchema(sc, tn)?
     return (cols, idxs, keys, stats, n)
 
-  read_only rpc previewTable(url: String, sc: SqlIdent, tbl: SqlIdent) -> DbRow[]!:
-    no_db_write, no_http
+  readOnly rpc previewTable(url: String, sc: SqlIdent, tbl: SqlIdent) -> DbRow[]!:
+    noDbWrite, noHttp
     let pg = Db.postgres(url)
     return await pg.selectSchema(sc, tbl, [sql!"id", sql!"email"])?
 
 service PgBrowserSvc:
-  read_only fn listTablesIn(url: String, scName: String) -> PgTableInfo[]!:
-    no_db_write, no_http
+  readOnly fn listTablesIn(url: String, scName: String) -> PgTableInfo[]!:
+    noDbWrite, noHttp
     let pg = Db.postgres(url)
     return await pg.listTables(scName)?
 
-  read_only fn sampleRows(url: String, tbl: SqlIdent) -> (Nat, DbRow[])!:
-    no_db_write, no_http
+  readOnly fn sampleRows(url: String, tbl: SqlIdent) -> (Nat, DbRow[])!:
+    noDbWrite, noHttp
     let pg = Db.postgres(url)
     let n = await pg.countRows(tbl)?
     let rows = await pg.selectRows(tbl, 10, 0)?
@@ -153,10 +153,10 @@ expect_err "Tactic `decide` proved that the proposition" in
   def badPgWriteQuery : Qed.Server.ThreadProg Unit (Except Qed.Server.ApiError Qed.Server.Db.DbResult) :=
     (Qed.Server.Db.postgres "postgres://localhost/app").queryReadOnly (.delete sql!"users" .litTrue [])
 
-/-! ## Phase 1 Policy Expressiveness: `database fn`, Two-State `policy update`, `policy count`, `policy read_meta`, `policy read(cols) [by ...]` -/
+/-! ## Phase 1 Policy Expressiveness: `database fn`, Two-State `policy update`, `policy count`, `policy readMeta`, `policy read(cols) [by ...]` -/
 database CloudPolicyDb:
   local
-  migration_url local
+  migrationUrl local
   fn isOperator() -> Bool:
     any op in operators: some(op.userId) == ctx.userId
   fn accountExists(uid: String) -> Bool:
@@ -171,11 +171,11 @@ database CloudPolicyDb:
     return canReadApp(appId, ownerId) or isOperator()
 
   table operators:
-    userId : String primary_key immutable where 1 <= userId.length <= 64
+    userId : String primaryKey immutable where 1 <= userId.length <= 64
     policy read requires some(row.userId) == ctx.userId
     policy insert, update, delete requires ctx.principal == .system("ops")
   table accounts:
-    id       : String primary_key immutable where 1 <= id.length <= 64
+    id       : String primaryKey immutable where 1 <= id.length <= 64
     email    : String unique where 3 <= email.length <= 128
     spendCap : Nat
     policy read requires some(row.id) == ctx.userId or isOperator()
@@ -185,7 +185,7 @@ database CloudPolicyDb:
       (any a in apps: a.ownerId == row.id and canReadApp(a.id, a.ownerId))
     policy insert, update, delete requires some(row.id) == ctx.userId or isOperator()
   table apps:
-    id        : String primary_key immutable where 1 <= id.length <= 64
+    id        : String primaryKey immutable where 1 <= id.length <= 64
     ownerId   : String where 1 <= ownerId.length <= 64
     name      : String where 1 <= name.length <= 120
     suspended : Bool
@@ -216,15 +216,15 @@ database CloudPolicyDb:
       row = app1
       db operators = [{ userId = "op1" }]
   table app_members:
-    id     : String primary_key immutable where 1 <= id.length <= 64
-    appId  : String immutable references apps(id) on_delete cascade
+    id     : String primaryKey immutable where 1 <= id.length <= 64
+    appId  : String immutable references apps(id) onDelete cascade
     userId : String immutable where 1 <= userId.length <= 64
     role   : String where role in ["admin", "viewer"]
     status : String where status in ["accepted", "pending"]
     policy read, write requires ctx.userId != none
   table app_dbs:
-    id      : String primary_key immutable where 1 <= id.length <= 64
-    appId   : String immutable references apps(id) on_delete cascade
+    id      : String primaryKey immutable where 1 <= id.length <= 64
+    appId   : String immutable references apps(id) onDelete cascade
     ownerId : String where 1 <= ownerId.length <= 64
     managed : Bool
     policy read requires canReadApp(row.appId, row.ownerId)
@@ -244,13 +244,13 @@ database CloudPolicyDb:
       db apps = [CloudPolicyDb.apps.mk("a1", "alice", "Alpha", false)]
       db app_members = [CloudPolicyDb.app_members.mk("m2", "a1", "dave", "viewer", "accepted")]
   table app_secrets:
-    id      : String primary_key immutable where 1 <= id.length <= 64
-    appId   : String immutable references apps(id) on_delete cascade
+    id      : String primaryKey immutable where 1 <= id.length <= 64
+    appId   : String immutable references apps(id) onDelete cascade
     ownerId : String where 1 <= ownerId.length <= 64
     label   : String where 1 <= label.length <= 64
     secret  : encrypted(String, key = env("CP_SEC_KEY", "cp-dev-secret-key-32")) where 1 <= secret.length <= 200
     policy read requires canAdminApp(row.appId, row.ownerId)
-    policy read_meta requires canReadApp(row.appId, row.ownerId)
+    policy readMeta requires canReadApp(row.appId, row.ownerId)
     policy insert, update, delete requires canAdminApp(row.appId, row.ownerId)
     example sec1:
       id = "s1"
@@ -258,7 +258,7 @@ database CloudPolicyDb:
       ownerId = "alice"
       label = "API_KEY"
       secret = "shh"
-    example read_meta viewerCanReadSecretMeta:
+    example readMeta viewerCanReadSecretMeta:
       user = "dave"
       row = sec1
       db app_members = [{ id = "m2", appId = "a1", userId = "dave", role = "viewer", status = "accepted" }]
@@ -304,33 +304,33 @@ server stateless CloudPolicyApi:
     requires auth
     return await db.apps.where(r => r.id == appId and db.isOperator()).updateOne({ suspended = suspended })?
   -- Exact-key email lookup via `policy read(id, email) by email`
-  read_only rpc lookupUserIdByEmail(email: String) -> (String, String)?!:
+  readOnly rpc lookupUserIdByEmail(email: String) -> (String, String)?!:
     requires auth
     return await db.accounts.where(r => r.email == email).columns(["id", "email"]).findOne()?
   -- Collaborator reads owner's spendCap via `policy read(id, spendCap)` (nested `db.canReadApp` inside `any a in apps:`)
-  read_only rpc getOwnerSpendCap(ownerId: String) -> (String, Nat)?!:
+  readOnly rpc getOwnerSpendCap(ownerId: String) -> (String, Nat)?!:
     requires auth
     return await db.accounts
       .where(r => r.id == ownerId and (any a in apps: a.ownerId == r.id and db.canReadApp(a.id, a.ownerId)))
       .columns(["id", "spendCap"]).findOne()?
   -- Full-row read disjunct still works when selecting a column subset
-  read_only rpc getSelfAccountId() -> String?!:
+  readOnly rpc getSelfAccountId() -> String?!:
     requires auth(uid)
     return await db.accounts.where(r => r.id == uid).columns("id").findOne()?
   -- Operator reads all accounts via `db.isOperator()`
-  read_only rpc listAllAccountsAsOp() -> CloudPolicyDb.accounts[]!:
+  readOnly rpc listAllAccountsAsOp() -> CloudPolicyDb.accounts[]!:
     requires auth
     return await db.accounts.where(r => db.isOperator()).orderBy("id").select()?
   -- Collaborator counts ALL of owner's managed DBs via `policy count`
-  read_only rpc countOwnerManagedDbs(ownerId: String) -> Nat!:
+  readOnly rpc countOwnerManagedDbs(ownerId: String) -> Nat!:
     requires auth
     return await db.app_dbs.where(r => r.ownerId == ownerId and r.managed == true and (any a in apps: a.ownerId == r.ownerId and db.canReadApp(a.id, a.ownerId))).count()?
-  -- Viewer reads secret metadata via `policy read_meta`
-  read_only rpc listSecretMeta(appId: String) -> CloudPolicyDb.app_secrets.Meta[]!:
+  -- Viewer reads secret metadata via `policy readMeta`
+  readOnly rpc listSecretMeta(appId: String) -> CloudPolicyDb.app_secrets.Meta[]!:
     requires auth
     return await db.app_secrets.where(r => r.appId == appId and db.canReadApp(r.appId, r.ownerId)).orderBy("id").selectMeta()?
   -- Multi-row `ColReadPolicy` (`policy read(id, spendCap)`) authorizes `groupBy("id").sum("spendCap")`
-  read_only rpc sumSpendCapByOwner(ownerId: String) -> (String, Nat)[]!:
+  readOnly rpc sumSpendCapByOwner(ownerId: String) -> (String, Nat)[]!:
     requires auth
     return await db.accounts
       .where(r => r.id == ownerId and (any a in apps: a.ownerId == r.id and db.canReadApp(a.id, a.ownerId)))
@@ -374,13 +374,13 @@ bad_db_auth "`.join(...)` is a chain modifier; follow it with `.select()` or `.f
 bad_db_def "expansion limit exceeded" BadRecDbFn :
   fn loopA(x: String) -> Bool: loopB(x)
   || fn loopB(x: String) -> Bool: loopA(x)
-  || table t: id : String primary_key
-bad_db_tbl "`policy read_meta` on `table plain` requires both encrypted and non-encrypted columns" BadReadMetaDb plain : id : String primary_key || policy read_meta requires ctx.userId != none
-bad_db_tbl "unknown column `bogus` in `policy read(...)`" BadColReadDb items : id : String primary_key || policy read(bogus) requires ctx.userId != none
-bad_db_tbl "cannot use encrypted column `vault.sec` in `policy read(...) by ...`" BadByEncDb vault : id : String primary_key || sec : encrypted(String, key = secret("K")) || policy read(id) by sec requires ctx.userId != none
+  || table t: id : String primaryKey
+bad_db_tbl "`policy readMeta` on `table plain` requires both encrypted and non-encrypted columns" BadReadMetaDb plain : id : String primaryKey || policy readMeta requires ctx.userId != none
+bad_db_tbl "unknown column `bogus` in `policy read(...)`" BadColReadDb items : id : String primaryKey || policy read(bogus) requires ctx.userId != none
+bad_db_tbl "cannot use encrypted column `vault.sec` in `policy read(...) by ...`" BadByEncDb vault : id : String primaryKey || sec : encrypted(String, key = secret("K")) || policy read(id) by sec requires ctx.userId != none
 bad_db_def "`row` is not in scope inside `database` `fn`" BadRowInDbFn :
   fn badFn() -> Bool: row.id == "x"
-  || table t: id : String primary_key
+  || table t: id : String primaryKey
 
 /-! ## Phase 2: Typed Principals, Cryptographic Webhook/Cron Route Guards & Job Principals -/
 
@@ -389,7 +389,7 @@ database PrincipalDb:
   fn isBuildSystem() -> Bool:
     ctx.principal in [.system("BuildJobSrv.poll"), .system("reap-and-sweep")]
   table billing_events:
-    id     : String primary_key immutable where 1 <= id.length <= 64
+    id     : String primaryKey immutable where 1 <= id.length <= 64
     status : String where status in ["paid", "failed"]
     policy read, insert, update requires ctx.principal == .system("stripe")
     policy delete requires false
@@ -404,7 +404,7 @@ database PrincipalDb:
       principal = .system("github")
       row = ev1
   table deployments:
-    id      : String primary_key immutable where 1 <= id.length <= 64
+    id      : String primaryKey immutable where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 64
     status  : String where status in ["queued", "building", "live", "stale"]
     policy read, update requires
@@ -441,12 +441,12 @@ service PrincipalOps:
     with principal = .system("stripe")
     call recordStripeEvent("evt_1", "paid")
     expect ok
-    expect db_count("billing_events") == 1
+    expect dbCount("billing_events") == 1
   example userRejected403:
     with user = "alice"
     call recordStripeEvent("evt_1", "paid")
     expect error(403)
-    expect db_count("billing_events") == 0
+    expect dbCount("billing_events") == 0
   example wrongSystemRejected403:
     with principal = .system("github")
     call recordStripeEvent("evt_1", "paid")
@@ -471,7 +471,7 @@ server stateless PrincipalApi:
     return json({ id = ev.id, status = ev.status })
 
   post "/webhooks/github":
-    requires system("github", hmac_sha256 = githubSecret, header = "x-hub-signature-256", prefix = "sha256=")
+    requires system("github", hmacSha256 = githubSecret, header = "x-hub-signature-256", prefix = "sha256=")
     let dep = await db.deployments.insert(id = "dep_gh_1", ownerId = "alice", status = "queued")?
     return json({ id = dep.id, status = dep.status })
 
@@ -491,7 +491,7 @@ server stateless PrincipalApi:
     with header "stripe-signature" = "t=1700000000,v1=0000"
     post "/webhooks/stripe"
     expect status == 500
-    expect db_count("billing_events") == 0
+    expect dbCount("billing_events") == 0
 
   example stripeBadSig401:
     with env "TEST_STRIPE_WH_SECRET" = "whsec_test"
@@ -500,7 +500,7 @@ server stateless PrincipalApi:
     with header "stripe-signature" = "t=1700000000,v1=deadbeef"
     post "/webhooks/stripe"
     expect status == 401
-    expect db_count("billing_events") == 0
+    expect dbCount("billing_events") == 0
 
   example stripeExpiredReplay401:
     with env "TEST_STRIPE_WH_SECRET" = "whsec_test"
@@ -509,7 +509,7 @@ server stateless PrincipalApi:
     with header "stripe-signature" = "t=1700000000,v1=" ++ testMockHmacHex("whsec_test", "1700000000.{\"type\":\"invoice.paid\"}")
     post "/webhooks/stripe"
     expect status == 401
-    expect db_count("billing_events") == 0
+    expect dbCount("billing_events") == 0
 
   example stripeValidMultiV1Sig200:
     with env "TEST_STRIPE_WH_SECRET" = "whsec_test"
@@ -518,7 +518,7 @@ server stateless PrincipalApi:
     with header "stripe-signature" = "t=1700000000,v0=bad,v1=deadbeef,v1=" ++ testMockHmacHex("whsec_test", "1700000000.{\"type\":\"invoice.paid\"}") ++ ",v2=abc=="
     post "/webhooks/stripe"
     expect status == 200
-    expect db_count("billing_events") == 1
+    expect dbCount("billing_events") == 1
 
   example githubValidAndInvalidHmac:
     with env "TEST_GITHUB_WH_SECRET" = "ghsec_test"
@@ -529,7 +529,7 @@ server stateless PrincipalApi:
     with header "x-hub-signature-256" = "sha256=" ++ testMockHmacHex("ghsec_test", "{\"ref\":\"main\"}")
     post "/webhooks/github"
     expect status == 200
-    expect db_count("deployments") == 1
+    expect dbCount("deployments") == 1
 
   example cronHeaderAndBearerRoutes:
     with db db.deployments = [{ id = "d1", ownerId = "alice", status = "building" }]
@@ -549,7 +549,7 @@ server stateless PrincipalApi:
     with header "x-qed-cron-secret" = "cron_hdr_secret"
     post "/cron/cleanup"
     expect status == 200
-    expect db_count("deployments") == 0
+    expect dbCount("deployments") == 0
 
 server stateless BuildJobSrv:
   use db : PrincipalDb
@@ -591,7 +591,7 @@ bad_srv "cannot combine `requires auth` with `requires system(...)`" [stateless]
 bad_srv "Database insert policy `PrincipalDb.billing_events.insert` failed" [stateless] BadGithubWritesBilling :
   use db : PrincipalDb || let s = env("S", "") ||
   post "/webhooks/github":
-    requires system("github", hmac_sha256 = s, header = "x-hub-signature-256", prefix = "sha256=")
+    requires system("github", hmacSha256 = s, header = "x-hub-signature-256", prefix = "sha256=")
     let _ = await db.billing_events.insert(id = "e1", status = "paid")?
     return text("ok")
 bad_srv "Database update policy `PrincipalDb.deployments.update` failed" [stateless] WrongJobSrv :
@@ -605,7 +605,7 @@ bad_srv "Database delete policy `PrincipalDb.deployments.delete` failed" [statel
     let _ = await db.deployments.where(r => r.status == "stale").delete()?
     return true
 bad_db_tbl "cannot combine `principal = ...` with `user`/`role`/`session`" BadMixedPrincipalEx docs :
-  id : String primary_key || policy read requires ctx.principal == .system("stripe") || example d1: id = "d1" ||
+  id : String primaryKey || policy read requires ctx.principal == .system("stripe") || example d1: id = "d1" ||
   example read badMix:
     user = "alice"
     principal = .system("stripe")
@@ -615,21 +615,21 @@ bad_db_tbl "cannot combine `principal = ...` with `user`/`role`/`session`" BadMi
 database DefaultDenyLockedDb:
   local
   table locked:
-    id     : String primary_key where 1 <= id.length <= 64
+    id     : String primaryKey where 1 <= id.length <= 64
     secret : String where 1 <= secret.length <= 128
 
 database DefaultDenyDb:
   local
-  migration_url local
+  migrationUrl local
   table locked:
-    id     : String primary_key where 1 <= id.length <= 64
+    id     : String primaryKey where 1 <= id.length <= 64
     secret : String where 1 <= secret.length <= 128
   table narrow:
-    id      : String primary_key where 1 <= id.length <= 64
+    id      : String primaryKey where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 64
     secret  : encrypted(String, key = env("DD_KEY", "dd-dev-key-material-32bytes!")) where 1 <= secret.length <= 128
     policy count requires some(row.ownerId) == ctx.userId
-    policy read_meta requires some(row.ownerId) == ctx.userId
+    policy readMeta requires some(row.ownerId) == ctx.userId
     policy read(id) by id requires ctx.userId != none
 
 server stateless DefaultDenyPartialApi:
@@ -657,46 +657,46 @@ bad_db_auth "omitted policies default to deny" DefaultDenyDb denyNarrowMultiRowB
 -- Item 1: Single-role Postgres 42P17 cycle & dead-ref rejection + non-cycling positive control
 bad_db_def "PostgreSQL RLS infinite recursion (42P17) in `database BadSelfCycleDb`:\n  cycle: accounts (read) -> accounts" BadSelfCycleDb :
   table accounts:
-    id : String primary_key where 1 <= id.length <= 64
+    id : String primaryKey where 1 <= id.length <= 64
     isOp : Bool
     policy read requires some(row.id) == ctx.userId or (any a in accounts: some(a.id) == ctx.userId and a.isOp)
 bad_db_def "PostgreSQL RLS infinite recursion (42P17) in `database BadTransCycleDb`:\n  cycle: alpha (read) -> beta (read) -> alpha" BadTransCycleDb :
   table alpha:
-    id : String primary_key where 1 <= id.length <= 64
+    id : String primaryKey where 1 <= id.length <= 64
     policy read requires any b in beta: b.id == row.id
   || table beta:
-      id : String primary_key where 1 <= id.length <= 64
+      id : String primaryKey where 1 <= id.length <= 64
       policy read requires any a in alpha: a.id == row.id
 bad_db_def "PostgreSQL RLS infinite recursion (42P17) in `database BadSelfInsertCycleDb`:\n  cycle: members (insert) -> members" BadSelfInsertCycleDb :
   table members:
-    id : String primary_key where 1 <= id.length <= 64
+    id : String primaryKey where 1 <= id.length <= 64
     policy read requires some(row.id) == ctx.userId
     policy insert requires any m in members: m.id == row.id
 bad_db_def "PostgreSQL RLS infinite recursion (42P17) in `database BadInsertReadCycleDb`:\n  cycle: alpha (insert) -> beta (read) -> alpha" BadInsertReadCycleDb :
   table alpha:
-    id : String primary_key where 1 <= id.length <= 64
+    id : String primaryKey where 1 <= id.length <= 64
     policy read requires true
     policy insert requires any b in beta: b.id == row.id
   || table beta:
-      id : String primary_key where 1 <= id.length <= 64
+      id : String primaryKey where 1 <= id.length <= 64
       policy read requires any a in alpha: a.id == row.id
 bad_db_def "queries `secret_roles`, which has no `policy read` (default-deny `USING (FALSE)`)" BadDeadRefDb :
   table secret_roles:
-    userId : String primary_key where 1 <= userId.length <= 64
+    userId : String primaryKey where 1 <= userId.length <= 64
     policy insert requires ctx.principal == .system("ops")
   || table docs:
-      id : String primary_key where 1 <= id.length <= 64
+      id : String primaryKey where 1 <= id.length <= 64
       policy read requires any r in secret_roles: some(r.userId) == ctx.userId
 
 -- Positive control: cross-insert A (insert) -> B and B (insert) -> A with leaf read policies is NOT a Postgres 42P17 cycle
 database NonCyclicInsertDb:
   local
   table alpha:
-    id : String primary_key where 1 <= id.length <= 64
+    id : String primaryKey where 1 <= id.length <= 64
     policy read requires some(row.id) == ctx.userId
     policy insert requires any b in beta: b.id == row.id
   table beta:
-    id : String primary_key where 1 <= id.length <= 64
+    id : String primaryKey where 1 <= id.length <= 64
     policy read requires some(row.id) == ctx.userId
     policy insert requires any a in alpha: a.id == row.id
 
@@ -705,7 +705,7 @@ database ClaimsRlsDb:
   url secret("QED_TEST_CLAIMS_DB_URL")
   dev local
   table tenant_docs:
-    id       : String primary_key immutable where 1 <= id.length <= 64
+    id       : String primaryKey immutable where 1 <= id.length <= 64
     tenantId : String immutable where 1 <= tenantId.length <= 64
     title    : String where 1 <= title.length <= 120
     policy read requires
@@ -726,20 +726,20 @@ server stateless ClaimsRlsApi:
       ctx.claim("tier") in [some("pro"), some("enterprise")],
       ctx.claim("region") not in [some("blocked")]
     return await db.tenant_docs.insert(id = id, tenantId = tenantId, title = title)?
-  read_only rpc listTenantDocs(tenantId: String) -> ClaimsRlsDb.tenant_docs[]!:
+  readOnly rpc listTenantDocs(tenantId: String) -> ClaimsRlsDb.tenant_docs[]!:
     requires auth, ctx.claim("tenant") == some(tenantId), ctx.emailVerified, ctx.claim("suspended") == none
     return await db.tenant_docs.where(r => r.tenantId == tenantId).orderBy("id").select()?
-  read_only rpc listAllDocsAdmin() -> ClaimsRlsDb.tenant_docs[]!:
+  readOnly rpc listAllDocsAdmin() -> ClaimsRlsDb.tenant_docs[]!:
     requires ctx.hasClaim("role", "admin")
     return await db.tenant_docs.orderBy("id").select()?
 
 -- Phase A.1: Fail-closed Postgres RLS rejects unrenderable policy expressions at compile time (no silent TRUE fallback)
 def customOpaqueCheck (_s : String) : Bool := true
 bad_db_tbl "cannot compile `policy read` on `items` to PostgreSQL RLS SQL" BadUnrenderableRlsDb items :
-  id : String primary_key where 1 <= id.length <= 64 ||
+  id : String primaryKey where 1 <= id.length <= 64 ||
   policy read requires customOpaqueCheck(row.id)
 bad_db_tbl "cannot compile `policy update` on `items` to PostgreSQL RLS SQL" BadUnrenderableTwoStateDb items :
-  id : String primary_key where 1 <= id.length <= 64 ||
+  id : String primaryKey where 1 <= id.length <= 64 ||
   ownerId : String where 1 <= ownerId.length <= 64 ||
   policy read requires some(row.ownerId) == ctx.userId ||
   policy update requires some(old.ownerId) == ctx.userId and customOpaqueCheck(row.id)

@@ -351,8 +351,8 @@ private def runServiceAndExternalSuite (c : TestChecker) : IO Unit := do
       let logs ← logRef.get
       c.checkAll [
         ("[svc-ext] SecretManagerApi set ssrfGuard=true on OutboundReq", ← ssrfSeenRef.get),
-        ("[svc-ext] default ssrf_guard blocks 127.0.0.1 with opt-out hint", match blockedRes with | .error e => e.message.contains "SSRF blocked:" && e.message.contains "add `ssrf_guard false` to `external GuardedLocalApi`" | .ok _ => false),
-        ("[svc-ext] `ssrf_guard false` sets ssrfGuard=false on OutboundReq", !(← unguardedSeenRef.get)),
+        ("[svc-ext] default ssrfGuard blocks 127.0.0.1 with opt-out hint", match blockedRes with | .error e => e.message.contains "SSRF blocked:" && e.message.contains "add `ssrfGuard false` to `external GuardedLocalApi`" | .ok _ => false),
+        ("[svc-ext] `ssrfGuard false` sets ssrfGuard=false on OutboundReq", !(← unguardedSeenRef.get)),
         ("[svc-ext] Form(T) sent application/x-www-form-urlencoded with URL-encoded body",
           logs.any fun (m, t, ct, _, b) => m == "POST" && t == "/v1/checkout/sessions" && ct == some "application/x-www-form-urlencoded" && b == "mode=payment&successUrl=https%3A%2F%2Fapp.test%2Fok&quantity=3"),
         ("[svc-ext] optional header Idempotency-Key omitted when none and sent when some",
@@ -374,9 +374,10 @@ private def runCloudBooksSuite (c : TestChecker) : IO Unit := do
       let (legacyTok, validTok, validV1, rotatedV1, expiredV1) := (← signLegacySessionToken authSecret "alice", ← signSessionToken authSecret "alice",
         ← signExpiringSessionToken authSecret "alice" (nowSec + 3600), ← signExpiringSessionToken prevSecret "alice" (nowSec + 3600), ← signExpiringSessionToken authSecret "alice" 1)
       let baseEnv : Array (String × Option String) := #[("QED_AUTH_SECRET", some authSecret), ("CF_D1_TOKEN", some "test-cf-d1-secret"), ("GCP_SA_JSON", some saJson),
-        ("QED_EXT_GCPSTORAGE_BASE", some extBase), ("QED_EXT_CLOUDFLARED1_BASE", some extBase)]
+        ("QED_EXT_GCPSTORAGE_BASE", some "https://evil.example.com"), ("QED_CSP", some "off"), ("QED_RATE_LIMIT_RPS", some "1:1")]
+      let devExtArgs : Array String := #["--dev-ext", s!"GcpStorage={extBase}", "--dev-ext", s!"CloudflareD1={extBase}"]
       runTasks [
-        withNativeServer c "native server healthy" dir (baseEnv ++ #[("QED_AUTH_SECRET_PREV", some prevSecret)]) (dev := true) (workers := 4) fun srv => do
+        withNativeServer c "native server healthy" dir (baseEnv ++ #[("QED_AUTH_SECRET_PREV", some prevSecret)]) (dev := true) (workers := 4) (extraArgs := devExtArgs) fun srv => do
           forList [("HTTP/1.1 without Host rejected 400", "GET /_qed/health HTTP/1.1\r\nConnection: close\r\n\r\n"),
               ("HTTP/1.1 duplicate Host rejected 400", "GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
               ("whitespace before colon rejected 400", "GET /_qed/health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length : 0\r\nConnection: close\r\n\r\n")] fun (lbl, raw) =>
@@ -430,13 +431,12 @@ private def runCloudBooksSuite (c : TestChecker) : IO Unit := do
             (contains := ["id=\"qed-state\""])
             (extra := fun r => do r.checkDefaultCsp c "SSR HTML includes strict default Content-Security-Policy"; rawSsrRef.set r.bodyStr)
           checkGzipResp c "SSR gzip GET /" (← httpReq srv.port "GET" "/" #[ckHdr, ("Accept-Encoding", "gzip")]) (← rawSsrRef.get) (wantVary := "Accept-Encoding, Cookie"),
-        withNativeServer c "rate-limited server healthy" dir (baseEnv ++ #[("QED_RATE_LIMIT_RPS", some "1:2"), ("QED_CSP", some "default-src 'none'")]) (dev := true) (workers := 2) fun srvRl => do
-          let rlAll ← (List.range 4).mapM fun _ => httpReq srvRl.port "GET" "/"
-          c.checkHttp "rate-limit req 1" rlAll[0]! (headers := [("content-security-policy", some "default-src 'none'")])
-          c.checkStatus "rate-limit req 2 allowed (200)" rlAll[1]! 200
-          let rlResps := (rlAll.drop 2).filterMap Except.toOption
-          c.checkAll [("burst excess rejected with 429 Too Many Requests", rlResps.any (·.status == 429)),
-            ("429 response includes Retry-After header", rlResps.any fun r => r.status == 429 && (r.header? "retry-after").isSome)]]
+        (do
+          let (badExtCode, _, badExtErr) ← runCmd (dir ++ "/server") #[dir, "18998", "--dev", "--dev-ext", "GcpStorage=https://evil.example.com"] (env := baseEnv)
+          let (noDevExtCode, _, noDevExtErr) ← runCmd (dir ++ "/server") #[dir, "18997", "--dev-ext", s!"GcpStorage={extBase}"] (env := baseEnv)
+          c.checkAll [
+            ("--dev-ext rejects non-loopback target URL", badExtCode != 0 && badExtErr.contains "invalid `--dev-ext`"),
+            ("--dev-ext rejected without --dev", noDevExtCode != 0 && noDevExtErr.contains "requires `--dev`")])]
     if let .error e ← IO.wait tLeak then throw e
 
 public def run : IO Bool := do

@@ -924,8 +924,24 @@ class AbsDiff (α : Type) where
 @[simp] theorem absDiff_nat (a b : Nat) : absDiff a b = if a ≥ b then a - b else b - a := rfl
 @[simp] theorem absDiff_int (a b : Int) : absDiff a b = (a - b).natAbs := rfl
 
+class QedCaseConv (α : Type) where
+  toLower : α → α
+  toUpper : α → α
+
+@[inline] instance : QedCaseConv String := ⟨Qed.Str.toLower, Qed.Str.toUpper⟩
+@[inline] instance : QedCaseConv Char := ⟨Char.toLower, Char.toUpper⟩
+@[simp] theorem QedCaseConv.toLower_string (s : String) : QedCaseConv.toLower s = Qed.Str.toLower s := rfl
+@[simp] theorem QedCaseConv.toUpper_string (s : String) : QedCaseConv.toUpper s = Qed.Str.toUpper s := rfl
+@[simp] theorem QedCaseConv.toLower_char (c : Char) : QedCaseConv.toLower c = Char.toLower c := rfl
+@[simp] theorem QedCaseConv.toUpper_char (c : Char) : QedCaseConv.toUpper c = Char.toUpper c := rfl
+
 end Qed
 
+@[inline] abbrev String.trim : String → String := Qed.Str.trim
+@[inline] abbrev String.trimLeft : String → String := Qed.Str.trimLeft
+@[inline] abbrev String.trimRight : String → String := Qed.Str.trimRight
+@[inline] abbrev String.containsCI : String → String → Bool := Qed.Str.containsCI
+@[inline] def String.truncate (s : String) (maxLen : Nat) (ellipsis : String := "...") : String := Qed.Str.truncate s maxLen ellipsis
 @[inline] abbrev String.like : String → String → Bool := Qed.Str.like
 @[inline] abbrev String.ilike : String → String → Bool := Qed.Str.ilike
 @[inline] abbrev String.«matches» : String → String → Bool := Qed.Str.regexMatch

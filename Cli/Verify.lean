@@ -878,10 +878,11 @@ def kernelVerifyTarget (targetMod? : Option String := none) : IO (Array String �
   let cacheArgs := if noVerifyCache then #["--no-verify-cache"] else #[]
   q.run (cacheArgs ++ #["--verify-env"] ++ (if skipFw then #["--skip-qed"] else #[]) ++ mods) (quiet := true)
 
-@[noinline] def externsCovered (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (noVerifyCache : Bool := false) : IO Bool := do
+@[noinline] def externsCovered (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (noVerifyCache : Bool := false)
+    (targetMod? : Option String := none) : IO Bool := do
   let rtPath ← runtimeFile "qed_rt.mjs"
   unless ← rtPath.pathExists do return true
-  let (mod, hasExamples) := (← jsRoot, ← isInRepo)
+  let (mod, hasExamples) := (← targetMod?.elim jsRoot pure, ← isInRepo)
   let mut mods : Array String := #[]; let mut entries : Array String := #[]
   if ← (← resolveModLeanPath mod).pathExists then
     if !alreadyBuilt && !hasExamples then
@@ -890,6 +891,7 @@ def kernelVerifyTarget (targetMod? : Option String := none) : IO (Array String �
       | .fullstack fs => (#[mod, "Qed.Driver"], #[s!"{fs}.clientApp", "Qed.run"] ++ driverEntriesNoMain)
       | .ssr a        => (#[mod], driverEntries ++ #[s!"{a}:app", "Qed.App.ssrStep:ssrStep"])
       | .component a  => (#[mod, "Qed.Driver"], #["Qed.run"] ++ driverEntriesNoMain ++ #[s!"{a}:app", "Qed.App.ssrStep:ssrStep"])
+      | .server _     => (#[], #[])
       | .raw          => (#[mod], driverEntries)
     mods := m; entries := e
   if hasExamples then
@@ -924,7 +926,7 @@ private def spawnIf (cond : Bool) (act : IO Bool) : IO (Task (Except IO.Error Bo
   let q? ← match ← resolveQedjsBin (needBuild := !hasExamples), lp? with
     | some bin, some leanPath => pure (some { bin, leanPath : QedjsEnv }) | _, _ => resolveQedjsEnv (needBuild := !hasExamples)
   let tAxiom ← IO.asTask (axiomClean (q?.map (·.leanPath)))
-  let tExt ← spawnIf checkExterns (externsCovered q? (alreadyBuilt := true) (noVerifyCache := noVerifyCache))
+  let tExt ← spawnIf checkExterns (externsCovered q? (alreadyBuilt := true) (noVerifyCache := noVerifyCache) (targetMod? := targetMod?))
   let tArt ← spawnIf hasExamples artifactSizesClean
   let tBaseline ← spawnIf (q?.isSome && baselineCheck?.isSome) do
     let (some q, some checkFn) := (q?, baselineCheck?) | return true

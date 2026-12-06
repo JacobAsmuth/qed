@@ -41,55 +41,55 @@ server CatalogSrv:
 bad_spec_act "Predicted response for `StoreSrv.placeOrder` does not satisfy server `ensures` postcondition:\n  • must satisfy:  20000 <= 10000" BadPredictEnsures :
   if user.isSome:
     let rem = await StoreSrv.placeOrder(1) predict 20000 catch:
-      case _: pass
+      case _: return
     remaining = rem
 bad_comp "cannot run side effects or emit events inside a speculative continuation after `predict`" BadSpecPerform :
   session user || port log : String || state remaining : Nat = 10 || invariant validRemaining: remaining <= 10000 ||
   action buy:
     if user.isSome and 1 <= remaining:
       let rem = await StoreSrv.placeOrder(1) predict remaining - 1 catch:
-        case _: pass
+        case _: return
       remaining = rem
       log.send("bought")
   || view: <span>{remaining}</span>
 bad_spec_act "cannot `await` inside a speculative continuation after `predict`" BadSpecNestedAwait :
   if user.isSome and 1 <= remaining:
     let rem = await StoreSrv.placeOrder(1) predict remaining - 1 catch:
-      case _: pass
+      case _: return
     remaining = rem
     let _ = await StoreSrv.claim(1) catch:
-      case _: pass
-bad_spec_act "`on_confirm` requires a `predict` clause on the same `await`" BadOnConfirmWithoutPredict :
+      case _: return
+bad_spec_act "`onConfirm` requires a `predict` clause on the same `await`" BadOnConfirmWithoutPredict :
   if user.isSome:
     let rem = await StoreSrv.placeOrder(1)
-      on_confirm: remaining = rem
+      onConfirm: remaining = rem
       catch:
-        case _: pass
+        case _: return
     remaining = rem
 bad_spec_act "`rollback` requires a `predict` clause on the same `await`" BadRollbackWithoutPredict :
   if user.isSome:
     let rem = await StoreSrv.placeOrder(1)
       rollback: remaining = 0
       catch:
-        case _: pass
+        case _: return
     remaining = rem
-bad_comp_act "`predict`, `on_confirm`, `rollback`, and `catch` can only be used on an `await` server RPC call" BadPredictOnNonAwait count : Nat = 0 || bump : let n = count + 1 predict 2; count = n
+bad_comp_act "`predict`, `onConfirm`, `rollback`, and `catch` can only be used on an `await` server RPC call" BadPredictOnNonAwait count : Nat = 0 || bump : let n = count + 1 predict 2; count = n
 bad_comp_act "`predict` can only be used on an `await` server RPC call" BadPredictOnAssign count : Nat = 0 || bump : count = 1 predict 2
 bad_spec_act "`predict:` computes a predicted server response and cannot mutate state or perform side effects" BadMutateInPredict :
   if user.isSome:
     let rem = await StoreSrv.placeOrder(1)
       predict: remaining = 0; return 0
       catch:
-        case _: pass
+        case _: return
     remaining = rem
-bad_srv "`predict`, `on_confirm`, and `rollback` are only supported on client `component` `await` calls, not in `server` functions" BadServerPredict : rpc f() -> Nat: let x = 1 predict 1; return x
+bad_srv "`predict`, `onConfirm`, and `rollback` are only supported on client `component` `await` calls, not in `server` functions" BadServerPredict : rpc f() -> Nat: let x = 1 predict 1; return x
 bad_spec_act "`await StoreSrv.placeOrder(...)` has unhandled domain error(s): .outOfStock" BadPredictUnhandledDomainErr :
   if user.isSome and 1 <= remaining: let rem = await StoreSrv.placeOrder(1) predict remaining - 1; remaining = rem
 bad_comp_inv "Invariant `BadRollbackInv.bounded` failed in `BadRollbackInv.update`:\n  • `rollback` branch must satisfy:  20000 <= 10000" BadRollbackInv val : Nat = 0 || bounded : val <= 10000 || go :
   let r = await StoreSrv.claim(1) predict 1
     rollback: val = 20000
     catch:
-      case _: pass
+      case _: return
   || val = r
 
 /-! ## 2. Positive Runtime & Proof Tests -/
@@ -106,10 +106,10 @@ component CheckoutSpec:
     if not (user.isSome and 1 <= qty <= 10 and qty <= remaining): return
     clicks += 1
     let rem = await StoreSrv.placeOrder(qty) predict remaining - qty
-      on_confirm: confirmedCount += 1; status = f"Confirmed: {rem}"
+      onConfirm: confirmedCount += 1; status = f"Confirmed: {rem}"
       catch:
-        case .outOfStock: status = "Out of stock"
-        case .failed(err): status = err
+        case .outOfStock: status = "Out of stock"; return
+        case .failed(err): status = err; return
     remaining = rem
     status = f"Pending: {rem}"
   view: <div><span class="rem">{remaining}</span><span class="status">{status}</span><span class="note">{note}</span><span class="confirmed">{confirmedCount}</span><span class="clicks">{clicks}</span></div>
@@ -124,11 +124,11 @@ component ClaimSpec:
   state confirmed : Nat    = 0
   action claimItem(id: Nat):
     let res = await StoreSrv.claim(id) predict 1
-      on_confirm: confirmed += 1
+      onConfirm: confirmed += 1
       rollback(actual): status = f"Mismatch:{actual}"
       catch:
-        case .locked: status = "Locked"
-        case .failed(err): status = err
+        case .locked: status = "Locked"; return
+        case .failed(err): status = err; return
     owned.push(id)
     status = "Claimed"
   view: <span>{status}</span>
@@ -147,9 +147,9 @@ component CatalogSpec:
           if let .ok(arr) = books:
             if idx < arr.size and arr[idx].slot == idx and arr[idx].stock >= 1: let b = arr[idx]; return SpecBook(slot=b.slot, title=b.title, stock=b.stock - 1)
         catch:
-          case .outOfStock: statusMsg = "Out of stock"
-          case .notFound: statusMsg = "Not found"
-          case .failed(err): statusMsg = err
+          case .outOfStock: statusMsg = "Out of stock"; return
+          case .notFound: statusMsg = "Not found"; return
+          case .failed(err): statusMsg = err; return
       books = books.map(arr => arr.set(idx, updated) if idx < arr.size else arr)
       lastSlot = some(idx)
       lastOrdered = some(updated)

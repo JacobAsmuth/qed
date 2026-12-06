@@ -11,25 +11,23 @@ namespace Qed.Cloud
 
 section DeployParsers
 open Lean Parser Qed.Lang
-private def clauseP (k kw : Name) (p : Parser) : Parser := node k (withPosition (atomic (identEq kw) >> p))
-def deployPreviewOnPrClause : Parser := clauseP `Qed.Cloud.deployPreviewOnPrClause `on_pr (identEq `true <|> identEq `false)
-def deployPreviewSubdomainClause : Parser := clauseP `Qed.Cloud.deployPreviewSubdomainClause `subdomain strLit
-def deployPreviewDomainClause : Parser := clauseP `Qed.Cloud.deployPreviewDomainClause `domain strLit
-def deployPreviewProtectionClause : Parser := clauseP `Qed.Cloud.deployPreviewProtectionClause `protection (identEq `team_only <|> symbol "public")
-def deployPreviewTtlClause : Parser := clauseP `Qed.Cloud.deployPreviewTtlClause `ttl qedDurationLit
+def deployPreviewOnPrClause : Parser := kwNode `Qed.Cloud.deployPreviewOnPrClause `onPr (identEq `true <|> identEq `false)
+def deployPreviewSubdomainClause : Parser := kwNode `Qed.Cloud.deployPreviewSubdomainClause `subdomain strLit
+def deployPreviewDomainClause : Parser := kwNode `Qed.Cloud.deployPreviewDomainClause `domain strLit
+def deployPreviewProtectionClause : Parser := kwNode `Qed.Cloud.deployPreviewProtectionClause `protection (identEq `teamOnly <|> symbol "public")
+def deployPreviewTtlClause : Parser := kwNode `Qed.Cloud.deployPreviewTtlClause `ttl qedDurationLit
 def deployPreviewClauseP : Parser := opaqueP (
   deployPreviewOnPrClause <|> deployPreviewSubdomainClause <|> deployPreviewDomainClause <|> deployPreviewProtectionClause <|> deployPreviewTtlClause)
-def deployAppClause : Parser := clauseP `Qed.Cloud.deployAppClause `app ident
-def deployRegionsClause : Parser := clauseP `Qed.Cloud.deployRegionsClause `regions ("[" >> commaSep1 ident >> "]")
-def deployDomainClause : Parser := clauseP `Qed.Cloud.deployDomainClause `domain strLit
-def deployComputeClause : Parser := clauseP `Qed.Cloud.deployComputeClause `compute ident
-def deployTimeoutClause : Parser := clauseP `Qed.Cloud.deployTimeoutClause `timeout qedDurationLit
-def deployPreviewBlockClause : Parser := clauseP `Qed.Cloud.deployPreviewBlockClause `preview (":" >> checkColGt "expected indented `preview:` clauses" >> many1Indent (categoryParser `deployPreviewClause 0))
-def deployInvClause : Parser := node `Qed.Cloud.deployInvClause (withPosition (atomic (identEq `invariant >> ident >> ":") >> sepBy1 (categoryParser `qedExpr 0) "," >> qedOptProof))
+def deployAppClause : Parser := kwNode `Qed.Cloud.deployAppClause `app ident
+def deployRegionsClause : Parser := kwNode `Qed.Cloud.deployRegionsClause `regions ("[" >> commaSep1 ident >> "]")
+def deployDomainClause : Parser := kwNode `Qed.Cloud.deployDomainClause `domain strLit
+def deployComputeClause : Parser := kwNode `Qed.Cloud.deployComputeClause `compute ident
+def deployTimeoutClause : Parser := kwNode `Qed.Cloud.deployTimeoutClause `timeout qedDurationLit
+def deployPreviewBlockClause : Parser := kwNode `Qed.Cloud.deployPreviewBlockClause `preview (indentedBlock "expected indented `preview:` clauses" deployPreviewClauseP)
+def deployInvClause : Parser := posNode `Qed.Cloud.deployInvClause (namedInvBody >> qedOptProof)
 def deployClauseP : Parser := opaqueP (
   deployAppClause <|> deployRegionsClause <|> deployDomainClause <|> deployComputeClause <|> deployTimeoutClause <|> deployPreviewBlockClause <|> deployInvClause)
-def deployCmd : Parser := opaqueP (node `Qed.Cloud.deployCmd
-  (optional Command.docComment >> withPosition (atomic (identEq `deploy >> ident >> ":") >> checkColGt "expected indented `deploy` clauses" >> many1Indent (categoryParser `deployClause 0))))
+def deployCmd : Parser := topBlockCmd `Qed.Cloud.deployCmd (identEq `deploy >> ident) "expected indented `deploy` clauses" (categoryParser `deployClause 0)
 end DeployParsers
 
 open Lean Elab Command Qed.Lang Qed.Server
@@ -57,7 +55,7 @@ private def optTerm {α : Type} (f : α → Term) : Option α → PureQuotM Term
   let hostTm ← match d.preview.host? with
     | none => `(Option.none) | some (.exact h) => `(Option.some (Qed.Cloud.HostPattern.exact $(Syntax.mkStrLit h)))
     | some (.wildcard s) => `(Option.some (Qed.Cloud.HostPattern.wildcard $(Syntax.mkStrLit s)))
-  let protTm := mkIdent (match d.preview.protection with | .team_only => `Qed.Cloud.PreviewProtection.team_only | .pub => `Qed.Cloud.PreviewProtection.pub)
+  let protTm := mkIdent (match d.preview.protection with | .teamOnly => `Qed.Cloud.PreviewProtection.teamOnly | .pub => `Qed.Cloud.PreviewProtection.pub)
   let domTm ← optTerm (fun s => (Syntax.mkStrLit s : Term)) d.domain?; let toTm ← optTerm (fun n => (Syntax.mkNumLit (toString n) : Term)) d.timeoutSec?
   let subTm ← optTerm (fun s => (Syntax.mkStrLit s : Term)) d.preview.subdomain?; let enTm := mkIdent (if d.preview.enabled then ``true else ``false)
   let specTm ← `(({
@@ -94,7 +92,7 @@ private structure ParsedDeploy where
       if pk == ``deployPreviewSubdomainClause then return ({ preview with subdomain? := some s, host? := none }, seen, rawDom?)
       else return (preview, seen, some (pc.getArg 1, s))
     | ``deployPreviewProtectionClause =>
-      return ({ preview with protection := if (pc.getArg 1).getAtomVal == "public" then .pub else .team_only }, seen, rawDom?)
+      return ({ preview with protection := if (pc.getArg 1).getAtomVal == "public" then .pub else .teamOnly }, seen, rawDom?)
     | ``deployPreviewTtlClause => return ({ preview with ttlSec := ← parseDurationUnit "preview `ttl`" (pc.getArg 1) }, seen, rawDom?)
     | _ => throwErrorAt pc "unexpected clause in `preview:`"
   if let some (dRef, rawDom) := rawPreviewDomain? then
@@ -164,7 +162,7 @@ def elabDeployCmd : CommandElab := fun stx => Qed.Lang.withQedPublicScope false 
           failIf depIdent (!sr.allowedIn e) s!"database `{db.shortName}` binds pinned secret `{sr.envVar}` into `{e}`, violating environment secret isolation."
     if let some ai := srvInfo.authName?.bind (Qed.Server.authRegistry.getState env).find? then
       failIf (p.previewRef?.getD depIdent) (ai.spec.isManaged && spec.preview.enabled && spec.preview.protection == .pub)
-        s!"`auth {ai.shortName}` uses `managed` auth (which enables the persona-switcher Preview IdP on previews), so `preview:` cannot set `protection public`.\n\nHint: Set `protection team_only` inside `preview:`."
+        s!"`auth {ai.shortName}` uses `managed` auth (which enables the persona-switcher Preview IdP on previews), so `preview:` cannot set `protection public`.\n\nHint: Set `protection teamOnly` inside `preview:`."
       if let some issDef := ai.spec.issuerDefault? then
         failIf depIdent (isLocalhostUrl issDef) s!"`auth {ai.shortName}` has a loopback `issuer` default (`{issDef}`), which must not ship to production.\n\nHint: Switch to `managed [...]` or use `secret(...)` instead of a loopback `env(..., \"{issDef}\")` default for production deployments."
   Lang.elabPureCmds (mkDeployHeaderCmdsPure doc? depIdent depName spec)
@@ -174,7 +172,7 @@ def elabDeployCmd : CommandElab := fun stx => Qed.Lang.withQedPublicScope false 
       return (← `(($specCId).compute), ← `(($specCId).timeout), ← `(($specCId).regions), ← `(($specCId).domain?), ← `(($specCId).preview))
     let aliases : Array (String × Term) :=
       #[("spec", specCId), ("compute", compT), ("timeout", toT), ("regions", regT), ("domain", domT), ("preview", prevT),
-        ("team_only", mkCIdent `Qed.Cloud.PreviewProtection.team_only)] ++
+        ("teamOnly", mkCIdent `Qed.Cloud.PreviewProtection.teamOnly)] ++
       ComputeTier.all.toArray.map (fun t => (t.toString, computeTerm t)) ++
       GcpRegion.all.toArray.map (fun r => (r.toString.replace "-" "_", regionTerm r))
     let unfolds := #[fullDepName ++ `spec]
@@ -185,8 +183,6 @@ def elabDeployCmd : CommandElab := fun stx => Qed.Lang.withQedPublicScope false 
 
 initialize do
   Qed.Diag.addBuiltinCat `deployClause
-  Qed.Diag.addBuiltinCat `deployPreviewClause
-  Qed.Diag.addBuiltinLead `deployPreviewClause ``deployPreviewClauseP deployPreviewClauseP
   Qed.Diag.addBuiltinLead `deployClause ``deployClauseP deployClauseP
   Qed.Diag.addBuiltinLead `command ``deployCmd deployCmd
   Command.commandElabAttribute.addBuiltin ``deployCmd ``elabDeployCmd elabDeployCmd

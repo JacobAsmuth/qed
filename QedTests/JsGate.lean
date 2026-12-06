@@ -23,6 +23,13 @@ private def protoRT {α : Type} [ToProto α] [FromProto α] (a : α) (eq : α �
   let bs := Proto.encode a; s!"{Proto.encodeHex bs}|{match Proto.decode (α := α) bs with | .ok b => eq a b | .error _ => false}"
 private def tailSumAcc : Nat → Nat → Nat | 0, acc => acc | k + 1, acc => tailSumAcc k (acc + k + 1)
 
+fn strMethodsGate(s: String) -> String:
+  let t = s.trim().toLower()
+  let u = s.trimLeft().trimRight().toUpper()
+  let ps = "a,b,c".split(",")
+  let r = s.replace("é", "e").truncate(8)
+  return f"{t}|{u}|{t.startsWith("h")}|{t.endsWith("!")}|{t.contains("llo")}|{s.containsCI("HÉLLO")}|{ps.length}|{r}"
+
 /-- Static Lean-IR extern-coverage & reachability surface compiled by `qedjs --check-externs`. -/
 def run (probe i : Nat) : String :=
   let (t, e) := (Html.text, Html.element)
@@ -45,7 +52,7 @@ def run (probe i : Nat) : String :=
       let seg := toString ((("/users/a%20b".splitOn "/").filter (· ≠ "")).map decodeSeg)
       String.intercalate "|" [s!"{n * n - 3 * n + b}", s!"{c - 100}", s!"{c % 7}", s!"{n.natAbs}", s!"{s.length}",
         ((s ++ "!?").take 4).toString, (s.drop 2).toString, String.ofList s.toList.reverse, String.intercalate "," (s.splitOn "<"),
-        s!"{s.startsWith "hé"}", s!"{s.endsWith "語!"}", j, d, s!"{a.toList}", s!"{f.size}", s!"{a.foldl (· + ·) 0}", s!"{a.reverse.toList}", r, seg]
+        s!"{s.startsWith "hé"}", s!"{s.endsWith "語!"}", strMethodsGate ("  " ++ s ++ "  "), j, d, s!"{a.toList}", s!"{f.size}", s!"{a.foldl (· + ·) 0}", s!"{a.reverse.toList}", r, seg]
   | 2 =>
       let grown := (List.range 4).foldl (fun acc n => acc.push (UInt8.ofNat n)) ByteArray.empty
       let eqR : Resource (String × Nat) → Resource (String × Nat) → Bool | .idle, .idle | .loading, .loading => true | .ok x, .ok y => x == y | .failed x, .failed y => x == y | _, _ => false

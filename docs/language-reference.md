@@ -2,7 +2,7 @@
 
 Complete grammar, type system, DSL constructs, verification rules, and standard library reference for Qed.
 
-Qed embeds a Python-like, indentation-sensitive full-stack web language inside Lean 4. You write types, pure functions, JSX components, scoped CSS, schemas, routing, databases, servers, authentication, and deployments in `.lean` modules. Lean's kernel proves behavioral invariants, HTML validity, CSS contrast, database policies, auth rules, and client-server contracts at compile time. All `Prop` proofs are erased before compilation emits browser ES modules and a native server binary.
+Qed embeds a Python-like, indentation-sensitive full-stack web language inside Lean 4. You write types, pure functions, JSX components, scoped CSS, schemas, routing, databases, servers, authentication, and deployments in `.qed` files (with zero Lean boilerplate) or `.lean` modules. Lean's kernel proves behavioral invariants, HTML validity, CSS contrast, database policies, auth rules, and client-server contracts at compile time. All `Prop` proofs are erased before compilation emits browser ES modules and a native server binary.
 
 ## Contents
 
@@ -24,7 +24,7 @@ Qed embeds a Python-like, indentation-sensitive full-stack web language inside L
 
 ### File Header and Imports
 
-Every Qed app module starts with:
+Standalone `.qed` files (such as `App.qed`, created by `qed new myapp`) need no Lean header; `qed dev` and `qed build` stage them automatically with `Qed` and `Qed.Ui` in scope. When writing a `.lean` module directly (for example to mix in custom Lean definitions or library modules), start with:
 
 ```lean
 import Qed
@@ -39,21 +39,24 @@ open Qed
 
 A standard project created with `qed new myapp` contains two files:
 
-- `lakefile.lean`: depends on `qed` and declares `lean_lib App`.
-- `App.lean` or `Web.lean`: main Qed module.
+- `lakefile.toml`: depends on the prebuilt `qed` SDK and declares `lean_lib App` targeting `.qed/src`.
+- `App.qed` (or `Web.qed` / `App.lean` / `Web.lean`): main Qed module.
 
-`qed dev` and `qed build` locate the root module by checking `--mod <Module>` (on `qed build`), then `QED_WEB_ROOT`, then `Web.lean`, then `App.lean`, and finally `Examples/Counter.lean`. Inside that module, Qed detects the app mode in priority order:
+`qed dev`, `qed build`, `qed check`, `qed manifest`, and `qed client` locate the root module by checking `--mod <Module>`, then `Web.qed` / `Web.lean`, then `App.qed` / `App.lean`, and finally `Examples/Counter.lean`. Inside that module, Qed detects the app mode in priority order:
 
 1. The first `fullstack Name:` block, which builds client JavaScript and a native server with RPC, WebSockets, and SSR.
 2. A `Qed.run AppExpr` declaration for a standalone SSR app.
 3. The last top-level `component Name:` block, which builds client JavaScript and a standalone SSR server.
+4. A standalone `server [stateless] Name:` block (no `fullstack` or `component`), which builds only the verified native `dist/server` binary and optionally serves an external SPA directory declared via `static "<dir>"`.
 
 ### CLI Commands
 
 ```bash
 qed check            # Compile and verify all proofs, axioms, and client/server isolation
 qed build            # Build production client ES modules and native server into dist/
+qed client [out.ts]  # Generate a zero-dependency typed TypeScript client for a server's RPCs, channels, and auth
 qed dev              # Start the live-reload dev server on http://localhost:8000
+qed start            # Serve the production build
 qed test             # Run test suites
 qed manifest         # Emit dist/qed_deploy.json
 ```
@@ -68,7 +71,7 @@ The Qed parser enforces indentation and specific spacing rules around several op
 
 | Rule | Valid | Invalid |
 |---|---|---|
-| No space before `(` in calls and typed clauses | `f(x)`, `Vector(3)`, `on_send(x: T):`, `project(r: R):`, `header("H")`, `expect ok(v)` | `f (x)`, `Vector (3)` |
+| No space before `(` in calls and typed clauses | `f(x)`, `Vector(3)`, `onSend(x: T):`, `project(r: R):`, `header("H")`, `expect ok(v)` | `f (x)`, `Vector (3)` |
 | No space before postfix `[`, `?`, or `.` | `xs[i]`, `xs[i]?`, `x?`, `a.b` | `xs [i]`, `x ?` |
 | Multiline method chains | Indent `.method(...)` strictly past the line start | Unindented `.method(...)` |
 | Comments | `-- line`, `/- block -/`, `/-- doc comment -/` | `//`, `#` |
@@ -178,7 +181,7 @@ A suite is either semicolon-separated statements on the same line after `:` or a
 - `for pat in iter:` with optional `invariant pred [prove: tactics]` lines (in pure `fn`) followed by a suite. Supported in `fn`, `server`/`service`, and `component` `action`/`mut fn`.
 - Bare statement calls: `arr.push(x)` (including nested `box.xs.push(x)`), `dict.remove(k)` (including nested `box.d.remove(k)`), `ev.emit(...)`, `ch.send(...)`, `Cmd` calls, `q.refetch()`, `q.invalidate()`, `q.update(f)`, `q.set(v)`, `invalidate(q1, q2)`, `setCookie(...)`, `clearCookie(...)`, `send(...)`, and `await ...`.
 - Server-only block statements: `atomic: suite` and `<db>.transaction [as tx]: suite`.
-- `await` / fallible `let` clauses: `catch err: suite` and `catch: case ...:` work in both `component` and `server`/`service`. Client-only optimistic clauses: `predict expr`, `predict: suite`, `on_confirm: suite`, `rollback[(actual)]: suite`.
+- `await` / fallible `let` clauses: `catch err: suite` and `catch: case ...:` work in both `component` and `server`/`service`. Client-only optimistic clauses: `predict expr`, `predict: suite`, `onConfirm: suite`, `rollback[(actual)]: suite`.
 
 ---
 
@@ -292,7 +295,7 @@ fn [private] [Type.]name(p1: T1 [= def1], p2: T2) -> RetType:
   - `example` checks ground tests via kernel reduction, or proves universally quantified lemmas (such as codec round-trips) when parameterized.
 - **Bidirectional codecs with `field`, `fn`, and `invariant`:** Combine `field` types with pure `encode`/`decode` functions and a parameterized `example` or top-level `invariant`:
   ```lean
-  field SealedBytes : Bytes  where bs => 29 <= bs.size <= 228
+  field SealedBytes : Bytes  where bs => 29 <= bs.length <= 228
   field Ciphertext  : String where s  => 40 <= s.length <= 304
 
   fn encodeB64(bs: SealedBytes) -> Ciphertext:
@@ -327,6 +330,7 @@ component Name:
   ephemeral  y [: T] [= init]                   -- reset on SSR rehydration, excluded from serialization
   prop       p : T [= default]                  -- parent-supplied prop; prop slot : Html defines a named slot
   bind       b : T                              -- two-way bound prop via bind:b={parentField}
+  let        pat [: T] = expr                   -- sequential derived binding available in view, actions, fn, invariants, examples
   collection rows : ChildComp                   -- array of child component models owned by the parent
   key        idField                            -- key field for collection children; disallows event and bind
   event      evName[(a: T, b: U)]               -- child-to-parent callback via evName={...}
@@ -339,9 +343,9 @@ component Name:
   query q [: T] = Srv.method(args...) [if cond | if let pat = e[, guards]]
   subscribe s = Srv.chan(args...) [if cond | if let pat = e[, guards]]:
     reconnect backoff(500ms, 30s, none)
-    on_join[(snap)]: suite
-    on_message(ev): suite
-    on_status(st): suite
+    onJoin[(snap)]: suite
+    onMessage(ev): suite
+    onStatus(st): suite
   style localStyle [extends Base1, Base2]:
     ...
   stylesheet "/custom.css"
@@ -355,8 +359,8 @@ component Name:
   fn pureHelper(x: T) [-> R]: suite             -- pure helper (omitting -> R means -> Unit); auto-captures state and props
   mut fn mutHelper(x: T): suite                 -- explicit mutating or async state helper (cannot declare -> R)
   action actName[(p: T, ...)]: suite
-  invariant invName: pred1, pred2 [holds_in view [assuming p]] [using [l1]] [prove: ...]
-  invariant rowInv: pred for_each rows [holds_in view] [using lem] [prove: ...]
+  invariant invName: pred1, pred2 [holdsIn view [assuming p]] [using [l1]] [prove: ...]
+  invariant rowInv: pred forEach rows [holdsIn view] [using lem] [prove: ...]
   example exName[(p: T)] [where ...]: step1, step2 -> goal [emits e] [prove: ...]
   example exName[(p: T)] [where ...]:                   -- or indented Arrange / Act / Assert block:
     with props = { ... }                                -- optional prop overrides
@@ -381,30 +385,36 @@ Lowercase tags such as `<div>` and `<button>` are verified against `Html.valid` 
   - `<select>` allows only `<option>` and `<optgroup>`.
   - `<p>` and `<h1>` through `<h6>` cannot contain block elements such as `<div>`, `<p>`, `<ul>`, `<table>`, or `<form>`.
   - Interactive tags `<a>`, `<button>`, `<input>`, `<select>`, `<textarea>`, `<details>`, and `<summary>` cannot nest inside `<a>`, `<button>`, `<details>`, or `<summary>`. `<form>` cannot nest inside `<form>`.
-- **Forbidden attributes:** Raw `on*` string attributes and `srcdoc` are rejected.
-- **Typed URLs:** `href`, `src`, `action`, `formaction`, `poster`, `cite`, and `data` reject plain strings. Pass a `Router` value such as `href={AppRoute.home}`, `url("/path")`, `url("https://...")`, a `Url`, or `Auth.loginUrl(...)`.
+- **Forbidden attributes:** Raw `on*` string attributes, `srcdoc`, React-only `className` (use `class`), and `htmlFor` (use `for`) are rejected at compile time.
+- **Typed URLs:** `href`, `src`, `action`, `formaction`, `poster`, `cite`, and `data` validate static string literals at compile time (`href="/about"`, `src="/logo.png"`, `href="https://..."`, rejecting `javascript:`, `data:`, and protocol-relative `//...`) and reject dynamic raw `String` expressions. For dynamic URLs, pass a `Router` value such as `href={AppRoute.home}`, a `Url` (`url("/path")` or `Url.parse?`), or `Auth.loginUrl(...)`.
 
-**Fragments, children, and attributes:**
+**Fragments, children, comments, and attributes:**
 
 - **Fragments:** `<>...</>` returns `List (Html Msg)` for multiple sibling nodes. In `{if cond: a else: b}`, both branches must share the same type: either both single elements or both `<>...</>` fragments.
+- **JSX comments:** `{/* ... */}` comments inside JSX elements, fragments, or `<Await>` are ignored at compile time.
 - **Children and interpolation:**
   - `{expr}` renders `String`, `Nat`, `Int`, `Float`, `Html`, `List (Html)`, `Array (Html)`, or `Option (Html)`.
   - `{child if cond}` and `{a if cond else b}` render conditionally.
   - `{for item in items: <li key={item.id}>{item.name}</li>}` renders lists. Always attach `key={...}` to dynamic list rows for keyed reconciliation.
   - Referencing `{children}` inside a component's `view:` automatically enables passing JSX children like `<Card><p>Hi</p></Card>`.
 - **Attributes:**
-  - Standard attributes include `class`, `type`, `value`, `placeholder`, `name`, `href`, `src`, `action`, `alt`, `title`, `style`, `key`, `id`, `aria-label`, `data-*`, plus boolean flags `disabled`, `required`, `checked`, and `readOnly`. A bare flag like `disabled` means `disabled={true}`.
-  - `role="name"` sets `data-role="name"` for Qed view and style invariants such as `roleHas` and `exactlyOne`. To emit a WAI-ARIA `role="..."` attribute checked by `validAriaRoles` and `a11yValid`, write `ariaRole="dialog"`.
-  - Style splices: `{myStyle}`, `{activeStyle if active else idleStyle}`, or `{btnBase} {btnActive if active}`.
-  - Dynamic inline CSS: `{inlineStyle([width(px(w)), opacity(0.5)])}` or `{styleVars([AppTheme.primary.set(hex("#2563eb"))])}`.
+  - Standard HTML attributes include `class`, `for`, `type`, `value`, `placeholder`, `name`, `href`, `src`, `action`, `alt`, `title`, `style`, `key`, `id`, `role` (WAI-ARIA role checked by `validAriaRoles` and `a11yValid`), `aria-*`, `data-*`, plus HTML5 boolean flags (`disabled`, `required`, `checked`, `readOnly`/`readonly`, `open`, `hidden`, `selected`, `multiple`, `controls`, `muted`, `loop`, `reversed`, `inert`, `async`, `defer`, `default`, `autoPlay`/`autoplay`, `autoFocus`/`autofocus`, `playsInline`/`playsinline`, `noValidate`/`novalidate`, `formNoValidate`/`formnovalidate`, `allowFullScreen`/`allowfullscreen`, `isMap`/`ismap`, `itemScope`/`itemscope`, `noModule`/`nomodule`). A bare flag like `disabled` or `open` means `{true}`, and `{false}` omits the attribute. (`hidden="until-found"` is also accepted as a static string literal.)
+  - `testId="name"` sets `data-testid="name"` for Qed view and style invariants such as `testIdHas`, `testIdHasOneOf`, `testIdLacks`, and `exactlyOne`.
+  - Conditional and optional attributes omit the attribute completely when false or `none`: `target={"_blank" if external}`, `aria-label={lbl if lbl != ""}`, `id={if let some(k) = optId: k}`, and `title={optTitle}` (where `optTitle : String?`).
+  - Standardized `style=` attribute (bare `{myStyle}` splices are disallowed): accepts a raw CSS string (`style="margin: 0"`), a scoped `Style` (`style={myStyle}`), conditional styles (`style={s1 if active else s2}`, `style={s1 if active}`), `Option Style` / `Option String`, or a list combining scoped styles, conditionals, and dynamic inline CSS (`style={[btnBase, btnActive if active, inlineStyle([width(px(w))]), styleVars([AppTheme.primary.set(hex("#2563eb"))])]}`).
+  - **Component `style=` forwarding:** Passing `style={...}` to any component that does not declare its own `prop style` (including `Qed.Ui` components and `<Schema.Form>`) automatically attaches those styles onto the component's root element.
 - **Events and two-way binding:**
   - Event attributes: `onClick`, `onDoubleClick`, `onMouseDown`, `onMouseUp`, `onFocus`, `onBlur`, and `onSubmit` dispatch actions with no payload; `onInput`, `onChange`, `onKeyDown`, and `onKeyUp` pass a `String`; `onCheck` passes a `Bool`.
   - Action dispatch: `onClick={.increment}`, `onClick={.delete(item.id)}`, `onInput={.setDraft}`, `onCheck={.setDone}`, `onKeyDown={.handleKey}`, `onSubmit={.save}`.
-  - Inline mutations desugar automatically into synthetic actions:
-    - `onClick={count += 1; draft = ""}`
+  - Inline statement and lambda handlers compile through the same statement pipeline as `action` (including `if`/`elif`/`else`/`if let`, `match`, `for`, `let`/`let mut`/`let ... else`, `return`/`pass`, `.push(...)`/`.remove(...)`, indexed/nested updates, `mut fn` calls, `await`, `Cmd.*`, `sub.send`, `port.send`, query controls, multi-line indented blocks, and captured loop/view variables):
+    - `onClick={() => count += 1; draft = ""}` or `onClick={count += 1; draft = ""}`
+    - `onClick={() => if count > 0: count -= 1}` or multi-line indented blocks inside `{() => ...}`
+    - `onClick={() => items.push(draft)}` or `onClick={() => deleteItem(item.id)}` inside `for item in items:`
+    - `onClick={() => .delete(item.id)}` or `onClick={() => ev.emit(x)}`
+    - `onInput={v => draft = v.trim()}`, `onChange={raw => offset = parseIntOr(raw, offset)}`, `onSelect={d => value = some(d)}`
     - `onInput={draft = _}`, or shorthand `bind={draft}` on `<input>`, `<textarea>`, and `<select>`. On `<input type="checkbox"/>`, `bind={flag}` binds `checked` and `onCheck`.
     - `onClick={q.refetch()}` and `onClick={invalidate(q1, q2)}`
-    - `onClick={ev.emit(payload)}` to emit a component `event`
+    - `onClick={ev.emit(payload)}` to emit a component `event` (supported in both pure and stateful components)
   - Parent-to-child two-way bind: `<Child bind:value={parentField}/>`.
 - **Built-in JSX elements:**
   - `<SchemaName.Form [bind={draftField}] [reset[=cond]] [ctxProp={...}] onSubmit={.handleValid}/>` renders a validated form whose submit button stays disabled until `SchemaName.canSubmit` holds.
@@ -412,10 +422,10 @@ Lowercase tags such as `<div>` and `<button>` are verified against `Html.valid` 
 
 ### 4.3 Component Composition Modes
 
-1. **Pure view component:** Uses only `prop`, `fn`, `style`, and `view`, and renders inline with zero runtime overhead.
+1. **Pure view component:** Uses only `prop`, `let`, `fn`, `style`, and `view`, and renders inline with zero runtime overhead.
 2. **Stateless child with `event` or `bind`:** Composes via callbacks and two-way bindings, such as `<SearchBar bind:text={query} onClear={query = ""}/>`.
 3. **Stateful child cell:** Any stateful component mounted with `key={k}` and optional `initial={...}` runs as an isolated `LocalDef` browser cell whose state survives parent re-renders, such as `<Accordion key="faq-1" title="FAQ"/>`. Mounting a stateful child without `key=` or `initial=` statically hoists its state into the parent with zero JSON overhead.
-4. **Parent-owned `collection`:** Used when the parent needs to read child state or prove cross-row invariants. The child declares `key id` without `event` or `bind`. The parent declares `collection items : ChildComp`, renders `<ChildComp state={row}/>` inside `for row in items:` with automatic `onMsg` and `key` wiring, and can prove `invariant allValid: childPred for_each items`.
+4. **Parent-owned `collection`:** Used when the parent needs to read child state or prove cross-row invariants. The child declares `key id` without `event` or `bind`. The parent declares `collection items : ChildComp`, renders `<ChildComp state={row}/>` inside `for row in items:` with automatic `onMsg` and `key` wiring, and can prove `invariant allValid: childPred forEach items`.
 
 ### 4.4 Reactive Queries, WebSockets, `await`, and Optimistic UI
 
@@ -436,12 +446,12 @@ query details = BooksApi.get(id) if let some(id) = selectedId, user.isSome
 ```lean
 subscribe room = ChatSrv.messages(roomId) if user.isSome:
   reconnect backoff(500ms, 30s, none)
-  on_join(snapshot): msgs = snapshot
-  on_message(ev): msgs.push(ev)
-  on_status(st): connStatus = st
+  onJoin(snapshot): msgs = snapshot
+  onMessage(ev): msgs.push(ev)
+  onStatus(st): connStatus = st
 ```
 
-- Actions send messages via `room.send(payload)` and must satisfy the server channel's `on_send` `requires` clauses.
+- Actions send messages via `room.send(payload)` and must satisfy the server channel's `onSend` `requires` clauses.
 - `st : SocketStatus` has constructors `.disconnected`, `.connecting`, `.connected`, `.reconnecting(attempt)`, and `.failed(err)`.
 
 #### Imperative `await` in Client Actions
@@ -454,36 +464,41 @@ There are three ways to call an RPC from a client `action` or `fn`:
    action load(id: Nat):
      profile = await Api.getProfile(id)
    ```
-2. **Sequential `let` with exhaustive `catch:`:**
-   ```lean
+2. **Sequential `let` with exhaustive `catch:` (matching server `catch` semantics):**
+   ```qed
    action buy(qty: Nat):
      if not (user.isSome and 1 <= qty <= 10): return
      let remaining = await Store.placeOrder(qty) catch:
-       case .outOfStock: status = "Sold out"           -- domain error tag from fail(.outOfStock)
-       case .badQty(msg): status = msg                 -- optional payload message
-       case .none: status = "Not found"                -- present only when RPC returns T?!
-       case .failed(err): status = err                 -- transport, 5xx, or untyped error
+       case .outOfStock: status = "Sold out"; return    -- explicit return aborts the action
+       case .badQty(msg): status = msg; return          -- optional payload message
+       case none: status = "Not found"; return          -- no leading dot; present when RPC returns T?!
+       case .failed(err): status = err; return          -- transport, 5xx, or untyped error
      stock = remaining
+
+   action loadCount:
+     let n = await Store.getCount() catch _: 0          -- trailing fallback expression binds n = 0 and continues
+     count = n
    ```
    - Call sites must prove every server `requires` precondition, including `user.isSome` when the server requires `auth` or `ctx.userId != none`.
-   - Every `fail(.tag)` variant declared by the RPC must be handled or covered by `case _:`. When an RPC declares no `fail(.tag)` variants and does not return `T?`, you can use the shorthand `catch err: suite` (equivalent to `catch: case .failed(err): suite`).
+   - Each `catch` arm must either end with an explicit `return` (aborting the rest of the action) or end with a fallback value expression (binding the `let` variable and continuing execution), matching server `catch` semantics.
+   - Every `fail(.tag)` variant declared by the RPC must be handled or covered by `case _:`. When an RPC declares no `fail(.tag)` variants, you can use single-arm `catch err: suite` (for a `T?` RPC, `let x? = await ... catch err: ...` binds `x? : T?`).
    - Server `ensures` postconditions become known facts about `remaining` after `await`.
-3. **Verified optimistic UI with `predict`, `on_confirm:`, and `rollback:`:**
-   ```lean
+3. **Verified optimistic UI with `predict`, `onConfirm:`, and `rollback:`:**
+   ```qed
    action buy(qty: Nat):
      if not (user.isSome and 1 <= qty <= 10 and qty <= remaining): return
      let rem = await Store.placeOrder(qty) predict remaining - qty
-       on_confirm: confirmed += 1
+       onConfirm: confirmed += 1
        rollback(actual): status = f"Server returned {actual}"
        catch:
-         case .outOfStock: status = "Out of stock"
-         case .failed(err): status = err
+         case .outOfStock: status = "Out of stock"; return
+         case .failed(err): status = err; return
      remaining = rem                                   -- runs speculatively and on confirm
      status = f"Left: {rem}"
    ```
    - Use `predict expr` for an always-on prediction, or a multiline `predict:` block with conditional `return expr`. Falling off a `predict:` block without returning skips speculation and waits normally.
-   - **Compile-time proofs:** The predicted value must satisfy the server RPC's `ensures` postcondition. The speculative continuation, `on_confirm:`, `rollback:`, and `catch:` branches must all preserve every component `invariant`.
-   - **Restrictions:** `predict:` cannot mutate state or run side effects. The speculative continuation after `let x = await ... predict ...` must be pure state updates with no side effects, event emissions, or nested `await`. Place side effects in `on_confirm:`.
+   - **Compile-time proofs:** The predicted value must satisfy the server RPC's `ensures` postcondition. The speculative continuation, `onConfirm:`, `rollback:`, and `catch:` branches must all preserve every component `invariant`.
+   - **Restrictions:** `predict:` cannot mutate state or run side effects. The speculative continuation after `let x = await ... predict ...` must be pure state updates with no side effects, event emissions, or nested `await`. Place side effects in `onConfirm:`.
 
 ### 4.5 Client `Cmd`, `Resource`, and `Cached` APIs
 
@@ -523,7 +538,7 @@ style AppTheme:
       opacity: 0
     to:
       opacity: 1
-  -- Optional scoped rules let you apply <main {AppTheme}> directly:
+  -- Optional scoped rules let you apply <main style={AppTheme}> directly:
   background-color: bg
   color: text
   padding: 24px
@@ -533,13 +548,13 @@ style AppTheme:
 
 - **Token kinds:** `color`, `len`, `num`, `font`, and `time`. Each declares a typed CSS custom property `AppTheme.<tok> : TypedToken <Kind>`. Inside `AppTheme` itself, tokens can be referenced by their bare name `<tok>` as well as `AppTheme.<tok>`.
 - **Pure token styles vs. hybrid root styles:** A `style` without scoped CSS declarations emits only global rules: `:root`, `@media (prefers-color-scheme: dark)` plus `[data-theme="dark"]`, `:where(...)` resets, and `@keyframes`. Adding scoped CSS declarations also bakes a scoped class `qed-AppTheme-<hash>` and emits the global rules ahead of scoped rules.
-- **Automatic discovery:** Applying `{AppTheme}` to an element or referencing any `AppTheme.<tok>` automatically bundles `AppTheme` into `app.styles`.
+- **Automatic discovery:** Applying `style={AppTheme}` to an element or referencing any `AppTheme.<tok>` automatically bundles `AppTheme` into `app.styles`.
 
 ### 5.2 Scoped Styles, `extends`, and Style Invariants
 
 ```lean
 style btnBase:
-  invariant strict_tokens
+  invariant strictTokens
   display: inline-flex
   align-items: center
   padding: AppTheme.radius
@@ -566,7 +581,7 @@ style mutedLabel:
 - **Compile-time validation:** Qed checks CSS property names with did-you-mean suggestions, enum values for `display`, `position`, `flex-direction`, `justify-content`, `align-items`, `cursor`, `overflow`, `text-align`, `white-space`, `object-fit`, `box-sizing`, `pointer-events`, `user-select`, `visibility`, `font-style`, `text-overflow`, `text-transform`, `word-break`, `border-style`, `color-scheme`, and `font-variant-numeric`, hex and RGB colors, length units `px rem em % vh vw dvh svh lvh dvw svw lvw fr ch ex vmin vmax pt cm mm in cqw cqh cqi cqb`, time units `ms` and `s`, duplicate properties in the same block, and token-kind mismatches.
 - **`extends b1, b2`:** Performs a deterministic property-level merge where later declarations override earlier ones.
 - **Uniform `invariant` clauses inside `style`:**
-  - `invariant [name:] strict_tokens`: forbids raw color and non-zero length literals in favor of typed tokens.
+  - `invariant [name:] strictTokens`: forbids raw color and non-zero length literals in favor of typed tokens.
   - `invariant [name:] contrast >= R [on #hex | Tok]`: proves WCAG 2.1 contrast across every `color` and `background-color` pair in the style, including `&:hover:`, `@media`, and both light and dark modes.
   - `invariant [name:] contrast(fg, bg) >= R`: proves WCAG 2.1 contrast between any two color tokens or literals in both light and dark modes. Standard thresholds are `4.5` for AA normal text, `7.0` for AAA, and `3.0` for large text or UI components.
 - **Auto-bundled `@keyframes`:** Referencing `fadeIn` or `AppTheme.fadeIn` in `animation:` or `animation-name:` automatically bundles its `@keyframes` rule into extracted CSS.
@@ -592,16 +607,12 @@ Import the opt-in `Qed.Ui` module to use `Ui.Theme` (a neutral light/dark token 
   - `<Ui.DateTimePicker label placeholder error hint today minDate maxDate minuteStep tzOffsetMin tzLabel tzSlot bind:isOpen bind:month bind:value>` (pure `Timestamp?`; pass `tzSlot={<Ui.TimezoneSelect bind:offsetMin={tz}/>}` for interactive timezone selection, or `Cmd.localTzOffset` on init to detect the browser's offset without SSR mismatch).
   - `Timestamp` fields in `<Schema.Form>` automatically render via `Codec.timestamp` (`<input type="datetime-local">`).
 
-```lean
-import Qed
-import Qed.Ui
-open Qed
-
+```qed
 component Page:
   state query    : String = ""
   state strictOn : Bool   = true
   view:
-    <main {Ui.Theme}>
+    <main style={Ui.Theme}>
       <Ui.Card title="Catalog" headerAction={<Ui.Badge tone={.success}>Verified</Ui.Badge>}>
         <Ui.Input label="Search" placeholder="Filter..." bind:value={query}/>
         <Ui.Switch label="Strict tokens" bind:checked={strictOn}/>
@@ -609,7 +620,7 @@ component Page:
     </main>
 ```
 
-Styles for `Ui.Theme` and each `Ui.*` primitive are auto-discovered and tree-shaken per app; unused primitives emit zero CSS. Override light/dark mode explicitly with `data-theme="dark"` or `data-theme="light"`, or customize individual tokens via `{styleVars([Ui.Theme.primary.set(hex("#0f766e"))])}`.
+Styles for `Ui.Theme` and each `Ui.*` primitive are auto-discovered and tree-shaken per app; unused primitives emit zero CSS. Override light/dark mode explicitly with `data-theme="dark"` or `data-theme="light"`, or customize individual tokens via `style={styleVars([Ui.Theme.primary.set(hex("#0f766e"))])}`.
 
 ---
 
@@ -618,23 +629,23 @@ Styles for `Ui.Theme` and each `Ui.*` primitive are auto-discovered and tree-sha
 ### 6.1 Component and Top-Level Invariants
 
 - **State invariant:** `invariant bounded: 0 <= count <= 100` is proved on `init` and across every `action`, `route`, `port`, `subscribe`, `query`, and SSR dehydration or rehydration step.
-- **Collection lift:** `invariant allOk: itemValid for_each items [using lemma]` lifts a child component invariant across every row in a `collection`.
+- **Collection lift:** `invariant allOk: itemValid forEach items [using lemma]` lifts a child component invariant across every row in a `collection`.
 - **View, styling, and accessibility invariants:**
   ```lean
-  invariant accessible: a11yValid holds_in view
+  invariant accessible: a11yValid holdsIn view
   invariant modeExclusive: exactlyOne("edit", "save", onStyle, offStyle)
   invariant navTabs: exactlyOneOf(["t1", "t2", "t3"], tabOn, tabOff)
   ```
-  Predicates referencing view helpers automatically bind to `view`. Write `holds_in view [assuming extraPred]` to make the binding or precondition explicit.
+  Predicates referencing view helpers automatically bind to `view`. Write `holdsIn view [assuming extraPred]` to make the binding or precondition explicit.
 - **Top-level view and pure invariants:**
   ```lean
-  invariant navOk: exactlyOneOf(["a", "b"], navOn, navOff) holds_in navView [assuming (s => s.ready)]
+  invariant navOk: exactlyOneOf(["a", "b"], navOn, navOff) holdsIn navView [assuming (s => s.ready)]
   invariant b64Roundtrip: all bs : SealedBytes: decodeB64(encodeB64(bs)) == .ok(bs)
   ```
-  Top-level invariants without `holds_in` verify ground static metadata assertions as well as universally quantified properties over pure `fn` and `field` definitions, with an optional `prove:` block.
+  Top-level invariants without `holdsIn` verify ground static metadata assertions as well as universally quantified properties over pure `fn` and `field` definitions, with an optional `prove:` block.
 - **Manual proof escape hatch with `prove:`:**
   ```lean
-  invariant uniqueIds: all i, j: i < j < rows.size -> rows[i].id != rows[j].id
+  invariant uniqueIds: all i, j: i < j < rows.length -> rows[i].id != rows[j].id
     using [myHelperLemma]
     prove:
       case init: simp [init]
@@ -645,13 +656,13 @@ Styles for `Ui.Theme` and each `Ui.*` primitive are auto-discovered and tree-sha
 
 ### 6.2 Built-In View, Styling, and Accessibility Predicates
 
-Role, tag, and style predicates inspect `role="name"` on JSX elements, which compiles to `data-role="name"`:
+Test ID, tag, and style predicates inspect `testId="name"` on JSX elements, which compiles to `data-testid="name"`:
 
-- `hasRole(r)`, `hasTag(tag)`
-- `roleHas(r, s)`, `roleHasOnly(r, chosen, excluded)`, `roleHasOneOf(r, [s1, s2])`, `roleHasAll(r, [s1, s2])`, `roleLacks(r, s)`
+- `hasTestId(id)`, `hasTag(tag)`
+- `testIdHas(id, s)`, `testIdHasOnly(id, chosen, excluded)`, `testIdHasOneOf(id, [s1, s2])`, `testIdHasAll(id, [s1, s2])`, `testIdLacks(id, s)`
 - `tagHas(tag, s)`, `tagHasOneOf(tag, [s1, s2])`, `tagLacks(tag, s)`
 - `noConflictingStyles([s1, s2])`, `both(p, q)`, `either(p, q)`
-- `exactlyOne(roleA, roleB, on, off)`, `exactlyOneOf([r1, r2, ...], on, off)`, `allRolesOff([r1, r2], on, off)`
+- `exactlyOne(idA, idB, on, off)`, `exactlyOneOf([id1, id2, ...], on, off)`, `allTestIdsOff([id1, id2], on, off)`
 
 Accessibility predicates defined in `Qed/Html.lean`:
 
@@ -679,7 +690,7 @@ Short examples can use the one-line form `step1, step2 -> goal [emits .ev(v)] [p
 
 ### 6.4 Collection Lifts, Failed Proofs, and When to Skip Invariants
 
-- **Automatic `for_each` lifts:** Keyed child updates, `filter`, `sortBy` via verified `mergeSort`, `pop`, `reverse`, `extract`, `eraseIdx`/`eraseIdxIfInBounds`, and `swap`/`swapIfInBounds` lift automatically. `push`, `set`, `append`/`++`, `map`, and `modify` check the new or transformed element automatically. When a custom branch needs manual help, write `forEachLift update Child.inv Child.inv_pred`, or `forEachStyleLift` for view lifts, inside `prove:` to close standard branches and prove only the remaining case.
+- **Automatic `forEach` lifts:** Keyed child updates, `filter`, `sortBy` via verified `mergeSort`, `pop`, `reverse`, `extract`, `eraseIdx`/`eraseIdxIfInBounds`, and `swap`/`swapIfInBounds` lift automatically. `push`, `set`, `append`/`++`, `map`, and `modify` check the new or transformed element automatically. When a custom branch needs manual help, write `forEachLift update Child.inv Child.inv_pred`, or `forEachStyleLift` for view lifts, inside `prove:` to close standard branches and prove only the remaining case.
 - **Reading a failed proof:** When an invariant fails, Lean reports the offending action case and the remaining goal. Check whether the handler is missing an `if` guard or state reset, the invariant is stronger than intended, or automation needs a `using [lemma]` hint or `prove:` block.
 - **When to skip an invariant:** Avoid duplicating guarantees that already live in schema-validated `Field` types such as `submitted : Account?`, in framework DOM driver proofs covered in [rendering.md](rendering.md), or on unconstrained external inputs before narrowing them.
 
@@ -692,7 +703,7 @@ Short examples can use the one-line form `step1, step2 -> goal [emits .ev(v)] [p
 ```lean
 external StripeApi:
   base "https://api.stripe.com"                         -- or "https://{region}.api.example.com" where region in ["us", "eu"] | where region : RegionEnum
-  ssrf_guard true                                       -- default true; blocks private, loopback, and metadata IPs
+  ssrfGuard true                                       -- default true; blocks private, loopback, and metadata IPs
   auth bearer(secret("STRIPE_KEY"))                     -- or header("X-Api-Key", secret("...")), gcpServiceAccount(secret("SA_JSON")[, "scope"]), or gcpMetadata[("audience")]
   get  "/v1/customers/:id" getCustomer(id: String) -> Customer
   post "/v1/charges"       charge(header("Idempotency-Key") key: String, query("expand") expand: String?, body: ChargeReq) -> ChargeResp ok [200, 201]
@@ -721,7 +732,7 @@ auth AppAuth:
     email : String = ""
     role  : String = "member"
     orgId : String?
-  invariant shortSession: session_ttl <= 24h
+  invariant shortSession: sessionTtl <= 24h
   invariant hasGoogle: "google" in providers
 
 -- Option B: Explicit OIDC; cannot mix with managed
@@ -739,7 +750,7 @@ auth CustomAuth:
 - `id : String` and `emailVerified : Bool` are automatically added to `AppAuth.User`.
 - Allowed claim types are `String`, `Bool`, `Nat`, `Int`, and `String?`, each with an optional default.
 - **Generated API:** `AppAuth.User` with `LawfulJson` and `LawfulProto`, `AppAuth.fromClaims`, `AppAuth.fromCtx(ctx) -> AppAuth.User?`, `AppAuth.loginUrl(returnTo)` accepting a `String` or `Router` route while rejecting open redirects, `AppAuth.logoutUrl(returnTo)`, `AppAuth.config`, and `AppAuth.secrets`.
-- **Meta-invariant fields:** `session_ttl`, `providers`, and `is_managed`.
+- **Meta-invariant fields:** `sessionTtl`, `providers`, and `isManaged`.
 
 ### 7.3 Verified PostgreSQL Schemas and RLS Policies with `database`
 
@@ -758,11 +769,11 @@ database AppDb:
   table memberships:
     orgId  : Nat    immutable
     userId : String immutable where 1 <= userId.length <= 64
-    primary_key (orgId, userId)
+    primaryKey (orgId, userId)
     policy read requires some(row.userId) == ctx.userId   -- Layer-0 leaf table with no cross-table refs
 
   table notes:
-    id      : Nat    primary_key
+    id      : Nat    primaryKey
     orgId   : Nat    immutable
     ownerId : String immutable where 1 <= ownerId.length <= 64
     title   : String           where 1 <= title.length <= 200
@@ -772,7 +783,7 @@ database AppDb:
     tags    : String[]
     emb     : Vector(1536)?
     version : Nat
-    authorId : Nat?  references users(id) on_delete set_null
+    authorId : Nat?  references users(id) onDelete setNull
 
     unique (orgId, title) where status != "archived"
     index (orgId, version)
@@ -784,7 +795,7 @@ database AppDb:
     policy read requires isMember(row.orgId)
     policy read(id, title) by id requires ctx.isAuthenticated
     policy count requires ctx.isAuthenticated
-    policy read_meta requires isMember(row.orgId)       -- non-encrypted projection notes.Meta
+    policy readMeta requires isMember(row.orgId)       -- non-encrypted projection notes.Meta
     policy insert, delete requires some(row.ownerId) == ctx.userId
     policy update requires some(old(row.ownerId)) == ctx.userId and row.ownerId == old(row.ownerId)
 
@@ -811,10 +822,10 @@ database AppDb:
   - `T[]` maps to a PostgreSQL array.
   - `String`, `Date`, and unit `enum` map to `TEXT`, with unit enums adding an `IN (...)` check constraint.
 - **Index methods:** `btree` is the default. Other methods are `gin`, `trgm` enabling `pg_trgm` on `String` columns, `search[(lang)]` on `String` columns defaulting to `english`, and `hnsw[(cosine|l2|ip)]` or `ivfflat[(cosine|l2|ip)]` on a single `Vector(N)` column. Encrypted columns cannot be indexed.
-- **Foreign keys:** `references tbl(col) [on_delete cascade | set_null | restrict]`.
+- **Foreign keys:** `references tbl(col) [onDelete cascade | setNull | restrict]`.
 - **Encrypted columns:** `encrypted(String | Bytes, key = secret("..."), prevKeys = [...])[?]` uses AES-256-GCM with random nonces. Encrypted columns cannot be used in `.where`, `.orderBy`, `.groupBy`, `.distinct`, indexes, or compound updates like `+=`, `-=`, or `*=`. Use `.selectMeta()` or `.findOneMeta()` to return `Db.tbl.Meta` with only unencrypted columns, or use `.columns(...)` to avoid decryption.
-- **PostgreSQL RLS DAG check:** Cross-table `any a in tbl:` compiles to SQL `EXISTS` under `FORCE ROW LEVEL SECURITY`. Cycles in RLS read graphs and references to tables without `policy read` fail at compile time. Keep membership and role tables as Layer-0 leaves, or opt into two-role `migration_url`.
-- **Opt-in two-role `migration_url` (`SECURITY DEFINER`):** Add `migration_url secret("MIGRATION_DATABASE_URL")` (or `migration_url local`) to a `database` block to separate the table-owner migration role from the `NOBYPASSRLS` runtime role. Cross-table `database` `fn` helpers compile to locked-down `SECURITY DEFINER` SQL functions (`SET search_path = pg_catalog, public`, `REVOKE ALL ... FROM PUBLIC`), allowing self-referencing RLS and `Snap`-accurate reads of default-deny tables while `qed migrate` and startup checks fail closed if the runtime role owns tables or has `BYPASSRLS`.
+- **PostgreSQL RLS DAG check:** Cross-table `any a in tbl:` compiles to SQL `EXISTS` under `FORCE ROW LEVEL SECURITY`. Cycles in RLS read graphs and references to tables without `policy read` fail at compile time. Keep membership and role tables as Layer-0 leaves, or opt into two-role `migrationUrl`.
+- **Opt-in two-role `migrationUrl` (`SECURITY DEFINER`):** Add `migrationUrl secret("MIGRATION_DATABASE_URL")` (or `migrationUrl local`) to a `database` block to separate the table-owner migration role from the `NOBYPASSRLS` runtime role. Cross-table `database` `fn` helpers compile to locked-down `SECURITY DEFINER` SQL functions (`SET search_path = pg_catalog, public`, `REVOKE ALL ... FROM PUBLIC`), allowing self-referencing RLS and `Snap`-accurate reads of default-deny tables while `qed migrate` and startup checks fail closed if the runtime role owns tables or has `BYPASSRLS`.
 - **Policy context helpers:** `ctx.userId`, `ctx.principal`, `ctx.claim("k")`, `ctx.hasClaim("k", "v")`, `ctx.isAuthenticated`, `ctx.isSession`, and `ctx.emailVerified`.
 - **Database meta-invariants:** `secrets` and `tables`. Each `TableMetaInfo` exposes `name`, `metaColNames`, `policies`, `hasReadPolicy`, `hasInsertPolicy`, `hasUpdatePolicy`, `hasDeletePolicy`, and `hasWritePolicy`. Table-level meta-invariants can inspect `metaColNames` and `policies`.
 - **Generated items:** `Db.<table>` row structs, `Db.<table>.Meta` for tables mixing encrypted and plain columns, `Db.Tx` typed transaction tokens for helper functions, `Db.config`, `Db.ddl`, `Db.rlsDdl`, `Db.ensureSchema`, `Db.secrets`, and `Db.tables`.
@@ -827,7 +838,7 @@ Every database call inside a `server` or `service` requires `await` and ends wit
 -- Select, findOne, projection, locking, and vector or FTS scoring
 let rows  = await db.notes.where(r => r.orgId == oid).orderBy(["-version", "id"]).limit(20).offset(0).select()?
 let one   = await db.notes.where(r => r.id == nid and r.ownerId == uid).findOne()?
-let meta  = await db.notes.where(r => r.orgId == oid).selectMeta()?         -- skips decryption; no_decrypt safe
+let meta  = await db.notes.where(r => r.orgId == oid).selectMeta()?         -- skips decryption; noDecrypt safe
 let cols  = await db.notes.where(r => r.id == nid).columns(["id", "title"]).findOne()?  -- returns (Nat, String)?
 let locked = await db.notes.where(r => r.id == nid).forUpdate(skipLocked = true).findOne()?  -- tx-only; also nowait = true
 let ranked = await db.notes
@@ -863,7 +874,7 @@ let topPerOrg = await db.notes
 let joined = await db.notes.as("n")
   .where(r => r.ownerId == uid)
   .leftJoin(authors, a => a.active == true, on = (n, a) => n.authorId == some(a.id))
-  .orderBy("-authors.name nulls_last")
+  .orderBy("-authors.name nullsLast")
   .select()?                                                                -- leftJoin -> (Note, Author?)[], join -> (Note, Author)[], fullJoin -> (Note?, Author?)[]
 let withCte = await db.orgs.as("o")
   .where(o => o.ownerId == uid)
@@ -899,12 +910,12 @@ db.transaction as tx:                                                       -- a
 - Comparisons `==`, `!=`, `<`, `<=`, `>`, `>=`, null checks `== none` and `!= none`, `some(x) == r.optCol`, membership `r.col in xs`, `not in`, `xs.contains(r.col)`, coalesce `r.optCol ?? fallback`, booleans `and`, `or`, `not`, and arithmetic `+`, `-`, `*`, `-x`.
 - Strings: `.length`, `.toLower()`, `.toUpper()`, `.startsWith(s)`, `.endsWith(s)`, `.contains(s)`, `.like(pat)`, `.ilike(pat)`, `.matches(rx)`, `.imatches(rx)`, trigram `.similar(s)`, `r.col.search(q[, "english"])`, `r.search(["c1", "c2"], q[, lang])`, and `.searchRank(...)`.
 - JSONB: `.getText("k")`, `.hasKey("k")`, and `.contains(jsonVal)`.
-- Arrays: `.size`, `.contains(elem)` or `elem in r.arr`, `.containsAll(arr)`, and `.overlaps(arr)`.
+- Arrays: `.length` (or `.size`), `.contains(elem)` or `elem in r.arr`, `.containsAll(arr)`, and `.overlaps(arr)`.
 - Vectors: `.cosineDistance(v)`, `.l2Distance(v)`, and `.innerProduct(v)`.
-- Bytes: `.size`.
+- Bytes: `.length` (or `.size`).
 - Cross-table predicates: `any a in siblingTable: ...`, lowered to SQL `EXISTS`.
 - Conditionals: `if cond: a else: b`, `a if cond else b`, and `if let some(v) = outerOpt: ... else: ...`.
-- Null ordering in `orderBy`: `"-deletedAt nulls_last"` and `"rank nulls_first"`.
+- Null ordering in `orderBy`: `"-deletedAt nullsLast"` and `"rank nullsFirst"`.
 
 ### 7.5 Servers and Reusable Services
 
@@ -912,7 +923,7 @@ db.transaction as tx:                                                       -- a
 service BillingSvc:                                     -- reusable stateless backend module; no state or use auth
   use db : AppDb
   let stripeKey = secret("STRIPE_KEY")
-  read_only fn getBalance(orgId: Nat) -> Nat!:
+  readOnly fn getBalance(orgId: Nat) -> Nat!:
     requires auth
     return await db.orgs.where(r => r.id == orgId).sum("cents")?
   invariant noSecretsLeaked: "STRIPE_KEY" in secrets
@@ -944,15 +955,15 @@ server [stateless] AppServer:                           -- stateless forbids in-
     pass
 
   -- Private helper fn; may take tx: db.Tx to run inside caller's transaction
-  [read_only] fn findOwned(id: Nat, tx: db.Tx) -> AppDb.notes?!:
+  [readOnly] fn findOwned(id: Nat, tx: db.Tx) -> AppDb.notes?!:
     requires auth(user)
     return await tx.notes.where(r => r.id == id and r.ownerId == user.id).findOne()?
 
   -- Client-callable Protobuf RPC
-  [read_only] rpc getNote(id: Nat) -> AppDb.notes?!:
+  [readOnly] rpc getNote(id: Nat) -> AppDb.notes?!:
     requires auth(u)                                    -- explicit binder u : AppAuth.User when use auth is set, else u : String
     ensures if let some(n) = result: n.id == id
-    no_db_write, no_http
+    noDbWrite, noHttp
     return await db.notes.where(r => r.id == id and r.ownerId == u.id).findOne()?
 
   rpc createNote(title: String, body: String) -> Nat!:
@@ -972,7 +983,7 @@ server [stateless] AppServer:                           -- stateless forbids in-
   post "/webhooks/stripe":
     requires system("stripe", stripe = webhookSec, header = "stripe-signature", tolerance = 5m)
     -- Other system authenticators:
-    --   hmac_sha256 = sec, header = "x-hub-signature-256", prefix = "sha256="
+    --   hmacSha256 = sec, header = "x-hub-signature-256", prefix = "sha256="
     --   secret = sec, header = "x-cron-key"
     --   bearer = sec
     setCookie("sid", "val", maxAge = 1h, secure = true, httpOnly = true, sameSite = "Lax")
@@ -994,12 +1005,12 @@ server [stateless] AppServer:                           -- stateless forbids in-
         ensures result.secret == none
         blindTo raw.secret
       return ...
-    on_join -> PublicEv[]:                              -- optional snapshot delivered to on_join(snap) on client
+    onJoin -> PublicEv[]:                              -- optional snapshot delivered to onJoin(snap) on client
       return []
-    on_send(msg: String):
+    onSend(msg: String):
       requires 1 <= msg.length <= 500
       room.emit(code, ...)                              -- emits to channel and proves ensures
-    on_leave:
+    onLeave:
       pass
 
   -- Background scheduled job with units ms, s, m, h; runs as .system "<Srv>.<job>"
@@ -1021,7 +1032,7 @@ server [stateless] AppServer:                           -- stateless forbids in-
     with db db.notes = [AppDb.notes.draftNote]
     call createNote("Hi", "Body")                       -- or post "/webhooks/stripe" / get "/..."
     expect ok                                           -- or expect ok(val), expect error, expect error(401), expect error(.tag[, "msg"]), expect error("msg"), expect status == 200
-    expect http_calls == 0 and db_queries >= 1 and db_count("notes") == 2 and state.reqCount == 1
+    expect httpCalls == 0 and dbQueries >= 1 and dbCount("notes") == 2 and state.reqCount == 1
 ```
 
 **Core `server` rules:**
@@ -1032,9 +1043,9 @@ server [stateless] AppServer:                           -- stateless forbids in-
   - If a handler has no `await` or server effects, omit `atomic:`. The compiler rejects redundant `atomic:` blocks in synchronous RPCs because the entire handler already executes atomically.
 - **Transaction restrictions:** Inside `db.transaction [as tx]:`, Qed forbids nested transactions, outbound HTTP via `external`, `Webhook`, or `Http`, `Db.postgres`, `ch.emit`, `setCookie`, `clearCookie`, `send`, `Time.sleep*`, `Fs.*`, `Proc.*`, and queries on a different database. Bare in-memory `state` mutations are also rejected inside `db.transaction:` because in-memory state does not roll back when SQL rolls back (move the update after the transaction, or wrap it in an explicit `atomic:` block if immediate commit is intentional).
 - **Error propagation:** Every fallible `await` must either end with `?` to propagate errors automatically, bind via `let x = await ... catch err: ...` or `let x = await ... catch: case ...:` (matching `ApiError` or custom `Except E A` error constructors), or be returned directly.
-- **Contracts:** Handlers support `requires`, `ensures`, `ensures_fails [code]`, effect bans `no_http`, `no_decrypt`, `no_crypto`, `no_db_write`, `no_proc`, and `no_fs`, `blindTo`, and conditional `if cond: <contracts>` blocks.
+- **Contracts:** Handlers support `requires`, `ensures`, `ensuresFails [code]`, effect bans `noHttp`, `noDecrypt`, `noCrypto`, `noDbWrite`, `noProc`, and `noFs`, `blindTo`, and conditional `if cond: <contracts>` blocks.
 - **Auth guard & explicit binding:** Bare `requires auth` enforces `ctx.userId != none` (and proves `1 <= id.length <= 128`) without silently binding any variable in scope. Write `requires auth(name)` to explicitly bind `name : MyAuth.User` when the server declares `use auth : MyAuth`, or `name : String` when no `use auth` is declared or inside a `service`.
-- **Server `example` bindings:** Assertions can inspect `result`, `status`, `body` after HTTP routes, `state`, `http_calls`, `http`, `decrypt_calls`, `encrypt_calls`, `db_queries`, `cookies`, `slept_ms`, `proc_calls`, and `db_count("tbl")`.
+- **Server `example` bindings:** Assertions can inspect `result`, `status`, `body` after HTTP routes, `state`, `httpCalls`, `http`, `decryptCalls`, `encryptCalls`, `dbQueries`, `cookies`, `sleptMs`, `procCalls`, and `dbCount("tbl")`.
 
 ### 7.6 Pairing Client and Server with `fullstack`
 
@@ -1047,6 +1058,31 @@ fullstack MyApp:
 
 `fullstack` proves at compile time that every RPC and WebSocket channel referenced by `client` and its transitive child components exists on `server`. It also generates SSR and RPC closure theorems and verifies that server secrets remain unreachable from client JavaScript.
 
+**External frontends, declarative server policies, and typed TypeScript clients:** A module can also declare a standalone `server` without `fullstack` or `component`, configuring cross-origin CORS allowlists, CSP, rate limits, trusted proxy hops, typed TypeScript client generation, and external SPA static hosting directly inside verified Qed source:
+
+```lean
+server ApiOnly:
+  origins:
+    prod ["https://app.example.com"]
+    dev  loopback
+  csp "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'"
+  rateLimit:
+    20/s burst 40
+    300/m
+    5000/h
+  proxyHops 1
+  client "web/src/api.ts"
+  static "web/dist"
+```
+
+- `origins:` (or inline `origins ["https://app.example.com"]` for non-loopback HTTPS origins across all environments) compiles verified CORS and origin-check allowlists directly into the server binary. Wildcards (`*`), paths, trailing slashes, and control characters are rejected at compile time; non-`dev` environments (`prod`, `staging`, `preview`) require non-loopback `https://` origins; `dev loopback` dynamically accepts any strict loopback origin (`http(s)://localhost|127.0.0.1|[::1][:<port>]`) during development; and all `dev` origins are physically excluded from production binaries (`qed build`).
+- `csp "<policy>"` sets a compile-time validated `Content-Security-Policy` header (forbidding control chars, `'unsafe-eval'`, `http:` sources, and wildcard `*` in `default-src`, `script-src`, `object-src`, and `base-uri`) synchronized with `qed_deploy.json`.
+- `rateLimit:` and `proxyHops <0..8>` compile per-IP multi-scale token-bucket rate limiting and trusted `X-Forwarded-For` proxy depth directly into the native binary. Each indented line inside `rateLimit:` declares `<N>/<unit>` or `<N>/<duration>` (`ms`, `s`/`sec`, `m`/`min`, `h`/`hr`, `d`/`day`, e.g. `20/s burst 40`, `300/m`, `10/30s`, `5000/h`, `50000/d`) with optional `burst <M>` (defaults to `<N>`). Up to 8 distinct time scales can be listed in the block; all scales are checked atomically so a rejection at one scale never burns tokens at another, and `Retry-After` reports the longest required wait.
+- `auth` blocks support declarative `origin "https://..."` (or per-environment `origin:` blocks) to pin the OIDC `redirect_uri` origin in non-dev environments while dev automatically uses the live loopback host and port.
+- `external` blocks support `dev base "http://127.0.0.1:<port>"` (strict loopback only, physically stripped from production binaries) for targeting local emulators in dev. Production binaries reject `--dev` and `--dev-ext` at startup.
+- `client "<rel-path>.ts"` auto-generates a zero-dependency TypeScript ES module on `qed dev` (and on every save) and `qed build`, covering every `rpc` (with discriminated `DomainResult<T, E>` unions for `fail(.tag)`), multiplexed `channel` WebSocket (`onJoin`, `onSend`, `onEvent`, backoff reconnect), and `auth` helper over Qed's binary Protobuf + `WsMuxFrame` protocol. You can also run `qed client [out.ts]` for an ad-hoc export.
+- `static "<rel-dir>"` (standalone `server` only, rejected inside `fullstack`) compiles the default external SPA directory into the native binary and `qed_deploy.json` so `qed dev`, `qed start`, and `./dist/server` serve built frontend assets and fall back to `index.html` for client-side routes without extra CLI flags.
+
 ### 7.7 Verified Cloud Run Deployment with `deploy`
 
 ```lean
@@ -1057,18 +1093,18 @@ deploy ProdDeploy:
   compute performance                                   -- standard, performance, large, or xlarge
   timeout 5m                                            -- 1s to 3600s; units: s, m, h, d
   preview:
-    on_pr      true
+    onPr      true
     subdomain  "preview"                                -- or domain "*.preview.example.com", disjoint from prod domain
-    protection team_only                                -- team_only or public; managed auth forbids public
+    protection teamOnly                                -- teamOnly or public; managed auth forbids public
     ttl        7d
   invariant euOnly: all r in regions: r.inEu
-  invariant safePreview: preview.protection == team_only and preview.ttl <= 7d
+  invariant safePreview: preview.protection == teamOnly and preview.ttl <= 7d
 ```
 
 - **Valid `regions`:** `us_central1`, `us_east1`, `us_east4`, `us_west1`, `europe_west1`, `europe_west4`, `asia_east1`, and `asia_northeast1`. `r.inEu` is true for `europe_west1` and `europe_west4`.
 - **Compute tiers:** `standard` gives 2 GB and 1 vCPU, `performance` gives 4 GB and 2 vCPU, `large` gives 8 GB and 4 vCPU, and `xlarge` gives 16 GB and 8 vCPU.
 - **Compile-time safety gates:** Stateful servers without `stateless` are restricted to one region. WebSocket channels require `timeout >= 60s`. Loopback defaults in `env` are rejected. Ephemeral `local` Postgres is rejected in `prod` and `staging`. Managed auth forbids `preview` `protection public` (checked in invariants as `preview.protection == .pub`).
-- **Invariant scope:** `regions`, `domain`, `compute`, `timeout`, `preview.protection`, `preview.subdomain`, `preview.host`, `preview.ttl`, plus region, tier, and `team_only` (or `.pub`).
+- **Invariant scope:** `regions`, `domain`, `compute`, `timeout`, `preview.protection`, `preview.subdomain`, `preview.host`, `preview.ttl`, plus region, tier, and `teamOnly` (or `.pub`).
 
 ---
 
@@ -1076,9 +1112,9 @@ deploy ProdDeploy:
 
 ### Pure Modules for Client and Server
 
-- **`Str` and `String`:** `.length`, `.isEmpty`, `Str.trim`, `Str.trimLeft`, `Str.trimRight`, `Str.toLower`, `Str.toUpper`, `Str.startsWith(s, p)`, `Str.endsWith(s, p)`, `Str.contains(s, sub)`, `Str.containsCI`, `Str.like`, `Str.ilike`, `Str.take`, `Str.drop`, `Str.truncate`, `Str.split(s, sep)`, `Str.splitChar(s, c)`, `Str.replace`, `Str.parseNat?`, `Str.parseInt?`, `Str.parseFloat?`, `Str.similar`, `Str.ftsMatch`, `Str.ftsRank`, and `Str.ctEq`.
-- **`Array` and `List`:** `.size` on `Array`, `.length` on `List`, `.isEmpty`, `.push(x)`, `.pop`, `.set(i, v)`, `.set!(i, v)`, `.map(f)`, `.filter(f)`, `.filterMap(f)`, `.find?(p)`, `.any(p)`, `.all(p)`, `.contains(x)`, `.containsAll(sub)`, `.overlaps(ys)`, `.dedupBy(k)`, `.sortBy(le)`, `.reverse`, `.toList`, `.toArray`, plus verified `min`, `max`, `sort`, `sortDesc`, `isSorted`, `isSortedDesc`, `isMinOf`, and `isMaxOf`.
-- **`Dict` `{K: V}`:** `Dict.empty`, `Dict.ofList`, `.get?(k)`, `.getD(k, d)`, `.insert(k, v)`, `.remove(k)` as an expression or statement, `.contains(k)`, `.keys`, `.values`, `.entries`, `.size`, `.isEmpty`, `.mapValues(f)`, and `.filter(p)`.
+- **`Str` and `String`:** `.length`, `.isEmpty`, `.trim()`, `.trimLeft()`, `.trimRight()`, `.toLower()`, `.toUpper()`, `.startsWith(p)`, `.endsWith(p)`, `.contains(sub)`, `.containsCI(sub)`, `.split(sep)`, `.replace(old, new)`, `.truncate(maxLen[, ellipsis])`, plus `Str.like`, `Str.ilike`, `Str.take`, `Str.drop`, `Str.splitChar(s, c)`, `Str.parseNat?`, `Str.parseInt?`, `Str.parseFloat?`, `Str.similar`, `Str.ftsMatch`, `Str.ftsRank`, and `Str.ctEq`.
+- **`Array` and `List`:** `.length` works uniformly across `String`, `Array`, `List`, `Bytes`, `Dict`, `Vector(N)`, and `Field` (`.size` remains supported for Lean compatibility), plus `.isEmpty`, `.push(x)`, `.pop`, `.set(i, v)`, `.set!(i, v)`, `.map(f)`, `.filter(f)`, `.filterMap(f)`, `.find?(p)`, `.any(p)`, `.all(p)`, `.contains(x)`, `.containsAll(sub)`, `.overlaps(ys)`, `.dedupBy(k)`, `.sortBy(le)`, `.reverse`, `.toList`, `.toArray`, plus verified `min`, `max`, `sort`, `sortDesc`, `isSorted`, `isSortedDesc`, `isMinOf`, and `isMaxOf`.
+- **`Dict` `{K: V}`:** `Dict.empty`, `Dict.ofList`, `.get?(k)`, `.getD(k, d)`, `.insert(k, v)`, `.remove(k)` as an expression or statement, `.contains(k)`, `.keys`, `.values`, `.entries`, `.length`, `.isEmpty`, `.mapValues(f)`, and `.filter(p)`.
 - **`Date` and UTC:** `Date.mk?(y, m, d)`, `Date.parse?("YYYY-MM-DD")`, `Date.before(a, b)`, `Date.fromUnixSec(sec)` returning `UtcParts`, `Date.formatDateUtc`, `Date.formatIsoUtc`, `Date.formatUtc`, `Date.formatDuration`, and `Date.formatRelative(nowSec, thenSec)`.
 - **`Timestamp`:** `Timestamp.fromEpochSeconds`, `Timestamp.fromEpochMillis`, `Timestamp.fromEpochMicros`, `.toEpochSeconds`, `.toEpochMillis`, `.addSeconds`, `.addMillis`, `.diffSeconds`, `.toIsoString`, and `Timestamp.parse?`.
 - **`Uuid`:** `Uuid.nil`, `Uuid.parse?`, and `.raw`.
@@ -1100,18 +1136,15 @@ Never write `await` on pure crypto or fast local builtins; awaiting them is a co
 | **Subprocess `Proc`** | Yes | `Proc.exec(cmd, args[, cwd?, env])? -> ProcOutput`, `Proc.execOk(...) -> String`, `Proc.spawn(...) -> ProcHandle`, `Proc.wait(h[, timeout])? -> ProcOutput?`, `Proc.kill(h)? -> ProcOutput`, and `Proc.execWithHeartbeat(...) -> ProcRunResult` without shell interpolation |
 | **Webhooks `Webhook`** | Yes | `Webhook.postJson(url, payload)?`, `Webhook.postBytes(url, mime, bs)?`, `Webhook.postRaw(url, hdrs, bs)?`. Takes an SSRF-guarded `WebhookUrl` from `WebhookUrl.parse?`. |
 | **GCP OIDC HTTP `Http`** | Yes | `Http.getOidc(url[, hdrs, aud?])?`, `Http.getOidcString(...)`, `Http.getOidcJson(...)`, `Http.postOidcJson(url, body[, aud?])?` |
-| **Dynamic Postgres `Db.postgres`** | Yes, on query methods | `let pg = Db.postgres(url[, ssrf_guard = true][, name = "dynamic_pg"])`. Read-only methods: `pg.listSchemas()`, `pg.listTables(schema)`, `pg.listColumns(sql!"t")`, `pg.listIndexes(...)`, `pg.listKeyColumns(...)`, `pg.listTableStats(...)`, `pg.countRows(sql!"t")`, `pg.selectRows(sql!"t", limit, offset)`, `pg.selectCols(...)`. |
+| **Dynamic Postgres `Db.postgres`** | Yes, on query methods | `let pg = Db.postgres(url[, ssrfGuard = true][, name = "dynamic_pg"])`. Read-only methods: `pg.listSchemas()`, `pg.listTables(schema)`, `pg.listColumns(sql!"t")`, `pg.listIndexes(...)`, `pg.listKeyColumns(...)`, `pg.listTableStats(...)`, `pg.countRows(sql!"t")`, `pg.selectRows(sql!"t", limit, offset)`, `pg.selectCols(...)`. |
 | **`RequestCtx` `ctx`** | No, pure | `ctx.userId`, `ctx.principal`, `ctx.claims`, `ctx.claim(k)`, `ctx.hasClaim(k, v)`, `ctx.isAuthenticated`, `ctx.isSession`, `ctx.emailVerified`, `ctx.header(k)`, `ctx.cookie(k)`, `ctx.query`, `ctx.queryParam(k)`, `ctx.body`, `ctx.parseJson(T)` |
 | **`Secret`** | No, pure | `s.expose()`, `s.toUTF8`, `s.isEmpty`. `ToString` and `Repr` always emit `"<redacted>"`, and `Secret` has no JSON, Protobuf, or SQL instances. |
 
 ---
 
-## 9. Complete Full-Stack Blueprint
+## 9. Complete Full-Stack Blueprint (`App.qed`)
 
-```lean
-import Qed
-open Qed
-
+```qed
 auth AppAuth:
   managed [google, github]
   session ttl 2h
@@ -1121,7 +1154,7 @@ auth AppAuth:
 database TasksDb:
   managed postgres
   table tasks:
-    id      : Nat    primary_key
+    id      : Nat    primaryKey
     ownerId : String immutable where 1 <= ownerId.length <= 128
     title   : String           where 1 <= title.length <= 120
     done    : Bool
@@ -1134,7 +1167,7 @@ server stateless TasksApi:
   use auth : AppAuth
   use db   : TasksDb
 
-  read_only rpc list() -> TasksDb.tasks[]!:
+  readOnly rpc list() -> TasksDb.tasks[]!:
     requires auth(user)
     ensures all t in result: 1 <= t.title.length <= 120
     return await db.tasks.where(r => r.ownerId == user.id).orderBy("-id").select()?
@@ -1164,7 +1197,7 @@ component PageHeader:
   prop heading : String
   invariant accessible: a11yValid
   view:
-    <header ariaRole="banner"><h1>{heading}</h1></header>
+    <header role="banner"><h1>{heading}</h1></header>
 
 component TasksApp:
   session user
@@ -1178,18 +1211,19 @@ component TasksApp:
     if not user.isSome: return
     let _ = await TasksApi.create(input) catch err:
       status = err
+      return
     draft = NewTask.Draft.empty
     tasks.refetch()
 
   action toggle(id: Nat):
     if not user.isSome: return
     let _ = await TasksApi.toggle(id) catch:
-      case .none: status = "Not found"
-      case .failed(err): status = err
+      case none: status = "Not found"; return
+      case .failed(err): status = err; return
     tasks.refetch()
 
   view:
-    <main {page}>
+    <main style={page}>
       <PageHeader heading="Tasks"/>
       {if user.isNone:
         <a href={AppAuth.loginUrl("/")}>Sign in</a>
@@ -1230,16 +1264,16 @@ deploy Prod:
 4. **Accessing server `state` across `await` or mutating it before `await` without `atomic:`:** Single unambiguous state sections (e.g., all state updates after `await` or a read-only snapshot before `await`) are inferred automatically. Wrap each critical section in `atomic:` when state is accessed on both sides of `await`, mutated before a fallible `await` or inside `db.transaction:`, or accessed inside an `await` loop; omit `atomic:` in purely synchronous RPCs.
 5. **Forgetting `policy` on a `database` `table`:** Omitted policies default to DENY via `False`, causing every query to fail its policy proof. Always declare `policy read` and `policy write`, or individual `insert`, `update`, and `delete` policies.
 6. **Putting `<tr>` directly inside `<table>`:** HTML5 validation requires `<tbody>`, `<thead>`, or `<tfoot>` around `<tr>`.
-7. **Passing plain strings to `href`, `src`, or `action`:** Use `url("/path")`, `url("https://...")`, a `Router` value, or `Auth.loginUrl(...)`.
-8. **Using `catch err:` on a component RPC with typed errors or `Option`:** Both `component` and `server` support `catch err:` and `catch: case ...:`, but in `component`, `catch err:` is allowed only when the RPC has no `fail(.tag)` variants and does not return `T?`. Otherwise use `catch:` with explicit `case .tag:` / `case .none:` / `case .failed(e):` arms.
+7. **Passing dynamic raw `String` values to `href`, `src`, or `action`:** Safe static literals (`href="/about"`, `src="/logo.png"`) are validated at compile time, while dynamic raw strings are rejected. Pass a `Router` value, `url(...)`, `Url.parse?`, or `Auth.loginUrl(...)`.
+8. **Omitting `return` in aborting `catch` arms or using `case .none:`:** Both client and server `catch` arms must end with either an explicit `return` or a fallback value expression. Write `case none:` (without a leading dot) for `Option` RPCs, or use single-arm `catch err:` when an RPC declares no `fail(.tag)` variants.
 9. **Forgetting `if user.isSome:` before auth-protected calls:** The client must prove every server `requires` precondition, including `user.isSome` and parameter bounds, at the call site.
-10. **Mutating a `let` variable:** Use `let mut x = ...` for mutable locals. `let x = ...` is immutable.
+10. **Mutating a `let` variable:** Use `let mut x = ...` for mutable locals inside actions and functions. Component-level `let x = ...` bindings are derived read-only values.
 11. **Mixing typed and untyped `fail` in one RPC:** Use `fail(.tag[, msg])` everywhere in a given `rpc`, or `fail(code, msg)` and `fail(msg)` everywhere. Typed `fail(.tag)` is valid only in `rpc`, not helper `fn` or `service` `fn`.
 12. **Placing non-proof clauses after `view:`:** Only `invariant` and `example` may follow `view:` in a `component`.
 13. **Putting `requires` or `ensures` after statements:** All contracts, including `requires`, `ensures`, `blindTo`, `no_*`, and `if:` contract blocks, must come at the top of the body before the first executable statement.
-14. **Calling `query` on a mutating RPC:** `query` accepts only read-only RPCs. Mark read-only database RPCs with `read_only rpc` when needed.
+14. **Calling `query` on a mutating RPC:** `query` accepts only read-only RPCs. Mark read-only database RPCs with `readOnly rpc` when needed.
 15. **Multi-region `deploy` on a stateful server:** Remove in-memory `state` or mark `server stateless` and move state into `database` before listing multiple `regions`.
 16. **Expecting bare `requires auth` to bind `user` or `uid`:** Bare `requires auth` only enforces authentication (`ctx.userId != none`) without injecting a variable. Write `requires auth(user)` (or `requires auth(uid)`) when you want the authenticated user/id bound in scope.
 17. **Passing a fallback to `secret(...)` or omitting the default on `env(...)`:** `secret("KEY")` takes strictly one argument (no hardcoded defaults); `env("KEY", "default")` takes strictly two arguments and is always an infallible `String`.
 18. **Mixing a single element and a `<>...</>` fragment in `if`/`else` JSX:** Both branches of `{if c: a else: b}` must have the same type, either both single `Html` elements or both `<>...</>` fragments.
-19. **Confusing `role` and `ariaRole` in JSX:** `role="x"` sets `data-role="x"` for Qed view invariants; use `ariaRole="dialog"` for WAI-ARIA `role`.
+19. **Using React-only JSX attribute names or bare style splices:** Use standard HTML `class`, `for`, and `role` (WAI-ARIA), use `testId="x"` for `data-testid` invariant markers, and always pass styles via `style={...}` or `style={[...]}`.

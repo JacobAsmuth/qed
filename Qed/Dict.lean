@@ -27,6 +27,7 @@ def set [BEq K] (d : Dict K V) (k : K) (v : V) : Dict K V := ⟨setAux k v d.ent
 def remove [BEq K] (d : Dict K V) (k : K) : Dict K V := ⟨d.entriesList.filter fun p => !(p.1 == k)⟩
 def ofList [BEq K] (ps : List (K × V)) : Dict K V := ps.foldl (fun acc (k, v) => acc.set k v) empty
 def size (d : Dict K V) : Nat := d.entriesList.length
+@[inline] abbrev length (d : Dict K V) : Nat := d.size
 def isEmpty (d : Dict K V) : Bool := d.entriesList.isEmpty
 def keys (d : Dict K V) : Array K := (d.entriesList.map Prod.fst).toArray
 def values (d : Dict K V) : Array V := (d.entriesList.map Prod.snd).toArray

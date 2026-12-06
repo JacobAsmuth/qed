@@ -23,7 +23,7 @@ def compileInfra (key : DeployKey) (buildHash : String) (spec : DeploySpec) (m :
   let fp := m.footprintFor key.env.toDeployEnv
   let secretNames := fp.secrets.map (·.envVar)
   let managedDbs := fp.managedDbs.map fun (dbName, _) => (dbName, clusterForEnv key.env)
-  let assetIsPublic := !(key.env.isPreview && spec.preview.protection == .team_only)
+  let assetIsPublic := !(key.env.isPreview && spec.preview.protection == .teamOnly)
   let assetRes : GcpResource := .assetPrefix key buildHash assetIsPublic
   let denyPub (perms : List GcpPermission) (resource : GcpResource) : GcpDenyRule := { principals := [.allUsers, .allAuthenticatedUsers], permissions := perms, resource }
   let hasState := (m.server?.map (·.hasState)).getD false

@@ -113,8 +113,7 @@ private def firstExistingMod : List (FilePath × String) → IO String
   | [] => pure "App"
   | (p, m) :: rest => do if ← p.pathExists then pure m else firstExistingMod rest
 
-def webRoot : IO String := do
-  if let some r ← env "QED_WEB_ROOT" then return r
+def webRoot : IO String :=
   firstExistingMod [
     (FilePath.mk "Web.qed", "Web"), (FilePath.mk "Web.lean", "Web"),
     (FilePath.mk "App.qed", "App"), (FilePath.mk "App.lean", "App"),
@@ -164,22 +163,33 @@ private partial def readImportHeaderLoop (h : IO.FS.Handle) (depth : Nat) (acc :
   let h ← IO.FS.Handle.mk path .read
   readImportHeaderLoop h 0 #[]
 
-inductive AppMode where | fullstack (fsName : String) | ssr (appName : String) | component (appName : String) | raw
+inductive AppMode where | fullstack (fsName : String) | ssr (appName : String) | component (appName : String) | server (srvName : String) | raw
 
-private def scanAppModeLines (depth : Nat) (nsStack : List String) (lastTop lastAny : Option String) : List String → Option String × Option String × Option String
-  | [] => (none, lastTop, lastAny)
+private def scanAppModeLines (depth : Nat) (nsStack : List String) (lastTop lastAny lastSrv : Option String) :
+    List String → Option String × Option String × Option String × Option String
+  | [] => (none, lastTop, lastAny, lastSrv)
   | raw :: rest =>
       let nextDepth := depth + ((raw.splitOn "/-").length - 1) - ((raw.splitOn "-/").length - 1)
-      if depth > 0 then scanAppModeLines nextDepth nsStack lastTop lastAny rest
-      else match tokenizeCodeLine raw with
-        | "namespace" :: ns :: _ => let c := takeIdentChars ns; scanAppModeLines nextDepth (if c.isEmpty then nsStack else c :: nsStack) lastTop lastAny rest
-        | "end" :: _ => scanAppModeLines nextDepth (nsStack.drop 1) lastTop lastAny rest
-        | "fullstack" :: rawName :: _ => let fs := takeIdentChars rawName; if !fs.isEmpty then (some (".".intercalate (nsStack.reverse ++ [fs])), lastTop, lastAny) else scanAppModeLines nextDepth nsStack lastTop lastAny rest
+      if depth > 0 then scanAppModeLines nextDepth nsStack lastTop lastAny lastSrv rest
+      else
+        let isTopCol := !raw.startsWith " " && !raw.startsWith "\t"
+        let nextSrv (rawName : String) : Option String :=
+          let sName := takeIdentChars rawName
+          if sName.isEmpty || !isTopCol || !raw.contains ':' then lastSrv else some (".".intercalate (nsStack.reverse ++ [sName]))
+        match tokenizeCodeLine raw with
+        | "namespace" :: ns :: _ => let c := takeIdentChars ns; scanAppModeLines nextDepth (if c.isEmpty then nsStack else c :: nsStack) lastTop lastAny lastSrv rest
+        | "end" :: _ => scanAppModeLines nextDepth (nsStack.drop 1) lastTop lastAny lastSrv rest
+        | "fullstack" :: rawName :: _ =>
+            let fs := takeIdentChars rawName
+            if !fs.isEmpty && isTopCol then (some (".".intercalate (nsStack.reverse ++ [fs])), lastTop, lastAny, lastSrv)
+            else scanAppModeLines nextDepth nsStack lastTop lastAny lastSrv rest
         | "component" :: rawName :: _ =>
             let cName := takeIdentChars rawName
-            if cName.isEmpty then scanAppModeLines nextDepth nsStack lastTop lastAny rest
-            else scanAppModeLines nextDepth nsStack (if nsStack.isEmpty then some s!"{cName}.app" else lastTop) (some (".".intercalate (nsStack.reverse ++ [cName, "app"]))) rest
-        | _ => scanAppModeLines nextDepth nsStack lastTop lastAny rest
+            if cName.isEmpty || !isTopCol then scanAppModeLines nextDepth nsStack lastTop lastAny lastSrv rest
+            else scanAppModeLines nextDepth nsStack (if nsStack.isEmpty then some s!"{cName}.app" else lastTop) (some (".".intercalate (nsStack.reverse ++ [cName, "app"]))) lastSrv rest
+        | "server" :: "stateless" :: rawName :: _ | "server" :: rawName :: _ =>
+            scanAppModeLines nextDepth nsStack lastTop lastAny (nextSrv rawName) rest
+        | _ => scanAppModeLines nextDepth nsStack lastTop lastAny lastSrv rest
 
 def resolveAppMode (mod : String) : IO AppMode := do
   let qedPath : FilePath := FilePath.mk ((mod.replace "." "/") ++ ".qed")
@@ -188,12 +198,14 @@ def resolveAppMode (mod : String) : IO AppMode := do
     else if ← qedPath.pathExists then pure qedPath
     else return .raw
   let src ← IO.FS.readFile path
-  match scanAppModeLines 0 [] none none (src.splitOn "\n") with
-  | (some fs, _, _) => return .fullstack fs
-  | (none, lastTop, lastAny) =>
+  match scanAppModeLines 0 [] none none none (src.splitOn "\n") with
+  | (some fs, _, _, _) => return .fullstack fs
+  | (none, lastTop, lastAny, lastSrv) =>
       if let _ :: rest :: _ := src.splitOn "Qed.run " then
         let name := takeIdentChars (rest.dropWhile (· == ' ')).toString; if !name.isEmpty then return .ssr name
-      return (lastTop.orElse fun _ => lastAny).elim .raw .component
+      match lastTop.orElse fun _ => lastAny with
+      | some c => return .component c
+      | none => return lastSrv.elim .raw .server
 
 def driverEntries : Array String := #[
   "main:__main", "Qed.qedInit:qed_init", "Qed.qedDispatch:qed_dispatch", "Qed.qedDispatchStr:qed_dispatch_str",

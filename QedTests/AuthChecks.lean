@@ -13,15 +13,17 @@ auth CloudAuth:
   audience  env("QED_AUTH_AUDIENCE", "qed-cloud-test")
   clientId  env("QED_AUTH_CLIENT_ID", "qed-cloud-test")
   providers [email, google, github]
+  origin:
+    preview "https://preview.auth.test"
   session   ttl 2h
   claims:
     email    : String = ""
     role     : String = "member"
     orgId    : String?
     verified : Bool   = false
-  invariant shortSession: session_ttl <= 24h
+  invariant shortSession: sessionTtl <= 24h
   invariant hasGoogle: "google" in providers
-  invariant notManaged: not is_managed
+  invariant notManaged: not isManaged
 external BillingApi:
   base "https://billing.example.com"
   get "/status" status() -> Bool
@@ -29,18 +31,27 @@ database AuthNotesDb:
   url secret("AUTH_NOTES_DB_URL")
   dev local "test_auth_notes"
   table notes:
-    id      : Nat    primary_key
+    id      : Nat    primaryKey
     ownerId : String immutable where 1 <= ownerId.length <= 64
     body    : String           where 1 <= body.length <= 500
     policy read, write requires some(row.ownerId) == ctx.userId
   table profiles:
-    id     : String primary_key where 1 <= id.length <= 128
+    id     : String primaryKey where 1 <= id.length <= 128
     email  : String             where email.length <= 254
     logins : Nat
     policy read, write requires some(row.id) == ctx.userId
 server AuthApi:
   use auth : CloudAuth
   use db   : AuthNotesDb
+  origins:
+    preview ["https://app.allowed.test", "https://admin.allowed.test"]
+  rateLimit:
+    50/ms burst 100
+    200/s burst 400
+    1000/m
+    5000/15m
+    10000/h
+    100000/d
   state adminCalls : Nat = 0
   invariant nonNegCalls: adminCalls >= 0
   invariant adminOnly: mutating adminCalls requires ctx.userId != none and ctx.hasClaim("role", "admin")
@@ -90,12 +101,17 @@ check_decls [CloudAuth.shortSession, CloudAuth.hasGoogle, CloudAuth.notManaged,
   Qed.Auth.validateJwtClaims_rejects_wrong_nonce, Qed.Server.SetCookie.effective_host_invariants,
   Qed.Server.SetCookie.effectiveSecure_secure_prefix, Qed.Server.SetCookie.clear_invariants,
   Qed.Server.SetCookie.clear_host_invariants, Qed.Server.AuthToken.rlsSessionTriple_nonUser_none,
-  Qed.Server.Webhook.splitHttpsOriginAndPath_query_fragment]
+  Qed.Server.Webhook.splitHttpsOriginAndPath_query_fragment,
+  Qed.Cloud.isValidCorsOrigin_rejects_wildcard, Qed.Cloud.isValidCorsOrigin_prod_rejects_http_localhost,
+  Qed.Cloud.isValidRelProjectPath_rejects_traversal, Qed.Cloud.resolveCorsOrigins_dev_stripped_even_with_devFlag,
+  Qed.Cloud.resolveCorsOrigins_nondev_ignores_dev_env, Qed.Cloud.isValidCsp_rejects_unsafe_eval_and_wildcards,
+  Qed.Cloud.resolveAuthOrigin_dev_stripped, Qed.Cloud.resolveAuthOrigin_nondev_ignores_dev_env,
+  Qed.Cloud.isValidRateLimits_rejects_dup_window_and_zero]
 expect_err "Invariant `BadAuthInv.tooShort` failed" in
   auth BadAuthInv:
     managed [google]
     session ttl 1h
-    invariant tooShort: session_ttl <= 1m
+    invariant tooShort: sessionTtl <= 1m
 expect_err "requires whole seconds (got `500ms`)" in
   auth BadAuthSubSec:
     managed [google]
@@ -105,6 +121,87 @@ example : Qed.Auth.parseJwtAlg "none" = none ∧ Qed.Auth.parseJwtAlg "HS256" = 
     (CloudAuth.loginUrl "//evil.com").raw = (CloudAuth.loginUrl "/").raw ∧ (CloudAuth.logoutUrl "//evil.com").raw = (CloudAuth.logoutUrl "/").raw ∧ (CloudAuth.loginUrl).raw = (CloudAuth.loginUrl "/").raw :=
   ⟨Qed.Auth.parseJwtAlg_rejects_none, Qed.Auth.parseJwtAlg_rejects_hs256, Qed.Auth.isSafeReturnTo_rejects_protocol_relative, Qed.Auth.isSafeReturnTo_rejects_javascript, rfl, rfl, rfl⟩
 bad_srv "`onSignIn` in `server MissingAuthServer` requires `use auth : <Auth>`" MissingAuthServer : onSignIn(user): pass
+bad_srv "invalid `origins` origin `*` in `server BadWildcardOrigin`" BadWildcardOrigin : origins ["*"] || rpc ok() -> Nat: return 1
+bad_srv "loopback/local origins are only allowed under `dev [...]` inside `origins:`" BadInlineDevOrigin : origins ["http://localhost:5173"] || rpc ok() -> Nat: return 1
+bad_srv "invalid `prod` origin `https://localhost:5173` in `server BadProdLocalhost`" BadProdLocalhost :
+  origins:
+    prod ["https://localhost:5173"]
+  || rpc ok() -> Nat: return 1
+bad_srv "invalid `prod` origin `https://app.example.com/` in `server BadTrailingSlash`" BadTrailingSlash :
+  origins:
+    prod ["https://app.example.com/"]
+  || rpc ok() -> Nat: return 1
+bad_srv "invalid `dev` origin `http://evil.example.com` in `server BadDevHttp`" BadDevHttp :
+  origins:
+    dev ["http://evil.example.com"]
+  || rpc ok() -> Nat: return 1
+bad_srv "invalid `client` path `../escape.ts` in `server BadClientEscape`" BadClientEscape : client "../escape.ts" || rpc ok() -> Nat: return 1
+bad_srv "invalid `client` path `web/api.js` in `server BadClientExt`" BadClientExt : client "web/api.js" || rpc ok() -> Nat: return 1
+bad_srv "invalid `static` directory `/etc` in `server BadStaticAbs`" BadStaticAbs : static "/etc" || rpc ok() -> Nat: return 1
+bad_srv "invalid `static` directory `web/dist/` in `server BadStaticSlash`" BadStaticSlash : static "web/dist/" || rpc ok() -> Nat: return 1
+bad_svc "only `use`, `let ... = env(...)/secret(...)`, `fn`, `example`, and `invariant` declarations are allowed in stateless `service BadSvcOrigins`" BadSvcOrigins : origins ["https://app.example.com"] || fn ok() -> Nat: return 1
+bad_srv "invalid `csp` policy in `server BadCspEval`" BadCspEval : csp "default-src 'self'; script-src 'unsafe-eval'" || rpc ok() -> Nat: return 1
+bad_srv "invalid `csp` policy in `server BadCspStar`" BadCspStar : csp "script-src *" || rpc ok() -> Nat: return 1
+bad_srv "invalid `csp` policy in `server BadCspHttp`" BadCspHttp : csp "default-src http://example.com" || rpc ok() -> Nat: return 1
+bad_srv "invalid `rateLimit` (0/s burst 0) in `server BadRlZero`" BadRlZero :
+  rateLimit:
+    0/s
+  || rpc ok() -> Nat: return 1
+bad_srv "invalid `rateLimit` (10/s burst 0) in `server BadRlBurstZero`" BadRlBurstZero :
+  rateLimit:
+    10/s burst 0
+  || rpc ok() -> Nat: return 1
+bad_srv "invalid `rateLimit` (10/0s burst 10) in `server BadRlZeroWin`" BadRlZeroWin :
+  rateLimit:
+    10/0s
+  || rpc ok() -> Nat: return 1
+bad_srv "invalid `rateLimit` (10/31d burst 10) in `server BadRlHugeWin`" BadRlHugeWin :
+  rateLimit:
+    10/31d
+  || rpc ok() -> Nat: return 1
+bad_srv "unknown duration unit `bogus` in `rateLimit`" BadRlBadUnit :
+  rateLimit:
+    10/bogus
+  || rpc ok() -> Nat: return 1
+bad_srv "duplicate window `60s` in `rateLimit` of `server BadRlDupWin`" BadRlDupWin :
+  rateLimit:
+    10/m
+    50/60s
+  || rpc ok() -> Nat: return 1
+bad_srv "too many `rateLimit` rules in `server BadRlTooMany`" BadRlTooMany :
+  rateLimit:
+    1/ms
+    2/s
+    3/2s
+    4/5s
+    5/10s
+    6/m
+    7/5m
+    8/h
+    9/d
+  || rpc ok() -> Nat: return 1
+bad_srv "duplicate `rateLimit` clause in `server BadRlDupClause`" BadRlDupClause :
+  rateLimit:
+    10/s
+  ||
+  rateLimit:
+    100/m
+  || rpc ok() -> Nat: return 1
+bad_srv "invalid `proxyHops 9` in `server BadProxyHops`" BadProxyHops : proxyHops 9 || rpc ok() -> Nat: return 1
+bad_srv "`loopback` origins in `server BadProdLoopback` are only allowed under `dev loopback`" BadProdLoopback :
+  origins:
+    prod loopback
+  || rpc ok() -> Nat: return 1
+bad_ext "invalid `dev base` origin `https://evil.example.com` in `external BadExtDevBase`" BadExtDevBase : base "https://api.example.com" || dev base "https://evil.example.com" || get "/x" x() -> String
+expect_err "invalid `origin` origin `http://localhost:8000` in `auth BadAuthInlineDev`" in
+  auth BadAuthInlineDev:
+    managed [google]
+    origin "http://localhost:8000"
+expect_err "invalid `prod` origin `https://app.example.com/` in `auth BadAuthTrailing`" in
+  auth BadAuthTrailing:
+    managed [google]
+    origin:
+      prod "https://app.example.com/"
 expect_err "`user` is not in scope: bare `requires auth` only enforces authentication without binding a variable; write `requires auth(user)` to bind `user`" in
 server BadBareAuthUser:
   use auth : CloudAuth

@@ -59,9 +59,9 @@ component Row:
     done = not done
     toggles += 1
   invariant rowSafe: done -> toggles >= 1
-  invariant rowStyled: roleHasOneOf("item", [doneStyle, openStyle])
+  invariant rowStyled: testIdHasOneOf("item", [doneStyle, openStyle])
   view:
-    <span role="item" {doneStyle if done else openStyle}
+    <span testId="item" style={doneStyle if done else openStyle}
           class={"item done" if done else "item"} onClick={.toggle}>{text}</span>
 
 end Todo
@@ -70,32 +70,31 @@ component Todo:
   collection rows : Row
   state draft = ""
   state nextId = 0
+  let trimmed = draft.trim()
   action add:
-    rows.push(Row.State(id=nextId, text=draft.trimmed, done=false, toggles=0))
+    rows.push(Row.State(id=nextId, text=trimmed, done=false, toggles=0))
     draft = ""
     nextId += 1
   action remove(id: Nat):
     rows = rows.filter(r => r.id != id)
   action sort:
     rows = rows.sortBy((a, b) => compare(a.text, b.text) == .lt)
-  invariant rowsSafe: Row.rowSafe for_each rows
-  invariant rowsStyled: Row.rowStyled for_each rows
+  invariant rowsSafe: Row.rowSafe forEach rows
+  invariant rowsStyled: Row.rowStyled forEach rows
   view:
-    <main {Ui.Theme} {Todo.shell}>
+    <main style={[Ui.Theme, Todo.shell]}>
       <Ui.Card title="Tasks" subtitle="Keyed collection with verified row invariants"
-        headerAction={<Ui.Badge tone={.neutral}>{rows.size} items</Ui.Badge>}>
-        <div {Todo.addRow}>
-          <div {Todo.addInput}>
-            <Ui.Input ariaLabel="New task" placeholder="What needs doing?" bind:value={draft}/>
-          </div>
-          <Ui.Button variant={.primary} disabled={draft.trimmed.isEmpty} onClick={.add}>Add</Ui.Button>
+        headerAction={<Ui.Badge tone={.neutral}>{rows.length} items</Ui.Badge>}>
+        <div style={Todo.addRow}>
+          <Ui.Input ariaLabel="New task" placeholder="What needs doing?" bind:value={draft} style={Todo.addInput}/>
+          <Ui.Button variant={.primary} disabled={trimmed.isEmpty} onClick={.add}>Add</Ui.Button>
           <Ui.Button variant={.secondary} onClick={.sort}>Sort</Ui.Button>
         </div>
         {if rows.isEmpty:
           <Ui.EmptyState title="No tasks yet" description="Add a task above to get started."/>
         else:
-          <ul {Todo.listStyle}>{for r in rows:
-            <li {Todo.rowWrap}>
+          <ul style={Todo.listStyle}>{for r in rows:
+            <li style={Todo.rowWrap}>
               <Row state={r}/>
               <Ui.Button variant={.ghost} size={.sm} ariaLabel="Remove task" onClick={.remove(r.id)}>×</Ui.Button>
             </li>}</ul>}

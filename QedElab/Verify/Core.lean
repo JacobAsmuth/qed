@@ -1994,6 +1994,29 @@ private def isSimplePathTerm (stx : Syntax) (fuel : Nat := 32) : Bool :=
 @[noinline] def elabQedGetAt : Term.TermElab := fun stx => elabQedArrOrDictAt stx ⟨stx.getArg 1⟩ ⟨stx.getArg 3⟩ none
 @[noinline] def elabQedSetAt : Term.TermElab := fun stx => elabQedArrOrDictAt stx ⟨stx.getArg 1⟩ ⟨stx.getArg 3⟩ (some ⟨stx.getArg 5⟩)
 
+@[noinline] def elabQedLength : Term.TermElab := fun stx expectedType? => withRef stx do
+  if (stx.getArg 2).getNumArgs == 2 then
+    let fullId : Ident := ⟨(stx.getArg 2).getArg 1⟩; let lctx ← getLCtx
+    let isLocal := match fullId.getId.eraseMacroScopes.components.head? with | some r => (lctx.findFromUserName? r).isSome | none => false
+    if !isLocal then if !(← resolveGlobalName fullId.getId).isEmpty then return ← Term.elabTerm fullId expectedType?
+  let objStx : Term := ⟨stx.getArg 1⟩; let e ← Term.elabTerm objStx none
+  let mut ty ← whnf (← instantiateMVars (← inferType e))
+  if ty.isMVar then
+    if objStx.raw.getKind != ``Qed.Lang.qedSeqLitStx then Term.tryPostpone
+    Term.synthesizeSyntheticMVarsUsingDefault; ty ← whnf (← instantiateMVars (← inferType e))
+  let finish (r : Expr) := match expectedType? with | some exp => Term.ensureHasType exp r | none => pure r
+  let dispatch (v vty : Expr) : Term.TermElabM (Option Expr) := do
+    if vty.isAppOfArity ``Array 1 then some <$> mkAppM ``Array.size #[v]
+    else if vty.isConstOf ``ByteArray then some <$> mkAppM ``ByteArray.size #[v]
+    else if vty.isAppOfArity `Qed.Dict 2 then some <$> mkAppM `Qed.Dict.size #[v]
+    else if vty.isAppOfArity `Qed.Vector 1 then some <$> mkAppM ``Array.size #[← mkAppM `Qed.Vector.data #[v]]
+    else if vty.isConstOf ``String then some <$> mkAppM ``String.length #[v]
+    else if vty.isAppOfArity ``List 1 then some <$> mkAppM ``List.length #[v] else pure none
+  if let some r ← dispatch e ty then return ← finish r
+  if ty.isAppOfArity `Qed.Field 2 then
+    if let some r ← dispatch (← mkAppM `Qed.Field.val #[e]) (← whnf ty.getAppArgs[0]!) then return ← finish r
+  Term.elabTerm (← `(($objStx).length)) expectedType?
+
 @[noinline] private def closeStaticInvSubgoal (unfolds : Array Name) (allowUserUnfold : Bool) (g : MVarId) : TermElabM Bool := do
   if ← tryCloseGroundKernel g (check := true) then return true
   if ← tryCloseBasic g then return true
@@ -2328,6 +2351,7 @@ initialize do
   Term.termElabAttribute.addBuiltin ``Qed.Lang.qedRecUpdStx ``elabQedRecUpd elabQedRecUpd
   Term.termElabAttribute.addBuiltin ``Qed.Lang.qedGetAtStx ``elabQedGetAt elabQedGetAt
   Term.termElabAttribute.addBuiltin ``Qed.Lang.qedSetAtStx ``elabQedSetAt elabQedSetAt
+  Term.termElabAttribute.addBuiltin ``Qed.Lang.qedLengthStx ``elabQedLength elabQedLength
 
 end Qed.Verify.Core
 

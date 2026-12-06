@@ -72,10 +72,10 @@ style loadingRow:
 component BookItem:
   prop book : Book
   view:
-    <li {bookRow}>
+    <li style={bookRow}>
       <div>
         <Ui.LinkButton href={R.detail(book.id)} variant={.ghost} size={.sm}>{book.title}</Ui.LinkButton>
-        <span {byline}> by {book.author}</span>
+        <span style={byline}> by {book.author}</span>
       </div>
       <Ui.Badge tone={.success if book.inPrint else .neutral}>
         {"In print" if book.inPrint else "Out of print"}
@@ -126,10 +126,10 @@ component Bookshelf:
         pass
 
   view:
-    <main {Ui.Theme} {Bookshelf.shell}>
-      <nav {Bookshelf.topnav}>
+    <main style={[Ui.Theme, Bookshelf.shell]}>
+      <nav style={Bookshelf.topnav}>
         <h1>Bookshelf</h1>
-        <div {Bookshelf.navActions}>
+        <div style={Bookshelf.navActions}>
           <Ui.LinkButton href={R.catalog} variant={.ghost} size={.sm}>Catalog</Ui.LinkButton>
           <Ui.LinkButton href={R.newBook} variant={.primary} size={.sm}>Add a book</Ui.LinkButton>
         </div>
@@ -137,17 +137,17 @@ component Bookshelf:
       {match route:
         case .catalog:
           <Await of={catalog} as={books} err={e}
-            loading={<div {Bookshelf.loadingRow}><Ui.Spinner size={.sm} label="Loading catalog"/><span>Loading catalog...</span></div>}
+            loading={<div style={Bookshelf.loadingRow}><Ui.Spinner size={.sm} label="Loading catalog"/><span>Loading catalog...</span></div>}
             failed={<Ui.Alert tone={.danger} title="Failed to load catalog">{e}</Ui.Alert>}>
             {if books.isEmpty:
               <Ui.EmptyState title="No books yet" description="Add your first book to populate the catalog."
                 action={<Ui.LinkButton href={R.newBook} variant={.primary} size={.sm}>Add a book</Ui.LinkButton>}/>
             else:
-              <ul {Bookshelf.bookList}>{for b in books: <BookItem key={b.id} book={b}/>}</ul>}
+              <ul style={Bookshelf.bookList}>{for b in books: <BookItem key={b.id} book={b}/>}</ul>}
           </Await>
         case .detail(_):
           <Await of={current} as={b} err={e}
-            loading={<div {Bookshelf.loadingRow}><Ui.Spinner size={.sm} label="Loading book"/><span>Loading book...</span></div>}
+            loading={<div style={Bookshelf.loadingRow}><Ui.Spinner size={.sm} label="Loading book"/><span>Loading book...</span></div>}
             failed={<Ui.Alert tone={.danger} title="Failed to load book">{e}</Ui.Alert>}>
             <BookCard book={b}/>
           </Await>

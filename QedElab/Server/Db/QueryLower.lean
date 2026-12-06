@@ -23,9 +23,11 @@ private def sqlCmpSpecs : Array (String × Lean.Name × String) := #[
 def matchSqlCmpOp? (opStr : String) : Option (Lean.Name × String) :=
   (sqlCmpSpecs.find? (·.1 == opStr)).map fun (_, opNm, sqlOp) => (opNm, sqlOp)
 
-private def sqlBinOps : Array (Lean.Name × Lean.Name) := #[
-  (``qedAdd, `Qed.Server.Db.SqlBinOp.add), (``qedSub, `Qed.Server.Db.SqlBinOp.sub),
-  (``qedMul, `Qed.Server.Db.SqlBinOp.mul), (``qedAnd, `Qed.Server.Db.SqlBinOp.and), (``qedOr, `Qed.Server.Db.SqlBinOp.or)]
+private def sqlBinOp? (stx : Lean.Syntax) : Option Lean.Name :=
+  match stx.getKind with
+  | ``qedAddOp => match (stx.getArg 1).getAtomVal with | "+" => some `Qed.Server.Db.SqlBinOp.add | "-" => some `Qed.Server.Db.SqlBinOp.sub | _ => none
+  | ``qedMulOp => if (stx.getArg 1).getAtomVal == "*" then some `Qed.Server.Db.SqlBinOp.mul else none
+  | ``qedAnd => some `Qed.Server.Db.SqlBinOp.and | ``qedOr => some `Qed.Server.Db.SqlBinOp.or | _ => none
 
 private def sqlStrMethods : Array (String × Lean.Name) := #[
   ("startsWith", `Qed.Server.Db.SqlExpr.startsWith), ("contains", `Qed.Server.Db.SqlExpr.contains),
@@ -272,22 +274,20 @@ private def parseLam1? (stx : Syntax) (defName : String := "_row") : Option (Ide
     let colId : Ident := ⟨item.getArg 0⟩; let colName := stxIdStr colId
     let setOp := if allowCompoundOp then ((item.getArg 1).reprint.getD "=").trimAscii.toString else "="
     let col ← findDbCol colId tbl colName (fun c t => s!"{ctxLabel} references unknown column `{c}` on table `{t}`")
-    if forbidPk && col.isPrimaryKey then mkDbErr colId s!"{ctxLabel} cannot modify `primary_key` column `{colName}`"
+    if forbidPk && col.isPrimaryKey then mkDbErr colId s!"{ctxLabel} cannot modify `primaryKey` column `{colName}`"
     if forbidImmutable && col.isImmutable then mkDbErr colId s!"cannot update `immutable` column `{colQualPfx}{colName}` in {ctxLabel}"
     if forbidEncAll && col.encKey?.isSome then mkDbErr colId s!"{ctxLabel} cannot modify encrypted column `{colName}`"
     return (colId, col, setOp, item.getArg 2)
 
-private def mkQedParen (info : SourceInfo) (inner : Syntax) : Syntax :=
-  Syntax.node info ``qedParen #[Syntax.atom info "(", Syntax.node info `null #[inner], Syntax.atom info ")"]
 private def maybeQedParen (stx : Syntax) : Syntax :=
   let k := stx.getKind
-  if k == ``qedIdent || k == ``qedProj || k == ``qedLitNum || k == ``qedLitDur || k == ``qedLitStr || k == ``qedDotIdent || k == ``qedParen then stx else mkQedParen (SourceInfo.fromRef stx) stx
+  if k == ``qedIdent || k == ``qedProj || k == ``qedLitNum || k == ``qedLitDur || k == ``qedLitStr || k == ``qedDotIdent || k == ``qedParen then stx else mkQedParen1 (SourceInfo.fromRef stx) stx
 
 private def substDbFnBodyAux : Nat → Std.HashMap String Syntax → Std.HashMap String String → Nat → Syntax → Syntax × Nat
   | 0, _, _, counter, stx => (stx, counter)
   | fuel + 1, substMap, aliasMap, counter, stx =>
       let k := stx.getKind
-      if k == ``qedAnyIn then
+      if isAnyInNode stx then
         let aliasId := stx.getArg 1
         if aliasId.isIdent then
           let aliasStr := stxIdStr aliasId; let fresh := s!"{aliasStr}_f{counter}"
@@ -369,7 +369,7 @@ private def isExactEqOnCol (rName col : String) (conj : Syntax) : Bool :=
       if ((lk.getArg 0).reprint.getD "").trimAscii.toString != "==" then false
       else
         let (lhs, rhs) := (u.getArg 0, lk.getArg 1)
-        let isPureOuter (s : Syntax) := !stxMentionsVar rName s && !stxAny (·.getKind == ``qedAnyIn) s && !isNoneIdent? s
+        let isPureOuter (s : Syntax) := !stxMentionsVar rName s && !stxAny isAnyInNode s && !isNoneIdent? s
         (isExactRowColRefAux rName col 32 lhs && isPureOuter rhs) || (isExactRowColRefAux rName col 32 rhs && isPureOuter lhs)
 
 private def whereInfosSatisfyByCols (whereInfos : Array (String × Syntax)) (byCols : Array String) : Bool :=
@@ -378,7 +378,7 @@ private def whereInfosSatisfyByCols (whereInfos : Array (String × Syntax)) (byC
 private def rewriteSnapTablesAux (snapId : Ident) (tblNames : Array String) : Nat → Syntax → Syntax
   | 0, stx => stx
   | fuel + 1, stx =>
-      if stx.getKind == ``qedAnyIn then
+      if isAnyInNode stx then
         let tgt := unwrapParens1 (stx.getArg 3)
         let newTgt := if tgt.getKind == ``qedIdent && tblNames.contains (stxIdStr (tgt.getArg 0)) then
             let info := SourceInfo.fromRef tgt
@@ -407,18 +407,18 @@ private def parseLamParams? (stx : Syntax) : Option (Array String × Syntax) :=
   else none
 
 private def unwrapTupleElems (stx : Syntax) : Array Syntax :=
-  if stx.getKind == ``qedParen && (stx.getArg 1).getSepArgs.size > 1 then (stx.getArg 1).getSepArgs else #[stx]
+  match unwrapParenElems? stx with | some es => if es.size > 1 then es else #[stx] | none => #[stx]
 
 private structure ParsedAggSpec where (specTerm decFnT : Term) (refCols : Array String) (label : String) deriving Inhabited
 
 @[noinline] private def parseOrderByRawItems (stx : Syntax) (label : String) : CommandElabM (Array (Syntax × String × Bool × Name)) := do
-  let rawItems ← parseStrListRaw stx label true s!"{label} expects a column name string, array of strings, or row lambda (e.g. `\"id\"`, `\"-price\"`, `\"-deletedAt nulls_last\"`, or `r => ...`)"
+  let rawItems ← parseStrListRaw stx label true s!"{label} expects a column name string, array of strings, or row lambda (e.g. `\"id\"`, `\"-price\"`, `\"-deletedAt nullsLast\"`, or `r => ...`)"
   Lang.mapCmd rawItems fun cs => do
     let some raw := parseStrLitArg? cs | mkDbErr cs s!"{label} entries must be string literals"
     let (head, nullsNm) ← match (raw.trimAscii.toString.splitOn " ").filter (!·.isEmpty) with
-      | [h] => pure (h, `Qed.Server.Db.SqlNullsOrder.default) | [h, "nulls_first"] => pure (h, `Qed.Server.Db.SqlNullsOrder.first)
-      | [h, "nulls_last"] => pure (h, `Qed.Server.Db.SqlNullsOrder.last)
-      | _ => mkDbErr cs s!"invalid {label} specifier `{raw}` (expected `col`, `-col`, `col nulls_first`, or `-col nulls_last`)"
+      | [h] => pure (h, `Qed.Server.Db.SqlNullsOrder.default) | [h, "nullsFirst"] => pure (h, `Qed.Server.Db.SqlNullsOrder.first)
+      | [h, "nullsLast"] => pure (h, `Qed.Server.Db.SqlNullsOrder.last)
+      | _ => mkDbErr cs s!"invalid {label} specifier `{raw}` (expected `col`, `-col`, `col nullsFirst`, or `-col nullsLast`)"
     return (cs, if head.startsWith "-" then String.ofList (head.toList.drop 1) else head, head.startsWith "-", nullsNm)
 
 @[noinline] private def parseAggColArg (tbl : DbTableInfo) (colStx : Syntax) : CommandElabM DbColumnInfo := do
@@ -442,7 +442,10 @@ private structure ParsedAggSpec where (specTerm decFnT : Term) (refCols : Array 
   if colInfo.encKey?.isSome then mkDbErr u s!"cannot reference encrypted column `{stbl.tableName}.{col}` inside SQL `where` or row-dependent `set` expression (AES-256-GCM uses randomized nonces)"
   return some <| qctx.runPure do
     let base ← if scopes.size > 1 then mkAppC `Qed.Server.Db.SqlExpr.qualCol #[← mkSqlIdentTermPure sqlQual, ← mkSqlIdentTermPure col] else mkSqlColPure col
-    if asLen then mkAppC `Qed.Server.Db.SqlExpr.strLen #[base] else pure base
+    if asLen then
+      if colInfo.isArray then mkSqlFn1Pure `Qed.Server.Db.SqlFn1.arrLen base
+      else mkAppC `Qed.Server.Db.SqlExpr.strLen #[base]
+    else pure base
 
 @[noinline] private def lowerRowSqlMethod (qctx : PureQuotCtx) (scopes : Array (String × DbTableInfo × String))
     (mentionsScope : Syntax → Bool) (lowerVal sub : Syntax → CommandElabM Term) (u : Syntax) : CommandElabM Term := do
@@ -582,8 +585,8 @@ private def matchDefinerDbFnCall? (dbInfo : DatabaseInfo) (prefixes : Array Stri
       let mentionsScope (s : Syntax) : Bool :=
         scopes.any (fun (v, tbl, _) => if v.isEmpty then tbl.columns.any (fun c => stxMentionsVar c.name s) else stxMentionsVar v s) ||
         havingCtx?.any (fun hc => stxMentionsVar hc.varName s) || extraColVars.any (fun (v, _) => stxMentionsVar v s) ||
-        stxAny (fun n => n.getKind == ``qedAnyIn || (matchDefinerDbFnCall? dbInfo definerPrefixes n).isSome) s
-      if k == ``qedAnyIn then
+        stxAny (fun n => isAnyInNode n || (matchDefinerDbFnCall? dbInfo definerPrefixes n).isSome) s
+      if isAnyInNode u then
         if havingCtx?.isSome then mkDbErr u "cross-table `any ... in ...:` is not supported inside `.having(...)`"
         unless (u.getArg 1).isIdent do mkDbErr (u.getArg 1) "cross-table `any <alias> in <table>:` expects a plain table alias identifier"
         let aliasId : Ident := ⟨u.getArg 1⟩; let aliasStr := stxIdStr aliasId
@@ -650,34 +653,35 @@ private def matchDefinerDbFnCall? (dbInfo : DatabaseInfo) (prefixes : Array Stri
           else if k == ``qedIdent then match (u.getArg 0).getId.eraseMacroScopes with | .str pfx s => if pfx != .anonymous then some (u.setArg 0 (mkIdentFrom (u.getArg 0) pfx), s) else none | _ => none
           else none
         if let some (baseStx, fStr) := projPair? then
-          if fStr == "size" then
+          if fStr == "size" || fStr == "length" then
             if let some (_, ci) := extractDirectColInfo? scopes baseStx then
               if ci.isArray then return qctx.runPure (mkSqlFn1Pure `Qed.Server.Db.SqlFn1.arrLen (← sub baseStx))
               if ci.isBytes then return qctx.runPure (mkAppC `Qed.Server.Db.SqlExpr.strLen #[← sub baseStx])
           if let some ctor := sqlUnaryMethod? fStr then return qctx.runPure (mkAppC ctor #[← sub baseStx])
         mkDbErr u (if k == ``qedProj then s!"unsupported row projection `.{stxSnippet (u.getArg 2)}` inside SQL query expression" else s!"unsupported identifier `{stxSnippet u}` inside SQL query expression")
-      else if let some (_, op) := sqlBinOps.find? (·.1 == k) then return qctx.runPure (mkSqlBinOpPure op (← sub (u.getArg 0)) (← sub (u.getArg 2)))
+      else if let some op := sqlBinOp? u then return qctx.runPure (mkSqlBinOpPure op (← sub (u.getArg 0)) (← sub (u.getArg 2)))
       else if k == ``qedCoalesce then return qctx.runPure (mkSqlFn2Pure `Qed.Server.Db.SqlFn2.coalesce (← sub (u.getArg 0)) (← sub (u.getArg 2)))
       else if k == ``qedNeg then return qctx.runPure (mkSqlFn1Pure `Qed.Server.Db.SqlFn1.neg (← sub (u.getArg 1)))
       else if k == ``qedNot then return qctx.runPure (mkAppC `Qed.Server.Db.SqlExpr.not #[← sub (u.getArg 1)])
       else if k == ``qedCmp then lowerRowSqlCmp qctx scopes mentionsScope lowerVal sub lowerSide u
       else if k == ``qedExprIf || k == ``qedTernary then
-        let (cI, tI, elseStx?) := if k == ``qedTernary then (2, 0, extractOptElseExpr? (u.getArg 3)) else (1, 3, desugarExprElifs? (u.getArg 4).getArgs (u.getArg 5))
-        let some elseStx := elseStx? | mkDbErr u "conditional `if` inside SQL `where`/`set` clause requires an `else` branch"
-        let (condStx, thenStx) := (u.getArg cI, u.getArg tI)
-        if !mentionsScope condStx then
-          let (cT, tSql, eSql) := (← lowerVal condStx, ← sub thenStx, ← sub elseStx); return qctx.runPure `(if ($cT : Bool) then $tSql else $eSql)
+        if k == ``qedExprIf && (matchIfCondLet? (u.getArg 1)).isSome then
+          let some (patStx, scrutStx) := matchIfCondLet? (u.getArg 1) | unreachable!
+          let some elseStx := desugarExprElifs? (u.getArg 4).getArgs (u.getArg 5) | mkDbErr u "conditional `if let` inside SQL `where` clause requires an `else:` branch"
+          if mentionsScope scrutStx then mkDbErr scrutStx "`if let` scrutinee inside SQL `where` cannot depend on a row column; match an outer `Option` variable instead"
+          let patT ← liftMacroM (lowerQedPat patStx); let scrutT ← lowerVal scrutStx
+          let patLocals := (collectQedPatIds patStx).map (·.toString)
+          let thenSql ← lowerRowSqlExprGo qctx (fun locs e => lowerValWithLocals (patLocals ++ locs) e) dbInfo scopes (u.getArg 3) outerVar? havingCtx? extraColVars definerPrefixes fuel
+          return qctx.runPure `(match $scrutT:term with | $patT:term => $thenSql | _ => $(← sub elseStx))
         else
-          let (cSql, tSql, eSql) := (← sub condStx, ← sub thenStx, ← sub elseStx)
-          return qctx.runPure do mkSqlBinOpPure `Qed.Server.Db.SqlBinOp.or (← mkSqlBinOpPure `Qed.Server.Db.SqlBinOp.and cSql tSql) (← mkSqlBinOpPure `Qed.Server.Db.SqlBinOp.and (← mkAppC `Qed.Server.Db.SqlExpr.not #[cSql]) eSql)
-      else if k == ``qedExprIfLet then
-        let scrutStx := u.getArg 4
-        let some elseStx := desugarExprElifs? (u.getArg 7).getArgs (u.getArg 8) | mkDbErr u "conditional `if let` inside SQL `where` clause requires an `else:` branch"
-        if mentionsScope scrutStx then mkDbErr scrutStx "`if let` scrutinee inside SQL `where` cannot depend on a row column; match an outer `Option` variable instead"
-        let patT ← liftMacroM (lowerQedPat (u.getArg 2)); let scrutT ← lowerVal scrutStx
-        let patLocals := (collectQedPatIds (u.getArg 2)).map (·.toString)
-        let thenSql ← lowerRowSqlExprGo qctx (fun locs e => lowerValWithLocals (patLocals ++ locs) e) dbInfo scopes (u.getArg 6) outerVar? havingCtx? extraColVars definerPrefixes fuel
-        return qctx.runPure `(match $scrutT:term with | $patT:term => $thenSql | _ => $(← sub elseStx))
+          let (cI, tI, elseStx?) := if k == ``qedTernary then (2, 0, extractOptElseExpr? (u.getArg 3)) else (1, 3, desugarExprElifs? (u.getArg 4).getArgs (u.getArg 5))
+          let some elseStx := elseStx? | mkDbErr u "conditional `if` inside SQL `where`/`set` clause requires an `else` branch"
+          let (condStx, thenStx) := (u.getArg cI, u.getArg tI)
+          if !mentionsScope condStx then
+            let (cT, tSql, eSql) := (← lowerVal condStx, ← sub thenStx, ← sub elseStx); return qctx.runPure `(if ($cT : Bool) then $tSql else $eSql)
+          else
+            let (cSql, tSql, eSql) := (← sub condStx, ← sub thenStx, ← sub elseStx)
+            return qctx.runPure do mkSqlBinOpPure `Qed.Server.Db.SqlBinOp.or (← mkSqlBinOpPure `Qed.Server.Db.SqlBinOp.and cSql tSql) (← mkSqlBinOpPure `Qed.Server.Db.SqlBinOp.and (← mkAppC `Qed.Server.Db.SqlExpr.not #[cSql]) eSql)
       else if k == ``qedCall then lowerRowSqlMethod qctx scopes mentionsScope lowerVal sub u
       else mkDbErr u s!"unsupported expression `{stxSnippet u}` in SQL `where`/`set`/`having` clause (use row columns, comparisons, `and`/`or`/`not`, `any m in tbl:`, `in`, arithmetic, `.length`, `.toLower()`, `.toUpper()`, `.startsWith`, `.contains`, `.like`, `.ilike`, `xs.contains(r.col)`, or bound variables)"
 
@@ -699,7 +703,7 @@ private def rewriteRowFtsCallsAux (rowName : String) : Nat → Syntax → Syntax
               let docStx := if h : 0 < colNames.size then
                   let sp := Syntax.node info ``qedLitStr #[Syntax.mkStrLit " "]
                   (colNames.extract 1 colNames.size).foldl (init := mkField colNames[0]) fun acc cn =>
-                    Syntax.node info ``qedCat #[Syntax.node info ``qedCat #[acc, Syntax.atom info "++", sp], Syntax.atom info "++", mkField cn]
+                    Syntax.node info ``qedAddOp #[Syntax.node info ``qedAddOp #[acc, Syntax.atom info "++", sp], Syntax.atom info "++", mkField cn]
                 else Syntax.node info ``qedLitStr #[Syntax.mkStrLit ""]
               Syntax.node info ``qedCall #[Syntax.node info ``qedIdent #[mkIdentFrom stx (if meth == "search" then `Qed.Str.ftsMatch else `Qed.Str.ftsRank)],
                 Syntax.atom info "(", Syntax.node info `null #[Syntax.node info ``qedCallArgPos #[docStx], Syntax.atom info ",", Syntax.node info ``qedCallArgPos #[rewriteRowFtsCallsAux rowName fuel (args[1]!.getArg 0)]], Syntax.atom info ")"]
@@ -743,7 +747,7 @@ private def rewriteDefinerDbFnsAux (dbInfo : DatabaseInfo) (defPrefixes : Array 
     let (body, _) ← expandDbFnsInStx dbInfo.fns #[dbAlias, dbInfo.shortName] rawBody
     let (sqlBody, _) ← if dbInfo.usesTwoRoleRls then expandDbFnsInStx nonDefFns #[dbAlias, dbInfo.shortName] rawBody else pure (body, 1)
     return (rId, rName, body, sqlBody)
-  let isCross := needCross || parsed.any fun (_, _, body, _) => stxAny (·.getKind == ``qedAnyIn) body
+  let isCross := needCross || parsed.any fun (_, _, body, _) => stxAny isAnyInNode body
   let snapTyId? ← if isCross then some <$> getSnapTy whereStxs[0]! else pure none
   let parts ← Lang.mapCmd parsed fun (rId, rName, body, sqlBody) => do
     let sqlW ← match insertRowVar? with
@@ -1066,7 +1070,7 @@ private def DbCallCtx.definerUnfolds (c : DbCallCtx) : Array Ident :=
     unless c.tbl.hasMeta do mkDbErr c.stx s!"`{c.opName}` is only available on tables with both encrypted and non-encrypted columns (`{c.qualName}` can use `{if isOne then "findOne" else "select"}` directly)"
     if scoreExpr?.isSome then mkDbErr c.mods.withScore?.get! s!"`.withScore(...)` cannot be combined with `{c.opName}` (use `.columns(...).withScore(...).select()` instead)"
     for cn in ordCols do if (c.tbl.columns.find? (·.name == cn)).any (·.encKey?.isSome) then mkDbErr c.stx s!"cannot `orderBy` encrypted column `{c.qualName}.{cn}` in `{c.opName}`"
-    let (sqlW, pf) ← parseWhereAltOrReadPol c c.tbl.hasReadMetaPolicy c.tbl.hasCrossReadMetaPolicy `ReadMetaPolicy "read_meta" c.tbl.readMetaPolicyLabel
+    let (sqlW, pf) ← parseWhereAltOrReadPol c c.tbl.hasReadMetaPolicy c.tbl.hasCrossReadMetaPolicy `ReadMetaPolicy "readMeta" c.tbl.readMetaPolicyLabel
     return (mkProjCall sqlW pf (c.tid c.tbl `metaColumns) (c.tid c.tbl `decodeMetaRow) (mkCIdent `List.nil), false)
   if let some colsStx := c.mods.columns? then
     let projCols ← parseColNameList c.tbl colsStx "`.columns(...)`" true true isDist (fun col t => s!"unknown column `{col}` on table `{t}`")
@@ -1482,7 +1486,7 @@ private def tupleElemProj (pVar : Ident) (i total : Nat) : PureQuotM Term := tup
 
 @[noinline] private def lowerDbJoin (c : DbCallCtx) (isOne : Bool) : CommandElabM (Term × Bool) := do
   rejectTerminalArgs c; rejectExtraMods c true (!isOne) false true false (allowBaseAlias := true)
-  if c.tbl.hasCrossReadPolicy || c.mods.wheres.any (stxAny (·.getKind == ``qedAnyIn)) then
+  if c.tbl.hasCrossReadPolicy || c.mods.wheres.any (stxAny isAnyInNode) then
     mkDbErr c.stx "cross-table `any ... in ...:` predicates/policies are not supported inside `.join(...)`/`.leftJoin(...)`/`.fullJoin(...)`; query the table directly with `any ... in ...:` in `.where(...)`"
   let baseAlias ← match c.mods.baseAlias? with
     | none => pure c.tbl.tableName | some aStx => parseSafeAlias aStx "`.as(...)` expects a string alias (e.g. `.as(\"emp\")`)" "invalid SQL alias `{s}` in `.as(...)`"
@@ -1516,7 +1520,7 @@ private def tupleElemProj (pVar : Ident) (i total : Nat) : PureQuotM Term := tup
     let some rName := parseStrOrIdent? rStx | mkDbErr rStx s!"`{lbl}` target must be a table name or CTE subquery (e.g. `{lbl.replace "..." "authors"}`)"
     let rightTbl ← findDbTable rStx c.dbInfo rName; let aliasName := explicitAlias?.getD rightTbl.tableName
     let rightWheres := jm.rightPred?.elim #[] (#[·])
-    if rightTbl.hasCrossReadPolicy || rightWheres.any (stxAny (·.getKind == ``qedAnyIn)) then
+    if rightTbl.hasCrossReadPolicy || rightWheres.any (stxAny isAnyInNode) then
       mkDbErr jm.ref s!"cross-table `any ... in ...:` predicates/policies are not supported inside `{lbl}`; query the table directly with `any ... in ...:` in `.where(...)`"
     let (rPredT, rSqlW, _, _) ← c.parseWhere rightWheres false rightTbl (mkIdentFrom c.stx rightTbl.rowTypeConst)
     if let some onStx := jm.onArg? then
@@ -1564,11 +1568,11 @@ private def sameColSet (a b : Array String) : Bool := a.size == b.size && a.all 
       let parsed ← parseColNameList c.tbl oStx s!"`{c.opName}` conflict target `on`/`conflict`" true (forbidDup := true) (forbidEnc := true)
       let pNames := parsed.map (·.2.name)
       unless (!pkNames.isEmpty && sameColSet pNames pkNames) || c.tbl.uniqueKeySets.any (sameColSet pNames ·) || (parsed.size == 1 && parsed[0]!.2.isUnique) do
-        mkDbErr oStx s!"`{c.opName}` conflict target `({String.intercalate ", " pNames.toList})` on `{c.tbl.tableName}` must match `primary_key` or a `unique` constraint"
+        mkDbErr oStx s!"`{c.opName}` conflict target `({String.intercalate ", " pNames.toList})` on `{c.tbl.tableName}` must match `primaryKey` or a `unique` constraint"
       return parsed.map Prod.snd
   | none =>
       if !reqTarget then return #[]
-      if pkCols.isEmpty then mkDbErr c.stx s!"`{c.qualName}.upsert` requires a `primary_key` or explicit `on = \"<unique_col>\"` / `on = [...]`"
+      if pkCols.isEmpty then mkDbErr c.stx s!"`{c.qualName}.upsert` requires a `primaryKey` or explicit `on = \"<unique_col>\"` / `on = [...]`"
       for pkCol in pkCols do if pkCol.encKey?.isSome then mkDbErr c.stx s!"cannot `{c.opName}` on encrypted column `{c.tbl.tableName}.{pkCol.name}`"
       return pkCols
 
@@ -1677,7 +1681,7 @@ private def sameColSet (a b : Array String) : Bool := a.size == b.size && a.all 
         pure (some (p, w, ic))
       pure (cis, ig?, none)
     else
-      if c.tbl.hasCrossUpdatePolicy || c.tbl.hasTwoStateUpdatePolicy || c.mods.wheres.any (stxAny (·.getKind == ``qedAnyIn)) then
+      if c.tbl.hasCrossUpdatePolicy || c.tbl.hasTwoStateUpdatePolicy || c.mods.wheres.any (stxAny isAnyInNode) then
         mkDbErr c.stx "cross-table `any ... in ...:` or two-state `old(...)` in `policy update` is not supported in `.upsert(...)`; use `.where(r => ...).insertOrIgnore(...)` + `.updateOne(...)` inside `transaction`"
       let cis ← parseConflictCols c onArg? true; let (cp, cw, _, _) ← c.parseWhere c.mods.wheres
       pure (cis, none, some (cp, cw))
@@ -1721,9 +1725,8 @@ private structure UpdateFieldAcc where
   let setRaw := c.posArgs[0]!; let (predT, sqlW, whereInfos, isCross) ← c.parseWhere (needCross := c.tbl.hasCrossUpdatePolicy)
   let (setRowVar, recStx) ← match parseLam1? setRaw with
     | some (rv, _, body) => pure (rv, unwrapParens1 body)
-    | none => let uSet := unwrapParens1 setRaw; if uSet.getKind == ``qedRecLit then pure (mkIdent `_row, uSet) else mkDbErr setRaw s!"`{c.qualName}.{c.opName}(...)` expects `r => \{ col = expr, ... }` or `\{ col = expr, ... }`"
-  if recStx.getKind != ``qedRecLit then mkDbErr recStx s!"`{c.qualName}.{c.opName}(...)` body must be a record update `\{ col = expr, ... }`"
-  let setFields := (recStx.getArg 2).getSepArgs
+    | none => let uSet := unwrapParens1 setRaw; if (matchBraceRec? uSet).isSome then pure (mkIdent `_row, uSet) else mkDbErr setRaw s!"`{c.qualName}.{c.opName}(...)` expects `r => \{ col = expr, ... }` or `\{ col = expr, ... }`"
+  let some (_, setFields) := matchBraceRec? recStx | mkDbErr recStx s!"`{c.qualName}.{c.opName}(...)` body must be a record update `\{ col = expr, ... }`"
   if setFields.isEmpty then mkDbErr recStx s!"`{c.qualName}.{c.opName}(...)` must update at least one column"
   let parsedSet ← parseDbSetItems c.tbl setFields s!"`{c.fnName}`" true (forbidImmutable := true) (colQualPfx := s!"{c.qualName}.")
   let (setRowName, postRowVar) := (stxIdStr setRowVar, mkIdent `_postRow)

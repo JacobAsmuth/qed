@@ -80,11 +80,11 @@ server Hub:
     ensures event.roomId == id
     reconnect backoff(100ms, 2s)
 
-    on_join -> RoomSnapshot:
+    onJoin -> RoomSnapshot:
       online += 1
       return RoomSnapshot(roomId=id, online=online, history=recent)
 
-    on_send(body: String):
+    onSend(body: String):
       requires 1 <= body.length <= 280
       let who = ctx.userId.getD("anon")
       if 1 <= who.length <= 64:
@@ -93,7 +93,7 @@ server Hub:
         totalMsgs += 1
         room.emit(id, m)
 
-    on_leave:
+    onLeave:
       if online > 0: online -= 1
 
   rpc broadcastSecret(roomId: Nat, secretVal: String, hideFrom: String) -> Unit:
@@ -111,22 +111,24 @@ server Hub:
         blindTo raw.secret
       let hidden = ctx.userId.getD("") in raw.redactedFor
       return { roomId = id, secret = none if hidden else some(raw.secret) }
-    on_join:
+    onJoin:
       pass
 
-@[expose] public def statusLabel : Qed.SocketStatus → String
-  | .disconnected   => "disconnected"
-  | .connecting     => "connecting"
-  | .connected      => "connected"
-  | .reconnecting n => s!"reconnecting:{n}"
-  | .failed e       => s!"failed:{e}"
+fn statusLabel(s: Qed.SocketStatus) -> String:
+  match s:
+    case .disconnected: return "disconnected"
+    case .connecting: return "connecting"
+    case .connected: return "connected"
+    case .reconnecting(n): return f"reconnecting:{n}"
+    case .failed(e): return f"failed:{e}"
 
-@[expose] public def statusTone : Qed.SocketStatus → Ui.Tone
-  | .disconnected   => .neutral
-  | .connecting     => .warning
-  | .connected      => .success
-  | .reconnecting _ => .warning
-  | .failed _       => .danger
+fn statusTone(s: Qed.SocketStatus) -> Ui.Tone:
+  match s:
+    case .disconnected: return .neutral
+    case .connecting: return .warning
+    case .connected: return .success
+    case .reconnecting(_): return .warning
+    case .failed(_): return .danger
 
 style shell:
   max-width: 44rem
@@ -188,17 +190,17 @@ component LiveApp:
 
   subscribe chat = Hub.room(id) if let .room(id) = route, id <= 100, user.isSome:
     reconnect backoff(80ms, 1s)
-    on_join(snap):
+    onJoin(snap):
       onlineCount = snap.online
       messages = snap.history
-    on_message(msg):
+    onMessage(msg):
       messages.push(msg)
 
   subscribe ticker = TickerWs.ticks(symbol) if 1 <= symbol.length <= 16:
-    on_message(t): lastPrice = t.price
+    onMessage(t): lastPrice = t.price
 
   subscribe protoFeed = TickerWs.proto("btc"):
-    on_message(t): lastPrice = t.price
+    onMessage(t): lastPrice = t.price
 
   action sendChat:
     if 1 <= draft.length <= 280:
@@ -209,14 +211,14 @@ component LiveApp:
     ticker.send(PricePing(action="ping"))
 
   view:
-    <main {Ui.Theme} {shell} class="live-room">
-      <nav {topnav}>
-        <div {navGroup}>
+    <main style={[Ui.Theme, shell]} class="live-room">
+      <nav style={topnav}>
+        <div style={navGroup}>
           <Ui.LinkButton href={R.home} variant={.ghost} size={.sm}>Home</Ui.LinkButton>
           <Ui.LinkButton href={R.room(1)} variant={.secondary} size={.sm}>Room 1</Ui.LinkButton>
           <Ui.LinkButton href={R.room(2)} variant={.secondary} size={.sm}>Room 2</Ui.LinkButton>
         </div>
-        <div {navGroup}>
+        <div style={navGroup}>
           <Ui.Badge tone={statusTone(chat)}>{statusLabel(chat)}</Ui.Badge>
           <Ui.Badge tone={.neutral}>Online: {onlineCount}</Ui.Badge>
           <Ui.Badge tone={.info}>{symbol}: {lastPrice}</Ui.Badge>
@@ -226,14 +228,12 @@ component LiveApp:
         {if messages.isEmpty:
           <Ui.EmptyState title="No messages yet" description="Join a room and send a message below."/>
         else:
-          <ul {msgList} class="msg-list">
+          <ul style={msgList} class="msg-list">
             {for m in messages:
-              <li {msgItem} key={f"{m.roomId}:{m.author}:{m.body}"}>{f"[{m.roomId}] {m.author}: {m.body}"}</li>}
+              <li style={msgItem} key={f"{m.roomId}:{m.author}:{m.body}"}>{f"[{m.roomId}] {m.author}: {m.body}"}</li>}
           </ul>}
-        <div {composer}>
-          <div {composerInput}>
-            <Ui.Input ariaLabel="Chat message" placeholder="Send a message..." bind:value={draft}/>
-          </div>
+        <div style={composer}>
+          <Ui.Input ariaLabel="Chat message" placeholder="Send a message..." bind:value={draft} style={composerInput}/>
           <Ui.Button variant={.primary} disabled={draft.length == 0} onClick={.sendChat}>Send</Ui.Button>
           <Ui.Button variant={.secondary} onClick={.pingTicker}>Ping Ticker</Ui.Button>
         </div>

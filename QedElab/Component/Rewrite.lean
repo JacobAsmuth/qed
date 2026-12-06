@@ -14,6 +14,7 @@ open Lean Elab Command Qed.Lang
 /-! ## Component Spec Structures & Rewriting -/
 
 structure FieldDecl where mk :: (id : Ident) (ty? def? : Option Term := none) (ty : Term := ⟨.missing⟩) (rawTy? : Option Syntax := none)
+structure CompLetDecl where mk :: (binder : Syntax) (names : Array Name) (ty? : Option Term := none) (rawExpr : Syntax) (expr : Term := ⟨.missing⟩)
 structure EventDecl where mk :: (id : Ident) (params : Array (Ident × Term))
 structure SlotDecl  where mk :: (id : Ident) (def? : Option Term)
 structure RouteDecl where mk :: (field : Ident) (ty init : Term) (alts : Array Syntax)
@@ -34,7 +35,10 @@ structure HoistedSub where mk ::
 def HoistedSub.hasLifecycle (h : HoistedSub) : Bool := h.keyExpr?.isSome || !h.guards.isEmpty
 structure ResetFormSub where mk :: (ctorName : Name) (draftField : Ident) (schemaName : Name) (parseCall resetCond handler : Term)
 structure SiteAssign where mk :: (field : Name) (path : Array Name := #[]) (val? : Option Term := none) deriving Inhabited
-structure SetSite where mk :: (key : String) (ctor : Name) (params : Array (Ident × Term) := #[]) (assigns : Array SiteAssign := #[]) (send? : Option Term := none) (stmts? : Option (Array Syntax) := none)
+structure SetSite where mk ::
+  (key : String) (ctor : Name) (params : Array (Ident × Term) := #[]) (assigns : Array SiteAssign := #[])
+  (send? : Option Term := none) (stmts? : Option (Array Syntax) := none)
+  (isInline : Bool := false) (viewFrames : Array ViewBinderFrame := #[])
 structure PortOutDecl where mk :: (id : Ident) (ty : Term)
 structure PortInDecl  where mk :: (id argId : Ident) (argTy : Term) (body : Syntax)
 
@@ -76,6 +80,7 @@ structure SpecDispatchArm where mk :: (ctor : Name) (params : Array (Ident × Te
 structure ComponentSpec where mk ::
   (doc? : Option (TSyntax ``Lean.Parser.Command.docComment) := none) (t : Ident)
   (collections : Array (Ident × Ident) := #[]) (states props binds : Array FieldDecl := #[])
+  (lets : Array CompLetDecl := #[])
   (ephemeralFields : Array Ident := #[]) (slots : Array SlotDecl := #[]) (hasChildren : Bool := false)
   (events : Array EventDecl := #[]) (keyF? sessionField? : Option Ident := none) (outTy? : Option Term := none)
   (route? : Option RouteDecl := none) (starts actions invariants styles : Array Syntax := #[])
@@ -102,7 +107,9 @@ def ComponentSpec.pureMutFnNames      (s : ComponentSpec) : Array Name :=
 def ComponentSpec.fieldNames     (s : ComponentSpec) : Array Name := s.states.map (·.id.getId)
 def ComponentSpec.propNames      (s : ComponentSpec) : Array Name := s.props.map (·.id.getId)
 def ComponentSpec.bindNames      (s : ComponentSpec) : Array Name := s.binds.map (·.id.getId)
+def ComponentSpec.letNames       (s : ComponentSpec) : Array Name := s.lets.flatMap (·.names)
 def ComponentSpec.allNames       (s : ComponentSpec) : Array Name := (s.fieldNames ++ s.propNames ++ s.bindNames).toList.eraseDups.toArray
+def ComponentSpec.scopeNames     (s : ComponentSpec) : Array Name := (s.allNames ++ s.letNames).toList.eraseDups.toArray
 def ComponentSpec.mountable      (s : ComponentSpec) : Bool := s.states.all (·.def?.isSome)
 def ComponentSpec.hasSlotsOrKids (s : ComponentSpec) : Bool := !s.slots.isEmpty || s.hasChildren
 def ComponentSpec.id       (s : ComponentSpec) (sub : Name) : Ident := mkIdent (s.t.getId ++ sub)
@@ -116,10 +123,6 @@ def ComponentSpec.updateId (s : ComponentSpec) : Ident := s.id `update
 def ComponentSpec.viewId   (s : ComponentSpec) : Ident := s.id `view
 
 /-! ## Unified Control-Flow & Suite Walkers -/
-
-def mkPassSt (info : SourceInfo) : Syntax := Syntax.node info ``qedStmtPass #[Syntax.atom info "pass"]
-def packSuite (refStx : Syntax) (stmts : Array Syntax) : Syntax :=
-  let i := SourceInfo.fromRef refStx; Syntax.node i `Qed.Lang.suite #[Syntax.node i nullKind (if stmts.isEmpty then #[mkPassSt i] else stmts)]
 
 @[noinline] def mapControlSubSuites (st : Syntax) (synthEmptyElse : Bool := false)
     (f : Array Name → Array Syntax → CommandElabM (Array Syntax × Option (Array Syntax))) :
@@ -135,18 +138,15 @@ def packSuite (refStx : Syntax) (stmts : Array Syntax) : Syntax :=
     if eNode.getNumArgs == 3 then let (eL, eC?) ← f #[] (suiteStmts (eNode.getArg 2)); pure (setStxArg eNode 2 (packSuite st eL), eC?)
     else if synthEmptyElse then let (eL, eC?) ← f #[] #[]; pure (packOptElse (some eL), eC?)
     else pure (eNode, none)
-  let mapElif (node : Syntax) :=
-    if node.getKind == `Qed.Lang.elifLetClause then mapNode node 6 (collectQedPatIds (node.getArg 2)) else mapNode node 3
-  let finishIf (bodyIdx elifsIdx elseIdx : Nat) (extra : Array Name) := do
-    let (tL, tC?) ← f extra (suiteStmts (st.getArg bodyIdx))
-    let elRes ← Lang.mapCmd (st.getArg elifsIdx).getArgs mapElif
-    let (eOpt, eC?) ← mapOptElse (st.getArg elseIdx)
-    let mkIf (t els : Array Syntax) (e : Syntax) :=
-      setStxArg (setStxArg (setStxArg st bodyIdx (packSuite st t)) elifsIdx (Syntax.node info nullKind els)) elseIdx e
-    return some (mkIf tL (elRes.map (·.1)) eOpt, if tC?.isNone && !elRes.any (·.2.2) && eC?.isNone then none else some (mkIf (tC?.getD #[]) (elRes.map (·.2.1)) (packOptElse eC?)))
+  let mapElif (node : Syntax) := mapNode node 3 (ifCondIds (node.getArg 1))
   match st.getKind with
-  | ``qedStmtIf    => finishIf 3 4 5 #[]
-  | ``qedStmtIfLet => finishIf 6 7 8 (collectQedPatIds (st.getArg 2))
+  | ``qedStmtIf =>
+      let (tL, tC?) ← f (ifCondIds (st.getArg 1)) (suiteStmts (st.getArg 3))
+      let elRes ← Lang.mapCmd (st.getArg 4).getArgs mapElif
+      let (eOpt, eC?) ← mapOptElse (st.getArg 5)
+      let mkIf (t els : Array Syntax) (e : Syntax) :=
+        setStxArg (setStxArg (setStxArg st 3 (packSuite st t)) 4 (Syntax.node info nullKind els)) 5 e
+      return some (mkIf tL (elRes.map (·.1)) eOpt, if tC?.isNone && !elRes.any (·.2.2) && eC?.isNone then none else some (mkIf (tC?.getD #[]) (elRes.map (·.2.1)) (packOptElse eC?)))
   | ``qedStmtMatch =>
       let cRes ← Lang.mapCmd (st.getArg 3).getArgs fun c => mapNode c 3 (collectCasePatIds (extractCasePatAlts (c.getArg 1)))
       let mkM (cs : Array Syntax) := setStxArg st 3 (Syntax.node (st.getArg 3).getHeadInfo (st.getArg 3).getKind cs)
@@ -265,7 +265,7 @@ structure RewriteAccum where mk ::
 
 structure RewriteCtx where mk ::
   (spec : ComponentSpec) (isPureComp : Bool) (inPerform : Bool := false) (allowHoist : Bool := false)
-  (wrapMsg? : Option Ident := none) (guards : Array ViewGuard := #[]) (accum : IO.Ref RewriteAccum)
+  (wrapMsg? : Option Ident := none) (guards : Array ViewGuard := #[]) (viewFrames : Array ViewBinderFrame := #[]) (accum : IO.Ref RewriteAccum)
 
 def RewriteCtx.stateFields (c : RewriteCtx) : Array Name := if c.isPureComp then #[] else c.spec.fieldNames
 private def RewriteCtx.hasEv      (c : RewriteCtx) (n : Name) : Bool := !c.isPureComp && c.spec.events.any (·.id.getId == n)
@@ -275,7 +275,7 @@ private def RewriteCtx.hasPortOut (c : RewriteCtx) (n : Name) : Bool := !c.isPur
 private def RewriteCtx.hasAct     (c : RewriteCtx) (n : Name) : Bool := !c.isPureComp && (c.spec.actions.any (·[1].getId == n) || c.spec.portIns.any (·.id.getId == n))
 
 def mkRewriteCtx (spec : ComponentSpec) (isPureComp : Bool) (allowHoist : Bool := false) : CommandElabM RewriteCtx := do
-  return .mk spec isPureComp false allowHoist none #[] (← IO.mkRef {})
+  return .mk spec isPureComp false allowHoist none #[] #[] (← IO.mkRef {})
 
 private def registerKeyedSite (accum : IO.Ref RewriteAccum) (key base : String) (mkSite : Name → SetSite) : CommandElabM Name := do
   let cur := (← accum.get).sites
@@ -307,12 +307,13 @@ def lowerLetStmt (st : Syntax) (lowerVal : Syntax → CommandElabM Term) (cont :
     (lowerBranch : Array Name → Array Syntax → CommandElabM Term) : CommandElabM Term := do
   match st.getKind with
   | ``qedStmtIf =>
-      let (cond, tT, eT) := (← lowerCompExpr .propGuard (st.getArg 1), ← lowerBranch #[] (suiteStmts (st.getArg 3)), ← lowerBranch #[] ((desugarElifs (st.getArg 4).getArgs (st.getArg 5)).getD #[]))
-      Lang.runPQ `(if $(mkIdent `_qedIf):ident : $cond then $tT else $eT)
-  | ``qedStmtIfLet =>
-      let patStx := st.getArg 2
-      let (pat, scrut, tT, eT) := (← liftMacroM (lowerQedPat patStx), ← lowerVal (st.getArg 4), ← lowerBranch (collectQedPatIds patStx) (suiteStmts (st.getArg 6)), ← lowerBranch #[] ((desugarElifs (st.getArg 7).getArgs (st.getArg 8)).getD #[]))
-      Lang.runPQ `(match $(mkIdent `_qedIfLet):ident : $scrut:term with | $pat:term => $tT | _ => $eT)
+      match matchIfCondLet? (st.getArg 1) with
+      | some (patStx, scrStx) =>
+          let (pat, scrut, tT, eT) := (← liftMacroM (lowerQedPat patStx), ← lowerVal scrStx, ← lowerBranch (collectQedPatIds patStx) (suiteStmts (st.getArg 3)), ← lowerBranch #[] ((desugarElifs (st.getArg 4).getArgs (st.getArg 5)).getD #[]))
+          Lang.runPQ `(match $(mkIdent `_qedIfLet):ident : $scrut:term with | $pat:term => $tT | _ => $eT)
+      | none =>
+          let (cond, tT, eT) := (← lowerCompExpr .propGuard (st.getArg 1), ← lowerBranch #[] (suiteStmts (st.getArg 3)), ← lowerBranch #[] ((desugarElifs (st.getArg 4).getArgs (st.getArg 5)).getD #[]))
+          Lang.runPQ `(if $(mkIdent `_qedIf):ident : $cond then $tT else $eT)
   | _ =>
       let scruts ← Lang.mapCmd (st.getArg 1).getSepArgs lowerVal
       let altPairs ← Lang.mapCmd (st.getArg 3).getArgs fun alt =>
@@ -356,20 +357,21 @@ private def expandAttrValM (valNode : Syntax) (emptyBool := false) : CommandElab
   let ctor ← registerSite ctx.accum #[.mk fname path none] none
   Lang.runPQ (wrapMsgArityPure ctx.wrapMsg? 1 ⟨ctx.spec.msgCtor ctor⟩)
 
+private def wrapSiteValPure (a : SiteAssign) (v : Term) : PureQuotM Term :=
+  if a.path.isEmpty then pure v else buildRecordUpdateFromPure ⟨(mkIdent a.field).raw⟩ a.path (fun _ => pure v)
+
 @[noinline] def mkSiteExpr (ctx : RewriteCtx) (assigns : Array SiteAssign) (send? : Option Term) : CommandElabM Term := do
-  let wrapVal (a : SiteAssign) (v : Term) : PureQuotM Term :=
-    if a.path.isEmpty then pure v else buildRecordUpdateFromPure ⟨(mkIdent a.field).raw⟩ a.path (fun _ => pure v)
   if ctx.isPureComp then
     if let #[a] := assigns then
       if ctx.spec.bindNames.contains a.field && send?.isNone then
         return ← match a.val? with
           | none => mkSetterHandler ctx a.field a.path
-          | some v => Lang.runPQ do `(p.$(mkIdent (bindSetName a.field)):ident $(← wrapVal a v))
+          | some v => Lang.runPQ do `(p.$(mkIdent (bindSetName a.field)):ident $(← wrapSiteValPure a v))
   let (stAssigns, bindSend?, bindDot?) ← Lang.runPQ do
     Lang.foldlPQ assigns (#[], send?, none) fun (stA, bS, bD) a => do
       if ctx.spec.bindNames.contains a.field then
         match a.val? with
-        | some v => return (stA, some (← `($(ctx.spec.outCtor (bindSetName a.field)) $(← wrapVal a v))), bD)
+        | some v => return (stA, some (← `($(ctx.spec.outCtor (bindSetName a.field)) $(← wrapSiteValPure a v))), bD)
         | none   => return (stA, bS, some (a.field, a.path))
       else return (stA.push a, bS, bD)
   if let some (bfn, bpath) := bindDot? then if stAssigns.isEmpty && bindSend?.isNone then return ← mkSetterHandler ctx bfn bpath
@@ -380,14 +382,15 @@ def formatStateFieldList (fields : Array Name) : String :=
   if fields.isEmpty then "this component has no `state` fields"
   else s!"`state` fields: {String.intercalate ", " (fields.toList.map fun n => s!"`{n}`")}"
 
-def throwNotMutableStateField (ref : Syntax) (prefixMsg : String) (fname : Name) (stateFields propNames : Array Name) : CommandElabM Unit := do
+def throwNotMutableStateField (ref : Syntax) (prefixMsg : String) (fname : Name) (stateFields propNames : Array Name) (letNames : Array Name := #[]) : CommandElabM Unit := do
   let lead := if prefixMsg == s!"`{fname}`" then s!"`{fname}`" else s!"{prefixMsg}: `{fname}`"
   if propNames.contains fname then throwErrorAt ref s!"{lead} is a read-only `prop` and cannot be assigned ({formatStateFieldList stateFields})"
+  else if letNames.contains fname then throwErrorAt ref s!"{lead} is a derived `let` binding and cannot be assigned ({formatStateFieldList stateFields})"
   else throwErrorAt ref s!"{lead} is not a `state` field of this component{Qed.Diag.didYouMean fname.toString (stateFields.toList.map toString)} ({formatStateFieldList stateFields})"
 
 def checkMutableField (ctx : RewriteCtx) (ref : Syntax) (prefixMsg : String) (fname : Name) : CommandElabM Unit := do
   unless ctx.stateFields.contains fname || ctx.spec.bindNames.contains fname do
-    throwNotMutableStateField ref prefixMsg fname ctx.stateFields ctx.spec.propNames
+    throwNotMutableStateField ref prefixMsg fname ctx.stateFields ctx.spec.propNames ctx.spec.letNames
 
 def pushHandlerAssign (ctx : RewriteCtx) (assigns : Array SiteAssign) (fId : Syntax) (expr? : Option Term) : CommandElabM (Array SiteAssign) := do
   let (fname, path) := splitDottedFieldName fId; checkMutableField ctx fId s!"`{fname}`" fname
@@ -417,12 +420,11 @@ private def strEvents  : List String := ["onInput", "onChange", "onKeyDown", "on
 
 private def injectAutoKey (bodyStx : Syntax) (compFullName : Name) (bindId : Ident) : CommandElabM Syntax := do
   if bodyStx.getKind == ``Qed.Jsx.qedExprJsx then
-    let el := bodyStx.getArg 0; let ek := el.getKind
-    if ek == ``Qed.Jsx.selfClosing || ek == ``Qed.Jsx.withChildren then
+    let el := bodyStx.getArg 0
+    if el.getKind == ``Qed.Jsx.jsxTag then
       let attrs := (el.getArg 2).getArgs
       if !attrs.any (attrNamed "key") then
-        let kids? := if ek == ``Qed.Jsx.withChildren then some (el.getArg 4) else none
-        return Syntax.node .none ``Qed.Jsx.qedExprJsx #[rebuildJsxEl el (attrs.push (mkJsxAttrExpr "key" (← Lang.runPQ `($(mkIdent (compFullName ++ `keyOf)) $bindId)))) kids?]
+        return Syntax.node .none ``Qed.Jsx.qedExprJsx #[rebuildJsxEl el (attrs.push (mkJsxAttrExpr "key" (← Lang.runPQ `($(mkIdent (compFullName ++ `keyOf)) $bindId)))) none]
   return bodyStx
 
 private def isSomePlaceholder (stx : Syntax) : Bool :=
@@ -449,7 +451,7 @@ private def isSomePlaceholder (stx : Syntax) : Bool :=
   let subName := Name.mkSimple s!"_sub_{(← ctx.accum.get).hoisted.size}"; let subFieldId := mkIdentFrom stx subName
   let (namedProps, keptAttrs, keyExpr?) ← Lang.foldlCmd rewrittenAttrs (#[], #[], none) fun (nps, kept, key?) a => do
     let some (nameRef, aname, valNode) := matchNamedAttr? a | return (nps, kept.push a, key?)
-    let vT ← expandAttrValM valNode
+    let vT ← if aname == "style" && valNode.getNumArgs == 2 then liftMacroM (Qed.Jsx.expandStylePropVal valNode) else expandAttrValM valNode
     if aname == "key" then return (nps, kept.push a, some vT)
     let kept' ←
       if aname == "bind" || aname.startsWith "bind:" then
@@ -486,7 +488,7 @@ private def isSomePlaceholder (stx : Syntax) : Bool :=
   let expandedSub ← expandAttrValM (subAttr.getArg 1)
   let ctxProps ← Lang.foldlCmd pairs #[] fun acc (_, a) => do
     let some (ref, nm, vn) := matchNamedAttr? a | return acc
-    if vn.getNumArgs == 2 && !["key", "bind", "reset", "onSubmit"].contains nm then return acc.push (ref, nm, ← expandAttrValM vn) else return acc
+    if vn.getNumArgs == 2 && !["key", "bind", "reset", "onSubmit", "style"].contains nm then return acc.push (ref, nm, ← expandAttrValM vn) else return acc
   let ctxArgs ← liftMacroM <| resolveSchemaCtxArgs stx tag sInfo.ctxBinders ctxProps (checkUnknown := false)
   let ctorName := Name.mkSimple s!"_form_reset_{(← ctx.accum.get).resetForms.size}"
   let (handler, parseCall, resetSub) ← Lang.runPQ do
@@ -498,6 +500,7 @@ private def isSomePlaceholder (stx : Syntax) : Bool :=
   return .inl (rebuildJsxEl stx finalAttrs kids?)
 
 @[noinline] private def rewriteUpperElement (ctx : RewriteCtx) (inLambda : Bool) (stx : Syntax) (tag : String)
+    (cInfo? : Option ComponentInfo) (sInfo? : Option SchemaFormInfo)
     (rewrittenPairs : Array (Bool × Syntax)) (kids? : Option Syntax) (origBindField? : Option Ident := none) : CommandElabM Syntax := do
   let rewrittenAttrs := rewrittenPairs.map (·.2)
   if tag == "Await" then return rebuildJsxEl stx rewrittenAttrs kids?
@@ -507,11 +510,9 @@ private def isSomePlaceholder (stx : Syntax) : Bool :=
     let matching := ctx.spec.collections.filter fun (_, colChild) => colChild.getId == cName || colChild.getId.getString! == cName.getString!
     if matching.size == 1 then
       return rebuildJsxEl stx (rewrittenAttrs.push (mkJsxAttrExpr "onMsg" (← Lang.runPQ (wrapMsgArityPure ctx.wrapMsg? 2 ⟨ctx.spec.msgCtor matching[0]!.1.getId⟩)))) kids?
-  let cInfo? ← liftCoreM (lookupComponent? cName)
   if ctx.allowHoist && !hasState then
     if let some cInfo := cInfo? then
       if let some hoistedStx ← rewriteHoistedChild ctx inLambda stx tag cInfo attrNames rewrittenAttrs kids? then return hoistedStx
-  let sInfo? ← if tag.endsWith ".Form" then liftCoreM (lookupSchemaForm? cName) else pure none
   let pairs ← match sInfo? with
     | none => pure rewrittenPairs
     | some sInfo => match ← rewriteSchemaFormElement ctx inLambda stx tag sInfo attrNames rewrittenPairs kids? origBindField? with
@@ -534,7 +535,9 @@ private def lowerEmitCallWith (ctx : RewriteCtx) (lowerE : Syntax → CommandEla
   let argTerms ← lowerPosCallArgs ref s!"{evName}.emit(...)" none rawArgs lowerE
   Lang.runPQ (mkAppTermsPure (mkIdentFrom evId (ctx.spec.t.getId ++ `Out ++ evName)) argTerms)
 
-@[noinline] private def rewriteCallNode (ctx : RewriteCtx) (rw : Syntax → CommandElabM Syntax) (stx : Syntax) : CommandElabM Syntax := do
+@[noinline] private def rewriteCallNode (ctx : RewriteCtx) (inLambda : Bool)
+    (rwWith : RewriteCtx → Bool → Syntax → CommandElabM Syntax) (stx : Syntax) : CommandElabM Syntax := do
+  let rw := rwWith ctx inLambda
   let lowerE (e : Syntax) : CommandElabM Term := do lowerCompExpr .val (← rw e)
   let regQueryCtrl (key base : String) : CommandElabM Syntax := do
     let ctor ← registerKeyedSite ctx.accum key base fun ctor => { key, ctor, stmts? := some #[Syntax.node stx.getHeadInfo ``qedStmtExpr #[stx]] }
@@ -544,8 +547,14 @@ private def lowerEmitCallWith (ctx : RewriteCtx) (lowerE : Syntax → CommandEla
       if ctx.inPerform && ctx.hasPortOut poId.getId.eraseMacroScopes then
         return mkRawExpr (← mkPortSendTerm ctx.spec.t.getId stx poId poId.getId.eraseMacroScopes rawArgs lowerE)
   | some (evId, "emit", rawArgs) =>
-      if ctx.allowHoist && ctx.hasEv evId.getId.eraseMacroScopes then
-        return mkRawExpr (← mkSiteExpr ctx #[] (some (← lowerEmitCallWith ctx lowerE stx evId rawArgs)))
+      let evName := evId.getId.eraseMacroScopes
+      if ctx.allowHoist && ctx.spec.events.any (·.id.getId == evName) then
+        if ctx.isPureComp then
+          let some ev := ctx.spec.events.find? (·.id.getId == evName) | unreachable!
+          let argTerms ← lowerPosCallArgs stx s!"{evName}.emit(...)" (some ev.params.size) rawArgs lowerE
+          return mkRawExpr (← Lang.runPQ (mkAppTermsPure (mkIdentFrom evId evName) argTerms))
+        else
+          return mkRawExpr (← mkSiteExpr ctx #[] (some (← lowerEmitCallWith ctx lowerE stx evId rawArgs)))
   | some (qId, qMeth, rawArgs) =>
       if ctx.allowHoist && (qMeth == "refetch" || qMeth == "invalidate") && rawArgs.isEmpty && ctx.hasQuery qId.getId.eraseMacroScopes then
         let qNm := qId.getId.eraseMacroScopes; return ← regQueryCtrl s!"qctrl:{qNm}.{qMeth}" s!"q_{qNm}_{qMeth}"
@@ -565,67 +574,250 @@ private def lowerEmitCallWith (ctx : RewriteCtx) (lowerE : Syntax → CommandEla
       let argTs ← lowerPosCallArgs stx s!"{cn}(...)" (some pfn.params.size) (stx.getArg 2).getSepArgs lowerE
       let capTs : Array Term := pfn.capturedFields.map fun fn => ⟨(mkIdentFrom calleeId fn).raw⟩
       return mkRawExpr (← Lang.runPQ (mkAppTermsPure (mkIdentFrom calleeId (ctx.spec.t.getId ++ pfn.id.getId)) (capTs ++ argTs)))
-  return Syntax.node stx.getHeadInfo stx.getKind (← Lang.mapCmd stx.getArgs rw)
+  let callee' ← rw (stx.getArg 0)
+  let argsNode := stx.getArg 2; let rawSep := argsNode.getArgs
+  let isPosLam (a : Syntax) : Bool :=
+    a.getKind == ``qedCallArgPos && let u := a.getArg 0; u.getKind == ``qedLam1 || u.getKind == ``qedLamN
+  let hasLamArg := ctx.allowHoist && rawSep.any isPosLam
+  if !hasLamArg then
+    let args' ← Lang.mapCmd rawSep fun ch => if ch.isAtom then pure ch else rw ch
+    return setStxArg (setStxArg stx 0 callee') 2 (Syntax.node argsNode.getHeadInfo argsNode.getKind args')
+  let preArgs ← Lang.mapCmd rawSep fun ch => if ch.isAtom || isPosLam ch then pure ch else rw ch
+  let baseCall := setStxArg (setStxArg stx 0 callee') 2 (Syntax.node argsNode.getHeadInfo argsNode.getKind preArgs)
+  let finalArgs ← Lang.mapCmd preArgs.zipIdx fun (ch, rawIdx) => do
+    if !isPosLam ch then return ch
+    let lam := ch.getArg 0; let ps := extractLamParamList lam
+    let bodyIdx := if lam.getKind == ``qedLam1 then 2 else 4
+    let bNames := ps.flatMap fun (b, _) => collectLetBinderIds b
+    let fr := ViewBinderFrame.lamInCall baseCall (rawIdx / 2) ps bNames
+    let body' ← rwWith { ctx with viewFrames := ctx.viewFrames.push fr } true (lam.getArg bodyIdx)
+    return setStxArg ch 0 (setStxArg lam bodyIdx body')
+  return setStxArg (setStxArg stx 0 callee') 2 (Syntax.node argsNode.getHeadInfo argsNode.getKind finalArgs)
 
-@[noinline] private def rewriteAttrValAssign (ctx : RewriteCtx) (rw : Syntax → CommandElabM Syntax) (stx : Syntax) : CommandElabM Syntax := do
+private partial def isStatefulHandlerExpr (ctx : RewriteCtx) (inCtrl : Bool) (e : Syntax) : Bool :=
+  if ctx.isPureComp then false else
+  let u := unwrapParens1 e
+  let isCmdChain (s : Syntax) : Bool := match extractDottedChain? s with
+    | some ("Cmd" :: _) | some ("Qed" :: "Cmd" :: _) => true | _ => false
+  let isBase : Bool :=
+    isCollMutExpr u || isPlainCallTo (ctx.spec.mutFns.map (·.id.getId.eraseMacroScopes)) u ||
+    (!ctx.spec.queries.isEmpty && (matchInvalidateCall? u).isSome) ||
+    isCmdChain u || (u.getKind == ``qedCall && isCmdChain (u.getArg 0)) ||
+    match matchIdentMethodCall? u with
+    | some (id, "send", _) => let nm := id.getId.eraseMacroScopes; ctx.hasSub nm || ctx.hasPortOut nm
+    | some (id, m, _) => ["refetch", "invalidate", "update", "set"].contains m && ctx.hasQuery id.getId.eraseMacroScopes
+    | _ => false
+  if isBase then true
+  else if inCtrl && (match matchIdentMethodCall? u with | some (id, "emit", _) => ctx.hasEv id.getId.eraseMacroScopes | _ => false) then true
+  else match u.getKind with
+  | ``qedExprIf =>
+      let hasElse := (u.getArg 5).getNumArgs == 3; let ce := !hasElse
+      isStatefulHandlerExpr ctx ce (u.getArg 3) ||
+      (u.getArg 4).getArgs.any (fun el => isStatefulHandlerExpr ctx ce (el.getArg 3)) ||
+      (hasElse && isStatefulHandlerExpr ctx false ((u.getArg 5).getArg 2))
+  | ``qedExprMatch => (u.getArg 3).getArgs.any fun c => isStatefulHandlerExpr ctx false (c.getArg 3)
+  | ``qedExprLet   => isStatefulHandlerExpr ctx inCtrl (u.getArg 6)
+  | ``qedExprFor   => (patToLetBinder? true (u.getArg 1)).isSome && isStatefulHandlerExpr ctx false (u.getArg 5)
+  | _ => false
+
+@[noinline] private def eventParamTysForAttr (tag aname : String) (cInfo? : Option ComponentInfo) (sInfo? : Option SchemaFormInfo) : CommandElabM (Option (Array Term)) := do
+  if tag.isEmpty || !tag.front.isUpper then
+    if unitEvents.contains aname then return some #[]
+    if strEvents.contains aname then return some #[← Lang.runPQ `(String)]
+    if aname == "onCheck" then return some #[← Lang.runPQ `(Bool)]
+    return none
+  if let some sInfo := sInfo? then
+    if aname == "onSubmit" && sInfo.ctxBinders.isEmpty then
+      return some #[mkIdent (`_root_ ++ sInfo.fullName.getPrefix)]
+  if let some cInfo := cInfo? then
+    if let some sig := cInfo.events.find? (·.name.toString == aname) then
+      if sig.arity == 0 then return some #[]
+      let ctorNm := cInfo.fullName ++ (if cInfo.kind == .pureView then `Props else `Out) ++ sig.name
+      if let some ci := (← getEnv).find? ctorNm then
+        let skip := if cInfo.kind == .pureView then 2 else 0
+        return some (← liftTermElabM <| Meta.forallTelescope ci.type fun fvars _ =>
+          (fvars.extract skip (skip + sig.arity)).mapM fun fv => do PrettyPrinter.delab (← Meta.inferType fv))
+  return none
+
+@[noinline] private partial def lowerPureHandlerStmts (ctx : RewriteCtx) (rw : Syntax → CommandElabM Syntax)
+    (lamParams : Array (Syntax × Option Syntax)) (stmts : List Syntax) : CommandElabM Term := do
   let lowerE (e : Syntax) : CommandElabM Term := do lowerCompExpr .val (← rw e)
-  let more := (stx.getArg 4).getArgs.map fun m =>
-    let it := if m.getKind == `Qed.Jsx.jsxAssignItem then m else m[m.getNumArgs - 1]!; (it.getArg 0, atomStr (it.getArg 1), it.getArg 2)
-  let op0 := atomStr (stx.getArg 2)
-  if more.isEmpty && (stx.getArg 5).getNumArgs == 0 && op0 == "=" && isSomePlaceholder (stx.getArg 3) then
-    let fId := stx.getArg 1; let (fname, path) := splitDottedFieldName fId; checkMutableField ctx fId s!"`{fname}`" fname
-    let siteE ← mkSiteExpr ctx #[.mk fname path none] none
-    return mkJsxAttrValNode (← Lang.runPQ `(fun _v => $siteE (some _v)))
-  let assigns ← Lang.foldlCmd (#[(stx.getArg 1, op0, stx.getArg 3)] ++ more) #[] fun assigns (fId, op, rhsRaw) => do
-    let (fname, path) := splitDottedFieldName fId
-    let expr? ← if op == "=" && isPlaceholder rhsRaw then pure none else do some <$> desugarAssignPath fname path op (← lowerE rhsRaw)
-    pushHandlerAssign ctx assigns fId expr?
-  let emit? ← if (stx.getArg 5).getNumArgs != 2 then pure none else do
-    let emStx := (stx.getArg 5).getArg 1
-    let some (evId, "emit", rawArgs) := matchIdentMethodCall? emStx | throwErrorAt emStx "expected `<event>.emit(...)` after `;` in inline JSX handler"
-    some <$> lowerEmitCallWith ctx lowerE emStx evId rawArgs
-  return mkJsxAttrValNode (← mkSiteExpr ctx assigns emit?)
+  let isEvEmit (s : Syntax) : Bool :=
+    s.getKind == ``qedStmtExpr && (match matchIdentMethodCall? (s.getArg 0) with | some (id, "emit", _) => ctx.spec.events.any (·.id.getId == id.getId.eraseMacroScopes) | _ => false)
+  let isBindAsgn (s : Syntax) : Bool :=
+    s.getKind == ``qedStmtAssign && (parseCompLVal? (s.getArg 0)).any fun (_, fn, _) => ctx.spec.bindNames.contains fn
+  match stmts with
+  | [] => throwError "empty inline handler in pure component"
+  | s :: rest => withRef s do
+      match s.getKind with
+      | ``qedStmtLet =>
+          if !rest.isEmpty then lowerLetStmt s lowerE (← lowerPureHandlerStmts ctx rw lamParams rest)
+          else throwErrorAt s "pure component handler must produce a `bind` update or `.emit(...)` after `let`"
+      | ``qedStmtIf =>
+          if !rest.isEmpty then throwErrorAt rest.head! "statements after `if` are not supported in pure component handlers (declare `state` for multi-statement handlers)"
+          if (s.getArg 5).getNumArgs != 3 then throwErrorAt s "inline `if` handler in a pure component requires an `else:` branch (each DOM event must produce one message)"
+          lowerControlFlowStmt s lowerE fun _ seq => lowerPureHandlerStmts ctx rw lamParams seq.toList
+      | ``qedStmtMatch =>
+          if !rest.isEmpty then throwErrorAt rest.head! "statements after `match` are not supported in pure component handlers (declare `state` for multi-statement handlers)"
+          lowerControlFlowStmt s lowerE fun _ seq => lowerPureHandlerStmts ctx rw lamParams seq.toList
+      | ``qedStmtAssign =>
+          let (lhs, op, rhsRaw) := (s.getArg 0, atomStr (s.getArg 1), s.getArg 2)
+          let some (fRef, fname, path) := parseCompLVal? lhs | throwErrorAt s "unsupported assignment target in pure component handler"
+          checkMutableField ctx fRef s!"`{fname}`" fname
+          if rest.any isEvEmit then
+            throwErrorAt rest.head! "pure components cannot combine a `bind` assignment and `.emit(...)` in one handler (each DOM event produces one message)"
+          if !rest.isEmpty then
+            throwErrorAt rest.head! "inline handler in a pure component can update a single `bind` field (or call an `event` directly)"
+          if lamParams.isEmpty && op == "=" && isSomePlaceholder rhsRaw then
+            let siteE ← mkSetterHandler ctx fname path
+            return ← Lang.runPQ `(fun _v => $siteE (some _v))
+          if lamParams.isEmpty && op == "=" && isPlaceholder rhsRaw then
+            return ← mkSetterHandler ctx fname path
+          let v ← desugarAssignPath fname path op (← lowerE rhsRaw)
+          Lang.runPQ do `(p.$(mkIdent (bindSetName fname)):ident $(← wrapSiteValPure (.mk fname path (some v)) v))
+      | ``qedStmtExpr =>
+          if rest.any isBindAsgn then
+            throwErrorAt rest.head! "pure components cannot combine a `bind` assignment and `.emit(...)` in one handler (each DOM event produces one message)"
+          if !rest.isEmpty then
+            throwErrorAt rest.head! "inline handler in a pure component can produce only one message per DOM event"
+          lowerE (s.getArg 0)
+      | _ => throwErrorAt s "this statement requires mutable component state; declare `state` on this component"
+
+@[noinline] private def rewriteStmtHandler (ctx : RewriteCtx) (inLambda : Bool)
+    (rwWith : RewriteCtx → Bool → Syntax → CommandElabM Syntax)
+    (attrRef : Syntax) (attrName : String) (evParamTys? : Option (Array Term))
+    (lamParams : Array (Syntax × Option Syntax)) (stmts : Array Syntax) : CommandElabM Syntax := do
+  if ctx.isPureComp then
+    let body ← lowerPureHandlerStmts ctx (rwWith ctx inLambda) lamParams stmts.toList
+    if lamParams.isEmpty then return mkJsxAttrValNode body
+    let entries ← Lang.mapCmd lamParams fun (b, ty?) => return (b, ← ty?.mapM lowerTypeStx)
+    return mkJsxAttrValNode (← Lang.runPQ (Qed.Lang.mkLamPure entries body))
+  if lamParams.isEmpty && stmts.size == 1 && stmts[0]!.getKind == ``qedStmtAssign then
+    let (lhs, op, rhs) := (stmts[0]!.getArg 0, atomStr (stmts[0]!.getArg 1), stmts[0]!.getArg 2)
+    if op == "=" then
+      if let some (fRef, fname, path) := parseCompLVal? lhs then
+        if isSomePlaceholder rhs then
+          checkMutableField ctx fRef s!"`{fname}`" fname
+          let siteE ← mkSiteExpr ctx #[.mk fname path none] none
+          return mkJsxAttrValNode (← Lang.runPQ `(fun _v => $siteE (some _v)))
+        if isPlaceholder rhs then
+          checkMutableField ctx fRef s!"`{fname}`" fname
+          return mkJsxAttrValNode (← mkSiteExpr ctx #[.mk fname path none] none)
+  let evTys := evParamTys?.getD #[]
+  if evParamTys?.isSome && lamParams.size > evTys.size then
+    throwErrorAt attrRef s!"`{attrName}` provides {if evTys.isEmpty then "no event arguments" else s!"at most {evTys.size} event argument(s)"}, but this handler declares {lamParams.size}"
+  let mut evSiteParams : Array (Ident × Term) := #[]
+  let mut evCallArgs : Array Term := #[]
+  let mut outerBinders : Array (Syntax × Option Term) := #[]
+  let mut preludeStmts : Array Syntax := #[]
+  let mut evParamNames : Array Name := #[]
+  for ((bStx, optTyStx), i) in lamParams.zipIdx do
+    let pTy? ← match optTyStx with | some ts => some <$> lowerTypeStx ts | none => pure evTys[i]?
+    let bNames := collectLetBinderIds bStx
+    evParamNames := evParamNames ++ bNames
+    if bStx.isIdent then
+      let nm := bStx.getId.eraseMacroScopes
+      outerBinders := outerBinders.push (bStx, none)
+      if nm != `_ && stmts.any (mentionsIdent · nm) then
+        if ctx.spec.scopeNames.contains nm then
+          throwErrorAt bStx s!"handler parameter `{nm}` shadows a component field; rename the parameter"
+        let some pTy := pTy? | throwErrorAt bStx s!"cannot infer type of handler parameter `{nm}` on `{attrName}`; annotate it as `({nm} : Type) => ...`"
+        evSiteParams := evSiteParams.push (⟨bStx⟩, pTy)
+        evCallArgs := evCallArgs.push ⟨bStx⟩
+    else if bStx.getKind == ``qedLetPatTuple then
+      let tmpId := mkIdentFrom bStx (Name.mkSimple s!"_ev{i}")
+      outerBinders := outerBinders.push (tmpId.raw, none)
+      if bNames.any fun nm => stmts.any (mentionsIdent · nm) then
+        let some pTy := pTy? | throwErrorAt bStx s!"cannot infer type of tuple handler parameter on `{attrName}`; add a type annotation"
+        evSiteParams := evSiteParams.push (tmpId, pTy)
+        evCallArgs := evCallArgs.push ⟨tmpId.raw⟩
+        let info := SourceInfo.fromRef bStx
+        preludeStmts := preludeStmts.push (Syntax.node info ``qedStmtLet #[Syntax.atom info "let", bStx, Syntax.node info nullKind #[], Syntax.atom info "=", Syntax.node info ``qedIdent #[tmpId.raw], Syntax.node info nullKind #[]])
+    else
+      outerBinders := outerBinders.push (bStx, none)
+  if lamParams.isEmpty && evTys.size > 0 then
+    let info := SourceInfo.fromRef attrRef
+    for _ in Array.range evTys.size do
+      outerBinders := outerBinders.push (Syntax.atom info "_", none)
+  let allStmts := preludeStmts ++ stmts
+  let viewBoundNames : Array Name := ctx.viewFrames.foldl (init := #[]) fun acc fr =>
+    fr.boundNames.foldl (init := acc) fun a nm => if nm == `_ || evParamNames.contains nm then a else pushUnique a nm
+  let capturedNames := viewBoundNames.filter fun nm => allStmts.any (mentionsIdent · nm)
+  let findOrigId (nm : Name) : Syntax :=
+    match allStmts.findSome? fun s => s.find? (fun | .ident _ _ n _ => nm.isPrefixOf n.eraseMacroScopes | _ => false) with
+    | some (Syntax.ident info rv _ _) => .ident info rv nm []
+    | _ => (mkIdentFrom attrRef nm (canonical := true)).raw
+  let capSiteParams : Array (Ident × Term) := capturedNames.map fun nm => (mkIdentFrom attrRef nm, mkIdent pendingCapTyName)
+  let capCallArgs : Array Term := capturedNames.map fun nm => ⟨findOrigId nm⟩
+  let stmtCtx : RewriteCtx := { ctx with allowHoist := false, wrapMsg? := none, inPerform := false, guards := #[], viewFrames := #[] }
+  let rwStmts ← Lang.mapCmd allStmts (rwWith stmtCtx false)
+  let siteParams := capSiteParams ++ evSiteParams
+  let callArgs := capCallArgs ++ evCallArgs
+  let key := s!"inline:{(← ctx.accum.get).sites.size}"
+  let ctor ← registerKeyedSite ctx.accum key "_inline" fun ctor =>
+    { key, ctor, params := siteParams, stmts? := some rwStmts, isInline := true, viewFrames := if capturedNames.isEmpty then #[] else ctx.viewFrames }
+  let body ← Lang.runPQ do
+    let appT ← mkAppTermsPure ⟨ctx.spec.msgCtor ctor⟩ callArgs
+    let wrapped ← wrapMsgArityPure ctx.wrapMsg? 0 appT
+    Qed.Lang.mkLamPure outerBinders wrapped
+  return mkJsxAttrValNode body
 
 @[noinline] partial def rewriteIn (ctx : RewriteCtx) (inLambda : Bool) (stx : Syntax) : CommandElabM Syntax := do
-  let rwIfChain (thenIdx elifsIdx optEIdx : Nat) (mkGuard : Bool → ViewGuard) (baseStx : Syntax) : CommandElabM Syntax := do
-    let then' ← rewriteIn { ctx with guards := ctx.guards.push (mkGuard true) } inLambda (baseStx.getArg thenIdx)
-    let elifsNode := baseStx.getArg elifsIdx
-    let (elifs', negCtx) ← Lang.foldlCmd elifsNode.getArgs (#[], { ctx with guards := ctx.guards.push (mkGuard false) }) fun (acc, curCtx) el => do
-      if el.getKind == `Qed.Lang.exprElifLet then
-        let s' ← rewriteIn curCtx inLambda (el.getArg 4); let g := ViewGuard.ifLet (el.getArg 2) s'
-        let b' ← rewriteIn { curCtx with guards := curCtx.guards.push (g true) } inLambda (el.getArg 6)
-        return (acc.push (setStxArg (setStxArg el 4 s') 6 b'), { curCtx with guards := curCtx.guards.push (g false) })
-      else
-        let c' ← rewriteIn curCtx inLambda (el.getArg 1); let g := ViewGuard.ifCond c'
-        let b' ← rewriteIn { curCtx with guards := curCtx.guards.push (g true) } inLambda (el.getArg 3)
-        return (acc.push (setStxArg (setStxArg el 1 c') 3 b'), { curCtx with guards := curCtx.guards.push (g false) })
-    let optE := baseStx.getArg optEIdx
-    let optE' ← if optE.getNumArgs == 3 then setStxArg optE 2 <$> rewriteIn negCtx inLambda (optE.getArg 2) else pure optE
-    return setStxArg (setStxArg (setStxArg baseStx thenIdx then') elifsIdx (Syntax.node elifsNode.getHeadInfo elifsNode.getKind elifs')) optEIdx optE'
+  let rwIfCond (curCtx : RewriteCtx) (condNode : Syntax) : CommandElabM (Syntax × (Bool → ViewGuard) × Option ViewBinderFrame) := do
+    match matchIfCondLet? condNode with
+    | some (patStx, scrutStx) =>
+        let s' ← rewriteIn curCtx inLambda scrutStx
+        return (setStxArg condNode 3 s', .ifLet patStx s', some (.ifLet patStx s' (collectQedPatIds patStx)))
+    | none =>
+        let c' ← rewriteIn curCtx inLambda condNode
+        return (c', .ifCond c', none)
+  let addOptFrame (c : RewriteCtx) : Option ViewBinderFrame → RewriteCtx | some fr => { c with viewFrames := c.viewFrames.push fr } | none => c
   match stx.getKind with
   | ``qedRawTerm => return stx
-  | ``qedLam1 | ``qedLamN => return Syntax.node stx.getHeadInfo stx.getKind (← Lang.mapCmd stx.getArgs (rewriteIn ctx true))
+  | ``qedLam1 | ``qedLamN =>
+      let ps := extractLamParamList stx; let bodyIdx := if stx.getKind == ``qedLam1 then 2 else 4
+      let fr := ViewBinderFrame.lamBind ps (ps.flatMap fun (b, _) => collectLetBinderIds b)
+      return setStxArg stx bodyIdx (← rewriteIn { ctx with viewFrames := ctx.viewFrames.push fr } true (stx.getArg bodyIdx))
+  | ``qedExprLet =>
+      let bStx := stx.getArg 1; let optTy := stx.getArg 2
+      let ty? := if optTy.getNumArgs == 2 then some (optTy.getArg 1) else none
+      let val' ← rewriteIn ctx inLambda (stx.getArg 4)
+      let fr := ViewBinderFrame.letBind bStx ty? val' (collectLetBinderIds bStx)
+      return setStxArg (setStxArg stx 4 val') 6 (← rewriteIn { ctx with viewFrames := ctx.viewFrames.push fr } inLambda (stx.getArg 6))
   | ``qedExprFor =>
       let (patStx, collRaw) := (stx.getArg 1, stx.getArg 3)
-      let collRewritten ← rewriteIn ctx inLambda collRaw; let mut bodyRewritten ← rewriteIn ctx true (stx.getArg 5)
+      let collRewritten ← rewriteIn ctx inLambda collRaw
+      let fr := ViewBinderFrame.forIter patStx collRewritten (collectQedPatIds patStx)
+      let mut bodyRewritten ← rewriteIn { ctx with viewFrames := ctx.viewFrames.push fr } true (stx.getArg 5)
       if !ctx.isPureComp && collRaw.getKind == ``qedIdent && patStx.getKind == ``qedPatIdent && (patStx.getArg 1).getNumArgs == 0 then
         if let some (_, childCompId) := ctx.spec.collections.find? (·.1.getId == (collRaw.getArg 0).getId.eraseMacroScopes) then
           if let some cInfo ← liftCoreM (lookupComponent? childCompId.getId) then
             if (← liftCoreM getEnv).contains (cInfo.fullName ++ `keyOf) then bodyRewritten ← injectAutoKey bodyRewritten cInfo.fullName ⟨patStx.getArg 0⟩
       return Syntax.node stx.getHeadInfo ``qedExprFor #[stx.getArg 0, patStx, stx.getArg 2, collRewritten, stx.getArg 4, bodyRewritten]
-  | ``qedExprIf    => let c' ← rewriteIn ctx inLambda (stx.getArg 1); rwIfChain 3 4 5 (.ifCond c') (setStxArg stx 1 c')
-  | ``qedTernary   =>
+  | ``qedExprIf =>
+      let (cond', mkGuard, ifLetFr?) ← rwIfCond ctx (stx.getArg 1)
+      let then' ← rewriteIn (addOptFrame { ctx with guards := ctx.guards.push (mkGuard true) } ifLetFr?) inLambda (stx.getArg 3)
+      let elifsNode := stx.getArg 4
+      let (elifs', negCtx) ← Lang.foldlCmd elifsNode.getArgs (#[], { ctx with guards := ctx.guards.push (mkGuard false) }) fun (acc, curCtx) el => do
+        let (ec', mkG, elFr?) ← rwIfCond curCtx (el.getArg 1)
+        let b' ← rewriteIn (addOptFrame { curCtx with guards := curCtx.guards.push (mkG true) } elFr?) inLambda (el.getArg 3)
+        return (acc.push (setStxArg (setStxArg el 1 ec') 3 b'), { curCtx with guards := curCtx.guards.push (mkG false) })
+      let optE := stx.getArg 5
+      let optE' ← if optE.getNumArgs == 3 then setStxArg optE 2 <$> rewriteIn negCtx inLambda (optE.getArg 2) else pure optE
+      return setStxArg (setStxArg (setStxArg (setStxArg stx 1 cond') 3 then') 4 (Syntax.node elifsNode.getHeadInfo elifsNode.getKind elifs')) 5 optE'
+  | ``qedTernary =>
       let c' ← rewriteIn ctx inLambda (stx.getArg 2); let base := setStxArg stx 2 c'
       let then' ← rewriteIn { ctx with guards := ctx.guards.push (.ifCond c' true) } inLambda (base.getArg 0)
       let optE := base.getArg 3
       let optE' ← if optE.getNumArgs == 2 then setStxArg optE 1 <$> rewriteIn { ctx with guards := ctx.guards.push (.ifCond c' false) } inLambda (optE.getArg 1) else pure optE
       return setStxArg (setStxArg base 0 then') 3 optE'
-  | ``qedExprIfLet => let s' ← rewriteIn ctx inLambda (stx.getArg 4); rwIfChain 6 7 8 (.ifLet (stx.getArg 2) s') (setStxArg stx 4 s')
   | ``qedExprMatch =>
       let scrutsNode' ← rewriteIn ctx inLambda (stx.getArg 1); let scrutsRewritten := scrutsNode'.getSepArgs
       let casesNode := stx.getArg 3; let rawCases := casesNode.getArgs
       let allArmPats := rawCases.map fun c => extractCasePatAlts (c.getArg 1)
-      let cases' ← Lang.mapCmd rawCases.zipIdx fun (c, idx) => setStxArg c 3 <$> rewriteIn { ctx with guards := ctx.guards.push (.matchArm scrutsRewritten allArmPats idx) } inLambda (c.getArg 3)
+      let cases' ← Lang.mapCmd rawCases.zipIdx fun (c, idx) =>
+        let fr := ViewBinderFrame.matchArm scrutsRewritten allArmPats idx (collectCasePatIds allArmPats[idx]!)
+        setStxArg c 3 <$> rewriteIn { ctx with guards := ctx.guards.push (.matchArm scrutsRewritten allArmPats idx), viewFrames := ctx.viewFrames.push fr } inLambda (c.getArg 3)
       return Syntax.node stx.getHeadInfo ``qedExprMatch #[stx.getArg 0, scrutsNode', stx.getArg 2, Syntax.node casesNode.getHeadInfo casesNode.getKind cases']
   | ``qedStmtExpr =>
       let e := stx.getArg 0
@@ -645,8 +837,10 @@ private def lowerEmitCallWith (ctx : RewriteCtx) (lowerE : Syntax → CommandEla
       let (fname, path) := splitDottedFieldName (stx.getArg 1)
       checkMutableField ctx (stx.getArg 1) s!"`({(stx.getArg 1).getId.eraseMacroScopes} = _)`" fname
       return mkRawExpr (← mkSetterHandler ctx fname path)
-  | ``qedCall => rewriteCallNode ctx (rewriteIn ctx inLambda) stx
-  | ``Qed.Jsx.attrValAssign => rewriteAttrValAssign ctx (rewriteIn ctx inLambda) stx
+  | ``qedCall => rewriteCallNode ctx inLambda rewriteIn stx
+  | ``Qed.Jsx.attrValStmts =>
+      let stmts := (stx.getArg 2).getArgs.flatMap fun r => (r.getArg 0).getSepArgs
+      rewriteStmtHandler ctx inLambda rewriteIn stx "" none (extractJsxLamParams (stx.getArg 1)) stmts
   | ``Qed.Jsx.attrNamed =>
       if let some (_, attrName, valNode) := matchAttrValExpr? stx then
         if attrName == "bind" || attrName.startsWith "bind:" then
@@ -657,25 +851,78 @@ private def lowerEmitCallWith (ctx : RewriteCtx) (lowerE : Syntax → CommandEla
             let pair ← Lang.runPQ do `(($(← Qed.Server.foldProjTerms fRef ⟨(mkIdentFrom fRef fname).raw⟩ path.toList), $setter))
             return Syntax.node stx.getHeadInfo stx.getKind #[stx.getArg 0, Syntax.node valNode.getHeadInfo valNode.getKind #[valNode.getArg 0, mkJsxAttrValNode pair]]
       return Syntax.node stx.getHeadInfo stx.getKind (← Lang.mapCmd stx.getArgs (rewriteIn ctx inLambda))
-  | ``Qed.Jsx.selfClosing | ``Qed.Jsx.withChildren =>
-      let tag := atomStr (stx.getArg 1)
-      let kids? ← if stx.getKind == ``Qed.Jsx.withChildren then some <$> rewriteIn ctx inLambda (stx.getArg 4) else pure none
-      let rawAttrs := (stx.getArg 2).getArgs
-      let isForm := !tag.isEmpty && tag.front.isUpper && tag.endsWith ".Form"
-      let hasReset := isForm && rawAttrs.any (attrNamed "reset")
-      let origBindField? : Option Ident := if !isForm then none else rawAttrs.findSome? fun a => do
+  | ``Qed.Jsx.jsxTag =>
+      let tag := atomStr (stx.getArg 1); let tail := stx.getArg 3; let rawAttrs := (stx.getArg 2).getArgs
+      let isUpper := !tag.isEmpty && tag.front.isUpper
+      if tag == "Await" then
+        let parseAwaitVar (vn : Syntax) : Option Ident :=
+          if vn.getNumArgs != 2 then none else let inn := vn.getArg 1
+          if inn.getKind == ``Qed.Jsx.attrValStr then some (mkIdentFrom inn (Name.mkSimple (⟨inn.getArg 0⟩ : TSyntax `str).getString))
+          else if inn.getKind == ``Qed.Jsx.attrValExpr && (inn.getArg 1).getKind == ``qedIdent then some ⟨(inn.getArg 1).getArg 0⟩ else none
+        let mut ofExpr? : Option Syntax := none; let mut asId? : Option Ident := none; let mut errId? : Option Ident := none
+        for a in rawAttrs do
+          if let some (_, anm, vn) := matchNamedAttr? a then
+            if anm == "of" && vn.getNumArgs == 2 && (vn.getArg 1).getKind == ``Qed.Jsx.attrValExpr then ofExpr? := some (← rewriteIn ctx inLambda ((vn.getArg 1).getArg 1))
+            else if anm == "as" then asId? := parseAwaitVar vn else if anm == "err" then errId? := parseAwaitVar vn
+        let attrs' ← Lang.mapCmd rawAttrs fun a => do
+          let some (_, anm, vn) := matchNamedAttr? a | return ← rewriteIn ctx inLambda a
+          if anm == "failed" then
+            if let some eId := errId? then return ← rewriteIn { ctx with viewFrames := ctx.viewFrames.push (.awaitErr eId) } inLambda a
+            if vn.getNumArgs == 2 && (vn.getArg 1).getKind == ``Qed.Jsx.attrValExpr then
+              let inner := (vn.getArg 1).getArg 1
+              if inner.getKind == ``qedLam1 && (inner.getArg 0).isIdent then
+                let b' ← rewriteIn { ctx with viewFrames := ctx.viewFrames.push (.awaitErr ⟨inner.getArg 0⟩) } true (inner.getArg 2)
+                return setStxArg a 1 (setStxArg vn 1 (setStxArg (vn.getArg 1) 1 (setStxArg inner 2 b')))
+          rewriteIn ctx inLambda a
+        let kids? ← if tail.getKind != `Qed.Jsx.tagChildren then pure none else
+          match ofExpr?, asId? with
+          | some ofE, some aId => some <$> rewriteIn { ctx with viewFrames := ctx.viewFrames.push (.awaitAs ofE aId) } true (tail.getArg 1)
+          | some ofE, none =>
+              let kn := tail.getArg 1
+              let ks' ← Lang.mapCmd kn.getArgs fun k => do
+                let inner := k.getArg 0
+                if inner.getKind != `Qed.Jsx.jsxText && inner.getKind != `Qed.Jsx.jsxComment && inner.getKind != ``Qed.Jsx.jsxTag && inner.getKind != ``Qed.Jsx.jsxFragment && inner.getNumArgs == 3 then
+                  let e := inner.getArg 1
+                  if e.getKind == ``qedLam1 && (e.getArg 0).isIdent then
+                    let b' ← rewriteIn { ctx with viewFrames := ctx.viewFrames.push (.awaitAs ofE ⟨e.getArg 0⟩) } true (e.getArg 2)
+                    return setStxArg k 0 (setStxArg inner 1 (setStxArg e 2 b'))
+                rewriteIn ctx inLambda k
+              pure (some (Syntax.node kn.getHeadInfo kn.getKind ks'))
+          | _, _ => some <$> rewriteIn ctx inLambda (tail.getArg 1)
+        return rebuildJsxEl stx attrs' kids?
+      let kids? ← if tail.getKind == `Qed.Jsx.tagChildren then some <$> rewriteIn ctx inLambda (tail.getArg 1) else pure none
+      let cName := tag.toName
+      let cInfo? ← if isUpper then liftCoreM (lookupComponent? cName) else pure none
+      let sInfo? ← if isUpper && tag.endsWith ".Form" then liftCoreM (lookupSchemaForm? cName) else pure none
+      let hasReset := sInfo?.isSome && rawAttrs.any (attrNamed "reset")
+      let origBindField? : Option Ident := if sInfo?.isNone then none else rawAttrs.findSome? fun a => do
         let (_, "bind", valNode) ← matchAttrValExpr? a | none
         let inner := (valNode.getArg 1).getArg 1; if inner.getKind == ``qedIdent then some ⟨inner.getArg 0⟩ else none
       let rewrittenPairs ← Lang.mapCmd rawAttrs fun a => do
-        let wasAssign := (matchNamedAttr? a).any fun (_, _, v) => v.getNumArgs == 2 && (v.getArg 1).getKind == ``Qed.Jsx.attrValAssign
-        return (wasAssign, ← rewriteIn (if hasReset && attrNamed "onSubmit" a then { ctx with wrapMsg? := none } else ctx) inLambda a)
-      if tag.isEmpty || !tag.front.isUpper then
+        let aCtx := if hasReset && attrNamed "onSubmit" a then { ctx with wrapMsg? := none } else ctx
+        if let some (nameRef, aname, valNode) := matchNamedAttr? a then
+          if valNode.getNumArgs == 2 then
+            let inner := valNode.getArg 1
+            if inner.getKind == ``Qed.Jsx.attrValStmts then
+              let evTys? ← eventParamTysForAttr tag aname cInfo? sInfo?
+              let stmts := (inner.getArg 2).getArgs.flatMap fun r => (r.getArg 0).getSepArgs
+              let v' ← rewriteStmtHandler aCtx inLambda rewriteIn nameRef aname evTys? (extractJsxLamParams (inner.getArg 1)) stmts
+              return (true, setStxArg a 1 (setStxArg valNode 1 v'))
+            if inner.getKind == ``Qed.Jsx.attrValExpr then
+              let evTys? ← eventParamTysForAttr tag aname cInfo? sInfo?
+              if evTys?.isSome then
+                let (lps, bodyExpr) := stripExprLam (inner.getArg 1)
+                if isStatefulHandlerExpr aCtx false bodyExpr then
+                  let v' ← rewriteStmtHandler aCtx inLambda rewriteIn nameRef aname evTys? lps (exprToHandlerStmts bodyExpr)
+                  return (true, setStxArg a 1 (setStxArg valNode 1 v'))
+        return (false, ← rewriteIn aCtx inLambda a)
+      if !isUpper then
         let some _ := ctx.wrapMsg? | return rebuildJsxEl stx (rewrittenPairs.map (·.2)) kids?
         let newAttrs ← wrapEventAttrs rewrittenPairs ctx.spec.msgId ctx.wrapMsg? fun aname =>
           if unitEvents.contains aname then some #[] else if strEvents.contains aname then some #[``String]
           else if aname == "onCheck" then some #[``Bool] else none
         return rebuildJsxEl stx newAttrs kids?
-      rewriteUpperElement ctx inLambda stx tag rewrittenPairs kids? origBindField?
+      rewriteUpperElement ctx inLambda stx tag cInfo? sInfo? rewrittenPairs kids? origBindField?
   | ``qedIdent => checkRecordRpcIdent ctx (stx.getArg 0).getId; return stx
   | _ => match stx with | .node info kind args => return .node info kind (← Lang.mapCmd args (rewriteIn ctx inLambda)) | _ => return stx
 
@@ -716,12 +963,12 @@ private def parseCallArgsAndCond (argsStx condStx : Syntax) : CommandElabM (Arra
     match h.getKind with
     | `Qed.compSubReconnect => rejectDup h hasRec s!"duplicate `reconnect` in `subscribe {subId.getId}`"; return (← liftMacroM (Qed.parseReconnectExpr (h.getArg 1)), true, oj, om, os)
     | `Qed.compSubOnJoin =>
-        rejectDup h oj.isSome s!"duplicate `on_join` in `subscribe {subId.getId}`"
+        rejectDup h oj.isSome s!"duplicate `onJoin` in `subscribe {subId.getId}`"
         let binder? := if (h.getArg 1).getNumArgs == 3 then some ((h.getArg 1).getArg 1) else none
-        if binder?.isSome && !chInfo.hasJoinSnapshot then throwErrorAt h s!"channel `{chanId.getId}` does not return an `on_join` snapshot; write `on_join:` without a parameter"
+        if binder?.isSome && !chInfo.hasJoinSnapshot then throwErrorAt h s!"channel `{chanId.getId}` does not return an `onJoin` snapshot; write `onJoin:` without a parameter"
         return (recP, hasRec, some (binder?, suiteStmts (h.getArg 3)), om, os)
-    | `Qed.compSubOnMsg    => rejectDup h om.isSome s!"duplicate `on_message` in `subscribe {subId.getId}`"; return (recP, hasRec, oj, some (h.getArg 2, suiteStmts (h.getArg 5)), os)
-    | `Qed.compSubOnStatus => rejectDup h os.isSome s!"duplicate `on_status` in `subscribe {subId.getId}`"; return (recP, hasRec, oj, om, some (h.getArg 2, suiteStmts (h.getArg 5)))
+    | `Qed.compSubOnMsg    => rejectDup h om.isSome s!"duplicate `onMessage` in `subscribe {subId.getId}`"; return (recP, hasRec, oj, some (h.getArg 2, suiteStmts (h.getArg 5)), os)
+    | `Qed.compSubOnStatus => rejectDup h os.isSome s!"duplicate `onStatus` in `subscribe {subId.getId}`"; return (recP, hasRec, oj, om, some (h.getArg 2, suiteStmts (h.getArg 5)))
     | _ => throwErrorAt h s!"unexpected handler in `subscribe {subId.getId}`"
   let (msgEvTy, hasMsgEnsured, stTy, stDef) ← Lang.runPQ do
     let (mt, he) ← wrapEnsuredMsgTyPure (mkIdentFrom chanId chInfo.eventTypeConst) chInfo.ensPredConst chInfo.paramCount chInfo.paramTypeConsts `_ws_ev "_wp_"
@@ -733,7 +980,7 @@ private def parseCallArgsAndCond (argsStx condStx : Syntax) : CommandElabM (Arra
 @[noinline] private def parseFieldClause (acc : ComponentSpec) (cl : Syntax) : CommandElabM ComponentSpec := do
   let (role, fId) := ((cl.getArg 0).getId, (⟨cl.getArg 1⟩ : Ident))
   let rawTy? := if (cl.getArg 2).getNumArgs == 2 then some ((cl.getArg 2).getArg 1) else none
-  let isHtmlProp := role == `prop && rawTy?.any fun rt => rt.getKind == ``qedTypeAtom && [`Html, `Qed.Html].contains ((rt.getArg 0).getId.eraseMacroScopes) && (rt.getArg 1).getArgs.isEmpty
+  let isHtmlProp := role == `prop && rawTy?.any fun rt => rt.getKind == ``qedTypeAtom && [`Html, `Qed.Html].contains ((rt.getArg 0).getId.eraseMacroScopes)
   let ty? ← if isHtmlProp then pure none else rawTy?.mapM lowerTypeStx
   let d?  ← if (cl.getArg 3).getNumArgs == 2 then some <$> lowerCompExpr .val ((cl.getArg 3).getArg 1) else pure none
   if isHtmlProp then
@@ -760,6 +1007,11 @@ private def parseCallArgsAndCond (argsStx condStx : Syntax) : CommandElabM (Arra
       let (sfTy, defT) ← Lang.runPQ do return (← optTy?.getDM `(Option String), ← `(none))
       return { acc with sessionField? := some sfId, states := acc.states.push { id := sfId, ty? := some sfTy, def? := some defT } }
   | `Qed.compFieldClause => parseFieldClause acc cl
+  | `Qed.compLetClause =>
+      if (cl.getArg 1).getNumArgs > 0 then
+        throwErrorAt (cl.getArg 1) "component-level `let` bindings are derived values and cannot be `mut`; declare `state ...` for mutable state"
+      let bStx := cl.getArg 2; let ty? ← lowerOptType (cl.getArg 3); let rawExpr := cl.getArg 5
+      return { acc with lets := acc.lets.push { binder := bStx, names := collectLetBinderIds bStx, ty?, rawExpr } }
   | `Qed.compKeyClause   => rejectDup cl acc.keyF?.isSome "duplicate `key` clause in component"; return { acc with keyF? := some ⟨cl.getArg 1⟩ }
   | `Qed.compEventClause => return { acc with events := acc.events.push (.mk ⟨cl.getArg 1⟩ (← parseParamList (cl.getArg 2))) }
   | `Qed.compStartClause => return { acc with starts := acc.starts.push (cl.getArg 1) }
@@ -779,11 +1031,11 @@ private def parseCallArgsAndCond (argsStx condStx : Syntax) : CommandElabM (Arra
             catch _ => throwErrorAt (cl.getArg 4) "could not infer `route` type from initializer; add an explicit `: RouteType` (for example `route : MyRoute = .home`)"
       let rAlts := if (cl.getArg 5).getNumArgs == 2 then ((cl.getArg 5).getArg 1).getArgs else #[]
       return { acc with route? := some (.mk rField rTy rInit rAlts), states := acc.states.push { id := rField, ty? := some rTy, def? := some rInit } }
-  | `Qed.compPortOutClause | `Qed.compPortInClause =>
-      let pId : Ident := ⟨cl.getArg 1⟩
+  | `Qed.compPortClause =>
+      let pId : Ident := ⟨cl.getArg 1⟩; let tail := cl.getArg 2
       if pId.getId.toString.startsWith "__" then throwErrorAt pId s!"port name '{pId.getId}' is reserved (names starting with `__`)"
-      if cl.getKind == `Qed.compPortOutClause then let ty ← lowerTypeStx (cl.getArg 3); return { acc with portOuts := acc.portOuts.push (.mk pId ty) }
-      else let ty ← lowerTypeStx (cl.getArg 5); return { acc with portIns := acc.portIns.push (.mk pId ⟨cl.getArg 3⟩ ty (cl.getArg 8)) }
+      if tail.getKind == `Qed.compPortOutTail then let ty ← lowerTypeStx (tail.getArg 1); return { acc with portOuts := acc.portOuts.push (.mk pId ty) }
+      else let ty ← lowerTypeStx (tail.getArg 3); return { acc with portIns := acc.portIns.push (.mk pId ⟨tail.getArg 1⟩ ty (tail.getArg 6)) }
   | `Qed.compRpcQueryClause => parseRpcQueryClause acc cl
   | `Qed.compSubscribeClause => parseSubscribeClause acc cl
   | `Qed.compStyleClause => return { acc with styles := acc.styles.push cl }
@@ -805,7 +1057,7 @@ private def parseCallArgsAndCond (argsStx condStx : Syntax) : CommandElabM (Arra
         | none => some <$> Lang.runPQ `(Unit)
       return { acc with fns := acc.fns.push (.mk fnId params retTy? isMut (suiteStmts (cl.getArg 6)) #[] rawParamTys) }
   | `Qed.compActionClause => return { acc with actions := acc.actions.push cl }
-  | `Qed.compInvariantClause | `Qed.compForEachInvClause | `Qed.compExampleClause => return { acc with invariants := acc.invariants.push cl }
+  | `Qed.compInvariantClause | `Qed.compExampleClause => return { acc with invariants := acc.invariants.push cl }
   | _ => return acc
 
 def checkTopLevelMountable (spec : ComponentSpec) (ref : Syntax) (featureDesc : String) : CommandElabM Unit := do
@@ -829,28 +1081,44 @@ def checkTopLevelMountable (spec : ComponentSpec) (ref : Syntax) (featureDesc : 
       | d, _ => pure d
     return { f with def? }
   let fieldNames := resolvedStates.map (·.id.getId)
-  let allDeclNames := fieldNames ++ acc.props.map (·.id.getId) ++ acc.binds.map (·.id.getId) ++
+  let letNames := acc.lets.flatMap (·.names)
+  let allDeclNames := fieldNames ++ acc.props.map (·.id.getId) ++ acc.binds.map (·.id.getId) ++ letNames ++
     acc.slots.map (·.id.getId) ++ acc.events.map (·.id.getId) ++ acc.portOuts.map (·.id.getId) ++ acc.fns.map (·.id.getId)
   discard <| Lang.foldlCmd allDeclNames (#[] : Array Name) fun seen dn => do
-    if seen.contains dn then throwErrorAt t s!"duplicate declaration name `{dn}` in component `{t.getId}`; state fields, props, binds, events, ports, and `fn` helpers must have distinct names"
+    if seen.contains dn then throwErrorAt t s!"duplicate declaration name `{dn}` in component `{t.getId}`; state fields, props, binds, `let` bindings, events, ports, and `fn` helpers must have distinct names"
     return seen.push dn
   let actionNames := acc.actions.map (·[1].getId) ++ acc.portIns.map (·.id.getId)
   for f in acc.fns do
     if actionNames.contains f.id.getId then throwErrorAt f.id s!"`fn {f.id.getId}` conflicts with action/port `{f.id.getId}` in component `{t.getId}`"
+  for ld in acc.lets do
+    for ln in ld.names do
+      if actionNames.contains ln then throwErrorAt ld.binder s!"`let {ln}` conflicts with action/port `{ln}` in component `{t.getId}`"
   let outTy? : Option Term := if !acc.events.isEmpty || !acc.binds.isEmpty then some (mkIdent (t.getId ++ `Out)) else none
   if let some kf := acc.keyF? then
     unless fieldNames.contains kf.getId.eraseMacroScopes do throwErrorAt kf s!"`key {kf.getId}`: `{kf.getId}` is not a `state` field of `{t.getId}` ({formatStateFieldList fieldNames})"
     if outTy?.isSome then throwErrorAt kf "`key` marks the row identity for parent-owned use, and a parent-owned child's `event` output would have no receiver; drop one of the two"
   let baseAllNames := (fieldNames ++ acc.props.map (·.id.getId) ++ acc.binds.map (·.id.getId)).toList.eraseDups.toArray
-  let resolvedFns := acc.fns.foldl (init := #[]) fun resolved f =>
-    if !f.isPure then resolved.push f else
-    let pNames := f.params.map (·.1.getId.eraseMacroScopes)
-    let caps0 := baseAllNames.filter fun n => !pNames.contains n && f.stmts.any (mentionsIdent · n)
-    let caps := resolved.foldl (init := caps0) fun cs prev =>
-      if prev.isPure && f.stmts.any (mentionsIdent · prev.id.getId.eraseMacroScopes) then
-        prev.capturedFields.foldl (init := cs) fun cs' c => if !pNames.contains c then pushUnique cs' c else cs'
-      else cs
-    resolved.push { f with capturedFields := caps }
+  let resolveOnce (fnCaps : Array (Name × Array Name)) : Array (Array Name × Array Name) × Array CompFnDecl :=
+    let letCaps := acc.lets.foldl (init := #[]) fun resolved ld =>
+      let direct := baseAllNames.filter (mentionsIdent ld.rawExpr ·)
+      let withLets := resolved.foldl (init := direct) fun cs (prevNms, prevCaps) =>
+        if prevNms.any (mentionsIdent ld.rawExpr ·) then prevCaps.foldl pushUnique cs else cs
+      let withFns := fnCaps.foldl (init := withLets) fun cs (fnNm, fCaps) =>
+        if mentionsIdent ld.rawExpr fnNm then fCaps.foldl pushUnique cs else cs
+      resolved.push (ld.names, withFns)
+    let fns := acc.fns.foldl (init := #[]) fun resolved f =>
+      if !f.isPure then resolved.push f else
+      let pNames := f.params.map (·.1.getId.eraseMacroScopes)
+      let addCaps (cs src : Array Name) := src.foldl (init := cs) fun cs' c => if !pNames.contains c then pushUnique cs' c else cs'
+      let caps0 := baseAllNames.filter fun n => !pNames.contains n && f.stmts.any (mentionsIdent · n)
+      let caps1 := letCaps.foldl (init := caps0) fun cs (lNms, lCaps) =>
+        if lNms.any fun ln => !pNames.contains ln && f.stmts.any (mentionsIdent · ln) then addCaps cs lCaps else cs
+      let caps := resolved.foldl (init := caps1) fun cs prev =>
+        if prev.isPure && f.stmts.any (mentionsIdent · prev.id.getId.eraseMacroScopes) then addCaps cs prev.capturedFields else cs
+      resolved.push { f with capturedFields := caps }
+    (letCaps, fns)
+  let (_, fns1) := resolveOnce #[]
+  let (_, resolvedFns) := if acc.lets.isEmpty then (#[], fns1) else resolveOnce (fns1.filterMap fun f => if f.isPure then some (f.id.getId.eraseMacroScopes, f.capturedFields) else none)
   let spec : ComponentSpec := { acc with
     states := resolvedStates, fns := resolvedFns,
     hasChildren := !allDeclNames.contains `children && hasFreeIdent `children bodyStx,
@@ -860,16 +1128,22 @@ def checkTopLevelMountable (spec : ComponentSpec) (ref : Syntax) (featureDesc : 
     else if let some s0 := spec.subscriptions[0]? then throwErrorAt s0.id s!"reactive `subscribe {s0.id.getId}` requires all `state` fields on `{spec.t.getId}` to have default values"
   return spec
 
-@[noinline] def bindMentionedFieldsPure (spec : ComponentSpec) (shouldBind : Name → Bool) (body : Term) : PureQuotM Term := do
-  let b1 ← Lang.foldrPQ spec.portOuts body fun po acc => if shouldBind po.id.getId then `(let $(mkIdent po.id.getId):ident := $(spec.id po.id.getId); $acc) else pure acc
-  let b2 ← Lang.foldrPQ spec.events b1 fun ev acc => if shouldBind ev.id.getId then `(let $(mkIdent ev.id.getId):ident := $(spec.outCtor ev.id.getId); $acc) else pure acc
+@[noinline] def bindMentionedLetsPure (lets : Array CompLetDecl) (body : Term)
+    (shouldBind : Name → Bool := fun _ => false) (exclude : Name → Bool := fun _ => false) : PureQuotM Term :=
+  Lang.foldrPQ lets body fun ld acc =>
+    if ld.names.any fun n => !exclude n && (shouldBind n || mentionsIdent acc.raw n) then mkLetBindTerm ld.binder ld.ty? ld.expr acc else pure acc
+
+@[noinline] def bindMentionedFieldsPure (spec : ComponentSpec) (shouldBind : Name → Bool) (body : Term)
+    (exclude : Name → Bool := fun _ => false) : PureQuotM Term := do
+  let b0 ← bindMentionedLetsPure spec.lets body shouldBind exclude
+  let check (acc : Term) (g : Name) : Bool :=
+    !exclude g && (if spec.lets.isEmpty then shouldBind g else shouldBind g || mentionsIdent acc.raw g)
+  let b1 ← Lang.foldrPQ spec.portOuts b0 fun po acc => if check acc po.id.getId then `(let $(mkIdent po.id.getId):ident := $(spec.id po.id.getId); $acc) else pure acc
+  let b2 ← Lang.foldrPQ spec.events b1 fun ev acc => if check acc ev.id.getId then `(let $(mkIdent ev.id.getId):ident := $(spec.outCtor ev.id.getId); $acc) else pure acc
   Lang.foldrPQ spec.allNames b2 fun g acc => do
-    if !shouldBind g then return acc
+    if !check acc g then return acc
     let gId := mkIdent g
     if spec.fieldNames.contains g then `(let $gId:ident := (s.$gId:ident); $acc) else `(let $gId:ident := (p.$gId:ident); $acc)
-
-@[noinline] def bindMentionedFields (spec : ComponentSpec) (shouldBind : Name → Bool) (body : Term) : CommandElabM Term :=
-  Lang.runPQ (bindMentionedFieldsPure spec shouldBind body)
 
 @[noinline] def lowerCompMutAct (act : LocalMutAction) (rhsT : Term) : CommandElabM Term := do
   let termSteps ← Lang.mapCmd act.path fun
@@ -881,7 +1155,7 @@ def checkTopLevelMountable (spec : ComponentSpec) (ref : Syntax) (featureDesc : 
 
 @[noinline] def lowerMutStmt? (spec : ComponentSpec) (s : Syntax) (strict : Bool) : CommandElabM (Option (Name × (Term → CommandElabM Term))) := do
   let checkField (ref : Syntax) (fname : Name) : CommandElabM Name := do
-    if strict && !spec.fieldNames.contains fname then throwNotMutableStateField ref s!"`{fname}`" fname spec.fieldNames spec.propNames
+    if strict && !spec.fieldNames.contains fname then throwNotMutableStateField ref s!"`{fname}`" fname spec.fieldNames spec.propNames spec.letNames
     pure fname
   let mkBind (fname : Name) (rhs : Term) : Option (Name × (Term → CommandElabM Term)) :=
     some (fname, fun cont => Lang.runPQ `(let $(mkIdent fname):ident := $rhs; $cont))

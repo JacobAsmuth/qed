@@ -11,13 +11,10 @@ def expandQedOptType : Lean.Macro := fun stx => `(Option $(⟨stx.getArg 0⟩))
 
 section RouterParsers
 open Lean Parser Qed.Lang
-private def routeParamP : Parser := node `Qed.routeParam (ident >> optional (":" >> withPosition (categoryParser `qedType 0)))
-private def routeAltP : Parser := node `Qed.routeAlt (withPosition
-  (optional (symbol "*") >> ident >> optional (checkLineEq >> "(" >> commaSep1 routeParamP >> ")") >> optional ("=" >> strLit)))
-def routerCmd : Parser := opaqueP (node `Qed.routerCmd (
-  optional Command.docComment >> withPosition (
-    atomic (optional (symbol "private") >> identEq `router >> ident >> ":") >>
-    checkColGt "expected indented `router` routes" >> many1Indent routeAltP)))
+private def routeParamP : Parser := node `Qed.routeParam (ident >> optional (":" >> pType))
+private def routeAltP : Parser := posNode `Qed.routeAlt
+  (optional (symbol "*") >> ident >> optional (checkLineEq >> "(" >> commaSep1 routeParamP >> ")") >> optional ("=" >> strLit))
+def routerCmd : Parser := topBlockCmd `Qed.routerCmd (optional (symbol "private") >> identEq `router >> ident) "expected indented `router` routes" routeAltP
 end RouterParsers
 
 section RouterElab

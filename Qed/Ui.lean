@@ -240,7 +240,7 @@ style Theme:
     border: 1px solid border
     cursor: not-allowed
 
-  -- Scoped root styling when applied as `<main {Ui.Theme}>`
+  -- Scoped root styling when applied as `<main style={Ui.Theme}>`
   background-color: bg
   color: text
   font-family: fontSans
@@ -345,8 +345,8 @@ component Spinner:
   prop size  : Size   = .md
   prop label : String = "Loading..."
   view:
-    <span ariaRole="status" aria-label={label} {spinBase} {spinSizeStyle(size)}/>
-  invariant accessible: a11yValid holds_in view
+    <span role="status" aria-label={label} style={[spinBase, spinSizeStyle(size)]}/>
+  invariant accessible: a11yValid holdsIn view
 
 /-! ## Buttons & Typed Link Buttons (`Ui.Button`, `Ui.LinkButton`) -/
 
@@ -447,11 +447,11 @@ component Button:
     <button type="button"
       disabled={disabled or loading}
       aria-busy={"true" if loading else "false"}
-      {Attr.opt("aria-label", ariaLabel)}
-      {Attr.opt("title", title)}
-      {btnVariantStyle(variant)} {btnSizeStyle(size)}
+      aria-label={ariaLabel if ariaLabel != ""}
+      title={title if title != ""}
+      style={[btnVariantStyle(variant), btnSizeStyle(size)]}
       onClick={onClick}>
-      {if loading: <span aria-hidden="true" {spinBase} {spinSm}/>}
+      {if loading: <span aria-hidden="true" style={[spinBase, spinSm]}/>}
       {children}
     </button>
 
@@ -464,11 +464,11 @@ component LinkButton:
   prop title     : String        = ""
   view:
     <a href={href}
-      {attr("target", "_blank") if external}
-      {attr("rel", "noopener noreferrer") if external}
-      {Attr.opt("aria-label", ariaLabel)}
-      {Attr.opt("title", title)}
-      {btnVariantStyle(variant)} {btnSizeStyle(size)}>
+      target={"_blank" if external}
+      rel={"noopener noreferrer" if external}
+      aria-label={ariaLabel if ariaLabel != ""}
+      title={title if title != ""}
+      style={[btnVariantStyle(variant), btnSizeStyle(size)]}>
       {children}
     </a>
 
@@ -527,7 +527,7 @@ component Badge:
   prop tone  : Tone   = .neutral
   prop title : String = ""
   view:
-    <span {Attr.opt("title", title)} {badgeToneStyle(tone)}>{children}</span>
+    <span title={title if title != ""} style={badgeToneStyle(tone)}>{children}</span>
 
 style alertBase:
   display: flex
@@ -617,12 +617,12 @@ component Alert:
   prop tone  : Tone   = .info
   prop title : String = ""
   view:
-    <div ariaRole={"alert" if tone == .danger or tone == .warning else "status"}
-      {alertToneStyle(tone)}>
-      <span aria-hidden="true" {alertIconStyle}>{toneSymbol(tone)}</span>
-      <div {alertBodyStyle}>
-        {if title != "": <div {alertTitleStyle}>{title}</div>}
-        <div {alertTextStyle}>{children}</div>
+    <div role={"alert" if tone == .danger or tone == .warning else "status"}
+      style={alertToneStyle(tone)}>
+      <span aria-hidden="true" style={alertIconStyle}>{toneSymbol(tone)}</span>
+      <div style={alertBodyStyle}>
+        {if title != "": <div style={alertTitleStyle}>{title}</div>}
+        <div style={alertTextStyle}>{children}</div>
       </div>
     </div>
 
@@ -686,17 +686,17 @@ component Card:
   prop headerAction : Html
   prop footer       : Html
   view:
-    <section {cardStyle}>
+    <section style={cardStyle}>
       {if title != "" or subtitle != "" or isNonEmptyHtml(headerAction):
-        <div {cardHeadStyle}>
+        <div style={cardHeadStyle}>
           <div>
-            {if title != "": <div {cardTitleStyle}>{title}</div>}
-            {if subtitle != "": <div {cardSubtitleStyle}>{subtitle}</div>}
+            {if title != "": <div style={cardTitleStyle}>{title}</div>}
+            {if subtitle != "": <div style={cardSubtitleStyle}>{subtitle}</div>}
           </div>
           {headerAction}
         </div>}
-      <div {cardBodyPadStyle(padded)}>{children}</div>
-      {if isNonEmptyHtml(footer): <div {cardFooterStyle}>{footer}</div>}
+      <div style={cardBodyPadStyle(padded)}>{children}</div>
+      {if isNonEmptyHtml(footer): <div style={cardFooterStyle}>{footer}</div>}
     </section>
 
 style emptyStateStyle:
@@ -736,10 +736,10 @@ component EmptyState:
   prop description : String = ""
   prop action      : Html
   view:
-    <div {emptyStateStyle}>
-      <div {emptyTitleStyle}>{title}</div>
-      {if description != "": <p {emptyDescStyle}>{description}</p>}
-      {if isNonEmptyHtml(action): <div {emptyActionStyle}>{action}</div>}
+    <div style={emptyStateStyle}>
+      <div style={emptyTitleStyle}>{title}</div>
+      {if description != "": <p style={emptyDescStyle}>{description}</p>}
+      {if isNonEmptyHtml(action): <div style={emptyActionStyle}>{action}</div>}
     </div>
 
 /-! ## Form Controls & Toggles (`Ui.Input`, `Ui.Textarea`, `Ui.Checkbox`, `Ui.Switch`) -/
@@ -855,22 +855,22 @@ style fieldHintStyle:
 def fieldFeedback {msg : Type} (error hint : String) : Html msg :=
   if error == "" then
     if hint == "" then .text "" else el "span" [fieldHintStyle] [.text hint]
-  else el "span" [ariaRole "alert", fieldErrorStyle] [.text ("! " ++ error)]
+  else el "span" [role "alert", fieldErrorStyle] [.text ("! " ++ error)]
 
 def wrapField {msg : Type} (label ariaLabel error hint : String) (inline : Bool := false)
-    (mkCtrl : Attr msg → Html msg) : Html msg :=
+    (mkCtrl : String → Html msg) : Html msg :=
   if error == "" then
     if hint == "" then
-      if label == "" then mkCtrl (Attr.opt "aria-label" ariaLabel)
-      else el "label" [fieldLabelWrapStyle inline] [el "span" [fieldLabelStyle] [.text label], mkCtrl .empty]
+      if label == "" then mkCtrl ariaLabel
+      else el "label" [fieldLabelWrapStyle inline] [el "span" [fieldLabelStyle] [.text label], mkCtrl ""]
     else
       let hintEl := el "span" [fieldHintStyle] [.text hint]
-      if label == "" then el "div" [fieldWrapColStyle inline] [mkCtrl (Attr.opt "aria-label" ariaLabel), hintEl]
-      else el "label" [fieldWrapStyle] [el "span" [fieldLabelStyle] [.text label], mkCtrl .empty, hintEl]
+      if label == "" then el "div" [fieldWrapColStyle inline] [mkCtrl ariaLabel, hintEl]
+      else el "label" [fieldWrapStyle] [el "span" [fieldLabelStyle] [.text label], mkCtrl "", hintEl]
   else
-    let errEl := el "span" [ariaRole "alert", fieldErrorStyle] [.text ("! " ++ error)]
-    if label == "" then el "div" [fieldWrapColStyle inline] [mkCtrl (Attr.opt "aria-label" ariaLabel), errEl]
-    else el "label" [fieldWrapStyle] [el "span" [fieldLabelStyle] [.text label], mkCtrl .empty, errEl]
+    let errEl := el "span" [role "alert", fieldErrorStyle] [.text ("! " ++ error)]
+    if label == "" then el "div" [fieldWrapColStyle inline] [mkCtrl ariaLabel, errEl]
+    else el "label" [fieldWrapStyle] [el "span" [fieldLabelStyle] [.text label], mkCtrl "", errEl]
 
 component Input:
   prop label        : String = ""
@@ -889,14 +889,15 @@ component Input:
   prop value        : String
   event onInput(value : String)
   view:
-    wrapField(label, ariaLabel, error, hint, inline, (a) =>
+    wrapField(label, ariaLabel, error, hint, inline, (lbl) =>
       <input type={inputType} placeholder={placeholder}
         disabled={disabled} required={required}
-        {Attr.opt("id", id)} {Attr.opt("name", name)} {Attr.opt("autocomplete", autocomplete)} {a}
+        id={id if id != ""} name={name if name != ""} autocomplete={autocomplete if autocomplete != ""}
+        aria-label={lbl if lbl != ""}
         aria-invalid={"false" if error == "" else "true"}
-        {controlStyle(error)} {controlSizeStyle(size)} {controlWidthStyle(inline)}
+        style={[controlStyle(error), controlSizeStyle(size), controlWidthStyle(inline)]}
         value={value} onInput={onInput}/>)
-  invariant accessible: a11yValid holds_in view
+  invariant accessible: a11yValid holdsIn view
 
 component Textarea:
   prop label        : String = ""
@@ -913,14 +914,15 @@ component Textarea:
   prop value        : String
   event onInput(value : String)
   view:
-    wrapField(label, ariaLabel, error, hint, false, (a) =>
+    wrapField(label, ariaLabel, error, hint, false, (lbl) =>
       <textarea rows={toString(rows)} placeholder={placeholder}
         disabled={disabled} required={required}
-        {Attr.opt("id", id)} {Attr.opt("name", name)} {Attr.opt("autocomplete", autocomplete)} {a}
+        id={id if id != ""} name={name if name != ""} autocomplete={autocomplete if autocomplete != ""}
+        aria-label={lbl if lbl != ""}
         aria-invalid={"false" if error == "" else "true"}
-        {controlStyle(error)} {textareaExtraStyle}
+        style={[controlStyle(error), textareaExtraStyle]}
         value={value} onInput={onInput}></textarea>)
-  invariant accessible: a11yValid holds_in view
+  invariant accessible: a11yValid holdsIn view
 
 style checkRowStyle:
   display: inline-flex
@@ -959,16 +961,16 @@ component Checkbox:
   prop checked  : Bool
   event onChange(checked : Bool)
   view:
-    <label {checkRowStyle} {Attr.opt("title", title)}>
+    <label style={checkRowStyle} title={title if title != ""}>
       <input type="checkbox" disabled={disabled}
-        {Attr.opt("id", id)} {Attr.opt("name", name)}
-        {checkBoxStyle} checked={checked} onCheck={onChange}/>
-      <span {checkTextStyle}>
+        id={id if id != ""} name={name if name != ""}
+        style={checkBoxStyle} checked={checked} onCheck={onChange}/>
+      <span style={checkTextStyle}>
         <span>{label}</span>
-        {if hint != "": <span {fieldHintStyle}>{hint}</span>}
+        {if hint != "": <span style={fieldHintStyle}>{hint}</span>}
       </span>
     </label>
-  invariant accessible: a11yValid holds_in view
+  invariant accessible: a11yValid holdsIn view
 
 style switchRowStyle:
   display: flex
@@ -1044,20 +1046,20 @@ component Switch:
   prop checked  : Bool
   event onChange(checked : Bool)
   view:
-    <div {switchRowStyle} {Attr.opt("title", title)}>
-      <div {checkTextStyle}>
-        <span {switchLabelStyle}>{label}</span>
-        {if hint != "": <span {fieldHintStyle}>{hint}</span>}
+    <div style={switchRowStyle} title={title if title != ""}>
+      <div style={checkTextStyle}>
+        <span style={switchLabelStyle}>{label}</span>
+        {if hint != "": <span style={fieldHintStyle}>{hint}</span>}
       </div>
-      <button type="button" ariaRole="switch" aria-label={label}
+      <button type="button" role="switch" aria-label={label}
         aria-checked={"true" if checked else "false"}
         disabled={disabled}
-        {switchTrackStyle(checked)}
+        style={switchTrackStyle(checked)}
         onClick={onChange(not checked)}>
-        <span aria-hidden="true" {switchThumbStyle(checked)}/>
+        <span aria-hidden="true" style={switchThumbStyle(checked)}/>
       </button>
     </div>
-  invariant validAria: validAriaRoles holds_in view
+  invariant validAria: validAriaRoles holdsIn view
 
 /-! ## Phase 2: Interactive & Overlay Primitives -/
 
@@ -1475,21 +1477,21 @@ component Dialog:
   event onClose
   view:
     if isOpen:
-      <div {dialogLayerStyle}>
-        <div aria-hidden="true" {dialogScrimStyle} {onClick(onClose) if closeOnBackdrop}/>
-        <div ariaRole={"alertdialog" if alert else "dialog"}
+      <div style={dialogLayerStyle}>
+        <div aria-hidden="true" style={dialogScrimStyle} onClick={onClose if closeOnBackdrop}/>
+        <div role={"alertdialog" if alert else "dialog"}
           aria-modal="true" aria-label={title} tabindex="-1"
-          {dialogSizeStyle(size)}
+          style={dialogSizeStyle(size)}
           onEscape={onClose}>
-          <div {dialogHeadStyle}>
+          <div style={dialogHeadStyle}>
             <div>
-              <div {dialogTitleStyle}>{title}</div>
-              {if subtitle != "": <div {cardSubtitleStyle}>{subtitle}</div>}
+              <div style={dialogTitleStyle}>{title}</div>
+              {if subtitle != "": <div style={cardSubtitleStyle}>{subtitle}</div>}
             </div>
-            <button type="button" aria-label="Close dialog" {dialogCloseStyle} onClick={onClose}>×</button>
+            <button type="button" aria-label="Close dialog" style={dialogCloseStyle} onClick={onClose}>×</button>
           </div>
-          <div {dialogBodyStyle}>{children}</div>
-          {if isNonEmptyHtml(footer): <div {dialogFootStyle}>{footer}</div>}
+          <div style={dialogBodyStyle}>{children}</div>
+          {if isNonEmptyHtml(footer): <div style={dialogFootStyle}>{footer}</div>}
         </div>
       </div>
     else:
@@ -1554,20 +1556,20 @@ component Tabs:
   event onSelect(id : String)
   view:
     <div>
-      <div ariaRole="tablist" aria-label={ariaLabel} {tablistStyle}
+      <div role="tablist" aria-label={ariaLabel} style={tablistStyle}
         onKeyDown={k => onSelect((nextTabId(tabs, active, k)).getD(active))}>
         {for t in tabs:
-          <button key={t.id} type="button" ariaRole="tab"
+          <button key={t.id} type="button" role="tab"
             aria-selected={"true" if active == t.id else "false"}
             tabindex={"0" if active == t.id else "-1"}
             disabled={t.disabled}
-            {tabBtnStyle(active == t.id)}
+            style={tabBtnStyle(active == t.id)}
             onClick={onSelect(t.id)}>
             <span>{t.label}</span>
-            {if t.badge != "": <span {badgeNeutral}>{t.badge}</span>}
+            {if t.badge != "": <span style={badgeNeutral}>{t.badge}</span>}
           </button>}
       </div>
-      <div ariaRole="tabpanel" tabindex="0" {tabPanelStyle}>{children}</div>
+      <div role="tabpanel" tabindex="0" style={tabPanelStyle}>{children}</div>
     </div>
 
 /-! ### Accordion (`Ui.Accordion`, `Ui.AccordionItem`) -/
@@ -1639,7 +1641,7 @@ style accPanelStyle:
 
 component Accordion:
   view:
-    <div {accordionGroupStyle}>{children}</div>
+    <div style={accordionGroupStyle}>{children}</div>
 
 component AccordionItem:
   prop title  : String
@@ -1647,16 +1649,16 @@ component AccordionItem:
   prop isOpen : Bool   = false
   event onToggle
   view:
-    <div {accItemStyle}>
+    <div style={accItemStyle}>
       <button type="button" aria-expanded={"true" if isOpen else "false"}
-        {accTriggerStyle} onClick={onToggle}>
-        <span {accLeadStyle}>
-          <span aria-hidden="true" {accChevStyle(isOpen)}>▸</span>
+        style={accTriggerStyle} onClick={onToggle}>
+        <span style={accLeadStyle}>
+          <span aria-hidden="true" style={accChevStyle(isOpen)}>▸</span>
           <span>{title}</span>
         </span>
-        {if badge != "": <span {badgeNeutral}>{badge}</span>}
+        {if badge != "": <span style={badgeNeutral}>{badge}</span>}
       </button>
-      {if isOpen: <div ariaRole="region" aria-label={title} {accPanelStyle}>{children}</div>}
+      {if isOpen: <div role="region" aria-label={title} style={accPanelStyle}>{children}</div>}
     </div>
 
 /-! ### Pagination (`Ui.Pagination`) -/
@@ -1743,32 +1745,34 @@ component Pagination:
   prop siblingCount : Nat  = 1
   prop showSummary  : Bool = true
   event onPage(page : Nat)
+  let current = clampPage(page, totalPages)
+  let safeTotal = max(totalPages, 1)
   view:
-    <nav aria-label="Pagination" {pagNavStyle}>
+    <nav aria-label="Pagination" style={pagNavStyle}>
       {if showSummary:
-        <span {pagSummaryStyle}>Page {clampPage(page, totalPages)} of {max(totalPages, 1)}</span>}
-      <ul {pagListStyle}>
+        <span style={pagSummaryStyle}>Page {current} of {safeTotal}</span>}
+      <ul style={pagListStyle}>
         <li>
           <button type="button" aria-label="Previous page"
-            disabled={clampPage(page, totalPages) <= 1}
-            {pagBtnBase}
-            onClick={onPage(max(clampPage(page, totalPages) - 1, 1))}>‹ Prev</button>
+            disabled={current <= 1}
+            style={pagBtnBase}
+            onClick={onPage(max(current - 1, 1))}>‹ Prev</button>
         </li>
         {for item in paginationItems(page, totalPages, siblingCount):
           <li>
             {match item:
-              case .ellipsis: <span aria-hidden="true" {pagEllipsisStyle}>…</span>
+              case .ellipsis: <span aria-hidden="true" style={pagEllipsisStyle}>…</span>
               case .page(n):
                 <button type="button"
-                  {attr("aria-current", "page") if n == clampPage(page, totalPages)}
-                  {pagBtnStyle(n == clampPage(page, totalPages))}
+                  aria-current={"page" if n == current}
+                  style={pagBtnStyle(n == current)}
                   onClick={onPage(n)}>{n}</button>}
           </li>}
         <li>
           <button type="button" aria-label="Next page"
-            disabled={clampPage(page, totalPages) >= totalPages}
-            {pagBtnBase}
-            onClick={onPage(min(clampPage(page, totalPages) + 1, max(totalPages, 1)))}>Next ›</button>
+            disabled={current >= totalPages}
+            style={pagBtnBase}
+            onClick={onPage(min(current + 1, safeTotal))}>Next ›</button>
         </li>
       </ul>
     </nav>
@@ -1874,18 +1878,18 @@ component ToastHost:
   prop toasts : ToastItem[]
   event onDismiss(id : Nat)
   view:
-    <div aria-live="polite" aria-label="Notifications" {toastHostStyle}>
+    <div aria-live="polite" aria-label="Notifications" style={toastHostStyle}>
       {for t in toasts:
         <div key={toString(t.id)}
-          ariaRole={"alert" if t.tone == .danger or t.tone == .warning else "status"}
-          {toastToneStyle(t.tone)}>
-          <span aria-hidden="true" {toastIconStyle(t.tone)}>{toneSymbol(t.tone)}</span>
-          <div {alertBodyStyle}>
-            {if t.title != "": <div {alertTitleStyle}>{t.title}</div>}
-            <div {toastMsgStyle}>{t.message}</div>
+          role={"alert" if t.tone == .danger or t.tone == .warning else "status"}
+          style={toastToneStyle(t.tone)}>
+          <span aria-hidden="true" style={toastIconStyle(t.tone)}>{toneSymbol(t.tone)}</span>
+          <div style={alertBodyStyle}>
+            {if t.title != "": <div style={alertTitleStyle}>{t.title}</div>}
+            <div style={toastMsgStyle}>{t.message}</div>
           </div>
           <button type="button" aria-label="Dismiss notification"
-            {dialogCloseStyle} onClick={onDismiss(t.id)}>×</button>
+            style={dialogCloseStyle} onClick={onDismiss(t.id)}>×</button>
         </div>}
     </div>
 
@@ -2036,25 +2040,25 @@ component Calendar:
   bind month    : CalendarMonth
   event onSelect(d : Date)
   view:
-    <div {calWrapStyle(embedded)}>
-      <div {calHeadStyle}>
-        <button type="button" aria-label="Previous month" {calNavBtnStyle}
+    <div style={calWrapStyle(embedded)}>
+      <div style={calHeadStyle}>
+        <button type="button" aria-label="Previous month" style={calNavBtnStyle}
           onClick={month = month.prev}>‹</button>
-        <div {calMonthTitleStyle}>{monthName(CalendarMonth.clampMonth(month.month))} {month.year}</div>
-        <button type="button" aria-label="Next month" {calNavBtnStyle}
+        <div style={calMonthTitleStyle}>{monthName(CalendarMonth.clampMonth(month.month))} {month.year}</div>
+        <button type="button" aria-label="Next month" style={calNavBtnStyle}
           onClick={month = month.next}>›</button>
       </div>
-      <div {calGridWrapStyle}>
-        <div aria-hidden="true" {calWeekdaysStyle}>
-          {for wd in calWeekdayNames: <span {calWeekdayStyle}>{wd}</span>}
+      <div style={calGridWrapStyle}>
+        <div aria-hidden="true" style={calWeekdaysStyle}>
+          {for wd in calWeekdayNames: <span style={calWeekdayStyle}>{wd}</span>}
         </div>
-        <div ariaRole="group" aria-label="Calendar days" {calDaysStyle}>
+        <div role="group" aria-label="Calendar days" style={calDaysStyle}>
           {for cell in monthGrid(month.year, month.month):
             <button type="button"
               aria-label={calDayLabel(cell.date)}
-              {attr("aria-current", "date") if selected == some(cell.date)}
+              aria-current={"date" if selected == some(cell.date)}
               disabled={dateOutOfRange(cell.date, minDate, maxDate)}
-              {calDayStyle(cell.inMonth, selected == some(cell.date), today == some(cell.date))}
+              style={calDayStyle(cell.inMonth, selected == some(cell.date), today == some(cell.date))}
               onClick={onSelect(cell.date)}>{cell.date.day}</button>}
         </div>
       </div>
@@ -2160,28 +2164,28 @@ component DatePopoverShell:
   event onToday
   event onClear
   view:
-    <div {fieldWrapStyle} {dtPopoverWrapStyle}>
-      {if label != "": <span {fieldLabelStyle}>{label}</span>}
+    <div style={[fieldWrapStyle, dtPopoverWrapStyle]}>
+      {if label != "": <span style={fieldLabelStyle}>{label}</span>}
       <button type="button" aria-haspopup="dialog"
         aria-expanded={"true" if isOpen else "false"}
         aria-label={placeholder if label == "" else label}
         aria-invalid={"false" if error == "" else "true"}
-        {dtTriggerClass(error)}
+        style={dtTriggerClass(error)}
         onClick={isOpen = not isOpen}>
         {if hasValue: <span>{displayText}</span>
-         else: <span {dtPlaceholderStyle}>{placeholder}</span>}
+         else: <span style={dtPlaceholderStyle}>{placeholder}</span>}
         <span aria-hidden="true">▾</span>
       </button>
       {if isOpen:
-        <div ariaRole="dialog" aria-label={"Choose date" if label == "" else label}
-          {calCardStyle} {dtPopoverPosStyle} onEscape={isOpen = false}>
+        <div role="dialog" aria-label={"Choose date" if label == "" else label}
+          style={[calCardStyle, dtPopoverPosStyle]} onEscape={isOpen = false}>
           {children}
-          <div {dtFootStyle}>
-            <div {dtFootLeftStyle}>
-              {if hasToday: <button type="button" {btnGhost} {btnSm} onClick={onToday}>Today</button>}
-              <button type="button" {btnGhost} {btnSm} onClick={onClear}>Clear</button>
+          <div style={dtFootStyle}>
+            <div style={dtFootLeftStyle}>
+              {if hasToday: <button type="button" style={[btnGhost, btnSm]} onClick={onToday}>Today</button>}
+              <button type="button" style={[btnGhost, btnSm]} onClick={onClear}>Clear</button>
             </div>
-            <button type="button" {btnPrimary} {btnSm} onClick={isOpen = false}>Done</button>
+            <button type="button" style={[btnPrimary, btnSm]} onClick={isOpen = false}>Done</button>
           </div>
         </div>}
       {fieldFeedback(error, hint)}
@@ -2205,7 +2209,7 @@ component DatePicker:
       bind:isOpen={isOpen} onToday={value = today} onClear={value = none}>
       <Calendar embedded={true} bind:month={month} selected={value}
         today={today} minDate={minDate} maxDate={maxDate}
-        onSelect={d => (value = _)(some(d))}/>
+        onSelect={d => value = some(d)}/>
     </DatePopoverShell>
 
 def parseIntOr (raw : String) (fallback : Int) : Int :=
@@ -2219,8 +2223,8 @@ component TimezoneSelect:
   prop ariaLabel : String     = "Timezone"
   bind offsetMin : Int
   view:
-    <select aria-label={ariaLabel} value={toString(offsetMin)} {dtSelectStyle}
-      onChange={raw => (offsetMin = _)(parseIntOr(raw, offsetMin))}>
+    <select aria-label={ariaLabel} value={toString(offsetMin)} style={dtSelectStyle}
+      onChange={raw => offsetMin = parseIntOr(raw, offsetMin)}>
       {for opt in options:
         <option value={toString(opt.offsetMin)}>{opt.label}</option>}
     </select>
@@ -2283,26 +2287,26 @@ component DateTimePicker:
       onClear={value = none}>
       <Calendar embedded={true} bind:month={month} selected={dtDate(value, tzOffsetMin)}
         today={today} minDate={minDate} maxDate={maxDate}
-        onSelect={d => (value = _)(some(dtWithDate(value, d, tzOffsetMin)))}/>
-      <div {dtTimeRowStyle}>
-        <span {fieldLabelStyle}>Time</span>
-        <div {dtTimeControlsStyle}>
-          <select aria-label="Hour" value={toString(dtHour(value, tzOffsetMin))} {dtSelectStyle}
-            onChange={raw => (value = _)(some(dtWithHour(value, raw, month, today, tzOffsetMin)))}>
+        onSelect={d => value = some(dtWithDate(value, d, tzOffsetMin))}/>
+      <div style={dtTimeRowStyle}>
+        <span style={fieldLabelStyle}>Time</span>
+        <div style={dtTimeControlsStyle}>
+          <select aria-label="Hour" value={toString(dtHour(value, tzOffsetMin))} style={dtSelectStyle}
+            onChange={raw => value = some(dtWithHour(value, raw, month, today, tzOffsetMin))}>
             {for h in hourOptions: <option value={toString(h)}>{pad2Str(h)}</option>}
           </select>
           <span aria-hidden="true">:</span>
-          <select aria-label="Minute" value={toString(snapMinute(dtMinute(value, tzOffsetMin), minuteStep))} {dtSelectStyle}
-            onChange={raw => (value = _)(some(dtWithMinute(value, raw, month, today, tzOffsetMin)))}>
+          <select aria-label="Minute" value={toString(snapMinute(dtMinute(value, tzOffsetMin), minuteStep))} style={dtSelectStyle}
+            onChange={raw => value = some(dtWithMinute(value, raw, month, today, tzOffsetMin))}>
             {for m in minuteOptions(minuteStep): <option value={toString(m)}>{pad2Str(m)}</option>}
           </select>
           {if not isNonEmptyHtml(tzSlot):
-            <span {badgeNeutral}>{tzLabel if tzLabel != "" else formatTzOffset(tzOffsetMin)}</span>}
+            <span style={badgeNeutral}>{tzLabel if tzLabel != "" else formatTzOffset(tzOffsetMin)}</span>}
         </div>
       </div>
       {if isNonEmptyHtml(tzSlot):
-        <div {dtTimeRowStyle}>
-          <span {fieldLabelStyle}>Timezone</span>
+        <div style={dtTimeRowStyle}>
+          <span style={fieldLabelStyle}>Timezone</span>
           {tzSlot}
         </div>}
     </DatePopoverShell>

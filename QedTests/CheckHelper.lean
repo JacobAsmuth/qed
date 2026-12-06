@@ -140,7 +140,7 @@ macro_rules
       let base ← if ro.any (·.getId == `ro) then `(command|
         server $(Lean.mkIdent `BadDbSrv):ident:
           use $(Lean.mkIdent `db):ident : $dbNm:ident
-          read_only rpc $fn:ident($[$ps:ident : $ts:qedType],*) -> $ret:qedType:
+          readOnly rpc $fn:ident($[$ps:ident : $ts:qedType],*) -> $ret:qedType:
             requires $[$allReqs:qedExpr],*
             $s0:qedStmt)
       else `(command|
@@ -195,7 +195,7 @@ macro_rules
         component $nm:ident:
           session $(Lean.mkIdent `user):ident
           subscribe $sn:ident = $fn:ident($[$args:qedExpr],*) $[if $c:qedExpr]?:
-            on_message(_): pass
+            onMessage(_): pass
           action $act:ident: $st:qedStmt
           view: <span>ok</span>)
       wrapExpectErr msg (← if a.isSome then pure base else spliceNode base (·.isOfKind `Qed.compActionClause) #[])

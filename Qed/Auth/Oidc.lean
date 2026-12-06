@@ -64,13 +64,13 @@ abbrev nowSec : IO Nat := Prim.nowSec
 def loadNonEmptyEnv (envName : String) : IO (Option String) := do return (← Prim.getEnv envName).bind fun v => let t := trimWs v; if t.isEmpty then none else some t
 def resolveEnvWithDefault (envName : String) (default? : Option String) : IO (Option String) := do return (← loadNonEmptyEnv envName).orElse fun _ => default?
 
-def initOidcRuntime (spec : OidcAuthSpec) (baseSecrets : List String) (devMode : Bool) : IO (Option OidcRuntime) := do
+def initOidcRuntime (spec : OidcAuthSpec) (baseSecrets : List String) (devMode : Bool) (publicOrigin? : Option String := none) : IO (Option OidcRuntime) := do
   let some rawIss ← resolveEnvWithDefault spec.issuerEnv spec.issuerDefault? | return none
   let issuer := stripTrailingSlashes (trimWs rawIss); if issuer.isEmpty then return none
   let audience := (← resolveEnvWithDefault spec.audienceEnv spec.audienceDefault?).getD spec.name
   let clientId := ((← spec.clientIdEnv?.bindM (resolveEnvWithDefault · spec.clientIdDefault?)).orElse fun _ => spec.clientIdDefault?).getD audience
   let clientSecret? ← spec.clientSecretEnv?.bindM (resolveEnvWithDefault · none)
-  let publicOrigin? := (← loadNonEmptyEnv "QED_PUBLIC_ORIGIN").bind normalizePublicOrigin?
+  let publicOrigin? := publicOrigin?.bind normalizePublicOrigin?
   let sessionSecrets ← if !baseSecrets.isEmpty then pure baseSecrets else if devMode then pure [← Prim.randomHex 32] else pure []
   return some {
     cfg := { name := spec.name, issuer, audience, clientId, clientSecret?, sessionSecrets, preparedSecrets := ← prepareAuthSecrets sessionSecrets,
@@ -358,18 +358,18 @@ private def filterSessionClaims (claimNames : List String) (c : JwtClaims) : Lis
 @[noinline] def handleAuthRoute (httpExec : HttpExecFn) (rt : OidcRuntime) (req : ParsedReqHead) (pathOnly queryStr : String)
     (cookies : List (String × String)) (resolvedUser? : Option String) (resolvedClaims : List (String × String)) (isHead : Bool)
     (onCallbackAuthenticated? : Option (String → List (String × String) → IO (Except (Nat × String) (Array SetCookie))) := none)
-    (reqBody : ByteArray := ByteArray.empty) : IO (Option ByteArray) := do
+    (reqBody : ByteArray := ByteArray.empty) (corsHdrs : List (String × String) := []) : IO (Option ByteArray) := do
   let cfg := rt.cfg
   let hstsHdrs : List (String × String) := if cfg.devMode then [] else [("Strict-Transport-Security", defaultHsts)]
   let (sessCkName, txCkName, otCkName) := (sessionCookieName cfg.devMode, authTxCookieName cfg.devMode, onetapCookieName cfg.devMode)
   let jsonResp (st : Nat) (body : String) (hdrs : List (String × String) := []) :=
-    formatHttpResponse st "application/json" body.toUTF8 isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := hstsHdrs ++ hdrs)
+    formatHttpResponse st "application/json" body.toUTF8 isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := applyCorsHeaders (hstsHdrs ++ hdrs) corsHdrs)
   let redirectResp (loc : String) (hdrs : List (String × String)) :=
     formatHttpResponse 302 "text/plain; charset=utf-8" ByteArray.empty isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := ("Location", loc) :: (hstsHdrs ++ hdrs))
   let runRoute (m : ExceptT (Nat × String) IO ByteArray) : IO (Option ByteArray) := do
     match ← m.run with
     | .ok resp => return some resp
-    | .error (st, msg) => return some (formatHttpResponse st "text/plain; charset=utf-8" msg.toUTF8 isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := hstsHdrs))
+    | .error (st, msg) => return some (formatHttpResponse st "text/plain; charset=utf-8" msg.toUTF8 isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := applyCorsHeaders hstsHdrs corsHdrs))
   let requireSignKey : ExceptT (Nat × String) IO String := cfg.sessionSecrets.head?.elim (throw (500, "auth error: QED_AUTH_SECRET is not configured")) pure
   let liftErr {α : Type} (st : Nat) (x : IO (Except String α)) (fmt : String → String := id) : ExceptT (Nat × String) IO α := ExceptT.mk ((·.mapError fun e => (st, fmt e)) <$> x)
   let reqOpt {α : Type} (st : Nat) (msg : String) (o : Option α) : ExceptT (Nat × String) IO α := o.elim (throw (st, msg)) pure

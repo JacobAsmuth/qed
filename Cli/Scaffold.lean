@@ -102,6 +102,7 @@ def usage : IO UInt32 := do
   IO.print <| s!"qed v{qedVersion}, a verified full-stack web toolchain\n\nUsage: qed <command>\n\n" ++ String.join ([
     ("dev", "watch + rebuild + serve with live-reload"),
     ("build", "production build → dist/ (JS client + native server, verified)"),
+    ("client [out]", "generate a typed client SDK (`--lang ts`, `--mod`, `--server`)"),
     ("start|preview", "serve the build"), ("serve <dir>", "serve a static directory natively"),
     ("lsp", "start the Qed Language Server (stdio JSON-RPC over lake serve)"),
     ("setup", "download & cache Lean (elan) and the prebuilt Qed SDK"),

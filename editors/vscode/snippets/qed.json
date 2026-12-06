@@ -54,7 +54,7 @@
       "  dev local",
       "",
       "  table ${2:items}:",
-      "    id : Nat primary_key",
+      "    id : Nat primaryKey",
       "    ownerId : String immutable where 1 <= ownerId.length <= 64",
       "    body : String where 1 <= body.length <= 2000",
       "    policy read, write requires some(row.ownerId) == ctx.userId"

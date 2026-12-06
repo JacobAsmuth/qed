@@ -482,16 +482,16 @@ private def testCloudDeployEndToEnd (c : TestChecker) : IO Unit := do
       forList [("first-deploy", "firstfail1"), ("retry after failed first-deploy", "firstfail2")] fun (lbl, rev) => do
         c.checkAll [(s!"{lbl} aborts on /_qed/health 500", !(← roll (mkTestPlan freshKey rev [.us_central1] [] ["FIRST_KEY"] [] []) s!"img:{rev}").isOk),
           (s!"{lbl} leaves edgeRouter ungranted", !hasBind (polOf (← stRef.get) (svcPath freshKey)) GcpRole.runInvoker.gcpName edgeMember)]
-      -- 8. Private team_only preview + sibling PR #43 + PR #42 preview teardown + prod teardown no-op
+      -- 8. Private teamOnly preview + sibling PR #43 + PR #42 preview teardown + prod teardown no-op
       stRef.modify fun s => { s with reqs := #[], uploads := [], healthStatus := 200 }
       let (prevKey42, prevKey43) : DeployKey × DeployKey := ({ prodKey with env := .preview ⟨42, by decide⟩ }, { prodKey with env := .preview ⟨43, by decide⟩ })
-      let prevPlan42 := mkTestPlan prevKey42 "prev42aa" [.us_central1] ["https://api.stripe.com"] ["PREV_TOKEN"] ["DemoDb", "ExtraDb"] ["/app.0123456789ab.mjs"] .team_only
+      let prevPlan42 := mkTestPlan prevKey42 "prev42aa" [.us_central1] ["https://api.stripe.com"] ["PREV_TOKEN"] ["DemoDb", "ExtraDb"] ["/app.0123456789ab.mjs"] .teamOnly
       let prevPlan43 := mkTestPlan prevKey43 "prev43bb" [.us_central1] [] ["PREV_TOKEN"] [] []
-      c.check "team_only preview plan uses private assets" (!prevPlan42.assetsArePublic)
-      c.expectOk "deploy PR #42 team_only preview" (← roll prevPlan42 "img:pr42") fun _ => do
+      c.check "teamOnly preview plan uses private assets" (!prevPlan42.assetsArePublic)
+      c.expectOk "deploy PR #42 teamOnly preview" (← roll prevPlan42 "img:pr42") fun _ => do
         let st42 ← stRef.get; let privBucket := assetBucketName prevKey42 false; let privPol := polOf st42 s!"/storage/v1/b/{privBucket}/iam"
-        c.checkAll [("team_only preview uploads to private bucket with private Cache-Control", st42.uploads.any fun u => u.bucket == privBucket && u.cacheControl.startsWith "private,"),
-          ("team_only preview binds edgeRouter (NOT allUsers) on private bucket", hasBind privPol "roles/storage.legacyObjectReader" edgeMember && !privPol.bindings.any (·.members.contains "allUsers"))]
+        c.checkAll [("teamOnly preview uploads to private bucket with private Cache-Control", st42.uploads.any fun u => u.bucket == privBucket && u.cacheControl.startsWith "private,"),
+          ("teamOnly preview binds edgeRouter (NOT allUsers) on private bucket", hasBind privPol "roles/storage.legacyObjectReader" edgeMember && !privPol.bindings.any (·.members.contains "allUsers"))]
         c.expectOk "deploy PR #43 preview" (← roll prevPlan43 "img:pr43") fun _ => do
           let getExcs (st : MockGcpState) := (st.denyPolicies.lookup (denyKeyFor prodKey.shard.nonProdProjectId "deny-qed-secrets-public")).map parseDenyExceptionPrincipals |>.getD []
           let excsBefore := getExcs (← stRef.get)

@@ -18,7 +18,7 @@ auth ManagedAuth:
 database NotesDb:
   managed postgres
   table notes:
-    id      : Nat    primary_key
+    id      : Nat    primaryKey
     ownerId : String immutable where 1 <= ownerId.length <= 64
     body    : String           where 1 <= body.length <= 500
     policy read, write requires some(row.ownerId) == ctx.userId
@@ -27,13 +27,13 @@ database EphemeralPreviewDb:
     preview ephemeral
     dev local "custom_dev"
   table items:
-    id   : Nat    primary_key
+    id   : Nat    primaryKey
     name : String where 1 <= name.length <= 100
 database SplitPreviewDb:
   postgres secret("DATABASE_URL")
   preview  postgres secret("PREVIEW_DB_URL")
   table t:
-    id : Nat primary_key
+    id : Nat primaryKey
 server NotesApi:
   use auth : ManagedAuth
   use db   : NotesDb
@@ -57,11 +57,11 @@ deploy NotesDeploy:
   compute performance
   timeout 5m
   preview:
-    on_pr      true
+    onPr      true
     subdomain  "preview"
-    protection team_only
+    protection teamOnly
     ttl        7d
-  invariant privatePreview:  preview.protection == team_only and preview.protection != .pub
+  invariant privatePreview:  preview.protection == teamOnly and preview.protection != .pub
   invariant hasProdDomain:   domain.isSome and preview.subdomain.isSome
   invariant includesCentral: us_central1 in regions
   invariant perfTier:        compute == performance
@@ -109,7 +109,7 @@ bad_deploy "`deploy BadPublicPreview`: `auth ManagedAuth` uses `managed` auth" B
 database BadLocalDb:
   local "prod_ephemeral"
   table t:
-    id : Nat primary_key
+    id : Nat primaryKey
 server BadLocalSrv:
   use db : BadLocalDb
   rpc ping() -> Bool: return true
@@ -124,12 +124,12 @@ auth BadMixedAuth:
   issuer env("X", "http://127.0.0.1:8001")
 bad_db_raw "cannot combine a default endpoint with `prod` in `database BadDefaultProdDb`" BadDefaultProdDb : postgres secret("DEFAULT_URL") || prod postgres secret("PROD_URL") ||
   table t:
-    id : Nat primary_key
+    id : Nat primaryKey
 bad_db_raw "cannot override `prod` inside `managed postgres:` in `database BadManagedProdDb`" BadManagedProdDb :
   managed postgres:
     prod local "bad_prod"
   || table t:
-      id : Nat primary_key
+      id : Nat primaryKey
 bad_deploy "Invariant `BadInv.wrongTier` failed" BadInv NotesApp : compute standard || invariant wrongTier: compute == xlarge
 bad_deploy "Unknown identifier `bogus_field`" BadInvField NotesApp : invariant badField: bogus_field == none
 bad_deploy "`timeout` requires whole seconds (got `500ms`)" BadSubSecTimeout NotesApp : timeout 500ms
@@ -144,7 +144,7 @@ deploy SpacedUnitDeploy:
   app NotesApp
   timeout 5 m
   preview:
-    on_pr true
+    onPr true
     ttl 7 d
 check_decls [SpacedUnitDeploy.spec_valid]
 end CloudChecks

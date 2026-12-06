@@ -60,7 +60,7 @@ server Catalog:
 
   rpc findAt(idx: Nat) -> Book?:
     ensures result.slot == idx
-    if idx < books.size and books[idx].slot == idx:
+    if idx < books.length and books[idx].slot == idx:
       return books[idx]
     return none
 
@@ -72,7 +72,7 @@ server Catalog:
     requires 1 <= qty <= 50
     ensures result.slot == idx, result.stock < 10000
     atomic:
-      if idx >= books.size: return fail(.notFound)
+      if idx >= books.length: return fail(.notFound)
       if books[idx].slot != idx: return fail(.notFound)
       if books[idx].stock < qty: return fail(.outOfStock)
       let bookId = books[idx].id
@@ -81,7 +81,7 @@ server Catalog:
       params=[bookId, toString(qty)])) catch _:
       D1Result(success=false)
     atomic:
-      if idx >= books.size: return fail(.notFound)
+      if idx >= books.length: return fail(.notFound)
       if books[idx].slot != idx: return fail(.notFound)
       if books[idx].stock < qty: return fail(.outOfStock)
       books[idx].stock -= qty
@@ -93,8 +93,8 @@ server Catalog:
     requires 1 <= id.length <= 64, 1 <= title.length <= 200, stock <= 10000
     ensures result.id == id, result.stock == stock
     await GcpStorage.upload(gcsBucket, f"covers/{id}.png", coverPng)?
-    if books.size >= 1000: return fail(.catalogFull)
-    let nb = Book(slot=books.size, id=id, title=title, stock=stock)
+    if books.length >= 1000: return fail(.catalogFull)
+    let nb = Book(slot=books.length, id=id, title=title, stock=stock)
     books.push(nb)
     return nb
 
@@ -148,9 +148,9 @@ component BookRow:
   prop book : Book
   event onOrder
   view:
-    <li {rowStyle} class="book-row">
+    <li style={rowStyle} class="book-row">
       <Ui.LinkButton href={R.detail(book.slot)} variant={.ghost} size={.sm}>{book.title}</Ui.LinkButton>
-      <div {rowActions}>
+      <div style={rowActions}>
         <Ui.Badge tone={.success if book.stock > 0 else .danger}>Stock: {book.stock}</Ui.Badge>
         <Ui.Button variant={.primary} size={.sm} disabled={book.stock == 0} onClick={onOrder}>Order copy</Ui.Button>
       </div>
@@ -185,39 +185,43 @@ component Storefront:
     if user.isSome:
       statusMsg = "Ordering..."
       let updated = await Catalog.order(idx, 1) catch:
-        case .outOfStock:  statusMsg = "Order failed: out of stock"
-        case .notFound:    statusMsg = "Order failed: book not found"
-        case .failed(err): statusMsg = f"Order failed: {err}"
-      books = books.map(arr => arr.set(idx, updated) if idx < arr.size else arr)
+        case .outOfStock:
+          statusMsg = "Order failed: out of stock"
+          return
+        case .notFound:
+          statusMsg = "Order failed: book not found"
+          return
+        case .failed(err):
+          statusMsg = f"Order failed: {err}"
+          return
+      books = books.map(arr => arr.set(idx, updated) if idx < arr.length else arr)
       lastSlot = some(idx)
       lastOrdered = some(updated)
       statusMsg = f"Ordered {updated.title}"
 
   view:
-    <main {Ui.Theme} {shell} class="cloudbooks">
-      <nav {topnav} class="topnav">
+    <main style={[Ui.Theme, shell]} class="cloudbooks">
+      <nav style={topnav} class="topnav">
         <Ui.LinkButton href={R.catalog} variant={.ghost} size={.sm}>CloudBooks</Ui.LinkButton>
         {match user:
           case some(u): <Ui.Badge tone={.success}>{u}</Ui.Badge>
           case none:    <Ui.Badge tone={.neutral}>Guest</Ui.Badge>}
       </nav>
       {if statusMsg != "":
-        <div {statusWrap}>
-          <Ui.Alert tone={.danger if Qed.Str.startsWith(statusMsg, "Order failed") else .info}>
-            {statusMsg}
-          </Ui.Alert>
-        </div>}
+        <Ui.Alert tone={.danger if statusMsg.startsWith("Order failed") else .info} style={statusWrap}>
+          {statusMsg}
+        </Ui.Alert>}
       {match route:
         case .catalog:
           <section class="catalog">
             <Ui.Card title="Verified Cloud Bookstore" subtitle="Transactional RPC catalog with verified stock bounds">
               <Await of={books} as={arr} err={e}
-                loading={<div {loadingRow}><Ui.Spinner size={.sm} label="Loading catalog"/><span>Loading catalog...</span></div>}
+                loading={<div style={loadingRow}><Ui.Spinner size={.sm} label="Loading catalog"/><span>Loading catalog...</span></div>}
                 failed={<Ui.Alert tone={.danger} title="Catalog error">{e}</Ui.Alert>}>
                 {if arr.isEmpty:
                   <Ui.EmptyState title="Catalog is empty" description="No books are currently listed."/>
                 else:
-                  <ul {bookList} class="books">{for b in arr:
+                  <ul style={bookList} class="books">{for b in arr:
                     <BookRow key={b.id} book={b} onOrder={.orderOne(b.slot)}/>}</ul>}
               </Await>
             </Ui.Card>
@@ -225,7 +229,7 @@ component Storefront:
         case .detail(_):
           <section class="detail">
             <Await of={current} as={b} err={e}
-              loading={<div {loadingRow}><Ui.Spinner size={.sm} label="Loading book"/><span>Loading book...</span></div>}
+              loading={<div style={loadingRow}><Ui.Spinner size={.sm} label="Loading book"/><span>Loading book...</span></div>}
               failed={<Ui.Alert tone={.danger} title="Book error">{e}</Ui.Alert>}>
               <BookDetail book={b}/>
             </Await>

@@ -41,13 +41,13 @@ server CheckedSrv:
     return qty
 server OtherSrv:
   rpc ping() -> Nat: return 1
-bad_comp_sess "RPC `CheckedSrv.buy` precondition `1 <= qty <= 50` could not be proved here:\n  • must satisfy:  1 <= 0 and 0 <= 50" BadClientRequiresParam : if user.isSome: let _ = await CheckedSrv.buy(0) catch: case _: pass
-bad_comp "RPC `CheckedSrv.buy` requires an authenticated session (`ctx.userId != none`), but `BadClientRequiresAuth` has no `session` field." BadClientRequiresAuth : action go: let _ = await CheckedSrv.buy(1) catch: case _: pass || view: <span>ok</span>
+bad_comp_sess "RPC `CheckedSrv.buy` precondition `1 <= qty <= 50` could not be proved here:\n  • must satisfy:  1 <= 0 and 0 <= 50" BadClientRequiresParam : if user.isSome: let _ = await CheckedSrv.buy(0) catch: case _: return
+bad_comp "RPC `CheckedSrv.buy` requires an authenticated session (`ctx.userId != none`), but `BadClientRequiresAuth` has no `session` field." BadClientRequiresAuth : action go: let _ = await CheckedSrv.buy(1) catch: case _: return || view: <span>ok</span>
 bad_comp_sess "`await CheckedSrv.buy(...)` has unhandled domain error(s): .limitReached" BadClientNonExhaustiveCatch :
   if user.isSome:
     let _ = await CheckedSrv.buy(1) catch:
-      case .soldOut:   pass
-      case .failed(_): pass
+      case .soldOut:   return
+      case .failed(_): return
 component CallsOther:
   state v : Resource Nat
   action go: v = await OtherSrv.ping()
@@ -63,9 +63,9 @@ component InvariantSatisfiesRequires:
   action purchase:
     if not user.isSome: return
     let got = await CheckedSrv.buy(qty) catch:
-      case .soldOut:      pass
-      case .limitReached: pass
-      case .failed(_):    pass
+      case .soldOut:      return
+      case .limitReached: return
+      case .failed(_):    return
     bought = got
   view: <span>{bought}</span>
 server QuerySrv:
@@ -92,24 +92,24 @@ bad_ext "`external BadAuthWs` declares client-usable `ws` channels and cannot at
 bad_srv "Channel `ensures` postcondition failed at `emit`:\n  • must satisfy:  99 <= 50" BadEmitSrv :
   channel bounded() -> Nat:
     ensures event <= 50
-    on_join: pass
+    onJoin: pass
   || rpc pushBad() -> Unit: bounded.emit(99); return ()
 server WsCheckSrv:
   channel gauge(room: Nat) -> Nat:
     requires ctx.userId != none, room <= 10
     ensures event <= 50
-    on_join: pass
-    on_send(v: Nat):
+    onJoin: pass
+    onSend(v: Nat):
       requires v <= 50
       gauge.emit(room, v)
-    on_leave: pass
+    onLeave: pass
 bad_comp_sub "RPC `WsCheckSrv.gauge` requires an authenticated session (`user != none`)" BadSubNoAuth g = WsCheckSrv.gauge(1)
 bad_comp_sub "RPC `WsCheckSrv.gauge` precondition `room <= 10` could not be proved here:\n  • must satisfy:  99 <= 10" BadSubBadParam g = WsCheckSrv.gauge(99) if user.isSome
 bad_comp_sub "RPC `WsCheckSrv.gauge.send` precondition `v <= 50` could not be proved here:\n  • must satisfy:  77 <= 50" BadSendParam g = WsCheckSrv.gauge(1) if user.isSome || go : g.send(77)
 component SubOtherWs:
   session user
   subscribe g = WsCheckSrv.gauge(1) if user.isSome:
-    on_message(_): pass
+    onMessage(_): pass
   view: <span>ok</span>
 bad_fs "`fullstack BadWsFs` mounts `server CheckedSrv`, but client `SubOtherWs` subscribes to WebSocket channel `WsCheckSrv.gauge` on unmounted server `WsCheckSrv`" BadWsFs CheckedSrv SubOtherWs
 component VerifiedWsEnsures:
@@ -117,7 +117,7 @@ component VerifiedWsEnsures:
   state lastVal : Nat = 0
   invariant lastBounded: lastVal <= 50
   subscribe g = WsCheckSrv.gauge(1) if user.isSome:
-    on_message(v): lastVal = v
+    onMessage(v): lastVal = v
   action sendOk(n: Nat): if n <= 50: g.send(n)
   view: <span>{lastVal}</span>
 bad_srv "Server invariant `hitsBounded` failed in `POST /bad`:\n  • must satisfy:  hits + 5 <= 10" BadHttpRouteInv : state hits : Nat = 0 || invariant hitsBounded: hits <= 10 || post "/bad": hits += 5; return text("oops")
@@ -156,7 +156,7 @@ server stateless RedactedHub:
         blindTo raw.{secretLocation, secretPack}
       let isSpy = ctx.userId.getD("") in raw.spyIds
       return { code = code, secretLocation = none if isSpy else some(raw.secretLocation), secretPack = none if isSpy else some(raw.secretPack), isSpy = isSpy }
-    on_join: pass
+    onJoin: pass
   rpc pushState(code: String, loc: String, pack: String, spies: String[]) -> Unit:
     requires ctx.userId != none
     room.emit(code, { code = code, secretLocation = loc, secretPack = pack, spyIds = spies })
@@ -200,14 +200,14 @@ server GuardedApi:
       hits += n
       return hits
   fn formatGreeting(who: String) -> String: return f"hi {who}"
-  read_only fn readHitsHelper() -> Nat!:
+  readOnly fn readHitsHelper() -> Nat!:
     atomic: return hits
   fn mintAndHash(uid: String) -> (String, String)!:
     let tok = Qed.Server.mintBearerToken(uid, 3600)?
     let digest = Qed.Server.hashBearerToken(tok)
     return (tok, digest)
-  read_only rpc readHits() -> Nat!: return readHitsHelper()?
-  read_only rpc billingUrl() -> Qed.Url: return url("https://billing.example.com/portal")
+  readOnly rpc readHits() -> Nat!: return readHitsHelper()?
+  readOnly rpc billingUrl() -> Qed.Url: return url("https://billing.example.com/portal")
   rpc hello() -> String!:
     requires auth(uid)
     let n = bump(1)?
@@ -228,11 +228,11 @@ server GuardedApi:
     let tag = ctx.queryParam("tag").getD("none")
     return text(f"{tag}:{req.msg}")
   channel feed() -> String:
-    on_join: pass
-    on_send(msg: String): feed.emit(msg)
+    onJoin: pass
+    onSend(msg: String): feed.emit(msg)
 check_decls [Qed.Server.ApiError.wireMessage_prod_5xx]
-bad_srv "`read_only rpc badMut` is not read-only: it mutates server state" BadReadOnlyMutSrv : state x : Nat = 0 || read_only rpc badMut() -> Nat: x += 1; return x
-bad_srv "`read_only rpc badCookie` is not read-only: it sets or clears cookies" BadReadOnlyCookieSrv : read_only rpc badCookie() -> Unit: setCookie("a", "b")
+bad_srv "`readOnly rpc badMut` is not read-only: it mutates server state" BadReadOnlyMutSrv : state x : Nat = 0 || readOnly rpc badMut() -> Nat: x += 1; return x
+bad_srv "`readOnly rpc badCookie` is not read-only: it sets or clears cookies" BadReadOnlyCookieSrv : readOnly rpc badCookie() -> Unit: setCookie("a", "b")
 
 /-! ## Phase 3 Tests: Richer `external`, `service`, `Crypto`/`Time`/`Random`/`secret`, Default Params, Guard-`let`, `prove:` -/
 schema StripeCheckoutReq:
@@ -243,7 +243,7 @@ schema StripeCheckoutReq:
 external SecretManagerApi:
   base "https://secretmanager.googleapis.com"
   auth gcpMetadata
-  ssrf_guard
+  ssrfGuard
   post "/v1/projects/{project}/secrets" createSecret(project: String, query("secretId") secretId: String, body: Json) -> Json ok [200, 201, 409]
   post "/v1/projects/{project}/secrets/{id}:addVersion" addVersion(project: String, id: String, body: Json) -> Json
   get "/v1/projects/{project}/secrets" listSecrets(project: String, query pageSize: Nat?, query filter: String?) -> Json
@@ -257,7 +257,7 @@ external GuardedLocalApi:
   get "/ping" ping() -> String
 external UnguardedLocalApi:
   base "http://127.0.0.1:1"
-  ssrf_guard false
+  ssrfGuard false
   get "/ping" ping() -> String
 bad_ext "`Form(T)` is only supported for HTTP request body parameters, not response types" BadFormRetApi : base "https://api.example.com" || get "/bad" bad() -> Form(StripeCheckoutReq)
 bad_ext "HTTP status code `999` in `ok [...]` must be between 100 and 599" BadOkStatusApi : base "https://api.example.com" || get "/bad" bad() -> String ok [200, 999]
@@ -282,15 +282,15 @@ service Webhooks:
         let some(ts) = Qed.Str.parseNat?(tsStr) else return none
         return some((ts, sig))
       case _: return none
-  read_only fn verifyWithKey(key: Secret, payload: String, sigHeader: String, toleranceSec: Nat = 300) -> Bool:
+  readOnly fn verifyWithKey(key: Secret, payload: String, sigHeader: String, toleranceSec: Nat = 300) -> Bool:
     let some((ts, v1)) = parseSigHeader(sigHeader) else return false
     let now = Time.nowSec()
     if absDiff(now, ts) > toleranceSec: return false
     let expected = Crypto.hmacSha256Hex(key, f"{ts}.{payload}")
     return Crypto.constEq(v1, expected)
-  read_only fn verifyStripe(payload: String, sigHeader: String, toleranceSec: Nat = 300) -> Bool!:
+  readOnly fn verifyStripe(payload: String, sigHeader: String, toleranceSec: Nat = 300) -> Bool!:
     return verifyWithKey(signingKey, payload, sigHeader, toleranceSec)
-  read_only fn issueNonce(seed: Nat) -> Nat!:
+  readOnly fn issueNonce(seed: Nat) -> Nat!:
     ensures result % 2 == 1
       prove: exact doublePlus_odd seed
     let _tok = Random.hex(16)
@@ -299,7 +299,7 @@ service Webhooks:
     return doublePlus(seed)
 service BillingSvc:
   use hooks : Webhooks
-  read_only fn checkEvent(payload: String, sig: String) -> Bool!: return hooks.verifyStripe(payload, sig)?
+  readOnly fn checkEvent(payload: String, sig: String) -> Bool!: return hooks.verifyStripe(payload, sig)?
   fn syncSecret(project: String, id: String, raw: String) -> Json!:
     let _ = await SecretManagerApi.createSecret(project, id, Json.obj([].toList))?
     let payload = Json.obj([("payload", Json.obj([("data", Json.str(Base64.encodeString(raw)))].toList))].toList)
@@ -308,8 +308,8 @@ service BillingSvc:
 server stateless ServiceHost:
   use billing : BillingSvc
   use hooks : Webhooks
-  read_only rpc verifyWebhook(payload: String, sig: String) -> Bool!: return billing.checkEvent(payload, sig)?
-  read_only rpc getOddToken(n: Nat) -> Nat!:
+  readOnly rpc verifyWebhook(payload: String, sig: String) -> Bool!: return billing.checkEvent(payload, sig)?
+  readOnly rpc getOddToken(n: Nat) -> Nat!:
     ensures result % 2 == 1
       prove: exact doublePlus_odd n
     let _ = hooks.issueNonce(n)?
@@ -321,14 +321,14 @@ server stateless ServiceHost:
     let res = await billing.syncSecret(project, id, raw)?
     return res.render
 
-/-! ## Effect-Aware Contracts (`no_http`, `no_decrypt`, `no_crypto`, `no_db_write`, `ensures_fails`) & Service/Server `example` Blocks -/
+/-! ## Effect-Aware Contracts (`noHttp`, `noDecrypt`, `noCrypto`, `noDbWrite`, `ensuresFails`) & Service/Server `example` Blocks -/
 external ItemSyncApi:
   base "https://items.example.com"
   post "/v1/sync/{id}" syncOne(id: String) -> String
 database ExVaultDb:
   local "ex_vault_checks"
   table vault_items:
-    id      : String primary_key immutable where 1 <= id.length <= 64
+    id      : String primaryKey immutable where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 64
     label   : String where 1 <= label.length <= 120
     payload : encrypted(String, key = secret("VAULT_KEY"))
@@ -336,34 +336,34 @@ database ExVaultDb:
 service BatchSyncSvc:
   let region = env("SYNC_REGION", "us-west1")
   fn syncAll(ids: String[]) -> Nat!:
-    if ids == []: no_http
-    no_db_write
-    no_crypto
+    if ids == []: noHttp
+    noDbWrite
+    noCrypto
     for id in ids:
       let _ = await ItemSyncApi.syncOne(id)?
     return ids.size
   fn rejectEmpty(name: String) -> String!:
-    if name == "": ensures_fails 400
-    no_http, no_crypto, no_db_write
+    if name == "": ensuresFails 400
+    noHttp, noCrypto, noDbWrite
     if name == "": return fail(400, "empty name")
     return f"{region}:{name}"
   example emptyNoHttp:
     call syncAll([])
     expect ok(0)
-    expect http_calls == 0
+    expect httpCalls == 0
   example batchCallsUpstream:
     with http POST "https://items.example.com/v1/sync/a" => 200 "ok"
     with http POST "https://items.example.com/v1/sync/b" => 200 "ok"
     call syncAll(["a", "b"])
     expect ok(2)
-    expect http_calls == 2
+    expect httpCalls == 2
     expect http[0].method == "POST"
     expect http[0].url == "https://items.example.com/v1/sync/a"
   example upstreamErrorPropagates:
     with http POST "https://items.example.com/v1/sync/bad" => error(502, "upstream down")
     call syncAll(["bad"])
     expect error(502)
-    expect http_calls == 1
+    expect httpCalls == 1
   example customEnvRegion:
     with env "SYNC_REGION" = "eu-central1"
     call rejectEmpty("alpha")
@@ -375,28 +375,28 @@ server VaultExApi:
   use syncer : BatchSyncSvc
   state counter : Nat = 0
   invariant counterCap: counter <= 100
-  read_only rpc listMeta() -> ExVaultDb.vault_items.Meta[]!:
+  readOnly rpc listMeta() -> ExVaultDb.vault_items.Meta[]!:
     requires auth(uid)
-    no_http, no_decrypt, no_db_write
+    noHttp, noDecrypt, noDbWrite
     return await db.vault_items.where(r => r.ownerId == uid).orderBy("id").selectMeta()?
   rpc saveItem(id: String, label: String, payload: String) -> ExVaultDb.vault_items!:
     requires auth(uid), 1 <= id.length <= 64, 1 <= label.length <= 120, 1 <= uid.length <= 64
-    no_http
+    noHttp
     return await db.vault_items.insert(id = id, ownerId = uid, label = label, payload = payload)?
   rpc bumpAndStamp() -> Nat!:
     requires auth
-    no_http, no_db_write
+    noHttp, noDbWrite
     let now = Time.nowMs()
     setCookie("last_seen", f"{now}")
     atomic:
       if counter < 100: counter += 1
       return counter
   get "/health":
-    no_http, no_db_write, no_crypto
+    noHttp, noDbWrite, noCrypto
     return text("alive")
   post "/echo":
     requires auth
-    no_http, no_db_write
+    noHttp, noDbWrite
     let hdr = if let some(h) = ctx.header("x-tag"): h else: "none"
     return text(f"{hdr}:{ctx.query}:{ctx.body}")
   example seedAndListMeta:
@@ -404,15 +404,15 @@ server VaultExApi:
     with db vault_items = [{ id = "v1", ownerId = "alice", label = "prod-db", payload = "sec1" }, { id = "v2", ownerId = "bob", label = "other", payload = "sec2" }]
     call listMeta()
     expect ok([{ id = "v1", ownerId = "alice", label = "prod-db" }])
-    expect decrypt_calls == 0
-    expect http_calls == 0
+    expect decryptCalls == 0
+    expect httpCalls == 0
   example insertEncryptsAndPersists:
     with env "VAULT_KEY" = "test-vault-key"
     with user = "alice"
     call saveItem("v9", "api-key", "secret-val")
     expect ok
-    expect encrypt_calls == 1
-    expect db_count("vault_items") == 1
+    expect encryptCalls == 1
+    expect dbCount("vault_items") == 1
   example insertMissingKeyFails:
     with user = "alice"
     call saveItem("v9", "api-key", "secret-val")
@@ -435,23 +435,23 @@ server VaultExApi:
     with body = "hi"
     post "/echo"
     expect status == 200
-bad_svc "Server invariant `no_http` failed in `sneaky`" BadNoHttpSvc :
+bad_svc "Server invariant `noHttp` failed in `sneaky`" BadNoHttpSvc :
   fn sneaky(id: String) -> String!:
-    no_http
+    noHttp
     return await ItemSyncApi.syncOne(id)?
-bad_db "Server invariant `no_decrypt` failed in `readSecret`" ExVaultDb :
-  read_only rpc readSecret() -> ExVaultDb.vault_items[]!:
+bad_db "Server invariant `noDecrypt` failed in `readSecret`" ExVaultDb :
+  readOnly rpc readSecret() -> ExVaultDb.vault_items[]!:
     requires auth(uid)
-    no_decrypt
+    noDecrypt
     return await db.vault_items.where(r => r.ownerId == uid).select()?
-bad_db "Server invariant `no_db_write` failed in `sneakyInsert`" ExVaultDb :
+bad_db "Server invariant `noDbWrite` failed in `sneakyInsert`" ExVaultDb :
   rpc sneakyInsert(id: String, label: String, payload: String) -> ExVaultDb.vault_items!:
     requires auth(uid), 1 <= id.length <= 64, 1 <= label.length <= 120, 1 <= uid.length <= 64
-    no_db_write
+    noDbWrite
     return await db.vault_items.insert(id = id, ownerId = uid, label = label, payload = payload)?
-bad_svc "Server postcondition `ensures ensures_fails 400` failed in `actuallySucceeds`" BadEnsuresFailsSvc :
+bad_svc "Server postcondition `ensures ensuresFails 400` failed in `actuallySucceeds`" BadEnsuresFailsSvc :
   fn actuallySucceeds(n: Nat) -> Nat!:
-    ensures_fails 400
+    ensuresFails 400
     return n + 1
 bad_svc "proved that the proposition" BadSrvExampleSvc : fn inc(n: Nat) -> Nat!: return n + 1 ||
   example wrongResult:
@@ -486,7 +486,7 @@ service RetryLoopSvc:
       return res
     return fail(503, lastErr)
   fn collectFiltered(xs: Nat[]) -> Nat!:
-    no_http
+    noHttp
     let mut total = 0
     for x in xs:
       if x == 0: continue
@@ -507,7 +507,7 @@ server WorkerLoopSrv:
   state processed : Nat = 0
   state pending   : Nat = 3
   every 5s drainOne -> Bool:
-    no_http, no_decrypt
+    noHttp, noDecrypt
     let mut didWork = false
     atomic:
       if pending > 0:
@@ -516,15 +516,15 @@ server WorkerLoopSrv:
         didWork = true
     return didWork
   every 30s heartbeat:
-    no_http, no_decrypt
+    noHttp, noDecrypt
     atomic: processed += 0
 bad_ext "has no matching `where region : Enum` or `where region in [...]` allowlist" BadMissingBaseWhere : base "https://{region}-run.googleapis.com" || get "/ping" ping(region: String) -> String
 bad_ext "must be a unit `enum`" BadPayloadEnumWhere : base "https://{p}.example.com" where p : PayloadEnum || get "/ping" ping(p: PayloadEnum) -> String
 bad_ext "invalid expanded `base` origin" BadExpandedOrigin : base "https://{host}.example.com" where host in ["good", "bad@evil"] || get "/ping" ping(host: String) -> String
 bad_ext "requires a matching parameter `region` on endpoint `ping`" BadMissingEndpointBaseParam : base "https://{region}-run.googleapis.com" where region : CloudRegion || get "/ping" ping() -> String
-bad_srv "Server invariant `no_http` failed in `badJob`" BadEveryNoHttpSrv :
+bad_srv "Server invariant `noHttp` failed in `badJob`" BadEveryNoHttpSrv :
   every 10s badJob -> Bool:
-    no_http
+    noHttp
     let _ = await PingApi.ping()
       catch _err: return false
     return true
@@ -551,13 +551,13 @@ service ErgoAndKernelSvc:
     return j.strAtD("name", "empty")
   /-- Dispatch a JSON webhook alert and prove no DB write / decrypt / crypto effects. -/
   fn dispatchJsonAlert(url: WebhookUrl, msg: String) -> String!:
-    no_db_write, no_decrypt, no_crypto
+    noDbWrite, noDecrypt, noCrypto
     let payload = Json.object([("msg", .str(msg)), ("tags", Json.array([.str("alert")]))])
     let resp : Json = await Qed.Server.Webhook.postJson(url, payload)?
     return resp.strAtD("status", "sent")
   /-- Dispatch a raw bytes webhook alert and prove no DB write / decrypt / crypto effects. -/
   fn dispatchBytesAlert(url: WebhookUrl, raw: Bytes) -> Nat!:
-    no_db_write, no_decrypt, no_crypto
+    noDbWrite, noDecrypt, noCrypto
     let resp = await Qed.Server.Webhook.postBytes(url, "application/octet-stream", raw)?
     return resp.size
   /-- Trailing `?` ergonomics: `arr[0]?`, user `plan.orderBy?`, Json `.obj?`/`.str?`, local `x?`. -/
@@ -617,9 +617,9 @@ service ErgoAndKernelSvc:
   example listMutAndJsonObjWork:
     call buildJsonList(["a", "b"], "k")
     expect result == .ok(Json.arr([Json.obj([("tag", .str("k")), ("v", .str("a"))]), Json.obj([("tag", .str("k")), ("v", .str("b"))])]))
-bad_svc "Server invariant `no_http` failed in `badWebhookNoHttp`" BadWebhookNoHttpSvc :
+bad_svc "Server invariant `noHttp` failed in `badWebhookNoHttp`" BadWebhookNoHttpSvc :
   fn badWebhookNoHttp(url: WebhookUrl) -> String!:
-    no_http
+    noHttp
     let resp : Json = await Qed.Server.Webhook.postJson(url, Json.null)?
     return resp.render
 /-- Stateful server verifying doc comments, multiline `rpc` signature, and tuple `let` across `atomic:`. -/
@@ -648,7 +648,7 @@ external MetaStatusExt:
 database MetaPolicyDb:
   url secret("META_TEST_DB_URL")
   table entries:
-    id      : String primary_key where 1 <= id.length <= 32
+    id      : String primaryKey where 1 <= id.length <= 32
     ownerId : String immutable   where 1 <= ownerId.length <= 32
     payload : encrypted(String, key = secret("META_TEST_ENC_KEY"))
     policy read, write requires some(row.ownerId) == ctx.userId
@@ -663,12 +663,12 @@ server stateless MetaGuardedApi:
   get "/api/me":
     requires auth(uid)
     return text(uid)
-  read_only rpc health() -> String:
-    no_http, no_db_write, no_proc, no_fs
+  readOnly rpc health() -> String:
+    noHttp, noDbWrite, noProc, noFs
     return "ok"
-  read_only rpc whoami() -> String:
+  readOnly rpc whoami() -> String:
     requires auth(uid)
-    no_http, no_db_write, no_proc, no_fs
+    noHttp, noDbWrite, noProc, noFs
     return uid
   every 5s pollWorkerJob -> Bool:
     await Time.sleep(10ms)
@@ -680,7 +680,7 @@ server stateless MetaGuardedApi:
 
 service EffectfulWorkerSvc:
   fn pollHealthWithBackoff(url: WebhookUrl) -> (UInt32, String, Nat)!:
-    no_proc, no_fs, no_db_write
+    noProc, noFs, noDbWrite
     let t0 = Time.nowMs()
     await Time.sleep(250ms)
     let resp = await Http.getOidc(url)?
@@ -688,7 +688,7 @@ service EffectfulWorkerSvc:
     return (resp.status, (String.fromUTF8?(resp.body)).getD(""), t1 - t0)
 
   fn runBuildInTmp(cfgFile: String) -> String!:
-    no_http, no_db_write
+    noHttp, noDbWrite
     let initCfg = await Fs.readText(cfgFile)?
     let dir = await Fs.mktempDir("build-")?
     let subDir = f"{dir}/out"
@@ -710,8 +710,8 @@ service EffectfulWorkerSvc:
     with http GET "https://my-app.a.run.app/health" => 200 "healthy"
     call pollHealthWithBackoff(Qed.Server.WebhookUrl.make("https://my-app.a.run.app/health"))
     expect ok((200, "healthy", 250))
-    expect slept_ms == 250
-    expect http_calls == 1
+    expect sleptMs == 250
+    expect httpCalls == 1
     expect http[0].auth == .gcpMetadata(some("https://my-app.a.run.app"))
     expect http[0].ssrfGuard == true
 
@@ -720,7 +720,7 @@ service EffectfulWorkerSvc:
     with proc "echo" => 0 "ok-built"
     call runBuildInTmp("/etc/build.toml")
     expect ok("true:false:ok-built")
-    expect proc_calls == 1
+    expect procCalls == 1
 
 invariant crossBlockMetaNoSecrets:
   MetaStatusExt.secrets == [] and MetaGuardedApi.secrets == [] and EffectfulWorkerSvc.secrets == []
@@ -738,29 +738,29 @@ bad_ext "Invariant `BadSecretExt.noSecrets` failed" BadSecretExt :
 
 bad_db_def "Invariant `BadDbMetaInv.noSecs` failed" BadDbMetaInv :
   table t:
-    id : String primary_key where 1 <= id.length <= 16
+    id : String primaryKey where 1 <= id.length <= 16
   || invariant noSecs: all tbl in tables: "read" in tbl.policies
 
 bad_db_tbl "Invariant `BadTblMetaInv.t.badCols` failed" BadTblMetaInv t :
-  id : String primary_key where 1 <= id.length <= 16 || invariant badCols: metaColNames == ["other"]
+  id : String primaryKey where 1 <= id.length <= 16 || invariant badCols: metaColNames == ["other"]
 
 bad_srv "Invariant `BadRouteAuthInv.apiAuth` failed" [stateless] BadRouteAuthInv :
   get "/api/secret": return text("oops") ||
   invariant apiAuth: all r in routes: not r.path.startsWith("/api/") or r.requiresAuth
 
-bad_svc "Server invariant `no_http` failed in `badOidcNoHttp`" BadOidcNoHttpSvc :
+bad_svc "Server invariant `noHttp` failed in `badOidcNoHttp`" BadOidcNoHttpSvc :
   fn badOidcNoHttp(url: WebhookUrl) -> String!:
-    no_http
+    noHttp
     return await Http.getOidcString(url)?
 
-bad_svc "Server invariant `no_proc` failed in `badNoProc`" BadNoProcSvc :
+bad_svc "Server invariant `noProc` failed in `badNoProc`" BadNoProcSvc :
   fn badNoProc() -> String!:
-    no_proc
+    noProc
     return await Proc.execOk("echo", ["hi"])?
 
-bad_svc "Server invariant `no_proc` failed in `badNoProcSpawn`" BadNoProcSpawnSvc :
+bad_svc "Server invariant `noProc` failed in `badNoProcSpawn`" BadNoProcSpawnSvc :
   fn badNoProcSpawn() -> ProcHandle!:
-    no_proc
+    noProc
     return await Proc.spawn("echo", ["hi"])?
 
 server HeartbeatWorkerSrv:
@@ -793,9 +793,9 @@ server HeartbeatWorkerSrv:
     with proc "docker" after 2 => 0 "img-sha-1"
     call runWithLease("docker", 5)
     expect ok("exited:img-sha-1")
-    expect proc_calls == 1
-    expect proc_kills == 0
-    expect slept_ms == 2000
+    expect procCalls == 1
+    expect procKills == 0
+    expect sleptMs == 2000
     expect state.heartbeats == 2
 
   example heartbeatCancelsAndKills:
@@ -803,29 +803,29 @@ server HeartbeatWorkerSrv:
     with proc "docker" after 5 => 0 "never"
     call runWithLease("docker", 5)
     expect ok("cancelled:137")
-    expect proc_calls == 1
-    expect proc_kills == 1
+    expect procCalls == 1
+    expect procKills == 1
     expect state.heartbeats == 1
 
   example heartbeatTimesOutAndKills:
     with proc "docker" after 10 => 0 "never"
     call runWithLease("docker", 2)
     expect ok("timedOut:137")
-    expect proc_calls == 1
-    expect proc_kills == 1
+    expect procCalls == 1
+    expect procKills == 1
     expect state.heartbeats == 2
 
   example jobRunsWithHeartbeat:
     with proc "docker" after 1 => 0 "job-ok"
     call pollBuild()
     expect ok(true)
-    expect proc_calls == 1
-    expect proc_kills == 0
+    expect procCalls == 1
+    expect procKills == 0
     expect state.heartbeats == 1
 
-bad_svc "Server invariant `no_fs` failed in `badNoFs`" BadNoFsSvc :
+bad_svc "Server invariant `noFs` failed in `badNoFs`" BadNoFsSvc :
   fn badNoFs(p: String) -> String!:
-    no_fs
+    noFs
     return await Fs.readText(p)?
 
 expect_err "Invariant `badTopLevelMeta` failed" in
@@ -1121,7 +1121,7 @@ bad_srv "`secret(\"K\")` in `server BadSecretFallback` takes strictly one argume
 bad_srv "`env(\"K\", ...)` in `server BadEnvNoDefault` requires a default value as its second argument" BadEnvNoDefault :
   let k = env("K") || rpc ping() -> Bool: return true
 bad_db_raw "`secret(\"DB_URL\")` in database takes strictly one argument" BadDbSecretFallback :
-  url secret("DB_URL", "postgres://localhost/x") || table t: id : Nat primary_key
+  url secret("DB_URL", "postgres://localhost/x") || table t: id : Nat primaryKey
 expect_err "`env(\"ISS\", ...)` in `auth` requires a default value as its second argument" in
 auth BadAuthEnvNoDefault:
   issuer env("ISS")
@@ -1200,7 +1200,7 @@ server AutoAtomicSrv:
   invariant ordersMono: orders >= old(orders)
 
   channel feed() -> String:
-    on_join: pass
+    onJoin: pass
 
   fn bumpOrders() -> Nat:
     orders += 1
@@ -1323,13 +1323,13 @@ server AutoAtomicSrv:
   example autoGuardBranchCacheHitSkipsHttp:
     call fastOrRefresh(true)
     expect ok(10)
-    expect http_calls == 0
+    expect httpCalls == 0
 
   example autoGuardBranchMissRefreshes:
     with http GET "https://api.example.com/ping" => 200 "ok"
     call fastOrRefresh(false)
     expect ok(11)
-    expect state.stock == 11 and http_calls == 1
+    expect state.stock == 11 and httpCalls == 1
 
   example autoCatchTerminatingFallback:
     with http GET "https://api.example.com/ping" => error(503, "down")
@@ -1495,6 +1495,10 @@ bad_srv "`__Host-` cookies must not specify a `domain` attribute" BadHostCookieD
 bad_srv "`__Host-` cookies must use `path = \"/\"`" BadHostCookiePath : rpc f() -> Unit: setCookie("__Host-sid", "v", path = "/app")
 bad_srv "`__Host-` cookies must set `secure = true`" BadHostCookieInsecure : rpc f() -> Unit: setCookie("__Host-sid", "v", secure = false)
 bad_srv "invalid cookie `domain` \"localhost\": must be a valid multi-label domain" BadCookieDomainLocal : rpc f() -> Unit: setCookie("sid", "v", domain = "localhost")
+server StaticOnlySrv:
+  static "web/dist"
+  rpc ping() -> Nat: return 1
+bad_fs "`fullstack BadFsWithStatic` cannot mount `server StaticOnlySrv` because it declares `static`" BadFsWithStatic StaticOnlySrv SimpleHeadPage
 
 end ServerChecks
 

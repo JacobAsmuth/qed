@@ -290,8 +290,7 @@ public def run : IO Bool := do
       "import QedElab.Schema\nimport QedElab.Server.Db.Elab\n\nnamespace App.SubmodHelper\ndef filterNonEmpty (xs : List String) : List String := xs.filter (!·.isEmpty)\ndef formatParts (raw : String) : String := \"|\".intercalate (filterNonEmpty (raw.splitOn \",\"))\ndef hasNul (raw : String) : Bool := raw.any (· == '\\x00')\nend App.SubmodHelper\n"
     IO.FS.writeFile (appDir / "App" / "Issue24.lean")
       "import Qed\nimport App.SubmodHelper\nopen Qed\n\ncomponent MiniView:\n  state label = \"ok\"\n  view:\n    <div>{label}</div>\n\nserver MiniApi:\n  rpc ping(raw: String) -> String:\n    let parts = App.SubmodHelper.formatParts(raw)\n    let clean = not App.SubmodHelper.hasNul(raw)\n    let tok = Qed.Server.mintBearerToken(\"user1\", 3600) catch _e: \"err\"\n    return f\"{parts}:{clean and tok.startsWith(\"v3.\")}\"\n\nfullstack MiniApp:\n  server MiniApi\n  client MiniView\n  title \"Issue24\"\n"
-    let issue24Env := cleanEnv.map fun (k, v) => if k == "QED_WEB_ROOT" then (k, some "App.Issue24") else (k, v)
-    let (i24Code, i24Out, i24Err) ← runCmd cli #["build"] (cwd := some appDir) (env := issue24Env)
+    let (i24Code, i24Out, i24Err) ← runCmd cli #["build", "--mod", "App.Issue24"] (cwd := some appDir) (env := cleanEnv.push ("QED_WEB_ROOT", some "App.NonExistent"))
     c.check "issue24 external fullstack build links cross-module elab specs + direct QedElab.Schema import" (i24Code == 0) (i24Out ++ i24Err)
     if i24Code == 0 then
       let rtInitC ← IO.FS.readFile (appDir / ".qed" / "gen" / "App.Issue24" / "QedRuntimeInit.c")
@@ -304,6 +303,163 @@ public def run : IO Bool := do
         c.checkHttp "issue24 RPC executes filterNonEmpty + mintBearerToken"
           (← httpRpc srv.port "MiniApi" "ping" (Qed.Proto.encode "a,,b,,c") none #[sameOrig, ("Sec-Fetch-Site", "same-origin")])
           (contains := ["a|b|c:true"]))
+    -- Standalone server (no component/fullstack) + declarative origins/client/static + typed TS client + prod dev-origin stripping
+    IO.FS.writeFile (appDir / "App" / "HeadlessApi.lean") <|
+      "import Qed\nopen Qed\n\nnamespace App.HeadlessApi\n\n" ++
+      "enum Priority:\n  low\n  medium\n  high = \"urgent\"\n\n" ++
+      "enum AuditEv:\n  created(id: Nat, tag: String)\n  deleted(id: Nat, reason: String?)\n\n" ++
+      "field Email : String where s => 1 <= s.length <= 100\n\n" ++
+      "schema Payload:\n  email  : Email\n  prio   : Priority\n  ev     : AuditEv\n  delta  : Int\n  score  : Float\n  counts : {String: Nat}\n  when   : Date\n  raw    : Bytes\n  note   : String?\n  extra  : Json\n\n" ++
+      "server ApiOnly:\n" ++
+      "  origins:\n    prod [\"https://app.example.com\"]\n    dev loopback\n" ++
+      "  client \".qed/api_client.ts\"\n" ++
+      "  static \".qed/external-spa\"\n" ++
+      "  rpc echo(p: Payload, ts: Timestamp, id: Uuid, dur: Duration) -> Payload!:\n" ++
+      "    if p.delta < 0: return fail(.negativeDelta, \"must be >= 0\")\n" ++
+      "    return p\n" ++
+      "  get \"/api/ping\": return json({ ok = true })\n\nend App.HeadlessApi\n"
+    let ignoredRootEnv := cleanEnv.push ("QED_WEB_ROOT", some "App.DoesNotExist")
+    let (hcCode, hcOut, hcErr) ← runCmd cli #["check", "--mod", "App.HeadlessApi"] (cwd := some appDir) (env := ignoredRootEnv)
+    c.check "standalone server module passes `qed check --mod` (ignoring QED_WEB_ROOT)" (hcCode == 0) (hcOut ++ hcErr)
+    let srvOut := appDir / ".qed" / "headless-dist"
+    let tsClientOut := appDir / ".qed" / "api_client.ts"
+    let (hbCode, hbOut, hbErr) ← runCmd cli #["build", "--dev", "--mod", "App.HeadlessApi", "--out", srvOut.toString] (cwd := some appDir) (env := ignoredRootEnv)
+    c.check "standalone server `qed build --dev` auto-emits declared `client`" (hbCode == 0) (hbOut ++ hbErr)
+    if hbCode == 0 then
+      c.checkAll [
+        ("standalone server build emits native server binary", ← (srvOut / "server").pathExists),
+        ("standalone server build omits Qed client app.mjs", !(← (srvOut / "app.mjs").pathExists)),
+        ("standalone server build omits Qed index.html", !(← (srvOut / "index.html").pathExists)),
+        ("standalone server build auto-emits declared TS client without --client flag", ← tsClientOut.pathExists)]
+      let emptyStatic := appDir / ".qed" / "empty-static"; IO.FS.createDirAll emptyStatic
+      let apiPort ← Prim.freePort
+      withNativeBin c "standalone dev API server healthy" (srvOut / "server").toString #[emptyStatic.toString, toString apiPort, "--dev"] apiPort
+          (cleanEnv ++ #[("QED_ALLOWED_ORIGINS", some "https://evil.example.com")]) fun _ => do
+        c.checkStatus "headless standalone server GET / returns 404 without index.html" (← httpReq apiPort "GET" "/") 404
+        c.checkHttp "CORS preflight OPTIONS `dev loopback` allows dynamic localhost:5173 (204)"
+          (← httpReq apiPort "OPTIONS" "/_qed/rpc/ApiOnly/echo" #[("Origin", "http://localhost:5173"), ("Access-Control-Request-Method", "POST"), ("Access-Control-Request-Headers", "content-type, authorization")])
+          (status? := some 204)
+          (headers := [("access-control-allow-origin", some "http://localhost:5173"), ("access-control-allow-credentials", some "true")])
+        c.checkHttp "CORS preflight OPTIONS `dev loopback` allows bumped localhost:5174 + 127.0.0.1:3000 (204)"
+          (← httpReq apiPort "OPTIONS" "/_qed/rpc/ApiOnly/echo" #[("Origin", "http://localhost:5174"), ("Access-Control-Request-Method", "POST")])
+          (status? := some 204)
+          (headers := [("access-control-allow-origin", some "http://localhost:5174"), ("access-control-allow-credentials", some "true")])
+        c.checkStatus "CORS preflight OPTIONS rejects spoofed localhost.evil.com under `dev loopback` (403)"
+          (← httpReq apiPort "OPTIONS" "/_qed/rpc/ApiOnly/echo" #[("Origin", "http://localhost.evil.com:5173"), ("Access-Control-Request-Method", "POST")]) 403
+        c.checkStatus "CORS preflight OPTIONS ignores ambient QED_ALLOWED_ORIGINS and returns 403"
+          (← httpReq apiPort "OPTIONS" "/_qed/rpc/ApiOnly/echo" #[("Origin", "https://evil.example.com"), ("Access-Control-Request-Method", "POST")]) 403
+        c.checkHttp "CORS GET /api/ping includes allow-origin + credentials + vary"
+          (← httpReq apiPort "GET" "/api/ping" #[("Origin", "http://localhost:5173")])
+          (headers := [("access-control-allow-origin", some "http://localhost:5173"), ("access-control-allow-credentials", some "true"), ("vary", some "Origin")])
+          (contains := ["\"ok\":true"])
+        let tsDriver := appDir / ".qed" / "headless_ts_driver.mjs"
+        IO.FS.writeFile tsDriver <|
+          "import assert from 'node:assert/strict';\n" ++
+          s!"import \{ createApiOnlyClient } from '{tsClientOut}';\n" ++
+          "const client = createApiOnlyClient({ baseUrl: process.argv[2], headers: { Origin: 'http://localhost:5173' } });\n" ++
+          "const payload = {\n" ++
+          "  email: 'dev@qed.dev', prio: 'urgent', ev: { _tag: 'created', id: 7, tag: 'v1' },\n" ++
+          "  delta: 42, score: 3.14159, counts: { a: 1, b: 99 }, when: { year: 2026, month: 12, day: 5 },\n" ++
+          "  raw: new Uint8Array([0, 1, 127, 255]), note: 'hi', extra: { nested: [true, null, 'ok'] }\n" ++
+          "};\n" ++
+          "const r1 = await client.echo(payload, 1733420000123456, '550e8400-e29b-41d4-a716-446655440000', 1500);\n" ++
+          "assert.equal(r1.ok, true);\n" ++
+          "assert.equal(r1.value.email, 'dev@qed.dev'); assert.equal(r1.value.prio, 'urgent');\n" ++
+          "assert.deepEqual(r1.value.ev, { _tag: 'created', id: 7, tag: 'v1' });\n" ++
+          "assert.equal(r1.value.delta, 42); assert.ok(Math.abs(r1.value.score - 3.14159) < 1e-12);\n" ++
+          "assert.deepEqual(r1.value.counts, { a: 1, b: 99 }); assert.deepEqual(r1.value.when, { year: 2026, month: 12, day: 5 });\n" ++
+          "assert.deepEqual([...r1.value.raw], [0, 1, 127, 255]); assert.equal(r1.value.note, 'hi');\n" ++
+          "assert.deepEqual(r1.value.extra, { nested: [true, null, 'ok'] });\n" ++
+          "const r2 = await client.echo({ ...payload, ev: { _tag: 'deleted', id: 9, reason: null }, note: null }, 0, '550e8400-e29b-41d4-a716-446655440000', 0);\n" ++
+          "assert.equal(r2.ok, true); assert.deepEqual(r2.value.ev, { _tag: 'deleted', id: 9, reason: null }); assert.equal(r2.value.note, null);\n" ++
+          "const r3 = await client.echo({ ...payload, delta: -5 }, 0, '550e8400-e29b-41d4-a716-446655440000', 0);\n" ++
+          "assert.equal(r3.ok, false); assert.equal(r3.tag, 'negativeDelta'); assert.equal(r3.message, 'must be >= 0');\n" ++
+          "console.log('TS_HEADLESS_OK');\n"
+        let (nc, no, ne) ← runCmd "node" #["--experimental-strip-types", tsDriver.toString, s!"http://127.0.0.1:{apiPort}"]
+        c.check "Node 22 round-trips all Qed types & domain errors via generated standalone TS client" (nc == 0 && no.contains "TS_HEADLESS_OK") (no ++ ne)
+      let spaDir := appDir / ".qed" / "external-spa"; IO.FS.createDirAll (spaDir / "assets")
+      IO.FS.writeFile (spaDir / "index.html") "<!doctype html><html><body><div id=\"root\">EXTERNAL_SPA_SHELL</div></body></html>"
+      IO.FS.writeFile (spaDir / "assets" / "bundle.js") "console.log('external-spa-bundle');"
+      let (hpCode, hpOut, hpErr) ← runCmd cli #["build", "--mod", "App.HeadlessApi"] (cwd := some appDir) (env := ignoredRootEnv)
+      c.check "standalone server prod `qed build --mod` succeeds" (hpCode == 0) (hpOut ++ hpErr)
+      if hpCode == 0 then
+        c.expectOk "standalone prod qed_deploy.json valid" (Qed.Json.parse (← IO.FS.readFile (distDir / "qed_deploy.json"))) fun j => do
+          c.checkJsonStr "manifest server.client" j "server.client" ".qed/api_client.ts"
+          c.checkJsonStr "manifest server.static" j "server.static" ".qed/external-spa"
+          c.checkJsonArr "manifest server.origins.prod" j "server.origins.prod" (·.any (·.str? == some "https://app.example.com"))
+        let spaPort ← Prim.freePort
+        withNativeBin c "standalone prod server uses compiled-in static + prod origins" (distDir / "server").toString #[] spaPort
+            (cleanEnv ++ #[("PORT", some (toString spaPort)), ("QED_ALLOWED_ORIGINS", some "http://localhost:5173")]) (cwd? := some appDir) fun _ => do
+          c.checkHttp "external SPA GET / serves index.html via compiled-in static" (← httpReq spaPort "GET" "/") (contains := ["EXTERNAL_SPA_SHELL"]) (notContains := ["qed_dev.mjs"])
+          c.checkHttp "external SPA GET /dashboard/settings falls back to index.html" (← httpReq spaPort "GET" "/dashboard/settings") (contains := ["EXTERNAL_SPA_SHELL"])
+          c.checkHttp "external SPA GET /assets/bundle.js serves JS asset" (← httpReq spaPort "GET" "/assets/bundle.js") (contains := ["external-spa-bundle"])
+          c.checkStatus "external SPA GET /assets/missing.js returns 404 (not index.html)" (← httpReq spaPort "GET" "/assets/missing.js") 404
+          c.checkHttp "prod CORS preflight allows compiled prod origin"
+            (← httpReq spaPort "OPTIONS" "/_qed/rpc/ApiOnly/echo" #[("Origin", "https://app.example.com"), ("Access-Control-Request-Method", "POST")])
+            (status? := some 204)
+            (headers := [("access-control-allow-origin", some "https://app.example.com"), ("access-control-allow-credentials", some "true")])
+          c.checkStatus "prod server rejects dev loopback origin even if QED_ALLOWED_ORIGINS is set"
+            (← httpReq spaPort "OPTIONS" "/_qed/rpc/ApiOnly/echo" #[("Origin", "http://localhost:5173"), ("Access-Control-Request-Method", "POST")]) 403
+          c.checkHttp "external SPA GET /api/ping hits Qed route with prod CORS"
+            (← httpReq spaPort "GET" "/api/ping" #[("Origin", "https://app.example.com")])
+            (headers := [("access-control-allow-origin", some "https://app.example.com")])
+            (contains := ["\"ok\":true"])
+        let (pDevCode, _, pDevErr) ← runCmd (distDir / "server").toString #[spaDir.toString, "18996", "--dev"] (cwd := some appDir) (env := cleanEnv)
+        let (pExtCode, _, pExtErr) ← runCmd (distDir / "server").toString #[spaDir.toString, "18995", "--dev-ext", "Api=http://127.0.0.1:9999"] (cwd := some appDir) (env := cleanEnv)
+        c.checkAll [
+          ("prod binary hard-rejects `--dev` flag with exit code 1", pDevCode != 0 && pDevErr.contains "not allowed in production binaries"),
+          ("prod binary hard-rejects `--dev-ext` flag with exit code 1", pExtCode != 0 && pExtErr.contains "not allowed in production binaries")]
+    -- Declarative `csp`, `rateLimit`, `proxyHops`, and `external` `dev base` end-to-end test
+    withMockServer c "start policy mock external" (startMockHttpServer fun _ _ _ _ => pure (txtResp 200 "from-dev-base")) (·.2) fun (mockPort, _) => do
+      IO.FS.writeFile (appDir / "App" / "PolicyApi.lean") <|
+        "import Qed\nopen Qed\n\nnamespace App.PolicyApi\n\n" ++
+        s!"external MockEcho:\n  base \"https://api.example.com\"\n  dev base \"http://127.0.0.1:{mockPort}\"\n  get \"/ping\" ping() -> String\n\n" ++
+        "server HardenedApi:\n" ++
+        "  csp \"default-src 'none'\"\n" ++
+        "  rateLimit:\n" ++
+        "    2/s burst 2\n" ++
+        "    3/m\n" ++
+        "  proxyHops 1\n" ++
+        "  rpc callEcho() -> String!: return await MockEcho.ping()?\n" ++
+        "  get \"/page\": return html(\"<h1>ok</h1>\")\n\nend App.PolicyApi\n"
+      let polOut := appDir / ".qed" / "policy-dist"
+      let (pbCode, pbOut, pbErr) ← runCmd cli #["build", "--dev", "--mod", "App.PolicyApi", "--out", polOut.toString] (cwd := some appDir) (env := cleanEnv)
+      c.check "declarative `csp`/`rateLimit`/`proxyHops`/`dev base` build succeeds" (pbCode == 0) (pbOut ++ pbErr)
+      if pbCode == 0 then
+        c.expectOk "policy qed_deploy.json valid" (Qed.Json.parse (← IO.FS.readFile (polOut / "qed_deploy.json"))) fun j => do
+          c.checkJsonStr "manifest csp matches declared server csp" j "csp" "default-src 'none'"
+          c.checkJsonArr "manifest server.rateLimits has both 2/s and 3/m rules" j "server.rateLimits" fun xs =>
+            xs.length == 2 &&
+            ((xs[0]!.atPath "requests").bind (·.num?) |>.bind (·.toInt?)) == some 2 &&
+            ((xs[0]!.atPath "windowMs").bind (·.num?) |>.bind (·.toInt?)) == some 1000 &&
+            ((xs[0]!.atPath "burst").bind (·.num?) |>.bind (·.toInt?)) == some 2 &&
+            ((xs[1]!.atPath "requests").bind (·.num?) |>.bind (·.toInt?)) == some 3 &&
+            ((xs[1]!.atPath "windowMs").bind (·.num?) |>.bind (·.toInt?)) == some 60000 &&
+            ((xs[1]!.atPath "burst").bind (·.num?) |>.bind (·.toInt?)) == some 3
+          c.checkJsonInt "manifest server.proxyHops == 1" j "server.proxyHops" 1
+        let polPort ← Prim.freePort
+        withNativeBin c "policy server healthy" (polOut / "server").toString #[polOut.toString, toString polPort, "--dev"] polPort
+            (cleanEnv ++ #[("QED_CSP", some "off"), ("QED_RATE_LIMIT_RPS", some "9999")]) fun _ => do
+          -- Req #1 (uses 1/2 of 2/s and 1/3 of 3/m)
+          c.checkRpcProto "declarative `external` `dev base` routes to local mock without env var or --dev-ext"
+            (← httpRpc polPort "HardenedApi" "callEcho" (Qed.Proto.encode ()) none #[("Origin", s!"http://127.0.0.1:{polPort}")]) "from-dev-base"
+          -- Req #2 succeeds (exhausts 2/s, leaves 1/3 of 3/m); Req #3 & #4 rejected by 2/s without burning 3/m
+          let r2 ← httpReq polPort "GET" "/page"
+          let r3 ← httpReq polPort "GET" "/page"
+          let r4 ← httpReq polPort "GET" "/page"
+          c.checkHttp "declarative `csp` applied (ignoring QED_CSP=off)" r2 (headers := [("content-security-policy", some "default-src 'none'")])
+          let r34 := [r3, r4].filterMap Except.toOption
+          c.checkAll [
+            ("multi-scale `2/s burst 2` rejects burst excess with 429 (ignoring QED_RATE_LIMIT_RPS=9999)", r34.all (·.status == 429)),
+            ("429 response includes Retry-After header", r34.all fun r => (r.header? "retry-after").isSome)]
+          -- Wait 1.1s so 2/s refills to full 2/2; Req #5 consumes final 3/m token; Req #6 rejected by 3/m with Retry-After >= 15s
+          IO.sleep 1100
+          c.checkStatus "after 1.1s refill, 3rd allowed req succeeds (rejected 2/s reqs did not burn 3/m)" (← httpReq polPort "GET" "/page") 200
+          c.expectOk "4th req hits slower 3/m scale even while 2/s has tokens left" (← httpReq polPort "GET" "/page") fun r6 => do
+            let retryAfter := (r6.header? "retry-after").bind String.toNat? |>.getD 0
+            c.checkAll [
+              ("slower 3/m scale returns 429", r6.status == 429),
+              ("slower 3/m scale returns long Retry-After (>= 15s)", retryAfter >= 15)]
     let badOut := appDir / ".qed" / "bad-link-out"
     let badLinkEnv := cleanEnv.push ("LEAN_CC", some "/nonexistent-qed-cc")
     let (badCode, _, _) ← runCmd cli #["build", "--dev", "--no-verify", "--out", badOut.toString] (cwd := some appDir) (env := badLinkEnv)

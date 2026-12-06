@@ -238,6 +238,30 @@ def withKey (k : String) : Html msg → Html msg | .element t as cs => .element 
 @[simp] theorem Html.validIn_withKey (ctx : HtmlCtx) (k : String) (h : Html msg) : Html.validIn ctx (withKey k h) = Html.validIn ctx h := by cases h <;> simp [withKey, Html.validIn, Attr.valid]
 @[simp] theorem Html.canonical_withKey (k : String) (h : Html msg) : Html.canonical (withKey k h) = Html.canonical h := by cases h <;> simp [withKey, Html.canonical, mkCanonicalElem, List.filterMap_cons, Attr.canonical]
 
+def withAttrs (extra : List (Attr msg)) : Html msg → Html msg | .element t as cs => .element t (as ++ extra) cs | h => h
+theorem Html.validIn_withAttrs_intro {msg : Type} (ctx : HtmlCtx) (extra : List (Attr msg)) (h : Html msg)
+    (he : Attr.validList extra = true) (hl : Attr.hasLocalCell extra = false) (hh : Html.validIn ctx h = true) :
+    Html.validIn ctx (withAttrs extra h) = true := by
+  cases h with
+  | text _ => exact hh
+  | element t as cs =>
+      simp only [withAttrs, Html.validIn, Attr.validList_append, Attr.hasLocalCell_append, he, hl, Bool.and_true, Bool.or_false] at hh ⊢
+      exact hh
+
+class ToVAttr (α : Type) where
+  toVAttr {σ msg : Type} (key : String) (get : σ → α) : VAttr σ msg
+
+@[reducible] instance (priority := high) instToVAttrString : ToVAttr String := ⟨fun k g => .dynVal k g⟩
+@[reducible] instance (priority := low) instToVAttrToString {α : Type} [ToString α] : ToVAttr α := ⟨fun k g => .dynVal k (fun s => toString (g s))⟩
+@[reducible] instance (priority := high) instToVAttrOption {α : Type} [ToString α] : ToVAttr (Option α) := ⟨fun k g => .bind (fun s => optAttrMap k (g s))⟩
+
+@[simp] theorem toVAttr_string {σ msg : Type} (k : String) (g : σ → String) :
+    (ToVAttr.toVAttr k g : VAttr σ msg) = .dynVal k g := rfl
+@[simp] theorem toVAttr_toString {α σ msg : Type} [ToString α] (k : String) (g : σ → α) :
+    (@ToVAttr.toVAttr α instToVAttrToString σ msg k g) = .dynVal k (fun s => toString (g s)) := rfl
+@[simp] theorem toVAttr_option {α σ msg : Type} [ToString α] (k : String) (g : σ → Option α) :
+    (ToVAttr.toVAttr k g : VAttr σ msg) = .bind (fun s => optAttrMap k (g s)) := rfl
+
 mutual
   def View.mapScope (f : σ' → σ) : View σ msg → View σ' msg
     | .text s => .text s | .dyn get => .dyn (get ∘ f) | .static h => .static h | .dynNode get => .dynNode (get ∘ f) | .memo sm => .memo (sm.mapScope f)

@@ -16,12 +16,9 @@ Qed embeds a Python-esque web language covering JSX components, scoped CSS, sche
 
 ### 1. State rules that can't be bypassed
 
-Here is a quantity picker whose `inRange` invariant keeps `quantity` between `1` and `10`:
+Here is a quantity picker (`App.qed`) whose `inRange` invariant keeps `quantity` between `1` and `10`:
 
-```lean
-import Qed
-open Qed
-
+```qed
 component Quantity:
   state quantity = 1
   action increase:
@@ -31,7 +28,7 @@ component Quantity:
   invariant inRange: 1 <= quantity <= 10
   view:
     <div>
-      <button onClick={.decrease}>−</button>
+      <button onClick={.decrease}>-</button>
       <span>{quantity}</span>
       <button onClick={.increase}>+</button>
     </div>
@@ -46,7 +43,7 @@ Invariant `Quantity.inRange` failed in `Quantity.update`:
 Hint: Guard the failing branch with `if ...:`, fix the update, or weaken the invariant.
 ```
 
-Qed checks that `inRange` holds on the initial state, across every action, and across SSR dehydration and rehydration. For properties like ID uniqueness across arrays, you can lift child invariants with `for_each` or supply a short Lean proof with `prove:`. See [Invariants and proofs](docs/language-reference.md#6-invariants-view-predicates-and-proofs) in the language reference.
+Qed checks that `inRange` holds on the initial state, across every action, and across SSR dehydration and rehydration. For properties like ID uniqueness across arrays, you can lift child invariants with `forEach` or supply a short Lean proof with `prove:`. See [Invariants and proofs](docs/language-reference.md#6-invariants-view-predicates-and-proofs) in the language reference.
 
 ---
 
@@ -54,7 +51,7 @@ Qed checks that `inRange` holds on the initial state, across every action, and a
 
 With `server` and `fullstack`, the same compile-time guarantees extend across backend state, external HTTP calls, and binary Protobuf RPCs, using the same Python-esque syntax on both client and server:
 
-```lean
+```qed
 external PaymentApi:
   base "https://payments.example.com"
   post "/charge" charge(amount: Nat) -> Bool
@@ -78,7 +75,7 @@ server Store:
     return stock
 ```
 
-```lean
+```qed
 component Checkout:
   session user
   state lastRemaining : Nat = 0
@@ -88,8 +85,8 @@ component Checkout:
   action buy(qty: Nat):
     if user.isSome and 1 <= qty <= 10:
       let rem = await Store.placeOrder(qty) catch:
-        case .outOfStock: status = "Out of stock"
-        case .failed(err): status = err
+        case .outOfStock: status = "Out of stock"; return
+        case .failed(err): status = err; return
       lastRemaining = rem
       status = f"Left: {rem}"
 ```
@@ -107,13 +104,13 @@ See [CloudBooks](Examples/CloudBooks.lean) for a complete full-stack app, and [L
 
 A `database` block declares your connection, tables, column constraints, row-level access policies, and state transitions in one place:
 
-```lean
+```qed
 database NotesDb:
   url secret("DATABASE_URL")
   dev local
 
   table notes:
-    id      : Nat    primary_key
+    id      : Nat    primaryKey
     ownerId : String immutable where 1 <= ownerId.length <= 64
     body    : String           where 1 <= body.length <= 2000
     version : Nat
@@ -124,16 +121,16 @@ database NotesDb:
     invariant statusFlow: transition row.status: "draft" -> "published" -> "archived"
 ```
 
-```lean
+```qed
 server NotesApi:
   use db : NotesDb
 
   rpc getNote(noteId: Nat) -> NotesDb.notes?!:
-    requires auth
+    requires auth(uid)
     return await db.notes.where(r => r.id == noteId and r.ownerId == uid).findOne()?
 
   rpc publishNote(noteId: Nat) -> NotesDb.notes?!:
-    requires auth
+    requires auth(uid)
     return await db.notes
       .where(r => r.id == noteId and r.ownerId == uid and r.status == "draft")
       .updateOne(r => { status = "published", version = r.version + 1 })?
@@ -159,7 +156,7 @@ See [DbChecks](QedTests/DbChecks.lean) for positive and negative compile-time ex
 
 ### 4. One schema for forms, validation, and wire codecs
 
-```lean
+```qed
 schema Order:
   name        : String where name.length >= 1
   quantity    : Nat    where 1 <= quantity <= 10
@@ -183,7 +180,7 @@ Every `component` verifies its JSX view at compile time, rejecting invalid HTML5
 
 Scoped `style` blocks validate CSS properties and values at compile time, support typed design tokens with light and dark WCAG contrast proofs, and let view invariants enforce styling rules across every UI state:
 
-```lean
+```qed
 style enabledStyle:
   background-color: #2563eb
   color: #ffffff
@@ -199,10 +196,10 @@ component ModeButtons:
   invariant modeExclusive: exactlyOne("edit", "save", enabledStyle, disabledStyle)
   view:
     <div>
-      <button role="edit" disabled={editing} onClick={editing = true}
-        {disabledStyle if editing else enabledStyle}>Edit</button>
-      <button role="save" disabled={not editing} onClick={editing = false}
-        {enabledStyle if editing else disabledStyle}>Save</button>
+      <button testId="edit" disabled={editing} onClick={() => editing = true}
+        style={disabledStyle if editing else enabledStyle}>Edit</button>
+      <button testId="save" disabled={not editing} onClick={() => editing = false}
+        style={enabledStyle if editing else disabledStyle}>Save</button>
     </div>
 ```
 
@@ -240,6 +237,7 @@ Open **http://localhost:8000** to see the `Quantity` app running with live reloa
 ```bash
 qed check      # verify all proofs, axioms, and client-isolation checks
 qed build      # production client bundle and native server → dist/
+qed client     # generate a typed TypeScript client SDK for a Qed server
 qed start      # serve dist/, alias: qed preview
 qed serve      # serve a static directory natively
 qed test       # run native test suites
@@ -256,7 +254,7 @@ qed clean      # remove build outputs
 - **[How Qed works](docs/architecture.md):** Compilation pipeline, trusted computing base, verification gates, and source map.
 - **[Rendering & DOM proofs](docs/rendering.md):** Direct signal updates, keyed reconciliation, and verified memoization.
 
-Because Qed apps live inside Lean 4 files, you can drop down to full Lean definitions and `prove:` tactic blocks whenever you need custom data structures or domain lemmas. JavaScript interop uses [typed ports](docs/language-reference.md#4-components-and-jsx).
+Standalone `.qed` files require no Lean boilerplate (`qed new` scaffolds `App.qed` directly). Because Qed compiles through Lean 4, you can still drop into `prove:` tactic blocks or `.lean` modules whenever you want custom data structures or domain lemmas. JavaScript interop uses [typed ports](docs/language-reference.md#4-components-and-jsx).
 
 Questions and issues: [GitHub issues](https://github.com/JacobAsmuth/qed/issues).
 

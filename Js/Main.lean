@@ -1,11 +1,13 @@
 module
 import Js.Backend
+import Js.TsClient
 import Js.VerifyEnv.EnvDecode
 import Qed.Deploy
 import QedElab.Cloud.Elab
 import Qed.Cloud.GcpApi
 import Qed.Server.Db.Migrate
 open Lean
+open Js.TsClient (readNameMapExt)
 
 private def parseEntry (s : String) : Name × String :=
   match s.splitOn ":" with | [d] => (d.toName, d) | [d, e] => (d.toName, e) | _ => (s.toName, s)
@@ -15,11 +17,6 @@ private def splitDashes : List String → List String × List String
 
 private def fail {α : Type} (msg : String) : IO α := throw (IO.userError msg)
 private def orThrow {α : Type} : Except String α → IO α | .ok v => pure v | .error e => fail e
-
-private def readNameMapExt {α : Type} [Inhabited α] (ext : SimplePersistentEnvExtension α (NameMap α))
-    (keyOf : α → Name) (env : Environment) : NameMap α :=
-  env.header.moduleNames.size.fold (init := {}) fun i _ acc =>
-    (ext.getModuleEntries env i).foldl (fun m x => m.insert (keyOf x) x) acc
 
 private def isStrictlyInsideDir (realDir realPath : System.FilePath) : Bool :=
   let base := realDir.toString
@@ -872,6 +869,7 @@ private structure JsCliFlags where
   assetsDir? : Option String := none
   deployName? : Option String := none
   dbName? : Option String := none
+  serverName? : Option String := none
 
 private def parseJsFlags : List String → JsCliFlags → Except String (JsCliFlags × List String)
   | [], f => .ok (f, [])
@@ -884,12 +882,13 @@ private def parseJsFlags : List String → JsCliFlags → Except String (JsCliFl
   | "--assets-dir" :: d :: r, f => parseJsFlags r { f with assetsDir? := some d }
   | "--deploy" :: n :: r, f => parseJsFlags r { f with deployName? := some n }
   | "--db" :: n :: r, f => parseJsFlags r { f with dbName? := some n }
+  | "--server" :: n :: r, f => parseJsFlags r { f with serverName? := some n }
   | "--verify-mods" :: ms :: r, f => parseJsFlags r { f with verifyMods := f.verifyMods ++ (ms.splitOn ",").filter (!·.isEmpty) }
   | "--css" :: cp :: ad :: r, f => parseJsFlags r { f with css? := some (cp, ad) }
   | "--deploy-manifest" :: outJson :: rootMod :: r, f => parseJsFlags r { f with deployOut? := some (outJson, rootMod) }
   | ["--css"], _ | ["--css", _], _ => .error "missing arguments for `--css <out.css> <appDecl>`"
   | ["--deploy-manifest"], _ | ["--deploy-manifest", _], _ => .error "missing arguments for `--deploy-manifest <out.json> <rootMod>`"
-  | [a], f => if ["--rt", "--run-app", "--assets-dir", "--deploy", "--db", "--verify-mods"].contains a then .error s!"missing argument for `{a}`" else .ok (f, [a])
+  | [a], f => if ["--rt", "--run-app", "--assets-dir", "--deploy", "--db", "--server", "--verify-mods"].contains a then .error s!"missing argument for `{a}`" else .ok (f, [a])
   | a :: r, f => do let (f', rem) ← parseJsFlags r f; return (f', a :: rem)
 
 private def writeFileMkdir (path : System.FilePath) (content : String) : IO Unit := do
@@ -1103,7 +1102,9 @@ private def toDeployDbManifest (di : Qed.Server.DatabaseInfo) : Qed.Deploy.Deplo
 private def toDeployServerManifest (si : Qed.ServerInfo) : Qed.Deploy.DeployServerManifest :=
   { name := si.serverName.toString, shortName := si.shortName, hasState := si.hasState, ownSecrets := si.ownSecrets.toList, hasHttpRoutes := si.hasHttpRoutes
     methods := si.methods.toList.map fun mt => { name := mt.name, isReadOnly := mt.isReadOnly, requiresAuth := mt.requiresAuth }
-    channels := si.channels.toList, jobs := si.jobs.toList }
+    channels := si.channels.toList, jobs := si.jobs.toList
+    origins := { dev := si.origins.dev.toList, preview := si.origins.preview.toList, staging := si.origins.staging.toList, prod := si.origins.prod.toList }
+    devLoopbackOrigins := si.devLoopbackOrigins, rateLimits := si.rateLimits.toList, proxyHops? := si.proxyHops?, clientOut? := si.clientOut?, staticDir? := si.staticDir? }
 
 private def extractFromEnv (env : Environment) (rootMod : String)
     (targetServer? : Option Name := none) (explicitTarget : Bool := false) : Qed.Deploy.DeployManifest :=
@@ -1128,7 +1129,8 @@ private def extractFromEnv (env : Environment) (rootMod : String)
     secrets := ((server?.map (·.secrets.toList)).getD [] ++ databases.flatMap (·.secrets.toList) ++ (authInfo?.map (·.secrets.toList)).getD []).eraseDups,
     envVars := (server?.map (·.envVars.toList)).getD [],
     egress := (rawEgress.filter fun o => !o.isEmpty && Qed.Deploy.isValidEgressOrigin o).eraseDups,
-    databases := databases.map toDeployDbManifest, auth? := authInfo?.map (·.spec), server? := server?.map toDeployServerManifest }
+    databases := databases.map toDeployDbManifest, auth? := authInfo?.map (·.spec), server? := server?.map toDeployServerManifest,
+    csp := server?.bind (·.csp?) |>.getD Qed.Server.defaultCsp }
 
 private def buildDeployManifest (env : Environment) (rootMod : String) (deployName? assetsDir? : Option String) :
     IO (Qed.Deploy.DeployManifest × Option Qed.Cloud.DeploySpec) := do
@@ -1207,6 +1209,12 @@ public def main (args : List String) : IO Unit := do
   | "--emit-db-schema" :: outJson :: rootMod :: rest =>
     let b ← extractDbSchemaBaseline rootMod rest preSkip
     writeOrPrint outJson (Qed.Json.render (Qed.toJson b)) s!"dbs={b.databases.length}, hash={b.schemaHash}"
+  | "--emit-ts-client" :: outTs :: rootMod :: rest =>
+    let (flags, mods) ← orThrow (parseJsFlags rest { skipQed := preSkip })
+    let (loaded, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods) (flags.skipQed || flags.skipVerify)
+    if !flags.skipVerify then discard <| verifyLoadedEnv loaded ctx (skipFw := flags.skipQed)
+    let (tsCode, summary) ← orThrow (Js.TsClient.emitTsClient loaded.env rootMod flags.serverName?)
+    if outTs == "-" then IO.print tsCode else writeFileMkdir outTs tsCode; IO.println s!"wrote {outTs} ({summary})"
   | "--emit-cloud-plan" :: outJson :: rootMod :: envStr :: prStr :: prodProject :: nonProdProject :: tenantStr :: appStr :: buildHash :: rest =>
     let key ← orThrow (Qed.Cloud.DeployKey.mkCheckedStr prodProject nonProdProject tenantStr appStr envStr prStr)
     let (verifiedDecls, manifest, deploy?, manifestOut?) ← prepareDeployManifest rootMod rest preSkip

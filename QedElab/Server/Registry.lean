@@ -29,6 +29,9 @@ structure ServerInfo where
   (hasOnCreateAccount hasOnSignIn hasHttpRoutes hasWsProject : Bool := false)
   (blockingHttpRoutes cookieHttpRoutes sseHttpRoutes nonCookieHttpRoutes : Array (String × String) := #[])
   (cookieRpcMethods : Array String := #[]) (wsHasBlocking : Bool := false)
+  (origins : Qed.Cloud.EnvMap (Array String) := Qed.Cloud.EnvMap.ofDefault #[]) (devLoopbackOrigins : Bool := false)
+  (csp? : Option String := none) (rateLimits : Array Qed.Cloud.RateLimitSpec := #[]) (proxyHops? : Option Nat := none)
+  (clientOut? staticDir? : Option String := none)
 deriving Inhabited
 
 initialize serverRegistry : Lean.SimplePersistentEnvExtension ServerInfo (Lean.NameMap ServerInfo) ← Qed.Diag.mkNameMapExt (·.serverName)
@@ -121,7 +124,7 @@ end ReconnectParser
 namespace Server
 
 structure ExternalServiceInfo where
-  (serviceName : Lean.Name) (baseOrigin : String) (secrets : Array String) (methods : Array Lean.Name)
+  (serviceName : Lean.Name) (baseOrigin : String) (devBaseOrigin? : Option String := none) (secrets : Array String) (methods : Array Lean.Name)
 deriving Inhabited
 initialize externalRegistry : Lean.SimplePersistentEnvExtension ExternalServiceInfo (Lean.NameMap ExternalServiceInfo) ← Qed.Diag.mkNameMapExt (·.serviceName)
 

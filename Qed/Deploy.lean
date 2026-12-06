@@ -40,6 +40,9 @@ deriving Inhabited
 structure DeployServerManifest where
   (name shortName : String) (hasState : Bool := false) (ownSecrets : List String := [])
   (hasHttpRoutes : Bool := false) (methods : List DeployMethodManifest := []) (channels jobs : List String := [])
+  (origins : EnvMap (List String) := EnvMap.ofDefault []) (devLoopbackOrigins : Bool := false)
+  (rateLimits : List RateLimitSpec := []) (proxyHops? : Option Nat := none)
+  (clientOut? staticDir? : Option String := none)
 deriving Inhabited
 
 structure DeployManifest where
@@ -120,14 +123,30 @@ def validateAuthManifest (a : DeployAuthManifest) : Except String Unit :=
     (!Qed.Auth.isSafeReturnTo a.logoutPath, s!"unsafe auth logoutPath `{a.logoutPath}`"),
     (!Qed.Auth.isSafeReturnTo a.mePath, s!"unsafe auth mePath `{a.mePath}`"),
     (a.clientIdEnv?.any (!isValidEnvKey ·), "invalid auth clientIdEnv"),
-    (a.clientSecretEnv?.any (!isValidEnvKey ·), "invalid auth clientSecretEnv")]
+    (a.clientSecretEnv?.any (!isValidEnvKey ·), "invalid auth clientSecretEnv"),
+    (a.originDev?.any (!isValidCorsOrigin .dev ·), "invalid auth dev origin"),
+    (a.originPreview?.any (!isValidCorsOrigin .preview ·), "invalid auth preview origin"),
+    (a.originStaging?.any (!isValidCorsOrigin .staging ·), "invalid auth staging origin"),
+    (a.originProd?.any (!isValidCorsOrigin .prod ·), "invalid auth prod origin")]
 
 def DeployManifest.validate (m : DeployManifest) : Except String Unit := do
   if m.version != 1 then .error s!"deploy manifest: unsupported version {m.version}"
+  if !isValidCsp m.csp then .error s!"deploy manifest: invalid Content-Security-Policy `{m.csp}`"
   checkEach m.secrets isValidEnvKey (s!"invalid secret env key `{·}`")
   checkEach m.envVars (isValidEnvKey ·.2.1) (fun (_, k, _) => s!"invalid env var key `{k}`")
   checkEach m.egress isValidEgressOrigin (s!"invalid egress origin `{·}`")
   if let some a := m.auth? then validateAuthManifest a
+  if let some s := m.server? then
+    for e in DeployEnv.all do
+      checkEach (s.origins.get e) (isValidCorsOrigin e) (fun o => s!"server `{s.shortName}` has invalid `{e}` CORS origin `{o}`")
+    if !isValidRateLimits s.rateLimits then
+      .error "deploy manifest: invalid server rateLimit rules (out-of-range bounds, duplicate window, or >8 rules)"
+    if let some ph := s.proxyHops? then
+      if !isValidProxyHops ph then .error s!"deploy manifest: invalid server proxyHops {ph}"
+    if let some c := s.clientOut? then
+      if !isValidTsClientPath c then .error s!"deploy manifest: invalid server client path `{c}`"
+    if let some d := s.staticDir? then
+      if !isValidRelProjectPath d then .error s!"deploy manifest: invalid server static path `{d}`"
   if let some d := m.deploy? then d.validate
   let dbVars := m.databases.map (managedPostgresSecretVar ·.shortName)
   if dbVars.eraseDups.length != dbVars.length then .error "deploy manifest: duplicate database name or managedPostgresSecretVar collision"
@@ -152,7 +171,9 @@ theorem validate_rejects_unsafe_auth_callback (a : DeployAuthManifest)
     (validateAuthManifest a).isOk = false := by
   unfold validateAuthManifest checkAll; simp [hIss, hAud, beq_false_of_ne hTtl, hLogin, hCb]; rfl
 
-theorem validate_default_ok : ({} : DeployManifest).validate = .ok () := rfl
+theorem isValidCsp_default_ok : isValidCsp Qed.Server.defaultCsp = true := by cbv
+
+theorem validate_default_ok : ({} : DeployManifest).validate = .ok () := by cbv
 
 /-! ### Deterministic JSON Serialization -/
 
@@ -184,17 +205,21 @@ def DeployManifest.toJson (m : DeployManifest) : Json :=
       ("clientIdDefault", tj a.clientIdDefault?), ("clientSecretEnv", tj a.clientSecretEnv?), ("providers", tj a.providers),
       ("sessionTtlSec", tj a.sessionTtlSec), ("loginPath", .str a.loginPath), ("callbackPath", .str a.callbackPath),
       ("logoutPath", .str a.logoutPath), ("mePath", .str a.mePath),
+      ("origins", .obj [("dev", tj a.originDev?), ("preview", tj a.originPreview?), ("staging", tj a.originStaging?), ("prod", tj a.originProd?)]),
       ("claims", jArr a.claims fun c => strObj [("name", c.name), ("type", c.typeName), ("default", c.defaultValue)])]),
     ("server", optJson m.server? fun s => .obj <| [("name", .str s.name), ("shortName", .str s.shortName)] ++
-      boolFs [("hasState", s.hasState), ("hasHttpRoutes", s.hasHttpRoutes)] ++
+      boolFs [("hasState", s.hasState), ("hasHttpRoutes", s.hasHttpRoutes), ("devLoopbackOrigins", s.devLoopbackOrigins)] ++
       [("methods", jArr s.methods fun mt => .obj <| [("name", .str mt.name)] ++ boolFs [("readOnly", mt.isReadOnly), ("requiresAuth", mt.requiresAuth)]),
-       ("channels", tj s.channels), ("jobs", tj s.jobs)]),
+       ("channels", tj s.channels), ("jobs", tj s.jobs),
+       ("origins", .obj <| DeployEnv.all.map fun e => (e.toString, tj (s.origins.get e))),
+       ("rateLimits", jArr s.rateLimits fun rl => .obj [("requests", tj rl.requests), ("windowMs", tj rl.windowMs), ("burst", tj rl.burst)]),
+       ("proxyHops", tj s.proxyHops?), ("client", tj s.clientOut?), ("static", tj s.staticDir?)]),
     ("deploy", optJson m.deploy? fun d => .obj [
       ("name", .str d.name), ("appName", .str d.appName), ("regions", tj (d.regions.map GcpRegion.toString)),
       ("domain", tj d.domain?), ("compute", .str d.compute.toString), ("timeoutSec", tj d.timeoutSec?),
       ("preview", .obj [("enabled", .bool d.preview.enabled), ("subdomain", tj d.preview.subdomain?),
         ("host", tj (d.preview.resolvedHost? d.domain? |>.map (·.render))),
-        ("protection", .str (match d.preview.protection with | .team_only => "team_only" | .pub => "public")), ("ttlSec", tj d.preview.ttlSec)])]),
+        ("protection", .str (match d.preview.protection with | .teamOnly => "team_only" | .pub => "public")), ("ttlSec", tj d.preview.ttlSec)])]),
     ("assets", jArr m.assets fun a => .obj [("path", .str a.path), ("mime", .str a.mime), ("bytes", tj a.bytes)]),
     ("envs", .obj <| DeployEnv.all.map fun e => (e.toString, footprintToJson (m.footprintFor e))),
     ("csp", .str m.csp)]

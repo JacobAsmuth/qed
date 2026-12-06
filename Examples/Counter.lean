@@ -38,15 +38,15 @@ component Counter:
   action reset: count = 0
   invariant counterSafe: count >= 0
   view:
-    <main {Ui.Theme} {Counter.shell}>
+    <main style={[Ui.Theme, Counter.shell]}>
       <Ui.Card title="Counter" subtitle="Verified non-negative state"
         headerAction={<Ui.Badge tone={.success if count > 0 else .neutral}>count >= 0</Ui.Badge>}>
-        <div {Counter.row}>
+        <div style={Counter.row}>
           <Ui.Button variant={.secondary} size={.sm} disabled={count <= 0} ariaLabel="Decrement" onClick={.decrement}>−</Ui.Button>
-          <span {Counter.countValue}>{count}</span>
+          <span style={Counter.countValue}>{count}</span>
           <Ui.Button variant={.primary} size={.sm} ariaLabel="Increment" onClick={.increment}>+</Ui.Button>
           <Ui.Button variant={.ghost} size={.sm} disabled={count == 0} onClick={.reset}>Reset</Ui.Button>
         </div>
-        <input aria-label="Focus test" placeholder="Type here, focus survives every click" {Ui.controlBaseStyle}/>
+        <input aria-label="Focus test" placeholder="Type here, focus survives every click" style={Ui.controlBaseStyle}/>
       </Ui.Card>
     </main>

@@ -37,6 +37,8 @@ open Lean Meta Elab Tactic Qed.Verify.Core
         | some g2 => if ← tryCloseBasic g2 (reducibleOnly := true) then pure none else if projSt?.isSome then pure (some g2) else trySimpAll g2 (← mkSimpCtxWithBase) #[← Meta.Simp.getSimprocs]
       setGoals (match g3? with | none => rest | some g' => g' :: rest)
   if !(← getGoals).isEmpty then
+    if let [g] ← getGoals then
+      if ← tryCloseGroundKernel g (check := true) then setGoals []; return
     let (bCtx, _) ← mkCachedSimpCtx "reachBool" reachBoolSimpNames; let dCtx ← mkEmptyDsimpCtx
     let splitSimp : TacticM Unit := do setGoals (← splitTargetsRec 16 (← (← getGoals).filterMapM (simpGoalAllHyps · bCtx)) (some dCtx))
     splitSimp; if !(← getGoals).isEmpty && projSt?.isNone then runUnfoldPresent #[] allDynNames; splitSimp
@@ -101,21 +103,21 @@ private def isViewPred (msgId : Ident) (pred : Term) : CommandElabM Bool :=
     discard <| Term.elabTermEnsuringType pred (← Term.elabType (← runPureQuot `(Html $msgId → Bool)))
     Term.synthesizeSyntheticMVarsNoPostponing; return true
 
-private def isForEachStyled (invStx : Syntax) : CommandElabM Bool := do
-  if (invStx.getArg 5).getNumArgs > 0 then return true
+private def isForEachStyled (invStx tail : Syntax) : CommandElabM Bool := do
+  if (tail.getArg 2).getNumArgs > 0 then return true
   let pred ← lowerCompExpr .val (invStx.getArg 2)
-  let using? : Option Ident := if (invStx.getArg 6).getNumArgs == 2 then some ⟨(invStx.getArg 6).getArg 1⟩ else none
+  let using? : Option Ident := if (tail.getArg 3).getNumArgs == 2 then some ⟨(tail.getArg 3).getArg 1⟩ else none
   let some pid := using?.or (if pred.raw.isIdent then some ⟨pred.raw⟩ else none) | return false
   liftTermElabM do try Meta.forallTelescope (← getConstInfo (← realizeGlobalConstNoOverload pid)).type fun _ body => return body.eq?.isSome catch _ => return false
 
-@[noinline] private def elabForEachInlineInv (spec : ComponentSpec) (invStx : Syntax) (isStyled : Bool) : CommandElabM (Option Term) := do
-  let (invId, pred, colField) := (resolveInvIdent invStx spec.t.getId, ← lowerCompExpr .val (invStx.getArg 2), (⟨invStx.getArg 4⟩ : Ident))
-  let using? : Option Ident := if (invStx.getArg 6).getNumArgs == 2 then some ⟨(invStx.getArg 6).getArg 1⟩ else none
-  let pf? : Option Term ← match parseOptTacSeq (invStx.getArg 7) with | some ts => some <$> Lang.runPQ `(by $ts) | none => pure none
+@[noinline] private def elabForEachInlineInv (spec : ComponentSpec) (invStx tail : Syntax) (isStyled : Bool) : CommandElabM (Option Term) := do
+  let (invId, pred, colField) := (resolveInvIdent invStx spec.t.getId, ← lowerCompExpr .val (invStx.getArg 2), (⟨tail.getArg 1⟩ : Ident))
+  let using? : Option Ident := if (tail.getArg 3).getNumArgs == 2 then some ⟨(tail.getArg 3).getArg 1⟩ else none
+  let pf? : Option Term ← match parseOptTacSeq (tail.getArg 4) with | some ts => some <$> Lang.runPQ `(by $ts) | none => pure none
   let (predToEmit, childInv) ← match using? with
     | some u => pure (pred, u)
     | none =>
-        unless pred.raw.isIdent do throwErrorAt invStx (if pf?.isSome then "specify `using <ChildInvariant>` when proving a custom predicate" else "specify `using <ChildInvariant>` for an inline `for_each` predicate")
+        unless pred.raw.isIdent do throwErrorAt invStx (if pf?.isSome then "specify `using <ChildInvariant>` when proving a custom predicate" else "specify `using <ChildInvariant>` for an inline `forEach` predicate")
         let cid : Ident := ⟨pred.raw⟩
         pure (← liftTermElabM (if isStyled then extractViewInvPred cid else extractInvPred cid), cid)
   elabIsolatedTheorem (← Lang.runPQ do
@@ -156,7 +158,7 @@ private def isForEachStyled (invStx : Syntax) : CommandElabM Bool := do
       let saved ← get
       try elabIsolatedTheorem (← Lang.runPQ (mkViewAppInvCmdPure spec invId compFull vPred assumePred?)) catch _ => set saved
 
-private def parseInvProve (optNode : Syntax) : CommandElabM (Option (Array (TSyntax ``Qed.qedProveCase)) × Option Term) := do
+def parseInvProve (optNode : Syntax) : CommandElabM (Option (Array (TSyntax ``Qed.qedProveCase)) × Option Term) := do
   if optNode.getNumArgs != 1 then return (none, none)
   let body := (optNode.getArg 0).getArg 2
   if body.getKind == `Qed.compInvProveCases then
@@ -198,25 +200,26 @@ private def parseInvProve (optNode : Syntax) : CommandElabM (Option (Array (TSyn
   let rwRawClause (c : Syntax) : CommandElabM Syntax := if spec.pureFns.isEmpty then pure c else rewriteIn rwCtx false c
   Lang.foldlCmd spec.invariants #[] fun statePreds invStx => do
     if invStx.getKind == ``compExampleClause then return statePreds
-    if invStx.getKind == ``compForEachInvClause then
-      let isStyled ← isForEachStyled invStx
+    let tail := invStx.getArg 3
+    if tail.getKind == `Qed.compForEachTail then
+      let isStyled ← isForEachStyled invStx tail
       if isStyled == wantView then
-        if let some pred ← withRef invStx (elabForEachInlineInv spec invStx isStyled) then return statePreds.push (pred, none)
+        if let some pred ← withRef invStx (elabForEachInlineInv spec invStx tail isStyled) then return statePreds.push (pred, none)
       return statePreds
-    let rawClauses ← Lang.mapCmd (invStx.getArg 2).getSepArgs rwRawClause
-    let hasHoldsIn := (invStx.getArg 3).getNumArgs > 0
-    let assume? ← if hasHoldsIn && ((invStx.getArg 3).getArg 2).getNumArgs == 2 then do some <$> lowerCompExpr .val (← rwRawClause (((invStx.getArg 3).getArg 2).getArg 1)) else pure none
-    let using? : Option (Array Term) := if (invStx.getArg 4).getNumArgs == 4 then some (((invStx.getArg 4).getArg 2).getSepArgs.map (⟨·⟩)) else none
-    let (prove?, pf?) ← parseInvProve (invStx.getArg 5)
+    let rawClauses ← Lang.mapCmd (#[invStx.getArg 2] ++ (tail.getArg 0).getArgs.map (·.getArg 1)) rwRawClause
+    let hasHoldsIn := (tail.getArg 1).getNumArgs > 0
+    let assume? ← if hasHoldsIn && ((tail.getArg 1).getArg 2).getNumArgs == 2 then do some <$> lowerCompExpr .val (← rwRawClause (((tail.getArg 1).getArg 2).getArg 1)) else pure none
+    let using? : Option (Array Term) := if (tail.getArg 2).getNumArgs == 4 then some (((tail.getArg 2).getArg 2).getSepArgs.map (⟨·⟩)) else none
+    let (prove?, pf?) ← parseInvProve (tail.getArg 3)
     let valClauses? ← if hasHoldsIn then some <$> lowerCompExprs .val rawClauses
       else if using?.isSome || prove?.isSome || rawClauses.isEmpty then pure none else try some <$> lowerCompExprs .val rawClauses catch _ => pure none
     let autoView ← match valClauses? with
-      | some vc => if !hasHoldsIn && !vc.any (fun c => spec.allNames.any (mentionsIdent c.raw)) then vc.allM (isViewPred spec.msgId) else pure false
+      | some vc => if !hasHoldsIn && !vc.any (fun c => spec.scopeNames.any (mentionsIdent c.raw)) then vc.allM (isViewPred spec.msgId) else pure false
       | none => pure false
     if (hasHoldsIn || autoView) != wantView then return statePreds
     let invId := resolveInvIdent invStx spec.t.getId
     if hasHoldsIn || autoView then
-      if prove?.isSome then throwErrorAt (invStx.getArg 5) "per-action `prove:` applies to state invariants, not `view` styling invariants"
+      if prove?.isSome then throwErrorAt (tail.getArg 3) "per-action `prove:` applies to state invariants, not `view` styling invariants"
       withRef invStx <| elabViewInlineInv spec invStx invId rawClauses (← valClauses?.getDM (lowerCompExprs .val rawClauses)) assume? pf?
       return statePreds
     let clauses ← lowerCompExprs .propInv rawClauses
@@ -266,10 +269,10 @@ private def lowerCompExRecOrExpr (node : Syntax) (validFields : Array Name) (kin
   let paramNames := parsedParams.map (·.1.getId.eraseMacroScopes)
   let paramBinders ← Lang.mapPQ parsedParams fun (pId, pTy) => `(bracketedBinder| ($pId:ident : $pTy:term))
   let whereBinders ← Lang.mapIdxPQ whereTerms fun (wStx, wT) idx => `(bracketedBinder| ($(mkIdentFrom wStx (Name.mkSimple s!"_hWhere{idx}")):ident : $wT:term))
-  let predBody0 ← bindMentionedFieldsPure spec (fun nm => !paramNames.contains nm && mentionsIdent goalTerm.raw nm) goalTerm
+  let predBody0 ← bindMentionedFieldsPure spec (mentionsIdent goalTerm.raw) goalTerm (exclude := paramNames.contains)
   let pred ← `(fun (s : $(spec.stateId)) => $(← match propsTerm? with | some pt => `(let p : $(spec.propsId) := $pt; $predBody0) | none => pure predBody0))
   let emitsTerms ← Lang.mapPQ emitsRaw fun evVal => do
-    let ev0 ← bindMentionedFieldsPure spec (fun nm => !paramNames.contains nm && !spec.fieldNames.contains nm && mentionsIdent evVal.raw nm) evVal
+    let ev0 ← bindMentionedFieldsPure spec (mentionsIdent evVal.raw) evVal (exclude := fun nm => paramNames.contains nm || spec.fieldNames.contains nm)
     let evBound ← Lang.foldrPQ spec.binds ev0 fun bd acc =>
       let sn := bindSetName bd.id.getId
       if mentionsIdent acc.raw sn then `(let $(mkIdent sn):ident := $(spec.outCtor sn); $acc) else pure acc
@@ -297,7 +300,7 @@ private def lowerCompExRecOrExpr (node : Syntax) (validFields : Array Name) (kin
   let parsedParams ← parseParamList (cl.getArg 2)
   Lang.foldlCmd parsedParams () fun _ (pId, _) => do
     let pName := pId.getId.eraseMacroScopes
-    if spec.allNames.contains pName then throwErrorAt pId s!"`example` parameter `{pName}` shadows a field of `{spec.t.getId}`; rename the parameter"
+    if spec.scopeNames.contains pName then throwErrorAt pId s!"`example` parameter `{pName}` shadows a field or `let` binding of `{spec.t.getId}`; rename the parameter"
   let whereTerms ← if (cl.getArg 3).getNumArgs == 2 then Lang.mapCmd ((cl.getArg 3).getArg 1).getSepArgs fun w => return (w, ← lowerCompExpr .propInv w) else pure #[]
   let body := cl.getArg 5
   let (propsNode?, stateNode?, rawSteps, rawGoals, rawEmits) ←
@@ -314,8 +317,9 @@ private def lowerCompExRecOrExpr (node : Syntax) (validFields : Array Name) (kin
         match it.getKind with
         | `Qed.compExWithProps   => return (← setWith "with props" steps p? it, s?, steps, goals, ems)
         | `Qed.compExWithState   => return (p?, ← setWith "with state" steps s? it, steps, goals, ems)
-        | `Qed.compExExpectEmits => return (p?, s?, steps, goals, ems.push (it.getArg 2))
-        | `Qed.compExExpect      => return (p?, s?, steps, goals.push (it.getArg 1), ems)
+        | `Qed.compExExpect      =>
+            if (it.getArg 1).getNumArgs == 1 then return (p?, s?, steps, goals, ems.push (it.getArg 2))
+            else return (p?, s?, steps, goals.push (it.getArg 2), ems)
         | `Qed.compExStepItem    => return (p?, s?, steps ++ (it.getArg 0).getSepArgs, goals, ems)
         | _ => throwErrorAt it s!"unexpected item in `example {nameIdent.getId}`"
   if rawSteps.isEmpty then throwErrorAt cl s!"`example {nameIdent.getId}` must include at least one action step"

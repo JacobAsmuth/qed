@@ -11,13 +11,13 @@ database VaultDb:
   url secret("QED_TEST_DB_URL")
   dev local "vault_checks"
   table books:
-    id    : String primary_key where 1 <= id.length <= 64
+    id    : String primaryKey where 1 <= id.length <= 64
     title : String             where 1 <= title.length <= 200
     stock : Nat                where stock <= 10000
     policy read requires true
     policy write requires ctx.userId != none
   table notes:
-    id      : Nat    primary_key
+    id      : Nat    primaryKey
     ownerId : String immutable where 1 <= ownerId.length <= 64
     body    : String           where 1 <= body.length <= 2000
     version : Nat
@@ -85,8 +85,8 @@ component VaultClient:
   action saveNew(noteId: Nat, text: String):
     if user.isSome and 1 <= text.length <= 2000:
       let created = await VaultApi.createNote(noteId, text) catch:
-        case .invalidUser: statusMsg = "Invalid user"
-        case .failed(e):   statusMsg = e
+        case .invalidUser: statusMsg = "Invalid user"; return
+        case .failed(e):   statusMsg = e; return
       lastNoteId = created.id
       lastBody = created.body
       statusMsg = "Saved"
@@ -103,7 +103,7 @@ bad_db_auth "Database table constraint `VaultDb.notes.RowInv` failed in `emptyNo
 bad_db1 "Database transition/monotonicity invariant `VaultDb.notes.TransInv` failed in `downgradeVersion → VaultDb.notes.updateOne`:\n  • must prove: version - 1 >= version" VaultDb downgradeVersion(noteId: Nat) -> VaultDb.notes?! : return await db.notes.where(r => r.id == noteId and r.ownerId == ctx.userId.getD("") and r.version >= 1).updateOne(r => { version = r.version - 1 })?
 bad_db1 "Database transition/monotonicity invariant `VaultDb.notes.TransInv` failed in `skipPublish → VaultDb.notes.updateOne`:\n  • must prove: version >= version and ((\"archived\" = \"draft\" or \"archived\" = \"published\") or \"draft\" = \"published\")" VaultDb skipPublish(noteId: Nat) -> VaultDb.notes?! : return await db.notes.where(r => r.id == noteId and r.ownerId == ctx.userId.getD("") and r.status == "draft").updateOne(r => { status = "archived" })?
 bad_db1 "Database table constraint `VaultDb.books.RowInv` failed in `restockOverflow → VaultDb.books.updateOne`:\n  • must prove: stock + 5 <= 10000" VaultDb restockOverflow(bookId: String) -> VaultDb.books?! : return await db.books.where(r => r.id == bookId).updateOne(r => { stock = r.stock + 5 })?
-bad_comp_sess "RPC `VaultApi.createNote` precondition `1 <= body.length <= 2000` could not be proved here:\n  • must satisfy:  1 <= \"\".length and \"\".length <= 2000" BadClientParam : if user.isSome: let _ = await VaultApi.createNote(1, "") catch: case _: pass
+bad_comp_sess "RPC `VaultApi.createNote` precondition `1 <= body.length <= 2000` could not be proved here:\n  • must satisfy:  1 <= \"\".length and \"\".length <= 2000" BadClientParam : if user.isSome: let _ = await VaultApi.createNote(1, "") catch: case _: return
 bad_comp_query "reactive `query bad` cannot call mutating server RPC `VaultApi.deleteNote`" BadClientQueryMut bad = VaultApi.deleteNote(1) if user.isSome
 
 /-! ## Extended Verified Database Layer: Richer SQL, FK Joins, Transactions & Migrations -/
@@ -111,12 +111,12 @@ database ShopDb:
   url secret("QED_TEST_SHOP_URL")
   dev local
   table authors:
-    id   : String primary_key where 1 <= id.length <= 64
+    id   : String primaryKey where 1 <= id.length <= 64
     name : String             where 1 <= name.length <= 120
     policy read requires true
     policy write requires ctx.userId != none
   table items:
-    id       : String primary_key where 1 <= id.length <= 64
+    id       : String primaryKey where 1 <= id.length <= 64
     authorId : String references authors(id)
     ownerId  : String immutable   where 1 <= ownerId.length <= 64
     title    : String             where 1 <= title.length <= 200
@@ -124,12 +124,12 @@ database ShopDb:
     policy read, write requires some(row.ownerId) == ctx.userId
     index (ownerId, price)
   table privateProfiles:
-    id      : String primary_key where 1 <= id.length <= 64
+    id      : String primaryKey where 1 <= id.length <= 64
     ownerId : String immutable   where 1 <= ownerId.length <= 64
     bio     : String             where 1 <= bio.length <= 500
     policy read, write requires some(row.ownerId) == ctx.userId
   table secretLogs:
-    id        : String primary_key where 1 <= id.length <= 64
+    id        : String primaryKey where 1 <= id.length <= 64
     profileId : String references privateProfiles(id)
     ownerId   : String immutable   where 1 <= ownerId.length <= 64
     msg       : String             where 1 <= msg.length <= 200
@@ -231,7 +231,7 @@ database CipherDb:
   url secret("QED_TEST_CIPHER_URL")
   dev local
   table sealedNotes:
-    id         : Nat    primary_key
+    id         : Nat    primaryKey
     ownerId    : String immutable where 1 <= ownerId.length <= 64
     ciphertext : String           where 40 <= ciphertext.length <= 304
     policy read, write requires some(row.ownerId) == ctx.userId
@@ -359,7 +359,7 @@ database EncVaultDb:
   url secret("QED_TEST_ENC_VAULT_URL")
   dev local
   table entries:
-    id      : Nat    primary_key
+    id      : Nat    primaryKey
     ownerId : String immutable where 1 <= ownerId.length <= 64
     body    : encrypted(String, key = env("QED_TEST_ENC_KEY", "qed-test-enc-key")) where 1 <= body.utf8ByteSize <= 200
     note    : encrypted(String, key = env("QED_TEST_ENC_KEY", "qed-test-enc-key")) where 1 <= note.length <= 200
@@ -399,10 +399,10 @@ bad_db1 "cannot reference encrypted column `entries.body` inside SQL `where`" En
 bad_db1 "cannot `orderBy` encrypted column `entries.body`" EncVaultDb badOrder(x: Nat) -> EncVaultDb.entries[]! : return await db.entries.where(r => r.ownerId == ctx.userId.getD("")).orderBy("body").select()?
 bad_db1 "cannot compute SQL aggregate on encrypted column `entries.body`" EncVaultDb badAgg(x: Nat) -> String?! : return await db.entries.where(r => r.ownerId == ctx.userId.getD("")).min("body")?
 bad_db1 "cannot update encrypted column `EncVaultDb.entries.body` using a row-dependent SQL expression" EncVaultDb badSet(x: Nat) -> EncVaultDb.entries?! : return await db.entries.where(r => r.id == x and r.ownerId == ctx.userId.getD("")).updateOne(r => { body = r.body })?
-bad_db_tbl "cannot index encrypted column `bad.body`" BadEncIndexDb bad : id : Nat primary_key || body : encrypted(String, key = secret("K")) || index (body)
-bad_db_tbl "encrypted column `bad.body` cannot be `unique`" BadEncUniqueDb bad : id : Nat primary_key || body : encrypted(String, key = secret("K")) unique
+bad_db_tbl "cannot index encrypted column `bad.body`" BadEncIndexDb bad : id : Nat primaryKey || body : encrypted(String, key = secret("K")) || index (body)
+bad_db_tbl "encrypted column `bad.body` cannot be `unique`" BadEncUniqueDb bad : id : Nat primaryKey || body : encrypted(String, key = secret("K")) unique
 
-/-! ## Track 3 & 4: Unit `enum`, `on_delete`, `backfill`, `upsert`, Table Invariants & `Str.*` Bounds -/
+/-! ## Track 3 & 4: Unit `enum`, `onDelete`, `backfill`, `upsert`, Table Invariants & `Str.*` Bounds -/
 enum DeployStage:
   queued
   building   = "in-progress"
@@ -415,30 +415,30 @@ field ServicePort : Nat where p => 1 <= p <= 65535
 database RoadmapDb:
   local
   table orgs:
-    id   : String primary_key where 1 <= id.length <= 64
+    id   : String primaryKey where 1 <= id.length <= 64
     name : String where 1 <= name.length <= 120
     policy read, write requires true
   table projects:
-    id      : String primary_key where 1 <= id.length <= 64
-    orgId   : String references orgs(id) on_delete cascade
+    id      : String primaryKey where 1 <= id.length <= 64
+    orgId   : String references orgs(id) onDelete cascade
     ownerId : String where 1 <= ownerId.length <= 128
     stage   : DeployStage
     note    : String?
     policy read, write requires some(row.ownerId) == ctx.userId
     invariant stageOrder: transition row.stage: .queued -> .building -> .live, .building -> .failed
   table audits:
-    id        : String primary_key where 1 <= id.length <= 64
-    projectId : String? references projects(id) on_delete set_null
-    orgId     : String references orgs(id) on_delete restrict
+    id        : String primaryKey where 1 <= id.length <= 64
+    projectId : String? references projects(id) onDelete setNull
+    orgId     : String references orgs(id) onDelete restrict
     day       : Date?
     policy read, write requires true
   table services:
-    slug    : ServiceSlug primary_key
+    slug    : ServiceSlug primaryKey
     port    : ServicePort
     altPort : ServicePort?
     policy read, write requires true
   table scaling:
-    id           : String primary_key where 1 <= id.length <= 64
+    id           : String primaryKey where 1 <= id.length <= 64
     plan         : String
     minInstances : Nat
     maxInstances : Nat
@@ -447,7 +447,7 @@ database RoadmapDb:
       minInstances <= maxInstances,
       (plan == "pro" or plan == "enterprise") or (minInstances == 0 and maxInstances <= 1)
   table slots:
-    id      : String primary_key where 1 <= id.length <= 64
+    id      : String primaryKey where 1 <= id.length <= 64
     ownerId : String immutable   where 1 <= ownerId.length <= 64
     label   : String             where 1 <= label.length <= 64
     tag     : String             where tag.length <= 16
@@ -528,18 +528,18 @@ bad_db "Database table constraint `RoadmapDb.scaling.RowInv` failed in `badFreeW
     return await db.scaling.insert(id = appId, plan = "free", minInstances = 1, maxInstances = 1)?
 bad_db_auth "Nat non-underflow for `books.stock -= ...`" VaultDb badAtomicDec(bookId: String, qty: Nat) -> VaultDb.books?! || 1 <= qty <= 50 : return await db.books.where(r => r.id == bookId).updateOne({ stock -= qty })?
 bad_db_auth "Database upsert conflict update policy `RoadmapDb.projects.update` failed in `badUpsert → RoadmapDb.projects.upsert`" RoadmapDb badUpsert(orgId: String, projId: String) -> RoadmapDb.projects! || 1 <= orgId.length <= 64, 1 <= projId.length <= 64 : return await db.projects.upsert(on = "id", id = projId, orgId = orgId, ownerId = uid, stage = .queued, note = none)?
-bad_db_def "`on_delete set_null` on `bad.orgId` requires a nullable column (`T?`)" BadSetNullDb :
+bad_db_def "`onDelete setNull` on `bad.orgId` requires a nullable column (`T?`)" BadSetNullDb :
   table orgs:
-    id : String primary_key
+    id : String primaryKey
   || table bad:
-      id    : String primary_key
-      orgId : String references orgs(id) on_delete set_null
+      id    : String primaryKey
+      orgId : String references orgs(id) onDelete setNull
 
 /-! ## Item 6: Encrypted Column Projections (`Meta`, `selectMeta`, `.columns(...)`) & `prevKeys` Rotation -/
 database RotatingVaultDb:
   local
   table entries:
-    id      : Nat primary_key immutable
+    id      : Nat primaryKey immutable
     ownerId : String immutable where 1 <= ownerId.length <= 128
     label   : String where 1 <= label.length <= 120
     secret  : encrypted(String, key = secret("VAULT_PRIMARY_KEY"), prevKeys = [secret("VAULT_PREV_KEY"), secret("VAULT_LEGACY_KEY")]) where 1 <= secret.length <= 512
@@ -574,7 +574,7 @@ bad_db_auth "unknown column `nope` on table `entries`" RotatingVaultDb badProjCo
 database MultiTenantDb:
   local
   table apps:
-    id      : String primary_key immutable where 1 <= id.length <= 64
+    id      : String primaryKey immutable where 1 <= id.length <= 64
     ownerId : String immutable where 1 <= ownerId.length <= 128
     orgId   : String?
     name    : String where 1 <= name.length <= 120
@@ -588,20 +588,20 @@ database MultiTenantDb:
       (any m in app_members: m.appId == row.id and some(m.userId) == ctx.userId and m.status == "accepted" and m.role in ["owner", "admin"])
     policy delete requires some(row.ownerId) == ctx.userId
   table app_members:
-    id     : String primary_key immutable where 1 <= id.length <= 64
-    appId  : String immutable references apps(id) on_delete cascade
+    id     : String primaryKey immutable where 1 <= id.length <= 64
+    appId  : String immutable references apps(id) onDelete cascade
     userId : String immutable where 1 <= userId.length <= 128
     role   : String where 1 <= role.length <= 32
     status : String where 1 <= status.length <= 32
     policy read, write requires ctx.userId != none
   table org_members:
-    id     : String primary_key immutable where 1 <= id.length <= 64
+    id     : String primaryKey immutable where 1 <= id.length <= 64
     orgId  : String immutable where 1 <= orgId.length <= 64
     userId : String immutable where 1 <= userId.length <= 128
     policy read, write requires ctx.userId != none
   table deployments:
-    id      : String primary_key immutable where 1 <= id.length <= 64
-    appId   : String immutable references apps(id) on_delete cascade
+    id      : String primaryKey immutable where 1 <= id.length <= 64
+    appId   : String immutable references apps(id) onDelete cascade
     ownerId : String immutable where 1 <= ownerId.length <= 128
     label   : String where 1 <= label.length <= 120
     active  : Bool
@@ -627,8 +627,8 @@ database MultiTenantDb:
       row = dep1
       db app_members = [MultiTenantDb.app_members.mk("m2", "app1", "dave", "viewer", "accepted")]
   table app_secrets:
-    id      : String primary_key immutable where 1 <= id.length <= 64
-    appId   : String immutable references apps(id) on_delete cascade
+    id      : String primaryKey immutable where 1 <= id.length <= 64
+    appId   : String immutable references apps(id) onDelete cascade
     ownerId : String immutable where 1 <= ownerId.length <= 128
     secret  : encrypted(String, key = env("MT_SECRET_KEY", "mt-dev-secret-key-32")) where 1 <= secret.length <= 200
     policy read, insert, update, delete requires
@@ -724,35 +724,35 @@ server MultiTenantApi:
     with db db.app_members = [{ id = "m1", appId = "app1", userId = "charlie", role = "admin", status = "accepted" }]
     call deployAsAdmin("d1", "app1", "alice", "v1")
     expect ok
-    expect db_count("deployments") == 1
+    expect dbCount("deployments") == 1
   example viewerDeployRejectedAtRuntime:
     with user = "dave"
     with db db.apps = [{ id = "app1", ownerId = "alice", orgId = none, name = "Alpha" }]
     with db db.app_members = [{ id = "m2", appId = "app1", userId = "dave", role = "viewer", status = "accepted" }]
     call deployAsAdmin("d1", "app1", "alice", "v1")
     expect error(403)
-    expect db_count("deployments") == 0
+    expect dbCount("deployments") == 0
   example orgMemberCanDeployNested:
     with user = "frank"
     with db db.apps = [{ id = "app2", ownerId = "alice", orgId = some("org1"), name = "Beta" }]
     with db db.org_members = [{ id = "om1", orgId = "org1", userId = "frank" }]
     call deployAsOrgMember("d2", "app2", "alice", "org-rel")
     expect ok
-    expect db_count("deployments") == 1
+    expect dbCount("deployments") == 1
   example outsiderOrgDeployRejected:
     with user = "mallory"
     with db db.apps = [{ id = "app2", ownerId = "alice", orgId = some("org1"), name = "Beta" }]
     with db db.org_members = [{ id = "om1", orgId = "org1", userId = "frank" }]
     call deployAsOrgMember("d2", "app2", "alice", "org-rel")
     expect error(403)
-    expect db_count("deployments") == 0
+    expect dbCount("deployments") == 0
   example unauthorizedInsertOrIgnoreReturnsNone:
     with user = "dave"
     with db db.apps = [{ id = "app1", ownerId = "alice", orgId = none, name = "Alpha" }]
     with db db.app_members = [{ id = "m2", appId = "app1", userId = "dave", role = "viewer", status = "accepted" }]
     call deployIdempotentAsAdmin("d1", "app1", "alice", "v1")
     expect ok(none)
-    expect db_count("deployments") == 0
+    expect dbCount("deployments") == 0
 
 bad_db_auth "read policy `MultiTenantDb.apps.read`" MultiTenantDb leakAllApps() -> MultiTenantDb.apps[]! : return await db.apps.select()?
 bad_db_auth "read policy `MultiTenantDb.apps.read`" MultiTenantDb leakPendingApps() -> MultiTenantDb.apps[]! : return await db.apps.where(r => any m in app_members: m.appId == r.id and some(m.userId) == ctx.userId and m.status == "pending").select()?
@@ -761,20 +761,20 @@ bad_db_auth "For cross-table insert policies, chain `.where(r => any ... in ...:
 bad_db_auth "insert policy `MultiTenantDb.deployments.insert`" MultiTenantDb viewerCannotDeploy(depId: String, appId: String, appOwnerId: String) -> MultiTenantDb.deployments! || 1 <= depId.length <= 64, 1 <= appOwnerId.length <= 128 : return await db.deployments.where(r => any m in app_members: m.appId == r.appId and some(m.userId) == ctx.userId and m.status == "accepted" and m.role == "viewer").insert(id = depId, appId = appId, ownerId = appOwnerId, label = "v1", active = true)?
 bad_db_auth "insert policy `MultiTenantDb.deployments.insert`" MultiTenantDb pendingCannotDeploy(depId: String, appId: String, appOwnerId: String) -> MultiTenantDb.deployments! || 1 <= depId.length <= 64, 1 <= appOwnerId.length <= 128 : return await db.deployments.where(r => any m in app_members: m.appId == r.appId and some(m.userId) == ctx.userId and m.status == "pending" and m.role == "admin").insert(id = depId, appId = appId, ownerId = appOwnerId, label = "v1", active = true)?
 bad_db_auth "shadows an outer row/table variable" MultiTenantDb shadowedAliasInsert(depId: String, appId: String, appOwnerId: String) -> MultiTenantDb.deployments! || 1 <= depId.length <= 64, 1 <= appOwnerId.length <= 128 : return await db.deployments.where(r => any r in app_members: r.appId == appId and some(r.userId) == ctx.userId and r.status == "accepted" and r.role == "admin").insert(id = depId, appId = appId, ownerId = appOwnerId, label = "v1", active = true)?
-bad_db_tbl "unknown table `ghosts` in cross-table `any m in ghosts:`" BadCrossTableRefDb apps : id : String primary_key || policy read requires any m in ghosts: m.appId == row.id
+bad_db_tbl "unknown table `ghosts` in cross-table `any m in ghosts:`" BadCrossTableRefDb apps : id : String primaryKey || policy read requires any m in ghosts: m.appId == row.id
 bad_db_def "cannot reference encrypted column `secrets.val` inside cross-table `any s in secrets:`" BadCrossEncDb :
   table apps:
-    id : String primary_key
+    id : String primaryKey
     policy read requires any s in secrets: s.val == row.id
   || table secrets:
-      id  : String primary_key
+      id  : String primaryKey
       val : encrypted(String, key = secret("K"))
 
 /-! ## Item 5: Database `example` / `rejects` (rows, transitions, and policies) -/
 database VerifiedExamplesDb:
   local
   table orders:
-    id       : String primary_key immutable where 1 <= id.length <= 64
+    id       : String primaryKey immutable where 1 <= id.length <= 64
     ownerId  : String immutable where 1 <= ownerId.length <= 64
     status   : String where status in ["draft", "paid", "shipped", "cancelled"]
     amount   : Nat where amount <= 100000
@@ -803,24 +803,24 @@ database VerifiedExamplesDb:
       role = "admin"
       row = draftOrder
   table shares:
-    id      : String primary_key immutable where 1 <= id.length <= 64
-    orderId : String immutable references orders(id) on_delete cascade
+    id      : String primaryKey immutable where 1 <= id.length <= 64
+    orderId : String immutable references orders(id) onDelete cascade
     userId  : String immutable where 1 <= userId.length <= 64
     policy read, write requires ctx.userId != none
 
-bad_db_tbl "Database `example badRow`" BadDbExample items : id : String primary_key where 1 <= id.length <= 16 || example badRow: id = ""
-bad_db_tbl "Database `rejects badReject`" BadDbRejects items : id : String primary_key where 1 <= id.length <= 16 || rejects badReject: id = "ok"
+bad_db_tbl "Database `example badRow`" BadDbExample items : id : String primaryKey where 1 <= id.length <= 16 || example badRow: id = ""
+bad_db_tbl "Database `rejects badReject`" BadDbRejects items : id : String primaryKey where 1 <= id.length <= 16 || rejects badReject: id = "ok"
 bad_db_tbl "Database `example transition badStep`" BadDbTransEx jobs :
-  id : String primary_key where 1 <= id.length <= 16 || status : String where status in ["queued", "done"] || invariant flow: transition status: "queued" -> "done" || example doneJob: id = "j1", status = "done" || example transition badStep: doneJob -> status = "queued"
+  id : String primaryKey where 1 <= id.length <= 16 || status : String where status in ["queued", "done"] || invariant flow: transition status: "queued" -> "done" || example doneJob: id = "j1", status = "done" || example transition badStep: doneJob -> status = "queued"
 bad_db_tbl "Database `rejects transition badRejStep`" BadDbTransRej jobs :
-  id : String primary_key where 1 <= id.length <= 16 || status : String where status in ["queued", "done"] || invariant flow: transition status: "queued" -> "done" || example queuedJob: id = "j1", status = "queued" || rejects transition badRejStep: queuedJob -> status = "done"
+  id : String primaryKey where 1 <= id.length <= 16 || status : String where status in ["queued", "done"] || invariant flow: transition status: "queued" -> "done" || example queuedJob: id = "j1", status = "queued" || rejects transition badRejStep: queuedJob -> status = "done"
 bad_db_tbl "Database `example read badAllow`" BadDbPolAllow docs :
-  id : String primary_key where 1 <= id.length <= 16 || ownerId : String where 1 <= ownerId.length <= 16 || policy read requires some(ownerId) == ctx.userId || example d1: id = "d1", ownerId = "alice" ||
+  id : String primaryKey where 1 <= id.length <= 16 || ownerId : String where 1 <= ownerId.length <= 16 || policy read requires some(ownerId) == ctx.userId || example d1: id = "d1", ownerId = "alice" ||
   example read badAllow:
     user = "bob"
     row = d1
 bad_db_tbl "Database `rejects read badDeny`" BadDbPolDeny docs :
-  id : String primary_key where 1 <= id.length <= 16 || ownerId : String where 1 <= ownerId.length <= 16 || policy read requires some(ownerId) == ctx.userId || example d1: id = "d1", ownerId = "alice" ||
+  id : String primaryKey where 1 <= id.length <= 16 || ownerId : String where 1 <= ownerId.length <= 16 || policy read requires some(ownerId) == ctx.userId || example d1: id = "d1", ownerId = "alice" ||
   rejects read badDeny:
     user = "alice"
     row = d1
@@ -829,7 +829,7 @@ bad_db_tbl "Database `rejects read badDeny`" BadDbPolDeny docs :
 database TxLeaseDb:
   local
   table leases:
-    id      : String primary_key where 1 <= id.length <= 32
+    id      : String primaryKey where 1 <= id.length <= 32
     ownerId : String immutable   where 1 <= ownerId.length <= 32
     status  : String             where status in ["open", "claimed", "done"]
     retries : Nat                where retries <= 10
@@ -860,16 +860,16 @@ server stateless TxLeaseSrv:
     return await db.leases
       .where(r => if let some(lid) = onlyId: r.id == lid and r.ownerId == uid and r.status == "open" and r.retries < 10 else: r.ownerId == uid and r.status == "open" and r.retries < 10)
       .update(r => { status = "claimed", retries = r.retries + 1 })?
-  read_only rpc listMyLeases(onlyOpen: Bool, filterId: String?) -> TxLeaseDb.leases[]!:
+  readOnly rpc listMyLeases(onlyOpen: Bool, filterId: String?) -> TxLeaseDb.leases[]!:
     requires auth(uid)
     return await db.leases.where(r => if onlyOpen: (r.id == filterId.getD("") if filterId != none else true) and r.ownerId == uid and r.status == "open" else: r.ownerId == uid).select()?
-  read_only fn countMyLeases(onlyOpen: Bool) -> Nat!:
+  readOnly fn countMyLeases(onlyOpen: Bool) -> Nat!:
     requires auth(uid)
     return await db.leases.where(r => r.ownerId == uid and (r.status == "open" if onlyOpen else true)).count()?
-  read_only fn countLeasesByStatus() -> (String, Nat)[]!:
+  readOnly fn countLeasesByStatus() -> (String, Nat)[]!:
     requires auth(uid)
     return await db.leases.where(r => r.ownerId == uid).groupBy("status").orderBy("-count").count()?
-  read_only fn maxRetriesByStatus() -> (String, Nat)[]!:
+  readOnly fn maxRetriesByStatus() -> (String, Nat)[]!:
     requires auth(uid)
     return await db.leases.where(r => r.ownerId == uid).groupBy("status").orderBy("status").max("retries")?
   example ownerCanCount:

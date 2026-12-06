@@ -9,38 +9,35 @@ namespace Qed
 
 section SchemaParsers
 open Lean Parser Qed.Lang
-private abbrev pType : Parser := withPosition (categoryParser `qedType 0)
-private abbrev pExpr : Parser := categoryParser `qedExpr 0
 private def schemaCtxOpt : Parser := optional (checkLineEq >> "(" >> commaSep1 schemaCtxParamP >> ")")
 private def schemaFieldHidden : Parser := node `Qed.schemaFieldHidden (atomic ((identEq `hidden <|> identEq `json) >> checkNoWsBefore "" >> "(") >> pType >> ")")
-private def schemaFieldCall   : Parser := node `Qed.schemaFieldCall (atomic (ident >> checkNoWsBefore "" >> "(") >> sepBy (categoryParser `qedCallArg 0) "," >> ")")
+private def schemaFieldCall   : Parser := node `Qed.schemaFieldCall (atomic (ident >> checkNoWsBefore "" >> "(") >> sepBy qedCallArgP "," >> ")")
 private def schemaFieldSpec   : Parser := schemaFieldHidden <|> schemaFieldCall <|> pType
-private def schemaFieldP        : Parser := node `Qed.schemaField (withPosition (
-  ident >> ":" >> schemaFieldSpec >> optional (checkLineEq >> "=" >> pExpr) >> optional (checkColGt >> symbol "where" >> sepBy1 pExpr ",")))
+private def schemaFieldP      : Parser := posNode `Qed.schemaField (
+  ident >> ":" >> schemaFieldSpec >> optional (checkLineEq >> "=" >> pExpr) >> optional (checkColGt >> symbol "where" >> sepBy1 pExpr ","))
 private def schemaExampleFieldP : Parser := node `Qed.schemaExampleField (ident >> "=" >> pExpr)
-private def schemaExampleP      : Parser := node `Qed.schemaExample (withPosition (atomic (symbol "example" >> ident) >> optional (symbol "from" >> ident) >> ":" >> qedInlineOrIndent "expected `schema` example fields" schemaExampleFieldP))
-private def schemaRejectsP      : Parser := node `Qed.schemaRejects (withPosition (atomic (identEq `rejects >> ident) >> optional (symbol "from" >> ident) >> ":" >> qedInlineOrIndent "expected `schema` rejects fields" schemaExampleFieldP))
-private def schemaInvP          : Parser := node `Qed.schemaInv (withPosition (atomic (identEq `invariant >> ident >> ":") >> sepBy1 pExpr ","))
-def schemaItemP                 : Parser := schemaExampleP <|> schemaRejectsP <|> schemaInvP <|> schemaFieldP
+private def schemaExampleP      : Parser := posNode `Qed.schemaExample (
+  atomic ((symbol "example" <|> identEq `rejects) >> ident) >> optional (symbol "from" >> ident) >> ":" >> qedInlineOrIndent "expected `schema` example fields" schemaExampleFieldP)
+private def schemaInvP          : Parser := posNode `Qed.schemaInv namedInvBody
+def schemaItemP                 : Parser := schemaExampleP <|> schemaInvP <|> schemaFieldP
 def schemaCmd : Parser := opaqueP (node `Qed.schemaCmd (
   optional Command.docComment >> withPosition (
-    atomic (optional (symbol "private") >> identEq `schema) >> ident >> schemaCtxOpt >> ":" >>
-    checkColGt "expected indented `schema` fields" >> many1Indent schemaItemP)))
-private def enumParamP   : Parser := node `Qed.enumParam (ident >> ":" >> pType)
-def enumVariantP : Parser := node `Qed.enumVariant (withPosition (
-  ident >> optional (checkNoWsBefore "" >> "(" >> commaSep1 enumParamP >> ")") >> optional (checkLineEq >> "=" >> strLit)))
+    atomic (optional (symbol "private") >> identEq `schema) >> ident >> schemaCtxOpt >>
+    indentedBlock "expected indented `schema` fields" schemaItemP)))
+private def enumParamP   : Parser := typedParam `Qed.enumParam
+def enumVariantP : Parser := posNode `Qed.enumVariant (
+  ident >> optional (checkNoWsBefore "" >> "(" >> commaSep1 enumParamP >> ")") >> optional (checkLineEq >> "=" >> strLit))
 def enumCmd : Parser := opaqueP (node `Qed.enumCmd (
   optional Command.docComment >> withPosition (
-    atomic (optional (symbol "private") >> identEq `enum) >> ident >> ":" >> checkColGt "expected indented `enum` variants" >> many1Indent enumVariantP)))
+    atomic (optional (symbol "private") >> identEq `enum) >> ident >> indentedBlock "expected indented `enum` variants" enumVariantP)))
 def constCmd : Parser := opaqueP (node `Qed.constCmd (
   optional Command.docComment >> atomic (optional (symbol "private") >> identEq `const >> ident) >> optional (":" >> pType) >> "=" >> pExpr))
-private def fieldExampleP : Parser := node `Qed.fieldExample (withPosition (atomic (symbol "example" >> ident >> ":") >> pExpr))
-private def fieldRejectsP : Parser := node `Qed.fieldRejects (withPosition (atomic (identEq `rejects >> ident >> ":") >> pExpr))
+private def fieldExampleP : Parser := posNode `Qed.fieldExample (atomic ((symbol "example" <|> identEq `rejects) >> ident >> ":") >> pExpr)
 def fieldCmd : Parser := opaqueP (node `Qed.fieldCmd (
   optional Command.docComment >> withPosition (
     atomic (optional (symbol "private") >> identEq `field) >> ident >> schemaCtxOpt >>
     ":" >> pType >> checkColGt >> symbol "where" >> ident >> "=>" >> sepBy1 pExpr "," >>
-    many (checkColGt >> (fieldExampleP <|> fieldRejectsP)))))
+    many (checkColGt >> fieldExampleP))))
 end SchemaParsers
 
 section SchemaElab
@@ -425,8 +422,9 @@ private def proveGoalTermWithTactic (goalTerm : Term) (tacStx : TSyntax `tactic)
 @[noinline] private def parseSchemaHeader (t : Ident) (ctxStx itemsStx : Syntax) : CommandElabM ParsedDataHeader := do
   let (cbns, cbts) ← parseCtxBinders ctxStx; let (tId, desc) := (t.getId, s!"schema {t.getId}")
   let (fStxs, exampleStxs, rejectStxs, invStxs, _, _, _) ← Lang.foldlCmd itemsStx.getArgs (#[], #[], #[], #[], {}, {}, {}) fun (fs, es, rs, is, sE, sR, sI) item => match item.getKind with
-    | `Qed.schemaExample => do let (sE', es') ← addUniqClause desc "example" item sE es; return (fs, es', rs, is, sE', sR, sI)
-    | `Qed.schemaRejects => do let (sR', rs') ← addUniqClause desc "rejects" item sR rs; return (fs, es, rs', is, sE, sR', sI)
+    | `Qed.schemaExample =>
+        if (item.getArg 0).isIdent then do let (sR', rs') ← addUniqClause desc "rejects" item sR rs; return (fs, es, rs', is, sE, sR', sI)
+        else do let (sE', es') ← addUniqClause desc "example" item sE es; return (fs, es', rs, is, sE', sR, sI)
     | `Qed.schemaInv     => do let (sI', is') ← addUniqClause desc "invariant" item sI is; return (fs, es, rs, is', sE, sR, sI')
     | _                  => return (fs.push item, es, rs, is, sE, sR, sI)
   if fStxs.isEmpty then throwErrorAt t s!"`schema {tId}` must declare at least one field"
@@ -593,8 +591,8 @@ private def proveGoalTermWithTactic (goalTerm : Term) (tacStx : TSyntax `tactic)
   elabCmdsVis isPrivate headCmds
   elabCmdsVisNoInfo isPrivate helperCmds
   let (exampleStxs, rejectStxs, _, _) ← Lang.foldlCmd (stx.getArg 11).getArgs (#[], #[], {}, {}) fun (es, rs, sE, sR) item =>
-    if item.getKind == `Qed.fieldExample then do let (sE', es') ← addUniqClause s!"field {tId}" "example" item sE es; return (es', rs, sE', sR)
-    else do let (sR', rs') ← addUniqClause s!"field {tId}" "rejects" item sR rs; return (es, rs', sE, sR')
+    if (item.getArg 0).isIdent then do let (sR', rs') ← addUniqClause s!"field {tId}" "rejects" item sR rs; return (es, rs', sE, sR')
+    else do let (sE', es') ← addUniqClause s!"field {tId}" "example" item sE es; return (es', rs, sE', sR)
   let (simpTac, pfTac) := qctx.runPure mkSchemaRefinementTacsPure
   let tFull ← resolveSchemaDeclName isPrivate tId
   if !exampleStxs.isEmpty then

@@ -99,7 +99,7 @@ initialize currentCompSessionRef : IO.Ref (Option Ident)              ← IO.mkR
           let thenT ← compileClassifyStmts spec rest
           let elseT ← compileClassifyStmts spec (extractLetElseStmts st).toList
           Lang.runPQ `(match $(mkIdent `_qedLetElse):ident : $scrutT:term with | $patT:term => $thenT | _ => $elseT)
-      | ``qedStmtIf | ``qedStmtIfLet | ``qedStmtMatch => lowerControlFlowStmt st (lowerCompExpr .val) fun _ seq => compileClassifyStmts spec seq.toList
+      | ``qedStmtIf | ``qedStmtMatch => lowerControlFlowStmt st (lowerCompExpr .val) fun _ seq => compileClassifyStmts spec seq.toList
       | _ => if let some (_, wrap) ← lowerMutStmt? spec st false then wrap (← compileClassifyStmts spec rest) else compileClassifyStmts spec rest
 
 @[noinline] private def mkSpecResolveArmPure (spec : ComponentSpec) (rs : SpecResolveSite) : PureQuotM MatchAltStx := do
@@ -126,7 +126,7 @@ initialize currentCompSessionRef : IO.Ref (Option Ident)              ← IO.mkR
     let clsId := spec.id `_specClassify
     let dispArms ← Lang.mapPQ dispBodies fun (da, rhs0) => do
       let (paramNames, ids) := (da.params.map (·.1.getId.eraseMacroScopes), (da.params.map (⟨·.1.raw⟩) : Array Term))
-      let rhs ← bindMentionedFieldsPure spec (fun g => !paramNames.contains g && mentionsIdent rhs0.raw g) rhs0
+      let rhs ← bindMentionedFieldsPure spec (mentionsIdent rhs0.raw) rhs0 (exclude := paramNames.contains)
       if ids.isEmpty then `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor da.ctor):ident => $rhs)
       else `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor da.ctor):ident $ids* => $rhs)
     let resArms ← Lang.mapPQ spec.specResolves (mkSpecResolveArmPure spec)

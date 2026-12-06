@@ -111,7 +111,7 @@ def verifyTwoRoleSeparation (migUrl : String) (ssrfGuard : Bool) (runtimeRole : 
   let runtimeIsMember := cellBool row 3
   if !roleExists then throw s!"two-role RLS error: runtime PostgreSQL role `{runtimeRole}` does not exist"
   if migUser == runtimeRole then
-    throw s!"security violation: two-role `migration_url` and runtime `url` connect as the same PostgreSQL role `{runtimeRole}` (which would bypass RLS without FORCE ROW LEVEL SECURITY)"
+    throw s!"security violation: two-role `migrationUrl` and runtime `url` connect as the same PostgreSQL role `{runtimeRole}` (which would bypass RLS without FORCE ROW LEVEL SECURITY)"
   if runtimeIsMember then
     throw s!"security violation: runtime role `{runtimeRole}` is a member of migrator/owner role `{migUser}` (which would bypass RLS without FORCE ROW LEVEL SECURITY)"
   if runtimeBypass then

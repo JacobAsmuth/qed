@@ -467,6 +467,12 @@ instance {α : Type} [DecidableEq α] (x : α) (xs : List α) : Decidable (QedMe
 @[simp] theorem QedMemProp.memProp_string (c : Char) (s : String) : QedMemProp.memProp c s = (s.contains c = true) := rfl
 instance (c : Char) (s : String) : Decidable (QedMemProp.memProp c s) := inferInstanceAs (Decidable (s.contains c = true))
 
+@[inline] instance : QedMem String String := ⟨fun sub s => Qed.Str.containsBytes s sub⟩
+@[simp] theorem QedMem.mem_string_str (sub s : String) : QedMem.mem sub s = Qed.Str.containsBytes s sub := rfl
+@[reducible] instance : QedMemProp String String := ⟨fun sub s => Qed.Str.containsBytes s sub = true⟩
+@[simp] theorem QedMemProp.memProp_string_str (sub s : String) : QedMemProp.memProp sub s = (Qed.Str.containsBytes s sub = true) := rfl
+instance (sub s : String) : Decidable (QedMemProp.memProp sub s) := inferInstanceAs (Decidable (Qed.Str.containsBytes s sub = true))
+
 @[reducible, inline] def qedInList {α : Type} [BEq α] (x : α) (xs : List α) : Bool := QedMem.mem x xs
 @[reducible, inline] def qedInListProp {α : Type} (x : α) (xs : List α) : Prop := QedMemProp.memProp x xs
 
@@ -1527,6 +1533,9 @@ theorem forall_modify {i : Nat} {f : α → α} (h : ∀ y ∈ a, P y) (hf : ∀
   exact h
 
 end ForEach
+
+@[inline] abbrev _root_.Array.length {α : Type u} (a : Array α) : Nat := a.size
+@[inline] abbrev _root_.ByteArray.length (b : ByteArray) : Nat := b.size
 
 end Qed
 

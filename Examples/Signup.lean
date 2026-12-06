@@ -26,14 +26,12 @@ schema Account:
 component Signup:
   state submitted : Account?
   view:
-    <main {Ui.Theme} {Signup.shell}>
+    <main style={[Ui.Theme, Signup.shell]}>
       <Ui.Card title="Create account" subtitle="Schema validation proved at compile time">
-        <Account.Form reset onSubmit={submitted = some(_)}/>
+        <Account.Form reset onSubmit={acc => submitted = some(acc)}/>
         {if let some(acc) = submitted:
-          <div {Signup.feedback}>
-            <Ui.Alert tone={.success} title="Account created">
-              Created account for {acc.email} ({acc.plan} plan).
-            </Ui.Alert>
-          </div>}
+          <Ui.Alert tone={.success} title="Account created" style={Signup.feedback}>
+            Created account for {acc.email} ({acc.plan} plan).
+          </Ui.Alert>}
       </Ui.Card>
     </main>

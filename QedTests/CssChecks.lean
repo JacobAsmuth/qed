@@ -73,7 +73,7 @@ style primaryBtn extends baseBtn:
   @media (max-width: 600px):
     width: 100%
 style strictCard:
-  invariant strict_tokens
+  invariant strictTokens
   padding: AppTheme.spaceMd
   background-color: AppTheme.surface
   color: AppTheme.text
@@ -84,11 +84,11 @@ bad_style "unknown CSS property `border-raduis` (did you mean `border-radius`?)"
 bad_style "type mismatch in CSS `padding`: token `CssChecks.AppTheme.brand` has kind `color`, expected `len`" badTokenType : padding: AppTheme.brand
 bad_style "in `color`: invalid hex color `#xyz`" badHexLit : color: #xyz
 bad_style "in `color`: `rgb(300, 0, 0)`: channel value `300` is out of range (must be 0..255)" badRgbLit : color: rgb(300, 0, 0)
-bad_style "`strict_tokens` violation on `color`: raw color `#ffffff` is disallowed" badStrictColor :
-  invariant strict_tokens
+bad_style "`strictTokens` violation on `color`: raw color `#ffffff` is disallowed" badStrictColor :
+  invariant strictTokens
   color: #ffffff
-bad_style "`strict_tokens` violation on `padding`: raw length `12px` is disallowed" badStrictLen :
-  invariant strict_tokens
+bad_style "`strictTokens` violation on `padding`: raw length `12px` is disallowed" badStrictLen :
+  invariant strictTokens
   padding: 12px
 style modernStyle:
   box-sizing: border-box
@@ -111,7 +111,7 @@ component StyledCard:
     background-color: AppTheme.surface
     color: AppTheme.text
     border-radius: AppTheme.radius
-  view: <article {wrapper}><h2>{title}</h2></article>
+  view: <article style={wrapper}><h2>{title}</h2></article>
 component StyledShowcase:
   stylesheet "app.css"
   state active   : Bool = false
@@ -130,9 +130,9 @@ component StyledShowcase:
     padding: 0.5rem
     margin-top: 1rem
   action toggle: active = not active
-  invariant activeValid: roleHasOneOf("toggle", [pillActive, pill])
+  invariant activeValid: testIdHasOneOf("toggle", [pillActive, pill])
   invariant exclusive:   noConflictingStyles([pillActive, pill])
-  view: <div {shell}><StyledCard title="Verified CSS"/><button role="toggle" {pillActive if active else pill} onClick={.toggle}>Toggle</button><div {progressBox} {inlineStyle([width(pct(progress))])} {styleVars([cssVar(AppTheme.brand, hex("0055aa"))])}>Progress: {progress}%</div></div>
+  view: <div style={shell}><StyledCard title="Verified CSS"/><button testId="toggle" style={pillActive if active else pill} onClick={.toggle}>Toggle</button><div style={[progressBox, inlineStyle([width(pct(progress))]), styleVars([cssVar(AppTheme.brand, hex("0055aa"))])]}>Progress: {progress}%</div></div>
 invariant showcaseThemeCovered: AppTheme.coversAll(StyledShowcase.app.styles)
 style OtherTheme:
   color doesNotExist = #123456
@@ -166,13 +166,13 @@ style RootShell:
   font-family: bodyF
   cursor: text
   animation: pulse 1s ease
-  invariant strict_tokens
+  invariant strictTokens
   invariant pairReadable: contrast(ink, bg) >= 4.5
   invariant whiteOnAccent: contrast(#ffffff, accent) >= 4.5
   invariant contrast >= 4.5
 component RootShellDemo:
   state count : Nat = 0
-  view: <main {RootShell}><span>{count}</span></main>
+  view: <main style={RootShell}><span>{count}</span></main>
 check_decls [RootShell.pairReadable, RootShell.whiteOnAccent, RootShell_contrast]
 invariant rootShellCovered: RootShell.coversAll(RootShellDemo.app.styles)
 invariant rootShellContrast: RootShell.checkContrast(RootShellDemo.app.styles)
@@ -203,7 +203,7 @@ component ContrastCard:
     color: AppTheme.text
     background-color: AppTheme.surface
     invariant contrast >= 4.5
-  view: <div {body}>Readable</div>
+  view: <div style={body}>Readable</div>
 check_decls [goodContrastBtn_contrast, goodThemedCard_contrast, goodFgOnlyLabel_contrast, goodNamedOnHex.readable, goodRgbPill_contrast, ContrastCard.body_contrast]
 invariant showcaseContrast: AppTheme.checkContrast(StyledShowcase.app.styles)
 invariant styleListContrast: AppTheme.checkContrast([goodContrastBtn, goodThemedCard, goodRgbPill, primaryBtn, strictCard])
@@ -265,7 +265,7 @@ component BlockCommentStyleComp:
   style box:
     /* inside component style */
     padding: 8px /* inline note */
-  view: <div {box}>ok</div>
+  view: <div style={box}>ok</div>
 
 invariant blockCommentedCardOk:
   Qed.Str.contains(blockCommentedCard.raw, "1/-1"),
@@ -280,7 +280,7 @@ style numericSchemeBox:
   color: Ui.Theme.text
   border: 1px solid Ui.Theme.borderCtrl
   border-radius: Ui.Theme.radius
-  invariant strict_tokens
+  invariant strictTokens
   invariant contrast >= 7.0
 
 bad_style "invalid value `sepia` for CSS property `color-scheme`" badColorScheme : color-scheme: sepia
@@ -294,9 +294,9 @@ schema UiDemoAccount:
 component UiThemeFormDemo:
   state submitted : UiDemoAccount?
   view:
-    <main {Ui.Theme}>
+    <main style={Ui.Theme}>
       <h1>Create account</h1>
-      <div {numericSchemeBox}>
+      <div style={numericSchemeBox}>
         <UiDemoAccount.Form reset onSubmit={submitted = some(_)}/>
       </div>
     </main>
@@ -342,7 +342,7 @@ component UiPrimitivesShowcase:
     accessLogs = not accessLogs
 
   view:
-    <main {Ui.Theme}>
+    <main style={Ui.Theme}>
       <h1>Primitives Showcase</h1>
       <Ui.Card title="Settings" subtitle="Verified controls"
         headerAction={<Ui.Badge tone={.success} title="Protected production branch">Healthy</Ui.Badge>}
@@ -385,7 +385,7 @@ component UiA11yComposed:
         <Ui.Button variant={.primary} onClick={.ping}>Save</Ui.Button>
       </Ui.Card>
     </main>
-  invariant accessible: a11yValid holds_in view
+  invariant accessible: a11yValid holdsIn view
 
 invariant uiBadgeOnlyCovered: Ui.Theme.coversAll(UiBadgeOnly.app.styles)
 invariant uiBadgeOnlyContrast: Ui.Theme.checkContrast(UiBadgeOnly.app.styles)
@@ -434,7 +434,7 @@ component UiPhase2Showcase:
     Ui.Toast.scheduleDismiss(2, .dismissToast)
 
   view:
-    <main {Ui.Theme}>
+    <main style={Ui.Theme}>
       <h1>Phase 2 Showcase</h1>
       <Ui.Tabs tabs={phase2Tabs} active={activeTab} onSelect={.pickTab}>
         <Ui.Accordion>

@@ -18,9 +18,49 @@ def linkTo {α} [Router α] (route : α) (attrs : List (Attr msg) := []) (childr
   link route attrs children
 
 def cls (name : String) : Attr msg := .cls name
-def attr {α} [ToString α] (key : String) (value : α) : Attr msg := .attr key (toString value)
-def role (name : String) : Attr msg := .attr "data-role" name
-abbrev ariaRole (name : String) : Attr msg := attr "role" name
+
+def optAttrMap {msg α : Type} [ToString α] (k : String) : Option α → Attr msg
+  | some v => .attr k (toString v)
+  | none => .empty
+
+class ToAttrVal (α : Type) where
+  toAttr {msg : Type} (key : String) (v : α) : Attr msg
+  valid_toAttr : ∀ {msg : Type} (k : String) (v : α), isSafeAttrName k = true → isUrlAttrName k = false → (toAttr (msg := msg) k v).valid = true
+  isLocalCell_toAttr : ∀ {msg : Type} (k : String) (v : α), (toAttr (msg := msg) k v).isLocalCell = false
+
+@[reducible] instance (priority := high) instToAttrValString : ToAttrVal String where
+  toAttr k v := .attr k v
+  valid_toAttr k _ hs hu := by simp [Attr.valid, Attr.validKeyValue, hs, hu]
+  isLocalCell_toAttr _ _ := rfl
+
+@[reducible] instance (priority := low) instToAttrValToString {α : Type} [ToString α] : ToAttrVal α where
+  toAttr k v := .attr k (toString v)
+  valid_toAttr k _ hs hu := by simp [Attr.valid, Attr.validKeyValue, hs, hu]
+  isLocalCell_toAttr _ _ := rfl
+
+@[reducible] instance (priority := high) instToAttrValOption {α : Type} [ToString α] : ToAttrVal (Option α) where
+  toAttr := optAttrMap
+  valid_toAttr k v hs hu := by cases v <;> simp [optAttrMap, Attr.empty, Attr.valid, Attr.validKeyValue, hs, hu]
+  isLocalCell_toAttr k v := by cases v <;> rfl
+
+@[simp] theorem toAttr_string {msg : Type} (k v : String) : (ToAttrVal.toAttr k v : Attr msg) = .attr k v := rfl
+@[simp] theorem toAttr_toString {msg α : Type} [ToString α] (k : String) (v : α) :
+    (@ToAttrVal.toAttr α instToAttrValToString msg k v) = .attr k (toString v) := rfl
+@[simp] theorem toAttr_option {msg α : Type} [ToString α] (k : String) (v : Option α) :
+    (ToAttrVal.toAttr k v : Attr msg) = optAttrMap k v := rfl
+
+def attr {msg α : Type} [ToAttrVal α] (key : String) (value : α) : Attr msg := ToAttrVal.toAttr key value
+@[simp] theorem Attr.isLocalCell_qedAttr {msg α : Type} [ToAttrVal α] (k : String) (v : α) : (Qed.attr k v : Attr msg).isLocalCell = false := ToAttrVal.isLocalCell_toAttr k v
+@[simp] theorem Attr.isLocalCell_optAttrMap {msg α : Type} [ToString α] (k : String) (v : Option α) : (optAttrMap k v : Attr msg).isLocalCell = false := by cases v <;> rfl
+theorem Attr.valid_optAttrMap {msg α : Type} [ToString α] (k : String) (v : Option α) (h : isSafeAttrName k = true ∧ isUrlAttrName k = false) :
+    (optAttrMap k v : Attr msg).valid = true := by cases v <;> simp [optAttrMap, Attr.empty, Attr.valid, Attr.validKeyValue, h.1, h.2]
+@[simp] theorem attrValue_optAttrMap_ne {msg α : Type} [ToString α] (key k : String) (v : Option α) (r : List (Attr msg)) (h : (k == key) = false) :
+    attrValue key (optAttrMap k v :: r) = attrValue key r := by cases v <;> simp [optAttrMap, Attr.empty, attrValue, h]
+@[simp] theorem attrsValidAriaRoles_optAttrMap_ne {msg α : Type} [ToString α] (k : String) (v : Option α) (r : List (Attr msg)) (h : (k == "role") = false) :
+    attrsValidAriaRoles (optAttrMap k v :: r) = attrsValidAriaRoles r := by cases v <;> simp [optAttrMap, Attr.empty, attrsValidAriaRoles, bne, h]
+
+def role (name : String) : Attr msg := .attr "role" name
+def testId (name : String) : Attr msg := .attr "data-testid" name
 def on (event : String) (m : msg) : Attr msg := .on event m
 def onValue (event : String) (handler : String → msg) : Attr msg := .onValue event handler
 def onCheck (handler : Bool → msg) : Attr msg := .onValue "change" (fun s => handler (s == "true"))

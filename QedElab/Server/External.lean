@@ -132,37 +132,44 @@ open Lean Elab Command
     let v := (⟨stx⟩ : TSyntax `str).getString
     unless isValidEnvVarName v do errAt stx s!"invalid secret environment variable name `{v}`: must be non-empty and contain only ASCII letters, digits, or `_`"
     return v
-  match c.getKind with
-  | ``extAuthBearer => return .bearerSecret (← checkEnv (c.getArg 5))
-  | ``extAuthHeader =>
-      let hdrName := (⟨c.getArg 3⟩ : TSyntax `str).getString
-      if hdrName.isEmpty then errAt (c.getArg 3) "header name cannot be empty"
-      return .headerSecret hdrName (← checkEnv (c.getArg 7))
-  | ``extAuthGcp => return .gcpServiceAccount (← checkEnv (c.getArg 5)) (if (c.getArg 7).getNumArgs == 2 then (⟨(c.getArg 7).getArg 1⟩ : TSyntax `str).getString else "https://www.googleapis.com/auth/cloud-platform")
-  | _ => return .gcpMetadata (if (c.getArg 2).getNumArgs == 3 then some (⟨(c.getArg 2).getArg 1⟩ : TSyntax `str).getString else none)
+  let inner := c.getArg 1
+  match inner.getKind with
+  | `Qed.Server.extAuthBearer => return .bearerSecret (← checkEnv (inner.getArg 4))
+  | `Qed.Server.extAuthHeader =>
+      let hdrName := (⟨inner.getArg 2⟩ : TSyntax `str).getString
+      if hdrName.isEmpty then errAt (inner.getArg 2) "header name cannot be empty"
+      return .headerSecret hdrName (← checkEnv (inner.getArg 6))
+  | `Qed.Server.extAuthGcp => return .gcpServiceAccount (← checkEnv (inner.getArg 4)) (if (inner.getArg 6).getNumArgs == 2 then (⟨(inner.getArg 6).getArg 1⟩ : TSyntax `str).getString else "https://www.googleapis.com/auth/cloud-platform")
+  | _ => return .gcpMetadata (if (inner.getArg 1).getNumArgs == 3 then some (⟨(inner.getArg 1).getArg 1⟩ : TSyntax `str).getString else none)
 
 @[noinline] private def parseExternalClauses (svcIdent : Ident) (svcName : Name) (clauses : Array Syntax) :
-    CommandElabM (ParsedBaseSpec × AuthSpec × Bool × Array Syntax × Array Syntax × Array (Ident × Array Syntax)) := do
-  let (base?, auth?, ssrf?, eps, ws, invs) ← foldlCmd clauses (none, none, none, #[], #[], #[]) fun (b?, a?, s?, eps, ws, invs) c => do
+    CommandElabM (ParsedBaseSpec × Option String × AuthSpec × Bool × Array Syntax × Array Syntax × Array (Ident × Array Syntax)) := do
+  let (base?, devBase?, auth?, ssrf?, eps, ws, invs) ← foldlCmd clauses (none, none, none, none, #[], #[], #[]) fun (b?, db?, a?, s?, eps, ws, invs) c => do
     match c.getKind with
-    | ``extBaseClause => return (← setOptOnce b? c s!"`base` clause in `external {svcName}`" (parseBaseClause svcName c), a?, s?, eps, ws, invs)
-    | ``extSsrfGuardClause => return (b?, a?, ← setOptOnce s? c s!"`ssrf_guard` clause in `external {svcName}`" (pure <| let ov := c.getArg 1; ov.getNumArgs != 1 || (ov.getArg 0).getId.eraseMacroScopes != `false), eps, ws, invs)
-    | ``extAuthBearer | ``extAuthHeader | ``extAuthGcp | ``extAuthGcpMeta => return (b?, ← setOptOnce a? c s!"`auth` clause in `external {svcName}`" (parseAuthClause c), s?, eps, ws, invs)
-    | ``extEndpointClause => return (b?, a?, s?, eps.push c, ws, invs)
-    | ``extWsClause => return (b?, a?, s?, eps, ws.push c, invs)
+    | ``extBaseClause => return (← setOptOnce b? c s!"`base` clause in `external {svcName}`" (parseBaseClause svcName c), db?, a?, s?, eps, ws, invs)
+    | ``extDevBaseClause =>
+        let raw := (⟨c.getArg 2⟩ : TSyntax `str).getString
+        unless Qed.Cloud.isLoopbackOrigin raw do
+          errAt (c.getArg 2) s!"invalid `dev base` origin `{raw}` in `external {svcName}`: must be a strict loopback origin (e.g. `http://127.0.0.1:4010` or `http://localhost:4010`)"
+        return (b?, ← setOptOnce db? c s!"`dev base` clause in `external {svcName}`" (pure raw), a?, s?, eps, ws, invs)
+    | ``extSsrfGuardClause => return (b?, db?, a?, ← setOptOnce s? c s!"`ssrfGuard` clause in `external {svcName}`" (pure <| let ov := c.getArg 1; ov.getNumArgs != 1 || (ov.getArg 0).getId.eraseMacroScopes != `false), eps, ws, invs)
+    | ``extAuthClause => return (b?, db?, ← setOptOnce a? c s!"`auth` clause in `external {svcName}`" (parseAuthClause c), s?, eps, ws, invs)
+    | ``extEndpointClause => return (b?, db?, a?, s?, eps.push c, ws, invs)
+    | ``extWsClause => return (b?, db?, a?, s?, eps, ws.push c, invs)
     | ``extInvClause =>
         let invId : Ident := ⟨c.getArg 1⟩; let leaf := invId.getId.eraseMacroScopes
         if invs.any (·.1.getId.eraseMacroScopes == leaf) then errAt invId s!"duplicate invariant `{leaf}` in `external {svcName}`"
-        return (b?, a?, s?, eps, ws, invs.push (invId, (c.getArg 3).getSepArgs))
+        return (b?, db?, a?, s?, eps, ws, invs.push (invId, (c.getArg 3).getSepArgs))
     | _ => errAt c "unexpected clause in `external` block"
   let some baseSpec := base? | errAt svcIdent s!"`external {svcName}` must declare `base \"https://...\"` or `base \"wss://...\"`"
   if eps.isEmpty && ws.isEmpty then errAt svcIdent s!"`external {svcName}` must declare at least one HTTP endpoint or `ws` channel"
-  if ssrf?.isSome && eps.isEmpty then errAt svcIdent s!"`ssrf_guard` in `external {svcName}` applies to server-side HTTP endpoints"
+  if ssrf?.isSome && eps.isEmpty then errAt svcIdent s!"`ssrfGuard` in `external {svcName}` applies to server-side HTTP endpoints"
+  if devBase?.isSome && eps.isEmpty then errAt svcIdent s!"`dev base` in `external {svcName}` applies to server-side HTTP endpoints"
   if !eps.isEmpty then if let some orig := baseSpec.allowedOrigins.find? (!isValidBaseOrigin ·) then
     errAt baseSpec.ref s!"`external {svcName}` declares HTTP endpoints, so every allowed `base` origin must use `https://` or `http://` (got `{orig}`)"
   if !ws.isEmpty && !baseSpec.vars.isEmpty then errAt baseSpec.ref s!"multi-origin `base ... where ...` in `external {svcName}` is only supported for HTTP endpoints (not client `ws` channels)"
   if !ws.isEmpty && auth?.isSome then errAt svcIdent s!"`external {svcName}` declares client-usable `ws` channels and cannot attach server `auth` secrets; split server-authenticated HTTP endpoints into a separate `external` block"
-  return (baseSpec, auth?.getD .none, ssrf?.getD true, eps, ws, invs)
+  return (baseSpec, devBase?, auth?.getD .none, ssrf?.getD true, eps, ws, invs)
 
 @[noinline] private def lowerUrlPartsPure (segSpecs : Array UrlSegSpec) (querySpecs : Array (String × QueryValSpec)) (paramIdents : Array Ident) : PureQuotM (Term × Array Term) := do
   let findParam (pn : String) : Ident := paramIdents.find? (·.getId.toString == pn) |>.getD (mkIdent (Name.mkSimple pn))
@@ -432,7 +439,7 @@ private def extCodecMeta : Qed.ExtWsCodec → Option String × String
 
 @[noinline] def elabExternalCmd : CommandElab := fun stx => Qed.Lang.withQedPublicScope false stx do
   let svcIdent : Ident := ⟨stx.getArg 2⟩; let (svcName, svcNameStr) := (svcIdent.getId, svcIdent.getId.toString)
-  let (baseSpec, authSpec, ssrfGuard, epClauses, wsClauses, invClauses) ← parseExternalClauses svcIdent svcName (stx.getArg 4).getArgs
+  let (baseSpec, devBaseOrigin?, authSpec, ssrfGuard, epClauses, wsClauses, invClauses) ← parseExternalClauses svcIdent svcName (stx.getArg 4).getArgs
   let (baseOrigin, fullSvcName, secretsList) := (baseSpec.rawTemplate, (← getCurrNamespace) ++ svcName, authSpec.requiredSecrets.toArray)
   let (baseId, secretsId, allowedId, authTerm, hdrCmds) ← runPQ (mkExternalHeaderPure svcIdent svcName baseOrigin baseSpec.allowedOrigins secretsList authSpec)
   foldlCmd hdrCmds () fun _ c => elabCommand c
@@ -446,7 +453,7 @@ private def extCodecMeta : Qed.ExtWsCodec → Option String × String
   let invUnfolds : Array Name := #[fullSvcName ++ `secrets, fullSvcName ++ `allowedBaseOrigins]
   foldlCmd invClauses () fun _ (invId, exprs) =>
     Qed.Verify.Core.elabStaticMetaInv svcNameStr (fullSvcName ++ invId.getId.eraseMacroScopes) invAliases invUnfolds invId exprs
-  modifyEnv fun env => externalRegistry.addEntry env { serviceName := fullSvcName, baseOrigin, secrets := secretsList, methods := methods.map (fullSvcName ++ ·) }
+  modifyEnv fun env => externalRegistry.addEntry env { serviceName := fullSvcName, baseOrigin, devBaseOrigin?, secrets := secretsList, methods := methods.map (fullSvcName ++ ·) }
 
 end ExternalElab
 

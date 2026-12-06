@@ -24,6 +24,9 @@ structure ParsedServerBlock where
   (rawInvs : Array (Lean.Ident × Array Lean.Syntax) := #[]) (metaInvs : Array (Lean.Ident × Array Lean.Syntax) := #[])
   (helperClauses fnClauses chanClauses httpClauses jobClauses exampleClauses : Array Lean.Syntax := #[])
   (beforeClause? onCreateAccountClause? onSignInClause? : Option Lean.Syntax := none)
+  (origins? : Option (Qed.Cloud.EnvMap (Array String) × Bool) := none)
+  (csp? : Option String := none) (rateLimits? : Option (Array Qed.Cloud.RateLimitSpec) := none) (proxyHops? : Option Nat := none)
+  (clientOut? staticDir? : Option String := none)
 
 structure SrvElabCtx where
   (priorRep priorUnrep : Nat) (srvIdent : Lean.Ident) (srvName fullSrvName : Lean.Name) (hasState : Bool)
@@ -245,8 +248,85 @@ def unwrapDocClause (c : Syntax) (fuel : Nat := 16) : Option (TSyntax ``Lean.Par
   errAt refId (if isService then s!"unknown `database` or `service` `{refId.getId}` in `use {aliasId.getId} : {refId.getId}` (`service` blocks cannot bind `auth` directly; pass `ctx` or user values instead)"
     else s!"unknown `database`, `service`, or `auth` `{refId.getId}` in `use {aliasId.getId} : {refId.getId}`")
 
+@[noinline] private def parseOriginStrs (srvName : Name) (env : Qed.Cloud.DeployEnv) (envLabel : String) (strs : Array Syntax) : CommandElabM (Array String) :=
+  foldlCmd strs #[] fun acc s => do
+    let raw := (⟨s⟩ : TSyntax `str).getString
+    unless Qed.Cloud.isValidCorsOrigin env raw do
+      let hint := if env != .dev && Qed.Cloud.isValidCorsOrigin .dev raw then
+          " (loopback/local origins are only allowed under `dev [...]` inside `origins:`)"
+        else if env == .dev then
+          " (expected `http://localhost[:port]`, `http://127.0.0.1[:port]`, `http://[::1][:port]`, or `https://<host>[:port]` with no path, trailing slash, or wildcard)"
+        else
+          " (expected `https://<host>[:port]` with a non-local hostname and no path, trailing slash, or wildcard)"
+      errAt s s!"invalid `{envLabel}` origin `{raw}` in `server {srvName}`{hint}"
+    return pushUnique acc raw
+
+@[noinline] private def parseSrvOriginsClause (srvName : Name) (c : Syntax) : CommandElabM (Qed.Cloud.EnvMap (Array String) × Bool) := do
+  let body := c.getArg 1
+  if body.getKind == `Qed.Server.srvOriginsList then
+    return (Qed.Cloud.EnvMap.ofDefault (← parseOriginStrs srvName .prod "origins" (body.getArg 1).getSepArgs), false)
+  else
+    let (mp, devLb, _) ← foldlCmd (body.getArg 1).getArgs (Qed.Cloud.EnvMap.ofDefault #[], false, (#[] : Array Qed.Cloud.DeployEnv)) fun (acc, lb, seen) ent => do
+      let envId := ent.getArg 0; let envStr := envId.getId.eraseMacroScopes.toString
+      let some e := Qed.Cloud.DeployEnv.parse? envStr | errAt envId s!"unknown environment `{envStr}` in `origins:` (expected `prod`, `staging`, `preview`, or `dev`)"
+      if seen.contains e then errAt envId s!"duplicate `{envStr}` entry in `origins:` of `server {srvName}`"
+      let body := ent.getArg 1
+      if body.getKind == `Qed.Server.srvOriginsLoopback then
+        if e != .dev then errAt ent s!"`loopback` origins in `server {srvName}` are only allowed under `dev loopback` (not `{envStr}`)"
+        return (acc, true, seen.push e)
+      return (acc.set e (← parseOriginStrs srvName e envStr (body.getArg 1).getSepArgs), lb, seen.push e)
+    return (mp, devLb)
+
 @[noinline] private def parseServerOnlyClause (srvName : Name) (b : ParsedServerBlock) (seenInv : Array Name) (rawC c : Syntax) : CommandElabM (ParsedServerBlock × Array Name) := do
   match c.getKind with
+  | ``srvOriginsClause =>
+      return ({ b with origins? := ← setOptOnce b.origins? c s!"`origins` clause in `server {srvName}`" (parseSrvOriginsClause srvName c) }, seenInv)
+  | ``srvStrClause =>
+      let (kw, raw) := ((c.getArg 0).getId.eraseMacroScopes, (⟨c.getArg 1⟩ : TSyntax `str).getString)
+      match kw with
+      | `csp =>
+          unless Qed.Cloud.isValidCsp raw do
+            errAt (c.getArg 1) s!"invalid `csp` policy in `server {srvName}`: must be non-empty, <= 4096 chars, have no control chars, and forbid `'unsafe-eval'`, `http:` sources, and wildcard `*` in `default-src`/`script-src`/`object-src`/`base-uri`"
+          return ({ b with csp? := ← setOptOnce b.csp? c s!"`csp` clause in `server {srvName}`" (pure raw) }, seenInv)
+      | `client =>
+          unless Qed.Cloud.isValidTsClientPath raw do
+            errAt (c.getArg 1) s!"invalid `client` path `{raw}` in `server {srvName}`: expected a safe project-relative `.ts` path (e.g. `client \"web/src/api.ts\"`)"
+          return ({ b with clientOut? := ← setOptOnce b.clientOut? c s!"`client` clause in `server {srvName}`" (pure raw) }, seenInv)
+      | _ =>
+          unless Qed.Cloud.isValidRelProjectPath raw do
+            errAt (c.getArg 1) s!"invalid `static` directory `{raw}` in `server {srvName}`: expected a safe project-relative path (e.g. `static \"web/dist\"`)"
+          return ({ b with staticDir? := ← setOptOnce b.staticDir? c s!"`static` clause in `server {srvName}`" (pure raw) }, seenInv)
+  | ``srvRateLimitClause =>
+      let parseRules : CommandElabM (Array Qed.Cloud.RateLimitSpec) :=
+        foldlCmd (c.getArg 2).getArgs #[] fun acc item => do
+          let requests := (⟨item.getArg 0⟩ : TSyntax `num).getNat
+          let winStx := item.getArg 2
+          let (windowMs, winLabel) ←
+            if winStx.getKind == `Qed.Lang.qedDurationLit then
+              match Qed.Lang.parseDurationLitMs? winStx with
+              | .ok (n, u, ms) => pure (ms, s!"{n}{u}")
+              | .error e => errAt winStx e
+            else
+              let u := winStx.getId.eraseMacroScopes.toString
+              match Qed.Lang.durationUnitMs? u with
+              | some ms => pure (ms, u)
+              | none => errAt winStx s!"unknown duration unit `{u}` in `rateLimit` (expected `ms`, `s`, `m`, `h`, or `d`, e.g. `60/s`, `100/m`, `1000/h`, `10/30s`)"
+          let optBurst := item.getArg 3
+          let burst := if optBurst.getNumArgs == 2 then (⟨optBurst.getArg 1⟩ : TSyntax `num).getNat else requests
+          let rl : Qed.Cloud.RateLimitSpec := { requests, windowMs, burst }
+          unless Qed.Cloud.isValidRateLimit rl do
+            errAt item s!"invalid `rateLimit` ({requests}/{winLabel} burst {burst}) in `server {srvName}`: expected `1 <= requests <= 1000000`, `1ms <= window <= 30d`, and `1 <= burst <= 10000000`"
+          if acc.any (·.windowMs == rl.windowMs) then
+            errAt item s!"duplicate window `{winLabel}` in `rateLimit` of `server {srvName}` (each time scale must have a distinct duration window)"
+          if acc.size >= Qed.Cloud.maxRateLimitRules then
+            errAt item s!"too many `rateLimit` rules in `server {srvName}` (at most {Qed.Cloud.maxRateLimitRules} time scales allowed)"
+          return acc.push rl
+      return ({ b with rateLimits? := ← setOptOnce b.rateLimits? c s!"`rateLimit` clause in `server {srvName}`" parseRules }, seenInv)
+  | ``srvProxyHopsClause =>
+      let hops := (⟨c.getArg 1⟩ : TSyntax `num).getNat
+      unless Qed.Cloud.isValidProxyHops hops do
+        errAt (c.getArg 1) s!"invalid `proxyHops {hops}` in `server {srvName}`: expected `0 <= proxyHops <= {Qed.Cloud.maxTrustedProxyHops}`"
+      return ({ b with proxyHops? := ← setOptOnce b.proxyHops? c s!"`proxyHops` clause in `server {srvName}`" (pure hops) }, seenInv)
   | ``srvStateClause =>
       let id : Ident := ⟨c.getArg 1⟩; checkUniqueDecl b "server" srvName id
       let optTy := c.getArg 2; let optInit := c.getArg 3
@@ -258,7 +338,6 @@ def unwrapDocClause (c : Syntax) (fuel : Nat := 16) : Option (TSyntax ``Lean.Par
         | none, some ts => match ← liftMacroCmd (inferQedTypeDefault? ts) with | some dt => pure (some dt) | none => errAt id s!"state field `{id.getId}` requires an initial value `= ...`"
         | none, none => errAt id s!"`state {id.getId}` needs a type (`: Type`), an initial value (`= value`), or both"
       return ({ b with stateDecls := b.stateDecls.push (id, tyTerm?, initStx?, defT?) }, seenInv)
-  | ``srvInvMutatingClause => let id : Ident := ⟨c.getArg 1⟩; return ({ b with mutInvs := b.mutInvs.push (⟨c.getArg 4⟩, c.getArg 6, s!"mutating:{id.getId}") }, ← checkUniqueInv seenInv "server" srvName id)
   | ``srvBeforeClause => return ({ b with beforeClause? := ← setOptOnce b.beforeClause? c s!"`before` middleware in `server {srvName}`" (pure c) }, seenInv)
   | ``srvOnCreateAccountClause => return ({ b with onCreateAccountClause? := ← setOptOnce b.onCreateAccountClause? c s!"`onCreateAccount` hook in `server {srvName}`" (pure c) }, seenInv)
   | ``srvOnSignInClause => return ({ b with onSignInClause? := ← setOptOnce b.onSignInClause? c s!"`onSignIn` hook in `server {srvName}`" (pure c) }, seenInv)
@@ -282,7 +361,12 @@ def unwrapDocClause (c : Syntax) (fuel : Nat := 16) : Option (TSyntax ``Lean.Par
         checkUniqueDecl b blockKind srvName id
         return ({ b with envDecls := b.envDecls.push { ident := id, osKey := er.envKey, default? := er.default?, isSecret := er.isSecret } }, seenInv)
     | ``srvHelperFnClause => return ({ b with helperClauses := b.helperClauses.push rawC }, seenInv)
-    | ``srvInvClause => let id : Ident := ⟨c.getArg 1⟩; return ({ b with rawInvs := b.rawInvs.push (id, (c.getArg 3).getSepArgs) }, ← checkUniqueInv seenInv blockKind srvName id)
+    | ``srvInvClause =>
+        let (id, body) : Ident × Syntax := (⟨c.getArg 1⟩, c.getArg 3)
+        if body.getKind == `Qed.Server.srvInvMutBody then
+          if isService then errAt c s!"only `use`, `let ... = env(...)/secret(...)`, `fn`, `example`, and `invariant` declarations are allowed in stateless `service {srvName}`"
+          else return ({ b with mutInvs := b.mutInvs.push (⟨body.getArg 1⟩, body.getArg 3, s!"mutating:{id.getId}") }, ← checkUniqueInv seenInv "server" srvName id)
+        else return ({ b with rawInvs := b.rawInvs.push (id, (body.getArg 0).getSepArgs) }, ← checkUniqueInv seenInv blockKind srvName id)
     | ``srvExampleClause => return ({ b with exampleClauses := b.exampleClauses.push rawC }, seenInv)
     | _ => if isService then errAt c s!"only `use`, `let ... = env(...)/secret(...)`, `fn`, `example`, and `invariant` declarations are allowed in stateless `service {srvName}`" else parseServerOnlyClause srvName b seenInv rawC c
   if isService then
@@ -312,11 +396,11 @@ def scanCtxEnv (envVars locals : Array String) (stx : Syntax) (fuel : Nat := 102
       | ``qedProj => scanCtxEnv envVars locals (stx.getArg 0) fuel
       | ``qedLam1 => scanCtxEnv envVars (locals ++ if (stx.getArg 0).isIdent then #[(stx.getArg 0).getId.toString] else #[]) (stx.getArg 2) fuel
       | ``qedLamN => scanCtxEnv envVars (locals ++ (stx.getArg 1).getSepArgs.flatMap fun p => (collectLetBinderIds (p.getArg 0)).map (·.toString)) (stx.getArg 4) fuel
-      | ``qedAllIn | ``qedAnyIn =>
+      | `Qed.Lang.qedQuantIn =>
           let (c1, e1) := scanCtxEnv envVars locals (stx.getArg 3) fuel
           let (c2, e2) := scanCtxEnv envVars (locals ++ (collectLetBinderIds (stx.getArg 1)).map (·.toString)) (stx.getArg 5) fuel
           (c1 || c2, e1 || e2)
-      | ``qedAllVars | ``qedAnyVars => scanCtxEnv envVars (locals ++ (stx.getArg 1).getSepArgs.map fun b => (qedAllVarIdent b).getId.toString) (stx.getArg 3) fuel
+      | `Qed.Lang.qedQuantVars => scanCtxEnv envVars (locals ++ (stx.getArg 1).getSepArgs.map fun b => (qedAllVarIdent b).getId.toString) (stx.getArg 3) fuel
       | _ => stx.getArgs.foldl (fun (ac, ae) ch => let (c, e) := scanCtxEnv envVars locals ch fuel; (ac || c, ae || e)) (false, false)
 
 def isAuthReqLabel (s : String) : Bool := s.contains "ctx.userId" || s.contains "ctx.isAuthenticated" || s.contains "ctx.bearerToken"
@@ -402,11 +486,11 @@ def LoweredRequires.extraLocals (r : LoweredRequires) : Array String :=
   let pName := (⟨nameStx.getArg 0⟩ : TSyntax `str).getString; let sysDesc := s!"`requires system(\"{pName}\", ...)`"
   if pName.isEmpty || pName.any (· == '\x00') then srvErrAt nameStx "`requires system(...)` principal name must be a non-empty string without null bytes"
   let (mode?, hdr?, pfx?, tol?) ← foldlSrv (rawArgs.extract 1 rawArgs.size) ((none : Option (String × Ident)), (none : Option String), (none : Option String), (none : Option Nat)) fun (m?, h?, p?, t?) arg => do
-    unless arg.getKind == ``qedCallArgNamed do srvErrAt arg s!"{sysDesc} expects named options (`stripe = ...`, `hmac_sha256 = ...`, `secret = ...`, `bearer = ...`, `header = \"...\"`, `prefix = \"...\"`, `tolerance = ...`)"
+    unless arg.getKind == ``qedCallArgNamed do srvErrAt arg s!"{sysDesc} expects named options (`stripe = ...`, `hmacSha256 = ...`, `secret = ...`, `bearer = ...`, `header = \"...\"`, `prefix = \"...\"`, `tolerance = ...`)"
     let (k, v) := ((arg.getArg 0).getId.eraseMacroScopes.toString, unwrapParens1 (arg.getArg 2))
     let setOpt {α : Type} (cur : Option α) (lbl : String) (val : α) : SrvElabM (Option α) := if cur.isSome then srvErrAt arg s!"duplicate {lbl} in {sysDesc}" else pure (some val)
     match k with
-    | "stripe" | "hmac_sha256" | "secret" | "bearer" =>
+    | "stripe" | "hmacSha256" | "secret" | "bearer" =>
         if v.getKind == ``qedLitStr then srvErrAt v s!"`requires system(\"{pName}\", {k} = ...)` forbids hardcoded string literals; declare a `secret` or `env` variable on `server {c.srvName}`"
         unless v.getKind == ``qedIdent && (v.getArg 0).getId.eraseMacroScopes.isAtomic do srvErrAt v s!"`requires system(\"{pName}\", {k} = ...)` expects a `secret` or `env` variable declared on `server {c.srvName}`"
         let secId : Ident := ⟨v.getArg 0⟩; let secNm := secId.getId.eraseMacroScopes.toString
@@ -422,12 +506,12 @@ def LoweredRequires.extraLocals (r : LoweredRequires) : Array String :=
           | .ok none => srvErrAt v s!"`tolerance` in {sysDesc} must be a duration literal (e.g. `5m`, `300s`)"
           | .error e => srvErrAt v e
         return (m?, h?, p?, ← setOpt t? "`tolerance` option" sec)
-    | _ => srvErrAt arg s!"unknown option `{k}` in {sysDesc}; expected `stripe`, `hmac_sha256`, `secret`, `bearer`, `header`, `prefix`, or `tolerance`"
-  let some (mode, secId) := mode? | srvErrAt rExpr s!"{sysDesc} must specify one of `stripe = ...`, `hmac_sha256 = ...`, `secret = ...`, or `bearer = ...`"
+    | _ => srvErrAt arg s!"unknown option `{k}` in {sysDesc}; expected `stripe`, `hmacSha256`, `secret`, `bearer`, `header`, `prefix`, or `tolerance`"
+  let some (mode, secId) := mode? | srvErrAt rExpr s!"{sysDesc} must specify one of `stripe = ...`, `hmacSha256 = ...`, `secret = ...`, or `bearer = ...`"
   let reqHdr := match hdr? with | some hs => pure hs | none => srvErrAt rExpr s!"`{mode} = ...` in {sysDesc} requires `header = \"...\"`"
   let (ctor, args) : Name × Array Term ← match mode with
     | "stripe" => if pfx?.isSome then srvErrAt rExpr s!"`prefix` is not valid with `stripe = ...` in {sysDesc}" else pure (``Qed.Server.RouteAuthSpec.stripe, #[Syntax.mkStrLit (hdr?.getD "stripe-signature"), quote (tol?.getD 300)])
-    | "hmac_sha256" => let hs ← reqHdr; if tol?.isSome then srvErrAt rExpr s!"`tolerance` is only valid with `stripe = ...` in {sysDesc}" else pure (``Qed.Server.RouteAuthSpec.hmacSha256, #[Syntax.mkStrLit hs, Syntax.mkStrLit (pfx?.getD "")])
+    | "hmacSha256" => let hs ← reqHdr; if tol?.isSome then srvErrAt rExpr s!"`tolerance` is only valid with `stripe = ...` in {sysDesc}" else pure (``Qed.Server.RouteAuthSpec.hmacSha256, #[Syntax.mkStrLit hs, Syntax.mkStrLit (pfx?.getD "")])
     | "secret" => let hs ← reqHdr; if pfx?.isSome || tol?.isSome then srvErrAt rExpr s!"`prefix`/`tolerance` are not valid with `secret = ...` in {sysDesc}" else pure (``Qed.Server.RouteAuthSpec.headerSecret, #[Syntax.mkStrLit hs])
     | _ => if hdr?.isSome || pfx?.isSome || tol?.isSome then srvErrAt rExpr s!"`header`/`prefix`/`tolerance` are not valid with `bearer = ...` in {sysDesc}" else pure (``Qed.Server.RouteAuthSpec.bearerSecret, #[])
   let (specTerm, principalTerm, hypTy) ← runSrvPQ do
@@ -610,7 +694,10 @@ private def mergeSvcIntoAcc (acc : SecExtAcc) (si : ServiceInfo) : SecExtAcc :=
     (chanNames : Array String) (wsDispatchArms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr))
     (wsProjectArms httpDispatchArms : Array (TSyntax ``Lean.Parser.Term.matchAltExpr) := #[])
     (httpRoutes : Array Qed.Server.RouteMeta := #[]) (blockingHttpRoutes cookieHttpRoutes sseHttpRoutes nonCookieHttpRoutes : Array (String × String) := #[])
-    (wsHasBlocking : Bool := false) (jobNames : Array String := #[]) (onCreateRun? onSignInRun? : Option Term := none) : SrvElabM Unit := do
+    (wsHasBlocking : Bool := false) (jobNames : Array String := #[]) (onCreateRun? onSignInRun? : Option Term := none)
+    (origins : Qed.Cloud.EnvMap (Array String) := Qed.Cloud.EnvMap.ofDefault #[]) (devLoopbackOrigins : Bool := false)
+    (csp? : Option String := none) (rateLimits : Array Qed.Cloud.RateLimitSpec := #[]) (proxyHops? : Option Nat := none)
+    (clientOut? staticDir? : Option String := none) : SrvElabM Unit := do
   let c ← read; let (reqSecrets, ownSecrets, usedExts, allDbs, allEnvs) ← collectServerSecretsAndExts
   elabSrvPureCmds (mkServerDispatchCmdsPure c methodInfos reqSecrets dispatchArms chanNames wsDispatchArms wsProjectArms httpDispatchArms httpRoutes blockingHttpRoutes wsHasBlocking onCreateRun? onSignInRun?)
   modifyEnv fun env => serverRegistry.addEntry env {
@@ -619,7 +706,21 @@ private def mergeSvcIntoAcc (acc : SecExtAcc) (si : ServiceInfo) : SecExtAcc :=
     authName? := c.authDecl?.map (·.2.authName), authConfig? := c.authDecl?.map (·.2.configConst),
     hasOnCreateAccount := onCreateRun?.isSome, hasOnSignIn := onSignInRun?.isSome, hasHttpRoutes := !httpDispatchArms.isEmpty, hasWsProject := !wsProjectArms.isEmpty,
     blockingHttpRoutes, cookieHttpRoutes, sseHttpRoutes, nonCookieHttpRoutes, cookieRpcMethods := methodInfos.filterMap fun m => if m.hasCookieOp then some m.name else none,
-    wsHasBlocking }
+    wsHasBlocking, origins, devLoopbackOrigins, csp?, rateLimits, proxyHops?, clientOut?, staticDir? }
+
+@[noinline] def mkServerPolicyTermsPure (srvInfo : ServerInfo) (authOrigins : Qed.Cloud.EnvMap (Option String))
+    (devExtDefaults : Array (String × String)) (isDevBuild : Bool) :
+    PureQuotM (Term × Term × Term × Term × Term × Term × Term) := do
+  let mkStrArr (xs : Array String) := mkArrLitPure (xs.map (Syntax.mkStrLit · : String → Term))
+  let mkOptStr (o? : Option String) := mkOptTermPure (o?.map (Syntax.mkStrLit · : String → Term))
+  let originsT ← mkAppC ``Qed.Cloud.EnvMap.mk #[← mkStrArr (if isDevBuild then srvInfo.origins.dev else #[]), ← mkStrArr srvInfo.origins.preview, ← mkStrArr srvInfo.origins.staging, ← mkStrArr srvInfo.origins.prod]
+  let devLbT : Term := quote (isDevBuild && srvInfo.devLoopbackOrigins)
+  let cspT : Term := Syntax.mkStrLit (srvInfo.csp?.getD Qed.Server.defaultCsp)
+  let rlT ← mkArrLitPure (← mapPQ srvInfo.rateLimits fun rl => mkAppC ``Qed.Cloud.RateLimitSpec.mk #[quote rl.requests, quote rl.windowMs, quote rl.burst])
+  let phT ← mkOptTermPure (srvInfo.proxyHops?.map (quote · : Nat → Term))
+  let authOrigT ← mkAppC ``Qed.Cloud.EnvMap.mk #[← mkOptStr (if isDevBuild then authOrigins.dev else none), ← mkOptStr authOrigins.preview, ← mkOptStr authOrigins.staging, ← mkOptStr authOrigins.prod]
+  let devExtPairs ← mapPQ (if isDevBuild then devExtDefaults else #[]) fun (s, u) => mkPairPure (Syntax.mkStrLit s) (Syntax.mkStrLit u)
+  return (originsT, devLbT, cspT, rlT, phT, authOrigT, ← mkListLitPure devExtPairs)
 
 @[noinline] private def mkStepRelInvCmdPure (c : SrvElabCtx) (isAsync : Bool) (fnIdent targetId sOldId sNewId : Ident)
     (fnLit : StrLit) (allBinderIds : Array Ident) (allBinderTys : Array Term) (targetCall : Term)

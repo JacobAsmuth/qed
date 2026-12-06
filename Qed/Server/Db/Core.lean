@@ -1419,11 +1419,13 @@ def renderCreateIndex (tbl : SqlIdent) (idxName : String) (idx : IndexSchema) (c
     "IF NOT EXISTS " ++ quotePgIdent idxName ++ " ON " ++ tbl.quoteIdent ++ idx.method.renderUsing ++ " (" ++ items ++ ")" ++ optClause idx.whereSql? (" WHERE (" ++ · ++ ")")
 def TableSchema.renderIndexes (t : TableSchema) : List String := t.indexes.zipIdx.map fun (idx, i) => renderCreateIndex t.name (t.idxName i) idx
 def TableSchema.renderDdlStatements (t : TableSchema) : List String := t.renderCreateTable :: t.renderIndexes
+def wrapDoIfNoConstraint (pfx quotedTbl conName stmt : String) : String :=
+  let body := s!"BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conname = '{escapeSqlLit conName}' AND conrelid = '{escapeSqlLit quotedTbl}'::regclass) THEN {stmt}; END IF; END"
+  let tag := mkDollarTag pfx body; s!"DO {tag} {body} {tag}"
 def TableSchema.renderPostgresChecks (t : TableSchema) : List String :=
   t.checks.zipIdx.map fun (chk, i) =>
     let cn := t.chkName i
-    let body := s!"BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conname = '{escapeSqlLit cn}' AND conrelid = '{escapeSqlLit t.name.quoteIdent}'::regclass) THEN ALTER TABLE {t.name.quoteIdent} ADD CONSTRAINT {quotePgIdent cn} CHECK ({chk}) NOT VALID; END IF; END"
-    let tag := mkDollarTag "qed_chk" body; s!"DO {tag} {body} {tag}"
+    wrapDoIfNoConstraint "qed_chk" t.name.quoteIdent cn s!"ALTER TABLE {t.name.quoteIdent} ADD CONSTRAINT {quotePgIdent cn} CHECK ({chk}) NOT VALID"
 /-- Locked-down PostgreSQL `SECURITY DEFINER` helper compiled from a cross-table `database fn` in two-role mode. -/
 structure RlsFnSchema where
   (name sqlName : String) (paramTypes : List SqlColType := []) (bodySql : String)

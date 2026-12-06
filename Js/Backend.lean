@@ -3,8 +3,9 @@
 -- Array → JS Array with refcount `.r`; ctor w/ fields → `{t, f, s, u}`; closure → `{fn, arity, args}`;
 -- BaseIO returns raw values, EIO/IO wraps in single-field `EST.Out` (`{t:0|1, f:[v]}`).
 module
-public import Lean
 public import Js.VerifyEnv
+public import Lean.Compiler.InitAttr
+import Lean.DeclarationRange
 
 public section
 open Lean IR
@@ -54,8 +55,11 @@ def JsExpr.renderMin (min : Bool) : JsExpr → String
   | .app fn args => let (_, _, sep, _) := fmtTokens min; s!"$.app({fn.renderMin min}{sep}[{renderExprs min args}])"
   | .tc args => s!"$.tc([{renderExprs min args}])"
 
+private def appendExprs (min : Bool) (sep : String) (acc : String) : List JsExpr → String
+  | [] => acc | e :: es => appendExprs min sep (acc ++ sep ++ e.renderMin min) es
+
 private def renderExprs (min : Bool) : List JsExpr → String
-  | [] => "" | [e] => e.renderMin min | e :: es => e.renderMin min ++ (if min then "," else ", ") ++ renderExprs min es
+  | [] => "" | e :: es => appendExprs min (if min then "," else ", ") (e.renderMin min) es
 end
 
 mutual
@@ -72,41 +76,45 @@ inductive JsSwitchArm where
   | caseArm (cidx : Nat) (body : List JsStmt) | defaultArm (body : List JsStmt)
 end
 
-private def renderBlock (min : Bool) (d : Nat) (hdr body : String) : String :=
-  let (sp, nl, _, _) := fmtTokens min; let ind := indStr min d; s!"{ind}{hdr}{sp}\{{nl}{body}{ind}}{nl}"
+private def appendOpen (min : Bool) (d : Nat) (hdr acc : String) : String := let (sp, nl, _, _) := fmtTokens min; acc ++ s!"{indStr min d}{hdr}{sp}\{{nl}"
+private def appendClose (min : Bool) (d : Nat) (acc : String) : String := let (_, nl, _, _) := fmtTokens min; acc ++ s!"{indStr min d}}{nl}"
 
 mutual
-def JsStmt.render (min : Bool) (d : Nat) (s : JsStmt) : String :=
+private def appendJsStmt (min : Bool) (d : Nat) (acc : String) (s : JsStmt) : String :=
   let ind := indStr min d; let (sp, nl, sep, eq) := fmtTokens min
   match s with
-  | .letVar x val => s!"{ind}let {x}{eq}{val.renderMin min};{nl}"
-  | .letDecls names => if names.isEmpty then "" else s!"{ind}let {String.intercalate sep names};{nl}"
-  | .letBinds binds => if binds.isEmpty then "" else s!"{ind}let {String.intercalate sep (binds.map fun (k, e) => s!"{k}{eq}{e.renderMin min}")};{nl}"
-  | .labeledBlock lbl body => renderBlock min d s!"{lbl}:" (JsStmt.renderList min (d + 1) body)
-  | .constArrow name params body => s!"{ind}const {name}{eq}({String.intercalate sep params}){sp}=>{sp}\{{nl}{JsStmt.renderList min (d + 1) body}{ind}};{nl}"
-  | .setField x i val => s!"{ind}{x}.f[{i}]{eq}{val.renderMin min};{nl}" | .setTag x cidx => s!"{ind}{x}.t{eq}{cidx};{nl}"
-  | .setU x i val => s!"{ind}{x}.u[{i}]{eq}{val.renderMin min};{nl}" | .setS x n off val => s!"{ind}{x}.s[{soff n off}]{eq}{val.renderMin min};{nl}"
-  | .incRef x n => s!"{ind}$.inc({x}{sep}{n});{nl}" | .decRef x n => s!"{ind}$.dec({x}{sep}{n});{nl}"
-  | .ret val => s!"{ind}return {val.renderMin min};{nl}"
+  | .letVar x val => acc ++ s!"{ind}let {x}{eq}{val.renderMin min};{nl}"
+  | .letDecls names => if names.isEmpty then acc else acc ++ s!"{ind}let {String.intercalate sep names};{nl}"
+  | .letBinds binds => if binds.isEmpty then acc else acc ++ s!"{ind}let {String.intercalate sep (binds.map fun (k, e) => s!"{k}{eq}{e.renderMin min}")};{nl}"
+  | .labeledBlock lbl body => appendClose min d (appendJsStmts min (d + 1) (appendOpen min d s!"{lbl}:" acc) body)
+  | .constArrow name params body => appendJsStmts min (d + 1) (acc ++ s!"{ind}const {name}{eq}({String.intercalate sep params}){sp}=>{sp}\{{nl}") body ++ s!"{ind}};{nl}"
+  | .setField x i val => acc ++ s!"{ind}{x}.f[{i}]{eq}{val.renderMin min};{nl}" | .setTag x cidx => acc ++ s!"{ind}{x}.t{eq}{cidx};{nl}"
+  | .setU x i val => acc ++ s!"{ind}{x}.u[{i}]{eq}{val.renderMin min};{nl}" | .setS x n off val => acc ++ s!"{ind}{x}.s[{soff n off}]{eq}{val.renderMin min};{nl}"
+  | .incRef x n => acc ++ s!"{ind}$.inc({x}{sep}{n});{nl}" | .decRef x n => acc ++ s!"{ind}$.dec({x}{sep}{n});{nl}"
+  | .ret val => acc ++ s!"{ind}return {val.renderMin min};{nl}"
   | .tailContinue params args =>
-      if args.isEmpty then s!"{ind}continue;{nl}"
+      if args.isEmpty then acc ++ s!"{ind}continue;{nl}"
       else match min, params, args with
-      | true, [p], [a] => s!"\{{p}={a.renderMin true};continue;}"
+      | true, [p], [a] => acc ++ s!"\{{p}={a.renderMin true};continue;}"
       | _, _, _ =>
           let tp := if min then "_" else "_t"
           let tmps := String.intercalate sep (args.zipIdx.map fun (a, i) => s!"{tp}{i}{eq}{a.renderMin min}")
           let assigns := String.intercalate sp (params.zipIdx.map fun (p, i) => s!"{p}{eq}{tp}{i};")
-          s!"{ind}\{{sp}let {tmps};{sp}{assigns}{sp}continue;{sp}}{nl}"
+          acc ++ s!"{ind}\{{sp}let {tmps};{sp}{assigns}{sp}continue;{sp}}{nl}"
   | .breakLabel assigns lbl =>
       let a := String.intercalate sp (assigns.map fun (lhs, rhs) => s!"{lhs}{eq}{rhs.renderMin min};")
-      s!"{ind}{if a.isEmpty then "" else a ++ sp}break {lbl};{nl}"
-  | .throwUnreachable => s!"{ind}throw new Error('unreachable');{nl}"
-  | .switchStmt scrut arms => renderBlock min d s!"switch{sp}({scrut.renderMin min})" (renderArms min (d + 1) arms)
-def JsStmt.renderList (min : Bool) (d : Nat) : List JsStmt → String | [] => "" | s :: ss => s.render min d ++ JsStmt.renderList min d ss
-private def renderArms (min : Bool) (d : Nat) : List JsSwitchArm → String
-  | [] => "" | .caseArm c b :: rs => renderBlock min d s!"case {c}:" (JsStmt.renderList min (d + 1) b) ++ renderArms min d rs
-  | .defaultArm b :: rs => renderBlock min d "default:" (JsStmt.renderList min (d + 1) b) ++ renderArms min d rs
+      acc ++ s!"{ind}{if a.isEmpty then "" else a ++ sp}break {lbl};{nl}"
+  | .throwUnreachable => acc ++ s!"{ind}throw new Error('unreachable');{nl}"
+  | .switchStmt scrut arms => appendClose min d (appendJsArms min (d + 1) (appendOpen min d s!"switch{sp}({scrut.renderMin min})" acc) arms)
+private def appendJsStmts (min : Bool) (d : Nat) (acc : String) : List JsStmt → String | [] => acc | s :: ss => appendJsStmts min d (appendJsStmt min d acc s) ss
+private def appendJsArms (min : Bool) (d : Nat) (acc : String) : List JsSwitchArm → String
+  | [] => acc
+  | .caseArm c b :: rs => appendJsArms min d (appendClose min d (appendJsStmts min (d + 1) (appendOpen min d s!"case {c}:" acc) b)) rs
+  | .defaultArm b :: rs => appendJsArms min d (appendClose min d (appendJsStmts min (d + 1) (appendOpen min d "default:" acc) b)) rs
 end
+
+def JsStmt.render (min : Bool) (d : Nat) (s : JsStmt) : String := appendJsStmt min d "" s
+def JsStmt.renderList (min : Bool) (d : Nat) (ss : List JsStmt) : String := appendJsStmts min d "" ss
 
 inductive JsDecl where
   | memoInit (name initFn : String) | memoThunk (name : String) (body : List JsStmt)
@@ -122,12 +130,13 @@ def JsDecl.render (min : Bool) (d : JsDecl) : String :=
   let wt := if min then "while(1){" else s!"{ind1}while (true) \{\n"
   match d with
   | .memoInit name initFn => s!"const {name}{eq}$.memo((){sp}=>{sp}$.ioVal({initFn}(0)));\n"
-  | .memoThunk name body => s!"const {name}{eq}$.memo((){sp}=>{sp}\{{nl}{JsStmt.renderList min 1 body}});\n"
-  | .fnPlain name orig params body => fnHeader min name orig params ++ JsStmt.renderList min 1 body ++ "}\n"
-  | .fnDirectLoop name orig params body => fnHeader min name orig params ++ wt ++ JsStmt.renderList min 2 body ++ s!"{ind1}}{nl}}\n"
+  | .memoThunk name body => appendJsStmts min 1 s!"const {name}{eq}$.memo((){sp}=>{sp}\{{nl}" body ++ "});\n"
+  | .fnPlain name orig params body => appendJsStmts min 1 (fnHeader min name orig params) body ++ "}\n"
+  | .fnDirectLoop name orig params body => appendJsStmts min 2 (fnHeader min name orig params ++ wt) body ++ s!"{ind1}}{nl}}\n"
   | .fnTrampoline name orig params body =>
       let (sf, rv, und) := if min then ("_s", "_r", "void 0") else ("__step", "__r", "undefined")
-      fnHeader min name orig params ++ s!"{ind1}const {sf}{eq}(){sp}=>{sp}\{{nl}{JsStmt.renderList min 2 body}{ind1}};{nl}{wt}{ind2}const {rv}{eq}{sf}();{nl}" ++
+      appendJsStmts min 2 (fnHeader min name orig params ++ s!"{ind1}const {sf}{eq}(){sp}=>{sp}\{{nl}") body ++
+        s!"{ind1}};{nl}{wt}{ind2}const {rv}{eq}{sf}();{nl}" ++
         s!"{ind2}if{sp}({rv}{sp}!=={sp}null{sp}&&{sp}typeof {rv}{sp}==={sp}\"object\"{sp}&&{sp}{rv}.__tc{sp}!=={sp}{und}){sp}\{{sp}[{String.intercalate sep params}]{eq}{rv}.__tc;{sp}continue;{sp}}{nl}" ++
         s!"{ind2}return {rv};{nl}{ind1}}{nl}}\n"
 
@@ -143,7 +152,7 @@ def reachAux (env : Environment) : Nat → List Name → Array Name → Std.Hash
         match findEnvDecl env n with
         | some (.fdecl (body := b) ..) =>
             let extra := (callees b #[]).toList ++ (getInitFnNameFor? env n).toList
-            reachAux env fuel (rest ++ extra) seen visited
+            reachAux env fuel (extra ++ rest) seen visited
         | _ => reachAux env fuel rest seen visited
 
 def reach (env : Environment) (roots : List Name) (seen : Array Name := #[]) : Except String (Array Name) :=
@@ -361,10 +370,15 @@ private structure MinScan where
   localArrows : Std.HashSet String := {}
   called      : Std.HashSet String := {}
   avoid       : Std.HashSet String
+private def MinScan.ins (k : UInt8) (sc : MinScan) (s : String) : MinScan :=
+  let { localArrows, called, avoid } := sc
+  if k == 0 then { localArrows, called := called.insert s, avoid }
+  else if k == 1 then { localArrows, called, avoid := avoid.insert s }
+  else { localArrows := localArrows.insert s, called, avoid }
 mutual
 private def scanMinExpr (acc : MinScan) : JsExpr → MinScan
-  | .call fn args => scanMinExprs (if !fn.startsWith "$." then { acc with called := acc.called.insert fn } else acc) args
-  | .pap fn _ args => scanMinExprs (if !fn.startsWith "$." then { acc with avoid := acc.avoid.insert fn } else acc) args
+  | .call fn args => scanMinExprs (if !fn.startsWith "$." then acc.ins 0 fn else acc) args
+  | .pap fn _ args => scanMinExprs (if !fn.startsWith "$." then acc.ins 1 fn else acc) args
   | .arrLit es | .ctorObj _ es _ _ | .tc es => scanMinExprs acc es | .fieldProj o _ | .uProj o _ | .sProj o _ _ => scanMinExpr acc o
   | .app fn args => scanMinExprs (scanMinExpr acc fn) args | _ => acc
 private def scanMinExprs (acc : MinScan) : List JsExpr → MinScan | [] => acc | e :: es => scanMinExprs (scanMinExpr acc e) es
@@ -374,7 +388,7 @@ private def scanMinStmt (acc : MinScan) : JsStmt → MinScan
   | .letVar _ v | .setField _ _ v | .setU _ _ v | .setS _ _ _ v | .ret v => scanMinExpr acc v
   | .letBinds bs | .breakLabel bs _ => bs.foldl (fun a (_, e) => scanMinExpr a e) acc
   | .labeledBlock _ body => scanMinStmts acc body
-  | .constArrow name _ body => scanMinStmts { acc with localArrows := acc.localArrows.insert name } body
+  | .constArrow name _ body => scanMinStmts (acc.ins 2 name) body
   | .tailContinue _ args => scanMinExprs acc args | .switchStmt scrut arms => scanMinArms (scanMinExpr acc scrut) arms | _ => acc
 private def scanMinStmts (acc : MinScan) : List JsStmt → MinScan | [] => acc | s :: ss => scanMinStmts (scanMinStmt acc s) ss
 private def scanMinArms (acc : MinScan) : List JsSwitchArm → MinScan | [] => acc | .caseArm _ b :: rs | .defaultArm b :: rs => scanMinArms (scanMinStmts acc b) rs
@@ -386,11 +400,11 @@ private structure MinSt where
   vars : Std.HashMap String String × Nat := ({}, 0)
   lbls : Std.HashMap String String × Nat := ({}, 0)
 private abbrev MinM := StateM MinSt
-@[noinline] private def internShort (avoid : Std.HashSet String) (p : Std.HashMap String String × Nat) (k : String) : String × (Std.HashMap String String × Nat) :=
-  match p.1.get? k with | some s => (s, p) | none => let (s, i') := nextShortIdent avoid p.2; (s, p.1.insert k s, i')
-@[noinline] private def mapVarM (name : String) : MinM String := modifyGet fun st => let (s, v) := internShort st.avoid st.vars name; (s, { st with vars := v })
+@[noinline] private def internShort (avoid : Std.HashSet String) : Std.HashMap String String × Nat → String → String × (Std.HashMap String String × Nat)
+  | (mp, idx), k => match mp.get? k with | some s => (s, mp, idx) | none => let (s, i') := nextShortIdent avoid idx; (s, mp.insert k s, i')
+@[noinline] private def mapVarM (name : String) : MinM String := modifyGet fun { avoid, localArrows, vars, lbls } => let (s, v) := internShort avoid vars name; (s, { avoid, localArrows, vars := v, lbls })
 @[noinline] private def mapVarsM (ns : List String) : MinM (List String) := ns.mapM mapVarM
-@[noinline] private def mapLblM (lbl : String) : MinM String := modifyGet fun st => let (s, l) := internShort jsMinReservedSet st.lbls lbl; (s, { st with lbls := l })
+@[noinline] private def mapLblM (lbl : String) : MinM String := modifyGet fun { avoid, localArrows, vars, lbls } => let (s, l) := internShort jsMinReservedSet lbls lbl; (s, { avoid, localArrows, vars, lbls := l })
 mutual
 @[noinline] private def renameExpr : JsExpr → MinM JsExpr
   | .var name => return .var (← mapVarM name) | .arrLit es => return .arrLit (← renameExprs es)
@@ -419,9 +433,9 @@ mutual
   | [] => return [] | .caseArm c b :: rs => return .caseArm c (← renameStmts b) :: (← renameArms rs) | .defaultArm b :: rs => return .defaultArm (← renameStmts b) :: (← renameArms rs)
 end
 @[noinline] private def minifyFnBody (name : String) (params : List String) (body : List JsStmt) : List String × List JsStmt :=
-  let sc := scanMinStmts { avoid := jsMinReservedSet.insert name } body
-  let avoid := sc.called.fold (fun a fn => if sc.localArrows.contains fn then a else a.insert fn) sc.avoid
-  ((do return (← mapVarsM params, ← renameStmts body)).run { avoid, localArrows := sc.localArrows }).1
+  let { localArrows, called, avoid } := scanMinStmts { avoid := jsMinReservedSet.insert name } body
+  let avoid := called.fold (fun a fn => if localArrows.contains fn then a else a.insert fn) avoid
+  ((do return (← mapVarsM params, ← renameStmts body)).run { avoid, localArrows }).1
 def minifyDecl : JsDecl → JsDecl
   | d@(.memoInit ..) => d | .memoThunk n b => .memoThunk n (minifyFnBody n [] b).2
   | .fnPlain n o ps b => let (ps, b) := minifyFnBody n ps b; .fnPlain n o ps b
@@ -454,8 +468,8 @@ def findDeclSourceLoc (env : Environment) (n : Name) : Option (String × Nat × 
   else let (oLine, oCol) := (findRangeAux env 8 n).elim (0, 0) fun r => (r.range.pos.line - 1, r.range.pos.column)
        some ((modName.toString.replace "." "/") ++ ".lean", oLine, oCol, n.toString)
 private def countNewlines (s : String) : Nat := s.foldl (init := 0) fun acc c => if c == '\n' then acc + 1 else acc
-private def internIdx (p : Array String × Std.HashMap String Nat) (s : String) : Nat × Array String × Std.HashMap String Nat :=
-  match p.2.get? s with | some i => (i, p) | none => let i := p.1.size; (i, p.1.push s, p.2.insert s i)
+private def internIdx : Array String × Std.HashMap String Nat → String → Nat × Array String × Std.HashMap String Nat
+  | (arr, mp), s => match mp.get? s with | some i => (i, arr, mp) | none => let i := arr.size; (i, arr.push s, mp.insert s i)
 
 def collectProgramExterns (env : Environment) (roots : List Name) (envVerifiedAll : Bool := false)
     (hints : VerifyHints := {}) : Except String (Array Name × List String) := do
@@ -525,16 +539,18 @@ private structure MapSt where
   nms : Array String × Std.HashMap String Nat := (#[], {})
   prev : Int × Int × Int × Int := (0, 0, 0, 0)
 
+private def appendRep (acc piece : String) : Nat → String | 0 => acc | n + 1 => appendRep (acc ++ piece) piece n
+
 @[noinline] private def stepSourceMap (st : MapSt) (item : RenderedMapItem) : MapSt :=
-  let (lc, loc?) := item
+  let { mappings, srcs, nms, prev } := st; let (lc, loc?) := item
   match loc? with
   | some (srcFile, oLine, oCol, oName, isMemo) =>
-      let (sIdx, srcs) := internIdx st.srcs srcFile; let (nIdx, nms) := internIdx st.nms oName
-      let (sI, lI, cI, nI) := (Int.ofNat sIdx, Int.ofNat oLine, Int.ofNat oCol, Int.ofNat nIdx); let (pS, pL, pC, pN) := st.prev
-      let seg := ";A" ++ encodeVlqInt (sI - pS) ++ encodeVlqInt (lI - pL) ++ encodeVlqInt (cI - pC) ++
+      let (sIdx, srcs) := internIdx srcs srcFile; let (nIdx, nms) := internIdx nms oName
+      let (sI, lI, cI, nI) := (Int.ofNat sIdx, Int.ofNat oLine, Int.ofNat oCol, Int.ofNat nIdx); let (pS, pL, pC, pN) := prev
+      let mappings := mappings ++ ";A" ++ encodeVlqInt (sI - pS) ++ encodeVlqInt (lI - pL) ++ encodeVlqInt (cI - pC) ++
         encodeVlqInt (nI - pN) ++ "," ++ encodeVlqInt (if isMemo then 6 else 9) ++ "AAAA"
-      { srcs, nms, prev := (sI, lI, cI, nI), mappings := st.mappings ++ seg ++ String.join (List.replicate (lc - 1) ";AAAA") }
-  | none => { st with mappings := st.mappings ++ String.ofList (List.replicate lc ';') }
+      { srcs, nms, prev := (sI, lI, cI, nI), mappings := appendRep mappings ";AAAA" (lc - 1) }
+  | none => { mappings := appendRep mappings ";" lc, srcs, nms, prev }
 
 def emitProgramWithSourceMap (env : Environment) (entries : List (Name × String)) (min : Bool := false)
     (fileName : String := "app.mjs") (sourceMapUrl? : Option String := none)
@@ -565,9 +581,9 @@ def emitProgramWithSourceMap (env : Environment) (entries : List (Name × String
     s!"export const __externs{eq}[{String.intercalate sep (externNames.map (s!"\"{·}\""))}];\n" ++ (sourceMapUrl?.elim "" (s!"//# sourceMappingURL={·}\n"))
   let jArr (xs : Array String) := String.intercalate "," (xs.toList.map jsStr)
   let sourceMap := if !wantMap then "" else
-    let initMap := String.ofList (List.replicate (countNewlines hdr + countNewlines mainJs - 1) ';')
+    let initMap := appendRep "" ";" (countNewlines hdr + countNewlines mainJs - 1)
     let mst := mapItems.foldl stepSourceMap { mappings := initMap }
-    s!"\{\"version\":3,\"file\":{jsStr fileName},\"sources\":[{jArr mst.srcs.1}],\"names\":[{jArr mst.nms.1}],\"mappings\":{jsStr (mst.mappings ++ String.ofList (List.replicate (countNewlines tail) ';'))}}\n"
+    s!"\{\"version\":3,\"file\":{jsStr fileName},\"sources\":[{jArr mst.srcs.1}],\"names\":[{jArr mst.nms.1}],\"mappings\":{jsStr (appendRep mst.mappings ";" (countNewlines tail))}}\n"
   return (hdr ++ mainJs ++ bodyJs ++ tail, sourceMap, externNames)
 
 private def isJsIdentStart (c : Char) : Bool := c.isAlpha || c == '_' || c == '$'

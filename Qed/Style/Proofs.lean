@@ -24,16 +24,16 @@ private theorem stripCommentOpenLoop_mem : ∀ (cs : List Char) (b : Bool) {c : 
 private theorem sanitizeWith_safe (p : Char → Bool) (s : String) : ∀ c ∈ (sanitizeWith p s).toList, p c = true := by
   unfold sanitizeWith; dsimp only; rw [Str.toChars_eq_toList]; split
   · exact List.all_eq_true.1 ‹_›
-  · exact fun _ hc => (List.mem_filter.1 (String.toList_ofList ▸ hc)).2
+  · exact fun _ hc => (List.mem_filter.1 (by simpa [Str.ofListFast_eq] using hc)).2
 
 private theorem sanitizeCssWith_safe (p : Char → Bool) (s : String) : ∀ c ∈ (sanitizeCssWith p s).toList, p c = true := by
   unfold sanitizeCssWith; dsimp only; rw [Str.toChars_eq_toList]; split
-  · exact fun c hc => sanitizeWith_safe p s c (stripCommentOpenLoop_mem _ false (by simpa [stripCommentOpen] using hc))
+  · exact fun c hc => sanitizeWith_safe p s c (stripCommentOpenLoop_mem _ false (by simpa [stripCommentOpen, Str.ofListFast_eq] using hc))
   · exact sanitizeWith_safe p s
 
 private theorem sanitizeCssWith_no_comment (p : Char → Bool) (s : String) : hasCommentOpen (sanitizeCssWith p s).toList = false := by
   unfold sanitizeCssWith; dsimp only; rw [Str.toChars_eq_toList]; split
-  · simpa [hasCommentOpen, stripCommentOpen] using hasCommentOpenLoop_stripCommentOpenLoop _ false
+  · simpa [hasCommentOpen, stripCommentOpen, Str.ofListFast_eq] using hasCommentOpenLoop_stripCommentOpenLoop _ false
   · exact Bool.eq_false_iff.2 ‹_›
 
 theorem sanitizeCssAtom_safe (s : String) : ∀ c ∈ (sanitizeCssAtom s).toList, isSafeCssAtomChar c = true := sanitizeCssWith_safe _ s
@@ -51,20 +51,18 @@ private theorem no_lt_implies_no_closeSeq : ∀ (cs : List Char), (∀ c ∈ cs,
       simpa [containsCloseSeqLoop, hcb] using no_lt_implies_no_closeSeq rest fun x hx => hno x (List.mem_cons_of_mem c hx)
 theorem containsCloseSeq_of_no_lt {s : String} (hno : ∀ c ∈ s.toList, c ≠ '<') : containsCloseSeq s.toList = false := no_lt_implies_no_closeSeq s.toList hno
 
-private theorem noLtBytes_ne_60 : ∀ {bs : List UInt8}, noLtBytes bs = true → ∀ b ∈ bs, b ≠ 60
-  | [], _, _, h => nomatch h
-  | x :: xs, h, _, hb => by
-      unfold noLtBytes at h; split at h
-      · cases h
-      · rename_i hne; exact (List.mem_cons.1 hb).elim (fun e heq => hne (by subst e heq; rfl)) (noLtBytes_ne_60 h _)
-
 private theorem sanitizeNoLt_no_lt (s : String) : ∀ c ∈ (sanitizeNoLt s).toList, c ≠ '<' := by
-  unfold sanitizeNoLt; split
-  · intro c hc hlt; subst hlt
-    have hflat : s.toByteArray.data.toList = s.toList.flatMap String.utf8EncodeChar := by
-      rw [show s.toByteArray = s.toList.utf8Encode by rw [← String.toByteArray_ofList, String.ofList_toList], List.utf8Encode, List.data_toByteArray, List.toList_toArray]
-    exact noLtBytes_ne_60 ‹_› 60 (hflat ▸ List.mem_flatMap.2 ⟨'<', hc, by decide⟩) rfl
-  · exact fun c hc => bne_iff_ne.1 (sanitizeWith_safe (· != '<') s c hc)
+  unfold sanitizeNoLt
+  have hhas : hasAsciiByte s (· == 60) = s.toList.any (· == '<') :=
+    hasAsciiByte_eq_any s (· == 60) (· == '<')
+      (fun b hb => beq_eq_false_iff_ne.2 fun h => by subst h; exact absurd hb (by decide))
+      (fun c hc => by rw [show (60 : UInt8) = UInt8.ofNat '<'.toNat from rfl]; exact asciiByte_beq_char c hc '<' (by decide))
+      (fun c hgt => beq_eq_false_iff_ne.2 fun h => by subst h; exact absurd hgt (by decide))
+  rw [hhas]; cases h : s.toList.any (· == '<')
+  · simp only [Bool.not_false, ↓reduceIte]
+    exact fun c hc => beq_eq_false_iff_ne.1 (Bool.eq_false_iff.2 (List.any_eq_false.1 h c hc))
+  · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    exact fun c hc => bne_iff_ne.1 (sanitizeWith_safe (· != '<') s c hc)
 
 private theorem lit_prop {P : Char → Prop} {p : Char → Bool} (hp : ∀ c, p c = true → P c) (s : String) (h : s.toList.all p = true) : ∀ c ∈ s.toList, P c := fun c hc => hp c (List.all_eq_true.1 h c hc)
 private theorem lit_no_lt (s : String) (h : s.toList.all (· != '<') = true := by decide) : ∀ c ∈ s.toList, c ≠ '<' := lit_prop (fun _ => bne_iff_ne.1) s h
@@ -92,9 +90,14 @@ end
 theorem Item.render_no_closeSeq (i : Item) : containsCloseSeq (Item.render i).toList = false := containsCloseSeq_of_no_lt (Item.render_no_lt i)
 theorem Item.renderList_no_closeSeq (is : List Item) : containsCloseSeq (Item.renderList is).toList = false := containsCloseSeq_of_no_lt (Item.renderList_no_lt is)
 
+private theorem intercalateLoop_nl_no_lt (acc : String) (hacc : ∀ c ∈ acc.toList, c ≠ '<') :
+    ∀ (xs : List String), (∀ s ∈ xs, ∀ c ∈ s.toList, c ≠ '<') → ∀ c ∈ (Str.intercalateLoop "\n" acc xs).toList, c ≠ '<'
+  | [], _ => hacc
+  | s :: ss, hs => intercalateLoop_nl_no_lt (acc ++ "\n" ++ s) (app3 hacc (lit_no_lt "\n") (hs s (List.mem_cons_self ..))) ss fun x hx => hs x (List.mem_cons_of_mem _ hx)
+
 private theorem cssJoinLines_no_lt : ∀ (xs : List String), (∀ s ∈ xs, ∀ c ∈ s.toList, c ≠ '<') → ∀ c ∈ (cssJoinLines xs).toList, c ≠ '<'
-  | [], _ => lit_no_lt "" | [s], hs => hs s (List.mem_cons_self ..)
-  | s₁ :: s₂ :: rest, hs => app3 (hs s₁ (List.mem_cons_self ..)) (lit_no_lt "\n") (cssJoinLines_no_lt (s₂ :: rest) fun x hx => hs x (List.mem_cons_of_mem _ hx))
+  | [], _ => lit_no_lt ""
+  | s :: ss, hs => intercalateLoop_nl_no_lt s (hs s (List.mem_cons_self ..)) ss fun x hx => hs x (List.mem_cons_of_mem _ hx)
 
 private theorem renderResetRule_no_lt : ∀ (item : Item), ∀ c ∈ (renderResetRule item).toList, c ≠ '<'
   | .decl p v => Item.render_no_lt (.decl p v)
@@ -119,7 +122,8 @@ theorem Style.keyframesRule_no_closeSeq (name : String) (steps : List (String ×
 theorem Style.rule_no_lt (s : Style) : ∀ c ∈ (Style.rule s).toList, c ≠ '<' := by
   unfold Style.rule; split; exact sanitizeNoLt_no_lt s.raw; exact app5 (lit_no_lt ".") (sanitizeNoLt_no_lt s.className) (lit_no_lt " { ") (sanitizeNoLt_no_lt s.raw) (lit_no_lt " }")
 theorem renderStyleSheet_no_lt (styles : List Style) : ∀ c ∈ (renderStyleSheet styles).toList, c ≠ '<' := by
-  apply cssJoinLines_no_lt; intro r hr; simp only [List.mem_append, List.mem_filter, List.mem_map] at hr
+  unfold renderStyleSheet; dsimp only; apply cssJoinLines_no_lt; intro r hr
+  simp only [List.partition_eq_filter_filter, List.mem_append, List.mem_filter, List.mem_map] at hr
   rcases hr with ((⟨⟨e, _, rfl⟩, _⟩ | ⟨s, _, rfl⟩) | ⟨⟨e, _, rfl⟩, _⟩) | ⟨s, _, rfl⟩ <;> first | exact Style.rule_no_lt _ | exact sanitizeNoLt_no_lt _
 theorem renderStyleSheet_no_closeSeq (styles : List Style) : containsCloseSeq (renderStyleSheet styles).toList = false := containsCloseSeq_of_no_lt (renderStyleSheet_no_lt styles)
 

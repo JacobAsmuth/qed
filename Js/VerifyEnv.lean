@@ -1,5 +1,18 @@
 module
-public import Lean
+public import Lean.Environment
+public import Lean.Compiler.IR.CompilerM
+public import Std.Data.HashMap.Basic
+public import Std.Data.HashSet.Basic
+import Lean.Util.CollectAxioms
+import Lean.DeclarationRange
+import Lean.Structure
+import Lean.Compiler.CSimpAttr
+import Lean.Compiler.ImplementedByAttr
+import Lean.Compiler.ExternAttr
+import Lean.Compiler.ExportAttr
+import Lean.Compiler.InitAttr
+import Lean.Elab.PreDefinition.WF.Eqns
+import Lean.Elab.PreDefinition.Structural.Eqns
 
 public section
 
@@ -215,26 +228,6 @@ def calleesAlts : List Lean.IR.Alt → Array Name → Array Name
   | [], acc => acc | .ctor _ b :: rest, acc | .default b :: rest, acc => calleesAlts rest (callees b acc)
 end
 
-def needTcPrivPrefix : String := "__QED_NEED_TC_PRIV__:"
-
-private def extractPrivateTcMod? (n : Name) : Option Name :=
-  if !Lean.isPrivateName n then none
-  else
-    let s := n.toString
-    if !s.startsWith "_private." then none
-    else match ((s.drop 9).toString).splitOn ".0." with
-      | modStr :: _ =>
-          let m := modStr.toName
-          let r := m.getRoot
-          if r == `Init || r == `Std then some m else none
-      | _ => none
-
-@[inline] private def missingPrivateTcMod? (env : Environment) (checked : Std.HashSet Name) (n : Name) : Option Name :=
-  if env.contains n then none
-  else match extractPrivateTcMod? n with
-    | some pm => if checked.contains pm then none else some pm
-    | none => none
-
 private def pushIrCallees (env : Environment) (n : Name) (clean : Std.HashSet Name) (stack : Array Name) : Array Name :=
   match Lean.IR.findEnvDecl env n with
   | some (.fdecl (body := b) ..) => (callees b #[]).foldl (pushUnseen clean) stack
@@ -294,25 +287,19 @@ private def isForbiddenTcPartialCore (env : Environment) (c : Name) : Bool :=
       | _ => isUnsafeRecName c && !isExportedTcTotalAux env c
   | _ => false
 
-def isForbiddenToolchainPartial (env : Environment) (c : Name)
-    (privTcPartials : Std.HashSet Name := {}) : Bool :=
+def isForbiddenToolchainPartial (env : Environment) (c : Name) : Bool :=
   let dm := definingModule env c
+  let checkOwner := match owningKernelConst? env c with
+    | some owner => isToolchainModule (definingModule env owner) && isForbiddenTcPartialCore env owner
+    | none => false
   if dm.isAnonymous then
     let r := c.getRoot
-    if r == `Lean || r == `Lake then true
-    else if !privTcPartials.isEmpty && hasNamePrefix privTcPartials.contains c then true
-    else match owningKernelConst? env c with
-      | some owner => isToolchainModule (definingModule env owner) && isForbiddenTcPartialCore env owner
-      | none => false
+    if r == `Lean || r == `Lake then true else checkOwner
   else
     isToolchainModule dm &&
     match env.find? c with
     | some _ => isForbiddenTcPartialCore env c
-    | none =>
-        (!privTcPartials.isEmpty && hasNamePrefix privTcPartials.contains c) ||
-        match owningKernelConst? env c with
-        | some owner => isToolchainModule (definingModule env owner) && isForbiddenTcPartialCore env owner
-        | none => false
+    | none => checkOwner
 private def forbiddenCustomClass (c : Name) : Bool := c == `Std.Iterator || c == `Std.IteratorLoop || c == `Std.Stream || c == `Std.PRange.UpwardEnumerable
 private def metaAliasAllowlist : Std.HashSet Name := mkNameSet "
   Lean.MacroM Lean.Macro Lean.CoreM Lean.Meta.MetaM Lean.Elab.Command.CommandElabM Lean.Elab.Command.CommandElab
@@ -335,9 +322,14 @@ private def hasMetaReturnType (env : Environment) (e : Expr) : Bool :=
 private def csimpErr (declName modName : Name) : String := s!"kernel gate: `@[csimp]` declaration `{declName}` in `{modName}` is forbidden outside framework modules"
 
 private def collectCSimpData (env : Environment) : Option (Name × Name) × Std.HashMap Name (Array Name) :=
-  let step (modName : Name) (e : Lean.Compiler.CSimp.Entry) (acc : Option (Name × Name) × Std.HashMap Name (Array Name)) :=
-    let bad := acc.1.orElse fun _ => if !isToolchainModule modName && !isFrameworkModule modName then some (modName, e.thmName) else none
-    let cur := acc.2.getD e.fromDeclName #[]; (bad, if cur.contains e.toDeclName then acc.2 else acc.2.insert e.fromDeclName (cur.push e.toDeclName))
+  let step (modName : Name) (e : Lean.Compiler.CSimp.Entry) :
+      Option (Name × Name) × Std.HashMap Name (Array Name) → Option (Name × Name) × Std.HashMap Name (Array Name)
+    | (bad0, mp) =>
+        let bad := bad0.orElse fun _ => if !isToolchainModule modName && !isFrameworkModule modName then some (modName, e.thmName) else none
+        let mp' := mp.alter e.fromDeclName fun
+          | some cur => some (if cur.contains e.toDeclName then cur else cur.push e.toDeclName)
+          | none => some #[e.toDeclName]
+        (bad, mp')
   let acc := env.header.moduleNames.size.fold (init := (none, {})) fun modIdx _ acc =>
     (Lean.Compiler.CSimp.ext.ext.getModuleEntries env modIdx).foldl (init := acc) fun a sc =>
       step env.header.moduleNames[modIdx]! (match sc with | .global e | .scoped _ e => e) a
@@ -463,10 +455,31 @@ private def extractOpt? (e : Expr) : Option (Option Expr) :=
   else if fn.isConstOf ``Option.some && args.size == 2 then some (some args[1]!)
   else none
 
+private def extractCtorApp? (ctor : Name) (arity : Nat) (e : Expr) : Option (Array Expr) :=
+  let e := e.consumeMData
+  if e.getAppFn.consumeMData.isConstOf ctor && e.getAppArgs.size == arity then some e.getAppArgs else none
+
 private def extractPair? (e : Expr) : Option (Expr × Expr) :=
-  let e := (peelValWrap e).consumeMData
-  let fn := e.getAppFn.consumeMData; let args := e.getAppArgs
-  if fn.isConstOf ``Prod.mk && args.size == 4 then some (args[2]!, args[3]!) else none
+  (extractCtorApp? ``Prod.mk 4 (peelValWrap e)).map fun args => (args[2]!, args[3]!)
+
+private def extractAndPair? (e : Expr) : Option (Expr × Expr) :=
+  (extractCtorApp? ``And 2 e).map fun args => (args[0]!, args[1]!)
+
+private def extractSqlIdentList? (e : Expr) : Option (Array String) :=
+  (extractListElems? e).bind (·.mapM extractSqlIdent?)
+
+private def extractOptSqlIdentArr? (e : Expr) : Option (Array String) :=
+  match extractOpt? e with
+  | some none => some #[]
+  | some (some c) => (extractSqlIdent? c).map (#[·])
+  | none => none
+
+private def peelLams (e : Expr) : Nat → Option Expr
+  | 0 => none
+  | r + 1 => match e.consumeMData with | .lam _ _ b _ => peelLams b r | e' => some e'
+
+private def isPrefixedDigits (pfx s : String) : Bool :=
+  s.startsWith pfx && s.length > pfx.length && (s.toList.drop pfx.length).all Char.isDigit
 
 private def extractStrListFromConst? (env : Environment) (c : Name) : Option (Array String) :=
   match env.find? c with
@@ -475,7 +488,7 @@ private def extractStrListFromConst? (env : Environment) (c : Name) : Option (Ar
 
 private def extractSqlIdentListFromConst? (env : Environment) (c : Name) : Option (Array String) :=
   match env.find? c with
-  | some (.defnInfo dv) => (extractListElems? dv.value).bind fun xs => xs.mapM extractSqlIdent?
+  | some (.defnInfo dv) => extractSqlIdentList? dv.value
   | _ => none
 
 private def extractAuthCtx? (e : Expr) : Option Expr :=
@@ -791,14 +804,16 @@ private def findDbRlsFnSpec? (env : Environment) (dbOwner : Name) (sqlNm : Strin
         else none
     | _ => none
 
-private def extractRlsFnArgs (e : Expr) : Nat → Option (Array Expr)
-  | 0 => none
-  | f + 1 =>
-      let e := e.consumeMData
-      let fn := e.getAppFn.consumeMData; let args := e.getAppArgs
-      if fn.isConstOf `Qed.Server.Db.SqlExpr.rlsArgPair && args.size == 2 then
-        (extractRlsFnArgs args[1]! f).map fun rest => #[args[0]!] ++ rest
-      else some #[e]
+private def extractRlsFnArgs (e : Expr) (fuel : Nat) : Option (Array Expr) :=
+  let rec go (cur : Expr) (acc : Array Expr) : Nat → Option (Array Expr)
+    | 0 => none
+    | f + 1 =>
+        let cur := cur.consumeMData
+        let fn := cur.getAppFn.consumeMData; let args := cur.getAppArgs
+        if fn.isConstOf `Qed.Server.Db.SqlExpr.rlsArgPair && args.size == 2 then
+          go args[1]! (acc.push args[0]!) f
+        else some (acc.push cur)
+  go e #[] fuel
 
 private def betaApplyDef (v : Expr) (args : Array Expr) : Option Expr :=
   let rec go (e : Expr) (i : Nat) : Option Expr :=
@@ -992,7 +1007,7 @@ private def sqlExprMatchesLean (c : SqlMatchCtx) (sqlE leanE : Expr) : Nat → B
         | .const `Qed.Server.Db.SqlExpr.ftsMatch _ | .const `Qed.Server.Db.SqlExpr.ftsRank _ =>
             let isRank := sFn.isConstOf `Qed.Server.Db.SqlExpr.ftsRank
             sArgs.size == 3 &&
-            match (extractListElems? sArgs[1]!).bind (·.mapM extractSqlIdent?) with
+            match extractSqlIdentList? sArgs[1]! with
             | some colNames =>
                 let dq? :=
                   if !isRank && lFn.isConstOf `String.search && lArgs.size == 3 then some (lArgs[0]!, lArgs[1]!)
@@ -1243,8 +1258,7 @@ private def verifyHavingExpr (allowedCols : Array String) (expectedOp expectedAg
         | .const `Qed.Server.Db.SqlExpr.fn2 _ =>
             args.size == 3 && verifyHavingExpr allowedCols expectedOp expectedAggCol args[1]! f && verifyHavingExpr allowedCols expectedOp expectedAggCol args[2]! f
         | .const `Qed.Server.Db.SqlExpr.ftsMatch _ | .const `Qed.Server.Db.SqlExpr.ftsRank _ =>
-            args.size == 3 &&
-            ((extractListElems? args[1]!).bind (·.mapM extractSqlIdent?)).any (·.all (allowedCols.contains ·)) &&
+            args.size == 3 && (extractSqlIdentList? args[1]!).any (·.all (allowedCols.contains ·)) &&
             verifyHavingExpr allowedCols expectedOp expectedAggCol args[2]! f
         | .const `Qed.Server.Db.sqlEqSome _ =>
             args.size == 5 && verifyHavingExpr allowedCols expectedOp expectedAggCol args[2]! f
@@ -1254,11 +1268,7 @@ private def verifyHavingExpr (allowedCols : Array String) (expectedOp expectedAg
                 else match b.consumeMData with | .lam _ _ bb _ => verifyHavingExpr allowedCols expectedOp expectedAggCol bb f | _ => false
               chkBr t && chkBr el
             else if let some (_, alts) := extractCasesCall? e then
-              alts.all fun a =>
-                let rec peelLam (x : Expr) : Nat → Bool
-                  | 0 => false
-                  | r + 1 => match x.consumeMData with | .lam _ _ xb _ => peelLam xb r | x' => verifyHavingExpr allowedCols expectedOp expectedAggCol x' f
-                peelLam a 32
+              alts.all fun a => (peelLams a 32).any (verifyHavingExpr allowedCols expectedOp expectedAggCol · f)
             else false
 
 private def collectSqlExprCols (e : Expr) : Nat → Option (Array String)
@@ -1278,39 +1288,16 @@ private def collectSqlExprCols (e : Expr) : Nat → Option (Array String)
             if args.size == 1 then collectSqlExprCols args[0]! f else none
         | .const `Qed.Server.Db.SqlExpr.fn1 _ => if args.size == 2 then collectSqlExprCols args[1]! f else none
         | .const `Qed.Server.Db.SqlExpr.binOp _ | .const `Qed.Server.Db.SqlExpr.fn2 _ =>
-            if args.size == 3 then do
-              let a ← collectSqlExprCols args[1]! f; let b ← collectSqlExprCols args[2]! f
-              return a ++ b
-            else none
+            if args.size == 3 then do return (← collectSqlExprCols args[1]! f) ++ (← collectSqlExprCols args[2]! f) else none
         | .const `Qed.Server.Db.SqlExpr.like _ | .const `Qed.Server.Db.SqlExpr.ilike _
         | .const `Qed.Server.Db.SqlExpr.startsWith _ | .const `Qed.Server.Db.SqlExpr.contains _ =>
-            if args.size == 2 then do
-              let a ← collectSqlExprCols args[0]! f; let b ← collectSqlExprCols args[1]! f
-              return a ++ b
-            else none
+            if args.size == 2 then do return (← collectSqlExprCols args[0]! f) ++ (← collectSqlExprCols args[1]! f) else none
         | .const `Qed.Server.Db.SqlExpr.inList _ => if args.size == 2 then collectSqlExprCols args[0]! f else none
         | .const `Qed.Server.Db.SqlExpr.ftsMatch _ | .const `Qed.Server.Db.SqlExpr.ftsRank _ =>
-            if args.size == 3 then do
-              let cs ← (extractListElems? args[1]!).bind (·.mapM extractSqlIdent?)
-              let qCs ← collectSqlExprCols args[2]! f
-              return cs ++ qCs
-            else none
-        | .const `Qed.Server.Db.SqlExpr.aggExpr _ =>
-            if args.size == 2 then
-              match extractOpt? args[1]! with
-              | some none => some #[]
-              | some (some c) => (extractSqlIdent? c).map (#[·])
-              | none => none
-            else none
+            if args.size == 3 then do return (← extractSqlIdentList? args[1]!) ++ (← collectSqlExprCols args[2]! f) else none
+        | .const `Qed.Server.Db.SqlExpr.aggExpr _ => if args.size == 2 then extractOptSqlIdentArr? args[1]! else none
         | .const `Qed.Server.Db.SqlExpr.aggFiltered _ =>
-            if args.size == 3 then do
-              let colCs ← match extractOpt? args[1]! with
-                | some none => some #[]
-                | some (some c) => (extractSqlIdent? c).map (#[·])
-                | none => none
-              let fCs ← collectSqlExprCols args[2]! f
-              return colCs ++ fCs
-            else none
+            if args.size == 3 then do return (← extractOptSqlIdentArr? args[1]!) ++ (← collectSqlExprCols args[2]! f) else none
         | .const `Qed.Server.Db.SqlExpr.aggString _ =>
             if args.size == 2 then (extractSqlIdent? args[0]!).map (#[·]) else none
         | .const `Qed.Server.Db.sqlEqSome _ => if args.size == 5 then collectSqlExprCols args[2]! f else none
@@ -1320,61 +1307,28 @@ private def collectSqlExprCols (e : Expr) : Nat → Option (Array String)
                 else match b.consumeMData with | .lam _ _ bb _ => collectSqlExprCols bb f | _ => none
               do return (← chkBr t) ++ (← chkBr el)
             else if let some (_, alts) := extractCasesCall? e then
-              alts.foldlM (init := #[]) fun acc a => do
-                let rec peelLam (x : Expr) : Nat → Option (Array String)
-                  | 0 => none
-                  | r + 1 => match x.consumeMData with | .lam _ _ xb _ => peelLam xb r | x' => collectSqlExprCols x' f
-                return acc ++ (← peelLam a 32)
+              alts.foldlM (init := #[]) fun acc a => do return acc ++ (← collectSqlExprCols (← peelLams a 32) f)
             else none
 
 private def collectOrderByCols (ob : Expr) : Option (Array String) := do
-  let elems ← extractListElems? ob
-  elems.mapM fun p => do let (c, _) ← extractPair? p; extractSqlIdent? c
+  (← extractListElems? ob).mapM fun p => do let (c, _) ← extractPair? p; extractSqlIdent? c
 
 private def collectOrderSpecCols (oEs : Expr) : Option (Array String) := do
-  let elems ← extractListElems? oEs
-  elems.foldlM (init := #[]) fun acc sp => do
-    let sp := sp.consumeMData
-    let fn := sp.getAppFn.consumeMData; let args := sp.getAppArgs
-    if fn.isConstOf `Qed.Server.Db.SqlOrderSpec.mk && args.size == 3 then
-      return acc ++ (← collectSqlExprCols args[0]! 256)
-    else none
+  (← extractListElems? oEs).foldlM (init := #[]) fun acc sp => do
+    let args ← extractCtorApp? `Qed.Server.Db.SqlOrderSpec.mk 3 sp
+    return acc ++ (← collectSqlExprCols args[0]! 256)
 
 private def collectAggSpecCols (aggsExpr : Expr) : Option (Array String) := do
-  let elems ← extractListElems? aggsExpr
-  elems.foldlM (init := #[]) fun acc sp => do
-    let sp := sp.consumeMData; let fn := sp.getAppFn.consumeMData; let args := sp.getAppArgs
-    if fn.isConstOf `Qed.Server.Db.SqlAggSpec.mk && args.size == 4 then do
-      let cCs ← match extractOpt? args[1]! with
-        | some none => some #[]
-        | some (some c) => (extractSqlIdent? c).map (#[·])
-        | none => none
-      let fCs ← match extractOpt? args[3]! with
-        | some none => some #[]
-        | some (some flt) => collectSqlExprCols flt 256
-        | none => none
-      return acc ++ cCs ++ fCs
-    else none
+  (← extractListElems? aggsExpr).foldlM (init := #[]) fun acc sp => do
+    let args ← extractCtorApp? `Qed.Server.Db.SqlAggSpec.mk 4 sp
+    let cCs ← extractOptSqlIdentArr? args[1]!
+    let fCs ← match ← extractOpt? args[3]! with | none => some #[] | some flt => collectSqlExprCols flt 256
+    return acc ++ cCs ++ fCs
 
 private def collectWinSpecCols (winsExpr : Expr) : Option (Array String) := do
-  let elems ← extractListElems? winsExpr
-  elems.foldlM (init := #[]) fun acc sp => do
-    let sp := sp.consumeMData; let fn := sp.getAppFn.consumeMData; let args := sp.getAppArgs
-    if fn.isConstOf `Qed.Server.Db.SqlWinSpec.mk && args.size == 5 then do
-      let cCs ← match extractOpt? args[1]! with
-        | some none => some #[]
-        | some (some c) => (extractSqlIdent? c).map (#[·])
-        | none => none
-      let pCs ← (extractListElems? args[3]!).bind (·.mapM extractSqlIdent?)
-      let oCs ← collectOrderSpecCols args[4]!
-      return acc ++ cCs ++ pCs ++ oCs
-    else none
-
-private def isSynthWinAlias (s : String) : Bool :=
-  s.startsWith "_w" && s.length > 2 && (s.toList.drop 2).all Char.isDigit
-
-private def isSynthAggAlias (s : String) : Bool :=
-  s.startsWith "_a" && s.length > 2 && (s.toList.drop 2).all Char.isDigit
+  (← extractListElems? winsExpr).foldlM (init := #[]) fun acc sp => do
+    let args ← extractCtorApp? `Qed.Server.Db.SqlWinSpec.mk 5 sp
+    return acc ++ (← extractOptSqlIdentArr? args[1]!) ++ (← extractSqlIdentList? args[3]!) ++ (← collectOrderSpecCols args[4]!)
 
 private def verifyUpdateSetsMatchNewRow (env : Environment) (tblPrefix : Name) (tblName : String) (isCross : Bool)
     (conclDepth : Nat) (sqlSetsExpr newRowExpr : Expr) : Bool :=
@@ -1422,6 +1376,18 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
     match extractAuthCtx? authE with
     | some ctxE => .ok ctxE
     | none => err "`auth` must be `ctx.auth` from an authentic `RequestCtx`"
+  let unpackQueryCall (expArity cfgIdx qIdx authIdx : Nat) (qCtor : Name) (qArity : Nat)
+      (ctorErr : String := s!"expected `SqlQuery.{qCtor.getString!}`") : Except String (Name × Expr × Array Expr) := do
+    if args.size != expArity then err s!"expected {expArity} arguments, got {args.size}"
+    let dbOwner ← requireCfg args[cfgIdx]!
+    let ctxE ← requireAuthCtx args[authIdx]!
+    let some qArgs := extractCtorApp? qCtor qArity args[qIdx]! | err ctorErr
+    return (dbOwner, ctxE, qArgs)
+  let optSqlExprCols (e : Expr) (optErr exprErr : String) : Except String (Array String) := do
+    let some opt := extractOpt? e | err optErr
+    match opt with
+    | none => pure #[]
+    | some se => match collectSqlExprCols se 256 with | some cs => pure cs | none => err exprErr
   let checkSimpleSelectPolicy (dbOwner : Name) (tblName : String) (sqlW pExpr ctxE : Expr) (allowedPols : Array String) : Except String Unit := do
     let tblPrefix := dbOwner ++ Name.mkSimple tblName
     let some (isCross, predBody, concl, conclDepth) := extractRowPredGoal? dbOwner tblName pExpr
@@ -1432,11 +1398,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
     unless sqlExprMatchesLean (mkWhereMatchCtx env dbOwner ctxE tblName isCross) sqlW predBody 512 do
       err s!"SQL `WHERE` predicate on `{tblName}` does not match the Lean policy proof predicate"
   let checkSimpleQueryOp (expArity pIdx cfgIdx qIdx authIdx : Nat) (qCtor : Name) (qArity tblIdx whereIdx : Nat) (allowedPols : Array String) : Except String Unit := do
-    if args.size != expArity then err s!"expected {expArity} arguments, got {args.size}"
-    let dbOwner ← requireCfg args[cfgIdx]!
-    let ctxE ← requireAuthCtx args[authIdx]!
-    let q := args[qIdx]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-    unless qFn.isConstOf qCtor && qArgs.size == qArity do err s!"expected `{qCtor}`"
+    let (dbOwner, ctxE, qArgs) ← unpackQueryCall expArity cfgIdx qIdx authIdx qCtor qArity (ctorErr := s!"expected `{qCtor}`")
     let some tblName := extractSqlIdent? qArgs[tblIdx]! | err "expected static table identifier"
     checkSimpleSelectPolicy dbOwner tblName qArgs[whereIdx]! args[pIdx]! ctxE allowedPols
   let verifyColPols (tblPrefix : Name) (polLeaves colNames : Array String) (byCheck : String → Array String → Except String Unit) (colCtx : String := "") : Except String Unit := do
@@ -1469,37 +1431,32 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
     | [(tblName, sqlW, none)], pExpr => checkSimpleSelectPolicy dbOwner tblName sqlW pExpr ctxE #["ReadPolicy"]
     | [(tblName, sqlW, some cols)], pExpr => checkMultiRowColRead dbOwner tblName sqlW pExpr ctxE cols opDesc opShort
     | (tblName, sqlW, cols?) :: rest, pExpr => do
-        let pC := pExpr.consumeMData
-        unless pC.getAppFn.consumeMData.isConstOf ``And && pC.getAppArgs.size == 2 do
-          err s!"{opDesc} policy proof chain missing proof for `{tblName}`"
+        let some (pHead, pTail) := extractAndPair? pExpr
+          | err s!"{opDesc} policy proof chain missing proof for `{tblName}`"
         match cols? with
-        | none => checkSimpleSelectPolicy dbOwner tblName sqlW pC.getAppArgs[0]! ctxE #["ReadPolicy"]
-        | some cols => checkMultiRowColRead dbOwner tblName sqlW pC.getAppArgs[0]! ctxE cols opDesc opShort
-        peelPolicyChain dbOwner ctxE opDesc opShort rest pC.getAppArgs[1]!
+        | none => checkSimpleSelectPolicy dbOwner tblName sqlW pHead ctxE #["ReadPolicy"]
+        | some cols => checkMultiRowColRead dbOwner tblName sqlW pHead ctxE cols opDesc opShort
+        peelPolicyChain dbOwner ctxE opDesc opShort rest pTail
   match fnName with
   | `Qed.Server.Db.dbRunRows | `Qed.Server.Db.dbRunOneRow =>
       if args.size != 18 then err s!"expected 18 arguments, got {args.size}"
       let dbOwner ← requireCfg args[5]!
       let ctxE ← requireAuthCtx args[17]!
-      let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      if qFn.isConstOf `Qed.Server.Db.SqlQuery.select && qArgs.size == 10 then
+      if let some qArgs := extractCtorApp? `Qed.Server.Db.SqlQuery.select 10 args[6]! then
         let some tblName := extractSqlIdent? qArgs[0]! | err "expected static table identifier in `SqlQuery.select`"
         checkSimpleSelectPolicy dbOwner tblName qArgs[2]! args[4]! ctxE #["ReadPolicy"]
-      else if qFn.isConstOf `Qed.Server.Db.SqlQuery.update && qArgs.size == 4 then
+      else if let some qArgs := extractCtorApp? `Qed.Server.Db.SqlQuery.update 4 args[6]! then
         let some tblName := extractSqlIdent? qArgs[0]! | err "expected static table identifier in `SqlQuery.update`"
         let tblPrefix := dbOwner ++ Name.mkSimple tblName
-        let pAll := args[4]!.consumeMData
-        unless pAll.getAppFn.consumeMData.isConstOf ``And && pAll.getAppArgs.size == 2 do
-          err s!"update policy obligation on `{tblName}` must bundle policy, RowInv, and TransInv proofs"
-        let (polP, restP) := (pAll.getAppArgs[0]!.consumeMData, pAll.getAppArgs[1]!.consumeMData)
-        unless restP.getAppFn.consumeMData.isConstOf ``And && restP.getAppArgs.size == 2 do
-          err s!"update obligation on `{tblName}` missing RowInv/TransInv proofs"
-        let (invP, transP) := (restP.getAppArgs[0]!.consumeMData, restP.getAppArgs[1]!.consumeMData)
+        let some (polP, restP) := extractAndPair? args[4]!
+          | err s!"update policy obligation on `{tblName}` must bundle policy, RowInv, and TransInv proofs"
+        let some (invP, transP) := extractAndPair? restP
+          | err s!"update obligation on `{tblName}` missing RowInv/TransInv proofs"
         let some (isCross, invPred, invConcl, invDepth) := extractRowPredGoal? dbOwner tblName invP
           | err s!"update RowInv obligation on `{tblName}` malformed"
-        unless invConcl.getAppFn.consumeMData.isConstOf (tblPrefix ++ `RowInv) && invConcl.getAppArgs.size == 1 do
-          err s!"update RowInv obligation on `{tblName}` must conclude `{tblPrefix}.RowInv`"
-        let newRowE := invConcl.getAppArgs[0]!.headBeta
+        let some invArgs := extractCtorApp? (tblPrefix ++ `RowInv) 1 invConcl
+          | err s!"update RowInv obligation on `{tblName}` must conclude `{tblPrefix}.RowInv`"
+        let newRowE := invArgs[0]!.headBeta
         unless sqlExprMatchesLean (mkWhereMatchCtx env dbOwner ctxE tblName isCross) qArgs[2]! invPred 512 do
           err s!"SQL `WHERE` predicate on `update {tblName}` does not match Lean proof predicate"
         unless verifyUpdateSetsMatchNewRow env tblPrefix tblName isCross invDepth qArgs[1]! newRowE do
@@ -1508,14 +1465,14 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
         let some (tCross, tPred, tConcl, tDepth) := extractRowPredGoal? dbOwner tblName transP
           | err s!"update TransInv obligation on `{tblName}` malformed"
         unless tCross == isCross && tDepth == invDepth && tPred == invPred &&
-               tConcl.getAppFn.consumeMData.isConstOf (tblPrefix ++ `TransInv) && tConcl.getAppArgs.size == 2 &&
-               tConcl.getAppArgs[0]!.consumeMData == rowBvar && tConcl.getAppArgs[1]!.headBeta == newRowE do
+               (extractCtorApp? (tblPrefix ++ `TransInv) 2 tConcl).any fun tArgs =>
+                 tArgs[0]!.consumeMData == rowBvar && tArgs[1]!.headBeta == newRowE do
           err s!"update TransInv obligation on `{tblName}` does not match row/set expression"
-        if polP.getAppFn.consumeMData.isConstOf ``And && polP.getAppArgs.size == 2 then
+        if let some (pOld, pNew) := extractAndPair? polP then
           -- Single-state update policy: both old row and new row satisfy UpdatePolicy
-          let some (c1, p1, k1, d1) := extractRowPredGoal? dbOwner tblName polP.getAppArgs[0]!
+          let some (c1, p1, k1, d1) := extractRowPredGoal? dbOwner tblName pOld
             | err s!"single-state update old-row policy obligation on `{tblName}` malformed"
-          let some (c2, p2, k2, d2) := extractRowPredGoal? dbOwner tblName polP.getAppArgs[1]!
+          let some (c2, p2, k2, d2) := extractRowPredGoal? dbOwner tblName pNew
             | err s!"single-state update new-row policy obligation on `{tblName}` malformed"
           unless c1 == isCross && c2 == isCross && d1 == invDepth && d2 == invDepth && p1 == invPred && p2 == invPred &&
                  (checkPolicyApp tblPrefix #["UpdatePolicy"] isCross ctxE invDepth rowBvar k1).isSome &&
@@ -1533,11 +1490,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
           unless okTwo do err s!"two-state update policy on `{tblName}` must prove `UpdatePolicy` for `(oldRow, newRow)` with matching `ctx`"
       else err "expected `SqlQuery.select` or `SqlQuery.update`"
   | `Qed.Server.Db.dbSelectProj | `Qed.Server.Db.dbFindOneProj =>
-      if args.size != 12 then err s!"expected 12 arguments, got {args.size}"
-      let dbOwner ← requireCfg args[5]!
-      let ctxE ← requireAuthCtx args[11]!
-      let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.select && qArgs.size == 10 do err "expected `SqlQuery.select`"
+      let (dbOwner, ctxE, qArgs) ← unpackQueryCall 12 5 6 11 `Qed.Server.Db.SqlQuery.select 10
       let some tblName := extractSqlIdent? qArgs[0]! | err "expected static table identifier"
       let tblPrefix := dbOwner ++ Name.mkSimple tblName
       let some (isCross, predBody, concl, conclDepth) := extractRowPredGoal? dbOwner tblName args[4]!
@@ -1550,11 +1503,8 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
       else
         let some obCols := collectOrderByCols qArgs[3]! | err "expected static `orderBy` list in projected select"
         let some oExprCols := collectOrderSpecCols qArgs[8]! | err "expected static `orderExprs` list in projected select"
-        let some scoreOpt := extractOpt? qArgs[9]! | err "expected static `Option` scoreExpr in projected select"
-        let scoreCols ← match scoreOpt with
-          | none => pure #[]
-          | some se => match collectSqlExprCols se 256 with
-              | some cs => pure cs | none => err "projected select `.withScore(...)` contains disallowed SQL expression under column-restricted policy"
+        let scoreCols ← optSqlExprCols qArgs[9]! "expected static `Option` scoreExpr in projected select"
+          "projected select `.withScore(...)` contains disallowed SQL expression under column-restricted policy"
         let extraCols := obCols ++ oExprCols ++ scoreCols
         if (checkPolicyApp tblPrefix #["ReadMetaPolicy"] isCross ctxE conclDepth rowBvar concl).isSome then
           unless qArgs[1]!.consumeMData.isConstOf (tblPrefix ++ `metaColumns) do
@@ -1577,11 +1527,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
               unless sqlWhereHasTopEqCol bc qArgs[2]! 64 do
                 err s!"`{tblPrefix}.{leaf}` requires top-level equality filter on `{bc}`"
   | `Qed.Server.Db.dbCount =>
-      if args.size != 9 then err s!"expected 9 arguments, got {args.size}"
-      let dbOwner ← requireCfg args[4]!
-      let ctxE ← requireAuthCtx args[8]!
-      let q := args[5]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.count && qArgs.size == 3 do err "expected `SqlQuery.count`"
+      let (dbOwner, ctxE, qArgs) ← unpackQueryCall 9 4 5 8 `Qed.Server.Db.SqlQuery.count 3
       let some tblName := extractSqlIdent? qArgs[0]! | err "expected static table identifier in `SqlQuery.count`"
       let some distColExprs := extractListElems? qArgs[2]! | err "expected static `distinctCols` list in `SqlQuery.count`"
       if distColExprs.isEmpty then
@@ -1594,11 +1540,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
   | `Qed.Server.Db.dbAggOpt =>
       checkSimpleQueryOp 13 6 7 8 12 `Qed.Server.Db.SqlQuery.aggregate 4 1 3 #["ReadPolicy"]
   | `Qed.Server.Db.dbGroupAgg =>
-      if args.size != 11 then err s!"expected 11 arguments, got {args.size}"
-      let dbOwner ← requireCfg args[5]!
-      let ctxE ← requireAuthCtx args[10]!
-      let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.groupAggregate && qArgs.size == 9 do err "expected `SqlQuery.groupAggregate`"
+      let (dbOwner, ctxE, qArgs) ← unpackQueryCall 11 5 6 10 `Qed.Server.Db.SqlQuery.groupAggregate 9
       let some tblName := extractSqlIdent? qArgs[1]! | err "expected static table identifier in `SqlQuery.groupAggregate`"
       let some gColExprs := extractListElems? qArgs[2]! | err "expected static group column list in `SqlQuery.groupAggregate`"
       let some gColNames := gColExprs.mapM extractSqlIdent? | err "expected static group column identifiers"
@@ -1620,15 +1562,15 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
       if args.size != expArity then err s!"expected {expArity} arguments, got {args.size}"
       let dbOwner ← requireCfg args[5]!
       let ctxE ← requireAuthCtx args[expArity - 1]!
-      let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
       let (tblName, pairsE, guardOptE) ←
-        if !isIgn && qFn.isConstOf `Qed.Server.Db.SqlQuery.insert && qArgs.size == 5 then
+        if !isIgn then
+          let some qArgs := extractCtorApp? `Qed.Server.Db.SqlQuery.insert 5 args[6]! | err "unexpected `SqlQuery` constructor for insert"
           let some tn := extractSqlIdent? qArgs[0]! | err "expected static table identifier in `SqlQuery.insert`"
           pure (tn, qArgs[1]!, qArgs[3]!)
-        else if isIgn && qFn.isConstOf `Qed.Server.Db.SqlQuery.insertOrIgnore && qArgs.size == 6 then
+        else
+          let some qArgs := extractCtorApp? `Qed.Server.Db.SqlQuery.insertOrIgnore 6 args[6]! | err "unexpected `SqlQuery` constructor for insert"
           let some tn := extractSqlIdent? qArgs[0]! | err "expected static table identifier in `SqlQuery.insertOrIgnore`"
           pure (tn, qArgs[1]!, qArgs[4]!)
-        else err "unexpected `SqlQuery` constructor for insert"
       let tblPrefix := dbOwner ++ Name.mkSimple tblName
       let newRowE := args[7]!.consumeMData
       unless args[8]!.consumeMData.isConstOf (tblPrefix ++ `RowInv) do
@@ -1676,8 +1618,7 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
   | `Qed.Server.Db.dbUpsert =>
       if args.size != 24 then err s!"expected 24 arguments, got {args.size}"
       let dbOwner ← requireCfg args[4]!
-      let q := args[5]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.upsert && qArgs.size == 6 do err "expected `SqlQuery.upsert`"
+      let some qArgs := extractCtorApp? `Qed.Server.Db.SqlQuery.upsert 6 args[5]! | err "expected `SqlQuery.upsert`"
       let some tblName := extractSqlIdent? qArgs[0]! | err "expected static table identifier in `SqlQuery.upsert`"
       let tblPrefix := dbOwner ++ Name.mkSimple tblName
       unless args[8]!.consumeMData.isConstOf (tblPrefix ++ `RowInv) && args[11]!.consumeMData.isConstOf (tblPrefix ++ `TransInv) do
@@ -1761,88 +1702,57 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
                 err s!"SQL insertMany guard on `{tblName}` does not match Lean proof predicate"
           | _ => err s!"guarded insertMany proof shape on `{tblName}` malformed"
   | `Qed.Server.Db.dbMultiAgg | `Qed.Server.Db.dbMultiAggOne =>
-      let isOne := fnName == `Qed.Server.Db.dbMultiAggOne
-      let expArity := if isOne then 12 else 11
-      if args.size != expArity then err s!"expected {expArity} arguments, got {args.size}"
-      let dbOwner ← requireCfg args[5]!
-      let ctxE ← requireAuthCtx args[expArity - 1]!
-      let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.multiAgg && qArgs.size == 8 do err "expected `SqlQuery.multiAgg`"
+      let expArity := if fnName == `Qed.Server.Db.dbMultiAggOne then 12 else 11
+      let (dbOwner, ctxE, qArgs) ← unpackQueryCall expArity 5 6 (expArity - 1) `Qed.Server.Db.SqlQuery.multiAgg 8
       let some tblName := extractSqlIdent? qArgs[0]! | err "expected static table identifier in `SqlQuery.multiAgg`"
-      let some gColNames := (extractListElems? qArgs[1]!).bind (·.mapM extractSqlIdent?) | err "expected static group columns in `SqlQuery.multiAgg`"
+      let some gColNames := extractSqlIdentList? qArgs[1]! | err "expected static group columns in `SqlQuery.multiAgg`"
       let some aggCols := collectAggSpecCols qArgs[2]! | err "expected static aggregate specs in `SqlQuery.multiAgg`"
-      let some havOpt := extractOpt? qArgs[4]! | err "expected static HAVING in `SqlQuery.multiAgg`"
-      let havCols ← match havOpt with
-        | none => pure #[]
-        | some h => match collectSqlExprCols h 256 with | some cs => pure cs | none => err "`HAVING` in `SqlQuery.multiAgg` contains disallowed SQL expression"
+      let havCols ← optSqlExprCols qArgs[4]! "expected static HAVING in `SqlQuery.multiAgg`" "`HAVING` in `SqlQuery.multiAgg` contains disallowed SQL expression"
       let some ordCols := collectOrderSpecCols qArgs[5]! | err "expected static orderBy specs in `SqlQuery.multiAgg`"
       checkMultiRowColRead dbOwner tblName qArgs[3]! args[4]! ctxE (gColNames ++ aggCols ++ havCols ++ ordCols) "multi-aggregate" "aggregate"
   | `Qed.Server.Db.dbWindowSelect | `Qed.Server.Db.dbWindowFindOne =>
-      if args.size != 12 then err s!"expected 12 arguments, got {args.size}"
-      let dbOwner ← requireCfg args[5]!
-      let ctxE ← requireAuthCtx args[11]!
-      let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.windowSelect && qArgs.size == 8 do err "expected `SqlQuery.windowSelect`"
+      let (dbOwner, ctxE, qArgs) ← unpackQueryCall 12 5 6 11 `Qed.Server.Db.SqlQuery.windowSelect 8
       let some tblName := extractSqlIdent? qArgs[0]! | err "expected static table identifier in `SqlQuery.windowSelect`"
-      let some colNames := (extractListElems? qArgs[1]!).bind (·.mapM extractSqlIdent?) | err "expected static columns in `SqlQuery.windowSelect`"
+      let some colNames := extractSqlIdentList? qArgs[1]! | err "expected static columns in `SqlQuery.windowSelect`"
       let some winCols := collectWinSpecCols qArgs[2]! | err "expected static window specs in `SqlQuery.windowSelect`"
-      let some qualOpt := extractOpt? qArgs[4]! | err "expected static qualify expression in `SqlQuery.windowSelect`"
-      let qualCols ← match qualOpt with
-        | none => pure #[]
-        | some qe => match collectSqlExprCols qe 256 with
-            | some cs => pure (cs.filter (!isSynthWinAlias ·))
-            | none => err "`.qualify(...)` contains disallowed SQL expression"
+      let qualCols := (← optSqlExprCols qArgs[4]! "expected static qualify expression in `SqlQuery.windowSelect`"
+        "`.qualify(...)` contains disallowed SQL expression").filter (!isPrefixedDigits "_w" ·)
       let some ordColsRaw := collectOrderSpecCols qArgs[5]! | err "expected static orderBy specs in `SqlQuery.windowSelect`"
-      let ordCols := ordColsRaw.filter (!isSynthWinAlias ·)
+      let ordCols := ordColsRaw.filter (!isPrefixedDigits "_w" ·)
       checkMultiRowColRead dbOwner tblName qArgs[3]! args[4]! ctxE (colNames ++ winCols ++ qualCols ++ ordCols) "window select" "window"
   | `Qed.Server.Db.dbSetOpSelect | `Qed.Server.Db.dbSetOpFindOne =>
-      if args.size != 12 then err s!"expected 12 arguments, got {args.size}"
-      let dbOwner ← requireCfg args[5]!
-      let ctxE ← requireAuthCtx args[11]!
-      let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.setOp && qArgs.size == 5 do err "expected `SqlQuery.setOp`"
+      let (dbOwner, ctxE, qArgs) ← unpackQueryCall 12 5 6 11 `Qed.Server.Db.SqlQuery.setOp 5
       let extractArm (e : Expr) : Except String (String × Array String × Expr) := do
-        let e := e.consumeMData; let fn := e.getAppFn.consumeMData; let aArgs := e.getAppArgs
-        unless fn.isConstOf `Qed.Server.Db.SqlSelectArm.mk && aArgs.size == 4 do err "expected static `SqlSelectArm.mk` in `SqlQuery.setOp`"
+        let some aArgs := extractCtorApp? `Qed.Server.Db.SqlSelectArm.mk 4 e | err "expected static `SqlSelectArm.mk` in `SqlQuery.setOp`"
         let some tn := extractSqlIdent? aArgs[0]! | err "expected static table identifier in `SqlSelectArm`"
-        let some cs := (extractListElems? aArgs[1]!).bind (·.mapM extractSqlIdent?) | err "expected static column list in `SqlSelectArm`"
+        let some cs := extractSqlIdentList? aArgs[1]! | err "expected static column list in `SqlSelectArm`"
         return (tn, cs, aArgs[2]!)
       let firstArm ← extractArm qArgs[0]!
       let some restElems := extractListElems? qArgs[1]! | err "expected static arm list in `SqlQuery.setOp`"
       if restElems.isEmpty then err "expected at least two arms in `SqlQuery.setOp`"
-      let mut allArms : List (String × Array String × Expr) := [firstArm]
+      let mut allArms : Array (String × Array String × Expr) := #[firstArm]
       for re in restElems do
         let some (_, armE) := extractPair? re | err "expected `(SqlSetOp, SqlSelectArm)` pair in `SqlQuery.setOp`"
-        allArms := allArms ++ [← extractArm armE]
+        allArms := allArms.push (← extractArm armE)
       let some ordCols := collectOrderSpecCols qArgs[2]! | err "expected static orderBy specs in `SqlQuery.setOp`"
       for oc in ordCols do
         unless firstArm.2.1.contains oc do
           err s!"`orderBy` column `{oc}` in set operation must be in the selected columns"
-      let armObs := allArms.map fun (tn, cs, sqlW) => (tn, sqlW, some cs)
-      peelPolicyChain dbOwner ctxE "set operation" "union/intersect/except" armObs args[4]!
+      peelPolicyChain dbOwner ctxE "set operation" "union/intersect/except" (allArms.toList.map fun (tn, cs, sqlW) => (tn, sqlW, some cs)) args[4]!
   | `Qed.Server.Db.dbRecurseSelect | `Qed.Server.Db.dbRecurseFindOne =>
-      if args.size != 12 then err s!"expected 12 arguments, got {args.size}"
-      let dbOwner ← requireCfg args[5]!
-      let ctxE ← requireAuthCtx args[11]!
-      let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.recurseSelect && qArgs.size == 10 do err "expected `SqlQuery.recurseSelect`"
+      let (dbOwner, ctxE, qArgs) ← unpackQueryCall 12 5 6 11 `Qed.Server.Db.SqlQuery.recurseSelect 10
       let some tblName := extractSqlIdent? qArgs[0]! | err "expected static table identifier in `SqlQuery.recurseSelect`"
-      let some cteCols := (extractListElems? qArgs[1]!).bind (·.mapM extractSqlIdent?) | err "expected static CTE columns in `SqlQuery.recurseSelect`"
-      let some outCols := (extractListElems? qArgs[2]!).bind (·.mapM extractSqlIdent?) | err "expected static output columns in `SqlQuery.recurseSelect`"
+      let some cteCols := extractSqlIdentList? qArgs[1]! | err "expected static CTE columns in `SqlQuery.recurseSelect`"
+      let some outCols := extractSqlIdentList? qArgs[2]! | err "expected static output columns in `SqlQuery.recurseSelect`"
       let some onCols := collectSqlExprCols qArgs[4]! 256 | err "`.recurse(on = ...)` contains disallowed SQL expression"
       let some ordCols := collectOrderSpecCols qArgs[7]! | err "expected static orderBy specs in `SqlQuery.recurseSelect`"
       let allCols := cteCols ++ outCols ++ onCols ++ ordCols
-      let pC := args[4]!.consumeMData
-      unless pC.getAppFn.consumeMData.isConstOf ``And && pC.getAppArgs.size == 2 do
-        err s!"recursive CTE on `{tblName}` must bundle both seed and recursive-step policy proofs"
-      checkMultiRowColRead dbOwner tblName qArgs[3]! pC.getAppArgs[0]! ctxE allCols "recursive seed" "recurse"
-      checkMultiRowColRead dbOwner tblName qArgs[5]! pC.getAppArgs[1]! ctxE allCols "recursive step" "recurse"
+      let some (pSeed, pStep) := extractAndPair? args[4]!
+        | err s!"recursive CTE on `{tblName}` must bundle both seed and recursive-step policy proofs"
+      checkMultiRowColRead dbOwner tblName qArgs[3]! pSeed ctxE allCols "recursive seed" "recurse"
+      checkMultiRowColRead dbOwner tblName qArgs[5]! pStep ctxE allCols "recursive step" "recurse"
   | `Qed.Server.Db.dbJoinSelect | `Qed.Server.Db.dbJoinFindOne =>
-      if args.size != 15 then err s!"expected 15 arguments, got {args.size}"
-      let dbOwner ← requireCfg args[5]!
-      let ctxE ← requireAuthCtx args[14]!
-      let q := args[6]!.consumeMData; let qFn := q.getAppFn.consumeMData; let qArgs := q.getAppArgs
-      unless qFn.isConstOf `Qed.Server.Db.SqlQuery.joinSelect && qArgs.size == 9 do err "expected `SqlQuery.joinSelect`"
+      let (dbOwner, ctxE, qArgs) ← unpackQueryCall 15 5 6 14 `Qed.Server.Db.SqlQuery.joinSelect 9
       let some baseTbl := extractSqlIdent? qArgs[0]! | err "expected static base table identifier in `SqlQuery.joinSelect`"
       let some joinElems := extractListElems? qArgs[3]! | err "expected static join step list in `SqlQuery.joinSelect`"
       if joinElems.isEmpty then err "expected at least one join step in `SqlQuery.joinSelect`"
@@ -1850,26 +1760,20 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
       let some cteElems := extractListElems? qArgs[8]! | err "expected static CTE list in `SqlQuery.joinSelect`"
       let mut cteMap : Std.HashMap String (String × Expr × Array String) := {}
       for ce in cteElems do
-        let cC := ce.consumeMData; let cFn := cC.getAppFn.consumeMData; let cArgs := cC.getAppArgs
-        unless cFn.isConstOf `Qed.Server.Db.SqlCteDef.mk && cArgs.size == 10 do err "expected static `SqlCteDef.mk` in `SqlQuery.joinSelect`"
+        let some cArgs := extractCtorApp? `Qed.Server.Db.SqlCteDef.mk 10 ce | err "expected static `SqlCteDef.mk` in `SqlQuery.joinSelect`"
         let some al := extractSqlIdent? cArgs[0]! | err "expected static CTE alias"
         let some cTbl := extractSqlIdent? cArgs[1]! | err "expected static CTE table"
-        let some cCols := (extractListElems? cArgs[2]!).bind (·.mapM extractSqlIdent?) | err "expected static CTE columns"
+        let some cCols := extractSqlIdentList? cArgs[2]! | err "expected static CTE columns"
         let some cAggCols := collectAggSpecCols cArgs[3]! | err "expected static CTE aggregate specs"
-        let some cHavOpt := extractOpt? cArgs[5]! | err "expected static CTE HAVING"
-        let cHavCols ← match cHavOpt with
-          | none => pure #[]
-          | some h => match collectSqlExprCols h 256 with | some cs => pure cs | none => err "disallowed SQL expression in CTE `HAVING`"
+        let cHavCols ← optSqlExprCols cArgs[5]! "expected static CTE HAVING" "disallowed SQL expression in CTE `HAVING`"
         let some cOrdCols := collectOrderSpecCols cArgs[6]! | err "expected static CTE orderBy"
-        let allCteCols := (cCols ++ cAggCols ++ cHavCols ++ cOrdCols).filter (!isSynthAggAlias ·)
+        let allCteCols := (cCols ++ cAggCols ++ cHavCols ++ cOrdCols).filter (!isPrefixedDigits "_a" ·)
         if cteMap.contains al then err s!"duplicate CTE alias `{al}` in `SqlQuery.joinSelect`"
         cteMap := cteMap.insert al (cTbl, cArgs[4]!, allCteCols)
       -- Each proof obligation in `args[1]` is either a real table (full ReadPolicy) or a CTE (multi-row ReadPolicy/ColReadPolicy)
-      let mut obligations : List (String × Expr × Option (Array String)) := [(baseTbl, qArgs[2]!, none)]
+      let mut obligations : Array (String × Expr × Option (Array String)) := #[(baseTbl, qArgs[2]!, none)]
       for je in joinElems do
-        let jC := je.consumeMData; let jFn := jC.getAppFn.consumeMData; let jArgs := jC.getAppArgs
-        unless jFn.isConstOf `Qed.Server.Db.SqlJoinStep.mk && jArgs.size == 8 do
-          err "expected static `SqlJoinStep.mk` in `SqlQuery.joinSelect`"
+        let some jArgs := extractCtorApp? `Qed.Server.Db.SqlJoinStep.mk 8 je | err "expected static `SqlJoinStep.mk` in `SqlQuery.joinSelect`"
         let some onOpt := extractOpt? jArgs[7]! | err "expected static `Option` onExpr in `SqlJoinStep`"
         if let some onE := onOpt then
           unless (collectSqlExprCols onE 256).isSome do err "disallowed SQL expression in join `on` clause"
@@ -1877,10 +1781,10 @@ private def verifyDbVerifiedCall (env : Environment) (declName modName fnName : 
         if let some (cteTbl, cteW, cteCols) := cteMap[rTbl]? then
           unless jArgs[6]!.consumeMData.isConstOf `Qed.Server.Db.SqlExpr.litTrue do
             err s!"CTE join `{rTbl}` must keep outer `rightWhere` as `litTrue`"
-          obligations := obligations ++ [(cteTbl, cteW, some cteCols)]
+          obligations := obligations.push (cteTbl, cteW, some cteCols)
         else
-          obligations := obligations ++ [(rTbl, jArgs[6]!, none)]
-      peelPolicyChain dbOwner ctxE "joinSelect" "join(cte)" obligations args[1]!
+          obligations := obligations.push (rTbl, jArgs[6]!, none)
+      peelPolicyChain dbOwner ctxE "joinSelect" "join(cte)" obligations.toList args[1]!
   | _ => err "unsupported database runner"
 
 private def verifyServerRlsExpr (env : Environment) (declName modName : Name) (root : Expr) : Except String Unit :=
@@ -1976,15 +1880,13 @@ structure TcSummaryHints where
 @[inline] private def isTcSummaryBadMutRef (tc : TcSummaryHints) (n : Name) : Bool :=
   tc.scanned && !tc.badMutRefs.isEmpty && hasNamePrefix tc.badMutRefs.contains n
 
-@[inline] private def isForbiddenTcPartWithSummary (env : Environment) (c : Name)
-    (privTcPartials : Std.HashSet Name) (tc : TcSummaryHints) : Bool :=
+@[inline] private def isForbiddenTcPartWithSummary (env : Environment) (c : Name) (tc : TcSummaryHints) : Bool :=
   if isTcSummaryBadPartial tc c then true
   else if definingModule env c == .anonymous && isInitLeanConst tc c then false
-  else isForbiddenToolchainPartial env c privTcPartials
+  else isForbiddenToolchainPartial env c
 
 private def checkIrCallee (env : Environment) (checkNonFw checkTcPartials : Bool)
     (irName modName : Name) (transitive : Bool) (c : Name) (cleanPartials : Std.HashSet Name := {})
-    (checkedPrivTcMods : Std.HashSet Name := {}) (privTcPartials : Std.HashSet Name := {})
     (tc : TcSummaryHints := {}) : Except String Unit := do
   if isRuntimeLoopConst c then
     throw s!"kernel gate: unbounded `while`/`repeat`/`partial_fixpoint` loop (`{c}`) is {irCallSite irName modName transitive}"
@@ -1997,10 +1899,7 @@ private def checkIrCallee (env : Environment) (checkNonFw checkTcPartials : Bool
   if checkTcPartials then
     let owner := (owningKernelConst? env c).getD c
     if !cleanPartials.contains owner then
-      if !tc.scanned then
-        if let some pm := missingPrivateTcMod? env checkedPrivTcMods owner then
-          throw s!"{needTcPrivPrefix}{pm}"
-      if isForbiddenTcPartWithSummary env owner privTcPartials tc || isTcSummaryBadPartial tc c then
+      if isForbiddenTcPartWithSummary env owner tc || isTcSummaryBadPartial tc c then
         throw s!"kernel gate: non-total toolchain `partial` declaration `{owner}` (via `{c}`) is {irCallSite irName modName transitive}"
 
 private def scanDefnBadSteps (isNonFw : Bool) : Nat → Expr → UInt8 → Nat × UInt8 × Bool
@@ -2045,7 +1944,6 @@ private def isCompilerCtorIdxImpl (env : Environment) (n : Name) : Bool :=
   | _ => false
 
 private def verifyUserDecl (env : Environment) (modName n : Name) (ci? : Option ConstantInfo) (checkIr : Bool := true)
-    (checkedPrivTcMods : Std.HashSet Name := {}) (privTcPartials : Std.HashSet Name := {})
     (tc : TcSummaryHints := {}) : Except String Unit := do
   let ownerMod := if !modName.isAnonymous then modName else definingModule env ((owningKernelConst? env n).getD n)
   let isNonFw := !isFrameworkModule ownerMod
@@ -2085,7 +1983,7 @@ private def verifyUserDecl (env : Environment) (modName n : Name) (ci? : Option 
     let checkTcPartials := isNonFw && !ci?.any (hasMetaReturnType env ·.type)
     for irName in #[n, Name.str n "_redArg"] do
       if let some (.fdecl (body := b) ..) := Lean.IR.findEnvDecl env irName then
-        for c in callees b #[] do checkIrCallee env isNonFw checkTcPartials n modName false c {} checkedPrivTcMods privTcPartials tc
+        for c in callees b #[] do checkIrCallee env isNonFw checkTcPartials n modName false c {} tc
   if Lean.isExtern env n && !isAllowedExternMod modName && !isAllowedPureServerExtern modName n then
     throw (gate s!"unverified `@[extern]` `{n}` in `{modName}` is forbidden outside `Qed.Dom` and `Qed.Server.Prim`")
 
@@ -2156,15 +2054,13 @@ def verifyNoServerLeakInClient (env : Environment) (reachable : Array Name) : Ex
   for n in reachable do if let some err := clientLeakReason? env n then throw err
 
 structure VerifyHints where
-  cleanAxiomMods    : Array Bool := #[]
-  verifiedFwMods    : Array Bool := #[]
-  checkedPrivTcMods : Std.HashSet Name := {}
-  privTcPartials    : Std.HashSet Name := {}
-  skipFramework     : Bool := false
-  tcSummary         : TcSummaryHints := {}
+  cleanAxiomMods : Array Bool := #[]
+  verifiedFwMods : Array Bool := #[]
+  skipFramework  : Bool := false
+  tcSummary      : TcSummaryHints := {}
 
 private inductive DfsMode where
-  | partials (declName : Name) (checkedPrivTcMods privTcPartials : Std.HashSet Name) (tc : TcSummaryHints := {})
+  | partials (declName : Name) (tc : TcSummaryHints := {})
   | mutRefs (declName : Name) (tc : TcSummaryHints := {})
   | axioms (declName : Name) (cleanMods : Array Bool) (allowUnloadedLean : Bool := false) (tc : TcSummaryHints := {})
   | kernel (csimpRepls : Std.HashMap Name (Array Name)) (checkLeak : Bool)
@@ -2190,7 +2086,7 @@ private def envDfsAux (mode : DfsMode) (env : Environment) :
         match fuel with
         | 0 =>
             let pfx := match mode with
-              | .partials d _ _ _ => s!"kernel gate: toolchain totality check for `{d}`" | .mutRefs d _ => s!"kernel gate: mutable-reference check for `{d}`"
+              | .partials d _ => s!"kernel gate: toolchain totality check for `{d}`" | .mutRefs d _ => s!"kernel gate: mutable-reference check for `{d}`"
               | .axioms d _ _ _ => s!"kernel gate: axiom check for `{d}`" | .kernel _ lk => if lk then "client bundle leak gate: kernel expression check" else "kernel gate: reachability closure"
             .error s!"{pfx} exceeded fuel limit while inspecting `{n}`"
         | fuel + 1 =>
@@ -2228,10 +2124,8 @@ private def envDfsAux (mode : DfsMode) (env : Environment) :
                             | some bad => .error s!"kernel gate: `{d}` depends on disallowed axiom `{bad}` (only {allowedKernelAxioms} are permitted)"
                             | none => envDfsAux mode env fuel visited stack none strLits
                           else envDfsAux mode env fuel visited stack none strLits
-              | .partials d checkedPriv privPartials tc =>
-                  if !tc.scanned && (missingPrivateTcMod? env checkedPriv n).isSome then
-                    .error s!"{needTcPrivPrefix}{(missingPrivateTcMod? env checkedPriv n).get!}"
-                  else if isForbiddenTcPartWithSummary env n privPartials tc then
+              | .partials d tc =>
+                  if isForbiddenTcPartWithSummary env n tc then
                     .error s!"kernel gate: `{d}` depends on non-total toolchain `partial` declaration `{n}`"
                   else
                     let ci? := firstCi?.orElse fun _ => env.find? n
@@ -2268,9 +2162,8 @@ private def dfsClean (mode : DfsMode) (env : Environment) (declName : Name) (cle
 private def walkKernelClosure (env : Environment) (csimpRepls : Std.HashMap Name (Array Name)) (checkLeak : Bool) (seeds : Array Name) (initVisited : Std.HashSet Name) (initStrLits : Std.HashSet String := {}) : Except String (Std.HashSet Name × Std.HashSet String) :=
   envDfsAux (.kernel csimpRepls checkLeak) env 1000000 initVisited seeds none initStrLits
 
-private def isCompilerNumSuffix (pfx s : String) : Bool := s.startsWith pfx && let tail := s.toList.drop pfx.length; !tail.isEmpty && tail.all fun c => '0' ≤ c && c ≤ '9'
 private def hasStrictSharedIrAuxSuffix : Name → Bool
-  | .str p s => isCompilerNumSuffix "_closed_" s || isCompilerNumSuffix "_lam_" s || ((s == "_redArg" || s == "_boxed" || isCompilerNumSuffix "_boxed_const_" s) && hasStrictSharedIrAuxSuffix p) | _ => false
+  | .str p s => isPrefixedDigits "_closed_" s || isPrefixedDigits "_lam_" s || ((s == "_redArg" || s == "_boxed" || isPrefixedDigits "_boxed_const_" s) && hasStrictSharedIrAuxSuffix p) | _ => false
 private def closedIrStrLit? (env : Environment) (n : Name) : Option String :=
   match Lean.IR.findEnvDecl env n with | some (.fdecl _ xs _ (.vdecl v1 _ (.lit (.str s)) (.ret (.var v2))) _) => if xs.isEmpty && v1 == v2 then some s else none | _ => none
 private def isRuntimeDbgPrim (n : Name) : Bool := n == ``dbgTrace || n == ``dbgTraceIfShared || n == ``dbgSleep || n == ``panicCore || n == ``dbgStackTrace
@@ -2301,22 +2194,20 @@ def verifyNoServerLeakInClientExprs (env : Environment) (roots : List Name) (irR
   discard <| walkKernelClosure env csimpRepls true extraSeeds exprVis exprStrLits
 
 private structure VerifyCache where
-  axioms            : Std.HashSet Name
-  partials          : Std.HashSet Name
-  mutRefs           : Std.HashSet Name
-  irNodes           : Std.HashSet Name := {}
-  cleanAxiomMods    : Array Bool := #[]
-  checkedPrivTcMods : Std.HashSet Name := {}
-  privTcPartials    : Std.HashSet Name := {}
-  tcSummary         : TcSummaryHints := {}
+  axioms         : Std.HashSet Name
+  partials       : Std.HashSet Name
+  mutRefs        : Std.HashSet Name
+  irNodes        : Std.HashSet Name := {}
+  cleanAxiomMods : Array Bool := #[]
+  tcSummary      : TcSummaryHints := {}
 
 @[noinline] private def checkDeclCache (env : Environment) (n : Name) (ci? : Option ConstantInfo)
     (doAx doPart doRef : Bool) (c : VerifyCache) (allowUnloadedLean : Bool := false) : Except String VerifyCache := do
-  let { axioms, partials, mutRefs, irNodes, cleanAxiomMods, checkedPrivTcMods, privTcPartials, tcSummary } := c
+  let { axioms, partials, mutRefs, irNodes, cleanAxiomMods, tcSummary } := c
   let axioms ← if doAx then dfsClean (.axioms n cleanAxiomMods allowUnloadedLean tcSummary) env n axioms ci? else pure axioms
-  let partials ← if doPart then dfsClean (.partials n checkedPrivTcMods privTcPartials tcSummary) env n partials ci? else pure partials
+  let partials ← if doPart then dfsClean (.partials n tcSummary) env n partials ci? else pure partials
   let mutRefs ← if doRef then dfsClean (.mutRefs n tcSummary) env n mutRefs ci? else pure mutRefs
-  return { axioms, partials, mutRefs, irNodes, cleanAxiomMods, checkedPrivTcMods, privTcPartials, tcSummary }
+  return { axioms, partials, mutRefs, irNodes, cleanAxiomMods, tcSummary }
 
 @[noinline] private def verifyReachableEntry (env : Environment) (envVerifiedAll : Bool) (hints : VerifyHints)
     (st : Std.HashSet Name × Std.HashSet Name × Array Name) (n : Name) :
@@ -2334,11 +2225,9 @@ private structure VerifyCache where
   let skipFwNode := hints.skipFramework && isFw
   let tcUnsafeImpl := isTc && ((env.find? n).any (·.isUnsafe) || (hints.tcSummary.scanned && (hints.tcSummary.tcUnsafe.contains n || hints.tcSummary.tcUnsafe.contains owner)))
   let clean ← if (!envVerifiedAll || isTc || fwMeta) && !tcUnsafeImpl && !skipFwNode then dfsClean (.axioms n hints.cleanAxiomMods false hints.tcSummary) env n clean ci? else pure clean
-  if !isTc && !skipFwNode && (!envVerifiedAll || fwMeta) then verifyUserDecl env modName n ci? true hints.checkedPrivTcMods hints.privTcPartials hints.tcSummary
+  if !isTc && !skipFwNode && (!envVerifiedAll || fwMeta) then verifyUserDecl env modName n ci? true hints.tcSummary
   let tcOk ← if tcOk.contains owner then pure tcOk
-    else if !hints.tcSummary.scanned && (missingPrivateTcMod? env hints.checkedPrivTcMods owner).isSome then
-      throw s!"{needTcPrivPrefix}{(missingPrivateTcMod? env hints.checkedPrivTcMods owner).get!}"
-    else if isForbiddenTcPartWithSummary env owner hints.privTcPartials hints.tcSummary || isTcSummaryBadPartial hints.tcSummary n then
+    else if isForbiddenTcPartWithSummary env owner hints.tcSummary || isTcSummaryBadPartial hints.tcSummary n then
       throw s!"kernel gate: non-total toolchain `partial` declaration `{owner}` (via `{n}`) is reachable at runtime"
     else pure (tcOk.insert owner)
   return (clean, tcOk, if !isToolchainModule ownerMod && env.contains owner then seeds.push owner else seeds)
@@ -2351,13 +2240,13 @@ private structure VerifyCache where
   if envVerifiedAll then
     if isFw then
       let isMeta := ci?.any (isCompileTimeMetaDecl env k ·)
-      if isMeta then verifyUserDecl env modName k ci? true c.checkedPrivTcMods c.privTcPartials c.tcSummary
+      if isMeta then verifyUserDecl env modName k ci? true c.tcSummary
       checkDeclCache env k ci? isMeta (!isMeta) false c
     else if ci?.any (hasMetaReturnType env ·.type) then
       checkDeclCache env k ci? false true true c
     else return c
   else
-    verifyUserDecl env modName k ci? true c.checkedPrivTcMods c.privTcPartials c.tcSummary
+    verifyUserDecl env modName k ci? true c.tcSummary
     checkDeclCache env k ci? true (!(isFw && ci?.any (isCompileTimeMetaDecl env k ·))) (!isFw) c
 
 def verifyReachableWithCSimp (env : Environment) (reachable : Array Name) (roots : List Name := [])
@@ -2368,7 +2257,7 @@ def verifyReachableWithCSimp (env : Environment) (reachable : Array Name) (roots
   let (kernelClosure, _) ← walkKernelClosure env csimpRepls false kernelSeeds (Std.HashSet.emptyWithCapacity 4096)
   discard <| kernelClosure.foldM (verifyReachableKernelEntry env envVerifiedAll hints.skipFramework)
     { axioms := clean, partials := Std.HashSet.emptyWithCapacity 4096, mutRefs := Std.HashSet.emptyWithCapacity (if envVerifiedAll then 64 else 4096),
-      cleanAxiomMods := hints.cleanAxiomMods, checkedPrivTcMods := hints.checkedPrivTcMods, privTcPartials := hints.privTcPartials, tcSummary := hints.tcSummary }
+      cleanAxiomMods := hints.cleanAxiomMods, tcSummary := hints.tcSummary }
   return csimpRepls
 
 def verifyReachable (env : Environment) (reachable : Array Name) (roots : List Name := []) : Except String Unit :=
@@ -2404,9 +2293,9 @@ private def checkTransitiveIr (env : Environment) (modIrMap : Std.HashMap Name L
             let c := irStack.back!; let irStack := irStack.pop
             if cache.irNodes.contains c then checkTransitiveIr env modIrMap irName modName fuel irStack cache
             else
-              let { axioms, partials, mutRefs, irNodes, cleanAxiomMods, checkedPrivTcMods, privTcPartials, tcSummary } := cache
-              let mut cache : VerifyCache := { axioms, partials, mutRefs, irNodes := irNodes.insert c, cleanAxiomMods, checkedPrivTcMods, privTcPartials, tcSummary }
-              checkIrCallee env true true irName modName true c cache.partials checkedPrivTcMods privTcPartials tcSummary
+              let { axioms, partials, mutRefs, irNodes, cleanAxiomMods, tcSummary } := cache
+              let mut cache : VerifyCache := { axioms, partials, mutRefs, irNodes := irNodes.insert c, cleanAxiomMods, tcSummary }
+              checkIrCallee env true true irName modName true c cache.partials tcSummary
               let cOwner := (owningKernelConst? env c).getD c; let cTarget := resolveIrTarget env c
               cache ← checkNonFwPartRefs env cOwner cache
               if cTarget != cOwner then cache ← checkNonFwPartRefs env cTarget cache
@@ -2448,10 +2337,10 @@ private def checkTransitiveIr (env : Environment) (modIrMap : Std.HashMap Name L
     return c
   let owner := resolveIrTarget env irName; let ownerCi? := env.find? owner
   let checkTcPartials := !ownerCi?.any (hasMetaReturnType env ·.type)
-  for callee in irCallees do checkIrCallee env true checkTcPartials irName modName false callee c.partials c.checkedPrivTcMods c.privTcPartials c.tcSummary
+  for callee in irCallees do checkIrCallee env true checkTcPartials irName modName false callee c.partials c.tcSummary
   if checkTcPartials && !c.irNodes.contains irName then
-    let { axioms, partials, mutRefs, irNodes, cleanAxiomMods, checkedPrivTcMods, privTcPartials, tcSummary } := c
-    checkTransitiveIr env modIrMap irName modName 200000 irCallees { axioms, partials, mutRefs, irNodes := irNodes.insert irName, cleanAxiomMods, checkedPrivTcMods, privTcPartials, tcSummary }
+    let { axioms, partials, mutRefs, irNodes, cleanAxiomMods, tcSummary } := c
+    checkTransitiveIr env modIrMap irName modName 200000 irCallees { axioms, partials, mutRefs, irNodes := irNodes.insert irName, cleanAxiomMods, tcSummary }
   else return c
 
 private structure VerifySlice where
@@ -2471,7 +2360,7 @@ private def verifySlices (env : Environment) (slices : Array VerifySlice) (initC
   let mk (_ : Unit) := Std.HashSet.emptyWithCapacity initCap
   let c0 : VerifyCache := {
     axioms := mk (), partials := mk (), mutRefs := mk (), irNodes := mk (),
-    cleanAxiomMods := hints.cleanAxiomMods, checkedPrivTcMods := hints.checkedPrivTcMods, privTcPartials := hints.privTcPartials, tcSummary := hints.tcSummary }
+    cleanAxiomMods := hints.cleanAxiomMods, tcSummary := hints.tcSummary }
   let (modNames, modData) := (env.header.moduleNames, env.header.moduleData)
   let csimpThms := (Lean.Compiler.CSimp.ext.getState env).thmNames
   let (_, checkedCount) ← slices.foldlM (init := (c0, 0)) fun (c, cnt) sl => do
@@ -2530,19 +2419,18 @@ private def constHitsDirty (env : Environment) (isExportedTc : Bool) (dirty : St
   | _             => !dirty.isEmpty && exprHasConst dirty.contains ci.type
 
 private def scanModDirtyFixpoint (env : Environment) (isExportedTc : Bool) (consts : Array ConstantInfo) :
-    Nat → Std.HashSet Name → Bool → Std.HashSet Name × Bool
-  | 0, dirty, anyDirty => (dirty, anyDirty)
-  | fuel + 1, dirty, anyDirty =>
-      let (dirty', added) := consts.foldl (init := (dirty, false)) fun (d, ch) ci =>
-        if d.contains ci.name then (d, ch)
-        else if constHitsDirty env isExportedTc d ci then (d.insert ci.name, true)
-        else (d, ch)
-      if added then scanModDirtyFixpoint env isExportedTc consts fuel dirty' true else (dirty', anyDirty)
+    Nat → Std.HashSet Name → Array Name → Std.HashSet Name × Array Name
+  | 0, dirty, newly => (dirty, newly)
+  | fuel + 1, dirty, newly =>
+      let prevSz := newly.size
+      let (dirty', newly') := consts.foldl (init := (dirty, newly)) fun (d, ns) ci =>
+        if d.contains ci.name then (d, ns)
+        else if constHitsDirty env isExportedTc d ci then (d.insert ci.name, ns.push ci.name)
+        else (d, ns)
+      if newly'.size > prevSz then scanModDirtyFixpoint env isExportedTc consts fuel dirty' newly' else (dirty', newly')
 
-private def scanModNewlyDirty (env : Environment) (isExportedTc : Bool) (consts : Array ConstantInfo) (baseDirty : Std.HashSet Name) : Bool × Array Name :=
-  let (d', anyDirty) := scanModDirtyFixpoint env isExportedTc consts (consts.size + 1) baseDirty false
-  if !anyDirty then (false, #[])
-  else (true, consts.foldl (init := #[]) fun acc ci => if !baseDirty.contains ci.name && d'.contains ci.name then acc.push ci.name else acc)
+private def scanModNewlyDirty (env : Environment) (isExportedTc : Bool) (consts : Array ConstantInfo) (baseDirty : Std.HashSet Name) : Array Name :=
+  (scanModDirtyFixpoint env isExportedTc consts (consts.size + 1) baseDirty #[]).2
 
 private def computeDirtyFixpoint (env : Environment) (modNames : Array Name) (modData : Array ModuleData) (idxMap : Std.HashMap Name Nat) (n : Nat) :
     Nat → Array Nat → Std.HashSet Name → Array Bool → Array Bool
@@ -2556,11 +2444,11 @@ private def computeDirtyFixpoint (env : Environment) (modNames : Array Name) (mo
           let s := w * chunk; let e := min cands.size (s + chunk)
           if s < e then acc.push (Task.spawn fun _ => (cands.extract s e).map fun i => (i, scanModNewlyDirty env (modData[i]!.isModule && isToolchainModule modNames[i]!) modData[i]!.constants dirty)) else acc
         let (dirty', dirtyMod', newDirtyMod, grew) := tasks.foldl (init := (dirty, dirtyMod, Array.replicate n false, false)) fun st t =>
-          t.get.foldl (init := st) fun (d, dm, ndm, g) (i, (anyD, added)) =>
-            if !anyD then (d, dm, ndm, g)
+          t.get.foldl (init := st) fun (d, dm, ndm, g) (i, added) =>
+            if added.isEmpty then (d, dm, ndm, g)
             else
               let d' := added.foldl (init := d) fun s nm => s.insert nm
-              (d', dm.set! i true, if added.isEmpty then ndm else ndm.set! i true, g || !added.isEmpty)
+              (d', dm.set! i true, ndm.set! i true, true)
         if !grew then dirtyMod'
         else
           let impAffected := n.fold (init := Array.mkEmpty n) fun i _ aff =>
@@ -2584,11 +2472,16 @@ def computeCleanAxiomMods (env : Environment) (initClean : Array Bool) (verified
   let (dirty0, dirtyMod0, cands0) := n.fold (init := (Std.HashSet.emptyWithCapacity 64, Array.replicate n false, Array.mkEmpty n)) fun i _ (d, dm, cs) =>
     if init[i]! || !tracked[i]! then (d, dm, cs)
     else if modNames[i]! == `Init.Prelude then
-      let (d', anyD) := scanModDirtyFixpoint env (modData[i]!.isModule && isToolchainModule modNames[i]!) modData[i]!.constants (modData[i]!.constants.size + 1) d false
-      (d', if anyD then dm.set! i true else dm, cs)
+      let (d', newly) := scanModDirtyFixpoint env (modData[i]!.isModule && isToolchainModule modNames[i]!) modData[i]!.constants (modData[i]!.constants.size + 1) d #[]
+      (d', if !newly.isEmpty then dm.set! i true else dm, cs)
     else (d, dm, cs.push i)
   let dirtyMod := computeDirtyFixpoint env modNames modData idxMap n (n + 1) cands0 dirty0 dirtyMod0
   n.fold (init := init) fun i _ acc => if tracked[i]! && !dirtyMod[i]! then acc.set! i true else acc
+
+private def buildModIrMap (isNonFw : Bool) (irEntries : Array Lean.IR.Decl) : Std.HashMap Name Lean.IR.FnBody :=
+  if !isNonFw || irEntries.isEmpty then {}
+  else irEntries.foldl (init := Std.HashMap.emptyWithCapacity irEntries.size) fun mp d =>
+    match d with | .fdecl (f := irName) (body := b) .. => mp.insert irName b | _ => mp
 
 def verifyProjectEnv (env : Environment) (skipFramework : Bool := false) (hints : VerifyHints := {}) : Except String Nat := do
   discard <| verifyCSimpClean env
@@ -2605,14 +2498,13 @@ def verifyProjectEnv (env : Environment) (skipFramework : Bool := false) (hints 
         if cSz == 0 && irSz == 0 then (sls, wTot, cCnt)
         else
           let isNonFw := !isFrameworkModule m
-          let modIr := if !isNonFw then {} else irEntries.foldl (init := ({} : Std.HashMap Name Lean.IR.FnBody)) fun mp d =>
-            match d with | .fdecl (f := irName) (body := b) .. => mp.insert irName b | _ => mp
+          let modIr := buildModIrMap isNonFw irEntries
           let chunkSz := 1200
           let (sls', wTot') := if cSz <= chunkSz && irSz <= chunkSz * 2 then
               let w := cSz * (if isNonFw then 3 else 1) + irSz / (if isNonFw then 2 else 8) + 1
               (sls.push ({ modIdx := i, cStart := 0, cEnd := cSz, irStart := 0, irEnd := irSz, modIr }, w), wTot + w)
             else
-              let st1 := pushSliceChunks cSz chunkSz (fun s e => ({ modIdx := i, cStart := s, cEnd := e, irStart := 0, irEnd := 0, modIr }, (e - s) * (if isNonFw then 3 else 1) + 1)) (sls, wTot)
+              let st1 := pushSliceChunks cSz chunkSz (fun s e => ({ modIdx := i, cStart := s, cEnd := e, irStart := 0, irEnd := 0 }, (e - s) * (if isNonFw then 3 else 1) + 1)) (sls, wTot)
               pushSliceChunks irSz (chunkSz * 2) (fun s e => ({ modIdx := i, cStart := 0, cEnd := 0, irStart := s, irEnd := e, modIr }, (e - s) / (if isNonFw then 2 else 8) + 1)) st1
           (sls', wTot', cCnt)
   if slices.isEmpty then return cachedCnt
@@ -2633,13 +2525,10 @@ def verifyDeclsInModule (env : Environment) (modName : Name) (declNames : List N
   let isNonFw := !isFrameworkModule modName
   let csimpThms := (Lean.Compiler.CSimp.ext.getState env).thmNames
   let irEntries := moduleIrEntries env modIdx
-  let modIrMap := if !isNonFw then {} else irEntries.foldl (init := ({} : Std.HashMap Name Lean.IR.FnBody)) fun m d =>
-    match d with | .fdecl (f := irName) (body := b) .. => m.insert irName b | _ => m
+  let modIrMap := buildModIrMap isNonFw irEntries
   return declNames.map fun declName => (declName, do
     let some ci := env.find? declName | throw s!"declaration `{declName}` not found in `{modName}`"
-    let c0 : VerifyCache := {
-      axioms := {}, partials := {}, mutRefs := {}, irNodes := {},
-      checkedPrivTcMods := hints.checkedPrivTcMods, privTcPartials := hints.privTcPartials, tcSummary := hints.tcSummary }
+    let c0 : VerifyCache := { axioms := {}, partials := {}, mutRefs := {}, irNodes := {}, tcSummary := hints.tcSummary }
     let c1 ← verifyConstEntry env modName isNonFw csimpThms c0 ci
     discard <| irEntries.foldlM (init := c1) fun c d =>
       match d with

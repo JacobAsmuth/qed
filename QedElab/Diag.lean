@@ -112,6 +112,10 @@ def isToolchainRoot (root : Name) (includeQed : Bool := false) : Bool :=
   root == `Init || root == `Std || root == `Lean || root == `Lake || (includeQed && (root == `Qed || root == `QedElab))
 def isUserOrUiDef (env : Environment) (n : Name) : Bool :=
   !isToolchainRoot (modRootOf env n n) (includeQed := true) || (`Qed.Ui).isPrefixOf n
+@[inline] def nameHasDotLeaf (n : Name) (leaf : String) : Bool :=
+  n.casesOn false (fun p s => !p.isAnonymous && s == leaf) (fun _ _ => false)
+partial def nameHasSegmentPrefix (n : Name) (pfx : String) : Bool :=
+  n.casesOn false (fun p s => (!p.isAnonymous && s.startsWith pfx) || nameHasSegmentPrefix p pfx) (fun p _ => nameHasSegmentPrefix p pfx)
 def ppQedExpr (e : Expr) (stripPrefixes : List String := []) : MetaM String := do
   return toQedAscii (← Meta.ppExpr (← cleanQedExpr e)).pretty stripPrefixes
 
@@ -138,6 +142,36 @@ def snapshotTreeHasErrors : Nat → Language.SnapshotTree → Bool
   | 0, tree => tree.element.diagnostics.msgLog.hasErrors
   | fuel + 1, tree => tree.element.diagnostics.msgLog.hasErrors || tree.children.any (snapshotTreeHasErrors fuel ·.get)
 
+@[inline] def msgLogSize (log : MessageLog) : Nat := log.unreported.size
+@[inline] def msgLogMark (log : MessageLog) : Nat × Nat := (log.reported.size, log.unreported.size)
+
+private partial def sliceAnySev (arr : PersistentArray Message) (stop : Nat) (sev : MessageSeverity) (i : Nat) : Bool :=
+  if i < stop then if arr[i]!.severity == sev then true else sliceAnySev arr stop sev (i + 1) else false
+
+def hasSliceErr (arr : PersistentArray Message) (lo hi : Nat) : Bool :=
+  sliceAnySev arr (min hi arr.size) .error lo
+
+def hasNewLogErrors (log : MessageLog) (priorRep priorUnrep : Nat) : Bool :=
+  hasSliceErr log.reported priorRep log.reported.size || hasSliceErr log.unreported priorUnrep log.unreported.size
+
+private partial def countLogErrGo (arr : PersistentArray Message) (n i acc : Nat) : Nat :=
+  if i < n then countLogErrGo arr n (i + 1) (if arr[i]!.severity == .error then acc + 1 else acc) else acc
+
+def countLogErrors (log : MessageLog) : Nat :=
+  countLogErrGo log.unreported log.unreported.size 0 0
+
+private partial def filterNewWarnGo (src : PersistentArray Message) (n priorSize i : Nat) (acc : PersistentArray Message) : PersistentArray Message :=
+  if acc.size > priorSize && i == priorSize then filterNewWarnGo src n priorSize i acc.pop
+  else if i < n then
+    let m := src[i]!
+    filterNewWarnGo src n priorSize (i + 1) (if m.severity != .warning then acc.push m else acc)
+  else acc
+
+def filterNewWarnings (arr : PersistentArray Message) (priorSize : Nat) : PersistentArray Message :=
+  let n := arr.size
+  if !sliceAnySev arr n .warning priorSize then arr
+  else filterNewWarnGo arr n priorSize priorSize arr
+
 def throwUnsolvedGoals (header : MessageData) (footer : MessageData := m!"") (ref? : Option Syntax := none)
     (stripPrefixes : List String := []) (bulletPrefix : String := "  • must satisfy:  ")
     (formatGoal? : Option (MVarId → MetaM (Option String)) := none) (maxShown? : Option Nat := none)
@@ -153,13 +187,12 @@ def throwUnsolvedGoals (header : MessageData) (footer : MessageData := m!"") (re
   let fullMsg := m!"{header}{if shown.isEmpty then m!"" else m!"\n{String.intercalate "\n" shown.toList}{extra}"}{footer}"
   match ref? with | some ref => throwErrorAt ref fullMsg | none => throwError fullMsg
 
-def probeTermElabMsgs {α : Type} (action : Term.TermElabM α) : CommandElabM (Option α × List Message) := do
-  let saved ← get; let preCount := saved.messages.toList.length
-  let res? ← try some <$> liftTermElabM action catch _ => pure none
-  let newMsgs := (← get).messages.toList.drop preCount; set saved; return (res?, newMsgs)
-
 def probeTermElabOk (action : Term.TermElabM Bool) : CommandElabM Bool := do
-  let (res?, msgs) ← probeTermElabMsgs action; return res? == some true && msgs.all (·.severity != .error)
+  let saved ← get; let preCount := msgLogSize saved.messages
+  let res? ← try some <$> liftTermElabM action catch _ => pure none
+  let curLog := (← get).messages
+  let ok := res? == some true && !hasSliceErr curLog.unreported preCount curLog.unreported.size
+  set saved; return ok
 
 def addBuiltinCat (cat : Name) (behavior : Parser.LeadingIdentBehavior := .default) : IO Unit :=
   Parser.builtinParserCategoriesRef.modify fun m =>

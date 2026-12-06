@@ -28,12 +28,14 @@ def renderWithLocalsAcc {m : Type} (locals : List LocalDef) : Nat → String →
             | some ldef => renderWithLocalsAcc locals fuel (acc1.push '>') (ldef.viewForProps p (init?.getD ldef.init)) | none => acc1.push '>'
           ((acc2 ++ "</") ++ tag).push '>'
       | none =>
-          if isRawTextTag tag then ((((acc1.push '>') ++ escapeRawText (String.join (children.map fun | .text s => s | _ => ""))) ++ "</") ++ tag).push '>'
-          else if isVoidTag tag then acc1.push '>'
-          else if tag == "textarea" then
+          let kind := tagRenderKind tag
+          if kind == 0 then ((foldHtmlAcc (renderWithLocalsAcc locals fuel) (acc1.push '>') children ++ "</") ++ tag).push '>'
+          else if kind == 1 then acc1.push '>'
+          else if kind == 2 then
+            ((((acc1.push '>') ++ escapeRawText (foldHtmlAcc (fun a c => match c with | .text s => a ++ s | _ => a) "" children)) ++ "</") ++ tag).push '>'
+          else
             let childStr := foldHtmlAcc (renderWithLocalsAcc locals fuel) "" children
             ((((if childStr.front? == some '\n' then (acc1.push '>').push '\n' else acc1.push '>') ++ childStr) ++ "</") ++ tag).push '>'
-          else ((foldHtmlAcc (renderWithLocalsAcc locals fuel) (acc1.push '>') children ++ "</") ++ tag).push '>'
 
 def renderWithLocals {m : Type} (locals : List LocalDef) (fuel : Nat) (h : Html m) : String := renderWithLocalsAcc locals fuel "" h
 

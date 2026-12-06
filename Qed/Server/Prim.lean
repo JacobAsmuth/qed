@@ -42,7 +42,7 @@ private def decodePemBlock (pem label : String) : Option ByteArray :=
   | _ :: rest :: _ =>
       match rest.splitOn s!"-----END {label}-----" with
       | body :: _ :: _ =>
-          let clean := String.ofList (body.toList.filter fun c => c != '\r' && c != '\n' && c != ' ' && c != '\t')
+          let clean := filterAsciiBytesFast (fun b => !Net.isAsciiWsByte b) body
           let rem := clean.utf8ByteSize % 4
           if clean.isEmpty then none else Qed.Base64.decode? (if rem == 0 then clean else clean.pushn '=' (4 - rem))
       | _ => none
@@ -103,8 +103,9 @@ private def extractRsaPubFromPem (pem : String) : Option ByteArray :=
 
 private def xorInto32 (acc u : ByteArray) (i : Nat := 0) : ByteArray :=
   if h : i < 32 then
-    let b := (if h1 : i < acc.size then acc[i] else 0) ^^^ (if h2 : i < u.size then u[i] else 0)
-    xorInto32 (if i < acc.size then acc.set! i b else acc.push b) u (i + 1)
+    let ub := if h2 : i < u.size then u[i] else 0
+    if h1 : i < acc.size then xorInto32 (acc.set i (acc[i] ^^^ ub) h1) u (i + 1)
+    else xorInto32 (acc.push ub) u (i + 1)
   else acc
 termination_by 32 - i
 

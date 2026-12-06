@@ -21,11 +21,10 @@ def stripCommentOpenLoop (afterSlash : Bool) : List Char → List Char
   | [] => [] | c :: cs => if afterSlash && c == '*' then stripCommentOpenLoop true cs else c :: stripCommentOpenLoop (c == '/') cs
 def stripCommentOpen (cs : List Char) : List Char := stripCommentOpenLoop false cs
 
-def noLtBytes : List UInt8 → Bool | [] => true | b :: bs => if b == 60 then false else noLtBytes bs
-def sanitizeWith (p : Char → Bool) (s : String) : String := let cs := Str.toChars s; if cs.all p then s else String.ofList (cs.filter p)
-def sanitizeNoLt (s : String) : String := if noLtBytes s.toByteArray.data.toList then s else sanitizeWith (· != '<') s
+def sanitizeWith (p : Char → Bool) (s : String) : String := let cs := Str.toChars s; if cs.all p then s else Str.ofListFast (cs.filter p)
+def sanitizeNoLt (s : String) : String := if !hasAsciiByte s (· == 60) then s else sanitizeWith (· != '<') s
 def sanitizeCssWith (p : Char → Bool) (s : String) : String :=
-  let s1 := sanitizeWith p s; let cs := Str.toChars s1; if hasCommentOpen cs then String.ofList (stripCommentOpen cs) else s1
+  let s1 := sanitizeWith p s; let cs := Str.toChars s1; if hasCommentOpen cs then Str.ofListFast (stripCommentOpen cs) else s1
 def sanitizeCssAtom (s : String) : String := sanitizeCssWith isSafeCssAtomChar s
 def sanitizeCssSelector (s : String) : String := sanitizeCssAtom s
 def sanitizeInlineCssAtom (s : String) : String := sanitizeCssWith isSafeInlineCssChar s
@@ -119,7 +118,7 @@ def Color.currentColor : Color := ⟨"currentColor", none⟩
 def Color.inherit      : Color := ⟨"inherit", none⟩
 def Color.white        : Color := ⟨"#ffffff", some (255, 255, 255)⟩
 def Color.black        : Color := ⟨"#000000", some (0, 0, 0)⟩
-def hex (s : String) : Color := let clean := String.ofList (stripHashChars s); ⟨"#" ++ clean, parseHexRgb? clean⟩
+def hex (s : String) : Color := let clean := Str.ofListFast (stripHashChars s); ⟨"#" ++ clean, parseHexRgb? clean⟩
 def rgb (r g b : Nat) : Color := ⟨s!"rgb({r}, {g}, {b})", if r ≤ 255 && g ≤ 255 && b ≤ 255 then some (r, g, b) else none⟩
 
 class CssValue (α : Type) where toCss : α → String
@@ -164,9 +163,11 @@ def transform (v : String) : Item := cssDecl "transform" v
 def opacity (v : CssNum) : Item := cssDecl "opacity" v
 def zIndex (v : CssNum) : Item := cssDecl "z-index" v
 
-def cssHashLoop : List UInt8 → UInt64 → UInt64 | [], h => h | b :: bs, h => cssHashLoop bs ((h ^^^ UInt64.ofNat b.toNat) * 1099511628211)
-def cssHash (s : String) : UInt64 := cssHashLoop s.toUTF8.data.toList 1469598103934665603
-def shortHexHash (h : UInt64) : String := String.ofList ([28, 24, 20, 16, 12, 8, 4, 0].map fun sh => hexDigitLower (h.toNat >>> sh))
+def cssHashLoop (s : @& String) (i : Nat) (h : UInt64) : Nat → UInt64
+  | 0 => h
+  | rem + 1 => if hi : i < s.utf8ByteSize then cssHashLoop s (i + 1) ((h ^^^ UInt64.ofNat (s.getUTF8Byte ⟨i⟩ hi).toNat) * 1099511628211) rem else h
+def cssHash (s : String) : UInt64 := cssHashLoop s 0 1469598103934665603 s.utf8ByteSize
+def shortHexHash (h : UInt64) : String := Str.ofListFast ([28, 24, 20, 16, 12, 8, 4, 0].map fun sh => hexDigitLower (h.toNat >>> sh))
 
 structure ThemeColorEntry where mk :: (cssName : String) (lightRgb : Nat × Nat × Nat) (darkRgb? : Option (Nat × Nat × Nat) := none) deriving Inhabited, BEq
 structure StyleColorCheck where mk ::
@@ -179,7 +180,7 @@ structure Style where mk ::
 deriving Inhabited
 instance : Coe Style (Attr msg) := ⟨fun s => .cls s.className⟩
 
-def cssJoinLines : List String → String | [] => "" | [s] => s | s :: ss => s ++ "\n" ++ cssJoinLines ss
+def cssJoinLines (xs : List String) : String := Str.intercalate "\n" xs
 def renderResetRule : Item → String
   | .nest s b =>
       let clean := sanitizeCssSelector s; let t := clean.trimmed
@@ -215,7 +216,8 @@ def renderStyleSheet (styles : List Style) : String :=
   let extraRules  := (dedupStrings (seen.flatMap (·.extraRules))).map sanitizeNoLt
   let localRules  := (localStyles.filter (!·.raw.isEmpty)).map Style.rule
   let isLayer (r : String) : Bool := r.startsWith "@layer " && !Str.containsBytes r "{"
-  cssJoinLines (extraRules.filter isLayer ++ globalRules ++ extraRules.filter (!isLayer ·) ++ localRules)
+  let (layerRules, otherExtra) := extraRules.partition isLayer
+  cssJoinLines (layerRules ++ globalRules ++ otherExtra ++ localRules)
 
 def inlineStyleItem : Item → String | .decl p v => sanitizeInlineCssAtom p ++ ": " ++ sanitizeInlineCssAtom v ++ ";" | .nest _ _ => ""
 def inlineStyleStr : List Item → String

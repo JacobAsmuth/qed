@@ -150,7 +150,7 @@ def appWithPropsPure (spec : ComponentSpec) (fn : Ident) (args : Array Term := #
 @[noinline] private def resolveNestedFieldTy (spec : ComponentSpec) (a : SiteAssign) : CommandElabM Term := do
   let some d := (spec.states ++ spec.props).find? (·.id.getId == a.field) | throwError s!"component: internal unknown field `{a.field}`"
   if a.path.isEmpty then return d.ty
-  let lamT ← Lang.runPQ do let xId := mkIdent `_qed_fld; `(fun ($xId:ident : $(d.ty)) => $(← Qed.Server.foldProjTerms d.ty.raw ⟨xId.raw⟩ a.path.toList))
+  let lamT ← Lang.runPQ do let xId := mkIdent `_qed_fld; `(fun ($xId:ident : $(d.ty)) => $(← Qed.Lang.foldProjTermsPure d.ty.raw ⟨xId.raw⟩ a.path.toList))
   liftTermElabM do
     let e ← Term.elabTerm lamT none; Term.synthesizeSyntheticMVarsNoPostponing
     let .forallE _ _ body _ ← Meta.whnf (← Meta.inferType e) | throwError s!"could not infer field type for `{a.field}`"

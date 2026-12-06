@@ -13,7 +13,7 @@ namespace Qed.Cli
 def qedVersion : String := "0.1.0"
 def qedSrcDir : FilePath := ".qed" / "src"
 
-def qedSkipDirs : List String :=
+private def qedSkipDirs : List String :=
   [".lake", ".qed", "dist", ".git", "toolchains", "target", "scratch", "node_modules", "editors", "packages"]
 
 def takeIdentChars (s : String) : String :=
@@ -72,12 +72,15 @@ def QedLineMap.leanToQedCol (m : QedLineMap) (lLine col : Nat) : Nat :=
   else if m.rewrittenImportLines.contains (m.leanToQedLine lLine) then col - 7
   else col
 
-private def parseImportToks (toks : List String) : Option (Bool × List String) :=
+def parseImportSpec (toks : List String) : Option (Bool × Bool × Bool × List String) :=
   let dropAll : List String → List String | "all" :: r => r | r => r
   match toks with
-  | "import" :: ds => some (true, dropAll ds)
-  | "public" :: "import" :: ds | "private" :: "import" :: ds | "meta" :: "import" :: ds => some (false, dropAll ds)
-  | "public" :: "meta" :: "import" :: ds | "private" :: "meta" :: "import" :: ds => some (false, dropAll ds)
+  | "import" :: ds => some (true, false, false, dropAll ds)
+  | "public" :: "import" :: ds => some (false, true, false, dropAll ds)
+  | "private" :: "import" :: ds => some (false, false, false, dropAll ds)
+  | "meta" :: "import" :: ds => some (false, false, true, dropAll ds)
+  | "public" :: "meta" :: "import" :: ds => some (false, true, true, dropAll ds)
+  | "private" :: "meta" :: "import" :: ds => some (false, false, true, dropAll ds)
   | _ => none
 
 private def isFullQedKeyword (tok : String) : Bool :=
@@ -104,8 +107,8 @@ private def scanHeaderPass (lines : Array String) : Bool × Nat × Bool × Array
         else
           let toks := tokenizeCodeLine raw
           if !seenFirst && toks == ["module"] then (true, 0, true, #[])
-          else match parseImportToks toks with
-            | some (isBare, ds) =>
+          else match parseImportSpec toks with
+            | some (isBare, _, _, ds) =>
                 let qedHit := hasQed || ds.any fun d => let m := takeIdentChars d; m == "Qed" || m == "Qed.Client" || m == "Qed.Prelude"
                 go (i + 1) 0 true isMod (some i) qedHit (if isBare then rewritten.push i else rewritten)
             | none => (isMod, lastImp.elim 0 (· + 1), hasQed, rewritten)

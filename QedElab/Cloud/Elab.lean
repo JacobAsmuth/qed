@@ -1,5 +1,6 @@
 module
 public import Qed.Cloud.Gcp
+public import QedElab.Cloud.Registry
 public import QedElab.Server.Registry
 public import QedElab.Verify.Core
 
@@ -31,13 +32,6 @@ def deployCmd : Parser := topBlockCmd `Qed.Cloud.deployCmd (identEq `deploy >> i
 end DeployParsers
 
 open Lean Elab Command Qed.Lang Qed.Server
-
-structure DeployInfo where
-  (deployName specConst : Lean.Name) (spec : DeploySpec)
-deriving Inhabited
-
-initialize deployRegistry : Lean.SimplePersistentEnvExtension DeployInfo (Lean.NameMap DeployInfo) ←
-  Qed.Diag.mkNameMapExt (·.deployName)
 
 @[noinline] private def parseDurationUnit (label : String) (stx : Syntax) : CommandElabM Nat :=
   match parseDurationLitSec? stx label with

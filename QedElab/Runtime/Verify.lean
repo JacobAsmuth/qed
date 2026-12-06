@@ -540,7 +540,7 @@ mutual
           return some (mkAppNode `Qed.Resource.validIn_view_intro (#[a[0]!, msgTy, ctxE, r, a[3]!, a[4]!, a[5]!, a[6]!] ++ (← proveResBranches a[0]! a[3]! a[4]! a[5]! a[6]! recH)))
         else pure none
     | some fn, sz =>
-        if fn.toString.endsWith ".formView" && sz >= 4 && ctxV.mode == .normal && !ctxV.inP && !ctxV.interactive && !ctxV.inForm then
+        if Qed.Diag.nameHasDotLeaf fn "formView" && sz >= 4 && ctxV.mode == .normal && !ctxV.inP && !ctxV.interactive && !ctxV.inForm then
           let lem := fn.getPrefix ++ `formView_validIn
           if env.contains lem then
             let pf := mkAppNode lem a

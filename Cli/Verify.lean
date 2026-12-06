@@ -162,19 +162,21 @@ private def isLexerCustomToken (tok : String) : Bool :=
 
 private def prepareCustomTokens (toks : Array String) : CustomTokenMap :=
   (toks.qsort (·.length > ·.length)).foldl (init := { pairMask := Array.replicate 256 0 }) fun st s =>
+    let { byPair, pairMask, hasNonAscii, hasSingleCloseGuillemet, hasExactDocOpener, hasCloseBraceToken } := st
     let arr := strToChars s
-    if arr.size == 1 && arr[0]! == '»' then { st with hasSingleCloseGuillemet := true }
+    if arr.size == 1 && arr[0]! == '»' then
+      { byPair, pairMask, hasNonAscii, hasSingleCloseGuillemet := true, hasExactDocOpener, hasCloseBraceToken }
     else if arr.size >= 2 then
       let (c0, c1) := (arr[0]!, arr[1]!)
       let (pm, nonAsc) := if c0.toNat < 128 && c1.toNat < 128 then
-          let idx := (c0.toNat <<< 7) ||| c1.toNat
-          (st.pairMask.set! (idx >>> 6) (st.pairMask[idx >>> 6]! ||| (1 <<< (idx &&& 63).toUInt64)), st.hasNonAscii)
-        else (st.pairMask, true)
-      { byPair := st.byPair.insert (c0, c1) ((st.byPair.getD (c0, c1) #[]).push (arr, arr.all Lean.isIdRest)),
-        pairMask := pm, hasNonAscii := nonAsc, hasSingleCloseGuillemet := st.hasSingleCloseGuillemet,
-        hasExactDocOpener := st.hasExactDocOpener || (arr.size == 3 && c0 == '/' && c1 == '-' && (arr[2]! == '-' || arr[2]! == '!')),
-        hasCloseBraceToken := st.hasCloseBraceToken || c0 == '}' }
-    else st
+          let idx := (c0.toNat <<< 7) ||| c1.toNat; let word := idx >>> 6
+          (pairMask.set! word (pairMask[word]! ||| (1 <<< (idx &&& 63).toUInt64)), hasNonAscii)
+        else (pairMask, true)
+      let item := (arr, arr.all Lean.isIdRest)
+      { byPair := byPair.insert (c0, c1) ((byPair.getD (c0, c1) #[]).push item), pairMask := pm, hasNonAscii := nonAsc, hasSingleCloseGuillemet,
+        hasExactDocOpener := hasExactDocOpener || (arr.size == 3 && c0 == '/' && c1 == '-' && (arr[2]! == '-' || arr[2]! == '!')),
+        hasCloseBraceToken := hasCloseBraceToken || c0 == '}' }
+    else { byPair, pairMask, hasNonAscii, hasSingleCloseGuillemet, hasExactDocOpener, hasCloseBraceToken }
 
 private partial def matchTokTail (cs tok : Array Char) (pos m k : Nat) : Bool :=
   if k >= m then true else cs[pos + k]! == tok[k]! && matchTokTail cs tok pos m (k + 1)
@@ -478,7 +480,7 @@ private partial def scanForbiddenLoop (ctx : ScanCtx) (i line : Nat) (sfl ic : U
           else scanForbiddenLoop ctx (i + 1) line 0 0 gs ib hits
 
 private def mergeHits (a b : Array (Nat × String)) : Array (Nat × String) :=
-  b.foldl (init := a) fun acc h => if acc.contains h then acc else acc.push h
+  if b.isEmpty then a else if a.isEmpty then b else b.foldl (init := a) fun acc h => if acc.contains h then acc else acc.push h
 
 private def findForbiddenTokensWith (cs : Array Char) (toks : CustomTokenMap)
     (allStringsInterp : Bool) (unbalancedBrace : Bool := false) : Array (Nat × String) :=
@@ -497,40 +499,40 @@ private def isBuiltinQedFStrOnly (inRepo : Bool) (f : FilePath) (info : SyntaxSc
 private def addAllUnique (src arr : Array String) (seen : Std.HashSet String) : Array String × Std.HashSet String × Bool :=
   src.foldl (init := (arr, seen, false)) fun (a, s, ch) t => if s.contains t then (a, s, ch) else (a.push t, s.insert t, true)
 
-@[noinline] private def scanFixpoint (fileSrcs : Array (FilePath × String)) (inRepo : Bool) :
+@[noinline] private def scanFixpoint (fileData : Array (FilePath × String × Array Char)) (inRepo : Bool) :
     Nat → Array String → Std.HashSet String → CustomTokenMap → Bool → Bool → Bool → Bool →
-    Array (FilePath × String × SyntaxScanInfo) →
-    (Array (FilePath × String × SyntaxScanInfo) × CustomTokenMap × Bool × Bool)
+    Array (FilePath × String × Array Char × SyntaxScanInfo) →
+    (Array (FilePath × String × Array Char × SyntaxScanInfo) × CustomTokenMap × Bool × Bool)
   | 0, _, _, prepared, projInterp, _, projUB, _, loaded => (loaded, prepared, projInterp, projUB)
   | fuel + 1, known, knownSet, prepared, _, projSynGen, projUB, projUD, _ =>
       let (extracted, allHdr, _, allLex, _, hasInterp, hasSynGen, hasUB, hasUD) :=
-        fileSrcs.foldl
-          (init := (Array.mkEmpty fileSrcs.size, #[], ({} : Std.HashSet String), #[], ({} : Std.HashSet String), false, projSynGen, projUB, projUD))
-          fun (ex, ah, hs, al, ls, hi, hsg, hub, hud) (f, src) =>
-            let cs := strToChars src
+        fileData.foldl
+          (init := (Array.mkEmpty fileData.size, #[], ({} : Std.HashSet String), #[], ({} : Std.HashSet String), false, projSynGen, projUB, projUD))
+          fun (ex, ah, hs, al, ls, hi, hsg, hub, hud) (f, src, cs) =>
             let info := extractLoop { cs, n := cs.size, known := prepared, ignoreDelim := projUD } 0 0 0 0 0 0 0 24 #[] {}
             let (ah', hs', _) := addAllUnique info.headerTokens ah hs
             let (al', ls', _) := addAllUnique info.allLexerStrings al ls
-            (ex.push (f, src, info), ah', hs', al', ls', hi || (info.interpCount > 0 && !isBuiltinQedFStrOnly inRepo f info), hsg || info.hasSyntaxGen, hub || info.hasUnbalancedBrace, hud || info.hasUnbalancedDelim)
+            (ex.push (f, src, cs, info), ah', hs', al', ls', hi || (info.interpCount > 0 && !isBuiltinQedFStrOnly inRepo f info), hsg || info.hasSyntaxGen, hub || info.hasUnbalancedBrace, hud || info.hasUnbalancedDelim)
       let (k', ks', added) := addAllUnique (if hasSynGen then allLex else allHdr) known knownSet
       if !added && !(!projUD && hasUD) then (extracted, prepared, hasInterp, hasUB)
-      else scanFixpoint fileSrcs inRepo fuel k' ks' (if added then prepareCustomTokens k' else prepared) hasInterp hasSynGen hasUB hasUD extracted
+      else scanFixpoint fileData inRepo fuel k' ks' (if added then prepareCustomTokens k' else prepared) hasInterp hasSynGen hasUB hasUD extracted
 
 @[noinline] private def scanFilesForbidden (fileSrcs : Array (FilePath × String)) (inRepo : Bool) : Array (FilePath × Nat × String) :=
   if !fileSrcs.any (fun (_, s) => hasForbiddenSubstr s) then #[]
   else
     let maxIters := max 64 (max (fileSrcs.size * 8) ((fileSrcs.foldl (init := 0) fun a (_, s) => a + s.length) / 8))
-    let (loaded, prepared, projInterp, projUB) := scanFixpoint fileSrcs inRepo maxIters #[] {} {} false false false false #[]
-    loaded.foldl (init := #[]) fun acc (f, src, info) =>
+    let fileData := fileSrcs.map fun (f, src) => (f, src, strToChars src)
+    let (loaded, prepared, projInterp, projUB) := scanFixpoint fileData inRepo maxIters #[] {} {} false false false false #[]
+    loaded.foldl (init := #[]) fun acc (f, src, cs, info) =>
       if !hasForbiddenSubstr src then acc
       else
         let useAllInterp := projInterp || info.hasAtInterpMacro || (info.interpCount > 0 && !isBuiltinQedFStrOnly inRepo f info)
-        (findForbiddenTokensWith (strToChars src) prepared useAllInterp projUB).foldl (init := acc) fun a (ln, tok) => a.push (f, ln, tok)
+        (findForbiddenTokensWith cs prepared useAllInterp projUB).foldl (init := acc) fun a (ln, tok) => a.push (f, ln, tok)
 
 def findForbiddenTokens (src : String) : Array (Nat × String) :=
   (scanFilesForbidden #[(⟨""⟩, src)] false).map fun (_, ln, tok) => (ln, tok)
 
-@[noinline] def grepForbidden : IO Bool := do
+@[noinline] private def grepForbidden : IO Bool := do
   let inRepo ← isInRepo
   let skip := [".lake", ".qed", "dist", "scratch", "toolchains", "node_modules", ".git", "scripts", "Cli", "editors", "packages"]
   let leanFiles := (← collect "." "lean" skip).filter (·.fileName != some "Cli.lean")
@@ -542,7 +544,7 @@ def findForbiddenTokens (src : String) : Array (Nat × String) :=
 
 /-! ### Axiom, Effect, Build-Graph, Kernel-Env & Extern Gates -/
 
-def axiomClean (leanPath? : Option String := none) : IO Bool := do
+private def axiomClean (leanPath? : Option String := none) : IO Bool := do
   if !(← axiomsManifest.pathExists) then return true
   let (code, out) ← match leanPath? with
     | some lp => shOut "lean" #["--root=.", axiomsManifest.toString] #[("LEAN_PATH", some lp)]
@@ -557,11 +559,12 @@ def axiomClean (leanPath? : Option String := none) : IO Bool := do
   let after (marker close src : String) : List String :=
     match src.splitOn marker with | _ :: rest => rest.map fun c => (c.splitOn close).headD "" | [] => []
   let markers := [".fx \"", ".fxResult \"", "Dom.effect \"", "Dom.effectResult \""]
-  let emitted ← (← collect qedDir "lean").foldlM (init := ([] : List String)) fun acc f => do
+  let (emitted, _) ← (← collect qedDir "lean").foldlM (init := ((#[] : Array String), ({} : Std.HashSet String))) fun acc f => do
     let src ← IO.FS.readFile f
     return markers.foldl (init := acc) fun a m =>
-      (after m "\"" src).foldl (init := a) fun b k => if k != "" && !b.contains k then k :: b else b
-  let handled := after "case '" "'" (← IO.FS.readFile hostPath)
+      (after m "\"" src).foldl (init := a) fun (arr, seen) k =>
+        if k != "" && !seen.contains k then (arr.push k, seen.insert k) else (arr, seen)
+  let handled : Std.HashSet String := (after "case '" "'" (← IO.FS.readFile hostPath)).foldl (·.insert ·) {}
   let missing := emitted.filter (!handled.contains ·)
   missing.forM fun k => IO.eprintln (red s!"  effect kind \"{k}\" is emitted by a Cmd but no qed_host.mjs case handles it")
   return missing.isEmpty
@@ -576,17 +579,6 @@ private partial def reachesGraph (adj : Std.HashMap String (Array String)) (targ
         else
           let vis' := vis.insert cur
           reachesGraph adj target (deps.foldl (init := rest) fun s dep => if !vis'.contains dep && adj.contains dep then dep :: s else s) vis'
-
-private def importDeclOfTokens (toks : List String) : Option (Bool × Bool × List String) :=
-  let dropAll : List String → List String | "all" :: r => r | r => r
-  match toks with
-  | "import" :: ds => some (false, false, dropAll ds)
-  | "public" :: "import" :: ds => some (true, false, dropAll ds)
-  | "private" :: "import" :: ds => some (false, false, dropAll ds)
-  | "meta" :: "import" :: ds => some (false, true, dropAll ds)
-  | "public" :: "meta" :: "import" :: ds => some (true, true, dropAll ds)
-  | "private" :: "meta" :: "import" :: ds => some (false, true, dropAll ds)
-  | _ => none
 
 private def parseHeaderInfo (src : String) : Bool × Bool × Array (Bool × Bool × String) :=
   let rec go (depth : Nat) (hasMod hasPrel seenImp : Bool) (imps : Array (Bool × Bool × String)) :
@@ -604,8 +596,8 @@ private def parseHeaderInfo (src : String) : Bool × Bool × Array (Bool × Bool
             | [] => go 0 hasMod hasPrel seenImp imps rest
             | ["module"] => if !seenImp && !hasPrel then go 0 true hasPrel false imps rest else (hasMod, hasPrel, imps)
             | ["prelude"] => if !seenImp then go 0 hasMod true false imps rest else (hasMod, hasPrel, imps)
-            | toks => match importDeclOfTokens toks with
-                | some (isPub, isMeta, ds) =>
+            | toks => match parseImportSpec toks with
+                | some (_, isPub, isMeta, ds) =>
                     let imps' := (ds.takeWhile (!·.startsWith "/-")).foldl (init := imps) fun acc d =>
                       let m := takeIdentChars d; if m.isEmpty then acc else acc.push (isPub, isMeta, m)
                     go 0 hasMod hasPrel true imps' rest
@@ -746,7 +738,7 @@ private def isForbiddenProofConeDep (rootMod dep : String) (isDirect : Bool) : B
   else if rootMod == "Qed.Client" then isDirect || (dep != "Qed.Json.Proofs" && dep != "Qed.Proto.Proofs")
   else dep != "Qed.Json.Proofs" && dep != "Qed.Proto.Proofs" && dep != "Qed.Speculative.Proofs"
 
-@[noinline] def buildGraphClean : IO Bool := do
+@[noinline] private def buildGraphClean : IO Bool := do
   let qh ← frameworkHome
   unless ← (qh / "Qed").pathExists do return true
   let files ← collectRepoLeanFiles qh
@@ -763,7 +755,7 @@ private def isForbiddenProofConeDep (rootMod dep : String) (isDirect : Bool) : B
       if needsPrel && !hasPrel then
         IO.eprintln (red s!"  prelude ratchet: `{rel}` is missing a `prelude` header"); ok' := false
       for (isPub, _, dep) in rawImps do
-        if dep == "Lean" && mod != "Js.Backend" && mod != "Js.VerifyEnv" then
+        if dep == "Lean" then
           IO.eprintln (red s!"  import ratchet: `{mod}` imports umbrella `Lean` (use specific `Lean.*` modules)"); ok' := false
         if dep == "Std.Data.HashSet" || dep == "Std.Data.HashMap" then
           IO.eprintln (red s!"  import ratchet: `{mod}` imports umbrella `{dep}` (use `{dep}.Basic`)"); ok' := false
@@ -791,7 +783,8 @@ private def isForbiddenProofConeDep (rootMod dep : String) (isDirect : Bool) : B
       ("QedElab.Server.FnElab", "QedElab.Server.External"), ("QedElab.Invariant.State", "Qed.Runtime.App"),
       ("QedElab.Invariant.View", "Qed.Runtime.App"), ("QedElab.Invariant.ForEach", "Qed.Runtime.App"),
       ("QedElab.Invariant.View", "QedElab.Invariant.State"), ("QedElab.Schema", "QedElab.Runtime.Verify"),
-      ("QedElab.Component.Rewrite", "QedElab.Runtime.Verify")].foldlM (init := ok1) fun ok (src, dst) => do
+      ("QedElab.Component.Rewrite", "QedElab.Runtime.Verify"),
+      ("Js.Main", "QedElab.Cloud.Elab"), ("Js.Main", "QedElab.Verify.Core")].foldlM (init := ok1) fun ok (src, dst) => do
     if adj.contains src && reaches src dst then
       IO.eprintln (red s!"  build-graph regression: `{src}` reaches forbidden dependency `{dst}`"); return false
     else return ok
@@ -825,7 +818,7 @@ private def fmtMiB (bytes : Nat) : String :=
 private def fileBytes (p : FilePath) : IO Nat := do
   return ((← fileStamp p).map (·.2.toNat)).getD 0
 
-@[noinline] def artifactSizesClean : IO Bool := do
+@[noinline] private def artifactSizesClean : IO Bool := do
   let qh ← frameworkHome
   let oleanRoot := qh / ".lake" / "build" / "lib" / "lean"
   let irRoot := qh / ".lake" / "build" / "ir"
@@ -870,7 +863,7 @@ def kernelVerifyTarget (targetMod? : Option String := none) : IO (Array String �
     if ← (← resolveModLeanPath jsMod).pathExists then mods := addUniq mods jsMod
     return (mods, true)
 
-@[noinline] def kernelEnvClean (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (targetMod? : Option String := none)
+@[noinline] private def kernelEnvClean (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (targetMod? : Option String := none)
     (noVerifyCache : Bool := false) : IO Bool := do
   let (mods, skipFw) ← kernelVerifyTarget targetMod?
   let some q ← ensureQedjsEnv q? skipFw | return false
@@ -878,7 +871,7 @@ def kernelVerifyTarget (targetMod? : Option String := none) : IO (Array String �
   let cacheArgs := if noVerifyCache then #["--no-verify-cache"] else #[]
   q.run (cacheArgs ++ #["--verify-env"] ++ (if skipFw then #["--skip-qed"] else #[]) ++ mods) (quiet := true)
 
-@[noinline] def externsCovered (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (noVerifyCache : Bool := false)
+@[noinline] private def externsCovered (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (noVerifyCache : Bool := false)
     (targetMod? : Option String := none) : IO Bool := do
   let rtPath ← runtimeFile "qed_rt.mjs"
   unless ← rtPath.pathExists do return true

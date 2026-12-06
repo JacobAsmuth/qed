@@ -141,9 +141,7 @@ deriving Inhabited, DecidableEq
 def encNatAux : Nat → Nat → List Char → List Char
   | 0, _, acc => acc | k + 1, n, acc => let d := Char.ofNat (48 + n % 10); if n < 10 then d :: acc else encNatAux k (n / 10) (d :: acc)
 def encNat (n : Nat) : String := String.ofList (encNatAux 10 n [])
-def decDigitsAux (acc : Nat) : List Char → Option Nat
-  | [] => some acc | c :: cs => if '0' ≤ c && c ≤ '9' then decDigitsAux (acc * 10 + (c.toNat - 48)) cs else none
-def decNat (s : String) : Option Nat := match Qed.Str.toChars s with | [] => none | cs => decDigitsAux 0 cs
+abbrev decNat : String → Option Nat := Qed.Str.parseNat?
 
 private theorem encNatAux_bounds (d k n : Nat) (hn : n < 10 ^ (d + 1)) (hk : d + 1 ≤ k) (acc : List Char) :
     acc.length < (encNatAux k n acc).length ∧ (encNatAux k n acc).length ≤ d + 1 + acc.length := by
@@ -171,10 +169,10 @@ private theorem encNatAux_all_digits (k n : Nat) (acc : List Char) (hacc : ∀ c
       have hnext : ∀ c ∈ Char.ofNat (48 + n % 10) :: acc, '0' ≤ c ∧ c ≤ '9' := fun c hc => (List.mem_cons.mp hc).elim (fun h => h ▸ ⟨hd.1, hd.2.1⟩) (hacc c)
       simp only [encNatAux]; split; exact hnext; exact ih (n / 10) _ hnext
 
-private theorem decDigitsAux_encNatAux (k n : Nat) (hbound : n < 10 ^ k) (cs : List Char) :
-    decDigitsAux 0 (encNatAux k n cs) = decDigitsAux n cs := by
-  have step (acc d : Nat) (hd : d < 10) (xs : List Char) : decDigitsAux acc (Char.ofNat (48 + d) :: xs) = decDigitsAux (acc * 10 + d) xs := by
-    have h := char_ofNat_digit d hd; simp [decDigitsAux, h.1, h.2.1, h.2.2]
+private theorem parseNatAux_encNatAux (k n : Nat) (hbound : n < 10 ^ k) (cs : List Char) :
+    Qed.Str.parseNatAux 0 (encNatAux k n cs) = Qed.Str.parseNatAux n cs := by
+  have step (acc d : Nat) (hd : d < 10) (xs : List Char) : Qed.Str.parseNatAux acc (Char.ofNat (48 + d) :: xs) = Qed.Str.parseNatAux (acc * 10 + d) xs := by
+    have h := char_ofNat_digit d hd; simp [Qed.Str.parseNatAux, h.1, h.2.1, h.2.2]
   induction k generalizing n cs with
   | zero => simp at hbound; subst hbound; rfl
   | succ k ih =>
@@ -183,8 +181,8 @@ private theorem decDigitsAux_encNatAux (k n : Nat) (hbound : n < 10 ^ k) (cs : L
       · rw [ih (n / 10) (by rw [Nat.pow_succ] at hbound; omega) _, step (n / 10) (n % 10) (Nat.mod_lt _ (by decide)), show n / 10 * 10 + n % 10 = n by omega]
 
 theorem decNat_encNat (n : Nat) (hn : n < 10000000000) : decNat (encNat n) = some n := by
-  unfold decNat encNat; rw [Qed.Str.toChars_ofList]; have hpos := (encNatAux_bounds 9 10 n hn (by decide) []).1
-  cases h : encNatAux 10 n [] with | nil => simp [h] at hpos | cons _ _ => have hdec := decDigitsAux_encNatAux 10 n hn []; rwa [h] at hdec
+  unfold decNat Qed.Str.parseNat? encNat; rw [Qed.Str.toChars_ofList]; have hpos := (encNatAux_bounds 9 10 n hn (by decide) []).1
+  cases h : encNatAux 10 n [] with | nil => simp [h] at hpos | cons _ _ => have hdec := parseNatAux_encNatAux 10 n hn []; rwa [h] at hdec
 theorem encNat_injective {a b : Nat} (ha : a < 10000000000) (hb : b < 10000000000) (heq : encNat a = encNat b) : a = b :=
   Option.some.inj ((decNat_encNat a ha).symm.trans (heq ▸ decNat_encNat b hb))
 theorem encNat_no_hyphen (n : Nat) : '-' ∉ (encNat n).toList := fun hmem => by
@@ -196,27 +194,13 @@ def renderSaId (k : DeployKey) : String := "q-" ++ renderKeySlug k
 def renderSaEmail (k : DeployKey) : String := renderSaId k ++ "@" ++ k.shard.projectFor k.env ++ ".iam.gserviceaccount.com"
 def renderCloudRunName (k : DeployKey) : String := "cr-" ++ renderKeySlug k
 
-private theorem append_hyphen_inj {a₁ b₁ a₂ b₂ : List Char} (h1 : '-' ∉ a₁) (h2 : '-' ∉ a₂)
-    (heq : a₁ ++ '-' :: b₁ = a₂ ++ '-' :: b₂) : a₁ = a₂ ∧ b₁ = b₂ := by
-  match a₁, a₂ with
-  | [], [] => simp_all | [], _ :: _ => cases heq; exact absurd List.mem_cons_self h2 | _ :: _, [] => cases heq; exact absurd List.mem_cons_self h1
-  | c :: cs, d :: ds =>
-      injection heq with hcd htail; subst hcd
-      have ⟨hcs, hb⟩ := append_hyphen_inj (fun hm => h1 (List.mem_cons_of_mem _ hm)) (fun hm => h2 (List.mem_cons_of_mem _ hm)) htail
-      exact ⟨congrArg (c :: ·) hcs, hb⟩
-
-private theorem str_eq_of_toList {s₁ s₂ : String} (h : s₁.toList = s₂.toList) : s₁ = s₂ := by
-  rw [← String.ofList_toList (s := s₁), ← String.ofList_toList (s := s₂), h]
-private theorem str_append_left_inj {p a b : String} (h : p ++ a = p ++ b) : a = b :=
-  str_eq_of_toList (List.append_cancel_left (by simpa only [String.toList_append] using congrArg String.toList h))
-
 private theorem renderEnvTag_injective {e₁ e₂ : EnvInstance} (heq : renderEnvTag e₁ = renderEnvTag e₂) : e₁ = e₂ := by
   have hlist := congrArg String.toList heq
   cases e₁ <;> cases e₂ <;> simp [renderEnvTag, String.toList_append] at hlist
   · rfl
   · rfl
   case preview.preview pr₁ pr₂ =>
-    have hn := encNat_injective (by have := pr₁.valid; omega) (by have := pr₂.valid; omega) (str_eq_of_toList hlist)
+    have hn := encNat_injective (by have := pr₁.valid; omega) (by have := pr₂.valid; omega) (String.toList_injective hlist)
     cases pr₁; cases pr₂; simp_all
 
 theorem renderKeySlug_injective {k₁ k₂ : DeployKey} (hshard : k₁.shard = k₂.shard) (heq : renderKeySlug k₁ = renderKeySlug k₂) : k₁ = k₂ := by
@@ -225,17 +209,17 @@ theorem renderKeySlug_injective {k₁ k₂ : DeployKey} (hshard : k₁.shard = k
   have hlist : (encNat t₁).toList ++ '-' :: ((encNat a₁).toList ++ '-' :: (renderEnvTag e₁).toList) =
       (encNat t₂).toList ++ '-' :: ((encNat a₂).toList ++ '-' :: (renderEnvTag e₂).toList) := by
     simpa [renderKeySlug, String.toList_append, List.append_assoc] using congrArg String.toList heq
-  rcases append_hyphen_inj (encNat_no_hyphen t₁) (encNat_no_hyphen t₂) hlist with ⟨htL, hrest⟩
-  rcases append_hyphen_inj (encNat_no_hyphen a₁) (encNat_no_hyphen a₂) hrest with ⟨haL, heL⟩
-  have htEq := encNat_injective (by omega) (by omega) (str_eq_of_toList htL)
-  have haEq := encNat_injective (by omega) (by omega) (str_eq_of_toList haL)
-  have heEq := renderEnvTag_injective (str_eq_of_toList heL)
+  rcases Qed.Str.list_append_sep_inj (encNat_no_hyphen t₁) (encNat_no_hyphen t₂) hlist with ⟨htL, hrest⟩
+  rcases Qed.Str.list_append_sep_inj (encNat_no_hyphen a₁) (encNat_no_hyphen a₂) hrest with ⟨haL, heL⟩
+  have htEq := encNat_injective (by omega) (by omega) (String.toList_injective htL)
+  have haEq := encNat_injective (by omega) (by omega) (String.toList_injective haL)
+  have heEq := renderEnvTag_injective (String.toList_injective heL)
   subst htEq haEq heEq; rfl
 
 theorem renderSaId_injective {k₁ k₂ : DeployKey} (hshard : k₁.shard = k₂.shard) (heq : renderSaId k₁ = renderSaId k₂) : k₁ = k₂ :=
-  renderKeySlug_injective hshard (str_append_left_inj heq)
+  renderKeySlug_injective hshard (Qed.Str.str_append_left_cancel heq)
 theorem renderCloudRunName_injective {k₁ k₂ : DeployKey} (hshard : k₁.shard = k₂.shard) (heq : renderCloudRunName k₁ = renderCloudRunName k₂) : k₁ = k₂ :=
-  renderKeySlug_injective hshard (str_append_left_inj heq)
+  renderKeySlug_injective hshard (Qed.Str.str_append_left_cancel heq)
 
 private theorem renderKeySlug_length_bounds (k : DeployKey) : 5 ≤ (renderKeySlug k).toList.length ∧ (renderKeySlug k).toList.length ≤ 19 := by
   have ht := encNat_len_bounds (d := 5) k.tenant.valid (by decide); have ha := encNat_len_bounds (d := 4) k.app.valid (by decide)

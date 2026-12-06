@@ -2,7 +2,7 @@ use std::{cell::RefCell, collections::HashMap, io::{self, Read, Write}, net::{Ip
 use rustls::{client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier}, crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms}, pki_types::{CertificateDer, ServerName, UnixTime}, server::ParsedCertificate, ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme};
 
 use crate::lean_ffi::*;
-use crate::{HandleTable, bind_loopback_nonblock, is_wouldblock, last_errno, lock_unpoison, poll_in, rem_timeout_ms};
+use crate::{HandleTable, bind_loopback_nonblock, is_wouldblock, last_errno, lock_unpoison, poll_in, rem_duration, rem_timeout_ms};
 
 const POOL_TTL: Duration = Duration::from_secs(30);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -92,21 +92,31 @@ fn tls_config(mode: u8) -> Result<Arc<ClientConfig>, String> {
     })[m].clone())
 }
 
-fn deadline_io<T>(deadline: Instant, msg: &str, mut op: impl FnMut(Duration) -> io::Result<T>) -> io::Result<T> {
+#[cold] #[inline(never)] fn timeout_err(msg: &str) -> io::Error { io::Error::new(io::ErrorKind::TimedOut, msg) }
+fn deadline_io<T>(deadline: Instant, mut initial: Option<Duration>, msg: &str, mut op: impl FnMut(Duration) -> io::Result<T>) -> io::Result<T> {
     loop {
-        let rem = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, msg))?;
+        let rem = match initial.take() { Some(d) if !d.is_zero() => d, _ => rem_duration(deadline).ok_or_else(|| timeout_err(msg))? };
         match op(rem) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Err(io::Error::new(io::ErrorKind::TimedOut, msg)),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Err(timeout_err(msg)),
             r => return r,
         }
     }
 }
 
-fn flush_tls_writes(conn: &mut ClientConnection, sock: &mut TcpStream, deadline: Instant, msg: &str) -> io::Result<()> {
+struct SockIo { sock: TcpStream, cur_rto: Option<Duration>, cur_wto: Option<Duration> }
+impl SockIo {
+    fn new(sock: TcpStream) -> Self { let _ = sock.set_nodelay(true); Self { sock, cur_rto: None, cur_wto: None } }
+    #[inline] fn set_rto(&mut self, d: Duration) { if self.cur_rto != Some(d) { let _ = self.sock.set_read_timeout(Some(d)); self.cur_rto = Some(d); } }
+    #[inline] fn set_wto(&mut self, d: Duration) { if self.cur_wto != Some(d) { let _ = self.sock.set_write_timeout(Some(d)); self.cur_wto = Some(d); } }
+}
+
+#[inline(never)]
+fn flush_tls_writes(conn: &mut ClientConnection, sock: &mut SockIo, deadline: Instant, mut initial: Option<Duration>, msg: &str) -> io::Result<()> {
     while conn.wants_write() {
-        let n = deadline_io(deadline, msg, |rem| { let _ = sock.set_write_timeout(Some(rem)); conn.write_tls(sock) })?;
-        if n == 0 { return Err(io::Error::new(io::ErrorKind::WriteZero, "TLS socket closed during write")); }
+        if deadline_io(deadline, initial.take(), msg, |rem| { sock.set_wto(rem); conn.write_tls(&mut sock.sock) })? == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "TLS socket closed during write"));
+        }
     }
     Ok(())
 }
@@ -120,46 +130,38 @@ fn try_read_tls_plaintext(conn: &mut ClientConnection, buf: &mut [u8]) -> io::Re
     }
 }
 
-enum OutStream { Plain(TcpStream), Tls { conn: Box<ClientConnection>, sock: TcpStream } }
+struct OutStream { sock: SockIo, tls: Option<Box<ClientConnection>> }
 impl OutStream {
-    fn raw_fd(&self) -> libc::c_int { match self { Self::Plain(s) => s.as_raw_fd(), Self::Tls { sock, .. } => sock.as_raw_fd() } }
-    fn apply_timeouts(&self, read_t: Duration, write_t: Duration) {
-        let s = match self { Self::Plain(s) | Self::Tls { sock: s, .. } => s };
-        let _ = (s.set_read_timeout(Some(read_t)), s.set_write_timeout(Some(write_t)));
-    }
+    fn plain(sock: TcpStream) -> Self { Self { sock: SockIo::new(sock), tls: None } }
+    fn raw_fd(&self) -> libc::c_int { self.sock.sock.as_raw_fd() }
     fn write_all(&mut self, mut buf: &[u8], timeout: Duration) -> io::Result<()> {
-        let deadline = Instant::now() + timeout;
-        match self {
-            Self::Plain(sock) => {
-                while !buf.is_empty() {
-                    let n = deadline_io(deadline, "TCP write timed out", |rem| { let _ = sock.set_write_timeout(Some(rem)); sock.write(buf) })?;
-                    if n == 0 { return Err(io::Error::new(io::ErrorKind::WriteZero, "TCP socket closed during write")); }
+        let (deadline, mut init_w) = (Instant::now() + timeout, Some(timeout));
+        match &mut self.tls {
+            None => while !buf.is_empty() {
+                let n = deadline_io(deadline, init_w.take(), "TCP write timed out", |rem| { self.sock.set_wto(rem); self.sock.sock.write(buf) })?;
+                if n == 0 { return Err(io::Error::new(io::ErrorKind::WriteZero, "TCP socket closed during write")); }
+                buf = &buf[n..];
+            },
+            Some(conn) => while !buf.is_empty() || conn.wants_write() {
+                if !buf.is_empty() && !conn.wants_write() {
+                    let n = conn.writer().write(&buf[..buf.len().min(TLS_WRITE_CHUNK)])?;
+                    if n == 0 { return Err(io::Error::new(io::ErrorKind::WriteZero, "TLS writer returned zero")); }
                     buf = &buf[n..];
                 }
-                Ok(())
-            }
-            Self::Tls { conn, sock } => {
-                while !buf.is_empty() || conn.wants_write() {
-                    if !buf.is_empty() && !conn.wants_write() {
-                        let n = conn.writer().write(&buf[..buf.len().min(TLS_WRITE_CHUNK)])?;
-                        if n == 0 { return Err(io::Error::new(io::ErrorKind::WriteZero, "TLS writer returned zero")); }
-                        buf = &buf[n..];
-                    }
-                    flush_tls_writes(conn, sock, deadline, "TLS write timed out")?;
-                }
-                Ok(())
-            }
+                flush_tls_writes(conn, &mut self.sock, deadline, init_w.take(), "TLS write timed out")?;
+            },
         }
+        Ok(())
     }
     fn read_some(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        let deadline = Instant::now() + timeout;
-        match self {
-            Self::Plain(sock) => deadline_io(deadline, "TCP read timed out", |rem| { let _ = sock.set_read_timeout(Some(rem)); sock.read(buf) }),
-            Self::Tls { conn, sock } => {
+        match &mut self.tls {
+            None => deadline_io(Instant::now() + timeout, Some(timeout), "TCP read timed out", |rem| { self.sock.set_rto(rem); self.sock.sock.read(buf) }),
+            Some(conn) => {
                 if let Some(n) = try_read_tls_plaintext(conn, buf)? { return Ok(n); }
+                let (deadline, mut init_r) = (Instant::now() + timeout, Some(timeout));
                 loop {
-                    if conn.wants_write() { flush_tls_writes(conn, sock, deadline, "TLS read timed out")?; }
-                    if deadline_io(deadline, "TLS read timed out", |rem| { let _ = sock.set_read_timeout(Some(rem)); conn.read_tls(sock) })? == 0 { return Ok(0); }
+                    if conn.wants_write() { flush_tls_writes(conn, &mut self.sock, deadline, None, "TLS read timed out")?; init_r = None; }
+                    if deadline_io(deadline, init_r.take(), "TLS read timed out", |rem| { self.sock.set_rto(rem); conn.read_tls(&mut self.sock.sock) })? == 0 { return Ok(0); }
                     conn.process_new_packets().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     if let Some(n) = try_read_tls_plaintext(conn, buf)? { return Ok(n); }
                 }
@@ -169,25 +171,43 @@ impl OutStream {
 }
 
 type PoolKey = (u8, String, u16, bool);
-#[derive(Copy, Clone)]
-struct OutTimeouts { connect: Duration, read: Duration, write: Duration }
+#[derive(Copy, Clone)] struct OutTimeouts { connect: Duration, read: Duration, write: Duration }
 impl Default for OutTimeouts { fn default() -> Self { Self { connect: DEFAULT_CONNECT_TIMEOUT, read: DEFAULT_IO_TIMEOUT, write: DEFAULT_IO_TIMEOUT } } }
 struct OutConn { key: PoolKey, peer_addr: SocketAddr, timeouts: OutTimeouts, stream: OutStream }
 struct PoolEntry { conn: OutConn, last_used: Instant }
-struct OutboundPool { buckets: HashMap<PoolKey, Vec<PoolEntry>>, total: usize, max_per_host: usize, max_total: usize }
+struct OutboundPool { buckets: HashMap<String, Vec<PoolEntry>>, total: usize, max_per_host: usize, max_total: usize }
 impl OutboundPool {
     fn new(max_per_host: usize, max_total: usize) -> Self { Self { buckets: HashMap::new(), total: 0, max_per_host, max_total } }
+    fn same_slot(k: &PoolKey, mode: u8, port: u16, ssrf: bool) -> bool { k.0 == mode && k.2 == port && k.3 == ssrf }
     fn prune_bucket(v: &mut Vec<PoolEntry>, now: Instant, total: &mut usize) -> bool {
         let before = v.len(); v.retain(|e| now.duration_since(e.last_used) <= POOL_TTL); *total -= before - v.len(); !v.is_empty()
     }
-    fn pop_entry(&mut self, key: &PoolKey, now: Instant) -> Option<OutConn> {
-        let v = self.buckets.get_mut(key)?;
-        while let Some(e) = v.pop() { self.total -= 1; if now.duration_since(e.last_used) <= POOL_TTL { if v.is_empty() { self.buckets.remove(key); } return Some(e.conn); } }
-        self.buckets.remove(key); None
+    fn pop_entry(&mut self, mode: u8, host: &str, port: u16, ssrf: bool, now: Instant) -> Option<OutConn> {
+        let v = self.buckets.get_mut(host)?;
+        let mut i = v.len();
+        while i > 0 {
+            i -= 1;
+            if now.duration_since(v[i].last_used) > POOL_TTL { v.remove(i); self.total -= 1; }
+            else if Self::same_slot(&v[i].conn.key, mode, port, ssrf) {
+                let conn = v.remove(i).conn; self.total -= 1;
+                if v.is_empty() { self.buckets.remove(host); }
+                return Some(conn);
+            }
+        }
+        if v.is_empty() { self.buckets.remove(host); }
+        None
     }
     fn push(&mut self, conn: OutConn, now: Instant) {
-        let key = conn.key.clone();
-        if let Some(v) = self.buckets.get_mut(&key) { Self::prune_bucket(v, now, &mut self.total); while v.len() >= self.max_per_host { v.remove(0); self.total -= 1; } }
+        let (mode, port, ssrf) = (conn.key.0, conn.key.2, conn.key.3);
+        if let Some(v) = self.buckets.get_mut(conn.key.1.as_str()) {
+            Self::prune_bucket(v, now, &mut self.total);
+            let mut same = v.iter().filter(|e| Self::same_slot(&e.conn.key, mode, port, ssrf)).count();
+            while same >= self.max_per_host {
+                let idx = v.iter().position(|e| Self::same_slot(&e.conn.key, mode, port, ssrf)).unwrap();
+                v.remove(idx); self.total -= 1; same -= 1;
+            }
+            if self.total < self.max_total { v.push(PoolEntry { conn, last_used: now }); self.total += 1; return; }
+        }
         if self.total >= self.max_total {
             self.buckets.retain(|_, v| Self::prune_bucket(v, now, &mut self.total));
             if self.total >= self.max_total {
@@ -196,7 +216,9 @@ impl OutboundPool {
                 }
             }
         }
-        self.buckets.entry(key).or_default().push(PoolEntry { conn, last_used: now }); self.total += 1;
+        if let Some(v) = self.buckets.get_mut(conn.key.1.as_str()) { v.push(PoolEntry { conn, last_used: now }); }
+        else { let host = conn.key.1.clone(); self.buckets.insert(host, vec![PoolEntry { conn, last_used: now }]); }
+        self.total += 1;
     }
 }
 
@@ -215,9 +237,8 @@ fn socket_is_alive(fd: libc::c_int) -> bool {
 }
 fn insert_active(conn: OutConn) -> u64 { ACTIVE_CONNS.insert(Arc::new(Mutex::new(conn))) }
 fn remove_active(handle: u64) -> Option<OutConn> { Arc::try_unwrap(ACTIVE_CONNS.remove(handle)?).ok().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())) }
-fn configure_sock(s: &TcpStream, t: OutTimeouts) { let _ = (s.set_nodelay(true), s.set_read_timeout(Some(t.read)), s.set_write_timeout(Some(t.write))); }
 
-fn wrap_tls_with_config(mut sock: TcpStream, host: &str, mode: u8, cfg: Arc<ClientConfig>, t: OutTimeouts, label: &str) -> Result<OutStream, String> {
+fn wrap_tls_with_config(mut sock: SockIo, host: &str, mode: u8, cfg: Arc<ClientConfig>, t: OutTimeouts, label: &str) -> Result<OutStream, String> {
     let sni = match ServerName::try_from(host.to_owned()) {
         Ok(s) => s,
         Err(_) if mode != TLS_VERIFY_FULL => ServerName::try_from("localhost").expect("static server name"),
@@ -228,19 +249,18 @@ fn wrap_tls_with_config(mut sock: TcpStream, host: &str, mode: u8, cfg: Arc<Clie
     let map_hs_err = |e: io::Error| if e.kind() == io::ErrorKind::TimedOut { tmsg.clone() } else { format!("{label} handshake failed for {host}: {e}") };
     while conn.is_handshaking() {
         if conn.wants_write() {
-            flush_tls_writes(&mut conn, &mut sock, deadline, &tmsg).map_err(&map_hs_err)?;
+            flush_tls_writes(&mut conn, &mut sock, deadline, None, &tmsg).map_err(&map_hs_err)?;
         } else if conn.wants_read() {
-            let n = deadline_io(deadline, &tmsg, |rem| { let _ = sock.set_read_timeout(Some(rem)); conn.read_tls(&mut sock) }).map_err(&map_hs_err)?;
+            let n = deadline_io(deadline, None, &tmsg, |rem| { sock.set_rto(rem); conn.read_tls(&mut sock.sock) }).map_err(&map_hs_err)?;
             if n == 0 { return Err(format!("{label} handshake failed for {host}: unexpected EOF")); }
             conn.process_new_packets().map_err(|e| format!("{label} handshake failed for {host}: {e}"))?;
         } else { break; }
     }
-    flush_tls_writes(&mut conn, &mut sock, deadline, &tmsg).map_err(&map_hs_err)?;
-    configure_sock(&sock, t);
-    Ok(OutStream::Tls { conn: Box::new(conn), sock })
+    flush_tls_writes(&mut conn, &mut sock, deadline, None, &tmsg).map_err(&map_hs_err)?;
+    Ok(OutStream { sock, tls: Some(Box::new(conn)) })
 }
 
-fn wrap_tls(sock: TcpStream, host: &str, mode: u8, t: OutTimeouts, label: &str) -> Result<OutStream, String> {
+fn wrap_tls(sock: SockIo, host: &str, mode: u8, t: OutTimeouts, label: &str) -> Result<OutStream, String> {
     wrap_tls_with_config(sock, host, mode, tls_config(mode)?, t, label)
 }
 
@@ -263,12 +283,12 @@ fn acquire_outbound(is_tls: u8, host_obj: *mut LeanObj, port: u16, ssrf_guard: u
     let timeouts = OutTimeouts { connect: clamp_timeout(connect_ms, DEFAULT_CONNECT_TIMEOUT), read: io_t, write: io_t };
     let res: Result<(u64, usize), String> = (|| {
         if port == 0 { return Err("invalid outbound port 0".to_owned()); }
-        let key: PoolKey = (if want_tls { 1 + TLS_VERIFY_FULL } else { 0 }, host.to_owned(), port, want_ssrf);
-        while let Some(mut conn) = lock_unpoison(global_pool()).pop_entry(&key, Instant::now()) {
+        let mode = if want_tls { 1 + TLS_VERIFY_FULL } else { 0 };
+        loop {
+            let Some(mut conn) = lock_unpoison(global_pool()).pop_entry(mode, host, port, want_ssrf, Instant::now()) else { break };
             if socket_is_alive(conn.stream.raw_fd()) {
                 if want_ssrf { check_ssrf_lean(&[conn.peer_addr], is_blocked_fn)?; }
                 conn.timeouts = timeouts;
-                conn.stream.apply_timeouts(timeouts.read, timeouts.write);
                 return Ok((insert_active(conn), 1));
             }
         }
@@ -277,12 +297,12 @@ fn acquire_outbound(is_tls: u8, host_obj: *mut LeanObj, port: u16, ssrf_guard: u
         let (deadline, multi, mut last_err) = (Instant::now() + timeouts.connect, addrs.len() > 1, None);
         let per_addr_cap = (timeouts.connect / 3).max(Duration::from_millis(250)).min(Duration::from_secs(3));
         let (sock, peer_addr) = addrs.iter().find_map(|&addr| {
-            let rem = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+            let rem = rem_duration(deadline)?;
             match TcpStream::connect_timeout(&addr, if multi { rem.min(per_addr_cap) } else { rem }) { Ok(s) => Some((s, addr)), Err(e) => { last_err = Some(e); None } }
         }).ok_or_else(|| last_err.map_or_else(|| format!("TCP connect failed for {host}:{port}"), |e| format!("TCP connect failed for {host}:{port}: {e}")))?;
-        configure_sock(&sock, timeouts);
-        let stream = if want_tls { wrap_tls(sock, host, TLS_VERIFY_FULL, timeouts, "TLS")? } else { OutStream::Plain(sock) };
-        Ok((insert_active(OutConn { key, peer_addr, timeouts, stream }), 0))
+        let sock = SockIo::new(sock);
+        let stream = if want_tls { wrap_tls(sock, host, TLS_VERIFY_FULL, timeouts, "TLS")? } else { OutStream { sock, tls: None } };
+        Ok((insert_active(OutConn { key: (mode, host.to_owned(), port, want_ssrf), peer_addr, timeouts, stream }), 0))
     })();
     mk_io_except(res, |(id, reused)| mk_prod(usize_to_nat(id as usize), usize_to_nat(reused)))
 }
@@ -307,9 +327,9 @@ ffi_export! {
     qed_server_outbound_upgrade_tls(handle: u64, host_obj: *mut LeanObj, verify_mode: u8) => mk_io_except_unit((|| -> Result<(), String> {
         let mode = parse_tls_verify_mode(verify_mode)?;
         let OutConn { mut key, peer_addr, timeouts, stream } = remove_active(handle).ok_or_else(|| BAD_HANDLE.to_owned())?;
-        let OutStream::Plain(sock) = stream else { return Err("connection is already TLS".to_owned()); };
+        if stream.tls.is_some() { return Err("connection is already TLS".to_owned()); }
         key.0 = 4 + mode;
-        let stream = wrap_tls(sock, val(host_obj).as_str(), mode, timeouts, "STARTTLS")?;
+        let stream = wrap_tls(stream.sock, val(host_obj).as_str(), mode, timeouts, "STARTTLS")?;
         ACTIVE_CONNS.insert_at(handle, Arc::new(Mutex::new(OutConn { key, peer_addr, timeouts, stream }))); Ok(())
     })());
     qed_server_outbound_is_alive(handle: u64) => mk_io_bool(ACTIVE_CONNS.get(handle).is_some_and(|arc| socket_is_alive(lock_unpoison(&arc).stream.raw_fd())));
@@ -322,8 +342,8 @@ ffi_export! {
             match l.accept() {
                 Ok((sock, peer)) => {
                     let timeouts = OutTimeouts::default();
-                    let _ = sock.set_nonblocking(false); configure_sock(&sock, timeouts);
-                    break Ok(insert_active(OutConn { key: (0, peer.ip().to_string(), peer.port(), false), peer_addr: peer, timeouts, stream: OutStream::Plain(sock) }));
+                    let _ = sock.set_nonblocking(false);
+                    break Ok(insert_active(OutConn { key: (0, peer.ip().to_string(), peer.port(), false), peer_addr: peer, timeouts, stream: OutStream::plain(sock) }));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let Some(rem) = rem_timeout_ms(deadline, 1) else { break Err("timeout".to_owned()) };
@@ -404,9 +424,9 @@ mod tests {
         let (addr, mut accepted, t0, mut pool) = (listener.local_addr().unwrap(), Vec::new(), Instant::now(), OutboundPool::new(2, 3));
         let mut mk = |k: &PoolKey| {
             let cli = TcpStream::connect(addr).unwrap(); accepted.push(listener.accept().unwrap().0); let lp = cli.local_addr().unwrap().port();
-            (OutConn { key: k.clone(), peer_addr: addr, timeouts: OutTimeouts::default(), stream: OutStream::Plain(cli) }, lp)
+            (OutConn { key: k.clone(), peer_addr: addr, timeouts: OutTimeouts::default(), stream: OutStream::plain(cli) }, lp)
         };
-        let (at, pop) = (|s| t0 + Duration::from_secs(s), |p: &mut OutboundPool, k: &PoolKey, t| p.pop_entry(k, t).map(|c| match &c.stream { OutStream::Plain(s) | OutStream::Tls { sock: s, .. } => s.local_addr().unwrap().port() }));
+        let (at, pop) = (|s| t0 + Duration::from_secs(s), |p: &mut OutboundPool, k: &PoolKey, t| p.pop_entry(k.0, &k.1, k.2, k.3, t).map(|c| c.stream.sock.sock.local_addr().unwrap().port()));
         let (k_u, k_g, k_b, k_tls, k_starttls) = ((0, "a.test".into(), 80, false), (0, "a.test".into(), 80, true), (0, "b.test".into(), 80, false), (1, "a.test".into(), 80, false), (4, "a.test".into(), 80, false));
         let ((c1, _), (c2, p2), (c3, p3)) = (mk(&k_u), mk(&k_u), mk(&k_u));
         for (c, s) in [(c1, 0), (c2, 1), (c3, 2)] { pool.push(c, at(s)); }
@@ -432,9 +452,11 @@ mod tests {
         let try_mode = |chain: Vec<CertificateDer<'static>>, key: Vec<u8>, host: &str, mode: u8| -> Result<Vec<u8>, String> {
             let (addr, h) = spawn_tls_echo(chain, key);
             let t = OutTimeouts { connect: Duration::from_secs(2), read: Duration::from_secs(2), write: Duration::from_secs(2) };
-            let res = wrap_tls_with_config(TcpStream::connect(addr).unwrap(), host, mode, build_tls_config(mode, roots.clone()), t, "TLS").and_then(|mut s| {
+            let res = wrap_tls_with_config(SockIo::new(TcpStream::connect(addr).unwrap()), host, mode, build_tls_config(mode, roots.clone()), t, "TLS").and_then(|mut s| {
                 s.write_all(b"ping", t.write).map_err(|e| e.to_string())?;
-                let mut out = [0u8; 16]; let n = s.read_some(&mut out, t.read).map_err(|e| e.to_string())?; Ok(out[..n].to_vec())
+                let mut out = [0u8; 16]; let n = s.read_some(&mut out, t.read).map_err(|e| e.to_string())?;
+                assert!(s.sock.cur_wto == Some(t.write) && s.sock.cur_rto.is_some_and(|d| d <= t.read));
+                Ok(out[..n].to_vec())
             });
             let _ = h.join(); res
         };
@@ -451,7 +473,7 @@ mod tests {
         // Global tls_config() always rejects untrusted certs (no QED_INSECURE_SKIP_TLS_VERIFY bypass)
         let (addr_g, hg) = spawn_tls_echo(vec![leaf_untrusted], bad_p8);
         let tg = OutTimeouts { connect: Duration::from_secs(2), read: Duration::from_secs(2), write: Duration::from_secs(2) };
-        assert!(wrap_tls(TcpStream::connect(addr_g).unwrap(), "db.good.test", TLS_VERIFY_FULL, tg, "TLS").is_err());
+        assert!(wrap_tls(SockIo::new(TcpStream::connect(addr_g).unwrap()), "db.good.test", TLS_VERIFY_FULL, tg, "TLS").is_err());
         let _ = hg.join();
         // Expired cert: verify-full and verify-ca both reject
         assert!(try_mode(vec![leaf_expired.clone()], exp_p8.clone(), "db.good.test", TLS_VERIFY_FULL).is_err());
@@ -470,14 +492,14 @@ mod tests {
         });
         let start = Instant::now();
         let ths = OutTimeouts { connect: Duration::from_millis(120), read: Duration::from_secs(2), write: Duration::from_secs(2) };
-        let err = wrap_tls_with_config(TcpStream::connect(a1).unwrap(), "db.test", TLS_REQUIRE, build_tls_config(TLS_REQUIRE, Arc::new(RootCertStore::empty())), ths, "STARTTLS").err().unwrap();
+        let err = wrap_tls_with_config(SockIo::new(TcpStream::connect(a1).unwrap()), "db.test", TLS_REQUIRE, build_tls_config(TLS_REQUIRE, Arc::new(RootCertStore::empty())), ths, "STARTTLS").err().unwrap();
         let elapsed = start.elapsed(); let _ = t1.join();
         assert!(err.contains("timed out") && elapsed < Duration::from_millis(600), "err={err}, elapsed={elapsed:?}");
 
         // 2. Plain TCP read timeout
         let l2 = TcpListener::bind(("127.0.0.1", 0)).unwrap(); let a2 = l2.local_addr().unwrap();
         let t2 = std::thread::spawn(move || { let _srv = l2.accept().unwrap().0; std::thread::sleep(Duration::from_millis(300)); });
-        let mut plain = OutStream::Plain(TcpStream::connect(a2).unwrap());
+        let mut plain = OutStream::plain(TcpStream::connect(a2).unwrap());
         let mut buf = [0u8; 32]; let s2 = Instant::now();
         let r2 = plain.read_some(&mut buf, Duration::from_millis(90));
         let e2 = s2.elapsed(); let _ = t2.join();
@@ -499,7 +521,7 @@ mod tests {
             }
         });
         let t3cfg = OutTimeouts { connect: Duration::from_secs(2), read: Duration::from_secs(2), write: Duration::from_secs(2) };
-        let mut tls = wrap_tls_with_config(TcpStream::connect(a3).unwrap(), "db.trickle.test", TLS_VERIFY_FULL, build_tls_config(TLS_VERIFY_FULL, Arc::new(roots)), t3cfg, "TLS").unwrap();
+        let mut tls = wrap_tls_with_config(SockIo::new(TcpStream::connect(a3).unwrap()), "db.trickle.test", TLS_VERIFY_FULL, build_tls_config(TLS_VERIFY_FULL, Arc::new(roots)), t3cfg, "TLS").unwrap();
         let s3 = Instant::now(); let r3 = tls.read_some(&mut buf, Duration::from_millis(120));
         let e3 = s3.elapsed(); drop(tls); let _ = t3.join();
         assert!(r3.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::TimedOut) && e3 < Duration::from_millis(600), "r3={r3:?}, elapsed={e3:?}");

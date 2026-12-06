@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ffi::CStr, mem::MaybeUninit, net::TcpListener, sync::{atomic::{AtomicU64, Ordering}, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard}, time::Instant};
+use std::{collections::HashMap, ffi::CStr, mem::MaybeUninit, net::TcpListener, sync::{atomic::{AtomicU64, Ordering}, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard}, time::{Duration, Instant}};
 
 mod crypto; mod gzip; mod lean_ffi; mod outbound; mod server; mod watch;
 
@@ -21,7 +21,8 @@ pub(crate) fn set_nonblocking(fd: libc::c_int) { unsafe { let f = libc::fcntl(fd
 #[cfg(target_os = "macos")] pub(crate) fn kevent_call(kq: libc::c_int, ch: &[libc::kevent], ev: &mut [libc::kevent], ts: Option<&libc::timespec>) -> libc::c_int { unsafe { libc::kevent(kq, ch.as_ptr(), ch.len() as _, ev.as_mut_ptr(), ev.len() as _, ts.map_or(std::ptr::null(), |t| t as *const _)) } }
 pub(crate) fn poll_fds(pfds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> libc::c_int { unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) } }
 pub(crate) fn poll_in(fd: libc::c_int, timeout_ms: libc::c_int) -> libc::c_int { poll_fds(&mut [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }], timeout_ms) }
-pub(crate) fn rem_timeout_ms(deadline: Instant, min_ms: u128) -> Option<i32> { deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(|d| d.as_millis().clamp(min_ms, i32::MAX as u128) as i32) }
+#[inline] pub(crate) fn rem_duration(deadline: Instant) -> Option<Duration> { deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) }
+pub(crate) fn rem_timeout_ms(deadline: Instant, min_ms: u128) -> Option<i32> { rem_duration(deadline).map(|d| d.as_millis().clamp(min_ms, i32::MAX as u128) as i32) }
 pub(crate) fn bind_loopback_nonblock(port: u16) -> Result<(TcpListener, u16), String> {
     let l = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("failed to bind 127.0.0.1:{port}: {e}"))?;
     let p = l.local_addr().map_err(|e| format!("failed to query local TCP address: {e}"))?.port();

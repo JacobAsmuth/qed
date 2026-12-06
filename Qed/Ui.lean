@@ -1105,7 +1105,7 @@ structure CalendarCell where
 deriving Repr, BEq, DecidableEq
 
 def Toast.scheduleDismiss {msg : Type} (id : Nat) (onDismiss : Nat → msg) (ms : Nat := 4500) : Cmd msg := Cmd.afterKeyed s!"toast:{id}" (Duration.ofMs ms) (onDismiss id)
-def pad2Str (n : Nat) : String := if n < 10 then "0" ++ toString n else toString n
+abbrev pad2Str : Nat → String := Qed.pad2
 
 def natRangeGo (cur : Nat) : Nat → List Nat
   | 0 => []
@@ -1231,11 +1231,7 @@ theorem paginationItems_strictly_inc (page totalPages sib : Nat) :
       · simp only [strictlyIncFrom, Bool.and_true, decide_eq_true_eq]; omega
       · rfl
 
-def findIdxBy {α : Type} (p : α → Bool) (xs : List α) : Option Nat :=
-  let rec go (i : Nat) : List α → Option Nat
-    | [] => none
-    | x :: rest => if p x then some i else go (i + 1) rest
-  go 0 xs
+abbrev findIdxBy {α : Type} : (α → Bool) → List α → Option Nat := List.findIdx?
 
 def nextTabId (tabs : Array TabItem) (active key : String) : Option String :=
   let enabled := tabs.toList.filter (!·.disabled)
@@ -2241,13 +2237,15 @@ def dtDate (v : Option Timestamp) (tzOffsetMin : Int) : Option Date := v.map fun
 def dtHour (v : Option Timestamp) (tzOffsetMin : Int) : Nat := (v.map fun ts => (ts.toDateTimeParts tzOffsetMin).2.1).getD 9
 def dtMinute (v : Option Timestamp) (tzOffsetMin : Int) : Nat := (v.map fun ts => (ts.toDateTimeParts tzOffsetMin).2.2).getD 0
 
-def dtDisplay (v : Option Timestamp) (tzOffsetMin : Int) (tzLabel : String) : String :=
-  match v with
+def dtDisplayParts (p? : Option (Date × Nat × Nat)) (tzOffsetMin : Int) (tzLabel : String) : String :=
+  match p? with
   | none => ""
-  | some ts =>
-      let (d, h, m) := ts.toDateTimeParts tzOffsetMin
+  | some (d, h, m) =>
       let tz := if tzLabel == "" then formatTzOffset tzOffsetMin else tzLabel
       s!"{d} {pad2Str h}:{pad2Str m} {tz}"
+
+def dtDisplay (v : Option Timestamp) (tzOffsetMin : Int) (tzLabel : String) : String :=
+  dtDisplayParts (v.map (·.toDateTimeParts tzOffsetMin)) tzOffsetMin tzLabel
 
 def dtParts (v : Option Timestamp) (cm : CalendarMonth) (today : Option Date) (tzOffsetMin : Int) : Date × Nat × Nat :=
   match v with
@@ -2281,25 +2279,26 @@ component DateTimePicker:
   bind isOpen      : Bool
   bind month       : CalendarMonth
   bind value       : Timestamp?
+  let curParts = value.map(ts => ts.toDateTimeParts(tzOffsetMin))
   view:
-    <DatePopoverShell label={label} displayText={dtDisplay(value, tzOffsetMin, tzLabel)}
+    <DatePopoverShell label={label} displayText={dtDisplayParts(curParts, tzOffsetMin, tzLabel)}
       placeholder={placeholder} error={error} hint={hint}
       hasValue={value.isSome} hasToday={today.isSome}
       bind:isOpen={isOpen}
       onToday={value = today.map(d => dtWithDate(value, d, tzOffsetMin))}
       onClear={value = none}>
-      <Calendar embedded={true} bind:month={month} selected={dtDate(value, tzOffsetMin)}
+      <Calendar embedded={true} bind:month={month} selected={curParts.map(p => p.1)}
         today={today} minDate={minDate} maxDate={maxDate}
         onSelect={d => value = some(dtWithDate(value, d, tzOffsetMin))}/>
       <div style={dtTimeRowStyle}>
         <span style={fieldLabelStyle}>Time</span>
         <div style={dtTimeControlsStyle}>
-          <select aria-label="Hour" value={toString(dtHour(value, tzOffsetMin))} style={dtSelectStyle}
+          <select aria-label="Hour" value={toString((curParts.map(p => p.2.1)).getD(9))} style={dtSelectStyle}
             onChange={raw => value = some(dtWithHour(value, raw, month, today, tzOffsetMin))}>
             {for h in hourOptions: <option value={toString(h)}>{pad2Str(h)}</option>}
           </select>
           <span aria-hidden="true">:</span>
-          <select aria-label="Minute" value={toString(snapMinute(dtMinute(value, tzOffsetMin), minuteStep))} style={dtSelectStyle}
+          <select aria-label="Minute" value={toString(snapMinute((curParts.map(p => p.2.2)).getD(0), minuteStep))} style={dtSelectStyle}
             onChange={raw => value = some(dtWithMinute(value, raw, month, today, tzOffsetMin))}>
             {for m in minuteOptions(minuteStep): <option value={toString(m)}>{pad2Str(m)}</option>}
           </select>

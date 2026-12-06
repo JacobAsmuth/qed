@@ -35,18 +35,17 @@ structure ResolvedOidcConfig where
 deriving Inhabited
 
 def normalizePublicOrigin? (raw : String) : Option String :=
-  let isWs (c : Char) := c == ' ' || c == '\t' || c == '\r' || c == '\n'
-  let cs := (((raw.toList.dropWhile isWs).reverse.dropWhile fun c => isWs c || c == '/').reverse)
+  let cs := (((Qed.Str.toChars raw).dropWhile Qed.isWs).reverse.dropWhile fun c => Qed.isWs c || c == '/').reverse
   let rest? :=
-    if cs.take 8 == "https://".toList then some (cs.drop 8)
-    else if cs.take 7 == "http://".toList then some (cs.drop 7)
+    if cs.take 8 == Qed.Str.toChars "https://" then some (cs.drop 8)
+    else if cs.take 7 == Qed.Str.toChars "http://" then some (cs.drop 7)
     else none
   match rest? with
   | none => none
   | some auth =>
       if auth.isEmpty || auth.length > 255 then none
       else if auth.any fun c => c.toNat ≤ 0x20 || c.toNat == 0x7F || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' then none
-      else some (String.ofList cs)
+      else some (Qed.Str.ofListFast cs)
 
 theorem normalizePublicOrigin_smoke :
     normalizePublicOrigin? " https://app.example.com/ " = some "https://app.example.com" ∧
@@ -108,7 +107,7 @@ def execJsonHttp (httpExec : HttpExecFn) (method url : String) (headers : Array 
     (body : ByteArray := ByteArray.empty) (ssrfGuard : Bool := true) (label : String := s!"oidc endpoint `{url}`") : IO (Except String Json) :=
   (·.map Prod.snd) <$> execJsonHttpStatusWith httpExec method url {
     headers, body, ssrfGuard, fmtTransportErr := fun _ e => s!"HTTP error calling {label}: {e}",
-    fmtStatusErr := fun _ st raw => s!"{label} returned HTTP {st}{if raw.isEmpty then "" else s!": {if raw.utf8ByteSize <= 400 then raw else String.ofList (raw.toList.take 400)}"}",
+    fmtStatusErr := fun _ st raw => s!"{label} returned HTTP {st}{if raw.isEmpty then "" else s!": {if raw.utf8ByteSize <= 400 then raw else (raw.take 400).toString}"}",
     fmtJsonErr := fun _ _ e => s!"invalid JSON from {label}: {e}", fmtNonUtf8Err := fun _ => s!"{label} returned non-UTF-8 body" }
 
 private def cachedTtl {α : Type} (rt : OidcRuntime) (force : Bool) (readHit : OidcCacheState → Option (α × Nat)) (fetch : Nat → IO (Except String α)) (store : α → Nat → OidcCacheState → OidcCacheState) : IO (Except String α) := do

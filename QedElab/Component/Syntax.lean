@@ -178,7 +178,7 @@ def lowerTypeStx (stx : Syntax) : CommandElabM Term := liftMacroM (return (← l
 def lowerOptType (optNode : Syntax) : CommandElabM (Option Term) := if optNode.getNumArgs == 2 then some <$> lowerTypeStx (optNode.getArg 1) else pure none
 def parseParamList (optNode : Syntax) : CommandElabM (Array (Ident × Term)) :=
   if optNode.getNumArgs == 3 then Lang.mapCmd (optNode.getArg 1).getSepArgs fun p => return (⟨p.getArg 0⟩, ← lowerTypeStx (p.getArg 2)) else pure #[]
-def getErrorCount : CommandElabM Nat := return (← get).messages.toList.filter (·.severity == .error) |>.length
+def getErrorCount : CommandElabM Nat := return Qed.Diag.countLogErrors (← get).messages
 
 def matchNamedAttr? (a : Syntax) : Option (Syntax × String × Syntax) :=
   if a.getKind == ``Qed.Jsx.attrNamed then some (a.getArg 0, atomStr (a.getArg 0), a.getArg 1) else none

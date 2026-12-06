@@ -138,16 +138,14 @@ structure IamPolicyDoc where (version : Nat := 3) (etag : String := "") (binding
 deriving Inhabited
 instance : BEq IamPolicyDoc := ⟨fun a b => a.version == b.version && a.etag == b.etag && a.bindings == b.bindings && optJsonEq a.auditConfigs? b.auditConfigs?⟩
 
-@[noinline, nospecialize] private def fld {α : Type} [FromJsonField α] (j : Json) (k : String) : Except String α := fromField j k
-
 private instance : ToJson IamPolicyEntry := ⟨fun e => .obj <| [("role", .str e.role), ("members", toJson e.members)] ++ optJsonField "condition" e.condition?⟩
-private instance : FromJson IamPolicyEntry := ⟨fun j => do return { role := ← fld j "role", members := ← fld j "members", condition? := ← fld j "condition" }⟩
+private instance : FromJson IamPolicyEntry := ⟨fun j => do return { role := ← jsonObjFromField j "role", members := ← jsonObjFromField j "members", condition? := ← jsonObjFromField j "condition" }⟩
 
 def IamPolicyDoc.toJson (p : IamPolicyDoc) : Json :=
   .obj <| [("version", ToJson.toJson p.version)] ++ optStrField "etag" p.etag ++ [("bindings", ToJson.toJson p.bindings)] ++ optJsonField "auditConfigs" p.auditConfigs?
 def IamPolicyDoc.fromJson (j : Json) : Except String IamPolicyDoc := do
   return { version := (j.natAt? "version").getD 3, etag := j.strAtD "etag",
-           bindings := (← fld (α := Option (List IamPolicyEntry)) j "bindings").getD [], auditConfigs? := ← fld j "auditConfigs" }
+           bindings := (← jsonObjFromField (α := Option (List IamPolicyEntry)) j "bindings").getD [], auditConfigs? := ← jsonObjFromField j "auditConfigs" }
 
 def IamPolicyDoc.addBinding (p : IamPolicyDoc) (role member : String) : IamPolicyDoc :=
   if p.bindings.any fun e => e.role == role && e.condition?.isNone then
@@ -260,7 +258,7 @@ def isValidDenyPolicyDoc (projId edgeSaEmail builderSaEmail : String) (deployerS
     (match rJ.get? "exceptionPermissions" with | none | some .null | some (.arr []) => true | _ => false) &&
     (match rJ.get? "exceptionPrincipals" with | none | some .null => true | some (.arr xs) => xs.all (·.str?.isSome) | _ => false) &&
     isNullOrNone (rJ.get? "denialCondition") && (jStrArr rJ "deniedPrincipals").contains "principalSet://goog/public:all" &&
-    reqPerms.all (fun p => (jStrArr rJ "deniedPermissions").contains p.gcpV2Name) &&
+    (let deniedPerms := jStrArr rJ "deniedPermissions"; reqPerms.all fun p => deniedPerms.contains p.gcpV2Name) &&
     (jStrArr rJ "exceptionPrincipals").all (isAllowedDenyExceptionPrincipal projId edgeSaEmail builderSaEmail deployerSaEmail? allowRuntimeSas)
 
 private def mkDenyPolicyReq (ep : GcpEndpoints) (projId denyId : String) (etag? : Option String) (exceptions : List String) (perms : List GcpPermission) : GcpHttpRequest :=
@@ -449,7 +447,7 @@ deriving Inhabited
   ("env", match k.env with | .prod => mkKindObj "prod" | .staging => mkKindObj "staging" | .preview pr => mkKindObj "preview" [("pr", toJson pr.num)])]
 @[noinline] def deployKeyFromJson (j : Json) : Except String DeployKey := do
   let envJ ← j.field "env"
-  DeployKey.mkChecked (← fld j "prodProjectId") (← fld j "nonProdProjectId") (← fld j "tenant") (← fld j "app") (← fld envJ "kind") (← fld envJ "pr")
+  DeployKey.mkChecked (← jsonObjFromField j "prodProjectId") (← jsonObjFromField j "nonProdProjectId") (← jsonObjFromField j "tenant") (← jsonObjFromField j "app") (← jsonObjFromField envJ "kind") (← jsonObjFromField envJ "pr")
 instance : ToJson DeployKey := ⟨deployKeyToJson⟩
 instance : FromJson DeployKey := ⟨deployKeyFromJson⟩
 private def dbClusterStr : DbCluster → String | .prodCluster => "prod" | .nonProdCluster => "nonProd"
@@ -467,20 +465,20 @@ private def unitPrincipals : List (String × GcpPrincipal) := [("allUsers", .all
   | .runtimeSa k => mkKindObj "runtimeSa" [("key", toJson k)] | .external e => mkKindObj "external" [("email", .str e)]
   | p => mkKindObj ((unitPrincipals.find? (·.2 == p)).map Prod.fst |>.getD "allUsers")
 @[noinline] private def gcpPrincipalFromJson (j : Json) : Except String GcpPrincipal := do
-  let k : String ← fld j "kind"
+  let k : String ← jsonObjFromField j "kind"
   if let some (_, p) := unitPrincipals.find? (·.1 == k) then return p
-  match k with | "runtimeSa" => return .runtimeSa (← fld j "key") | "external" => return .external (← fld j "email") | other => .error s!"unknown principal kind `{other}`"
+  match k with | "runtimeSa" => return .runtimeSa (← jsonObjFromField j "key") | "external" => return .external (← jsonObjFromField j "email") | other => .error s!"unknown principal kind `{other}`"
 private instance : ToJson GcpPrincipal := ⟨gcpPrincipalToJson⟩
 private instance : FromJson GcpPrincipal := ⟨gcpPrincipalFromJson⟩
 @[noinline] private def gcpResourceToJson : GcpResource → Json
   | .secret k s => mkKindObj "secret" [("key", toJson k), ("name", .str s)] | .cloudRun k => mkKindObj "cloudRun" [("key", toJson k)]
   | .cloudSqlDb c k db => mkKindObj "cloudSqlDb" [("cluster", toJson c), ("key", toJson k), ("db", .str db)]
   | .assetPrefix k h pub => mkKindObj "assetPrefix" [("key", toJson k), ("hash", .str h), ("isPublic", .bool pub)] | .project p => mkKindObj "project" [("projectId", .str p)]
-@[noinline] private def gcpResourceFromJson (j : Json) : Except String GcpResource := do match (← fld (α := String) j "kind") with
-  | "secret" => return .secret (← fld j "key") (← fld j "name") | "cloudRun" => return .cloudRun (← fld j "key")
-  | "cloudSqlDb" => return .cloudSqlDb (← fld j "cluster") (← fld j "key") (← fld j "db")
-  | "assetPrefix" => return .assetPrefix (← fld j "key") (← fld j "hash") ((← fld (α := Option Bool) j "isPublic").getD true)
-  | "project" => let p : String ← fld j "projectId"; if !isValidGcpProjectId p then .error s!"invalid project resource id `{p}`" else return .project p
+@[noinline] private def gcpResourceFromJson (j : Json) : Except String GcpResource := do match (← jsonObjFromField (α := String) j "kind") with
+  | "secret" => return .secret (← jsonObjFromField j "key") (← jsonObjFromField j "name") | "cloudRun" => return .cloudRun (← jsonObjFromField j "key")
+  | "cloudSqlDb" => return .cloudSqlDb (← jsonObjFromField j "cluster") (← jsonObjFromField j "key") (← jsonObjFromField j "db")
+  | "assetPrefix" => return .assetPrefix (← jsonObjFromField j "key") (← jsonObjFromField j "hash") ((← jsonObjFromField (α := Option Bool) j "isPublic").getD true)
+  | "project" => let p : String ← jsonObjFromField j "projectId"; if !isValidGcpProjectId p then .error s!"invalid project resource id `{p}`" else return .project p
   | other => .error s!"unknown resource kind `{other}`"
 private instance : ToJson GcpResource := ⟨gcpResourceToJson⟩
 private instance : FromJson GcpResource := ⟨gcpResourceFromJson⟩
@@ -528,10 +526,10 @@ private def reqPlan (ok : Bool) (msg : String) : Except String Unit := if ok the
 
 @[noinline] def GcpPlan.fromJson (j : Json) : Except String GcpPlan := do
   let p : GcpPlan := {
-    key := ← fld j "key", buildHash := ← fld j "buildHash", regions := ← fld j "regions", scale := ← fld j "scale",
-    serviceAccountId := ← fld j "serviceAccountId", cloudRunName := ← fld j "cloudRunName", secretNames := ← fld j "secretNames",
-    managedDbs := ← fld j "managedDbs", assetPaths := ← fld j "assetPaths", egressAllow := ← fld j "egressAllow",
-    bindings := ← fld j "bindings", denies := ← fld j "denies" }
+    key := ← jsonObjFromField j "key", buildHash := ← jsonObjFromField j "buildHash", regions := ← jsonObjFromField j "regions", scale := ← jsonObjFromField j "scale",
+    serviceAccountId := ← jsonObjFromField j "serviceAccountId", cloudRunName := ← jsonObjFromField j "cloudRunName", secretNames := ← jsonObjFromField j "secretNames",
+    managedDbs := ← jsonObjFromField j "managedDbs", assetPaths := ← jsonObjFromField j "assetPaths", egressAllow := ← jsonObjFromField j "egressAllow",
+    bindings := ← jsonObjFromField j "bindings", denies := ← jsonObjFromField j "denies" }
   validateGcpPlan p; return p
 
 /-! ### 6. Pure Live Security Drift Verifier (`checkDrift`, `checkDriftLive`) & Universal Theorems -/

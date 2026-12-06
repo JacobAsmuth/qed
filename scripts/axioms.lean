@@ -20,6 +20,7 @@ import Examples.Chat
 import Examples.Bookshelf
 import Examples.CloudBooks
 import Examples.LiveRoom
+meta import Lean.CoreM
 meta import Lean.Util.CollectAxioms
 
 private meta def manifest : String := "

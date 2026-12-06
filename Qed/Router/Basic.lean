@@ -63,10 +63,12 @@ termination_by bs.size - i
 decreasing_by exact Nat.sub_succ_lt_self bs.size i h
 theorem encodeUTF8Loop_pct (bs : ByteArray) (i : Nat) (acc : String) (hacc : acc.toList.all isPctEncodedChar = true) :
     (encodeUTF8Loop bs i acc).toList.all isPctEncodedChar = true := by
-  fun_induction encodeUTF8Loop bs i acc with
-  | case2 => exact hacc
-  | case1 i acc _ b ih =>
-      apply ih; by_cases hu : isUnreserved b <;>
+  induction hfuel : bs.size - i generalizing i acc with
+  | zero => rw [encodeUTF8Loop.eq_1, dite_eq_right (by omega)]; exact hacc
+  | succ _ ih =>
+      have hlt : i < bs.size := by omega
+      rw [encodeUTF8Loop.eq_1, dite_eq_left hlt]; dsimp only
+      apply ih (i + 1) _ _ (by omega); by_cases hu : isUnreserved bs[i] <;>
         simp [hu, String.toList_push, hacc, isPctEncodedChar_unreserved, show isPctEncodedChar '%' = true from rfl, isPctEncodedChar_hexDigit]
 def encodeSeg (s : String) : String := encodeUTF8Loop s.toUTF8 0 ""
 theorem encodeSeg_pct (s : String) : (encodeSeg s).toList.all isPctEncodedChar = true := encodeUTF8Loop_pct s.toUTF8 0 "" rfl
@@ -84,7 +86,8 @@ def decodeBytes : List Char → ByteArray → ByteArray
 def decodeSeg (s : String) : String := (String.fromUTF8? (decodeBytes s.toList .empty)).getD s
 
 def urlDecodeComponent (s : String) : String :=
-  (String.fromUTF8? (decodeBytes (s.toList.map fun c => if c == '+' then ' ' else c) .empty)).getD s
+  if !hasAsciiByte s (fun b => b == 37 || b == 43) then s
+  else (String.fromUTF8? (decodeBytes (s.toList.map fun c => if c == '+' then ' ' else c) .empty)).getD s
 
 def splitFirstEq : List Char → List Char → String × String
   | [], acc => (String.ofList acc.reverse, "")
@@ -97,7 +100,7 @@ def parseQueryParams (q : String) : List (String × String) :=
     else let (k, v) := splitFirstEq pair.toList []; some (urlDecodeComponent k, urlDecodeComponent v)
 
 def encodeFormBody (pairs : List (String × String)) : String :=
-  "&".intercalate (pairs.map fun (k, v) => encodeSeg k ++ "=" ++ encodeSeg v)
+  Str.intercalate "&" (pairs.map fun (k, v) => encodeSeg k ++ "=" ++ encodeSeg v)
 
 def lookupClaim (claims : List (String × String)) (name : String) : Option String :=
   (claims.lookup name).orElse fun _ => if name == "verified" then claims.lookup "email_verified" else none
@@ -165,13 +168,10 @@ private theorem unhex_hexDigit (n : UInt8) (hn : n.toNat < 16) : unhex (hexDigit
 private theorem bitvec8_nibbles (x : BitVec 8) :
     (((x >>> 4) <<< 4) ||| (x &&& 0x0F#8) = x) ∧ (x >>> 4#8).toNat < 16 ∧ (x &&& 0x0F#8).toNat < 16 := by
   have hlt := x.isLt
+  have hmask : ∀ i : Fin 8, (0x0F#8).getLsbD i.1 = decide (i.1 < 4) := by decide
   refine ⟨BitVec.eq_of_getLsbD_eq fun i hi => ?_, by change (x >>> 4).toNat < 16; rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]; omega, ?_⟩
-  · simp only [BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_and]
-    by_cases h4 : i < 4
-    · have h0f : (0x0F#8).getLsbD i = true := by have hi4 : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := (by omega); rcases hi4 with rfl | rfl | rfl | rfl <;> rfl
-      simp only [decide_eq_true hi, decide_eq_true h4, Bool.not_true, Bool.and_false, Bool.false_and, Bool.false_or, h0f, Bool.and_true]
-    · have h0f : (0x0F#8).getLsbD i = false := by have hi4 : i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := (by omega); rcases hi4 with rfl | rfl | rfl | rfl <;> rfl
-      simp only [decide_eq_true hi, decide_eq_false h4, Bool.not_false, Bool.and_true, Bool.true_and, show 4 + (i - 4) = i by omega, h0f, Bool.and_false, Bool.or_false]
+  · simp only [BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_and, hmask ⟨i, hi⟩]
+    by_cases h4 : i < 4 <;> simp [hi, h4, show ¬ i < 4 → 4 + (i - 4) = i by omega]
   · simp only [BitVec.toNat_and, BitVec.toNat_ofNat]; exact Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
 private theorem encodeUTF8Loop_toList (bs : ByteArray) (i : Nat) :
     ∀ acc, (encodeUTF8Loop bs i acc).toList = acc.toList ++ (encodeUTF8Loop bs i "").toList := by

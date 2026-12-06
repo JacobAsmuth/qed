@@ -1,6 +1,7 @@
-export const tag = (o) => (typeof o === 'object' && o !== null) ? o.t : o;
+const isObj = (x) => typeof x === 'object' && x !== null;
+export const tag = (o) => isObj(o) ? o.t : o;
 export const PUnit = 0, ioVal = (r) => r.f[0], mkOk = (v) => ({ t: 0, f: [v] });
-const _TC = { __tc: null }, isRc = (x) => x !== null && typeof x === 'object' && x.r !== undefined;
+const _TC = { __tc: null }, isRc = (x) => isObj(x) && x.r !== undefined;
 export const tc = (a) => (_TC.__tc = a, _TC), pap = (fn, arity, args) => ({ fn, arity, args });
 export function app(clo, extra) {
   const a = clo.args.length ? clo.args.concat(extra) : extra, n = clo.arity;
@@ -40,20 +41,21 @@ export const System_Platform_getNumBits = () => 64n, Char_ofNatAux = (n, _h) => 
 
 // Lists, refcounting, reference stamps & COW Arrays
 const NIL = 0, cons = (h, t) => ({ t: 1, f: [h, t] });
-const listToArray = (l) => { const a = []; while (typeof l === 'object' && l !== null) { a.push(l.f[0]); l = l.f[1]; } return a; };
+const listToArray = (l) => { const a = []; while (isObj(l)) { a.push(l.f[0]); l = l.f[1]; } return a; };
 const arrayToList = (a) => { let l = NIL; for (let i = a.length - 1; i >= 0; i--) l = cons(a[i], l); return l; };
-const own = (a) => (a.r = 1, a), owned = (a) => a.r === 1, mutArr = (a) => owned(a) ? (a.__m = undefined, a) : own(a.slice());
+const own = (a) => (a.r = 1, a), owned = (a) => a.r === 1, clrM = (a) => (a.__m !== undefined && (a.__m = undefined), a);
+const mutArr = (a) => owned(a) ? clrM(a) : own(a.slice());
 export const inc = (x, n = 1) => { if (isRc(x)) x.r += Number(n); }, dec = (x, n = 1) => { if (isRc(x)) x.r -= Number(n); };
 export const isShared = (x) => (isRc(x) && x.r <= 1) ? 0 : 1;
 let __markCtr = 0; // Primitives get a fresh stamp each call so scalar rows safely fall back to recompute.
-export const refMark = (...a) => { const o = a[a.length - 1]; return (o !== null && typeof o === 'object') ? (o.__m ?? (o.__m = ++__markCtr)) : ++__markCtr; };
+export const refMark = (...a) => { const o = a[a.length - 1]; return isObj(o) ? (o.__m ?? (o.__m = ++__markCtr)) : ++__markCtr; };
 export const Array_mkEmpty = (_cap) => own([]), Array_replicate = (n, x) => { const k = Number(n); inc(x, k); return own(new Array(k).fill(x)); };
 export const Array_mk = (l) => own(listToArray(l)), Array_size = (a) => B(a.length), Array_usize = (a) => a.length;
 export const Array_uget = (a, i) => { const x = a[i]; inc(x); return x; }, Array_getInternal = (a, i) => Array_uget(a, Number(i));
 export const Array_getInternalBorrowed = (a, i) => a[Number(i)];
 export const Array_getx33Internal = (_inst, a, i) => Array_uget(a, Number(i)), Array_getx33InternalBorrowed = (_inst, a, i) => a[Number(i)];
-export const Array_push = (a, x) => owned(a) ? (a.__m = undefined, a.push(x), a) : own([...a, x]);
-export const Array_pop = (a) => owned(a) ? (a.__m = undefined, a.pop(), a) : own(a.slice(0, a.length - 1));
+export const Array_push = (a, x) => { const b = mutArr(a); b.push(x); return b; };
+export const Array_pop = (a) => owned(a) ? (clrM(a).pop(), a) : own(a.slice(0, -1));
 export const Array_uset = (a, i, x) => { const b = mutArr(a); b[i] = x; return b; }, Array_set = (a, i, x) => Array_uset(a, Number(i), x);
 export const Array_swap = (a, i, j) => { const b = mutArr(a), x = Number(i), y = Number(j), t = b[x]; b[x] = b[y]; b[y] = t; return b; };
 export const Array_markLinear = (a) => a, Array_propagateMark = (_a, b) => b;
@@ -75,6 +77,7 @@ function getStrInfo(s) {
 }
 const utf8Len = (b0) => b0 < 0x80 ? 1 : b0 < 0xE0 ? 2 : b0 < 0xF0 ? 3 : 4;
 const strByte = (s, info, i) => info.ascii ? s.charCodeAt(i) : info.bytes[i];
+const cmpLen = (x, y) => x < y ? 0 : x > y ? 2 : 1;
 export const String_append = (a, b) => a + b, String_utf8ByteSize = (s) => B(getStrInfo(s).len), String_push = (s, c) => s + String.fromCodePoint(c);
 export const String_decEq = (a, b) => a === b ? 1 : 0, String_Internal_isPrefixOf = (p, s) => s.startsWith(p) ? 1 : 0;
 export const String_Internal_any = (s, f) => { for (const ch of s) if (app(f, [ch.codePointAt(0)])) return 1; return 0; };
@@ -90,7 +93,7 @@ export const String_compare = (a, b) => {
     if (x !== y) return x < y ? 0 : 2;
     i += x > 0xFFFF ? 2 : 1; j += y > 0xFFFF ? 2 : 1;
   }
-  return a.length < b.length ? 0 : a.length > b.length ? 2 : 1;
+  return cmpLen(a.length, b.length);
 };
 export const String_decidableLT = (a, b) => String_compare(a, b) === 0 ? 1 : 0;
 export const String_get = (s, pos) => {
@@ -115,7 +118,7 @@ export const String_extract = (s, b, e) => {
   const bo = Number(b), eo = Number(e), info = bo < eo ? getStrInfo(s) : null;
   return !info ? '' : info.ascii ? s.slice(bo, eo) : (bo === 0 && eo >= info.len) ? s : DEC.decode(info.bytes.subarray(bo, eo));
 };
-export const String_mk = (l) => { let s = ''; while (typeof l === 'object' && l !== null) { s += String.fromCodePoint(l.f[0]); l = l.f[1]; } return s; };
+export const String_mk = (l) => { let s = ''; while (isObj(l)) { s += String.fromCodePoint(l.f[0]); l = l.f[1]; } return s; };
 export const String_data = (s) => { const a = []; for (const ch of s) a.push(ch.codePointAt(0)); return arrayToList(a); };
 export const String_hash = (s) => {
   let h1 = 0x811c9dc5, h2 = 0x01000193;
@@ -129,7 +132,7 @@ export const String_Slice_Pattern_Internal_memcmpStr = (lhs, rhs, lstart, rstart
   if (n <= 0) return 1;
   const li = getStrInfo(lhs), ri = getStrInfo(rhs);
   if (ls + n > li.len || rs + n > ri.len) return 0;
-  if (li.ascii && ri.ascii) return lhs.slice(ls, ls + n) === rhs.slice(rs, rs + n) ? 1 : 0;
+  if (li.ascii && ri.ascii) { for (let i = 0; i < n; i++) if (lhs.charCodeAt(ls + i) !== rhs.charCodeAt(rs + i)) return 0; return 1; }
   for (let i = 0; i < n; i++) if (strByte(lhs, li, ls + i) !== strByte(rhs, ri, rs + i)) return 0;
   return 1;
 };
@@ -143,7 +146,7 @@ const ensureBytes = (ba, end, cap, ok) => {
 };
 export const ByteArray_validateUTF8 = (ba) => { try { DEC_FATAL.decode(ba); return 1; } catch { return 0; } };
 export const ByteArray_emptyWithCapacity = (c) => mkBytes(Math.max(16, Number(c)), 0).subarray(0, 0);
-export const ByteArray_mk = (arr) => { const u = mkBytes(Math.max(16, arr.length), arr.length); for (let i = 0; i < arr.length; i++) u[i] = Number(arr[i]); return u.subarray(0, arr.length); };
+export const ByteArray_mk = (arr) => { const n = arr.length, u = mkBytes(Math.max(16, n), n); for (let i = 0; i < n; i++) u[i] = Number(arr[i]); return u.subarray(0, n); };
 export const ByteArray_data = (ba) => own(Array.from(ba)), ByteArray_size = (ba) => B(ba.length), ByteArray_usize = (ba) => ba.length;
 export const ByteArray_get = (ba, i) => ba[Number(i)], ByteArray_getx33 = (ba, i) => ba[Number(i)] ?? 0;
 export const ByteArray_decEq = (a, b) => { if (a === b) return 1; if (a.length !== b.length) return 0; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return 0; return 1; };
@@ -151,7 +154,7 @@ export const ByteArray_compare = (a, b) => {
   if (a === b) return 1;
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] < b[i] ? 0 : 2;
-  return a.length < b.length ? 0 : a.length > b.length ? 2 : 1;
+  return cmpLen(a.length, b.length);
 };
 export const ByteArray_decidableLT = (a, b) => ByteArray_compare(a, b) === 0 ? 1 : 0;
 export const ByteArray_push = (ba, b) => { const n = ba.length, u = ensureBytes(ba, n + 1, Math.max(16, (n + 1) * 2), true); u[n] = Number(b); return u.subarray(0, n + 1); };
@@ -169,17 +172,16 @@ export const Float_ofBits = (b) => (_f64.setBigUint64(0, B(b) & M64, true), _f64
 // ST Refs, IO Streams & Panic
 export const ST_Prim_mkRef = (a, _w) => ({ v: a }), ST_Prim_Ref_get = (r, _w) => r.v, ST_Prim_Ref_set = (r, a, _w) => (r.v = a, PUnit), ST_Prim_Ref_swap = (r, a, _w) => { const prev = r.v; r.v = a; return prev; };
 const mkStream = (log) => {
-  const w = (s) => { const t = String(s).replace(/\n$/, ''); if (t) log(t); };
-  return { t: 0, s: {}, u: {}, f: [pap(() => mkOk(PUnit), 1, []), pap(() => mkOk(new Uint8Array(0)), 2, []),
-    pap((ba) => (w(DEC.decode(ba)), mkOk(PUnit)), 2, []), pap(() => mkOk(''), 1, []), pap((s) => (w(s), mkOk(PUnit)), 2, []), pap(() => 0, 1, [])] };
+  const w = (s) => { const t = String(s).replace(/\n$/, ''); if (t) log(t); }, u = () => mkOk(PUnit), p = (f, n) => pap(f, n, []);
+  return { t: 0, s: {}, u: {}, f: [p(u, 1), p(() => mkOk(new Uint8Array(0)), 2), p((b) => (w(DEC.decode(b)), u()), 2), p(() => mkOk(''), 1), p((s) => (w(s), u()), 2), p(() => 0, 1)] };
 };
 export const IO_getStdout = (_w) => mkStream((t) => console.log(t)), IO_getStderr = (_w) => mkStream((t) => console.error(t));
 export function panicCore(msg) { throw new Error('Lean panic: ' + (typeof msg === 'string' ? msg : '')); }
 
 // DOM backend bridge & aliases
-let DOM = null;
-export function registerDom(backend) { DOM = backend; }
-const d = (k) => (...a) => { if (!DOM || typeof DOM[k] !== 'function') throw new Error('DOM extern called with no backend: ' + k); return DOM[k](...a); };
+let DOM = null, domVer = 0;
+export function registerDom(backend) { DOM = backend; domVer++; }
+const d = (k) => { let v = -1, f; return function () { if (v !== domVer) { f = DOM?.[k]; if (typeof f !== 'function') throw new Error('DOM extern called with no backend: ' + k); v = domVer; } return f.apply(DOM, arguments); }; };
 export const
   Qed_Dom_appRoot = d('appRoot'), Qed_Dom_appState = d('appState'), Qed_Dom_appendChild = d('appendChild'), Qed_Dom_bindSignal = d('bindSignal'), Qed_Dom_bindSignalAttr = d('bindSignalAttr'),
   Qed_Dom_getSigSlot = d('getSigSlot'), Qed_Dom_setSigSlot = d('setSigSlot'), Qed_Dom_compileRowTmpl = d('compileRowTmpl'), Qed_Dom_mountTmplRow = d('mountTmplRow'), Qed_Dom_mountTmplRows = d('mountTmplRows'),
@@ -192,7 +194,7 @@ export const
   Qed_Dom_setText = d('setText'), Qed_Dom_setValue = d('setValue'), Qed_Dom_today = d('today'), Qed_Dom_wsOpen = d('wsOpen'), Qed_Dom_wsSendBytes = d('wsSendBytes'),
   Qed_Dom_wsSendText = d('wsSendText'), Qed_Dom_wsClose = d('wsClose');
 export function assertExterns(required, ns) {
-  const missing = required.filter((n) => typeof ns[n] !== 'function' && !(n in ns));
+  const missing = required.filter((n) => !(n in ns));
   if (missing.length) throw new Error('qed_rt: missing externs: ' + missing.join(', '));
 }
 export {

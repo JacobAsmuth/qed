@@ -107,6 +107,24 @@ struct RateLimiter {
     epoch: Instant,
     shards: [Mutex<RlShard>; RL_SHARDS],
 }
+#[cold] #[inline(never)]
+fn evict_oldest(map: &mut HashMap<IpAddr, IpBucket>) {
+    let batch = RL_EVICT_BATCH.min(map.len());
+    let mut heap: Vec<(u64, IpAddr)> = Vec::with_capacity(batch);
+    let sift = |h: &mut [(u64, IpAddr)], mut i: usize| loop {
+        let (l, mut m) = (2 * i + 1, i);
+        if l < h.len() && h[l].0 > h[m].0 { m = l; }
+        if l + 1 < h.len() && h[l + 1].0 > h[m].0 { m = l + 1; }
+        if m == i { break; }
+        h.swap(i, m); i = m;
+    };
+    for (&k, b) in map.iter() {
+        if heap.len() < batch { heap.push((b.last_ms, k)); if heap.len() == batch { for i in (0..batch / 2).rev() { sift(&mut heap, i); } } }
+        else if b.last_ms < heap[0].0 { heap[0] = (b.last_ms, k); sift(&mut heap, 0); }
+    }
+    for (_, k) in heap { map.remove(&k); }
+}
+
 impl RateLimiter {
     fn new_multi(specs: &[(u64, u64, u64)]) -> Self {
         let mut rules = [RlRule { requests: 1, window_ms: 1, burst_units: 1 }; MAX_RL_RULES];
@@ -146,12 +164,7 @@ impl RateLimiter {
                 shard.map.retain(|_, b| b.last_ms >= cutoff);
                 shard.last_prune_ms = now_ms;
             }
-            if shard.map.len() >= RL_MAX_ENTRIES_PER_SHARD {
-                let batch = RL_EVICT_BATCH.min(shard.map.len());
-                let mut entries: Vec<(u64, IpAddr)> = shard.map.iter().map(|(&k, b)| (b.last_ms, k)).collect();
-                entries.select_nth_unstable_by_key(batch - 1, |&(t, _)| t);
-                for &(_, k) in &entries[..batch] { shard.map.remove(&k); }
-            }
+            if shard.map.len() >= RL_MAX_ENTRIES_PER_SHARD { evict_oldest(&mut shard.map); }
         }
         let b = shard.map.entry(ip).or_insert(IpBucket { last_ms: now_ms, tokens: self.init_tokens });
         let elapsed = now_ms.saturating_sub(b.last_ms);
@@ -171,21 +184,20 @@ impl RateLimiter {
                 if wait_ms > max_wait_ms { max_wait_ms = wait_ms; }
             }
         }
-        if max_wait_ms > 0 {
-            return Err(max_wait_ms.div_ceil(1000).max(1) as u64);
-        }
-        for i in 0..self.rule_count {
-            b.tokens[i] -= self.rules[i].window_ms;
-        }
+        if max_wait_ms > 0 { return Err(max_wait_ms.div_ceil(1000).max(1) as u64); }
+        for i in 0..self.rule_count { b.tokens[i] -= self.rules[i].window_ms; }
         Ok(())
     }
 }
 
 // ---- Pre-FFI HTTP Head Framing Validation, Health Probes & Anti-Spoof XFF ----
 
-#[inline] fn is_http_token_byte(b: u8) -> bool {
-    matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
-}
+const HTTP_TOKEN: [bool; 256] = {
+    let (mut t, mut i) = ([false; 256], 0usize);
+    while i < 256 { t[i] = matches!(i as u8, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'); i += 1; }
+    t
+};
+#[inline] fn is_http_token_byte(b: u8) -> bool { HTTP_TOKEN[b as usize] }
 #[inline] fn is_ows(b: u8) -> bool { b == b' ' || b == b'\t' }
 #[inline] fn trim_ows(mut s: &[u8]) -> &[u8] {
     while let Some(&b) = s.first() { if is_ows(b) { s = &s[1..]; } else { break; } }
@@ -195,41 +207,40 @@ impl RateLimiter {
 fn parse_strict_u64_bytes(s: &[u8]) -> Option<u64> {
     if s.is_empty() { return None; }
     let mut acc = 0u64;
-    for &b in s {
-        if !b.is_ascii_digit() { return None; }
-        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
-    }
+    for &b in s { if !b.is_ascii_digit() { return None; } acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?; }
     Some(acc)
 }
 fn parse_xff_ip(raw: &[u8]) -> Option<IpAddr> {
-    let s = std::str::from_utf8(trim_ows(raw)).ok()?;
-    if s.is_empty() { return None; }
-    IpAddr::from_str(s)
-        .or_else(|_| SocketAddr::from_str(s).map(|sa| sa.ip()))
-        .or_else(|_| s.strip_prefix('[').and_then(|x| x.strip_suffix(']')).ok_or(()).and_then(|x| IpAddr::from_str(x).map_err(|_| ())))
-        .ok()
-        .map(normalize_ip)
+    let s = std::str::from_utf8(trim_ows(raw)).ok()?; if s.is_empty() { return None; }
+    IpAddr::from_str(s).or_else(|_| SocketAddr::from_str(s).map(|sa| sa.ip()))
+        .or_else(|_| s.strip_prefix('[').and_then(|x| x.strip_suffix(']')).ok_or(()).and_then(|x| IpAddr::from_str(x).map_err(|_| ()))).ok().map(normalize_ip)
 }
 
-#[derive(Debug, Eq, PartialEq)]
-struct HeadCheck { is_health_probe: bool, client_ip: IpAddr }
-#[derive(Debug, Eq, PartialEq)]
-enum HeadReject { BadRequest(&'static str), PayloadTooLarge, HeadersTooLarge, NotImplemented(&'static str) }
+#[derive(Debug, Eq, PartialEq)] struct HeadCheck { is_health_probe: bool, client_ip: IpAddr, content_len: usize }
+#[derive(Debug, Eq, PartialEq)] enum HeadReject { BadRequest(&'static str), PayloadTooLarge, HeadersTooLarge, NotImplemented(&'static str) }
 
-fn scan_crlf_line(head: &[u8], pos: usize) -> Result<(&[u8], usize), HeadReject> {
-    let mut i = pos;
+fn scan_crlf_line(head: &[u8], mut i: usize) -> Result<(&[u8], usize), HeadReject> {
+    let pos = i;
     while i < head.len() {
         match head[i] {
             0 => return Err(HeadReject::BadRequest("invalid NUL byte in headers\r\n")),
             b'\n' => return Err(HeadReject::BadRequest("bare LF in headers\r\n")),
-            b'\r' => {
-                if i + 1 < head.len() && head[i + 1] == b'\n' { return Ok((&head[pos..i], i + 2)); }
-                return Err(HeadReject::BadRequest("bare CR in headers\r\n"));
-            }
+            b'\r' => return if i + 1 < head.len() && head[i + 1] == b'\n' { Ok((&head[pos..i], i + 2)) } else { Err(HeadReject::BadRequest("bare CR in headers\r\n")) },
             _ => i += 1,
         }
     }
     Ok((&head[pos..], head.len()))
+}
+
+#[cold] #[inline(never)]
+fn reject_malformed_header_line(head: &[u8], pos: usize, hdr_count: usize) -> HeadReject {
+    let line = match scan_crlf_line(head, pos) { Ok((l, _)) => l, Err(e) => return e };
+    if hdr_count >= MAX_REQ_HEADERS { return HeadReject::HeadersTooLarge; }
+    if line.first().is_some_and(|&b| is_ows(b)) { return HeadReject::BadRequest("obsolete line folding not allowed\r\n"); }
+    let Some(colon) = line.iter().position(|&b| b == b':') else { return HeadReject::BadRequest("malformed header\r\n"); };
+    let name = &line[..colon];
+    if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) { return HeadReject::BadRequest("invalid header name\r\n"); }
+    HeadReject::BadRequest("invalid header value\r\n")
 }
 
 fn inspect_request_head(head: &[u8], peer_ip: IpAddr, proxy_trust: ProxyTrust) -> Result<HeadCheck, HeadReject> {
@@ -245,39 +256,35 @@ fn inspect_request_head(head: &[u8], peer_ip: IpAddr, proxy_trust: ProxyTrust) -
     }
     let is_http11 = match version { b"HTTP/1.1" => true, b"HTTP/1.0" => false, _ => return Err(HeadReject::BadRequest("unsupported HTTP version\r\n")) };
     let is_health_probe = (method == b"GET" || method == b"HEAD") && matches!(target, b"/_qed/health" | b"/healthz" | b"/readyz");
-
-    let hops = proxy_trust.hops_for(peer_ip);
-    let (mut xff_ring, mut xff_total) = ([&[][..]; MAX_TRUSTED_HOPS], 0usize);
+    let (hops, mut xff_ring, mut xff_total) = (proxy_trust.hops_for(peer_ip), [&[][..]; MAX_TRUSTED_HOPS], 0usize);
     let (mut hdr_count, mut host_count, mut auth_count, mut has_te, mut content_len) = (0usize, 0usize, 0usize, false, None::<u64>);
 
     while pos < head.len() {
-        let (line, next_pos) = scan_crlf_line(head, pos)?;
-        pos = next_pos;
+        let mut i = pos;
+        while i < head.len() && HTTP_TOKEN[head[i] as usize] { i += 1; }
+        if i == pos || i >= head.len() || head[i] != b':' { return Err(reject_malformed_header_line(head, pos, hdr_count)); }
+        let (name, mut vs) = (&head[pos..i], i + 1);
+        while vs < head.len() && is_ows(head[vs]) { vs += 1; }
+        let mut ve = vs;
+        while ve < head.len() && ((head[ve] >= 0x20 && head[ve] != 0x7F) || head[ve] == b'\t') { ve += 1; }
+        pos = if ve == head.len() { ve } else if ve + 1 < head.len() && head[ve] == b'\r' && head[ve + 1] == b'\n' { ve + 2 } else { return Err(reject_malformed_header_line(head, pos, hdr_count)); };
         if hdr_count >= MAX_REQ_HEADERS { return Err(HeadReject::HeadersTooLarge); }
-        if line.first().is_some_and(|&b| is_ows(b)) { return Err(HeadReject::BadRequest("obsolete line folding not allowed\r\n")); }
-        let Some(colon) = line.iter().position(|&b| b == b':') else { return Err(HeadReject::BadRequest("malformed header\r\n")); };
-        let name = &line[..colon];
-        if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) { return Err(HeadReject::BadRequest("invalid header name\r\n")); }
-        let val = trim_ows(&line[colon + 1..]);
-        if val.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F) { return Err(HeadReject::BadRequest("invalid header value\r\n")); }
-        hdr_count += 1;
-        if name.eq_ignore_ascii_case(b"host") {
-            if val.is_empty() || val.iter().any(|&b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')) {
-                return Err(HeadReject::BadRequest("invalid Host header\r\n"));
+        let mut vt = ve; while vt > vs && is_ows(head[vt - 1]) { vt -= 1; }
+        let val = &head[vs..vt]; hdr_count += 1;
+        match name.len() {
+            4 if name.eq_ignore_ascii_case(b"host") => {
+                if val.is_empty() || val.iter().any(|&b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')) { return Err(HeadReject::BadRequest("invalid Host header\r\n")); }
+                host_count += 1; if host_count > 1 { return Err(HeadReject::BadRequest("duplicate Host header\r\n")); }
             }
-            host_count += 1;
-            if host_count > 1 { return Err(HeadReject::BadRequest("duplicate Host header\r\n")); }
-        } else if name.eq_ignore_ascii_case(b"authorization") {
-            auth_count += 1;
-            if auth_count > 1 { return Err(HeadReject::BadRequest("duplicate Authorization header\r\n")); }
-        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            has_te = true;
-        } else if name.eq_ignore_ascii_case(b"content-length") {
-            let Some(cl) = parse_strict_u64_bytes(val) else { return Err(HeadReject::BadRequest("invalid Content-Length\r\n")); };
-            if content_len.is_some_and(|prev| prev != cl) { return Err(HeadReject::BadRequest("conflicting Content-Length headers\r\n")); }
-            content_len = Some(cl);
-        } else if hops > 0 && name.eq_ignore_ascii_case(b"x-forwarded-for") {
-            for seg in val.split(|&b| b == b',') { xff_ring[xff_total % hops] = trim_ows(seg); xff_total += 1; }
+            13 if name.eq_ignore_ascii_case(b"authorization") => { auth_count += 1; if auth_count > 1 { return Err(HeadReject::BadRequest("duplicate Authorization header\r\n")); } }
+            14 if name.eq_ignore_ascii_case(b"content-length") => {
+                let Some(cl) = parse_strict_u64_bytes(val) else { return Err(HeadReject::BadRequest("invalid Content-Length\r\n")); };
+                if content_len.is_some_and(|prev| prev != cl) { return Err(HeadReject::BadRequest("conflicting Content-Length headers\r\n")); }
+                content_len = Some(cl);
+            }
+            15 if hops > 0 && name.eq_ignore_ascii_case(b"x-forwarded-for") => for seg in val.split(|&b| b == b',') { xff_ring[xff_total % hops] = trim_ows(seg); xff_total += 1; },
+            17 if name.eq_ignore_ascii_case(b"transfer-encoding") => { has_te = true; }
+            _ => {}
         }
     }
 
@@ -285,10 +292,9 @@ fn inspect_request_head(head: &[u8], peer_ip: IpAddr, proxy_trust: ProxyTrust) -
     if has_te { return Err(HeadReject::NotImplemented("Transfer-Encoding not supported\r\n")); }
     if content_len.is_some_and(|cl| cl > MAX_REQ_BODY_BYTES as u64) { return Err(HeadReject::PayloadTooLarge); }
     if is_http11 && host_count != 1 { return Err(HeadReject::BadRequest("missing Host header\r\n")); }
-
     let peer_norm = normalize_ip(peer_ip);
     let client_ip = if hops > 0 && xff_total >= hops { parse_xff_ip(xff_ring[(xff_total - hops) % hops]).unwrap_or(peer_norm) } else { peer_norm };
-    Ok(HeadCheck { is_health_probe, client_ip })
+    Ok(HeadCheck { is_health_probe, client_ip, content_len: content_len.unwrap_or(0) as usize })
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -643,21 +649,22 @@ impl Conn {
         self.tx_bytes += added;
         if !self.tx_armed { self.timing.tx_last_progress = now; poller.set_write(self.fd, self.token, true); self.tx_armed = true; }
     }
-    fn enqueue_wire(&mut self, poller: &Poller, now: Instant, off: usize, a: LeanRef, b: Option<LeanRef>) {
-        let (alen, blen) = (a.as_bytes().len(), b.as_ref().map_or(0, |r| r.as_bytes().len()));
+    fn enqueue_wire(&mut self, poller: &Poller, now: Instant, off: usize, alen: usize, blen: usize, a: LeanRef, b: Option<LeanRef>) {
         if off < alen { self.tx.push_back(TxChunk { buf: TxBuf::Wire(a), off }); if let Some(br) = b.filter(|_| blen > 0) { self.tx.push_back(TxChunk { buf: TxBuf::Wire(br), off: 0 }); } }
         else if let Some(br) = b { self.tx.push_back(TxChunk { buf: TxBuf::Wire(br), off: off - alen }); }
         self.arm_tx(poller, alen + blen - off, now);
     }
     fn send_wire_pair(&mut self, poller: &Poller, now: Instant, head: LeanRef, body: Option<LeanRef>) -> bool {
-        let (alen, blen) = (head.as_bytes().len(), body.as_ref().map_or(0, |b| b.as_bytes().len()));
-        let Some(off) = self.try_send_parts(head.as_bytes(), body.as_ref().map_or(&[][..], LeanRef::as_bytes)) else { return false };
-        if off < alen + blen { self.enqueue_wire(poller, now, off, head, body); } true
+        let (a, b) = (head.as_bytes(), body.as_ref().map_or(&[][..], LeanRef::as_bytes));
+        let (alen, blen) = (a.len(), b.len());
+        let Some(off) = self.try_send_parts(a, b) else { return false };
+        if off < alen + blen { self.enqueue_wire(poller, now, off, alen, blen, head, body); } true
     }
     fn send_borrowed_parts(&mut self, poller: &Poller, now: Instant, head: LeanVal<'_>, body: Option<LeanVal<'_>>) -> bool {
         let (a, b) = (head.as_bytes(), body.map_or(&[][..], LeanVal::as_bytes));
+        let (alen, blen) = (a.len(), b.len());
         let Some(off) = self.try_send_parts(a, b) else { return false };
-        if off < a.len() + b.len() { self.enqueue_wire(poller, now, off, head.clone_st(), body.filter(|_| !b.is_empty()).map(LeanVal::clone_st)); } true
+        if off < alen + blen { self.enqueue_wire(poller, now, off, alen, blen, head.clone_st(), body.filter(|_| blen > 0).map(LeanVal::clone_st)); } true
     }
     fn send_slice(&mut self, poller: &Poller, now: Instant, data: &[u8]) -> bool {
         let Some(off) = self.try_send_parts(data, &[]) else { return false };
@@ -692,12 +699,14 @@ impl Conn {
     }
     fn ready_to_close(&self, hangup: bool) -> bool { !self.in_flight && self.tx.is_empty() && (self.close_after_tx || ((self.peer_eof || hangup) && (self.rx.is_empty() || self.is_ws))) }
     fn close_step(&mut self, sent: bool) -> ConnStep { self.close_after_tx = true; if !sent || self.tx.is_empty() { ConnStep::Close } else { ConnStep::Done } }
+    #[cold] #[inline(never)]
     fn send_error_close(&mut self, poller: &Poller, now: Instant, status: &str, retry: Option<u64>, body: &str) -> ConnStep {
         let mut buf = [0u8; 512];
         let n = { let mut c = io::Cursor::new(&mut buf[..]); let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n", body.len());
           if let Some(ra) = retry { let _ = write!(c, "Retry-After: {ra}\r\n"); } let _ = write!(c, "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}"); c.position() as usize };
         let s = self.send_slice(poller, now, &buf[..n]); self.close_step(s)
     }
+    #[cold] #[inline(never)]
     fn send_head_reject(&mut self, poller: &Poller, now: Instant, rej: HeadReject) -> ConnStep {
         match rej {
             HeadReject::BadRequest(msg) => self.send_error_close(poller, now, "400 Bad Request", None, msg),
@@ -758,10 +767,13 @@ fn apply_ws_sub_ops(topics: &mut HashMap<String, TopicSubs>, widx: usize, token:
         let sid = match &op { SubOp::Add(s, ..) | SubOp::Remove(s) => *s };
         if let Some(i) = conn.subs.iter().position(|s| s.sub_id == sid) { let ot = conn.subs.swap_remove(i).topic; topic_remove_from(topics, widx, &ot, token, sid); }
         if let SubOp::Add(sid, topic, channel, params, projected) = op {
-            conn.subs.push(WsSub { sub_id: sid, topic: topic.clone(), channel, params });
-            let entry = topics.entry(topic.clone()).or_insert_with(|| TopicSubs { subs: Vec::new(), needs_project: projected });
-            let first = entry.subs.is_empty(); entry.needs_project |= projected; entry.subs.push((token, sid));
-            if first { *write_unpoison(topic_workers()).entry(topic).or_insert(0) |= 1u64 << widx; }
+            if let Some(entry) = topics.get_mut(&topic) {
+                entry.needs_project |= projected; entry.subs.push((token, sid));
+            } else {
+                { let mut tw = write_unpoison(topic_workers()); if let Some(m) = tw.get_mut(&topic) { *m |= 1u64 << widx; } else { tw.insert(topic.clone(), 1u64 << widx); } }
+                topics.insert(topic.clone(), TopicSubs { subs: vec![(token, sid)], needs_project: projected });
+            }
+            conn.subs.push(WsSub { sub_id: sid, topic, channel, params });
         }
     }
     conn.subs_arr = None;
@@ -803,7 +815,8 @@ impl Worker {
             for sub in std::mem::take(&mut conn.subs) { topic_remove_from(&mut self.topics, self.idx, &sub.topic, token, sub.sub_id); let _ = submit_pool_job(&self.pools, self.idx, PoolJob::WsLeave { ws_ctx: ws_ctx.clone(), channel: sub.channel, params: sub.params }, false); }
         }
     }
-    fn deliver_bcast_batch(&mut self, msgs: impl IntoIterator<Item = Arc<BcastMsg>>) {
+    #[inline(never)]
+    fn deliver_bcast_batch(&mut self, msgs: &mut dyn Iterator<Item = Arc<BcastMsg>>) {
         let mut to_close = Vec::new();
         for msg in msgs {
             let Some(entry) = self.topics.get(&msg.topic) else { continue };
@@ -832,12 +845,12 @@ impl Worker {
     #[inline] fn drain_local_bcast(&mut self) {
         if self.topics.is_empty() { return; }
         let msgs = LOCAL_BCAST_Q.with(|q| { let mut v = q.borrow_mut(); if v.is_empty() { Vec::new() } else { std::mem::take(&mut *v) } });
-        if !msgs.is_empty() { self.deliver_bcast_batch(msgs); }
+        if !msgs.is_empty() { self.deliver_bcast_batch(&mut msgs.into_iter()); }
     }
     fn drain_inbox(&mut self) {
         self.inbox.drain_wake();
         if self.inbox.done_has.swap(false, Ordering::SeqCst) { let mut d = swap_queue(&mut self.done_buf, &self.inbox.done); for ev in d.drain(..) { self.handle_done_event(ev); } restore_queue(&mut self.done_buf, d); }
-        if self.inbox.bcast_has.swap(false, Ordering::SeqCst) { let mut b = swap_queue(&mut self.bcast_buf, &self.inbox.bcast); self.deliver_bcast_batch(b.drain(..)); restore_queue(&mut self.bcast_buf, b); }
+        if self.inbox.bcast_has.swap(false, Ordering::SeqCst) { let mut b = swap_queue(&mut self.bcast_buf, &self.inbox.bcast); self.deliver_bcast_batch(&mut b.drain(..)); restore_queue(&mut self.bcast_buf, b); }
         self.drain_local_bcast();
     }
     fn handle_done_event(&mut self, ev: DoneEvent) {
@@ -877,6 +890,7 @@ impl Worker {
         }
         for t in to_close { self.close_conn(t); }
     }
+    #[inline(never)]
     fn step_rx(&mut self, token: u64) -> ConnStep {
         let Worker { poller, inbox, idx, pools, cbs, rate_limiter, proxy_trust, timeouts, conns, topics, now, .. } = self;
         let Some(conn) = conns.get_mut(token).filter(|c| !c.close_after_tx && !c.in_flight) else { return ConnStep::Done };
@@ -896,7 +910,7 @@ impl Worker {
                 apply_ws_sub_ops(topics, *idx, token, conn, parse_ws_sub_ops(out.field(4)));
                 if consumed > 0 { conn.consume_rx(consumed); conn.timing.last_active = *now; }
                 conn.frag = Some(out.field(3).clone_st());
-                let sent = wire.as_bytes().is_empty() || conn.send_borrowed_parts(poller, *now, wire, None); Some(conn.finish_write(sent, flag == 0, consumed > 0, *now, timeouts.header))
+                let sent = conn.send_borrowed_parts(poller, *now, wire, None); Some(conn.finish_write(sent, flag == 0, consumed > 0, *now, timeouts.header))
             });
             return match inline_step {
                 Some(Some(step)) => step,
@@ -931,7 +945,7 @@ impl Worker {
         }
         let req_ip = if check.client_ip == normalize_ip(conn.ip_addr) { conn.ip_lean.clone() } else { mk_ip_lean(check.client_ip) };
         let avail = rx.len().saturating_sub(consume_len);
-        let inline_len = if avail > 0 && !rx[..head_end].starts_with(b"GET ") && !rx[..head_end].starts_with(b"HEAD ") { avail.min(MAX_INLINE_BODY_BYTES) } else { 0 };
+        let inline_len = if check.content_len > 0 && check.content_len <= avail && check.content_len <= MAX_INLINE_BODY_BYTES { check.content_len } else { 0 };
         let (head_ba, inline_body, inline_mode) = (LeanRef::from_ba(&rx[..head_end]), LeanRef::from_ba(&rx[consume_len..consume_len + inline_len]), if HTTP_BLOCKED.load(Ordering::Relaxed) { 2 } else { 1 });
         enum HeadRes { Step(ConnStep), DeferHead, DeferBody { cl: usize, keep_alive: bool, req: LeanRef } }
         let res = cbs.on_head.apply_io_5(head_ba, inline_body, req_ip.clone(), inline_mode, |act| match act.tag() {
@@ -1218,8 +1232,8 @@ mod tests {
             assert!(!inspect_request_head(non_probe.as_bytes(), peer, no_proxy).unwrap().is_health_probe);
         }
         // HTTP/1.0 without Host is allowed; duplicate identical Content-Length is allowed
-        assert!(inspect_request_head(b"GET /_qed/health HTTP/1.0", peer, no_proxy).is_ok());
-        assert!(inspect_request_head(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 5", peer, no_proxy).is_ok());
+        assert_eq!(inspect_request_head(b"GET /_qed/health HTTP/1.0", peer, no_proxy).unwrap().content_len, 0);
+        assert_eq!(inspect_request_head(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 5", peer, no_proxy).unwrap().content_len, 5);
         // Smuggling: Transfer-Encoding + Content-Length -> 400 Bad Request
         assert!(matches!(inspect_request_head(b"POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5", peer, no_proxy), Err(HeadReject::BadRequest(_))));
         assert!(matches!(inspect_request_head(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked", peer, no_proxy), Err(HeadReject::BadRequest(_))));
@@ -1238,7 +1252,20 @@ mod tests {
         ] {
             assert!(matches!(inspect_request_head(bad, peer, no_proxy), Err(HeadReject::BadRequest(_))), "expected 400 for {:?}", String::from_utf8_lossy(bad));
         }
-        assert!(inspect_request_head(b"GET / HTTP/1.1\r\nHost: [::1]:8000", peer, no_proxy).is_ok());
+        // Exact malformed-line error precedence (scan_crlf_line before fold/colon/name/value)
+        for (raw, want) in [
+            (&b"GET / HTTP/1.1\r\nHost: a\r\nBad Name: v\0x"[..], "invalid NUL byte in headers\r\n"),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nX-A: v\x07\nb", "bare LF in headers\r\n"),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nX-A: v\rb", "bare CR in headers\r\n"),
+            (b"GET / HTTP/1.1\r\nHost: a\r\n fold: 1", "obsolete line folding not allowed\r\n"),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nNoColon", "malformed header\r\n"),
+            (b"GET / HTTP/1.1\r\nHost: a\r\n: empty", "invalid header name\r\n"),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nX-A: v\x07b", "invalid header value\r\n"),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nX-A: v\x7fb", "invalid header value\r\n"),
+        ] {
+            assert_eq!(inspect_request_head(raw, peer, no_proxy), Err(HeadReject::BadRequest(want)), "raw={:?}", String::from_utf8_lossy(raw));
+        }
+        assert!(inspect_request_head(b"GET / HTTP/1.1\r\nHost: [::1]:8000\r\nX-Empty:  \t ", peer, no_proxy).is_ok());
         assert!(!rx_phase_cap_should_close(false, false, false, false));
         for (ws, pb, inf, cl) in [(true, false, false, false), (false, true, false, false), (false, false, true, false), (false, false, false, true)] {
             assert!(rx_phase_cap_should_close(ws, pb, inf, cl));

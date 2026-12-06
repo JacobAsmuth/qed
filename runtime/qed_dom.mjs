@@ -1,30 +1,33 @@
 import { mkOk, PUnit } from './qed_rt.mjs';
 
 const ok = mkOk, okU = () => ok(PUnit), safe = (fn) => { try { fn(); } catch (_) {} };
-const Q = () => { const g = (globalThis.__qed ||= {}); g.nodes ||= [null]; g.free ||= []; g.sig ||= new Map(); g.sigVals ||= new Map(); g.sigEv ||= new Map(); g.tmpls ||= [null]; return g; };
-const elOf = (i) => Q().nodes[i];
+const Q = () => { const g = (globalThis.__qed ||= {}); if (!g.tmpls) { g.nodes ||= [null]; g.free ||= []; g.sig ||= new Map(); g.sigVals ||= new Map(); g.sigEv ||= new Map(); g.tmpls = [null]; } return g; };
+const elOf = (i) => Q().nodes[i], byId = (id) => document.getElementById(id), isEl = (el) => el?.nodeType === 1, hasA = (el, k) => el.hasAttribute(k);
 
 const SVG_NS = 'http://www.w3.org/2000/svg', XLINK_NS = 'http://www.w3.org/1999/xlink', XML_NS = 'http://www.w3.org/XML/1998/namespace';
 const attrNS = (k) => k.startsWith('xlink:') ? XLINK_NS : k.startsWith('xml:') ? XML_NS : null;
 const attrLocal = (k) => k.slice(k.indexOf(':') + 1);
 const setAttr = (el, k, v, ns, loc) => ns ? (el.getAttributeNS(ns, loc) !== v && el.setAttributeNS(ns, k, v)) : (el.getAttribute(k) !== v && el.setAttribute(k, v));
+const remAttr = (el, k, ns = attrNS(k)) => ns ? el.removeAttributeNS(ns, attrLocal(k)) : el.removeAttribute(k);
 
-const managedAttrs = new WeakMap();
+const managedAttrs = new WeakMap(), EMPTY_SET = new Set();
 const allocSlot = (el, N, F) => { const slot = F.length > 0 ? F.pop() : N.length; N[slot] = el; return (el.__qedId = slot); };
 const nodeId = (el) => { if (!el) return 0; const g = Q(), N = g.nodes, id = el.__qedId; return (id !== undefined && N[id] === el) ? id : allocSlot(el, N, g.free); };
 const freeSlot = (cur, N, F) => { const id = cur.__qedId; if (id !== undefined && N[id] === cur) { N[id] = null; cur.__qedId = undefined; F.push(id); } };
 const closeDlg = (el) => { el.__qedClosing = true; el.addEventListener?.('close', () => { el.__qedClosing = false; }, { once: true }); safe(() => el.close?.()); };
 const setPopover = (el, on) => { const open = el.matches?.(':popover-open'); if (on && !open) safe(() => el.showPopover?.()); else if (!on && open) safe(() => el.hidePopover?.()); };
+const dropOne = (cur, { nodes, free, sig, sigVals }) => {
+  freeSlot(cur, nodes, free);
+  if (cur.localName === 'dialog' && cur.open) closeDlg(cur);
+  const s = cur.__qedSigs;
+  if (s) { for (const k of s) if (sig.get(k)?.el === cur) { sig.delete(k); sigVals.delete(k); } cur.__qedSigs = undefined; }
+};
 const dropNode = (el) => {
   if (!el) return;
-  const g = Q(), N = g.nodes, F = g.free;
-  if (el.__qedTmpl) { freeSlot(el, N, F); el.__qedSlots = undefined; return; }
-  for (const { sig, sigVals } = g, q = [el]; q.length > 0; ) {
-    const cur = q.pop(), s = cur.__qedSigs; freeSlot(cur, N, F);
-    if (cur.localName === 'dialog' && cur.open) closeDlg(cur);
-    if (s) { for (let i = 0; i < s.length; i++) if (sig.get(s[i])?.el === cur) { sig.delete(s[i]); sigVals.delete(s[i]); } cur.__qedSigs = undefined; }
-    if (cur.childNodes) for (let i = 0; i < cur.childNodes.length; i++) q.push(cur.childNodes[i]);
-  }
+  const g = Q();
+  if (el.__qedTmpl) { freeSlot(el, g.nodes, g.free); el.__qedSlots = undefined; return; }
+  if (!el.firstChild) return dropOne(el, g);
+  for (const q = [el]; q.length > 0; ) { const cur = q.pop(); dropOne(cur, g); if (cur.childNodes) for (let i = 0; i < cur.childNodes.length; i++) q.push(cur.childNodes[i]); }
 };
 
 const SYNC_ATTRS = new Set(['data-qed-modal', 'closedby', 'popover', 'data-qed-popover-open', 'data-qed-toasts', 'name', 'open', 'aria-live']);
@@ -47,9 +50,9 @@ const toastText = (n) => {
   return xs.join(' ');
 };
 const syncToasts = (el) => {
-  if (!el || el.nodeType !== 1 || !el.hasAttribute?.('data-qed-toasts')) return;
+  if (!isEl(el) || !el.hasAttribute?.('data-qed-toasts')) return;
   const hasNotify = typeof document !== 'undefined' && typeof document.ariaNotify === 'function', hasKids = el.childNodes.length > 0;
-  if (hasNotify && el.hasAttribute('aria-live')) el.removeAttribute('aria-live');
+  if (hasNotify && hasA(el, 'aria-live')) el.removeAttribute('aria-live');
   setPopover(el, el.isConnected && hasKids);
   if (el.isConnected && hasKids && hasNotify) for (const k of el.childNodes) if (!k.__qedNotified) {
     k.__qedNotified = true;
@@ -58,10 +61,10 @@ const syncToasts = (el) => {
   }
 };
 const syncEl = (el) => {
-  if (!el || el.nodeType !== 1) return;
+  if (!isEl(el)) return;
   const tag = el.localName;
   if (tag === 'dialog') {
-    if (el.hasAttribute('data-qed-modal') && el.isConnected) {
+    if (hasA(el, 'data-qed-modal') && el.isConnected) {
       if (!el.matches?.(':modal')) { if (el.open) { closeDlg(el); el.removeAttribute('open'); } safe(() => el.showModal?.()); }
       const cb = el.getAttribute('closedby');
       if ((cb === 'any' || cb === 'none') && !('closedBy' in (globalThis.HTMLDialogElement?.prototype || {})) && !el.__qedLD) {
@@ -71,17 +74,18 @@ const syncEl = (el) => {
         el.addEventListener('pointerup', (e) => { if (down && out(e) && el.open && el.getAttribute('closedby') === 'any') el.close?.(); down = false; });
         el.addEventListener('cancel', (e) => { if (el.getAttribute('closedby') === 'none') e.preventDefault(); });
       }
-    } else if (!el.hasAttribute('data-qed-modal') && el.matches?.(':modal')) closeDlg(el);
-  } else if (tag === 'details' && el.hasAttribute('name')) ensureDetailsName();
-  if (el.hasAttribute('popover')) {
-    if (el.hasAttribute('data-qed-toasts')) syncToasts(el);
-    else if (el.hasAttribute('data-qed-popover-open')) { if (el.isConnected && el.showPopover) { el.__qedPopOpen = true; setPopover(el, true); } }
+    } else if (!hasA(el, 'data-qed-modal') && el.matches?.(':modal')) closeDlg(el);
+  } else if (tag === 'details' && hasA(el, 'name')) ensureDetailsName();
+  if (hasA(el, 'popover')) {
+    if (hasA(el, 'data-qed-toasts')) syncToasts(el);
+    else if (hasA(el, 'data-qed-popover-open')) { if (el.isConnected && el.showPopover) { el.__qedPopOpen = true; setPopover(el, true); } }
     else if (el.__qedPopOpen) { el.__qedPopOpen = false; setPopover(el, false); }
   } else if (el.__qedPopOpen) el.__qedPopOpen = false;
 };
 const syncTree = (el) => {
-  if (!el || el.nodeType !== 1 || !el.isConnected) return;
-  syncEl(el); for (const q of el.querySelectorAll?.('dialog[data-qed-modal],details[name],[popover]') || []) syncEl(q);
+  if (!isEl(el) || !el.isConnected) return;
+  syncEl(el);
+  if (el.firstElementChild) for (const q of el.querySelectorAll?.('dialog[data-qed-modal],details[name],[popover]') || []) syncEl(q);
 };
 
 const nthChild = (el, idx) => { let c = el.firstChild; for (let i = 0; i < idx && c; i++) c = c.nextSibling; return c; };
@@ -102,7 +106,7 @@ const walkOrCreateText = (root, path) => {
 export const applySignalToEl = (el, attr, s) => {
   if (attr === 'value') { if (el.value !== s) el.value = s; }
   else if (attr === 'checked') { const on = (s !== '' && s !== 'false'); if (el.checked !== on) el.checked = on; }
-  else if (attr) { if (el.getAttribute(attr) !== s) el.setAttribute(attr, s); }
+  else if (attr) setAttr(el, attr, s);
   else if (el.textContent !== s) el.textContent = s;
 };
 const writeSlot = (t, tmpl, j, v) => {
@@ -125,10 +129,12 @@ const bindSig = (node, name, attr) => {
   return okU();
 };
 const toNameSet = (xs) => {
+  if (!xs) return EMPTY_SET;
   if (xs instanceof Set) return xs;
   if (typeof xs === 'string') return new Set(JSON.parse(xs));
   const s = new Set(); for (let cur = xs; cur?.t === 1; cur = cur.f[1]) s.add(cur.f[0]); return s;
 };
+const unlink = (p, c) => { dropNode(c); p.removeChild(c); syncToasts(p); };
 const insertSync = (p, c, fn) => {
   const f = c.nodeType === 11 || c.localName === '#fragment', kids = p.isConnected && f ? [...c.childNodes] : null;
   fn(); if (f) dropNode(c);
@@ -143,53 +149,54 @@ const mutAttr = (node, k, v) => {
   const el = elOf(node); if (!el) return okU();
   if (k === 'open' && el.localName === 'details') el.__qedOpen = v !== null;
   const ns = attrNS(k);
-  if (v === null) ns ? el.removeAttributeNS(ns, attrLocal(k)) : el.removeAttribute(k); else setAttr(el, k, v, ns, ns ? attrLocal(k) : k);
+  if (v === null) remAttr(el, k, ns); else setAttr(el, k, v, ns, ns ? attrLocal(k) : k);
   if (SYNC_ATTRS.has(k)) syncEl(el);
   return okU();
 };
 
 export const dom = {
   createElement(ns, tag) { const real = ns || (tag === 'svg' ? SVG_NS : ''); return ok(nodeId(real ? document.createElementNS(real, tag) : document.createElement(tag))); },
-  childNamespace(node) { const el = elOf(node); return ok(el?.namespaceURI === SVG_NS && el.localName !== 'foreignObject' ? SVG_NS : ''); },
+  childNamespace(n) { const e = elOf(n); return ok(e?.namespaceURI === SVG_NS && e.localName !== 'foreignObject' ? SVG_NS : ''); },
   createText(s) { return ok(nodeId(document.createTextNode(s))); }, createFragment() { return ok(nodeId(document.createDocumentFragment())); },
-  setAttribute(node, k, v) { return mutAttr(node, k, v); }, removeAttribute(node, k) { return mutAttr(node, k, null); },
-  retainAttributes(node, namesList) {
-    const el = elOf(node); if (!el?.attributes) return okU();
+  setAttribute(n, k, v) { return mutAttr(n, k, v); }, removeAttribute(n, k) { return mutAttr(n, k, null); },
+  retainAttributes(n, list) {
+    const el = elOf(n); if (!isEl(el)) return okU();
     const prevRaw = managedAttrs.get(el);
-    if (!prevRaw) { if (namesList && (typeof namesList === 'string' || namesList.t === 1)) managedAttrs.set(el, namesList); return okU(); }
-    const prev = toNameSet(prevRaw), names = toNameSet(namesList);
-    if (prev.has('value') && !names.has('value')) el.value = '';
-    if (prev.has('checked') && !names.has('checked')) el.checked = false;
+    if (!prevRaw) { if (list && (typeof list === 'string' || list.t === 1)) managedAttrs.set(el, list); return okU(); }
+    if (prevRaw === list) return okU();
+    const prev = toNameSet(prevRaw), names = toNameSet(list);
     let needSync = false;
-    for (const a of [...el.attributes]) if (prev.has(a.name) && !names.has(a.name)) {
-      if (a.name === 'open' && el.localName === 'details') el.__qedOpen = false;
-      if (SYNC_ATTRS.has(a.name)) needSync = true;
-      el.removeAttributeNS(a.namespaceURI, a.localName);
+    for (const k of prev) if (!names.has(k)) {
+      if (k === 'value') el.value = '';
+      else if (k === 'checked') el.checked = false;
+      else if (k === 'open' && el.localName === 'details') el.__qedOpen = false;
+      if (SYNC_ATTRS.has(k)) needSync = true;
+      remAttr(el, k);
     }
     names.size > 0 ? managedAttrs.set(el, names) : managedAttrs.delete(el);
     if (needSync) syncEl(el);
     return okU();
   },
-  getAttribute(node, k) { return ok(elOf(node)?.getAttribute(k) ?? ''); },
-  appState() { const s = globalThis.__qedHmrState; if (typeof s === 'string') { delete globalThis.__qedHmrState; return ok(s); } return ok(document.getElementById('qed-state')?.textContent ?? ''); },
-  clearHandlers(node) { const el = elOf(node); if (el?.attributes) for (const a of [...el.attributes]) if (a.name.startsWith('data-qed-on')) el.removeAttribute(a.name); return okU(); },
-  setValue(node, v) { const el = elOf(node); if (el && el.value !== v) el.value = v; return okU(); }, setChecked(node, on) { const el = elOf(node); if (el) el.checked = !!on; return okU(); },
-  setText(node, s) { const el = elOf(node); if (el && el.textContent !== s) el.textContent = s; return okU(); },
+  getAttribute(n, k) { return ok(elOf(n)?.getAttribute(k) ?? ''); },
+  appState() { const s = globalThis.__qedHmrState; if (typeof s === 'string') { delete globalThis.__qedHmrState; return ok(s); } return ok(byId('qed-state')?.textContent ?? ''); },
+  clearHandlers(n) { const e = elOf(n), at = e?.attributes; if (at) for (let i = at.length - 1; i >= 0; i--) { const k = at[i].name; if (k.startsWith('data-qed-on')) e.removeAttribute(k); } return okU(); },
+  setValue(n, v) { const e = elOf(n); if (e && e.value !== v) e.value = v; return okU(); }, setChecked(n, on) { const e = elOf(n); if (e) e.checked = !!on; return okU(); },
+  setText(n, s) { const e = elOf(n); if (e && e.textContent !== s) e.textContent = s; return okU(); },
   today() { const d = new Date(), p = (n) => (n < 10 ? '0' : '') + n; return ok(`${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`); },
   currentPath() { return ok(location.pathname + location.search); }, pushPath(p) { history.pushState({}, '', p); return okU(); },
-  appendChild(parent, child) { const N = Q().nodes, p = N[parent], c = N[child]; if (p && c) insertSync(p, c, () => p.appendChild(c)); return okU(); },
-  childAt(parent, index) { return ok(nodeId(elOf(parent)?.childNodes[index] ?? null)); }, childCount(parent) { return ok(elOf(parent)?.childNodes.length ?? 0); },
-  appRoot() { const r = document.getElementById('app')?.firstElementChild ?? null; if (r) syncTree(r); return ok(nodeId(r)); }, isConnected(node) { return ok(elOf(node)?.isConnected ? 1 : 0); },
-  removeChild(parent, index) { const p = elOf(parent), old = p?.childNodes[index]; if (old) { dropNode(old); p.removeChild(old); syncToasts(p); } return okU(); },
-  replaceChild(parent, index, newChild) { const N = Q().nodes, p = N[parent], c = N[newChild], old = p?.childNodes[index]; if (old && c) { if (old !== c) dropNode(old); insertSync(p, c, () => p.replaceChild(c, old)); } return okU(); },
-  insertBefore(parent, index, child) { const N = Q().nodes, p = N[parent]; if (p) placeBefore(p, N[child], p.childNodes[index] || null); return okU(); },
-  insertBeforeRef(parent, ref, child) { const N = Q().nodes; placeBefore(N[parent], N[child], ref ? N[ref] : null); return okU(); },
-  removeNode(parent, child) { const N = Q().nodes, p = N[parent], c = N[child]; if (p && c && c.parentNode === p) { dropNode(c); p.removeChild(c); syncToasts(p); } return okU(); },
-  clearChildren(parent) { const p = elOf(parent); if (p) { for (let c = p.firstChild; c; c = c.nextSibling) dropNode(c); p.replaceChildren ? p.replaceChildren() : (p.textContent = ''); syncToasts(p); } return okU(); },
-  mountRoot(node) { const root = document.getElementById('app'), el = elOf(node); if (root && el) { root.replaceChildren(el); syncTree(el); } return okU(); },
-  portSend(name, payload) { Q().ports?.[name]?.(payload); return okU(); },
-  bindSignal(node, name) { return bindSig(node, name, null); }, bindSignalAttr: bindSig,
-  getSigSlot(name) { return ok(Q().sigEv.get(name) || 0); }, setSigSlot(name, slot) { Q().sigEv.set(name, slot); return okU(); },
+  appendChild(p, c) { const N = Q().nodes, e = N[p], x = N[c]; if (e && x) insertSync(e, x, () => e.appendChild(x)); return okU(); },
+  childAt(p, i) { return ok(nodeId(elOf(p)?.childNodes[i] ?? null)); }, childCount(p) { return ok(elOf(p)?.childNodes.length ?? 0); },
+  appRoot() { const r = byId('app')?.firstElementChild ?? null; if (r) syncTree(r); return ok(nodeId(r)); }, isConnected(n) { return ok(elOf(n)?.isConnected ? 1 : 0); },
+  removeChild(p, i) { const e = elOf(p), o = e?.childNodes[i]; if (o) unlink(e, o); return okU(); },
+  replaceChild(p, i, n) { const N = Q().nodes, e = N[p], c = N[n], o = e?.childNodes[i]; if (o && c) { if (o !== c) dropNode(o); insertSync(e, c, () => e.replaceChild(c, o)); } return okU(); },
+  insertBefore(p, i, c) { const N = Q().nodes, e = N[p]; if (e) placeBefore(e, N[c], e.childNodes[i] || null); return okU(); },
+  insertBeforeRef(p, r, c) { const N = Q().nodes; placeBefore(N[p], N[c], r ? N[r] : null); return okU(); },
+  removeNode(p, c) { const N = Q().nodes, e = N[p], x = N[c]; if (e && x && x.parentNode === e) unlink(e, x); return okU(); },
+  clearChildren(p) { const e = elOf(p); if (e) { for (let c = e.firstChild; c; c = c.nextSibling) dropNode(c); e.replaceChildren ? e.replaceChildren() : (e.textContent = ''); syncToasts(e); } return okU(); },
+  mountRoot(n) { const r = byId('app'), e = elOf(n); if (r && e) { r.replaceChildren(e); syncTree(e); } return okU(); },
+  portSend(nm, pl) { Q().ports?.[nm]?.(pl); return okU(); },
+  bindSignal(n, nm) { return bindSig(n, nm, null); }, bindSignalAttr: bindSig,
+  getSigSlot(nm) { return ok(Q().sigEv.get(nm) || 0); }, setSigSlot(nm, slot) { Q().sigEv.set(nm, slot); return okU(); },
   compileRowTmpl(protoNode, slotPaths, slotAttrs, evPaths, evNames) {
     const g = Q(), proto = g.nodes[protoNode]; if (!proto) return ok(0);
     dropNode(proto);
@@ -199,23 +206,23 @@ export const dom = {
     const evWalkers = evPaths.map((p, i) => { const w = makeWalker(p); w(proto)?.setAttribute('data-qed-row-on-' + evNames[i], String(i)); return w; });
     return ok(g.tmpls.push({ proto, n, slotPaths, walkers, kinds, attrNames, attrNSs, attrLocals, evN: evPaths.length, evWalkers, evNames }) - 1);
   },
-  mountTmplRow(tmplId, vals) { const tmpl = Q().tmpls[tmplId]; return ok(tmpl ? nodeId(cloneAndInitRow(tmpl, vals)) : 0); },
-  mountTmplRows(parent, tmplId, valsPerRow) {
-    const g = Q(), p = g.nodes[parent], tmpl = g.tmpls[tmplId], m = valsPerRow.length, ids = new Array(m); ids.r = 1;
-    if (!p || !tmpl) { ids.fill(0); return ok(ids); }
+  mountTmplRow(id, vals) { const t = Q().tmpls[id]; return ok(t ? nodeId(cloneAndInitRow(t, vals)) : 0); },
+  mountTmplRows(p, id, rows) {
+    const g = Q(), e = g.nodes[p], t = g.tmpls[id], m = rows.length, ids = new Array(m); ids.r = 1;
+    if (!e || !t) { ids.fill(0); return ok(ids); }
     const N = g.nodes, F = g.free, frag = document.createDocumentFragment();
-    for (let i = 0; i < m; i++) { const el = cloneAndInitRow(tmpl, valsPerRow[i]); ids[i] = allocSlot(el, N, F); frag.appendChild(el); }
-    p.appendChild(frag); if (p.isConnected) syncToasts(p); return ok(ids);
+    for (let i = 0; i < m; i++) { const el = cloneAndInitRow(t, rows[i]); ids[i] = allocSlot(el, N, F); frag.appendChild(el); }
+    e.appendChild(frag); if (e.isConnected) syncToasts(e); return ok(ids);
   },
-  patchTmplRow(node, tmplId, newVals, oldVals) { const g = Q(), el = g.nodes[node], tmpl = g.tmpls[tmplId], slots = el?.__qedSlots; if (slots && tmpl) for (let j = 0; j < tmpl.n; j++) { const v = newVals[j]; if (!oldVals || oldVals[j] !== v) writeSlot(slots[j], tmpl, j, v); } return okU(); },
-  hydrateTmplRow(node, tmplId) {
-    const g = Q(), el = g.nodes[node], tmpl = g.tmpls[tmplId]; if (!el || !tmpl) return okU();
-    const slots = new Array(tmpl.n);
-    for (let j = 0; j < tmpl.n; j++) slots[j] = tmpl.kinds[j] === 0 ? walkOrCreateText(el, tmpl.slotPaths[j]) : tmpl.walkers[j](el);
-    for (let j = 0; j < tmpl.evN; j++) { const t = tmpl.evWalkers[j](el); if (t) { t.removeAttribute('data-qed-on-' + tmpl.evNames[j]); t.setAttribute('data-qed-row-on-' + tmpl.evNames[j], String(j)); } }
-    return (el.__qedSlots = slots, el.__qedTmpl = true, okU());
+  patchTmplRow(n, id, nv, ov) { if (ov === nv) return okU(); const g = Q(), el = g.nodes[n], t = g.tmpls[id], s = el?.__qedSlots; if (s && t) for (let j = 0; j < t.n; j++) { const v = nv[j]; if (!ov || ov[j] !== v) writeSlot(s[j], t, j, v); } return okU(); },
+  hydrateTmplRow(n, id) {
+    const g = Q(), el = g.nodes[n], t = g.tmpls[id]; if (!el || !t) return okU();
+    const s = new Array(t.n);
+    for (let j = 0; j < t.n; j++) s[j] = t.kinds[j] === 0 ? walkOrCreateText(el, t.slotPaths[j]) : t.walkers[j](el);
+    for (let j = 0; j < t.evN; j++) { const c = t.evWalkers[j](el); if (c) { c.removeAttribute('data-qed-on-' + t.evNames[j]); c.setAttribute('data-qed-row-on-' + t.evNames[j], String(j)); } }
+    return (el.__qedSlots = s, el.__qedTmpl = true, okU());
   },
-  wsOpen(connId, url, isBin) { Q().wsOpen?.(connId, url, !!isBin); return okU(); },
+  wsOpen(c, u, b) { Q().wsOpen?.(c, u, !!b); return okU(); },
   fetchStream: fwd('fetchStream'), httpSend: fwd('httpSend'), httpSendBytes: fwd('httpSendBytes'), effect: fwd('effect'),
   effectResult: fwd('effectResult'), wsSendBytes: fwd('wsSendBytes'), wsSendText: fwd('wsSendText'), wsClose: fwd('wsClose'),
 };

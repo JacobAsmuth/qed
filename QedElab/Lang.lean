@@ -642,6 +642,8 @@ def resolveBaseTypeTerm (baseId : Ident) : Term := match baseId.getId with
 
 @[noinline] def mkAppTermsPure (fn : Term) (args : Array Term) : PureQuotM Term := if args.isEmpty then pure fn else `($fn $args*)
 @[noinline, nospecialize] def mkAppTerms {m : Type → Type} [Monad m] [MonadQuotation m] (fn : Term) (args : Array Term) : m Term := runPureQuot (mkAppTermsPure fn args)
+@[noinline] def foldProjTermsPure (ref : Syntax) (base : Term) (fs : List Name) : PureQuotM Term :=
+  fs.foldlM (init := base) fun acc f => `(($acc).$(mkIdentFrom ref f):ident)
 
 @[noinline] def extractTupleProjectionsPure (tupleVar : Ident) (n : Nat) : PureQuotM (Array Term) :=
   let rec go : Nat → Term → Array Term → PureQuotM (Array Term)

@@ -79,9 +79,7 @@ def matchRowColRef? (hasScope hasUnqualCol : String → Bool) (u : Lean.Syntax) 
 section PureBuilders
 open Lean
 
-@[noinline] def mkAppC (fn : Name) (args : Array Term) : PureQuotM Term := mkAppTermsPure (mkCIdent fn) args
 @[noinline] def mkListTerm (ts : Array Term) : PureQuotM Term := if ts.isEmpty then pure (mkCIdent `List.nil) else `([$[$ts:term],*])
-@[noinline] def mkOptTerm : Option Term → PureQuotM Term | none => pure (mkCIdent `Option.none) | some t => mkAppC `Option.some #[t]
 @[noinline] def mkPairTerm (a b : Term) : PureQuotM Term := mkAppC `Prod.mk #[a, b]
 @[noinline] def mkFieldProjLam (tyId fId : Ident) : PureQuotM Term := `(fun (_r : $tyId) => _r.$fId)
 @[noinline] def mkSqlIdentTermPure (raw : String) : PureQuotM Term := mkAppC `Qed.Server.Db.SqlIdent.mk #[Syntax.mkStrLit raw, mkCIdent `rfl]
@@ -120,7 +118,7 @@ open Lean
 @[noinline] private def mkProjColIds (projCols : Array (Syntax × DbColumnInfo)) : PureQuotM Term := do
   mkListTerm (← Lang.mapPQ projCols fun (_, ci) => mkSqlIdentTermPure ci.name)
 @[noinline] private def mkOptSqlId (ci? : Option DbColumnInfo) : PureQuotM Term :=
-  match ci? with | none => pure (mkCIdent `Option.none) | some ci => do mkOptTerm (some (← mkSqlIdentTermPure ci.name))
+  match ci? with | none => pure (mkCIdent `Option.none) | some ci => do mkOptTermPure (some (← mkSqlIdentTermPure ci.name))
 @[noinline] private def mkProjEncRead (tbl : DbTableInfo) (projCols : Array (Syntax × DbColumnInfo)) : PureQuotM Term := do
   mkListTerm (← mkColsEncPairs tbl.tableName (projCols.map fun (_, ci) => (ci.name, ci.encKey?)) fun _ idx => Syntax.mkNumLit (toString idx))
 @[noinline] private def mkAndChainPQ (pfs : Array Term) : PureQuotM Term :=
@@ -550,7 +548,7 @@ private structure ParsedAggSpec where (specTerm decFnT : Term) (refCols : Array 
   | "sumWhere" =>
       if ps.size != 2 then mkDbErr u s!"`{hc.varName}.sumWhere(\"col\", r => ...)` expects a column and filter lambda"
       let ci ← parseAggColArg hc.tbl ps[0]!; let fltT ← lowerFlt ps[1]!
-      return some <| qctx.runPure do mkAppC `Qed.Server.Db.SqlExpr.aggFiltered #[mkCIdent `Qed.Server.Db.SqlAggKind.sum, ← mkOptTerm (some (← mkSqlIdentTermPure ci.name)), fltT]
+      return some <| qctx.runPure do mkAppC `Qed.Server.Db.SqlExpr.aggFiltered #[mkCIdent `Qed.Server.Db.SqlAggKind.sum, ← mkOptTermPure (some (← mkSqlIdentTermPure ci.name)), fltT]
   | "stringAgg" =>
       if ps.size != 2 then mkDbErr u s!"`{hc.varName}.stringAgg(\"col\", sep)` expects a column and separator"
       let ci ← parseAggColArg hc.tbl ps[0]!; let sepT ← lowerVal ps[1]!
@@ -559,7 +557,7 @@ private structure ParsedAggSpec where (specTerm decFnT : Term) (refCols : Array 
       | some kindNm =>
           if ps.size != 1 then mkDbErr u s!"`{hc.varName}.{meth}(\"col\")` expects 1 column argument"
           let ci ← parseAggColArg hc.tbl ps[0]!
-          return some <| qctx.runPure do mkAppC `Qed.Server.Db.SqlExpr.aggExpr #[mkCIdent kindNm, ← mkOptTerm (some (← mkSqlIdentTermPure ci.name))]
+          return some <| qctx.runPure do mkAppC `Qed.Server.Db.SqlExpr.aggExpr #[mkCIdent kindNm, ← mkOptTermPure (some (← mkSqlIdentTermPure ci.name))]
       | none => return none
 
 private def matchDefinerDbFnCall? (dbInfo : DatabaseInfo) (prefixes : Array String) (u : Syntax) : Option (DbFnInfo × String × Array Syntax) :=
@@ -869,7 +867,7 @@ def extractDbQueryChain? (calleeStx : Syntax) (rawArgs : Array Syntax) :
     | _ => mkDbErr ref s!"unknown query chain modifier `.{name}(...)` before `.{opName}(...)` (expected `.as`, `.where`, `.orderBy`, `.limit`, `.offset`, `.columns`, `.distinct`, `.forUpdate`, `.withScore`, `.join`, `.leftJoin`, `.fullJoin`, `.groupBy`, `.having`, `.window`, `.qualify`, `.recurse`, `.union`, `.unionAll`, `.intersect`, or `.except`)"
 
 @[noinline] private def lowerOptNat (qctx : PureQuotCtx) (lowerVal : Syntax → CommandElabM Term) (s? : Option Syntax) : CommandElabM Term :=
-  match s? with | none => pure (mkCIdent `Option.none) | some s => do let v ← lowerVal s; pure <| qctx.runPure do mkOptTerm (some (← `(($v : Nat))))
+  match s? with | none => pure (mkCIdent `Option.none) | some s => do let v ← lowerVal s; pure <| qctx.runPure do mkOptTermPure (some (← `(($v : Nat))))
 
 private structure DbCallCtx where
   (qctx : PureQuotCtx) (lowerValWithLocals : Array String → Syntax → CommandElabM Term)
@@ -924,7 +922,7 @@ private def DbCallCtx.definerUnfolds (c : DbCallCtx) : Array Ident :=
   return (predT, sqlW, isCross, ← mkPolProof c isCross c.tbl.hasCrossReadPolicy predT c.readPolId polKind polHint)
 
 @[noinline] private def lowerLimOff (c : DbCallCtx) (isOne : Bool) : CommandElabM (Term × Term) :=
-  if isOne then pure (c.q (mkOptTerm (some (Syntax.mkNumLit "1"))), (mkCIdent `Option.none : Term))
+  if isOne then pure (c.q (mkOptTermPure (some (Syntax.mkNumLit "1"))), (mkCIdent `Option.none : Term))
   else do pure (← lowerOptNat c.qctx c.lowerVal c.mods.limit?, ← lowerOptNat c.qctx c.lowerVal c.mods.offset?)
 
 @[noinline] private def mkProjColsDecFn (c : DbCallCtx) (projCols : Array (Syntax × DbColumnInfo))
@@ -1060,9 +1058,9 @@ private def DbCallCtx.definerUnfolds (c : DbCallCtx) : Array Ident :=
   if let some (fuRef, _) := c.mods.forUpdate? then
     unless c.inTx do mkDbErr fuRef "`.forUpdate(...)` can only be used inside a `db.transaction:` block (row locks are released immediately outside a transaction)"
     if isDist then mkDbErr fuRef "`.forUpdate(...)` cannot be combined with `.distinct()` (PostgreSQL forbids `SELECT DISTINCT ... FOR UPDATE`)"
-  let (distT, forUpdT) : Term × Term := (c.q (pure (quote isDist)), c.q (mkOptTerm (c.mods.forUpdate?.map fun (_, m) => mkCIdent m)))
+  let (distT, forUpdT) : Term × Term := (c.q (pure (quote isDist)), c.q (mkOptTermPure (c.mods.forUpdate?.map fun (_, m) => mkCIdent m)))
   let (ordT, ordExprsT, ordCols) ← parseSelectOrderBy c; let (scoreExpr?, scoreCols) ← parseWithScore c
-  let scoreOptT : Term := c.q (mkOptTerm scoreExpr?); let (limT, offT) ← lowerLimOff c isOne
+  let scoreOptT : Term := c.q (mkOptTermPure scoreExpr?); let (limT, offT) ← lowerLimOff c isOne
   let mkProjCall (sqlW pf colsT decT encT : Term) : Term := c.q do
     let qT ← mkAppC `Qed.Server.Db.SqlQuery.select #[c.tblSqlId, colsT, sqlW, ordT, limT, offT, distT, forUpdT, ordExprsT, scoreOptT]
     mkAppC (if isOne then `Qed.Server.Db.dbFindOneProj else `Qed.Server.Db.dbSelectProj) #[c.cfgId, qT, decT, pf, c.txOptT, encT, ← c.authTerm]
@@ -1130,7 +1128,7 @@ private def DbCallCtx.definerUnfolds (c : DbCallCtx) : Array Ident :=
     | some hRaw => do
         let some (_, gName, hBody) := parseLam1? hRaw "_grp" | mkDbErr hRaw s!"`.having(...)` expects a group lambda, e.g. `.having(g => g.{c.opName} >= 2)`"
         let hCtx : HavingLowerCtx := { varName := gName, aggField := c.opName, aggExprT := c.q (mkAppC `Qed.Server.Db.SqlExpr.groupAgg #[gOp, aggColIdOptT]), aggCol? := aggCol?.map Prod.snd, groupCols := groupNames, tbl := c.tbl }
-        pure <| c.q (mkOptTerm (some (← c.lowerSql #[] hBody (some hCtx))))
+        pure <| c.q (mkOptTermPure (some (← c.lowerSql #[] hBody (some hCtx))))
   let (_, sqlW, _, pf) ← parseWhereWithColPols c (groupNames ++ (aggCol?.map (fun (_, ci) => #[ci.name]) |>.getD #[]))
   return (c.q do
     let qT ← mkAppC `Qed.Server.Db.SqlQuery.groupAggregate #[gOp, c.tblSqlId, ← mkProjColIds groupCols, aggColIdOptT, sqlW, ordT, limT, offT, havingOptT]
@@ -1153,7 +1151,7 @@ private def mkAggColDecFn (c : DbCallCtx) (meth : String) (ci : DbColumnInfo) (c
 @[noinline] private def mkParsedAggSpec (c : DbCallCtx) (ref : Syntax) (pfx meth : String) (ps : Array Syntax) : CommandElabM ParsedAggSpec := do
   let colNames := c.tbl.columns.map (·.name)
   let mkSpec (kindNm : Name) (col? : Option DbColumnInfo) (sepT : Term) (flt? : Option Term) : Term := c.q do
-    mkAppC `Qed.Server.Db.SqlAggSpec.mk #[mkCIdent kindNm, ← mkOptSqlId col?, sepT, ← mkOptTerm flt?]
+    mkAppC `Qed.Server.Db.SqlAggSpec.mk #[mkCIdent kindNm, ← mkOptSqlId col?, sepT, ← mkOptTermPure flt?]
   let defSep : Term := c.q (mkAppC `Qed.Server.Db.SqlVal.text #[Syntax.mkStrLit ","])
   let parseFlt (fltStx : Syntax) : CommandElabM (Term × Array String) := do
     let some (#[rName], body) := parseLamParams? fltStx | mkDbErr fltStx s!"`{pfx}.{meth}(...)` filter expects a row lambda `r => ...`"
@@ -1208,7 +1206,7 @@ private def mkAggColDecFn (c : DbCallCtx) (meth : String) (ci : DbColumnInfo) (c
     | none => pure ((mkCIdent `Option.none : Term), (#[] : Array String))
     | some hRaw => do
         let some (#[gName], body) := parseLamParams? hRaw | mkDbErr hRaw "`.having(...)` expects a group lambda, e.g. `.having(g => g.count() >= 2)`"
-        pure (c.q (mkOptTerm (some (← c.lowerSql #[] body (some (mkMultiHavingCtx c gName groupNames))))), stxCollectGroupCols gName colNames body)
+        pure (c.q (mkOptTermPure (some (← c.lowerSql #[] body (some (mkMultiHavingCtx c gName groupNames))))), stxCollectGroupCols gName colNames body)
   let (ordT, ordCols) ← parseMultiAggOrderBy c groupNames c.mods.orderBy?
   let (limT, offT) ← lowerLimOff c false
   let (_, sqlW, _, pf) ← parseWhereWithColPols c (parsedAggs.foldl (init := (ordCols ++ havingCols).foldl pushUnique groupNames) fun acc a => a.refCols.foldl pushUnique acc)
@@ -1267,7 +1265,7 @@ private def mkAggColDecFn (c : DbCallCtx) (meth : String) (ci : DbColumnInfo) (c
     let decFnT : Term := match colInfo?, colStx? with
       | some ci, some cs => mkAggColDecFn c meth ci cs
       | _, _ => c.q `(Qed.Server.Db.FromSql.fromSql (α := Nat))
-    let specT := c.q do mkAppC `Qed.Server.Db.SqlWinSpec.mk #[mkCIdent kindNm, ← mkOptSqlId colInfo?, ← mkOptTerm (offOpt?.map fun n => Syntax.mkNumLit (toString n)), ← mkProjColIds partCols, wOrdT]
+    let specT := c.q do mkAppC `Qed.Server.Db.SqlWinSpec.mk #[mkCIdent kindNm, ← mkOptSqlId colInfo?, ← mkOptTermPure (offOpt?.map fun n => Syntax.mkNumLit (toString n)), ← mkProjColIds partCols, wOrdT]
     let touched := (partCols.map (·.2.name)) ++ wOrdCols ++ (colInfo?.map (fun ci => #[ci.name]) |>.getD #[])
     return (sAcc.push specT, dAcc.push (meth, decFnT), touched.foldl pushUnique cAcc)
   let (qualOptT, qualCols) ← match c.mods.qualify? with
@@ -1276,7 +1274,7 @@ private def mkAggColDecFn (c : DbCallCtx) (meth : String) (ci : DbColumnInfo) (c
         let some (params, body) := parseLamParams? qRaw | mkDbErr qRaw "`.qualify(...)` expects a lambda `(r, w0, ...) => ...`"
         if params.size != 1 + winSpecTs.size then mkDbErr qRaw s!"`.qualify(...)` expects {1 + winSpecTs.size} parameter(s) (row + {winSpecTs.size} window value(s)), got {params.size}"
         let rName := params[0]!; let extraVars := (Array.range winSpecTs.size).map fun i => (params[i + 1]!, s!"_w{i}")
-        pure (c.q (mkOptTerm (some (← c.lowerSql #[(rName, c.tbl, c.tbl.tableName)] body none extraVars))), stxCollectRowCols rName (c.tbl.columns.map (·.name)) body)
+        pure (c.q (mkOptTermPure (some (← c.lowerSql #[(rName, c.tbl, c.tbl.tableName)] body none extraVars))), stxCollectRowCols rName (c.tbl.columns.map (·.name)) body)
   let (ordSpecT, ordCols) ← parseWinOrderBy c c.mods.orderBy?; let (limT, offT) ← lowerLimOff c isOne
   let mkWinCall (colsT sqlW pf decFnT encT : Term) : Term := c.q do
     let qT ← mkAppC `Qed.Server.Db.SqlQuery.windowSelect #[c.tblSqlId, colsT, ← mkListTerm winSpecTs, sqlW, qualOptT, ordSpecT, limT, offT]
@@ -1423,7 +1421,7 @@ private def tupleElemProj (pVar : Ident) (i total : Nat) : PureQuotM Term := tup
     let (ljCol, rjCol) := st.fkCols?.elim ("id", "id") fun (lc, rc) => (lc.name, rc.name)
     mkAppC `Qed.Server.Db.SqlJoinStep.mk #[mkCIdent st.kind, Syntax.mkNumLit (toString st.leftIdx),
       ← mkSqlIdentTermPure (if st.cteDef?.isSome then st.aliasName else st.rightTbl.tableName),
-      ← mkListTerm (← Lang.mapPQ st.outCols mkSqlIdentTermPure), ← mkSqlIdentTermPure ljCol, ← mkSqlIdentTermPure rjCol, st.rSqlW, ← mkOptTerm st.onExpr?]
+      ← mkListTerm (← Lang.mapPQ st.outCols mkSqlIdentTermPure), ← mkSqlIdentTermPure ljCol, ← mkSqlIdentTermPure rjCol, st.rSqlW, ← mkOptTermPure st.onExpr?]
   let qT ← mkAppC `Qed.Server.Db.SqlQuery.joinSelect #[c.tblSqlId, c.allColsT, lSqlW, ← mkListTerm stepTs, ordT, limT, offT, ordExprsT, ← mkListTerm (resolvedSteps.filterMap (·.cteDef?))]
   let baseTy : Term ← if entryIsOpt 0 then `(Option $(c.rowTyId)) else pure (c.rowTyId : Term)
   let restTys ← Lang.mapIdxPQ resolvedSteps fun st idx => do
@@ -1606,7 +1604,7 @@ private def sameColSet (a b : Array String) : Bool := a.size == b.size && a.all 
     if c.opName == "insert" || c.opName == "insertOrIgnore" then
       let isIgn := c.opName == "insertOrIgnore"; let hasGuard := insertGuard?.isSome
       let insPolPf ← mkInsertPolicyProof c rowVar none insertGuard?
-      let guardOptT ← mkOptTerm (insertGuard?.map fun (_, sqlW, _) => sqlW)
+      let guardOptT ← mkOptTermPure (insertGuard?.map fun (_, sqlW, _) => sqlW)
       let colTypeTs : Term ← if hasGuard then mkColTypesPure c.tbl else pure (mkCIdent `List.nil)
       let firstColRetTs : Term ← if isIgn || hasGuard then mkListTerm (← match c.tbl.columns[0]? with | some c0 => pure #[← mkSqlIdentTermPure c0.name] | none => pure #[]) else pure (mkCIdent `List.nil)
       if !isIgn then mkAppC `Qed.Server.Db.dbInsert #[c.cfgId, ← mkAppC `Qed.Server.Db.SqlQuery.insert #[c.tblSqlId, pairTs, firstColRetTs, guardOptT, colTypeTs], rowVar, c.rowInvId, invPf, insPolPf, c.txOptT, encWriteT, quote hasGuard, ← c.authTerm]
@@ -1618,7 +1616,7 @@ private def sameColSet (a b : Array String) : Bool := a.size == b.size && a.all 
       let (updPolId, transInvId) := (c.tid c.tbl `UpdatePolicy, c.tid c.tbl `TransInv)
       let insPolArg : Term ← if c.tbl.hasCrossInsertPolicy then `(fun (_c : Qed.Server.RequestCtx) (_r : $(c.rowTyId)) => ∀ (_dbSnap : $(c.snapTyId?.get!)), $insPolId _dbSnap _c _r) else pure (insPolId : Term)
       let updHint := mkPolHint c.qualName "update" c.tbl.updatePolicyLabel "Ensure `.where(r => ...)` implies"
-      let qT ← mkAppC `Qed.Server.Db.SqlQuery.upsert #[c.tblSqlId, pairTs, conflictColTs, updColTs, ← mkOptTerm (if hasConflictWhere then some conflictSqlW else none), c.allColsT]
+      let qT ← mkAppC `Qed.Server.Db.SqlQuery.upsert #[c.tblSqlId, pairTs, conflictColTs, updColTs, ← mkOptTermPure (if hasConflictWhere then some conflictSqlW else none), c.allColsT]
       mkAppC `Qed.Server.Db.dbUpsert #[c.cfgId, qT, rowVar, c.tid c.tbl `decodeRow, c.rowInvId, c.tid c.tbl `rowInvBool, c.tid c.tbl `rowInvBool_sound,
         transInvId, conflictPredT, insPolArg, updPolId, c.ctxId, invPf, ← mkInsertPolicyProof c rowVar none none,
         ← mkDbProveTac #[updPolId] s!"update policy `{c.qualName}.update`" c.opQual updHint,
@@ -1644,7 +1642,7 @@ private def sameColSet (a b : Array String) : Bool := a.size == b.size && a.all 
     let invTac ← mkDbProveTac #[c.rowInvId] s!"table constraint `{c.qualName}.RowInv`" c.opQual "Guard the batch with `requires all r in rows: ...` or construct valid rows so every column `where` constraint and table `invariant` holds."
     let callT ← mkAppC `Qed.Server.Db.dbInsertMany
       #[c.cfgId, c.tblSqlId, c.allColsT, ← `(fun ($rVar:ident : $(c.rowTyId)) => $valTs), ← mkListTerm (← Lang.mapPQ conflictCols fun cc => mkSqlIdentTermPure cc.name),
-        quote isIgn, ← mkOptTerm (insertGuard?.map fun (_, sqlW, _) => sqlW), ← (if insertGuard?.isSome then mkColTypesPure c.tbl else pure (mkCIdent `List.nil)),
+        quote isIgn, ← mkOptTermPure (insertGuard?.map fun (_, sqlW, _) => sqlW), ← (if insertGuard?.isSome then mkColTypesPure c.tbl else pure (mkCIdent `List.nil)),
         rowsVar, c.tid c.tbl `decodeRow, c.rowInvId, c.tid c.tbl `rowInvBool, c.tid c.tbl `rowInvBool_sound,
         ← `(($invTac : ∀ $rVar:ident ∈ $rowsVar, $(c.rowInvId) $rVar)), ← mkInsertPolicyProof c rVar (some rowsVar) insertGuard?,
         c.txOptT, ← mkTblEncWritePure c.tbl, ← mkListTerm (← mkTblEncReadPure c.tbl), ← c.authTerm]
@@ -1786,7 +1784,7 @@ private structure UpdateFieldAcc where
       let mods ← parseChainModifiers opName prefixSteps; let (posArgs, namedArgs) ← splitCallArgs "database" rawArgs
       let c : DbCallCtx := {
         qctx, lowerValWithLocals, fnName, dbAlias, dbInfo, stx, tbl, opName, opQual := s!"{fnName} → {dbInfo.shortName}.{tbl.tableName}.{opName}",
-        cfgId, txOptT := qctx.runPure (mkOptTerm txIdTerm?), inTx := txIdTerm?.isSome, ctxId := ctxTerm?.getD ⟨(mkIdent `ctx).raw⟩,
+        cfgId, txOptT := qctx.runPure (mkOptTermPure txIdTerm?), inTx := txIdTerm?.isSome, ctxId := ctxTerm?.getD ⟨(mkIdent `ctx).raw⟩,
         rowTyId := mkIdentFrom stx tbl.rowTypeConst, rowInvId := mkIdentFrom stx (tbl.rowTypeConst ++ `RowInv),
         readPolId := mkIdentFrom stx (tbl.rowTypeConst ++ `ReadPolicy), tblSqlId, allColsT,
         snapTyId? := dbInfo.snapTypeConst?.map (mkIdentFrom stx), posArgs, namedArgs, mods, wrapField }

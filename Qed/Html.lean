@@ -157,10 +157,6 @@ theorem natToString_eq_repr (n : Nat) : natToString n = Nat.repr n := by
 
 end Qed.Str
 
--- Avoids `String.Slice` from Lean ≥ 4.30 `trimAscii` so JS bundles stay free of `Slice` primitives.
-def String.trimmed (s : String) : String :=
-  Qed.Str.ofListFast (((Qed.Str.toChars s |>.dropWhile Char.isWhitespace).reverse.dropWhile Char.isWhitespace).reverse)
-
 namespace Qed
 
 /-- Kernel-fast O(n) `ByteArray` equality over `List UInt8` (avoids `ByteArray.beq` ->
@@ -516,6 +512,16 @@ def sliceBytesFast (s : String) (lo hi : Nat) : String :=
   rw [hba, fromUtf8?_eq]
 
 end Str
+
+-- Avoids `String.Slice` from Lean ≥ 4.30 `trimAscii` so JS bundles stay free of `Slice` primitives.
+def _root_.String.trimmed (s : String) : String :=
+  let isWs (b : UInt8) : Bool := b == 32 || b == 9 || b == 10 || b == 13
+  let lo := scanByteUntil s (!isWs ·) 0
+  if lo == s.utf8ByteSize then ""
+  else
+    let rec rtrim : Nat → Nat
+      | 0 => 0 | h' + 1 => if h' < lo then h' + 1 else if isWs (nextByte s h') then rtrim h' else h' + 1
+    Str.sliceBytes s lo (rtrim s.utf8ByteSize)
 
 theorem utf8EncodeChar_le_127 (c : Char) (hc : c.toNat ≤ 127) : String.utf8EncodeChar c = [UInt8.ofNat c.toNat] := by
   unfold String.utf8EncodeChar; simp only [show c.val.toNat ≤ 127 from hc, ↓reduceIte]; rfl

@@ -117,7 +117,7 @@ private def parseSseBuffer (buf : String) : Array String × String :=
   let rec go (acc : Array String) : List String → Array String × String
     | [] => (acc, "") | [rem] => (acc, rem)
     | l :: ls => let t := l.trimmed
-        go (if t.startsWith "data:" then let p := (String.ofList (t.toList.drop 5)).trimmed; if !p.isEmpty && p != "[DONE]" then acc.push p else acc else acc) ls
+        go (if t.startsWith "data:" then let p := (Str.sliceBytes t 5 t.utf8ByteSize).trimmed; if !p.isEmpty && p != "[DONE]" then acc.push p else acc else acc) ls
   go #[] (buf.splitOn "\n")
 private def wsClosedStatus : Reconnect → SocketStatus | .off => .disconnected | _ => .failed "disconnected"
 private def resetSub (sub : WsSub Msg) : WsSub Msg := { sub with attempt := 0, pendingRetry := false, nextAtMs := 0 }

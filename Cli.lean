@@ -58,11 +58,6 @@ private structure BuildCliOpts where
   (dev noVerify prebuilt sourceMap noVerifyCache : Bool := false)
   (mod? outDir? : Option String := none)
 
-private def modFlagSpec {σ : Type} (set : σ → String → σ) : CliFlagSpec σ :=
-  .val ["--mod"] fun o v =>
-    if Qed.Cloud.Protocol.isValidModuleName v then .ok (set o v)
-    else .error s!"invalid `--mod` module name `{redactArg v}`"
-
 public def main (args : List String) : IO UInt32 := do
   let unknown : IO UInt32 := do IO.eprintln s!"unknown command: {" ".intercalate args}"; discard usage; return 1
   match args with
@@ -77,41 +72,29 @@ public def main (args : List String) : IO UInt32 := do
       if let some act := cloudCmds.lookup cmd then runExceptCmd (act rest)
       else match cmd with
         | "dev" =>
-            match parseCliFlags (σ := Option String) {
-              flags := [modFlagSpec fun _ v => some v],
-              allowPos := false,
-              unknownErr := fun f => s!"unknown `qed dev` flag: `{redactArg f}`",
-              missingErr := fun f => s!"missing argument for `qed dev` flag: `{redactArg f}`" } none rest with
+            match parseCliFlags (σ := Option String) (.forCmd "qed dev" [validModFlagSpec fun _ v => some v] false) none rest with
             | .ok (mod?, _) => cmdDev defaultBuildHooks mod?
             | .error e => IO.eprintln (red s!"✗ {e}"); return 1
         | "client" => cmdClient rest
         | "test" => cmdTest rest
         | "check" =>
-            match parseCliFlags (σ := Bool × Bool × Option String) {
-              flags := [
-                .bool ["--mem"] (fun (_, nvc, m) => (true, nvc, m)),
-                .bool ["--no-verify-cache"] (fun (rm, _, m) => (rm, true, m)),
-                modFlagSpec (fun (rm, nvc, _) v => (rm, nvc, some v))],
-              allowPos := false,
-              unknownErr := fun f => s!"unknown `qed check` flag: `{redactArg f}`",
-              missingErr := fun f => s!"missing argument for `qed check` flag: `{redactArg f}`" } (false, false, none) rest with
+            match parseCliFlags (σ := Bool × Bool × Option String) (.forCmd "qed check" [
+              .bool ["--mem"] (fun (_, nvc, m) => (true, nvc, m)),
+              .bool ["--no-verify-cache"] (fun (rm, _, m) => (rm, true, m)),
+              validModFlagSpec (fun (rm, nvc, _) v => (rm, nvc, some v))] false) (false, false, none) rest with
             | .ok ((runMem, noVerifyCache, mod?), _) => cmdCheck (runMem := runMem) (noVerifyCache := noVerifyCache) (mod? := mod?)
             | .error e => IO.eprintln (red s!"✗ {e}"); return 1
         | "build" =>
-            match parseCliFlags (σ := BuildCliOpts) {
-              flags := [
-                .bool ["--dev"] ({ · with dev := true }),
-                .bool ["--no-verify"] ({ · with noVerify := true }),
-                .bool ["--prebuilt"] ({ · with prebuilt := true }),
-                .bool ["--sourcemap"] ({ · with sourceMap := true }),
-                .bool ["--no-verify-cache"] ({ · with noVerifyCache := true }),
-                modFlagSpec (fun o v => { o with mod? := some v }),
-                .val ["--out"] (fun o v =>
-                  if !v.isEmpty && !v.startsWith "-" then .ok { o with outDir? := some v }
-                  else .error s!"invalid `--out` directory `{redactArg v}`")],
-              allowPos := false,
-              unknownErr := fun f => s!"unknown `qed build` flag: `{redactArg f}`",
-              missingErr := fun f => s!"missing argument for `qed build` flag: `{redactArg f}`" } {} rest with
+            match parseCliFlags (σ := BuildCliOpts) (.forCmd "qed build" [
+              .bool ["--dev"] ({ · with dev := true }),
+              .bool ["--no-verify"] ({ · with noVerify := true }),
+              .bool ["--prebuilt"] ({ · with prebuilt := true }),
+              .bool ["--sourcemap"] ({ · with sourceMap := true }),
+              .bool ["--no-verify-cache"] ({ · with noVerifyCache := true }),
+              validModFlagSpec (fun o v => { o with mod? := some v }),
+              .val ["--out"] (fun o v =>
+                if !v.isEmpty && !v.startsWith "-" then .ok { o with outDir? := some v }
+                else .error s!"invalid `--out` directory `{redactArg v}`")] false) {} rest with
             | .ok (o, _) =>
                 if (!o.noVerify && !o.prebuilt && o.outDir?.isNone) || o.dev then
                   cmdBuild defaultBuildHooks (prod := !o.dev) (skipVerify := o.noVerify) (sourceMap := o.sourceMap)

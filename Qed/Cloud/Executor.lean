@@ -23,6 +23,9 @@ structure GcpExecConfig where
   (healthBaseUrl? : Option String := none) (pollDelayMs : UInt32 := 250)
 deriving Inhabited
 
+def GcpExecConfig.effectiveRegions (cfg : GcpExecConfig) (regions : List GcpRegion) : List GcpRegion :=
+  if regions.isEmpty then [cfg.region] else regions
+
 def gcpCloudPlatformScope : String := "https://www.googleapis.com/auth/cloud-platform"
 
 def effectiveDeployerSaEmail? (cfg : GcpExecConfig) : Option String :=
@@ -116,7 +119,10 @@ private def isDangerousProjectRole (role : String) : Bool :=
 @[noinline] private def sendAndPoll (cfg : GcpExecConfig) (tok? : Option String) (req : GcpHttpRequest) (fuel := 180) (okSt := [200, 201]) : ExceptT String IO Unit := do
   pollLro cfg tok? (← liftE (sendGcpJson cfg req tok? okSt)).2 fuel
 @[noinline] private def forEachRegion (cfg : GcpExecConfig) (regions : List GcpRegion) (f : GcpRegion → ExceptT String IO Unit) : ExceptT String IO Unit :=
-  forListE (if regions.isEmpty then [cfg.region] else regions) f
+  forListE (cfg.effectiveRegions regions) f
+
+private def edgeRunBinding (key : DeployKey) : GcpIamBinding :=
+  { principal := .edgeRouter, role := .runInvoker, resource := .cloudRun key }
 
 private def readIamPolicy (cfg : GcpExecConfig) (tok? : Option String) (key : DeployKey) (r : GcpRegion) (res : GcpResource) :
     ExceptT String IO (List GcpIamBinding × List (String × String × GcpResource)) := do
@@ -124,7 +130,7 @@ private def readIamPolicy (cfg : GcpExecConfig) (tok? : Option String) (key : De
   return (← liftP (IamPolicyDoc.fromJson j)).partitionBindings cfg.edgeSaEmail cfg.builderSaEmail key res
 
 def observeGcpState (cfg : GcpExecConfig) (key : DeployKey) (knownDbs : List (String × DbCluster) := []) (regions : List GcpRegion := []) (assetsPublic : Bool := true) : IO (Except String GcpLiveSnapshot) := do
-  let (targetRegions, projId) := (if regions.isEmpty then [cfg.region] else regions, key.shard.projectFor key.env)
+  let (targetRegions, projId) := (cfg.effectiveRegions regions, key.shard.projectFor key.env)
   ExceptT.run do
     let tok? ← liftE (resolveToken cfg)
     let getOpt := getJsonOpt cfg tok?
@@ -156,7 +162,7 @@ def observeGcpState (cfg : GcpExecConfig) (key : DeployKey) (knownDbs : List (St
     let effDeployerSa := effectiveDeployerSaEmail? cfg
     let presentDenyPolicies ← [("deny-qed-run-public", false, [.runInvoke]), ("deny-qed-secrets-public", true, [.secretAccessor])].filterMapM fun (denyId, allowRt, perms) => do
       return (← getOpt (reqGetDenyPolicyById cfg.endpoints projId denyId)).bind fun dj => if isValidDenyPolicyDoc projId cfg.edgeSaEmail cfg.builderSaEmail effDeployerSa allowRt perms dj then some denyId else none
-    let edgeRunB : GcpIamBinding := { principal := .edgeRouter, role := .runInvoker, resource := .cloudRun key }
+    let edgeRunB := edgeRunBinding key
     let allRegBs := regionStates.map (·.2.1)
     let obsRunBs := (if !allRegBs.isEmpty && allRegBs.all (·.contains edgeRunB) then [edgeRunB] else []) ++ (allRegBs.flatMap fun bs => bs.filter (· != edgeRunB)).eraseDups
     return {
@@ -267,8 +273,8 @@ def executeAction (cfg : GcpExecConfig) (plan : GcpPlan) (imageUri : String) (di
           forListE runGrants fun b => if !existingTraffic.isEmpty || b.principal != .edgeRouter then mutateIamBindingInRegion cfg r tok? b true false else pure ()
     | .healthCheck key buildHash => forEachRegion cfg plan.regions (executeHealthCheckInRegion cfg · tok? key buildHash)
     | .shiftTraffic100 key buildHash =>
-        let edgeRunB : GcpIamBinding := { principal := .edgeRouter, role := .runInvoker, resource := .cloudRun key }
-        let preStates ← (if plan.regions.isEmpty then [cfg.region] else plan.regions).mapM fun r => do
+        let edgeRunB := edgeRunBinding key
+        let preStates ← (cfg.effectiveRegions plan.regions).mapM fun r => do
           let curJ? ← getJsonOpt cfg tok? (reqGetCloudRunService cfg.endpoints r key)
           let (kb, _) ← (try readIamPolicy cfg tok? key r (.cloudRun key) catch _ => pure ([], []))
           return (r, curJ?.elim [] parseAllTrafficTargets, kb.contains edgeRunB)

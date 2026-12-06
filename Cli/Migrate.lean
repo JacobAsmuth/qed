@@ -147,28 +147,15 @@ private def migrateUsage : String :=
 
 def emitDbSchemaBaseline (q : QedjsEnv) (mod : String) (deployName? dbName? : Option String := none)
     (skipVerify : Bool := false) (noVerifyCache : Bool := false) : ExceptT String IO SchemaBaseline := do
-  let planDir : FilePath := ".qed" / "plans"
-  IO.FS.createDirAll planDir
-  let planDirReal ← IO.FS.realPath planDir
-  let outPath : FilePath := planDir / s!"db_schema_{← Qed.Server.Prim.randomHex 16}.json"
   let skipQed ← liftIO ((!·) <$> isInRepo)
-  let args := (if noVerifyCache then #["--no-verify-cache"] else #[]) ++
-    #["--emit-db-schema", outPath.toString, mod] ++
-    (if skipVerify then #["--skip-verify"] else if skipQed then #["--skip-qed"] else #[]) ++
-    (deployName?.elim #[] fun d => #["--deploy", d]) ++
-    (dbName?.elim #[] fun d => #["--db", d])
-  let res ← liftIO <| try
-    let out ← IO.Process.output { cmd := q.bin.toString, args, env := #[("LEAN_PATH", some q.leanPath)] }
-    if out.exitCode != 0 then pure (.error s!"failed to extract compiled database schema: {(out.stderr ++ out.stdout).cliTrim}")
-    else do
-      let realOut ← IO.FS.realPath outPath
-      if !realOut.toString.startsWith (dirPrefix planDirReal) then
-        pure (.error s!"schema temp file resolved outside `{planDirReal}`")
-      else
-        let raw := (← IO.FS.readFile realOut).cliTrim
-        pure ((Json.parse raw).mapError (s!"invalid schema JSON: {·}") >>= fromJson)
-  finally removeIfExists outPath
-  liftP res
+  let j ← q.runTempJson (".qed" / "plans") s!"db_schema_{← Qed.Server.Prim.randomHex 16}.json"
+    "failed to extract compiled database schema" "invalid schema JSON" fun outPath =>
+      (if noVerifyCache then #["--no-verify-cache"] else #[]) ++
+      #["--emit-db-schema", outPath.toString, mod] ++
+      (if skipVerify then #["--skip-verify"] else if skipQed then #["--skip-qed"] else #[]) ++
+      (deployName?.elim #[] fun d => #["--deploy", d]) ++
+      (dbName?.elim #[] fun d => #["--db", d])
+  liftP (fromJson j)
 
 def loadSchemaBaselineFile (path : FilePath) : ExceptT String IO SchemaBaseline := do
   if !(← path.pathExists) then throw s!"schema baseline file not found: `{path}`"

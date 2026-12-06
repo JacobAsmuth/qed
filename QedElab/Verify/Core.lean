@@ -452,7 +452,7 @@ private def mkUnaryStrProof (fnConst thmName : Name) (resE csE : Expr) (argPf? :
   | none => return (resE, base)
   | some ap => return (resE, ← mkEqTrans (← mkCongrArg (mkConst fnConst) ap) base)
 
-private def mkBinCongr (fn2 aE bE : Expr) (aPf? bPf? : Option Expr) (base : Expr) : MetaM Expr := do
+def mkBinCongr (fn2 aE bE : Expr) (aPf? bPf? : Option Expr) (base : Expr) : MetaM Expr := do
   match aPf?, bPf? with
   | none, none => return base
   | some pa, none => mkEqTrans (← mkCongrFun (← mkCongrArg fn2 pa) bE) base
@@ -477,10 +477,11 @@ private def mkStrPushResPf (fn2 : Expr) (s : String) (c : Char) (sE cE : Expr) (
   let base := mkApp2 (mkConst ``Qed.Str.str_push_ofList_char) (toExpr s.toList) (toExpr c)
   return (toExpr (s.push c), ← mkBinCongr fn2 sE cE sPf? cPf? base)
 
-private def mkByteArrayMkExpr (s : String) : Expr :=
-  mkApp (mkConst ``ByteArray.mk) (mkApp2 (mkConst ``Array.mk [Level.zero]) (mkConst ``UInt8) (toExpr s.toByteArray.data.toList))
+def mkByteArrayMkExpr (bs : ByteArray) : Expr :=
+  mkApp (mkConst ``ByteArray.mk) (mkApp2 (mkConst ``Array.mk [Level.zero]) (mkConst ``UInt8) (toExpr bs.data.toList))
 
 private def getLitListAux {α : Type} (getElem? : Expr → Option α) (acc : List α) : Expr → Option (List α)
+  | .mdata _ inner => getLitListAux getElem? acc inner
   | .app (.const ``List.nil _) _ => some acc.reverse
   | .app (.app (.app (.const ``List.cons _) _) hd) tl =>
       match getElem? hd with | some x => getLitListAux getElem? (x :: acc) tl | none => none
@@ -513,17 +514,23 @@ private def getUInt8Lit? (e : Expr) : Option UInt8 :=
           else none
       | _ => none
 
-private def getByteArrayLit? : Expr → Option ByteArray
-  | .app (.const ``ByteArray.mk _) (.app (.app (.const ``Array.mk _) _) listE) =>
-      (getLitListAux getUInt8Lit? [] listE).map fun bs => ByteArray.mk bs.toArray
-  | _ => none
+def getByteArrayLit? (e : Expr) (allowStrUtf8 : Bool := false) : Option ByteArray :=
+  let e := e.consumeMData
+  if allowStrUtf8 && (e.isAppOfArity ``String.toUTF8 1 || e.isAppOfArity ``String.toByteArray 1) then
+    (Sym.getStringValue? e.appArg!).map String.toUTF8
+  else if e.isAppOfArity ``ByteArray.mk 1 then
+    let arr := e.appArg!.consumeMData
+    if arr.isAppOfArity ``Array.mk 2 || (allowStrUtf8 && arr.isAppOfArity ``List.toArray 2) then
+      (getLitListAux getUInt8Lit? [] arr.appArg!).map fun bs => ByteArray.mk bs.toArray
+    else none
+  else none
 
 private def simpEvalWith (isVal : Expr → Bool) (arg : Expr) : Simp.SimpM (Expr × Option Expr) := do
   if isVal arg then return (arg, none)
   let r ← Simp.simp arg
   return (r.expr, r.proof?)
 
-private def cbvEvalWith (isVal : Expr → Bool) (arg : Expr) : Sym.Simp.SimpM (Expr × Option Expr) := do
+def cbvEvalWith (isVal : Expr → Bool) (arg : Expr) : Sym.Simp.SimpM (Expr × Option Expr) := do
   if isVal arg then return (arg, none)
   match ← Sym.Simp.simp arg with
   | .rfl .. => return (arg, none)
@@ -582,7 +589,7 @@ builtin_simproc ↓ [simp, seval] qedReduceStrToChars (Qed.Str.toChars _) :=
 builtin_simproc ↓ [simp, seval] qedReduceStrCharLen (Qed.Str.charLen _) :=
   runSimpUnaryStr ``Qed.Str.charLen ``Qed.Str.charLen_ofList fun s _ => mkNatLit s.length
 builtin_simproc ↓ [simp, seval] qedReduceStringToByteArray (String.toByteArray _) :=
-  runSimpUnaryStr ``String.toByteArray ``Qed.Str.str_toByteArray_ofList_mk fun s _ => mkByteArrayMkExpr s
+  runSimpUnaryStr ``String.toByteArray ``Qed.Str.str_toByteArray_ofList_mk fun s _ => mkByteArrayMkExpr s.toByteArray
 builtin_simproc ↓ [simp, seval] qedReduceStringUtf8ByteSize (String.utf8ByteSize _) :=
   runSimpUnaryStr ``String.utf8ByteSize ``Qed.Str.str_utf8ByteSize_ofList fun s _ => mkNatLit s.utf8ByteSize
 builtin_simproc ↓ [simp, seval] qedReduceStringToLower (String.toLower _) :=
@@ -623,7 +630,7 @@ builtin_cbv_simproc ↓ qedCbvStrToChars (Qed.Str.toChars _) :=
 builtin_cbv_simproc ↓ qedCbvStrCharLen (Qed.Str.charLen _) :=
   runCbvUnaryStr ``Qed.Str.charLen ``Qed.Str.charLen_ofList fun s _ => Sym.share (mkNatLit s.length)
 builtin_cbv_simproc ↓ qedCbvStringToByteArray (String.toByteArray _) :=
-  runCbvUnaryStr ``String.toByteArray ``Qed.Str.str_toByteArray_ofList_mk fun s _ => Sym.share (mkByteArrayMkExpr s)
+  runCbvUnaryStr ``String.toByteArray ``Qed.Str.str_toByteArray_ofList_mk fun s _ => Sym.share (mkByteArrayMkExpr s.toByteArray)
 builtin_cbv_simproc ↓ qedCbvStringUtf8ByteSize (String.utf8ByteSize _) :=
   runCbvUnaryStr ``String.utf8ByteSize ``Qed.Str.str_utf8ByteSize_ofList fun s _ => Sym.share (mkNatLit s.utf8ByteSize)
 builtin_cbv_simproc ↓ qedCbvStringToLower (String.toLower _) :=
@@ -936,7 +943,7 @@ private def collectCompConsts (e : Expr) : Array Name :=
     proof terms before falling back to C++ kernel reduction. -/
 @[noinline] private def isHeavyBitwiseLoop (c : Name) : Bool :=
   c == `Qed.Crypto.sha256Bytes || c == `Qed.Crypto.hmacSha256Bytes ||
-  c.toString.endsWith ".sha256Pure" || c.toString.endsWith ".hmacSha256Pure"
+  Qed.Diag.nameHasDotLeaf c "sha256Pure" || Qed.Diag.nameHasDotLeaf c "hmacSha256Pure"
 
 /-- Build a structural congruence proof between two definitionally equal expressions that differ only
     under unfolded `@[reducible]` subterms (e.g. `instQedVal` vs `QedVal.mk`, `Unit` vs `PUnit`).
@@ -974,7 +981,7 @@ private def isAbbrevOrMatcher (env : Environment) (c : Name) : Bool :=
 
 private def tryBridgeEqStep (env : Environment) (target h2 : Expr) : MetaM Expr := do
   let some c := h2.getAppFn.constName? | return h2
-  unless c.toString.contains ".eq_" do return h2
+  unless Qed.Diag.nameHasSegmentPrefix c "eq_" do return h2
   let some (_, _, rhs) := (← inferType h2).eq? | return h2
   unless rhs != target do return h2
   let some head := rhs.getAppFn.constName? | return h2
@@ -1019,11 +1026,17 @@ private def bridgeCbvMatcherEq (env : Environment) : Nat → Expr → MetaM Expr
     withTheReader Core.Context (fun ctx =>
       let lim := if ctx.maxHeartbeats == 0 then cbvBudget else min ctx.maxHeartbeats cbvBudget
       { ctx with toCold := { ctx.toCold with initHeartbeats := hb, maxHeartbeats := lim } }) do
+      let fallbackCbvGoal : MetaM (Option Bool) := do
+        match ← Lean.Meta.Tactic.Cbv.cbvGoal g with
+        | none => return some true
+        | some g' =>
+            let t' ← g'.withContext do instantiateMVars (← g'.getType)
+            restoreState saved
+            return if t'.isConstOf ``False then some false else none
       match ← g.withContext (trySynthInstance (mkApp (mkConst ``Decidable) tgt)) with
       | .some decInst =>
           let decApp := mkApp2 (mkConst ``Decidable.decide) tgt decInst
-          let res ← g.withContext (Lean.Meta.Tactic.Cbv.cbvEntry decApp)
-          match res with
+          match ← g.withContext (Lean.Meta.Tactic.Cbv.cbvEntry decApp) with
           | .rfl .. =>
               if decApp.isConstOf ``Bool.true then
                 g.assign (mkApp3 (mkConst ``of_decide_eq_true) tgt decInst rflBoolTrue); return some true
@@ -1034,21 +1047,8 @@ private def bridgeCbvMatcherEq (env : Environment) : Nat → Expr → MetaM Expr
               if e'.isConstOf ``Bool.false then
                 restoreState saved; return some false
           restoreState saved
-          match ← Lean.Meta.Tactic.Cbv.cbvGoal g with
-          | none => return some true
-          | some g' =>
-              let t' ← g'.withContext do instantiateMVars (← g'.getType)
-              restoreState saved
-              if t'.isConstOf ``False then return some false
-              return none
-      | _ =>
-          match ← Lean.Meta.Tactic.Cbv.cbvGoal g with
-          | none => return some true
-          | some g' =>
-              let t' ← g'.withContext do instantiateMVars (← g'.getType)
-              restoreState saved
-              if t'.isConstOf ``False then return some false
-              return none)
+          fallbackCbvGoal
+      | _ => fallbackCbvGoal)
     (fun _ => do restoreState saved; return none)
 
 def tryDirectDecide (g : MVarId) : MetaM Bool := do
@@ -1277,27 +1277,32 @@ private def mentionsPrivOrNatRepr (d : DefinitionVal) : Bool :=
     u == ``Nat.repr || u == ``instToStringNat
   has d.type || has d.value
 
-private def hasDirectConst (e : Expr) (p : Name → Bool) : Bool :=
+def hasDirectConst (e : Expr) (p : Name → Bool) : Bool :=
   (e.find? fun sub => match sub with | .const c _ => p c | _ => false).isSome
 
-private def collectPrivUnfolds (env : Environment) (e : Expr) : Array Name :=
+private def collectUnfoldsDFS (depth limit : Nat) (e : Expr) (step : Name → Option Expr) : Array Name :=
   let rec go : Nat → Array Name → Std.HashSet Name → Array Name → Std.HashSet Name × Array Name
     | 0, _, seen, out => (seen, out)
     | depth' + 1, cs, seen, out =>
-        if out.size >= 32 then (seen, out)
+        if out.size >= limit then (seen, out)
         else cs.foldl (init := (seen, out)) fun (seen, acc) c =>
-          let isAuthHelper := match c with | .str _ "fromCtx" | .str _ "fromLookup" => true | _ => false
-          if acc.size >= 32 || seen.contains c || (!isAuthHelper && (env.getModuleIdxFor? c).isSome) then (seen, acc)
+          if acc.size >= limit || seen.contains c then (seen, acc)
           else
             let seen' := seen.insert c
-            match env.find? c with
-            | some (.defnInfo d) =>
-                let s := c.toString
-                if isAuthHelper || s.endsWith "_exec" || s.endsWith "_handler" || mentionsPrivOrNatRepr d then
-                  go depth' (collectCompConsts d.value) seen' (acc.push c)
-                else (seen', acc)
-            | _ => (seen', acc)
-  (go 4 (collectCompConsts e) {} #[]).2
+            match step c with
+            | some val => go depth' (collectCompConsts val) seen' (acc.push c)
+            | none => (seen', acc)
+  (go depth (collectCompConsts e) {} #[]).2
+
+private def collectPrivUnfolds (env : Environment) (e : Expr) : Array Name :=
+  collectUnfoldsDFS 4 32 e fun c =>
+    let (isAuth, isExec) := match c with
+      | .str _ s => (s == "fromCtx" || s == "fromLookup", s.endsWith "_exec" || s.endsWith "_handler")
+      | _ => (false, false)
+    if !isAuth && (env.getModuleIdxFor? c).isSome then none
+    else match env.find? c with
+      | some (.defnInfo d) => if isAuth || isExec || mentionsPrivOrNatRepr d then some d.value else none
+      | _ => none
 
 /-- Substitute `_ctx` and `Qed.Secret` `let`-bindings so private `AuthToken`/`Secret` projections
     can be eliminated by `simp` without duplicating `_env`, `_st`, `_ev`, or `result` `let`-bindings. -/
@@ -1326,21 +1331,10 @@ private def isLocalPureWrapper (env : Environment) (c : Name) : Option ConstantI
 /-- Collect up to 6 small pure local-module definitions along the path from `e` to a
     `ByteArray.beq` or `*Fast` codec so `tryNormKernelGround` can rewrite them before kernel check. -/
 private def collectLocalNormUnfolds (env : Environment) (e : Expr) : Array Name :=
-  let rec go : Nat → Array Name → Std.HashSet Name → Array Name → Std.HashSet Name × Array Name
-    | 0, _, seen, out => (seen, out)
-    | depth' + 1, cs, seen, out =>
-        if out.size >= 8 then (seen, out)
-        else cs.foldl (init := (seen, out)) fun (seen, acc) c =>
-          if acc.size >= 8 || seen.contains c then (seen, acc)
-          else
-            let seen' := seen.insert c
-            match isLocalPureWrapper env c with
-            | some (.defnInfo d) =>
-                if (findReachableConstPair env d.value isDeepKernelNormTarget).isSome then
-                  go depth' (collectCompConsts d.value) seen' (acc.push c)
-                else (seen', acc)
-            | _ => (seen', acc)
-  (go 3 (collectCompConsts e) {} #[]).2
+  collectUnfoldsDFS 3 8 e fun c =>
+    match isLocalPureWrapper env c with
+    | some (.defnInfo d) => if (findReachableConstPair env d.value isDeepKernelNormTarget).isSome then some d.value else none
+    | _ => none
 
 initialize normKernelSimpCache : IO.Ref (Std.HashMap (Name × Bool × Bool × Bool) SimpTheorems) ← IO.mkRef {}
 
@@ -1711,8 +1705,6 @@ private def staticInvNormNames : Array Name := #[
   ``decide_eq_true_eq, ``decide_eq_false_iff_not, ``beq_iff_eq, ``bne_iff_ne]
 
 @[noinline] def lowerStaticInvExpr (aliases : Array (String × Term)) (stx : Syntax) : Elab.Command.CommandElabM Term := do
-  let foldProjs (ref : Syntax) (base : Term) (fs : List Name) : ReaderT (Array String) Elab.Command.CommandElabM Term :=
-    fs.foldlM (init := base) fun acc f => `(($acc).$(mkIdentFrom ref f):ident)
   let hooks : Qed.Lang.LowerHooks (ReaderT (Array String) Elab.Command.CommandElabM) :=
     { Qed.Lang.LowerHooks.mkDefault (fun ref msg => throwErrorAt ref msg) with
       withLocals := fun names => withReader (· ++ names)
@@ -1725,7 +1717,7 @@ private def staticInvNormNames : Array Name := #[
         | root :: rest =>
             let rs := root.toString
             if locals.contains rs then pure ⟨id.raw⟩
-            else if let some (_, tgt) := aliases.find? (·.1 == rs) then foldProjs ref tgt rest
+            else if let some (_, tgt) := aliases.find? (·.1 == rs) then Qed.Lang.runPureQuot (Qed.Lang.foldProjTermsPure ref tgt rest)
             else if !rest.isEmpty then pure ⟨id.raw⟩
             else match rs with
               | "true" => if mode == .propInv then `(True) else `(true)
@@ -1859,12 +1851,12 @@ private def staticInvNormNames : Array Name := #[
   if expTy.getAppFn.isMVar then return ← Term.elabTermEnsuringType valStx (some expTy)
   let expWhnf ← whnf expTy
   unless expWhnf.isAppOfArity `Qed.Field 2 do return ← Term.elabTermEnsuringType valStx (some expTy)
-  let saved ← saveState; let preMsgs := (← Core.getMessageLog).toList.length
+  let saved ← saveState; let preMsgs := Qed.Diag.msgLogSize (← Core.getMessageLog)
   let direct? ← try
     let e ← Term.withoutErrToSorry <| Term.elabTermEnsuringType valStx (some expTy)
     Term.synthesizeSyntheticMVarsNoPostponing
     let e ← instantiateMVars e
-    pure (if (← Core.getMessageLog).toList.length == preMsgs && !e.hasMVar then some e else none)
+    pure (if Qed.Diag.msgLogSize (← Core.getMessageLog) == preMsgs && !e.hasMVar then some e else none)
   catch _ => pure none
   if let some direct := direct? then return direct
   restoreState saved

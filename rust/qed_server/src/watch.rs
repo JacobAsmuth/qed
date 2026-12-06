@@ -3,7 +3,7 @@
 use std::{collections::{HashMap, HashSet}, io::{Read, Write}, net::TcpStream, os::fd::AsRawFd, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, time::{Duration, Instant}};
 
 use crate::lean_ffi::*;
-use crate::{HandleTable, WakeFd, bind_loopback_nonblock, close_fd, lock_unpoison, poll_fds, rem_timeout_ms};
+use crate::{HandleTable, WakeFd, bind_loopback_nonblock, close_fd, lock_unpoison, poll_fds, rem_duration, rem_timeout_ms};
 
 const CHANGE_LEAN: u32 = 1;
 const CHANGE_CSS: u32 = 2;
@@ -30,11 +30,11 @@ fn walk_tree(dir: &Path, is_rt: bool, skip: &HashSet<String>, visit_files: bool,
 fn wait_with_coalesce(timeout_ms: u32, mut mask: u32, mut poll_once: impl FnMut(Duration) -> Result<Option<u32>, ()>) -> u32 {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
     while mask == 0 {
-        let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { return 0 };
+        let Some(rem) = rem_duration(deadline) else { return 0 };
         match poll_once(rem) { Err(()) => return CHANGE_ERROR, Ok(None) => return 0, Ok(Some(m)) => mask |= m }
     }
     let cap = Instant::now() + Duration::from_millis(120);
-    while let Some(rem) = cap.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) { match poll_once(rem.min(Duration::from_millis(35))) { Ok(Some(m)) => mask |= m, _ => break } }
+    while let Some(rem) = rem_duration(cap) { match poll_once(rem.min(Duration::from_millis(35))) { Ok(Some(m)) => mask |= m, _ => break } }
     mask
 }
 
@@ -139,7 +139,7 @@ mod os_watch {
 static WATCHERS: HandleTable<Arc<Mutex<os_watch::OsWatcher>>> = HandleTable::new();
 static SSE_HUBS: HandleTable<Arc<SseHub>> = HandleTable::new();
 
-struct SseHub { closed: AtomicBool, wake: WakeFd, last_frame: Mutex<Option<Vec<u8>>>, clients: Mutex<Vec<TcpStream>> }
+struct SseHub { closed: AtomicBool, wake: WakeFd, last_frame: Mutex<Option<Arc<[u8]>>>, clients: Mutex<Vec<TcpStream>> }
 impl SseHub {
     fn new(clients: Vec<TcpStream>) -> Self { Self { closed: AtomicBool::new(false), wake: WakeFd::new(), last_frame: Mutex::new(None), clients: Mutex::new(clients) } }
     fn format_frame(payload: &str) -> Vec<u8> {
@@ -149,7 +149,7 @@ impl SseHub {
     }
     fn write_all(s: &mut TcpStream, mut data: &[u8]) -> bool { while !data.is_empty() { match s.write(data) { Ok(n @ 1..) => data = &data[n..], Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue, _ => return false } } true }
     fn broadcast(&self, frame: &[u8]) { lock_unpoison(&self.clients).retain_mut(|s| Self::write_all(s, frame)); }
-    fn publish(&self, payload: &str) { let frame = Self::format_frame(payload); *lock_unpoison(&self.last_frame) = Some(frame.clone()); self.broadcast(&frame); }
+    fn publish(&self, payload: &str) { let frame: Arc<[u8]> = Self::format_frame(payload).into(); *lock_unpoison(&self.last_frame) = Some(frame.clone()); self.broadcast(&frame); }
     fn clear(&self) { lock_unpoison(&self.clients).clear(); }
 }
 
@@ -159,7 +159,8 @@ fn handle_sse_connection(mut stream: TcpStream, hub: &Arc<SseHub>) {
     let Ok(n @ 1..) = stream.read(&mut req_buf) else { return };
     if req_buf[..n].starts_with(b"OPTIONS ") { let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n"); return; }
     const HDR: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\nX-Accel-Buffering: no\r\n\r\nretry: 500\n\n";
-    let ok = match lock_unpoison(&hub.last_frame).clone() { Some(f) => stream.write_all(&[HDR, &f].concat()), None => stream.write_all(HDR) }.is_ok();
+    let last = lock_unpoison(&hub.last_frame).clone();
+    let ok = stream.write_all(HDR).and_then(|()| last.as_deref().map_or(Ok(()), |f| stream.write_all(f))).is_ok();
     if !ok || stream.set_nonblocking(true).is_err() { return; }
     let mut clients = lock_unpoison(&hub.clients);
     if !hub.closed.load(Ordering::Acquire) && clients.len() < 64 { clients.push(stream); }

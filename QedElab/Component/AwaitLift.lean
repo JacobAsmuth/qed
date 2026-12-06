@@ -48,23 +48,6 @@ structure RewriteResult where mk ::
   (accum : RewriteAccum) (route? : Option RouteDecl) (starts : Array Term) (body : Term)
   (lets : Array CompLetDecl) (fns : Array CompFnDecl) (subscriptions : Array SubDecl)
 
-private def isClientEffectExpr (spec : ComponentSpec) (e : Syntax) : Bool :=
-  let u := unwrapParens1 e
-  isCollMutExpr u ||
-  isPlainCallTo (spec.fns.filter CompFnDecl.isMut |>.map (·.id.getId.eraseMacroScopes)) u ||
-  (!spec.queries.isEmpty && (matchInvalidateCall? u).isSome) ||
-  match matchIdentMethodCall? u with
-  | some (id, "emit", _) => spec.events.any (·.id.getId == id.getId.eraseMacroScopes)
-  | some (id, "send", _) =>
-      let nm := id.getId.eraseMacroScopes
-      spec.subscriptions.any (·.id.getId == nm) || spec.portOuts.any (·.id.getId == nm)
-  | some (id, m, _) =>
-      ["refetch", "invalidate", "update", "set"].contains m && spec.queries.any (·.id.getId == id.getId.eraseMacroScopes)
-  | _ =>
-      let isCmdChain (s : Syntax) : Bool := match extractDottedChain? s with
-        | some ("Cmd" :: _) | some ("Qed" :: "Cmd" :: _) => true | _ => false
-      isCmdChain u || (u.getKind == ``qedCall && isCmdChain (u.getArg 0))
-
 private def classifyCatchCase (validTags : Array String) (isOption : Bool) (cStx : Syntax) : CommandElabM (Array (CatchPatKind × Syntax × Array Syntax)) := do
   let body := suiteStmts (cStx.getArg 3)
   let checkTag (tagRef : Syntax) (tag : String) (binder? : Option Syntax) : CommandElabM (CatchPatKind × Syntax × Array Syntax) := do
@@ -213,7 +196,7 @@ private abbrev LiftRecFn := Array (Ident × Term) → Array (Ident × Term) → 
   let processArm (armOuter : Array (Ident × Term)) (ref : Syntax) (bodyRaw : Array Syntax) : CommandElabM (Array Syntax) := do
     if ac.isAutoResAssign || compBlockAlwaysReturns bodyRaw then
       return (← liftRec forCtorParams armOuter ac.localNames bodyRaw).1
-    let isFallback := bodyRaw.back?.any fun last => last.getKind == ``qedStmtExpr && !isClientEffectExpr ctx.spec (last.getArg 0)
+    let isFallback := bodyRaw.back?.any fun last => last.getKind == ``qedStmtExpr && !isCompEffectBaseExpr ctx.spec true true (last.getArg 0)
     if isFallback then
       let some restArr := restStmts?
         | throwErrorAt ref "`catch` arms on a `predict` `await` run after rollback and must end with `return`"

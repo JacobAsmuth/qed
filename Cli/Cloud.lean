@@ -32,28 +32,8 @@ private def loadCredentials? : IO (Option CloudCredentials) := do
   | some .file => return (← try pure (some (← IO.FS.readFile p)) catch _ => pure none).bind fun raw => (Json.parse raw.cliTrim >>= fromJson).toOption
   | _ => return none
 
-def hasSavedCredentials : IO Bool := (·.any (!·.token.isEmpty)) <$> loadCredentials?
-
 private def saveCredentials (c : CloudCredentials) : ExceptT String IO Unit := do
-  let p ← liftIO credentialsPath
-  if let some dir := p.parent then
-    if (← liftIO (symlinkType? dir)) == some .symlink then
-      throw s!"refusing to use symlinked credentials directory `{dir}`"
-    try IO.FS.createDirAll dir catch e => throw s!"failed to create credentials directory `{dir}`: {e}"
-    try IO.setAccessRights dir { user := { read := true, write := true, execution := true } }
-    catch e => throw s!"failed to set mode 0700 on `{dir}`: {e}"
-  if let some ty ← liftIO (symlinkType? p) then
-    if ty != .file then throw s!"refusing to overwrite symlink or non-regular credentials file `{p}`"
-  let tmp : FilePath := p.toString ++ s!".{← liftIO IO.monoNanosNow}.tmp"
-  if (← liftIO (symlinkType? tmp)).isSome then throw s!"refusing to overwrite existing temp file `{tmp}`"
-  try
-    IO.FS.writeFile tmp ""
-    IO.setAccessRights tmp { user := { read := true, write := true } }
-    IO.FS.writeFile tmp ((toJson c).render ++ "\n")
-    IO.FS.rename tmp p
-  catch e =>
-    liftIO (removeIfExists tmp)
-    throw s!"failed to securely write credentials file `{p}`: {e}"
+  writeFileAtomicChecked (← liftIO credentialsPath) ((toJson c).render ++ "\n") "credentials" "credentials file"
 
 private def validateCloudApiBase (raw : String) : Except String String :=
   let u := normalizeApiBase raw

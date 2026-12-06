@@ -3,7 +3,7 @@ use ring::{aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN}, 
     signature::{EcdsaKeyPair, KeyPair, RsaKeyPair, UnparsedPublicKey, VerificationAlgorithm, ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256}};
 
 use crate::lean_ffi::*;
-use crate::{close_fd, last_errno, open_cstr, read_fd, read_fd_uninit, read_unpoison, write_unpoison};
+use crate::{close_fd, last_errno, open_cstr, read_fd_uninit, read_unpoison, write_unpoison};
 
 const MAX_STATIC_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const KEY_CACHE_SLOTS: usize = 4;
@@ -62,24 +62,27 @@ fn read_static_ba(fd: libc::c_int, meta_len: usize) -> Option<(usize, *mut LeanO
     match alloc_ba_with(meta_len, |dst| {
         let mut filled = 0;
         while filled < dst.len() { match read_fd_uninit(fd, &mut dst[filled..]) { 0 => break, n if n > 0 => filled += n as usize, _ if last_errno() == libc::EINTR => {} _ => return Err(ReadErr::Io) } }
-        let (mut chunk, mut out) = ([0u8; 8192], Vec::new());
         if filled == meta_len {
+            let (mut chunk, mut out) = ([MaybeUninit::<u8>::uninit(); 8192], Vec::new());
             loop {
-                match read_fd(fd, &mut chunk) {
+                match read_fd_uninit(fd, &mut chunk) {
                     0 => break,
                     k if k > 0 => {
+                        let k = k as usize;
                         if out.is_empty() {
                             if (filled as u64) + (k as u64) > MAX_STATIC_FILE_BYTES { return Err(ReadErr::Io); }
-                            out.reserve(filled + k as usize + 1024); out.extend(dst[..filled].iter().map(|b| unsafe { b.assume_init() }));
+                            out.reserve(filled + k + 1024); out.extend_from_slice(unsafe { std::slice::from_raw_parts(dst.as_ptr() as *const u8, filled) });
                         }
-                        out.extend_from_slice(&chunk[..k as usize]); if (out.len() as u64) > MAX_STATIC_FILE_BYTES { return Err(ReadErr::Io); }
+                        out.extend_from_slice(unsafe { std::slice::from_raw_parts(chunk.as_ptr() as *const u8, k) });
+                        if (out.len() as u64) > MAX_STATIC_FILE_BYTES { return Err(ReadErr::Io); }
                     }
                     _ if last_errno() == libc::EINTR => {}
                     _ => return Err(ReadErr::Io),
                 }
             }
+            if !out.is_empty() { return Err(ReadErr::Grew(out)); }
         }
-        if out.is_empty() { Ok(filled) } else { Err(ReadErr::Grew(out)) }
+        Ok(filled)
     }) { Ok((ba, len)) => Some((len, ba)), Err(ReadErr::Grew(out)) => Some((out.len(), mk_ba(&out))), Err(ReadErr::Io) => None }
 }
 
@@ -89,16 +92,18 @@ struct KeyCacheEntry<V> { len: usize, raw: [u8; KEY_CACHE_MAX_KEY], val: V }
 struct KeyCache<V> { slots: Vec<KeyCacheEntry<V>>, order: [u8; KEY_CACHE_SLOTS] }
 impl<V> KeyCache<V> {
     const fn new() -> Self { Self { slots: Vec::new(), order: [0, 1, 2, 3] } }
-    fn get_or_try_insert<E>(&mut self, kb: &[u8], build: impl FnOnce(&[u8]) -> Result<V, E>) -> Result<&V, E> {
-        if let Some(rank) = (0..self.slots.len()).find(|&r| { let s = &self.slots[self.order[r] as usize]; ct_eq(&s.raw[..s.len], kb) }) {
-            if rank > 0 { self.order[..=rank].rotate_right(1); } return Ok(&self.slots[self.order[0] as usize].val);
+    fn promote(o: &mut [u8; KEY_CACHE_SLOTS], rank: usize, idx: u8) { for i in (1..=rank).rev() { o[i] = o[i - 1]; } o[0] = idx; }
+    #[inline(never)]
+    fn get_or_try_insert<E>(&mut self, kb: &[u8], build: fn(&[u8]) -> Result<V, E>) -> Result<&V, E> {
+        if let Some(r) = (0..self.slots.len()).find(|&r| { let s = &self.slots[self.order[r] as usize]; ct_eq(&s.raw[..s.len], kb) }) {
+            let idx = self.order[r]; if r > 0 { Self::promote(&mut self.order, r, idx); } return Ok(&self.slots[idx as usize].val);
         }
         let (val, len) = (build(kb)?, self.slots.len());
-        let idx = if len < KEY_CACHE_SLOTS { self.slots.push(KeyCacheEntry { len: 0, raw: [0; KEY_CACHE_MAX_KEY], val }); self.order[..=len].rotate_right(1); self.order[0] = len as u8; len }
-        else { let v = self.order[KEY_CACHE_SLOTS - 1] as usize; self.slots[v].val = val; self.order.rotate_right(1); v };
+        let idx = if len < KEY_CACHE_SLOTS { self.slots.push(KeyCacheEntry { len: 0, raw: [0; KEY_CACHE_MAX_KEY], val }); Self::promote(&mut self.order, len, len as u8); len }
+        else { let v = self.order[KEY_CACHE_SLOTS - 1]; self.slots[v as usize].val = val; Self::promote(&mut self.order, KEY_CACHE_SLOTS - 1, v); v as usize };
         let s = &mut self.slots[idx]; s.len = kb.len(); s.raw[..kb.len()].copy_from_slice(kb); Ok(&s.val)
     }
-    fn with<R, E>(tl: &'static LocalKey<RefCell<Self>>, kb: &[u8], build: impl FnOnce(&[u8]) -> Result<V, E>, f: impl FnOnce(&V) -> Result<R, E>) -> Result<R, E> {
+    fn with<R, E>(tl: &'static LocalKey<RefCell<Self>>, kb: &[u8], build: fn(&[u8]) -> Result<V, E>, f: impl FnOnce(&V) -> Result<R, E>) -> Result<R, E> {
         if kb.len() > KEY_CACHE_MAX_KEY { f(&build(kb)?) } else { tl.with(|c| f(c.borrow_mut().get_or_try_insert(kb, build)?)) }
     }
 }
@@ -108,9 +113,13 @@ thread_local! {
 }
 
 fn with_hmac_key<R>(kb: &[u8], f: impl FnOnce(&hmac::Key) -> R) -> R { KeyCache::with(&HMAC_KEY_CACHE, kb, |k| Ok::<_, std::convert::Infallible>(hmac::Key::new(hmac::HMAC_SHA256, k)), |k| Ok(f(k))).unwrap_or_else(|e| match e {}) }
+fn build_aead_key(raw: &[u8]) -> Result<LessSafeKey, &'static str> {
+    let mut ctx = digest::Context::new(&digest::SHA256); ctx.update(b"qed-aead-aes256gcm-v1:"); ctx.update(raw);
+    Ok(LessSafeKey::new(UnboundKey::new(&AES_256_GCM, ctx.finish().as_ref()).map_err(|_| "AEAD key init failed")?))
+}
 fn with_aead_key<R>(key: &[u8], f: impl FnOnce(&LessSafeKey) -> Result<R, &'static str>) -> Result<R, &'static str> {
     if key.is_empty() { return Err("encryption key must not be empty"); }
-    KeyCache::with(&AEAD_KEY_CACHE, key, |raw| { let mut ctx = digest::Context::new(&digest::SHA256); ctx.update(b"qed-aead-aes256gcm-v1:"); ctx.update(raw); Ok(LessSafeKey::new(UnboundKey::new(&AES_256_GCM, ctx.finish().as_ref()).map_err(|_| "AEAD key init failed")?)) }, f)
+    KeyCache::with(&AEAD_KEY_CACHE, key, build_aead_key, f)
 }
 fn aead_seal_parts(key: &[u8], aad: &[u8], pt_buf: &mut [u8]) -> Result<([u8; NONCE_LEN], ring::aead::Tag), &'static str> {
     with_aead_key(key, |lsk| {
@@ -154,17 +163,19 @@ ffi_export! {
     qed_server_priv_sign(alg: u8, key_obj: *mut LeanObj, msg_obj: *mut LeanObj) => {
         let (der, msg, rng) = (val(key_obj).as_bytes(), val(msg_obj).as_bytes(), SystemRandom::new());
         mk_io_except(match alg {
-            0 | 1 => (if alg == 0 { RsaKeyPair::from_pkcs8(der) } else { RsaKeyPair::from_der(der) }).map_err(|_| "failed to parse RSA private key").and_then(|kp| {
-                let mut sig = vec![0u8; kp.public().modulus_len()]; kp.sign(&RSA_PKCS1_SHA256, &rng, msg, &mut sig).map_err(|_| "RSA-SHA256 signing failed")?; Ok(sig)
-            }),
-            2 => ec_p256_pair(der, &rng, "invalid P-256 PKCS#8 private key").and_then(|kp| kp.sign(&rng, msg).map(|s| s.as_ref().to_vec()).map_err(|_| "ES256 signing failed")),
+            0 | 1 => (if alg == 0 { RsaKeyPair::from_pkcs8(der) } else { RsaKeyPair::from_der(der) }).map_err(|_| "failed to parse RSA private key").and_then(|kp| alloc_ba_with(kp.public().modulus_len(), |dst| {
+                dst.fill(MaybeUninit::new(0));
+                let out = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len()) };
+                kp.sign(&RSA_PKCS1_SHA256, &rng, msg, out).map_err(|_| "RSA-SHA256 signing failed")?; Ok(out.len())
+            }).map(|(ba, _)| ba)),
+            2 => ec_p256_pair(der, &rng, "invalid P-256 PKCS#8 private key").and_then(|kp| kp.sign(&rng, msg).map(|s| mk_ba(s.as_ref())).map_err(|_| "ES256 signing failed")),
             _ => Err("unsupported signing algorithm"),
-        }, |sig| mk_ba(&sig))
+        }, identity)
     };
     qed_server_ec_p256_keygen() => mk_io_except((|| -> Result<_, &'static str> {
         let rng = SystemRandom::new();
         let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).map_err(|_| "P-256 keygen failed")?;
-        let pb = ec_p256_pair(doc.as_ref(), &rng, "P-256 key parse failed")?.public_key().as_ref().to_vec();
+        let kp = ec_p256_pair(doc.as_ref(), &rng, "P-256 key parse failed")?; let pb = kp.public_key().as_ref();
         if pb.len() != 65 || pb[0] != 0x04 { return Err("unexpected P-256 public key format"); }
         Ok(mk_prod(mk_ba(doc.as_ref()), mk_prod(mk_ba(&pb[1..33]), mk_ba(&pb[33..65]))))
     })(), identity);

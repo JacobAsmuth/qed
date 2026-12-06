@@ -34,11 +34,13 @@ mutual
     | .element t₁ _ c₁, .element t₂ a₂ c₂ =>
         if t₁ = t₂ then
           let oldArr := c₁.toArray
-          let pick : Nat → Html msg → Option Nat :=
+          let keyIdx? : Option (Std.HashMap String Nat) :=
             match validatedKeyIndex c₁ with
-            | some index => if (validatedKeyIndex c₂).isSome then fun _ n => n.keyOf.bind (index[·]?) else fun i _ => if i < oldArr.size then some i else none
-            | none => fun i _ => if i < oldArr.size then some i else none
-          .patchElement a₂ (diffChildrenTR oldArr pick #[] 0 c₂).toList
+            | some index => if (validatedKeyIndex c₂).isSome then some index else none
+            | none => none
+          .patchElement a₂ (match keyIdx? with
+            | some index => diffChildrenTR oldArr (fun _ n => n.keyOf.bind (index[·]?)) #[] 0 c₂
+            | none => diffChildrenTR oldArr (fun i _ => if i < oldArr.size then some i else none) #[] 0 c₂).toList
         else .replace (.element t₂ a₂ c₂)
     | _, b => .replace b
   def diffChildrenTR (oldArr : Array (Html msg)) (pick : Nat → Html msg → Option Nat) (acc : Array (KeyedStep msg)) : Nat → List (Html msg) → Array (KeyedStep msg)
@@ -77,8 +79,8 @@ mutual
   theorem diff_apply : ∀ (a b : Html msg), applyPatch (diff a b) a = b
     | .element t₁ a₁ c₁, .element t₂ a₂ c₂ => by
         simp only [diff]; split
-        · rename_i ht; subst ht; simp only [applyPatch, applyChildrenTR_toList, diffChildrenTR_toList, List.nil_append]
-          exact congrArg (Html.element t₁ a₂) (diffChildren_apply c₁ _ 0 c₂)
+        · rename_i ht; subst ht; simp only [applyPatch, applyChildrenTR_toList, List.nil_append]
+          split <;> simp only [diffChildrenTR_toList, List.nil_append] <;> exact congrArg (Html.element t₁ a₂) (diffChildren_apply c₁ _ 0 c₂)
         · rfl
     | .text _, .text _ | .text _, .element .. | .element .., .text _ => rfl
   theorem diffChildren_apply (old : List (Html msg)) :

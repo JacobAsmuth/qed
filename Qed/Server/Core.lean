@@ -1594,18 +1594,8 @@ theorem verifyRouteAuth_bind {σ β : Type} (p : Principal) (spec : RouteAuthSpe
         | .error e => k (.error e)
         | .ok () => k (.ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.principal_withAuth, AuthToken.ofPrincipal]⟩)) := by
   unfold verifyRouteAuth
-  have h : ∀ (prog : ThreadProg σ (Except ApiError Unit)),
-      ((prog >>= fun r => Pure.pure (match r with
-        | .error e => .error e
-        | .ok () => .ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.principal_withAuth, AuthToken.ofPrincipal]⟩)) >>= k) =
-      (prog >>= fun r => match r with
-        | .error e => k (.error e)
-        | .ok () => k (.ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.principal_withAuth, AuthToken.ofPrincipal]⟩)) := by
-    intro prog; induction prog with
-    | pure a => cases a <;> rfl
-    | io eff next ih => exact congrArg (ThreadProg.io eff) (funext fun x => ih x)
-    | atomic step next ih => exact congrArg (ThreadProg.atomic step) (funext fun x => ih x)
-  exact h _
+  rw [threadProg_bind_assoc]
+  exact congrArg (ThreadProg.bind (verifyRouteAuthCheck spec ctx)) (funext fun r => by cases r <;> rfl)
 
 theorem verifyRouteAuth_bind_auth {σ β : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx)
     (k : Except ApiError { c : RequestCtx // c.auth.principal = p } → ThreadProg σ β) :

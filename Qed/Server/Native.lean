@@ -38,9 +38,9 @@ private def maxRespBodyBytes : Nat := 256 * 1024 * 1024
 private def readAtLeast (h : UInt64) (buf : ByteArray) (target : Nat) : IO (Except String ByteArray) :=
   readLoop h 16384 (fun b _ => if b.size >= target then .ok (some b) else .ok none) (fun _ => .error "truncated HTTP response body") buf 65536
 private def readCrlfLineAt (h : UInt64) (buf : ByteArray) (off : Nat) : IO (Except String (String × ByteArray × Nat)) :=
-  readLoop h 4096 (fun b _ => if let some pos := findCrlf b off then
+  readLoop h 4096 (fun b sf => if let some pos := findCrlf b sf then
       (String.fromUTF8? (b.extract off pos)).elim (.error "invalid UTF-8 in chunked framing") fun line => .ok (some (line, b, pos + 2))
-      else if b.size - off > 4096 then .error "chunked header line too long" else .ok none) (fun _ => .error "unexpected EOF in chunked framing") buf 256
+      else if b.size - off > 4096 then .error "chunked header line too long" else .ok none) (fun _ => .error "unexpected EOF in chunked framing") buf 256 (fun b s => max s (b.size - 1)) off
 private def drainChunkTrailers (h : UInt64) (rx : ByteArray) (off : Nat) : Nat → IO (Except String Bool)
   | 0 => return .error "too many chunked trailers"
   | fuel + 1 => do match ← readCrlfLineAt h rx off with
@@ -258,7 +258,9 @@ structure ResolvedDbTransport where (url : String) (ssrfGuard : Bool := false) d
 
 initialize appDbRegistry : Std.Mutex (Std.HashSet String) ← Std.Mutex.new {}
 private def checkOrRegisterAppDb (isDynamicExternal : Bool) (tr : ResolvedDbTransport) : IO (Except ApiError ResolvedDbTransport) := do
-  let k := match Db.PgWire.parsePgUrl tr.url with | .ok p => let lo := p.host.toLower; s!"pg:{if lo == "localhost" || lo == "::1" || lo == "[::1]" then "127.0.0.1" else lo}:{p.port}/{p.database}" | .error _ => s!"pgraw:{trimWs tr.url}"
+  let k := match Db.PgWire.parsePgUrl tr.url with
+    | .ok p => s!"pg:{if Db.PgWire.isLoopbackHost p.host then "127.0.0.1" else p.host.toLower}:{p.port}/{p.database}"
+    | .error _ => s!"pgraw:{trimWs tr.url}"
   if isDynamicExternal then
     if ← appDbRegistry.atomically (return (← get).contains k) then return .error (ApiError.forbidden "dynamic read-only database handle cannot target an application-owned database")
   else appDbRegistry.atomically (modify (·.insert k))
@@ -330,12 +332,17 @@ private def resolveDbConfig (cfg : Db.DbConfig) (cache? : Option DbResolveCache 
 @[inline] private def withResolvedDb {α : Type} (cfg : Db.DbConfig) (cache? : Option DbResolveCache) (f : ResolvedDbTransport → IO (Except ApiError α)) : IO (Except ApiError α) := do
   match ← resolveDbConfig cfg cache? with | .error e => return .error e | .ok tr => f tr
 
+private def allocHandle {α : Type} (box : Std.Mutex (UInt64 × Std.HashMap UInt64 α)) (v : α) : IO UInt64 :=
+  box.atomically <| modifyGet fun (n, m) => (n, (n + 1, m.insert n v))
+private def popHandle {α : Type} (box : Std.Mutex (UInt64 × Std.HashMap UInt64 α)) (id : UInt64) : IO (Option α) :=
+  box.atomically <| modifyGet fun (n, m) => match m[id]? with | some e => (some e, (n, m.erase id)) | none => (none, (n, m))
+private def putHandle {α : Type} (box : Std.Mutex (UInt64 × Std.HashMap UInt64 α)) (id : UInt64) (v : α) : IO Unit :=
+  box.atomically <| modify fun (n, m) => (n, m.insert id v)
+
 inductive PgTxEntry where | pending (dbCfg : Db.DbConfig) (conn : Db.PgWire.PgConn) (wasReused : Bool) (cfg : Db.PgWire.PgConnParams) (uid ptag claimsJson : String) | active (dbCfg : Db.DbConfig) (conn : Db.PgWire.PgConn)
 initialize pgTxBox : Std.Mutex (UInt64 × Std.HashMap UInt64 PgTxEntry) ← Std.Mutex.new (1, {})
-private def popPgTx (txId : UInt64) : IO (Option PgTxEntry) := pgTxBox.atomically <| modifyGet fun (n, m) => match m[txId]? with | some e => (some e, (n, m.erase txId)) | none => (none, (n, m))
-private def putPgTx (txId : UInt64) (e : PgTxEntry) : IO Unit := pgTxBox.atomically <| modify fun (n, m) => (n, m.insert txId e)
 @[inline] private def withPgTx {α : Type} (txId : UInt64) (f : PgTxEntry → IO (Except ApiError α)) : IO (Except ApiError α) := do
-  match ← popPgTx txId with | some e => f e | none => return .error (ApiError.internal "unknown or closed PostgreSQL transaction")
+  match ← popHandle pgTxBox txId with | some e => f e | none => return .error (ApiError.internal "unknown or closed PostgreSQL transaction")
 private def execPgTagAndRelease (conn : Db.PgWire.PgConn) (cmd : String) : IO (Except String String) := do
   let (res, conn') ← Db.PgWire.execSimpleOnConnTag conn cmd
   match res with | .ok (tag, cFinal) => Db.PgWire.releaseConn cFinal; return .ok tag | .error e => Db.PgWire.releaseConn { conn' with healthy := false }; return .error e
@@ -348,22 +355,15 @@ private def finishPgTxEntry (entry : PgTxEntry) (cmd : String) : IO (Except ApiE
   match entry with | .pending _ conn _ _ _ _ _ => do Db.PgWire.releaseConn conn; return .ok () | .active _ conn => finishPgTx conn cmd
 private def runPgBackfills (url : String) (ssrfGuard : Bool) (tables : List Db.TableSchema) (backfills : List Db.SqlQuery) : IO (Except ApiError Unit) := do
   if backfills.isEmpty then return .ok ()
-  let pgCfg ← match Db.PgWire.parsePgUrl url with | .ok c => pure c | .error e => return .error (ApiError.internal e)
-  let (conn, _) ← match ← Db.PgWire.acquireConn { pgCfg with ssrfGuard } with | .ok c => pure c | .error e => return .error (ApiError.internal e)
-  let cBegun ← match ← Db.PgWire.execSimpleOnConn conn "BEGIN" with
-    | (.ok c, _) => pure c | (.error e, c1) => Db.PgWire.releaseConn { c1 with healthy := false }; return .error (ApiError.internal s!"backfill BEGIN failed: {e}")
   let tbls := (backfills.filterMap fun | .update tbl _ _ _ => some tbl | _ => none).eraseDups
-  let execToggle (c : Db.PgWire.PgConn) (enable : Bool) : ExceptT (String × Db.PgWire.PgConn) IO Db.PgWire.PgConn := do
-    let verb := if enable then "ENABLE" else "DISABLE"
-    let ddl := String.intercalate "; " <| tbls.flatMap fun t => (tables.find? (·.name == t)).elim [] fun ts =>
-      let (rls, trg) := (if ts.hasAnyRls then [s!"ALTER TABLE {t.quoteIdent} {verb} ROW LEVEL SECURITY"] else [], if ts.rlsUpdateTrigger?.isSome then [s!"ALTER TABLE {t.quoteIdent} {verb} TRIGGER USER"] else [])
-      if enable then trg ++ rls else rls ++ trg
-    if ddl.isEmpty then pure c else match ← liftIO (Db.PgWire.execSimpleOnConn c ddl) with | (.ok c', _) => pure c' | (.error e, cErr) => throw (s!"backfill {verb} RLS failed: {e}", cErr)
-  match ← ExceptT.run do
-      let cAfter ← backfills.foldlM (init := ← execToggle cBegun false) fun c q => do
-        let (sql, params) := q.compile; match ← liftIO (Db.PgWire.execOnConn c sql params) with | (.ok (_, cN), _) => pure cN | (.error e, c') => throw (s!"backfill failed: {e}", c')
-      execToggle cAfter true
-  with | .error (msg, cErr) => discard <| execPgTagAndRelease cErr "ROLLBACK"; return .error (ApiError.internal msg) | .ok cEn => finishPgTx cEn "COMMIT"
+  let execToggle (enable : Bool) : Db.MigrateExec.TxM Unit := do
+    let ddl := "; ".intercalate <| tbls.flatMap fun t => (tables.find? (·.name == t)).elim [] fun ts =>
+      Db.MigrateExec.toggleTableGuardsSql t.raw ts.hasAnyRls ts.rlsUpdateTrigger?.isSome enable
+    if !ddl.isEmpty then Db.MigrateExec.txSimple ddl s!"backfill {if enable then "ENABLE" else "DISABLE"} RLS failed"
+  mapApi <| Db.MigrateExec.withPgTxConn url ssrfGuard true do
+    execToggle false
+    backfills.forM fun q => let (sql, params) := q.compile; discard <| Db.MigrateExec.txQuery sql params "backfill failed"
+    execToggle true
 initialize trgmEnsuredUrls : Std.Mutex (Std.HashSet String) ← Std.Mutex.new {}
 @[noinline] def migrateDatabase (cfg : Db.DbConfig) : IO (Except ApiError (List Db.MigrationStep)) := do
   if cfg.tables.isEmpty then return .ok []
@@ -385,7 +385,7 @@ initialize trgmEnsuredUrls : Std.Mutex (Std.HashSet String) ← Std.Mutex.new {}
       liftE (mapApi (Db.MigrateExec.verifyTwoRoleSeparation tr.url tr.ssrfGuard rRole))
     let execOptDdl (ddl : String) : ExceptT ApiError IO Unit := if ddl.isEmpty then pure () else liftE (mapApi (Db.PgWire.execDdl tr.url ddl tr.ssrfGuard))
     if !cfg.extensions.isEmpty then
-      if cfg.extensions.contains "vector" && (tr.url.contains "127.0.0.1" || tr.url.contains "localhost") then liftE (mapApi Db.PgWire.LocalPg.ensurePgvectorInstalled)
+      liftE (mapApi (Db.MigrateExec.ensureLocalPgvectorIfNeeded tr.url cfg.extensions))
       execOptDdl (Db.renderDatabaseExtensionsDdl cfg.extensions)
     let getCol (r : Db.DbRow) : Option String := match r[0]? with | some (Db.SqlVal.text s) => some s | _ => none
     let introspect (sql t : String) := liftE ((·.mapError fun e => ApiError.internal s!"postgres introspection failed: {e}") <$> Db.PgWire.execParameterized tr.url sql #[.text t] tr.ssrfGuard)
@@ -423,7 +423,7 @@ private def runAead (op : ByteArray → ByteArray → ByteArray → IO (Except S
   let (conn, wasReused) ← liftE (Db.PgWire.acquireConn cfg)
   let (uid?, ptag, claimsJson) := auth.rlsSessionTriple
   let entry := PgTxEntry.pending dbCfg conn wasReused cfg (uid?.getD "") ptag claimsJson
-  liftIO (pgTxBox.atomically <| modifyGet fun (n, m) => (n, (n + 1, m.insert n entry)))
+  liftIO (allocHandle pgTxBox entry)
 
 /-! ## Modular Runtime Capability Hooks (Enables Linker `--gc-sections` Pruning) -/
 
@@ -460,10 +460,6 @@ structure LiveProcEntry where
   stderrTask : Task (Except IO.Error String)
 
 initialize liveProcBox : Std.Mutex (UInt64 × Std.HashMap UInt64 LiveProcEntry) ← Std.Mutex.new (1, {})
-private def popLiveProc (id : UInt64) : IO (Option LiveProcEntry) :=
-  liveProcBox.atomically <| modifyGet fun (n, m) => match m[id]? with | some e => (some e, (n, m.erase id)) | none => (none, (n, m))
-private def putLiveProc (id : UInt64) (e : LiveProcEntry) : IO Unit :=
-  liveProcBox.atomically <| modify fun (n, m) => (n, m.insert id e)
 private def finishLiveProc (e : LiveProcEntry) (exitCode : UInt32) : IO ProcOutput := do
   let stdout ← match e.stdoutTask.get with | .ok s => pure s | .error _ => pure ""
   let stderr ← match e.stderrTask.get with | .ok s => pure s | .error _ => pure ""
@@ -484,23 +480,23 @@ private def waitLiveProcLoop (e : LiveProcEntry) (deadlineMs stepMs : Nat) : Nat
     let child ← IO.Process.spawn { cmd, args, cwd := cwd?.map System.FilePath.mk, env := envVars.toArray, stdin := .null, stdout := .piped, stderr := .piped }
     let stdoutTask ← IO.asTask child.stdout.readToEnd .dedicated
     let stderrTask ← IO.asTask child.stderr.readToEnd .dedicated
-    let pid ← liveProcBox.atomically <| modifyGet fun (n, m) => (n, (n + 1, m.insert n { child, stdoutTask, stderrTask }))
+    let pid ← allocHandle liveProcBox { child, stdoutTask, stderrTask }
     return .ok ⟨pid⟩
   catch e => return .error (ApiError.internal e.toString)
 @[noinline] private def execProcWait (h : ProcHandle) (timeoutMs : Nat) : IO (Except ApiError (Option ProcOutput)) := do
-  let some entry ← popLiveProc h.id | return .error (ApiError.internal "unknown or already finished process handle")
+  let some entry ← popHandle liveProcBox h.id | return .error (ApiError.internal "unknown or already finished process handle")
   try
     let code? ← if timeoutMs == 0 then entry.child.tryWait else do
       let deadline := (← IO.monoMsNow) + timeoutMs
       waitLiveProcLoop entry deadline 2 (timeoutMs / 2 + 4)
     match code? with
     | some code => return .ok (some (← finishLiveProc entry code))
-    | none => putLiveProc h.id entry; return .ok none
+    | none => putHandle liveProcBox h.id entry; return .ok none
   catch e =>
-    putLiveProc h.id entry
+    putHandle liveProcBox h.id entry
     return .error (ApiError.internal e.toString)
 @[noinline] private def execProcKill (h : ProcHandle) : IO (Except ApiError ProcOutput) := do
-  let some entry ← popLiveProc h.id | return .error (ApiError.internal "unknown or already finished process handle")
+  let some entry ← popHandle liveProcBox h.id | return .error (ApiError.internal "unknown or already finished process handle")
   try
     let code ← match ← entry.child.tryWait with
       | some c => pure c
@@ -513,15 +509,17 @@ private def waitLiveProcLoop (e : LiveProcEntry) (deadlineMs stepMs : Nat) : Nat
 @[inline] private def runBlkIo {α : Type} (sink : NativeSinkMode) (act : IO α) : IO (Except ApiError α) := do
   markBlocked sink; try .ok <$> act catch e => return .error (ApiError.internal e.toString)
 private def noDbErr : ApiError := ApiError.internal "database capability not enabled for this server"
+@[inline] private def withNativeDb {α : Type} (env : NativeSrvEnv) (sink : NativeSinkMode) (f : NativeDbHooks → IO (Except ApiError α)) : IO (Except ApiError α) :=
+  runBlk sink <| match env.caps.db? with | some h => f h | none => pure (.error noDbErr)
 
 @[implicit_reducible] def mkNativeServerInstCore (env : NativeSrvEnv) (sink : NativeSinkMode) : MonadServer IO where
   exec
     | .httpCall req => runBlk sink <| match env.caps.outbound? with | some h => h.execHttp env.gcpCache? env.ssrfGuard env.devExtOverrides req | none => pure (.error (ApiError.internal "outbound HTTP capability not enabled for this server"))
-    | .dbExec cfg q auth => runBlk sink <| match env.caps.db? with | some h => h.dbExec env.dbCache? cfg q auth | none => pure (.error noDbErr)
-    | .dbExecDdl cfg => runBlk sink <| match env.caps.db? with | some h => h.dbExecDdl cfg | none => pure (.error noDbErr)
-    | .dbTxBegin cfg auth => runBlk sink <| match env.caps.db? with | some h => h.dbTxBegin env.dbCache? cfg auth | none => pure (.error noDbErr)
-    | .dbTxExec _ tid q => runBlk sink <| match env.caps.db? with | some h => h.dbTxExec tid q | none => pure (.error noDbErr)
-    | .dbTxCommit _ tid => runBlk sink <| match env.caps.db? with | some h => h.dbTxCommit tid | none => pure (.error noDbErr)
+    | .dbExec cfg q auth => withNativeDb env sink (·.dbExec env.dbCache? cfg q auth)
+    | .dbExecDdl cfg => withNativeDb env sink (·.dbExecDdl cfg)
+    | .dbTxBegin cfg auth => withNativeDb env sink (·.dbTxBegin env.dbCache? cfg auth)
+    | .dbTxExec _ tid q => withNativeDb env sink (·.dbTxExec tid q)
+    | .dbTxCommit _ tid => withNativeDb env sink (·.dbTxCommit tid)
     | .dbTxRollback _ tid => runBlk sink <| match env.caps.db? with | some h => h.dbTxRollback tid | none => pure ()
     | .setCookie c => match sink with | .cookies ref | .split (some ref) _ => ref.modify (·.push c) | _ => pure ()
     | .sendSse ev => match sink with | .sse ref | .split _ (some ref) => ref.modify (·.push ev) | _ => pure ()
@@ -590,18 +588,18 @@ def NativeDbHooks.live : NativeDbHooks := {
     | .pending dbCfg conn wasReused pgCfg uid ptag claimsJson =>
         let (s, p) := q.compileForConfig dbCfg
         match ← Db.PgWire.beginSessionExec pgCfg conn wasReused uid ptag claimsJson s p (!q.isWrite) with
-        | .ok (dbRes, cNext) => putPgTx tid (.active dbCfg cNext); return .ok dbRes
+        | .ok (dbRes, cNext) => putHandle pgTxBox tid (.active dbCfg cNext); return .ok dbRes
         | .error (e, cAborted?) =>
-            if let some c := cAborted? then putPgTx tid (.active dbCfg c)
+            if let some c := cAborted? then putHandle pgTxBox tid (.active dbCfg c)
             return .error (ApiError.internal e)
     | .active dbCfg conn =>
         let (s, p) := q.compileForConfig dbCfg
         let (res, conn') ← Db.PgWire.execOnConn conn s p
         match res with
-        | .ok (dbRes, cNext) => putPgTx tid (.active dbCfg cNext); return .ok dbRes
-        | .error e => (if conn'.healthy then putPgTx tid (.active dbCfg conn') else Db.PgWire.releaseConn conn'); return .error (ApiError.internal e)
+        | .ok (dbRes, cNext) => putHandle pgTxBox tid (.active dbCfg cNext); return .ok dbRes
+        | .error e => (if conn'.healthy then putHandle pgTxBox tid (.active dbCfg conn') else Db.PgWire.releaseConn conn'); return .error (ApiError.internal e)
   dbTxCommit := fun tid => withPgTx tid (finishPgTxEntry · "COMMIT")
-  dbTxRollback := fun tid => do if let some entry ← popPgTx tid then discard <| finishPgTxEntry entry "ROLLBACK"
+  dbTxRollback := fun tid => do if let some entry ← popHandle pgTxBox tid then discard <| finishPgTxEntry entry "ROLLBACK"
   ensureAuthUsers := fun cfg => withResolvedDb cfg none fun tr => Db.MigrateExec.verifyAuthUsersTable tr.url tr.ssrfGuard cfg.name
   claimAuthUser := fun cfg sub => withResolvedDb cfg none fun tr => do
     (·.map (!·.rows.isEmpty)) <$> mapApi (Db.PgWire.execParameterized tr.url "INSERT INTO \"_qed_auth_users\" (\"sub\", \"created_at\") VALUES ($1, $2) ON CONFLICT (\"sub\") DO NOTHING RETURNING \"sub\"" #[.text sub, .int (Int.ofNat (← Prim.nowMs).toNat)] tr.ssrfGuard)
@@ -637,7 +635,7 @@ private def logAndRedactApiErr (devMode : Bool) (scope : String) (e : ApiError) 
   | .error errMsg => return ((readU32BE rawFrame 1).elim ByteArray.empty fun s => errWire (UInt32.ofNat s) errMsg, subs, #[])
   | .ok (.sub sid ch params) =>
       if ch.isEmpty || ch.utf8ByteSize > 256 then return (errWire sid "invalid channel name length", subs, #[])
-      let oldSub? := findSub sid; let subsNoOld := dropSub sid.toNat subs
+      let oldSub? := findSub sid; let subsNoOld := if oldSub?.isSome then dropSub sid.toNat subs else subs
       if let some (_, oldCh, oldParams) := oldSub? then discard <| wsDispatchFn ctx 3 oldCh oldParams ByteArray.empty
       let remOps := if oldSub?.isSome then #[Prim.WsSubOp.removeSub sid.toNat] else #[]
       if subsNoOld.size >= 64 then return (errWire sid "too many subscriptions on connection", subsNoOld, remOps)
@@ -657,18 +655,20 @@ private def logAndRedactApiErr (devMode : Bool) (scope : String) (e : ApiError) 
 private def stepWsRxLoop (wsDispatchFn : WsDispatchFn) (wsProjectFn? : Option WsProjectFn) (devMode : Bool) (ctx : RequestCtx) (rx : ByteArray) (off : Nat) (frag : WsFragState)
     (subs : WsSubs) (outWire : ByteArray) (ops : Array Prim.WsSubOp) : IO (Prim.WsStepOut WsFragState) := do
   let mkOut (c : Nat) (w : ByteArray) (cl : Nat) (f := frag) (o := ops) : Prim.WsStepOut WsFragState := { consumed := c, outWire := w, closeFlag := cl, fragState := f, subOps := o }
+  let catW (a b : ByteArray) := if a.isEmpty then b else if b.isEmpty then a else appendByteSlice a b
+  let catO (a b : Array Prim.WsSubOp) := if a.isEmpty then b else if b.isEmpty then a else a ++ b
   match decodeWsFrame rx off with
   | .needMore => return mkOut off outWire 0
-  | .protocolErr code => return mkOut rx.size (outWire ++ encodeWsCloseFrame code) 1
+  | .protocolErr code => return mkOut rx.size (catW outWire (encodeWsCloseFrame code)) 1
   | .frame fin opcode payload consumed =>
       if _ : consumed = 0 then return mkOut off outWire 0 else
-      let nextOff := off + consumed; let closeWith (code : UInt16) (f := frag) := pure (true, f, subs, outWire ++ encodeWsCloseFrame code, ops)
+      let nextOff := off + consumed; let closeWith (code : UInt16) (f := frag) := pure (true, f, subs, catW outWire (encodeWsCloseFrame code), ops)
       let dispatchMsg (op : UInt8) (data : ByteArray) (f : WsFragState) := do
         let (w', s', o') ← if op == 0x02 then handleMuxPayload wsDispatchFn wsProjectFn? devMode ctx data subs else pure (ByteArray.empty, subs, #[])
-        pure (false, f, s', outWire ++ w', ops ++ o')
+        pure (false, f, s', catW outWire w', catO ops o')
       let (close, frag', subs', outWire', ops') ←
         if opcode == 0x08 then closeWith 1000
-        else if opcode == 0x09 then pure (false, frag, subs, outWire ++ encodeWsFrame 0x0A payload, ops)
+        else if opcode == 0x09 then pure (false, frag, subs, catW outWire (encodeWsFrame 0x0A payload), ops)
         else if opcode == 0x0A then pure (false, frag, subs, outWire, ops)
         else if opcode == 0x01 || opcode == 0x02 then
           if frag.active then closeWith 1002 else if fin then dispatchMsg opcode payload frag else pure (false, { active := true, opcode, buf := payload }, subs, outWire, ops)
@@ -680,7 +680,6 @@ private def stepWsRxLoop (wsDispatchFn : WsDispatchFn) (wsProjectFn? : Option Ws
       else return mkOut nextOff outWire' (if close then 1 else 0) frag' ops'
 termination_by rx.size - off
 
-private def dropPrefixBytes (s : String) (byteLen : Nat) : String := if byteLen >= s.utf8ByteSize then "" else String.Pos.Raw.extract s ⟨byteLen⟩ ⟨s.utf8ByteSize⟩
 private def resolveAuthPrincipal (cfg : ServerConfig) (devMode : Bool) (oidcHooks? : Option NativeOidcHooks) (oidcRt? : Option Qed.Auth.Oidc.OidcRuntime) (bearer? : Option String) (cookies : List (String × String)) :
     IO (Option String × List (String × String) × AuthMethod) := do
   let pSecs := match oidcRt? with | some rt => if !rt.cfg.preparedSecrets.isEmpty then rt.cfg.preparedSecrets else cfg.preparedSecrets | none => cfg.preparedSecrets
@@ -811,7 +810,7 @@ private structure FullstackRt where
   (hasBlockingMethods ssrHasBlocking isStandalone isServerOnly : Bool)
 
 private def apiErrWireParts (devMode : Bool) (req : ParsedReqHead) (pathOnly : String) (e : ApiError) (cs : Array SetCookie) (extraHdrs : List (String × String) := []) : IO WireParts := do
-  return formatTextParts e.httpStatus.toNat (← logAndRedactApiErr devMode s!"{req.method} {pathOnly}" e) (req.method == "HEAD") req.keepAlive (extraHdrs ++ setCookieHeaders cs.toList)
+  return formatHttpParts e.httpStatus.toNat "text/plain; charset=utf-8" (← logAndRedactApiErr devMode s!"{req.method} {pathOnly}" e).toUTF8 (req.method == "HEAD") req.keepAlive false (extraHeaders := extraHdrs) (cookiesArr := cs)
 
 @[noinline] private def handleFsAuthRoute (fs : FullstackRt) (hooks : NativeOidcHooks) (rt : Qed.Auth.Oidc.OidcRuntime) (req : ParsedReqHead) (ctx : RequestCtx)
     (pathOnly : String) (isHead : Bool) (body : ByteArray) (corsHdrs : List (String × String)) : IO (Option WireParts) := do
@@ -841,7 +840,7 @@ private def apiErrWireParts (devMode : Bool) (req : ParsedReqHead) (pathOnly : S
   let isProtoCt (v : String) := let (lo, hi) := trimWsRange v 0 ((findByte v 0 59).getD v.utf8ByteSize); eqCIRange v lo hi "application/x-protobuf" 0 22
   if let .error (code, msg) := (do checkOriginAndFetchSite req fs.allowedOrigins? false "RPC" (!fs.fm.devMode) fs.allowDevLoopback; if req.dupCt || !req.contentType?.any isProtoCt then throw (415, "RPC requires Content-Type: application/x-protobuf") : Except (Nat × String) Unit) then
     return formatTextParts code msg isHead req.keepAlive secCors
-  let (res, cookies) ← fs.dispatchFn ctx (dropPrefixBytes pathOnly fs.rpcPrefixBytes) body
+  let (res, cookies) ← fs.dispatchFn ctx (Qed.Str.sliceBytes pathOnly fs.rpcPrefixBytes pathOnly.utf8ByteSize) body
   match res with
   | .ok respBytes => return if cookies.isEmpty && corsHdrs.isEmpty then formatOkProtoParts respBytes isHead req.keepAlive (!fs.fm.devMode) else formatHttpParts 200 "application/x-protobuf" respBytes isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := secCors) (cookiesArr := cookies)
   | .error apiErr => apiErrWireParts fs.fm.devMode req pathOnly apiErr cookies secCors
@@ -857,7 +856,7 @@ private def apiErrWireParts (devMode : Bool) (req : ParsedReqHead) (pathOnly : S
   let ssrDispatchBytes (reqMethod url : String) (reqBody : ByteArray) : IO (Except String ByteArray) := do
     let uPath := (findByte url 0 63).elim url fun q => String.Pos.Raw.extract url ⟨0⟩ ⟨q⟩
     if reqMethod == "POST" && uPath.startsWith fs.rpcPrefix then
-      match (← fs.dispatchFn ctx (dropPrefixBytes uPath fs.rpcPrefixBytes) reqBody).1 with
+      match (← fs.dispatchFn ctx (Qed.Str.sliceBytes uPath fs.rpcPrefixBytes uPath.utf8ByteSize) reqBody).1 with
       | .ok bs => return .ok bs | .error e => return .error (← logAndRedactApiErr fs.fm.devMode s!"SSR {uPath}" e)
     return .error s!"SSR unknown binary RPC endpoint: {url}"
   let (ssrStatus, headMeta, rawHtml) ← fs.ssrRender fs.docShell fs.fm.title fs.hostScript req.target ssrDispatchBytes ctx.userId

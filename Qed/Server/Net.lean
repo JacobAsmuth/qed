@@ -47,33 +47,27 @@ def findCrlfCrlf (ba : ByteArray) (start : Nat := 0) : Option Nat :=
   let rec go (i : Nat) : Option Nat := if h : i + 3 < ba.size then if ba[i] == 13 && ba[i + 1] == 10 && ba[i + 2] == 13 && ba[i + 3] == 10 then some i else go (i + 1) else none
   termination_by ba.size - i; go start
 
-@[specialize 2] private def anyUtf8ByteLoop (s : String) (p : UInt8 → Bool) (i : Nat) : Nat → Bool
-  | 0 => false | fuel + 1 => if h : i < s.utf8ByteSize then if p (s.getUTF8Byte ⟨i⟩ h) then true else anyUtf8ByteLoop s p (i + 1) fuel else false
-@[inline] private def anyUtf8Byte (s : String) (p : UInt8 → Bool) : Bool := anyUtf8ByteLoop s p 0 s.utf8ByteSize
-@[inline] private def isCtlNoTabByte (b : UInt8) : Bool := b == 13 || b == 10 || b == 127 || (b < 32 && b != 9)
-@[inline] private def isCtlOrTabByte (b : UInt8) : Bool := b < 32 || b == 127
-def hasCtlOrCrlf (s : String) (allowTab : Bool) : Bool := if allowTab then anyUtf8Byte s isCtlNoTabByte else anyUtf8Byte s isCtlOrTabByte
+@[inline] private def isSafeCtlTabByte (b : UInt8) : Bool := (b >= 32 && b != 127) || b == 9
+def hasCtlOrCrlf (s : String) (allowTab : Bool) : Bool :=
+  !(if allowTab then allBytesInRange isSafeCtlTabByte s 0 s.utf8ByteSize else allBytesInRange Qed.Server.isSafeHeaderByte s 0 s.utf8ByteSize)
 
-@[inline] private def isTokenByte (b : UInt8) : Bool :=
+@[inline] def isTokenByte (b : UInt8) : Bool :=
   (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 45 || (b >= 48 && b <= 57) ||
   (b > 32 && b < 127 && !(b == 40 || b == 41 || b == 60 || b == 62 || b == 64 || b == 44 || b == 59 || b == 58 ||
       b == 92 || b == 34 || b == 47 || b == 91 || b == 93 || b == 63 || b == 61 || b == 123 || b == 125))
-@[inline] private def isNonTokenByte (b : UInt8) : Bool := !isTokenByte b
-def isValidHttpToken (s : String) : Bool := s.utf8ByteSize > 0 && !anyUtf8Byte s isNonTokenByte
+def isValidHttpToken (s : String) : Bool := s.utf8ByteSize > 0 && allBytesInRange isTokenByte s 0 s.utf8ByteSize
 
 def parseStrictU64 (s : String) (maxVal : UInt64) : Option Nat := parseStrictU64Range s 0 s.utf8ByteSize maxVal
-
-@[inline] def hexByteVal (b : UInt8) : Option Nat :=
-  if b >= 48 && b <= 57 then some (b - 48).toNat else if b >= 97 && b <= 102 then some (b - 87).toNat
-  else if b >= 65 && b <= 70 then some (b - 55).toNat else none
 
 def parseHexSize (s : String) (maxVal : Nat := 268435456) : Option Nat :=
   let (lo, hi0) := trimRangeBytes isOwsByte s 0 ((findByte s 0 59).getD s.utf8ByteSize); let hi := min hi0 s.utf8ByteSize
   if lo >= hi then none
   else
     let rec go (i acc : Nat) : Option Nat :=
-      if h : i < hi then (hexByteVal (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _)))).bind fun d =>
-        if acc > (maxVal - d) / 16 then none else go (i + 1) (acc * 16 + d)
+      if h : i < hi then
+        let d := Qed.unhexByteVal (s.getUTF8Byte ⟨i⟩ (Nat.lt_of_lt_of_le h (Nat.min_le_right _ _)))
+        if d >= 16 then none
+        else let dn := d.toNat; if acc > (maxVal - dn) / 16 then none else go (i + 1) (acc * 16 + dn)
       else some acc
     termination_by min hi0 s.utf8ByteSize - i; go lo 0
 
@@ -170,7 +164,6 @@ theorem base64UrlEncode_safe (bs : ByteArray) : (Qed.Base64.encodeUrl bs).toList
 
 structure ParsedUrl where (isTls : Bool) (host : String) (isIpv6 : Bool) (port : UInt16) (pathAndQuery : String)
 
-private def parsePortU16 (s : String) : Option UInt16 := do let n ← parseStrictU64 s 65535; if n == 0 then none else some (UInt16.ofNat n)
 def isLoopbackHost (host : String) : Bool :=
   let h := trimWs host
   eqCI h "127.0.0.1" || startsWithCI h "127.0.0.1:" || eqCI h "localhost" || startsWithCI h "localhost:" || eqCI h "[::1]" || startsWithCI h "[::1]:"
@@ -215,17 +208,31 @@ private theorem splitAuthorityAndPathGo_no_hash (authRev cs : List Char) (auth p
 def isIdempotentHttpMethod (method : String) : Bool := method == "GET" || method == "HEAD" || method == "PUT" || method == "DELETE" || method == "OPTIONS"
 
 def parseHostPort (url auth : String) (defaultPort : UInt16) : Except String (String × Bool × UInt16) := do
-  if auth.isEmpty || auth.utf8ByteSize >= 256 || auth.contains '@' || auth.contains '\\' then throw s!"invalid URL authority: {url}"
-  let (host, isIpv6, portStr?) ←
-    if auth.startsWith "[" then match auth.splitOn "]" with
-      | [left, right] =>
-          let h := String.Pos.Raw.extract left ⟨1⟩ ⟨left.utf8ByteSize⟩
-          if right.isEmpty then pure (h, true, none) else if right.startsWith ":" then pure (h, true, some (String.Pos.Raw.extract right ⟨1⟩ ⟨right.utf8ByteSize⟩))
+  let n := auth.utf8ByteSize
+  if n == 0 || n >= 256 || hasByteInRange auth 0 n 64 || hasByteInRange auth 0 n 92 then throw s!"invalid URL authority: {url}"
+  let parsePortRange (lo : Nat) : Except String UInt16 :=
+    match parseStrictU64Range auth lo n 65535 with
+    | some p => if p == 0 then .error s!"invalid URL port: {url}" else .ok (UInt16.ofNat p)
+    | none => .error s!"invalid URL port: {url}"
+  if eqBytesAt auth 0 "[" then
+    match findByteInRange auth 1 n 93 with
+    | none => throw s!"malformed IPv6 authority: {url}"
+    | some rb =>
+        if hasByteInRange auth (rb + 1) n 93 then throw s!"malformed IPv6 authority: {url}"
+        let portStart? ←
+          if rb + 1 == n then pure none
+          else if eqBytesAt auth (rb + 1) ":" then pure (some (rb + 2))
           else throw s!"invalid IPv6 authority: {url}"
-      | _ => throw s!"malformed IPv6 authority: {url}"
-    else match auth.splitOn ":" with | [h] => pure (h, false, none) | [h, p] => pure (h, false, some p) | _ => throw s!"invalid URL authority: {url}"
-  if host.isEmpty then throw s!"empty URL host: {url}"
-  return (host, isIpv6, ← portStr?.elim (pure defaultPort) fun ps => (parsePortU16 ps).elim (.error s!"invalid URL port: {url}") .ok)
+        if rb <= 1 then throw s!"empty URL host: {url}"
+        let port ← portStart?.elim (pure defaultPort) parsePortRange
+        return (String.Pos.Raw.extract auth ⟨1⟩ ⟨rb⟩, true, port)
+  else
+    match findByteInRange auth 0 n 58 with
+    | none => return (auth, false, defaultPort)
+    | some col =>
+        if hasByteInRange auth (col + 1) n 58 then throw s!"invalid URL authority: {url}"
+        if col == 0 then throw s!"empty URL host: {url}"
+        return (String.Pos.Raw.extract auth ⟨0⟩ ⟨col⟩, false, ← parsePortRange (col + 1))
 
 def parseHttpUrl (url : String) : Except String ParsedUrl :=
   if hasCtlOrCrlf url false || url.contains ' ' then .error s!"invalid outbound HTTP URL: {url}"

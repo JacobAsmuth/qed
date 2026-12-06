@@ -306,6 +306,10 @@ private def decodeUInt8 (env : Environment) (fuel : Nat) (e : Expr) : Except Str
   else if fn.isConstOf ``OfNat.ofNat && args.size >= 2 then return UInt8.ofNat (← decodeNat env fuel args[1]!)
   else .error s!"env decoder: expected UInt8 literal, got `{fn}`"
 
+private def appendListCapped (a b : List Expr) : Except String (List Expr) :=
+  if a.length + b.length > maxDecodedListLen then .error s!"env decoder: decoded list length exceeds limit ({maxDecodedListLen})"
+  else .ok (a ++ b)
+
 private def decodeListExprs (env : Environment) : Nat → Expr → Except String (List Expr)
   | 0, _ => .error "env decoder: fuel exceeded decoding List"
   | fuel + 1, e => do
@@ -314,18 +318,12 @@ private def decodeListExprs (env : Environment) : Nat → Expr → Except String
       if fn.isConstOf ``List.nil then return []
       else if fn.isConstOf ``List.cons && args.size >= 3 then
         checkListCap (args[1]! :: (← decodeListExprs env fuel args[2]!))
-      else if fn.isConstOf ``List.append && args.size >= 3 then
-        let a ← decodeListExprs env fuel args[1]!; let b ← decodeListExprs env fuel args[2]!
-        if a.length + b.length > maxDecodedListLen then .error s!"env decoder: decoded list length exceeds limit ({maxDecodedListLen})"
-        else return a ++ b
-      else if fn.isConstOf ``HAppend.hAppend && args.size >= 6 then
-        let a ← decodeListExprs env fuel args[4]!; let b ← decodeListExprs env fuel args[5]!
-        if a.length + b.length > maxDecodedListLen then .error s!"env decoder: decoded list length exceeds limit ({maxDecodedListLen})"
-        else return a ++ b
-      else if fn.isConstOf ``Append.append && args.size >= 4 then
-        let a ← decodeListExprs env fuel args[2]!; let b ← decodeListExprs env fuel args[3]!
-        if a.length + b.length > maxDecodedListLen then .error s!"env decoder: decoded list length exceeds limit ({maxDecodedListLen})"
-        else return a ++ b
+      else if let some (x, y) :=
+          if fn.isConstOf ``List.append && args.size >= 3 then some (args[1]!, args[2]!)
+          else if fn.isConstOf ``HAppend.hAppend && args.size >= 6 then some (args[4]!, args[5]!)
+          else if fn.isConstOf ``Append.append && args.size >= 4 then some (args[2]!, args[3]!)
+          else none then
+        appendListCapped (← decodeListExprs env fuel x) (← decodeListExprs env fuel y)
       else if fn.isConstOf ``Array.toList && args.size >= 2 then
         let arr ← whnfPure env fuel args[1]!
         let afn := arr.getAppFn.consumeMData; let aargs := arr.getAppArgs
@@ -334,9 +332,7 @@ private def decodeListExprs (env : Environment) : Nat → Expr → Except String
       else if fn.isConstOf ``List.flatten && args.size >= 2 then
         let outers ← decodeListExprs env fuel args[1]!
         outers.foldlM (init := []) fun acc x => do
-          let inner ← decodeListExprs env fuel x
-          if acc.length + inner.length > maxDecodedListLen then .error s!"env decoder: decoded list length exceeds limit ({maxDecodedListLen})"
-          else return acc ++ inner
+          appendListCapped acc (← decodeListExprs env fuel x)
       else if fn.isConstOf ``List.map && args.size >= 4 then
         return (← decodeListExprs env fuel args[3]!).map (Expr.app args[2]!)
       else if fn.isConstOf ``List.replicate && args.size >= 3 then
@@ -345,14 +341,14 @@ private def decodeListExprs (env : Environment) : Nat → Expr → Except String
         else return List.replicate n args[2]!
       else .error s!"env decoder: expected List expression, got `{fn}`"
 
-private def decodeOption {α : Type} (env : Environment) (fuel : Nat) (dec : Expr → Except String α) (e : Expr) : Except String (Option α) := do
+@[noinline, nospecialize] private def decodeOption {α : Type} (env : Environment) (fuel : Nat) (dec : Expr → Except String α) (e : Expr) : Except String (Option α) := do
   let e' ← whnfPure env fuel e
   let fn := e'.getAppFn.consumeMData; let args := e'.getAppArgs
   if fn.isConstOf ``Option.none then return none
   else if fn.isConstOf ``Option.some && args.size >= 2 then return some (← dec args[1]!)
   else .error s!"env decoder: expected Option, got `{fn}`"
 
-private def decodeProd {α β : Type} (env : Environment) (fuel : Nat)
+@[noinline, nospecialize] private def decodeProd {α β : Type} (env : Environment) (fuel : Nat)
     (decA : Expr → Except String α) (decB : Expr → Except String β) (e : Expr) : Except String (α × β) := do
   let e' ← whnfPure env fuel e
   let fn := e'.getAppFn.consumeMData; let args := e'.getAppArgs
@@ -427,7 +423,7 @@ private def decodeByteArray (env : Environment) : Nat → Expr → Except String
       else .error s!"env decoder: expected ByteArray expression, got `{fn}`"
 end
 
-private def decodeList {α : Type} (env : Environment) (fuel : Nat) (dec : Expr → Except String α) (e : Expr) : Except String (List α) := do
+@[noinline, nospecialize] private def decodeList {α : Type} (env : Environment) (fuel : Nat) (dec : Expr → Except String α) (e : Expr) : Except String (List α) := do
   (← decodeListExprs env fuel e).mapM dec
 
 /-! ### 1. Pure CSS & Stylesheet Extraction (`decodeCssForApp`) -/
@@ -491,7 +487,7 @@ def decodeCssForApp (env : Environment) (appName : Name) : Except String (Option
 
 open Qed.Server.Db Qed.Cloud
 
-private def decodeEnum {α : Type} (env : Environment) (fuel : Nat) (tyName : String) (tbl : List (Name × α)) (e : Expr) : Except String α := do
+@[noinline, nospecialize] private def decodeEnum {α : Type} (env : Environment) (fuel : Nat) (tyName : String) (tbl : List (Name × α)) (e : Expr) : Except String α := do
   let e' ← whnfPure env fuel e
   match e'.getAppFn.consumeMData with
   | .const c _ => match tbl.lookup c with | some v => .ok v | none => .error s!"env decoder: expected {tyName}, got `{c}`"
@@ -519,7 +515,7 @@ private def decodeDbEndpoint (env : Environment) (fuel : Nat) (e : Expr) : Excep
       return .managedPostgres (← decodeString env fuel (← reqArg "managedPostgres.dbName" args 0)) de
   | _ => .error s!"env decoder: expected DbEndpoint, got `{fn}`"
 
-private def decodeEnvMap {α : Type} (env : Environment) (fuel : Nat) (dec : Expr → Except String α) (e : Expr) : Except String (EnvMap α) := do
+@[noinline, nospecialize] private def decodeEnvMap {α : Type} (env : Environment) (fuel : Nat) (dec : Expr → Except String α) (e : Expr) : Except String (EnvMap α) := do
   let e' ← whnfPure env fuel e
   let fn := e'.getAppFn.consumeMData; let args := e'.getAppArgs
   if fn.isConstOf ``EnvMap.mk && args.size >= 5 then

@@ -254,13 +254,6 @@ def elabQedDischargePreserved : Tactic := fun stx => match stx with
     runDischargePreserved usingL upd nm pred init proveCases
   | _ => throwUnsupportedSyntax
 
-builtin_simproc_decl fnReduceStrLen (String.length _) := fun e => do
-  let some (Expr.lit (Literal.strVal s)) := e.getAppArgs[0]? | return .continue
-  let charTy := mkConst ``Char
-  let cs := s.toList.foldr (fun c acc => mkApp2 (mkApp (mkConst ``List.cons [0]) charTy) (mkApp (mkConst ``Char.ofNat) (mkNatLit c.toNat)) acc) (mkApp (mkConst ``List.nil [0]) charTy)
-  let nExpr := mkNatLit s.length
-  return .done { expr := nExpr, proof? := some (← Meta.mkEqTrans (mkApp (mkConst ``String.length_ofList) cs) (← Meta.mkEqRefl nExpr)) }
-
 private def strGuardNormNames : Array Name :=
   impHypSimpNames ++ #[``Qed.Str.str_toString, ``Qed.Lang.QedSeqLit.ofList_array, ``Qed.Lang.QedSeqLit.ofList_list,
     ``Array.mem_toArray, ``Decidable.not_not, ``Bool.not_eq_false, ``Bool.not_eq_true, ``not_or, ``Qed.str_all_bool_eq]
@@ -780,7 +773,7 @@ private def isCharHelperDef (env : Environment) (c : Name) : Bool :=
 @[noinline] private def unfoldAndLinearSplitFn (g0 : MVarId) (fnConst : Name) (skipName? : Option Name := none) : MetaM (List MVarId) := do
   let initGs ← do
     let tgt := (← g0.withContext (instantiateMVars (← g0.getType))).consumeMData
-    if match tgt.getAppFn with | .const c _ => c.toString.contains ".match_" | _ => false then
+    if match tgt.getAppFn with | .const c _ => Qed.Diag.nameHasSegmentPrefix c "match_" | _ => false then
       match ← trySplitTarget g0 with | none => pure [g0] | some kids => filterMapGoalsM (tryPruneBranch · none) kids
     else pure [g0]
   let rec splitHyps (work done : List MVarId) : Nat → MetaM (List MVarId)
@@ -1037,7 +1030,7 @@ private def extEqHarvestSpecs : Array (Name × Nat × Name × Name × Bool) := #
 @[noinline] private def finishFnSubgoal (fnSimpCtx : Meta.Simp.Context) (fnSimpSP : Meta.Simp.SimprocsArray)
     (cmpErrRef? : Option (IO.Ref (Option String)) := none) (sg : MVarId) : TacticM Unit := do
   let getMemCtx : MetaM (Meta.Simp.Context × Meta.Simp.SimprocsArray) :=
-    mkCachedSimpCtx "fnMem" fnMemSimpNames { zetaDelta := false } #[``fnReduceStrLen]
+    mkCachedSimpCtx "fnMem" fnMemSimpNames { zetaDelta := false } #[``qedReduceStringLength]
   if ← goalHasStrRepr sg then
     let out ← foldlMeta (← linearSplitTarget sg).toArray #[] fun acc bg => do
       if ← tryCloseContradiction bg then return acc
@@ -1335,7 +1328,7 @@ private def extractMutVarNames (body : Expr) : Array Name :=
             match bC.getAppFn.consumeMData with
             | .const c _ =>
                 let args := bC.getAppArgs
-                if c == ``Prod.casesOn || c == ``Prod.rec || c.toString.contains ".match_" then
+                if c == ``Prod.casesOn || c == ``Prod.rec || Qed.Diag.nameHasSegmentPrefix c "match_" then
                   match args.reverse.find? (·.consumeMData.isLambda) with
                   | some lamE => goLam 16 lamE #[]
                   | none => #[]
@@ -1445,7 +1438,7 @@ private def extractMutVarNames (body : Expr) : Array Name :=
         match head with
         | .const c _ =>
             (c == ``Option.casesOn || c == ``Option.rec || c == ``Option.isNone || c == ``Option.isSome ||
-             c == ``Eq || c.toString.contains ".match_") &&
+             c == ``Eq || Qed.Diag.nameHasSegmentPrefix c "match_") &&
             args.any (fun a => a.consumeMData == mkFVar fv)
         | _ => false).isSome
     let tgt ← instantiateMVars (← g.getType)
@@ -1456,7 +1449,7 @@ private def extractMutVarNames (body : Expr) : Array Name :=
 
 @[noinline] private def deltaReduceMatchHyps (g0 : MVarId) : MetaM MVarId := do
   let isMatchConst (c : Name) : Bool :=
-    let s := c.toString; s.contains ".match_" || s.contains "._sparseCasesOn_"
+    Qed.Diag.nameHasSegmentPrefix c "match_" || Qed.Diag.nameHasSegmentPrefix c "_sparseCasesOn_"
   let fvs ← g0.withContext <| collectLCtxDecls (includeLet := false) fun d => do
     let ty ← instantiateMVars d.type
     return if ty.getUsedConstants.any isMatchConst then some d.fvarId else none
@@ -1488,7 +1481,7 @@ private def tryCloseLoopInvCheck (g : MVarId) : MetaM Bool := do
 private def mkLoopProveCtx (userTacs : Array (TSyntax ``Lean.Parser.Tactic.tacticSeq)) (onlyInvCheck : Bool)
     (diagRef : IO.Ref (Option LoopFailDiag)) : MetaM LoopProveCtx := do
   let dCtx ← mkEmptyDsimpCtx { zeta := true, zetaHave := true }
-  let (loopCtx, loopSP) ← mkCachedSimpCtx "fnLoop" loopSimpNames { zetaDelta := false } #[``fnReduceStrLen]
+  let (loopCtx, loopSP) ← mkCachedSimpCtx "fnLoop" loopSimpNames { zetaDelta := false } #[``qedReduceStringLength]
   return { dCtx, loopCtx, loopSP, userTacs, onlyInvCheck, diagRef }
 
 mutual
@@ -1733,7 +1726,7 @@ end
       | some fnConst => setGoals ((← finishStringGoals (← unfoldAndLinearSplitFn g2 fnConst none)) ++ rest0)
       | none => setGoals (g2 :: rest0); discard <| tryTac (Qed.Lang.runPQTactic `(tactic| (try unfold $fnId:ident; try simp only [$fnId:ident]; try dsimp only at *)))
   if (← getGoals).isEmpty then return
-  let (fnSimpCtx, fnSimpSP) ← mkCachedSimpCtx "fnContract" fnContractSimpNames { zetaDelta := false } #[``fnReduceStrLen]
+  let (fnSimpCtx, fnSimpSP) ← mkCachedSimpCtx "fnContract" fnContractSimpNames { zetaDelta := false } #[``qedReduceStringLength]
   forEachGoal fun g => do
     Meta.resetCache
     if ← tryCloseFnAtom g then setGoals []; return

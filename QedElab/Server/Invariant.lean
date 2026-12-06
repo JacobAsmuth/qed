@@ -20,15 +20,14 @@ private def mkNameSet (ns : Array Name) : NameSet := ns.foldl (·.insert ·) {}
 @[noinline] private def mkNm (pfx : Name) (s : String) : Name := (s.splitOn ".").foldl Name.str pfx
 @[noinline] private def srvNm (s : String) : Name := mkNm `Qed.Server s
 @[noinline] private def splitNms (pfx : Name) (s : String) : Array Name := (s.splitOn " ").toArray.foldl (init := #[]) fun a w => if w.isEmpty then a else a.push (mkNm pfx w)
-@[noinline] private def hasAnyConst (e : Expr) (p : Name → Bool) : Bool := (e.find? fun | .const c _ => p c | _ => false).isSome
-@[noinline] private def hasConst (e : Expr) (c : Name) : Bool := hasAnyConst e (· == c)
+@[noinline] private def hasConst (e : Expr) (c : Name) : Bool := hasDirectConst e (· == c)
 @[noinline, nospecialize] private def findMeta {α β : Type} (xs : Array α) (f : α → MetaM (Option β)) : MetaM (Option β) := xs.foldlM (init := none) fun acc x => acc.elim (f x) (pure ∘ some)
 @[noinline, nospecialize] private def foldlGoalMeta {α : Type} (xs : Array α) (g0 : MVarId) (f : MVarId → α → MetaM (Option MVarId)) : MetaM (Option MVarId) := xs.foldlM (init := some g0) fun acc x => acc.bindM (f · x)
 @[noinline, nospecialize] private def runGoalPipe (g0 : MVarId) (fs : List (MVarId → MetaM (Option MVarId))) : MetaM (Option MVarId) := fs.foldlM (init := some g0) fun acc f => acc.bindM f
 @[noinline, nospecialize] private def flatMapGoalsTactic (f : MVarId → TacticM (List MVarId)) (gs : List MVarId) : TacticM (List MVarId) := gs.foldlM (init := []) fun acc g => (acc ++ ·) <$> f g
 @[noinline] private def resolveIdentsMeta (ids : Array Ident) : MetaM (Array Name) := mapMeta ids (resolveGlobalConstNoOverload ·)
 
-private def strLenSP : Array Name := #[``qedReduceStrLen]
+private def strLenSP : Array Name := #[``qedReduceStringLength]
 private def valUnwrapSimpNames : Array Name := splitNms `Qed.Server "srvGetAt_eq SrvIdx.toNat_nat SrvIdx.toNat_fin" ++ valUnwrapBaseNames
 private def liftOptSimpNames : Array Name := splitNms `Qed.Server "SrvLiftOpt.liftOpt_opt SrvLiftOpt.liftOpt_val"
 private def arrayCoreSimpNames : Array Name := splitNms .anonymous "Array.size_set Array.size_push Array.getElem_set_self Qed.Lang.QedSeqLit.ofList_array Qed.Lang.QedSeqLit.ofList_list" ++ dictSimpNames
@@ -44,7 +43,7 @@ private def isSrvEqDecl (decl : LocalDecl) : Bool := !decl.userName.hasMacroScop
   liftMetaM <| collectFacts { scanLCtx := true, scanLCtxValues := true, includeMacroPropHyps := true, includeFin := true, rounds := 2, skipDecl := fun d _ => isSrvEqDecl d } extraExprs
 
 private def unsteppedCtrlSet : NameSet := mkNameSet (splitNms `Qed.Server "srvLetEq srvFinish srvFinishEmit srvSeq srvEmitSeq srvAtomicCommit srvAtomicCommitEmit srvEnsPost srvEnsPostOpt srvEnsFails srvEnsFailsCode" ++ #[``ite, ``dite])
-private def hasUnsteppedCtrlFlow (e : Expr) : Bool := hasAnyConst e unsteppedCtrlSet.contains
+private def hasUnsteppedCtrlFlow (e : Expr) : Bool := hasDirectConst e unsteppedCtrlSet.contains
 
 @[noinline] private def tryCloseSrvTrivial (g : MVarId) : MetaM Bool := tryCloseTrivial g hasUnsteppedCtrlFlow
 @[noinline] private def tryCloseSrvBasic (g : MVarId) : MetaM Bool := tryCloseBasic g hasUnsteppedCtrlFlow
@@ -65,7 +64,7 @@ private abbrev trySaveOpt {α : Type} (act : MetaM (Option α)) : MetaM (Option 
 @[noinline] private def dsimpCodecGoal (g : MVarId) : MetaM (Option MVarId) := simpCached g "dsimpCodec" (#[``Qed.Lang.QedVal.val, ``Qed.Server.SrvIdx.toNat, ``Qed.Server.SrvLiftOpt.liftOpt, ``Qed.Server.srvGetAt] ++ optCodecSimpNames) { zetaDelta := false } #[] #[] true true
 @[noinline] private def dsimpCodecAndStrLen (g0 : MVarId) : MetaM (Option MVarId) := runGoalPipe g0 [dsimpCodecGoal, fun g => simpCached g "strLenOnly" #[] { zetaDelta := false } strLenSP]
 private def srvHelperSet : NameSet := mkNameSet #[``srvGetAt, ``Qed.Lang.QedVal.val, ``SrvIdx.toNat, ``SrvLiftOpt.liftOpt]
-private def hasSrvHelperConst (e : Expr) : Bool := hasAnyConst e fun c => srvHelperSet.contains c || c == ``id
+private def hasSrvHelperConst (e : Expr) : Bool := hasDirectConst e fun c => srvHelperSet.contains c || c == ``id
 
 @[noinline] private def unfoldSrvHelpersExpr (e : Expr) : MetaM Expr :=
   Meta.transform e (pre := fun sub => do
@@ -169,10 +168,10 @@ private def stripHiddenCodec : Nat → Expr → Expr
     if !expTy.getAppFn.isMVar then
       let expWhnf ← whnf expTy
       if expWhnf.isAppOfArity ``Qed.Field 2 then
-        let saved ← saveState; let preMsgs := (← Core.getMessageLog).toList.length
+        let saved ← saveState; let preMsgs := Qed.Diag.msgLogSize (← Core.getMessageLog)
         let direct? ← try
           let e ← Term.withoutErrToSorry <| elabTermEnsuringType valStx (some expTy); synthesizeSyntheticMVarsNoPostponing; let e ← instantiateMVars e
-          pure (if (← Core.getMessageLog).toList.length == preMsgs && !e.hasMVar then some e else none)
+          pure (if Qed.Diag.msgLogSize (← Core.getMessageLog) == preMsgs && !e.hasMVar then some e else none)
         catch _ => pure none
         if let some direct := direct? then return direct
         restoreState saved
@@ -245,7 +244,7 @@ private def boundsSkipSet : NameSet := mkNameSet #[``srvGetAt, ``RequestCtx, ``A
   let sizeFVars ← g1.withContext <| collectLCtxDecls (includeLet := false) fun d => do
     if d.userName.hasMacroScopes then return none
     let ty ← instantiateMVars d.type
-    if ← isPropSafe ty then if hasAnyConst ty boundsKeepSet.contains && !hasAnyConst ty boundsSkipSet.contains then return some d.fvarId
+    if ← isPropSafe ty then if hasDirectConst ty boundsKeepSet.contains && !hasDirectConst ty boundsSkipSet.contains then return some d.fvarId
     return none
   return (← runGoalPipe g1 [
     fun g => if sizeFVars.isEmpty then pure (some g) else tryGoalOptM g (simpCached · "boundsHyp" (#[``id_eq, ``ne_eq, ``Qed.Lang.not_qedAndProp, ``Qed.Lang.not_qedOrProp] ++ valUnwrapSimpNames ++ boolSimpNames) {} #[] sizeFVars false),
@@ -304,7 +303,7 @@ private def boundsSkipSet : NameSet := mkNameSet #[``srvGetAt, ``RequestCtx, ``A
     dsimpCodecGoal, closeIf tryCloseSrvTrivial, closeIf tryDirectOmega] | return none
   let (g, invFactFVars) ← collectAndAssertFacts g "_invFact" {
     includeFin := true, includeCollectionRules := true, rounds := 4,
-    skipDecl := fun d dty => isSrvEqDecl d && match dty.eq? with | some (_, _, rhs) => hasAnyConst rhs fun c => c == ``Array.set || c == ``Array.push | none => true }
+    skipDecl := fun d dty => isSrvEqDecl d && match dty.eq? with | some (_, _, rhs) => hasDirectConst rhs fun c => c == ``Array.set || c == ``Array.push | none => true }
   let some g ← runGoalPipe g [
     fun g => if invFactFVars.isEmpty then pure (some g) else simpCached g "optCodecDsimp" optCodecSimpNames { zetaDelta := false } #[] invFactFVars false true,
     dsimpCodecGoal, closeIf tryCloseSrvBasic,
@@ -444,7 +443,7 @@ private def boundsSkipSet : NameSet := mkNameSet #[``srvGetAt, ``RequestCtx, ``A
       if ← tryCloseSrvTrivial pg then return []
       match ← rewriteTargetEqsLinearGoal pg with | none => return [] | some rg => return (← finishAtomGoal rg allowDeepFallback).toList) (← peelArrayForallGoal cg allowDeepFallback)) (← splitGoalAnds g)
 
-private def exprHasSplittable (e : Expr) : Bool := hasAnyConst e fun c => c == ``ite || c == ``dite || c.toString.contains ".match_"
+private def exprHasSplittable (e : Expr) : Bool := hasDirectConst e fun c => c == ``ite || c == ``dite || Qed.Diag.nameHasSegmentPrefix c "match_"
 
 @[noinline] private def splitEqHypGoal (g0 : MVarId) : MetaM (Option (List MVarId)) := do
   let (gCur, _, eqFVars) ← foldlMeta (← userDecls g0) (g0, (← g0.withContext getLCtx).size, (#[] : Array FVarId)) fun (gCur, idx, eqFVars) (d, ty) => do
@@ -561,7 +560,7 @@ private def commonProgHeadSet : NameSet := mkNameSet (splitNms `Qed.Server "Thre
 private def effSkipExtraSet : NameSet := mkNameSet (splitNms `Qed.Server "MonadServer.exec Db.dbRunChecked Db.dbInsertMany MonadAtomic.runAtomic MonadAtomic.runAtomicRead" ++ #[`Qed.Proc.execWithHeartbeat])
 private def isEffSkipUnfold (env : Environment) (c : Name) : Bool :=
   commonProgHeadSet.contains c || effSkipExtraSet.contains c || (c == `Qed.Server.execExternalRaw && env.contains `Qed.Server.progEffSpec_execExternalRaw_bind) || (c == `Qed.Server.Webhook.postRaw && env.contains `Qed.Server.Webhook.progEffSpec_postRaw_bind)
-private def isNoAtomicStructuralHead (p : Expr) : Bool := match p.getAppFn.constName? with | some c => commonProgHeadSet.contains c || c == ``Qed.Server.srvLetEq || c.toString.contains ".match_" | none => false
+private def isNoAtomicStructuralHead (p : Expr) : Bool := match p.getAppFn.constName? with | some c => commonProgHeadSet.contains c || c == ``Qed.Server.srvLetEq || Qed.Diag.nameHasSegmentPrefix c "match_" | none => false
 private structure StepCtx where (env : Environment) (mode : ProgStepMode) (dCtx sCtx : Simp.Context) (contraCtx? effCtx? : Option Simp.Context)
 
 @[noinline] private def StepCtx.normCont (c : StepCtx) (g : MVarId) (n : Nat) : MetaM (List MVarId) := do
@@ -671,7 +670,7 @@ private def leafRuleMap : NameMap Name := mkNameMap #[
           if let some res ← applySubActs c g ``Qed.Server.ProgSpec.safeIO_bind [.norm 1] then return res
   if isNoAtomic && !isNoAtomicStructuralHead prog then if ← tryCloseConst g ``Qed.Server.SafeIO.noAtomic then return ([], [])
   if c.mode == .ensures then if let some [gImp] ← tryApplyConst g ``Qed.Server.safeIOEnsures_final then return ([gImp], [])
-  if isPreserves && !hasAnyConst prog fun cn => cn == ``Qed.Server.MonadAtomic.runAtomic || cn == ``Qed.Server.MonadAtomic.runAtomicRead then if ← tryCloseConst g ``Qed.Server.ProgSpec.of_safeIO then return ([], [])
+  if isPreserves && !hasDirectConst prog fun cn => cn == ``Qed.Server.MonadAtomic.runAtomic || cn == ``Qed.Server.MonadAtomic.runAtomicRead then if ← tryCloseConst g ``Qed.Server.ProgSpec.of_safeIO then return ([], [])
   if isEff then if let some g'' ← c.tryUnfoldHead g tgtC prog then return ([], [(g'', false)])
   match ← trySplitTarget g with
   | some sgs => return ([], tagGoals (!isNoAtomic) (← c.normSplits sgs))
@@ -759,9 +758,7 @@ builtin_cbv_simproc ↓ qedCbvMatchOptEq (@Qed.Server.matchOptEq _ _ _ _ _) := f
   unless e.isAppOfArity ``Qed.Server.matchOptEq 5 do return .rfl
   let a := e.getAppArgs
   let (α, β, x, onNone, onSome) := (a[0]!, a[1]!, a[2]!, a[3]!, a[4]!)
-  let (x', h?) ← match ← Sym.Simp.simp x with
-    | .rfl .. => pure (x, none)
-    | .step x' h .. => pure (x', some h)
+  let (x', h?) ← cbvEvalWith (fun _ => false) x
   if x'.isAppOfArity ``Option.none 1 then
     let pf := match h? with
       | some h => mkAppN (mkConst ``Qed.Server.matchOptEq_of_eq_none) #[α, β, x, h, onNone, onSome]
@@ -778,88 +775,26 @@ builtin_cbv_simproc ↓ qedCbvMatchOptEq (@Qed.Server.matchOptEq _ _ _ _ _) := f
     return .step body pf (done := false)
   else return .rfl
 
-private def extractUInt8Lit? (e : Expr) : Option UInt8 :=
-  let e := e.consumeMData
-  match Sym.getUInt8Value? e with
-  | some b => some b
-  | none =>
-      if e.isAppOfArity ``UInt8.ofNat 1 then (Sym.getNatValue? e.appArg!).map UInt8.ofNat
-      else if e.isAppOfArity ``UInt8.ofBitVec 1 && e.appArg!.isAppOfArity ``BitVec.ofNat 2 then
-        (Sym.getNatValue? e.appArg!.appArg!).map UInt8.ofNat
-      else none
-
-private def extractByteListLitAux (e : Expr) (acc : Array UInt8) : Nat → Option ByteArray
-  | 0 => none
-  | fuel + 1 =>
-      let e := e.consumeMData
-      if e.isAppOfArity ``List.nil 1 then some (ByteArray.mk acc)
-      else if e.isAppOfArity ``List.cons 3 then do
-        let b ← extractUInt8Lit? e.appFn!.appArg!
-        extractByteListLitAux e.appArg! (acc.push b) fuel
-      else none
-
-private def extractByteArrayLit? (e : Expr) : Option ByteArray :=
-  let e := e.consumeMData
-  if e.isAppOfArity ``String.toUTF8 1 || e.isAppOfArity ``String.toByteArray 1 then
-    (Sym.getStringValue? e.appArg!).map String.toUTF8
-  else if e.isAppOfArity ``ByteArray.mk 1 then
-    let arr := e.appArg!.consumeMData
-    if arr.isAppOfArity ``Array.mk 2 || arr.isAppOfArity ``List.toArray 2 then
-      extractByteListLitAux arr.appArg! #[] 4096
-    else none
-  else none
-
-private def mkByteArrayLitExpr (bs : ByteArray) : Sym.SymM Expr := do
-  let u8Ty := Lean.mkConst ``UInt8
-  let lst := bs.data.foldr (init := mkApp (Lean.mkConst ``List.nil [0]) u8Ty) fun b acc =>
-    mkApp3 (Lean.mkConst ``List.cons [0]) u8Ty (mkApp (Lean.mkConst ``UInt8.ofNat) (mkNatLit b.toNat)) acc
-  Sym.share (mkApp (Lean.mkConst ``ByteArray.mk) (mkApp2 (Lean.mkConst ``Array.mk [0]) u8Ty lst))
-
 builtin_cbv_simproc ↓ qedCbvSha256Bytes (Qed.Crypto.sha256Bytes _) := fun e => do
   unless e.isAppOfArity ``Qed.Crypto.sha256Bytes 1 do return .rfl
-  let a0 := e.appArg!
-  let (a1, ha?) ← match ← Sym.Simp.simp a0 with
-    | .rfl .. => pure (a0, none)
-    | .step a1 h .. => pure (a1, some h)
-  let some bs := extractByteArrayLit? a1 | return .rfl
-  let resE ← mkByteArrayLitExpr (Qed.Crypto.sha256Pure bs)
-  let baTy := Lean.mkConst ``ByteArray
-  let base := mkApp2 (Lean.mkConst ``Eq.refl [1]) baTy resE
-  let pf := match ha? with
-    | none => base
-    | some ha => mkApp6 (Lean.mkConst ``Eq.trans [1]) baTy e (mkApp e.appFn! a1) resE
-        (mkApp6 (Lean.mkConst ``congrArg [1, 1]) baTy baTy a0 a1 e.appFn! ha) base
+  let (a1, ha?) ← cbvEvalWith (fun _ => false) e.appArg!
+  let some bs := getByteArrayLit? a1 (allowStrUtf8 := true) | return .rfl
+  let resE ← Sym.share (mkByteArrayMkExpr (Qed.Crypto.sha256Pure bs))
+  let base ← mkEqRefl resE
+  let pf ← match ha? with
+    | none => pure base
+    | some ha => mkEqTrans (← mkCongrArg e.appFn! ha) base
   return .step resE pf (done := true)
 
 builtin_cbv_simproc ↓ qedCbvHmacSha256Bytes (Qed.Crypto.hmacSha256Bytes _ _) := fun e => do
   unless e.isAppOfArity ``Qed.Crypto.hmacSha256Bytes 2 do return .rfl
-  let fn := e.appFn!.appFn!; let k0 := e.appFn!.appArg!; let m0 := e.appArg!
-  let (k1, hk?) ← match ← Sym.Simp.simp k0 with
-    | .rfl .. => pure (k0, none)
-    | .step k1 h .. => pure (k1, some h)
-  let some kBs := extractByteArrayLit? k1 | return .rfl
-  let (m1, hm?) ← match ← Sym.Simp.simp m0 with
-    | .rfl .. => pure (m0, none)
-    | .step m1 h .. => pure (m1, some h)
-  let some mBs := extractByteArrayLit? m1 | return .rfl
-  let resE ← mkByteArrayLitExpr (Qed.Crypto.hmacSha256Pure kBs mBs)
-  let baTy := Lean.mkConst ``ByteArray; let baFnTy := mkForall `_ .default baTy baTy
-  let base := mkApp2 (Lean.mkConst ``Eq.refl [1]) baTy resE
-  let eqMid := mkApp2 fn k1 m1
-  let pf := match hk?, hm? with
-    | none, none => base
-    | some hk, none =>
-        let hFn := mkApp6 (Lean.mkConst ``congrArg [1, 1]) baTy baFnTy k0 k1 fn hk
-        mkApp6 (Lean.mkConst ``Eq.trans [1]) baTy e eqMid resE
-          (mkApp6 (Lean.mkConst ``congrFun [1, 1]) baTy (mkLambda `_ .default baTy baTy) (mkApp fn k0) (mkApp fn k1) hFn m0) base
-    | none, some hm =>
-        mkApp6 (Lean.mkConst ``Eq.trans [1]) baTy e eqMid resE
-          (mkApp6 (Lean.mkConst ``congrArg [1, 1]) baTy baTy m0 m1 (mkApp fn k0) hm) base
-    | some hk, some hm =>
-        let hFn := mkApp6 (Lean.mkConst ``congrArg [1, 1]) baTy baFnTy k0 k1 fn hk
-        mkApp6 (Lean.mkConst ``Eq.trans [1]) baTy e eqMid resE
-          (mkApp8 (Lean.mkConst ``congr [1, 1]) baTy baTy (mkApp fn k0) (mkApp fn k1) m0 m1 hFn hm) base
-  return .step resE pf (done := true)
+  let fn := e.appFn!.appFn!
+  let (k1, hk?) ← cbvEvalWith (fun _ => false) e.appFn!.appArg!
+  let some kBs := getByteArrayLit? k1 (allowStrUtf8 := true) | return .rfl
+  let (m1, hm?) ← cbvEvalWith (fun _ => false) e.appArg!
+  let some mBs := getByteArrayLit? m1 (allowStrUtf8 := true) | return .rfl
+  let resE ← Sym.share (mkByteArrayMkExpr (Qed.Crypto.hmacSha256Pure kBs mBs))
+  return .step resE (← mkBinCongr fn k1 m1 hk? hm? (← mkEqRefl resE)) (done := true)
 
 def elabQedProveRpcReqTac : Tactic := fun _ => elabProveRpcReq
 

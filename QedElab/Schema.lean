@@ -115,14 +115,16 @@ termination_by cbns.size - i
   return (isJson, isLawful, isProto, ← if isProto then probeInst ``Qed.LawfulProtoField ty else pure false, hasBEq, isLawfulBEq, ← probeInst ``Inhabited ty, ← probeInst ``Repr ty)
 
 @[noinline] private def checkDecPredErrors (kindName : String) (f : Ident) (inp : Term) (savedLog : MessageLog) (preCount : Nat) : TermElabM Unit := do
-  if ← ((← Core.getMessageLog).toList.drop preCount).anyM fun msg => return ((← msg.data.toString).splitOn "DecidablePred").length > 1 then
-    Core.setMessageLog savedLog
-    throwErrorAt inp m!"{kindName} field `{f.getId}` has a refinement that isn't decidable, so validity can't be computed (no `DecidablePred` for it).\n\nThe usual cause is a predicate written with `def`. Write it inline with `where …` or as an `abbrev`, so Lean sees it reduces to a decidable check:\n    abbrev MyPredicate (x : …) : Prop := …\nIf it genuinely can't be decided, give it a `DecidablePred` instance."
+  let cur := (← Core.getMessageLog).unreported
+  for i in [preCount : cur.size] do
+    if ((← cur[i]!.data.toString).splitOn "DecidablePred").length > 1 then
+      Core.setMessageLog savedLog
+      throwErrorAt inp m!"{kindName} field `{f.getId}` has a refinement that isn't decidable, so validity can't be computed (no `DecidablePred` for it).\n\nThe usual cause is a predicate written with `def`. Write it inline with `where …` or as an `abbrev`, so Lean sees it reduces to a decidable check:\n    abbrev MyPredicate (x : …) : Prop := …\nIf it genuinely can't be decided, give it a `DecidablePred` instance."
 
 @[noinline] private def checkRefinementDecidable (kindName : String) (ref : Ident) (α : Expr) (predTerm : Term) : TermElabM Expr := do
   let savedLog ← Core.getMessageLog; let predE ← elabTermEnsuringType predTerm (some (← mkArrow α (mkSort Level.zero)))
   unless (← trySynthInstance (← mkAppM ``DecidablePred #[predE])) matches .some _ do
-    checkDecPredErrors kindName ref predTerm savedLog savedLog.toList.length
+    checkDecPredErrors kindName ref predTerm savedLog (Qed.Diag.msgLogSize savedLog)
     throwErrorAt predTerm m!"{if kindName == "field" then s!"field `{ref.getId}`" else s!"{kindName} field `{ref.getId}`"} has a refinement that isn't decidable (no `DecidablePred` for it).\n\nWrite it inline with `where ...` or as an `abbrev`, or provide a `DecidablePred` instance."
   return predE
 
@@ -138,7 +140,7 @@ termination_by cbns.size - i
       match ← resolveCodecBase? qctx f.getId rawSpec with
       | some (base, directTy?) =>
           let inp := if preds.isEmpty then base else qctx.runPure do `(Qed.Codec.refine $base (fun $f:ident => $(← mkConjBody preds)))
-          let savedLog ← Core.getMessageLog; let c ← elabTermAndSynthesize inp none; checkDecPredErrors "schema" f inp savedLog savedLog.toList.length
+          let savedLog ← Core.getMessageLog; let c ← elabTermAndSynthesize inp none; checkDecPredErrors "schema" f inp savedLog (Qed.Diag.msgLogSize savedLog)
           match (← instantiateMVars (← inferType c)).getAppFnArgs with
           | (``Qed.Codec, #[α]) =>
               let isRefined := !(← isDefEq (mkApp2 (mkConst ``Qed.Codec.valid) α c) (Expr.lam `x α (mkConst ``True) .default))

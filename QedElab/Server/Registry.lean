@@ -5,7 +5,6 @@ public import Qed.Cloud.Env
 public import Qed.Auth.Core
 public import Qed.Field
 public import Qed.Socket.Basic
-public import Lean.Elab.Tactic.Simproc
 
 public section
 
@@ -209,8 +208,6 @@ def findNamedArg? (named : Array (String × Lean.Syntax)) (key : String) : Optio
 section SyntaxHelpers
 open Lean Elab Command
 
-@[noinline, nospecialize] def foldProjTerms {m : Type → Type} [Monad m] [MonadQuotation m] (ref : Syntax) (base : Term) (fs : List Name) : m Term :=
-  fs.foldlM (init := base) fun acc f => `(($acc).$(mkIdentFrom ref f):ident)
 @[noinline, nospecialize] def mkBoolConj {m : Type → Type} [Monad m] [MonadQuotation m] (terms : Array Term) : m Term :=
   match terms.toList with | [] => `(true) | t :: rest => rest.foldlM (init := t) fun acc x => `($acc && $x)
 def resolveAppTargetIdent (env : Environment) (currNs : Name) (id : Ident) : Ident :=
@@ -284,14 +281,6 @@ structure WsClientSpec where
   return cmds
 
 end SyntaxHelpers
-
-open Lean Meta in
-builtin_simproc_decl qedReduceStrLen (String.length _) := fun e => do
-  let some (Expr.lit (Literal.strVal s)) := e.getAppArgs[0]? | return .continue
-  let charTy := mkConst ``Char
-  let cs := s.toList.foldr (fun c acc => mkApp2 (mkApp (mkConst ``List.cons [0]) charTy) (mkApp (mkConst ``Char.ofNat) (mkNatLit c.toNat)) acc) (mkApp (mkConst ``List.nil [0]) charTy)
-  let nExpr := mkNatLit s.length
-  return .done { expr := nExpr, proof? := some (← mkEqTrans (mkApp (mkConst ``String.length_ofList) cs) (← mkEqRefl nExpr)) }
 
 end Server
 end Qed

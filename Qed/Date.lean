@@ -227,6 +227,28 @@ instance : LawfulJson Date where
   fromJson_toJson d := by simp [toJson, fromJson, Json.str?, Date.parse?_toString]
 instance : NonNullJson Date := ⟨nofun⟩
 
+def daysFromCivil (y : Int) (m d : Nat) : Int :=
+  let y' := if m ≤ 2 then y - 1 else y
+  let era := Int.ediv y' 400
+  let yoe := (y' - era * 400).toNat
+  let mp := if m > 2 then m - 3 else m + 9
+  let doy := (153 * mp + 2) / 5 + d - 1
+  let doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + Int.ofNat doe - 719468
+
+def civilFromDays (days : Int) : Int × Nat × Nat :=
+  let z := days + 719468
+  let era := Int.ediv z 146097
+  let doe := (z - era * 146097).toNat
+  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y := Int.ofNat yoe + era * 400
+  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp := (5 * doy + 2) / 153
+  let d := doy - (153 * mp + 2) / 5 + 1
+  let m := if mp < 10 then mp + 3 else mp - 9
+  let yr := if m ≤ 2 then y + 1 else y
+  (yr, m, d)
+
 /-! ## JS-Safe Pure UTC Time Formatting (`Qed.Time`) -/
 
 namespace Time
@@ -242,22 +264,9 @@ deriving Repr, BEq, DecidableEq
 
 /-- Convert Unix epoch seconds to UTC calendar components (Howard Hinnant's civil-from-days). -/
 def fromUnixSec (sec : Nat) : UtcParts :=
-  let days : Int := Int.ofNat (sec / 86400)
+  let (year, month, day) := civilFromDays (Int.ofNat (sec / 86400))
   let rem := sec % 86400
-  let hour := rem / 3600
-  let minute := (rem % 3600) / 60
-  let second := rem % 60
-  let z := days + 719468
-  let era := if z ≥ 0 then z / 146097 else (z - 146096) / 146097
-  let doe := (z - era * 146097).toNat
-  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-  let y := Int.ofNat yoe + era * 400
-  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
-  let mp := (5 * doy + 2) / 153
-  let d := doy - (153 * mp + 2) / 5 + 1
-  let m := if mp < 10 then mp + 3 else mp - 9
-  let yr := if m ≤ 2 then y + 1 else y
-  { year := yr, month := m, day := d, hour, minute, second }
+  { year, month, day, hour := rem / 3600, minute := (rem % 3600) / 60, second := rem % 60 }
 
 def formatDateUtc (sec : Nat) : String :=
   let p := fromUnixSec sec; fmtYmd p.year p.month p.day
@@ -299,28 +308,6 @@ def Str.parseFloat? (s : String) : Option Float :=
         let mag := Float.ofScientific n.mantissa.natAbs (n.exponent < 0) n.exponent.natAbs
         some (if n.mantissa < 0 then -mag else mag)
     | _ => none
-
-def daysFromCivil (y : Int) (m d : Nat) : Int :=
-  let y' := if m ≤ 2 then y - 1 else y
-  let era := Int.ediv y' 400
-  let yoe := (y' - era * 400).toNat
-  let mp := if m > 2 then m - 3 else m + 9
-  let doy := (153 * mp + 2) / 5 + d - 1
-  let doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
-  era * 146097 + Int.ofNat doe - 719468
-
-def civilFromDays (days : Int) : Int × Nat × Nat :=
-  let z := days + 719468
-  let era := Int.ediv z 146097
-  let doe := (z - era * 146097).toNat
-  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-  let y := Int.ofNat yoe + era * 400
-  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
-  let mp := (5 * doy + 2) / 153
-  let d := doy - (153 * mp + 2) / 5 + 1
-  let m := if mp < 10 then mp + 3 else mp - 9
-  let yr := if m ≤ 2 then y + 1 else y
-  (yr, m, d)
 
 def Date.weekday (d : Date) : Nat :=
   (Int.emod (daysFromCivil d.year d.month d.day + 4) 7).toNat
@@ -554,42 +541,35 @@ def formatUuidBytes (bs : List UInt8) : String :=
   let rec go : Nat → List UInt8 → List Char
     | _, [] => []
     | i, b :: rest =>
-        let dash := if i == 4 || i == 6 || i == 8 || i == 10 then ['-'] else []
-        dash ++ byteHex2 b ++ go (i + 1) rest
-  String.ofList (go 0 (bs.take 16))
+        let tail := hexDigitLower (b.toNat / 16) :: hexDigitLower (b.toNat % 16) :: go (i + 1) rest
+        if i == 4 || i == 6 || i == 8 || i == 10 then '-' :: tail else tail
+  Str.ofListFast (go 0 (bs.take 16))
+
+def mkOfBytes (bytes : List UInt8) : Uuid :=
+  let s := formatUuidBytes bytes
+  if h : isValidUuid s = true then ⟨s, h⟩ else nil
 
 def fromRaw16 (bs : ByteArray) : Uuid :=
-  let padded := (List.range 16).map fun i => if h : i < bs.size then bs[i]'h else 0
-  let s := formatUuidBytes padded
-  if h : isValidUuid s = true then ⟨s, h⟩ else nil
+  mkOfBytes <| (List.range 16).map fun i => if h : i < bs.size then bs[i]'h else 0
 
 /-- Pure RFC 4122 UUIDv4 constructor from 16 random bytes. -/
 def fromBytesV4 (bs : ByteArray) : Uuid :=
-  let getB (i : Nat) : UInt8 := if h : i < bs.size then bs[i]'h else 0
-  let bytes := (List.range 16).map fun i =>
-    let b := getB i
+  mkOfBytes <| (List.range 16).map fun i =>
+    let b := if h : i < bs.size then bs[i]'h else 0
     if i == 6 then (b &&& 0x0F) ||| 0x40
     else if i == 8 then (b &&& 0x3F) ||| 0x80
     else b
-  let s := formatUuidBytes bytes
-  if h : isValidUuid s = true then ⟨s, h⟩ else nil
 
 /-- Pure RFC 9562 UUIDv7 constructor from 48-bit Unix epoch milliseconds and 10 random bytes. -/
 def fromTimeAndBytesV7 (nowMs : UInt64) (bs : ByteArray) : Uuid :=
   let ms := nowMs.toNat
   let getR (i : Nat) : UInt8 := if h : i < bs.size then bs[i]'h else 0
-  let b0 := UInt8.ofNat ((ms / 1099511627776) % 256)
-  let b1 := UInt8.ofNat ((ms / 4294967296) % 256)
-  let b2 := UInt8.ofNat ((ms / 16777216) % 256)
-  let b3 := UInt8.ofNat ((ms / 65536) % 256)
-  let b4 := UInt8.ofNat ((ms / 256) % 256)
-  let b5 := UInt8.ofNat (ms % 256)
-  let b6 := (getR 0 &&& 0x0F) ||| 0x70
-  let b7 := getR 1
-  let b8 := (getR 2 &&& 0x3F) ||| 0x80
-  let bytes := [b0, b1, b2, b3, b4, b5, b6, b7, b8, getR 3, getR 4, getR 5, getR 6, getR 7, getR 8, getR 9]
-  let s := formatUuidBytes bytes
-  if h : isValidUuid s = true then ⟨s, h⟩ else nil
+  mkOfBytes [
+    UInt8.ofNat ((ms / 1099511627776) % 256), UInt8.ofNat ((ms / 4294967296) % 256),
+    UInt8.ofNat ((ms / 16777216) % 256), UInt8.ofNat ((ms / 65536) % 256),
+    UInt8.ofNat ((ms / 256) % 256), UInt8.ofNat (ms % 256),
+    (getR 0 &&& 0x0F) ||| 0x70, getR 1, (getR 2 &&& 0x3F) ||| 0x80,
+    getR 3, getR 4, getR 5, getR 6, getR 7, getR 8, getR 9]
 
 private theorem list_map_eq_self {α : Type} (f : α → α) : ∀ (xs : List α), (∀ x ∈ xs, f x = x) → xs.map f = xs
   | [], _ => rfl
@@ -690,19 +670,21 @@ def parse? {n : Nat} (raw : String) : Option (Vector n) :=
     | some fs => ofArray? fs.toArray
     | none => none
 
+end Vector
+end Qed
+end
+public section
+namespace Qed.Vector
 def dotAux {n : Nat} (a b : Vector n) (i : Nat) (acc : Float) : Float :=
-  if h : i < n then
-    dotAux a b (i + 1) (acc + a.data[i]'(a.hlen.symm ▸ h) * b.data[i]'(b.hlen.symm ▸ h))
-  else acc
-termination_by n - i
-
+  let rec go (j : Nat) (s : Float) : Nat → Float
+    | 0 => s
+    | rem + 1 => if h : j < n then go (j + 1) (s + a.data[j]'(a.hlen.symm ▸ h) * b.data[j]'(b.hlen.symm ▸ h)) rem else s
+  go i acc (n - i)
 def sqDiffAux {n : Nat} (a b : Vector n) (i : Nat) (acc : Float) : Float :=
-  if h : i < n then
-    let d := a.data[i]'(a.hlen.symm ▸ h) - b.data[i]'(b.hlen.symm ▸ h)
-    sqDiffAux a b (i + 1) (acc + d * d)
-  else acc
-termination_by n - i
-
+  let rec go (j : Nat) (s : Float) : Nat → Float
+    | 0 => s
+    | rem + 1 => if h : j < n then let d := a.data[j]'(a.hlen.symm ▸ h) - b.data[j]'(b.hlen.symm ▸ h); go (j + 1) (s + d * d) rem else s
+  go i acc (n - i)
 def dot {n : Nat} (a b : Vector n) : Float := dotAux a b 0 0.0
 def norm {n : Nat} (a : Vector n) : Float := Float.sqrt (dot a a)
 /-- Euclidean (L2) distance (matches `pgvector` `<->`). -/
@@ -711,8 +693,17 @@ def l2Distance {n : Nat} (a b : Vector n) : Float := Float.sqrt (sqDiffAux a b 0
 def innerProduct {n : Nat} (a b : Vector n) : Float := -(dot a b)
 /-- Cosine distance `1 - cos(a, b)` (matches `pgvector` `<=>`). -/
 def cosineDistance {n : Nat} (a b : Vector n) : Float :=
-  let denom := norm a * norm b
-  if denom == 0.0 then 1.0 else 1.0 - (dot a b) / denom
+  let rec go (i : Nat) (ab aa bb : Float) : Nat → Float × Float × Float
+    | 0 => (ab, aa, bb)
+    | rem + 1 => if h : i < n then let x := a.data[i]'(a.hlen.symm ▸ h); let y := b.data[i]'(b.hlen.symm ▸ h); go (i + 1) (ab + x * y) (aa + x * x) (bb + y * y) rem else (ab, aa, bb)
+  let (ab, aa, bb) := go 0 0.0 0.0 0.0 n
+  let denom := Float.sqrt aa * Float.sqrt bb
+  if denom == 0.0 then 1.0 else 1.0 - ab / denom
+end Qed.Vector
+end
+@[expose] public section
+namespace Qed
+namespace Vector
 
 instance {n : Nat} : Inhabited (Vector n) := ⟨zeros n⟩
 instance {n : Nat} : BEq (Vector n) := ⟨fun a b => a.data == b.data⟩
@@ -819,8 +810,8 @@ inductive RxAtom where
   | any | lit (c : Char) | digit | word | space | cls (neg : Bool) (ranges : List (Char × Char)) | grp (alts : List (List (RxAtom × Char)))
 abbrev RxSeq := List (RxAtom × Char)
 
-def isDigitC (c : Char) : Bool := 48 ≤ c.toNat && c.toNat ≤ 57
-def isSpaceC (c : Char) : Bool := c == ' ' || c == '\t' || c == '\n' || c == '\r'
+abbrev isDigitC : Char → Bool := Qed.isDigit
+abbrev isSpaceC : Char → Bool := isWs
 def isWordC (c : Char) : Bool := isWordChar c || c == '_'
 
 def parseRxCls : List Char → List (Char × Char) → List (Char × Char) × List Char

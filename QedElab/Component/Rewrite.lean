@@ -251,7 +251,7 @@ partial def parseCompLVal? (stx : Syntax) : Option (Syntax × Name × Array Name
 @[noinline] def desugarAssignPath (fname : Name) (path : Array Name) (op : String) (rhs : Term) : CommandElabM Term := do
   if op == "=" then return rhs
   let qctx ← Lang.getPureQuotCtxCmd
-  let cur := qctx.runPure (Qed.Server.foldProjTerms rhs.raw ⟨(mkIdent fname).raw⟩ path.toList)
+  let cur := qctx.runPure (Qed.Lang.foldProjTermsPure rhs.raw ⟨(mkIdent fname).raw⟩ path.toList)
   match applyAssignOpPure qctx rhs.raw op cur rhs with
   | .ok t => return t
   | .error (ref, msg) => throwErrorAt ref msg
@@ -269,7 +269,6 @@ structure RewriteCtx where mk ::
 
 def RewriteCtx.stateFields (c : RewriteCtx) : Array Name := if c.isPureComp then #[] else c.spec.fieldNames
 private def RewriteCtx.hasEv      (c : RewriteCtx) (n : Name) : Bool := !c.isPureComp && c.spec.events.any (·.id.getId == n)
-private def RewriteCtx.hasSub     (c : RewriteCtx) (n : Name) : Bool := !c.isPureComp && c.spec.subscriptions.any (·.id.getId == n)
 private def RewriteCtx.hasQuery   (c : RewriteCtx) (n : Name) : Bool := !c.isPureComp && c.spec.queries.any (·.id.getId == n)
 private def RewriteCtx.hasPortOut (c : RewriteCtx) (n : Name) : Bool := !c.isPureComp && c.spec.portOuts.any (·.id.getId == n)
 private def RewriteCtx.hasAct     (c : RewriteCtx) (n : Name) : Bool := !c.isPureComp && (c.spec.actions.any (·[1].getId == n) || c.spec.portIns.any (·.id.getId == n))
@@ -598,21 +597,21 @@ private def lowerEmitCallWith (ctx : RewriteCtx) (lowerE : Syntax → CommandEla
     return setStxArg ch 0 (setStxArg lam bodyIdx body')
   return setStxArg (setStxArg stx 0 callee') 2 (Syntax.node argsNode.getHeadInfo argsNode.getKind finalArgs)
 
+def isCompEffectBaseExpr (spec : ComponentSpec) (includeEmit includeCmd : Bool) (e : Syntax) (isPureComp : Bool := false) : Bool :=
+  let u := unwrapParens1 e
+  let isCmdChain (s : Syntax) : Bool := match extractDottedChain? s with | some ("Cmd" :: _) | some ("Qed" :: "Cmd" :: _) => true | _ => false
+  isCollMutExpr u || isPlainCallTo (spec.mutFns.map (·.id.getId.eraseMacroScopes)) u || (!spec.queries.isEmpty && (matchInvalidateCall? u).isSome) ||
+  (includeCmd && (isCmdChain u || (u.getKind == ``qedCall && isCmdChain (u.getArg 0)))) ||
+  (!isPureComp && match matchIdentMethodCall? u with
+    | some (id, "emit", _) => includeEmit && spec.events.any (·.id.getId == id.getId.eraseMacroScopes)
+    | some (id, "send", _) => let nm := id.getId.eraseMacroScopes; spec.subscriptions.any (·.id.getId == nm) || spec.portOuts.any (·.id.getId == nm)
+    | some (id, m, _) => ["refetch", "invalidate", "update", "set"].contains m && spec.queries.any (·.id.getId == id.getId.eraseMacroScopes)
+    | _ => false)
+
 private partial def isStatefulHandlerExpr (ctx : RewriteCtx) (inCtrl : Bool) (e : Syntax) : Bool :=
   if ctx.isPureComp then false else
   let u := unwrapParens1 e
-  let isCmdChain (s : Syntax) : Bool := match extractDottedChain? s with
-    | some ("Cmd" :: _) | some ("Qed" :: "Cmd" :: _) => true | _ => false
-  let isBase : Bool :=
-    isCollMutExpr u || isPlainCallTo (ctx.spec.mutFns.map (·.id.getId.eraseMacroScopes)) u ||
-    (!ctx.spec.queries.isEmpty && (matchInvalidateCall? u).isSome) ||
-    isCmdChain u || (u.getKind == ``qedCall && isCmdChain (u.getArg 0)) ||
-    match matchIdentMethodCall? u with
-    | some (id, "send", _) => let nm := id.getId.eraseMacroScopes; ctx.hasSub nm || ctx.hasPortOut nm
-    | some (id, m, _) => ["refetch", "invalidate", "update", "set"].contains m && ctx.hasQuery id.getId.eraseMacroScopes
-    | _ => false
-  if isBase then true
-  else if inCtrl && (match matchIdentMethodCall? u with | some (id, "emit", _) => ctx.hasEv id.getId.eraseMacroScopes | _ => false) then true
+  if isCompEffectBaseExpr ctx.spec inCtrl true u then true
   else match u.getKind with
   | ``qedExprIf =>
       let hasElse := (u.getArg 5).getNumArgs == 3; let ce := !hasElse
@@ -825,12 +824,7 @@ private partial def isStatefulHandlerExpr (ctx : RewriteCtx) (inCtrl : Bool) (e 
       return Syntax.node stx.getHeadInfo ``qedExprMatch #[stx.getArg 0, scrutsNode', stx.getArg 2, Syntax.node casesNode.getHeadInfo casesNode.getKind cases']
   | ``qedStmtExpr =>
       let e := stx.getArg 0
-      let isHandleOrPush := isCollMutExpr e || isPlainCallTo (ctx.spec.mutFns.map (·.id.getId.eraseMacroScopes)) e ||
-        (!ctx.spec.queries.isEmpty && (matchInvalidateCall? e).isSome) || match matchIdentMethodCall? e with
-        | some (id, "emit", _) => ctx.hasEv id.getId.eraseMacroScopes
-        | some (id, "send", _) => let nm := id.getId.eraseMacroScopes; ctx.hasSub nm || ctx.hasPortOut nm
-        | some (id, m, _) => ["refetch", "invalidate", "update", "set"].contains m && ctx.hasQuery id.getId.eraseMacroScopes
-        | _ => false
+      let isHandleOrPush := isCompEffectBaseExpr ctx.spec true false e ctx.isPureComp
       return Syntax.node stx.getHeadInfo ``qedStmtExpr #[← rewriteIn (if isHandleOrPush then ctx else { ctx with inPerform := true }) inLambda e]
   | ``qedDotIdent =>
       if ctx.inPerform then
@@ -852,7 +846,7 @@ private partial def isStatefulHandlerExpr (ctx : RewriteCtx) (inCtrl : Bool) (e 
           if let some (fRef, fname, path) := parseCompLVal? (inner.getArg 1) then
             checkMutableField ctx fRef s!"`{attrName}=\{{stxSnippet (inner.getArg 1)}}`" fname
             let setter ← mkSetterHandler ctx fname path
-            let pair ← Lang.runPQ do `(($(← Qed.Server.foldProjTerms fRef ⟨(mkIdentFrom fRef fname).raw⟩ path.toList), $setter))
+            let pair ← Lang.runPQ do `(($(← Qed.Lang.foldProjTermsPure fRef ⟨(mkIdentFrom fRef fname).raw⟩ path.toList), $setter))
             return Syntax.node stx.getHeadInfo stx.getKind #[stx.getArg 0, Syntax.node valNode.getHeadInfo valNode.getKind #[valNode.getArg 0, mkJsxAttrValNode pair]]
       return Syntax.node stx.getHeadInfo stx.getKind (← Lang.mapCmd stx.getArgs (rewriteIn ctx inLambda))
   | ``Qed.Jsx.jsxTag =>

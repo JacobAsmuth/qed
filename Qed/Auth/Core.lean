@@ -181,7 +181,7 @@ theorem sanitizeReturnTo_safe (raw? : Option String) : isSafeReturnTo (sanitizeR
 structure SessionPayloadV2 where (userId : String) (claims : List (String × String) := []) deriving Inhabited, BEq
 instance : Repr SessionPayloadV2 where reprPrec p _ := s!"\{ userId := {repr p.userId}, claims := {repr p.claims} }"
 
-@[inline] def isSessionStrStop (b : UInt8) : Bool := b ≤ 92 && (b < 32 || b == 34 || b == 92)
+abbrev isSessionStrStop : UInt8 → Bool := Qed.Json.needsJsonEscapeByte
 
 def parseSessionClaimsFast (s : @& String) (pos : Nat) (acc : List (String × String)) : Option (List (String × String)) :=
   if nextByte s pos != 34 then none

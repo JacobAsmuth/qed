@@ -4,6 +4,8 @@ import all Js.Backend
 import all Js.VerifyEnv
 import all Init.Data.Repr
 import all Init.Data.String.Iterate
+import Std.Data.HashMap.Lemmas
+import Std.Data.HashSet.Lemmas
 
 public section
 
@@ -231,11 +233,11 @@ private theorem reachAux_closed_aux (env : Environment) :
         exact ⟨ihS, fun r hr => (List.mem_cons.1 hr).elim (· ▸ ihS n hn) (ihR r), ihC⟩
       · rw [ite_eq_right hcon] at hok
         have hpush {x : Name} : x ∈ (seen.push n).toList ↔ x ∈ seen.toList ∨ x = n := by simp only [Array.toList_push, List.mem_append, List.mem_singleton]
-        have hstep : reachAux env f (rest ++ reachEdges env n) (seen.push n) (visited.insert n) = .ok out := by unfold reachEdges; cases hfd : findEnvDecl env n with | none => simp only [hfd, List.append_nil] at hok ⊢; exact hok | some d => cases d <;> (simp only [hfd, List.append_nil] at hok ⊢; exact hok)
-        obtain ⟨ihS, ihR, ihC⟩ := reachAux_closed_aux env f (rest ++ reachEdges env n) (seen.push n) (visited.insert n) out
+        have hstep : reachAux env f (reachEdges env n ++ rest) (seen.push n) (visited.insert n) = .ok out := by unfold reachEdges; cases hfd : findEnvDecl env n with | none => simp only [hfd, List.nil_append] at hok ⊢; exact hok | some d => cases d <;> (simp only [hfd, List.nil_append] at hok ⊢; exact hok)
+        obtain ⟨ihS, ihR, ihC⟩ := reachAux_closed_aux env f (reachEdges env n ++ rest) (seen.push n) (visited.insert n) out
           (fun x => by rw [Std.HashSet.mem_insert, beq_iff_eq, hpush, hiff x]; exact ⟨fun h => h.elim (fun e => .inr e.symm) .inl, fun h => h.elim .inr fun e => .inl e.symm⟩)
-          (fun x hx y hy => (hpush.1 hx).elim (fun hxS => (hclosed x hxS y hy).elim (fun ys => .inl (hpush.2 (.inl ys))) fun yr => (List.mem_cons.1 yr).elim (fun e => .inl (hpush.2 (.inr e))) fun yr' => .inr (List.mem_append_left _ yr')) (· ▸ .inr (List.mem_append_right _ hy))) hstep
-        exact ⟨fun x hx => ihS x (hpush.2 (.inl hx)), fun r hr => (List.mem_cons.1 hr).elim (· ▸ ihS n (hpush.2 (.inr rfl))) (fun hr' => ihR r (List.mem_append_left _ hr')), ihC⟩
+          (fun x hx y hy => (hpush.1 hx).elim (fun hxS => (hclosed x hxS y hy).elim (fun ys => .inl (hpush.2 (.inl ys))) fun yr => (List.mem_cons.1 yr).elim (fun e => .inl (hpush.2 (.inr e))) fun yr' => .inr (List.mem_append_right _ yr')) (· ▸ .inr (List.mem_append_left _ hy))) hstep
+        exact ⟨fun x hx => ihS x (hpush.2 (.inl hx)), fun r hr => (List.mem_cons.1 hr).elim (· ▸ ihS n (hpush.2 (.inr rfl))) (fun hr' => ihR r (List.mem_append_right _ hr')), ihC⟩
 theorem reach_closed (env : Environment) (roots : List Name) (out : Array Name) (hreach : reach env roots #[] = .ok out) :
     (∀ r ∈ roots, r ∈ out.toList) ∧ (∀ x ∈ out.toList, ∀ y ∈ reachEdges env x, y ∈ out.toList) :=
   (reachAux_closed_aux env 1000000 roots #[] ∅ out (fun _ => ⟨fun h => absurd h Std.HashSet.not_mem_empty, (nomatch ·)⟩) (fun _ h => nomatch h) hreach).2

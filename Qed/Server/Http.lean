@@ -250,8 +250,12 @@ private def pushDefaultSecHeaders (dst : ByteArray) (extraHeaders : List (String
 
 private def cookieCap (c : SetCookie) : Nat := c.name.utf8ByteSize + c.value.utf8ByteSize + c.path.utf8ByteSize + 80
 private def pushSetCookieLine (dst : ByteArray) (c : SetCookie) : ByteArray :=
-  let out := pushSanitizedCookieVal ((pushSanitizedCookieName (appendByteSlice dst hSetCookieBA) c.name).push 61) c.value
-  let effSec := c.effectiveSecure; let effDom := c.effectiveDomain?; let effPath := c.effectivePath
+  let sName := sanitizeCookieName c.name
+  let isHost := isHostCookieName sName
+  let out := pushSanitizedCookieVal ((pushStr (appendByteSlice dst hSetCookieBA) sName).push 61) c.value
+  let effSec := c.secure || isHost || isSecureCookieName sName || c.sameSite == .none
+  let effDom := if isHost then none else c.domain?.bind fun d => let sd := sanitizeCookieVal d; if isValidCookieDomain sd then some sd else none
+  let effPath := if isHost || c.path.isEmpty || c.path == "/" then "/" else let sp := sanitizeCookieVal c.path; if sp.isEmpty then "/" else sp
   if effPath == "/" && effDom.isNone && c.maxAge?.isNone && !effSec && c.httpOnly && c.sameSite == .lax then appendByteSlice out hCookieDefBA
   else
     let out := pushStr (pushStr out "; Path=") effPath
@@ -431,12 +435,12 @@ def checkOriginAndFetchSite (req : ParsedReqHead) (allowedOrigins? : Option Stri
   else if req.origin?.isSome || req.secFetchSite?.isSome then
     let allowWild := !req.hasCookie && req.auth?.isNone
     let allowed? := allowedOrigins?.bind fun s => let t := trimWs s; if t.isEmpty then none else some t
-    let devLoopbackOk := allowDevLoopback && req.origin?.any fun o => isStrictLoopbackOriginFast (trimWs o)
-    let originExplicitOk := devLoopbackOk || match req.origin?, allowed? with | some orig, some allow => isOriginExplicitlyAllowed allow orig allowWild | _, _ => false
-    let originFail := match req.origin? with
-      | some orig =>
-          let ot := trimWs orig
-          !(allowEmptyOrigin && ot.isEmpty) && !(devLoopbackOk || match allowed? with | some allow => isOriginExplicitlyAllowed allow ot allowWild | none => req.host?.any (isOriginMatchingHost ot · requireHttps))
+    let originTrim? := req.origin?.map trimWs
+    let devLoopbackOk := allowDevLoopback && originTrim?.any isStrictLoopbackOriginFast
+    let originExplicitOk := devLoopbackOk || match originTrim?, allowed? with | some ot, some allow => isOriginExplicitlyAllowed allow ot allowWild | _, _ => false
+    let originFail := match originTrim? with
+      | some ot =>
+          !(allowEmptyOrigin && ot.isEmpty) && !(originExplicitOk || (allowed?.isNone && req.host?.any (isOriginMatchingHost ot · requireHttps)))
       | none => false
     if originFail then .error (403, s!"cross-origin {label} rejected")
     else match req.secFetchSite? with
@@ -528,7 +532,7 @@ private def validHeaderTokenListLoop (s : String) (pos : Nat) : Nat → Bool
         let segEnd := (findByteInRange s pos n 44).getD n
         let (tLo, tHi) := trimWsRange s pos segEnd
         if tLo >= tHi then false
-        else if !isValidHttpToken (String.Pos.Raw.extract s ⟨tLo⟩ ⟨tHi⟩) then false
+        else if !allBytesInRange isTokenByte s tLo tHi then false
         else if segEnd >= n then true
         else validHeaderTokenListLoop s (segEnd + 1) fuel
 
@@ -702,8 +706,12 @@ theorem classifyStaticPath_rejects_dotdot (method target : String) (devMode : Bo
   simp only [classifyStaticPath, h, ↓reduceIte]
 
 private def rotl32 (x n : UInt32) : UInt32 := (x <<< n) ||| (x >>> (32 - n))
-private def sha1Expand (w : Array UInt32) (i : Nat) : Nat → Array UInt32
-  | 0 => w | k + 1 => let g idx := w.getD idx 0; sha1Expand (w.push (rotl32 (g (i - 3) ^^^ g (i - 8) ^^^ g (i - 14) ^^^ g (i - 16)) 1)) (i + 1) k
+private def sha1Expand (padded : ByteArray) (off : Nat) (w : Array UInt32) (i : Nat) : Nat → Array UInt32
+  | 0 => w
+  | k + 1 =>
+      let word := if i < 16 then UInt32.ofNat ((readU32BE padded (off + i * 4)).getD 0)
+        else let g idx := w.getD idx 0; rotl32 (g (i - 3) ^^^ g (i - 8) ^^^ g (i - 14) ^^^ g (i - 16)) 1
+      sha1Expand padded off (w.push word) (i + 1) k
 private def sha1Rounds (w : Array UInt32) (i : Nat) (a b c d e : UInt32) : Nat → UInt32 × UInt32 × UInt32 × UInt32 × UInt32
   | 0 => (a, b, c, d, e)
   | k + 1 =>
@@ -713,7 +721,7 @@ private def sha1Rounds (w : Array UInt32) (i : Nat) (a b c d e : UInt32) : Nat �
 private def sha1Blocks (padded : ByteArray) (off : Nat) (h0 h1 h2 h3 h4 : UInt32) : Nat → UInt32 × UInt32 × UInt32 × UInt32 × UInt32
   | 0 => (h0, h1, h2, h3, h4)
   | k + 1 =>
-      let (a, b, c, d, e) := sha1Rounds (sha1Expand ((Array.range 16).map fun i => UInt32.ofNat ((readU32BE padded (off + i * 4)).getD 0)) 16 64) 0 h0 h1 h2 h3 h4 80
+      let (a, b, c, d, e) := sha1Rounds (sha1Expand padded off (Array.mkEmpty 80) 0 80) 0 h0 h1 h2 h3 h4 80
       sha1Blocks padded (off + 64) (h0 + a) (h1 + b) (h2 + c) (h3 + d) (h4 + e) k
 def sha1 (msg : ByteArray) : ByteArray :=
   let padded := merklePad64 msg

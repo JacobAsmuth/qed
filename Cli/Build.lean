@@ -340,16 +340,21 @@ private partial def indexCFileLoop (lines : Array String) (i : Nat) (idx : CFile
       let idx' := match declSymName? l with
         | none => idx
         | some sym =>
-            if isInitFnSym sym then { idx with initStmts := parseInitBodyLoop bodyLines 0 idx.initStmts }
-            else { idx with localDefs := idx.localDefs.insert sym (i, "\n".intercalate bodyLines.toList ++ "\n") }
+            let { extDecls, localDecls, localDefs, initStmts } := idx
+            if isInitFnSym sym then { extDecls, localDecls, localDefs, initStmts := parseInitBodyLoop bodyLines 0 initStmts }
+            else { extDecls, localDecls, localDefs := localDefs.insert sym (i, "\n".intercalate bodyLines.toList ++ "\n"), initStmts }
       indexCFileLoop lines endIdx idx'
     else if (l.startsWith "LEAN_EXPORT " || l.startsWith "static ") && t.endsWith ";" then
       let idx' := match declSymName? l with
-        | some sym => { idx with localDecls := idx.localDecls.insert sym ((idx.localDecls.getD sym #[]).push (i, l ++ "\n")) }
+        | some sym =>
+            let { extDecls, localDecls, localDefs, initStmts } := idx
+            { extDecls, localDecls := localDecls.insert sym ((localDecls.getD sym #[]).push (i, l ++ "\n")), localDefs, initStmts }
         | none => idx
       indexCFileLoop lines (i + 1) idx'
     else if t.endsWith ";" && !isInitDeclLine l then
-      let idx' := match declSymName? l with | some sym => { idx with extDecls := idx.extDecls.insert sym (l ++ "\n") } | none => idx
+      let idx' := match declSymName? l with
+        | some sym => let { extDecls, localDecls, localDefs, initStmts } := idx; { extDecls := extDecls.insert sym (l ++ "\n"), localDecls, localDefs, initStmts }
+        | none => idx
       indexCFileLoop lines (i + 1) idx'
     else indexCFileLoop lines (i + 1) idx
 
@@ -813,24 +818,23 @@ private def emitTsClientWith (q : QedjsEnv) (mod outPath : String) (serverName? 
     (if skipVerify then #["--skip-verify"] else #[]) ++ mods
   q.runOut args (quiet := true)
 
+@[noinline, nospecialize] def validModFlagSpec {σ : Type} (set : σ → String → σ) : CliFlagSpec σ :=
+  .val ["--mod"] fun o v =>
+    if Qed.Cloud.Protocol.isValidModuleName v then .ok (set o v)
+    else .error s!"invalid `--mod` module name `{redactArg v}`"
+
 private structure ClientCliOpts where
   (noVerifyCache : Bool := false)
   (lang : String := "ts")
   (mod? server? outPath? : Option String := none)
 
 def cmdClient (args : List String) : IO UInt32 := do
-  let (opts, pos) ← match parseCliFlags (σ := ClientCliOpts) {
-    flags := [
-      .bool ["--no-verify-cache"] ({ · with noVerifyCache := true }),
-      .valOk ["--lang"] (fun o v => { o with lang := v }),
-      .valOk ["--out", "-o"] (fun o v => { o with outPath? := some v }),
-      .valOk ["--server"] (fun o v => { o with server? := some v }),
-      .val ["--mod"] (fun o v =>
-        if Qed.Cloud.Protocol.isValidModuleName v then .ok { o with mod? := some v }
-        else .error s!"invalid `--mod` module name `{redactArg v}`")],
-    allowPos := true,
-    unknownErr := fun f => s!"unknown `qed client` flag: `{redactArg f}`",
-    missingErr := fun f => s!"missing argument for `qed client` flag: `{redactArg f}`" } {} args with
+  let (opts, pos) ← match parseCliFlags (σ := ClientCliOpts) (.forCmd "qed client" [
+    .bool ["--no-verify-cache"] ({ · with noVerifyCache := true }),
+    .valOk ["--lang"] (fun o v => { o with lang := v }),
+    .valOk ["--out", "-o"] (fun o v => { o with outPath? := some v }),
+    .valOk ["--server"] (fun o v => { o with server? := some v }),
+    validModFlagSpec (fun o v => { o with mod? := some v })] true) {} args with
     | .ok r => pure r
     | .error e => IO.eprintln (red s!"✗ {e}"); return 1
   if pos.length > 1 then IO.eprintln (red "✗ usage: qed client [outPath] [--lang ts] [--mod <Module>] [--server <Name>] [--no-verify-cache]"); return 1
@@ -849,15 +853,9 @@ def cmdClient (args : List String) : IO UInt32 := do
   return 0
 
 def cmdManifest (args : List String) : IO UInt32 := do
-  let ((noVerifyCache, mod?), pos) ← match parseCliFlags (σ := Bool × Option String) {
-    flags := [
-      .bool ["--no-verify-cache"] fun (_, m) => (true, m),
-      .val ["--mod"] fun (nvc, _) v =>
-        if Qed.Cloud.Protocol.isValidModuleName v then .ok (nvc, some v)
-        else .error s!"invalid `--mod` module name `{redactArg v}`"],
-    allowPos := true,
-    unknownErr := fun f => s!"unknown `qed manifest` flag: `{redactArg f}`",
-    missingErr := fun f => s!"missing argument for `qed manifest` flag: `{redactArg f}`" } (false, none) args with
+  let ((noVerifyCache, mod?), pos) ← match parseCliFlags (σ := Bool × Option String) (.forCmd "qed manifest" [
+    .bool ["--no-verify-cache"] fun (_, m) => (true, m),
+    validModFlagSpec fun (nvc, _) v => (nvc, some v)] true) (false, none) args with
     | .ok r => pure r
     | .error e => IO.eprintln (red s!"✗ {e}"); return 1
   if pos.length > 1 then IO.eprintln (red "✗ usage: qed manifest [outPath] [--mod <Module>] [--no-verify-cache]"); return 1

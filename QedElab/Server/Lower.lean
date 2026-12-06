@@ -224,102 +224,128 @@ def blockMayReturnEarly (stmts : Array Lean.Syntax) : Bool := stmts.any (stmtMay
 private def insertBoundNames (b : Std.HashSet String) (ns : Array Lean.Name) : Std.HashSet String :=
   ns.foldl (·.insert ·.toString) b
 
-mutual
-partial def findFreeVarInStx? (targets : Array String) (bound : Std.HashSet String) (stx : Lean.Syntax) (skipAtomic : Bool := false) : Option (Lean.Syntax × String) :=
-  match stx.getKind with
-  | ``qedStmtAtomic | `Qed.Server.inferredAtomic =>
-      if skipAtomic then none
-      else findFreeVarInStmts? targets bound (suiteStmts (if stx.getKind == ``qedStmtAtomic then stx.getArg 2 else stx.getArg 0)) 0 skipAtomic
-  | ``qedIdent =>
-      match (stx.getArg 0).getId.eraseMacroScopes.components with
-      | root :: _ => let r := root.toString; if targets.contains r && !bound.contains r then some (stx, r) else none
-      | [] => none
-  | ``qedProj => findFreeVarInStx? targets bound (stx.getArg 0) skipAtomic
-  | ``qedLam1 =>
-      let b' := if (stx.getArg 0).isIdent then bound.insert (stx.getArg 0).getId.eraseMacroScopes.toString else bound
-      findFreeVarInStx? targets b' (stx.getArg 2) skipAtomic
-  | ``qedLamN =>
-      let b' := (stx.getArg 1).getSepArgs.foldl (init := bound) fun acc p => insertBoundNames acc (collectLetBinderIds (p.getArg 0))
-      findFreeVarInStx? targets b' (stx.getArg 4) skipAtomic
-  | `Qed.Lang.qedQuantIn =>
-      (findFreeVarInStx? targets bound (stx.getArg 3) skipAtomic).orElse fun _ =>
-        findFreeVarInStx? targets (insertBoundNames bound (collectLetBinderIds (stx.getArg 1))) (stx.getArg 5) skipAtomic
-  | `Qed.Lang.qedQuantVars =>
-      let b' := (stx.getArg 1).getSepArgs.foldl (init := bound) fun acc b => acc.insert (qedAllVarIdent b).getId.eraseMacroScopes.toString
-      findFreeVarInStx? targets b' (stx.getArg 3) skipAtomic
-  | ``qedExprLet =>
-      (findFreeVarInStx? targets bound (stx.getArg 4) skipAtomic).orElse fun _ =>
-        findFreeVarInStx? targets (insertBoundNames bound (collectLetBinderIds (stx.getArg 1))) (stx.getArg 6) skipAtomic
-  | ``qedExprFor =>
-      (findFreeVarInStx? targets bound (stx.getArg 3) skipAtomic).orElse fun _ =>
-        findFreeVarInStx? targets (insertBoundNames bound (collectQedPatIds (stx.getArg 1))) (stx.getArg 5) skipAtomic
-  | ``qedExprIf =>
-      let (hdrE, patIds) := ifCondParts (stx.getArg 1)
-      (findFreeVarInStx? targets bound hdrE skipAtomic).orElse fun _ =>
-        (findFreeVarInStx? targets (insertBoundNames bound patIds) (stx.getArg 3) skipAtomic).orElse fun _ =>
-          (findFreeVarInStx? targets bound (stx.getArg 4) skipAtomic).orElse fun _ => findFreeVarInStx? targets bound (stx.getArg 5) skipAtomic
-  | `Qed.Lang.exprElif =>
-      let (hdrE, patIds) := ifCondParts (stx.getArg 1)
-      (findFreeVarInStx? targets bound hdrE skipAtomic).orElse fun _ =>
-        findFreeVarInStx? targets (insertBoundNames bound patIds) (stx.getArg 3) skipAtomic
-  | ``qedExprMatch =>
-      ((stx.getArg 1).getSepArgs.findSome? (findFreeVarInStx? targets bound · skipAtomic)).orElse fun _ =>
-        (stx.getArg 3).getArgs.findSome? fun c =>
-          findFreeVarInStx? targets (insertBoundNames bound (collectCasePatIds (extractCasePatAlts (c.getArg 1)))) (c.getArg 3) skipAtomic
-  | `Qed.Lang.elifClause =>
-      let (hdrE, patIds) := ifCondParts (stx.getArg 1)
-      (findFreeVarInStx? targets bound hdrE skipAtomic).orElse fun _ =>
-        findFreeVarInStmts? targets (insertBoundNames bound patIds) (suiteStmts (stx.getArg 3)) 0 skipAtomic
-  | `Qed.Lang.catchSingle =>
-      let b' := if (stx.getArg 0).isIdent then bound.insert (stx.getArg 0).getId.eraseMacroScopes.toString else bound
-      findFreeVarInStmts? targets b' (suiteStmts (stx.getArg 2)) 0 skipAtomic
-  | `Qed.Lang.qedStmtCase =>
-      findFreeVarInStmts? targets (insertBoundNames bound (collectCasePatIds (extractCasePatAlts (stx.getArg 1)))) (suiteStmts (stx.getArg 3)) 0 skipAtomic
-  | `Qed.Lang.suite => findFreeVarInStmts? targets bound (suiteStmts stx) 0 skipAtomic
-  | ``qedStmtLet | ``qedStmtLetMut | ``qedStmtLetElse | ``qedStmtFor | ``qedStmtIf | ``qedStmtMatch =>
-      findFreeVarInStmts? targets bound #[stx] 0 skipAtomic
-  | _ => stx.getArgs.findSome? (findFreeVarInStx? targets bound · skipAtomic)
+private def advanceBoundForStmt (bound : Std.HashSet String) (st : Lean.Syntax) : Std.HashSet String :=
+  match st.getKind with
+  | ``qedStmtLet     => insertBoundNames bound (collectLetBinderIds (st.getArg 1))
+  | ``qedStmtLetMut  => bound.insert (st.getArg 2).getId.eraseMacroScopes.toString
+  | ``qedStmtLetElse => insertBoundNames bound (collectQedPatIds (st.getArg 1))
+  | _                => bound
 
-partial def findFreeVarInStmts? (targets : Array String) (bound : Std.HashSet String) (stmts : Array Lean.Syntax) (i : Nat) (skipAtomic : Bool := false) : Option (Lean.Syntax × String) :=
+private inductive ScopedStep (α : Type) where
+  | found (v : α)
+  | skip
+  | descend
+  | descendOnly (children : Array Lean.Syntax) (fallback : Unit → Option α := fun _ => none)
+
+mutual
+@[noinline, nospecialize] private partial def findInScopedStx? {α : Type}
+    (step : Std.HashSet String → Lean.Syntax → ScopedStep α) (bound : Std.HashSet String) (stx : Lean.Syntax) : Option α :=
+  match step bound stx with
+  | .found v => some v
+  | .skip => none
+  | .descendOnly children fallback =>
+      (children.findSome? (findInScopedStx? step bound ·)).orElse fallback
+  | .descend =>
+    match stx.getKind with
+    | ``qedStmtAtomic | `Qed.Server.inferredAtomic =>
+        findInScopedStmts? step bound (suiteStmts (if stx.getKind == ``qedStmtAtomic then stx.getArg 2 else stx.getArg 0)) 0
+    | ``qedLam1 =>
+        let b' := if (stx.getArg 0).isIdent then bound.insert (stx.getArg 0).getId.eraseMacroScopes.toString else bound
+        findInScopedStx? step b' (stx.getArg 2)
+    | ``qedLamN =>
+        let b' := (stx.getArg 1).getSepArgs.foldl (init := bound) fun acc p => insertBoundNames acc (collectLetBinderIds (p.getArg 0))
+        findInScopedStx? step b' (stx.getArg 4)
+    | `Qed.Lang.qedQuantIn =>
+        (findInScopedStx? step bound (stx.getArg 3)).orElse fun _ =>
+          findInScopedStx? step (insertBoundNames bound (collectLetBinderIds (stx.getArg 1))) (stx.getArg 5)
+    | `Qed.Lang.qedQuantVars =>
+        let b' := (stx.getArg 1).getSepArgs.foldl (init := bound) fun acc b => acc.insert (qedAllVarIdent b).getId.eraseMacroScopes.toString
+        findInScopedStx? step b' (stx.getArg 3)
+    | ``qedExprLet =>
+        (findInScopedStx? step bound (stx.getArg 4)).orElse fun _ =>
+          findInScopedStx? step (insertBoundNames bound (collectLetBinderIds (stx.getArg 1))) (stx.getArg 6)
+    | ``qedExprFor =>
+        (findInScopedStx? step bound (stx.getArg 3)).orElse fun _ =>
+          findInScopedStx? step (insertBoundNames bound (collectQedPatIds (stx.getArg 1))) (stx.getArg 5)
+    | ``qedExprIf =>
+        let (hdrE, patIds) := ifCondParts (stx.getArg 1)
+        (findInScopedStx? step bound hdrE).orElse fun _ =>
+          (findInScopedStx? step (insertBoundNames bound patIds) (stx.getArg 3)).orElse fun _ =>
+            (findInScopedStx? step bound (stx.getArg 4)).orElse fun _ => findInScopedStx? step bound (stx.getArg 5)
+    | `Qed.Lang.exprElif =>
+        let (hdrE, patIds) := ifCondParts (stx.getArg 1)
+        (findInScopedStx? step bound hdrE).orElse fun _ =>
+          findInScopedStx? step (insertBoundNames bound patIds) (stx.getArg 3)
+    | ``qedExprMatch =>
+        ((stx.getArg 1).getSepArgs.findSome? (findInScopedStx? step bound ·)).orElse fun _ =>
+          (stx.getArg 3).getArgs.findSome? fun c =>
+            findInScopedStx? step (insertBoundNames bound (collectCasePatIds (extractCasePatAlts (c.getArg 1)))) (c.getArg 3)
+    | `Qed.Lang.elifClause =>
+        let (hdrE, patIds) := ifCondParts (stx.getArg 1)
+        (findInScopedStx? step bound hdrE).orElse fun _ =>
+          findInScopedStmts? step (insertBoundNames bound patIds) (suiteStmts (stx.getArg 3)) 0
+    | `Qed.Lang.catchSingle =>
+        let b' := if (stx.getArg 0).isIdent then bound.insert (stx.getArg 0).getId.eraseMacroScopes.toString else bound
+        findInScopedStmts? step b' (suiteStmts (stx.getArg 2)) 0
+    | `Qed.Lang.qedStmtCase =>
+        findInScopedStmts? step (insertBoundNames bound (collectCasePatIds (extractCasePatAlts (stx.getArg 1)))) (suiteStmts (stx.getArg 3)) 0
+    | `Qed.Lang.suite => findInScopedStmts? step bound (suiteStmts stx) 0
+    | ``qedStmtLet | ``qedStmtLetMut | ``qedStmtLetElse | ``qedStmtFor | ``qedStmtIf | ``qedStmtMatch =>
+        findInScopedStmts? step bound #[stx] 0
+    | _ => stx.getArgs.findSome? (findInScopedStx? step bound ·)
+
+@[noinline, nospecialize] private partial def findInScopedStmts? {α : Type}
+    (step : Std.HashSet String → Lean.Syntax → ScopedStep α) (bound : Std.HashSet String) (stmts : Array Lean.Syntax) (i : Nat) : Option α :=
   if h : i < stmts.size then
     let st := stmts[i]
-    match st.getKind with
-    | ``qedStmtLet =>
-        (findFreeVarInStx? targets bound (st.getArg 4) skipAtomic).orElse fun _ =>
-          (findFreeVarInStx? targets bound (st.getArg 5) skipAtomic).orElse fun _ =>
-            findFreeVarInStmts? targets (insertBoundNames bound (collectLetBinderIds (st.getArg 1))) stmts (i + 1) skipAtomic
-    | ``qedStmtLetMut =>
-        (findFreeVarInStx? targets bound (st.getArg 5) skipAtomic).orElse fun _ =>
-          findFreeVarInStmts? targets (bound.insert (st.getArg 2).getId.eraseMacroScopes.toString) stmts (i + 1) skipAtomic
-    | ``qedStmtLetElse =>
-        (findFreeVarInStx? targets bound (st.getArg 3) skipAtomic).orElse fun _ =>
-          (findFreeVarInStmts? targets bound (extractLetElseStmts st) 0 skipAtomic).orElse fun _ =>
-            findFreeVarInStmts? targets (insertBoundNames bound (collectQedPatIds (st.getArg 1))) stmts (i + 1) skipAtomic
-    | ``qedStmtFor =>
-        (findFreeVarInStx? targets bound (st.getArg 3) skipAtomic).orElse fun _ =>
-          (findFreeVarInStmts? targets (insertBoundNames bound (collectLetBinderIds (st.getArg 1))) (suiteStmts (st.getArg 5)) 0 skipAtomic).orElse fun _ =>
-            findFreeVarInStmts? targets bound stmts (i + 1) skipAtomic
-    | ``qedStmtIf =>
-        let (hdrE, patIds) := ifCondParts (st.getArg 1)
-        (findFreeVarInStx? targets bound hdrE skipAtomic).orElse fun _ =>
-          (findFreeVarInStmts? targets (insertBoundNames bound patIds) (suiteStmts (st.getArg 3)) 0 skipAtomic).orElse fun _ =>
-            (findFreeVarInStx? targets bound (st.getArg 4) skipAtomic).orElse fun _ =>
-              (findFreeVarInStx? targets bound (st.getArg 5) skipAtomic).orElse fun _ =>
-                findFreeVarInStmts? targets bound stmts (i + 1) skipAtomic
-    | ``qedStmtMatch =>
-        ((st.getArg 1).getSepArgs.findSome? (findFreeVarInStx? targets bound · skipAtomic)).orElse fun _ =>
-          ((st.getArg 3).getArgs.findSome? (findFreeVarInStx? targets bound · skipAtomic)).orElse fun _ =>
-            findFreeVarInStmts? targets bound stmts (i + 1) skipAtomic
-    | _ => (findFreeVarInStx? targets bound st skipAtomic).orElse fun _ => findFreeVarInStmts? targets bound stmts (i + 1) skipAtomic
+    let hit? := match st.getKind with
+      | ``qedStmtLet =>
+          (findInScopedStx? step bound (st.getArg 4)).orElse fun _ => findInScopedStx? step bound (st.getArg 5)
+      | ``qedStmtLetMut => findInScopedStx? step bound (st.getArg 5)
+      | ``qedStmtLetElse =>
+          (findInScopedStx? step bound (st.getArg 3)).orElse fun _ => findInScopedStmts? step bound (extractLetElseStmts st) 0
+      | ``qedStmtFor =>
+          (findInScopedStx? step bound (st.getArg 3)).orElse fun _ =>
+            findInScopedStmts? step (insertBoundNames bound (collectLetBinderIds (st.getArg 1))) (suiteStmts (st.getArg 5)) 0
+      | ``qedStmtIf =>
+          let (hdrE, patIds) := ifCondParts (st.getArg 1)
+          (findInScopedStx? step bound hdrE).orElse fun _ =>
+            (findInScopedStmts? step (insertBoundNames bound patIds) (suiteStmts (st.getArg 3)) 0).orElse fun _ =>
+              (findInScopedStx? step bound (st.getArg 4)).orElse fun _ => findInScopedStx? step bound (st.getArg 5)
+      | ``qedStmtMatch =>
+          ((st.getArg 1).getSepArgs.findSome? (findInScopedStx? step bound ·)).orElse fun _ =>
+            (st.getArg 3).getArgs.findSome? (findInScopedStx? step bound ·)
+      | _ => findInScopedStx? step bound st
+    hit?.orElse fun _ => findInScopedStmts? step (advanceBoundForStmt bound st) stmts (i + 1)
   else none
 end
+
+private def freeVarScopedStep (targets : Array String) (skipAtomic : Bool) (bound : Std.HashSet String) (stx : Lean.Syntax) : ScopedStep (Lean.Syntax × String) :=
+  match stx.getKind with
+  | ``qedStmtAtomic | `Qed.Server.inferredAtomic => if skipAtomic then .skip else .descend
+  | ``qedIdent =>
+      match (stx.getArg 0).getId.eraseMacroScopes.components with
+      | root :: _ => let r := root.toString; if targets.contains r && !bound.contains r then .found (stx, r) else .skip
+      | [] => .skip
+  | ``qedProj => .descendOnly #[stx.getArg 0]
+  | _ => .descend
+
+def findFreeVarInStx? (targets : Array String) (bound : Std.HashSet String) (stx : Lean.Syntax) (skipAtomic : Bool := false) : Option (Lean.Syntax × String) :=
+  findInScopedStx? (freeVarScopedStep targets skipAtomic) bound stx
+
+def findFreeVarInStmts? (targets : Array String) (bound : Std.HashSet String) (stmts : Array Lean.Syntax) (i : Nat) (skipAtomic : Bool := false) : Option (Lean.Syntax × String) :=
+  findInScopedStmts? (freeVarScopedStep targets skipAtomic) bound stmts i
 
 /-! ## Expression Lowering (`lowerExpr`) -/
 
 section ExprLowering
 open Lean Elab Command
 
-private initialize importedQNamesCache : IO.Ref (Name × Std.HashSet String) ← IO.mkRef (.anonymous, {})
+private initialize knownQNamesCache : IO.Ref (Name × Std.HashSet String × Option (Nat × Std.HashSet String)) ← IO.mkRef (.anonymous, {}, none)
+
+@[inline] private def nameEndsWithQ : Name → Bool
+  | .str _ s => s.endsWith "?"
+  | _ => false
 
 private def userQLeaf? (env : Environment) (n : Name) : Option String :=
   match n with
@@ -327,11 +353,15 @@ private def userQLeaf? (env : Environment) (n : Name) : Option String :=
   | _ => none
 
 @[noinline] def getKnownQLeafNames : CommandElabM (Std.HashSet String) := do
-  let env ← getEnv; let mod := env.header.mainModule; let (cMod, impSet) ← importedQNamesCache.get
-  let base ← if cMod == mod then pure impSet else do
-    let s := env.constants.map₁.fold (init := knownQMethodSet) fun acc n _ => match userQLeaf? env n with | some l => acc.insert l | none => acc
-    importedQNamesCache.set (mod, s); pure s
-  return env.constants.map₂.foldl (init := base) fun acc n _ => match userQLeaf? env n with | some l => acc.insert l | none => acc
+  let env ← getEnv; let (mod, gen) := (env.header.mainModule, env.constGen)
+  let (cMod, impSet, merged?) ← knownQNamesCache.get
+  let (base, hit?) := if cMod == mod then (impSet, merged?) else (
+    env.constants.map₁.fold (init := knownQMethodSet) fun acc n _ => match userQLeaf? env n with | some l => acc.insert l | none => acc, none)
+  if let some (cGen, mSet) := hit? then
+    if cGen == gen then return mSet
+  let merged := env.constants.map₂.foldl (init := base) fun acc n _ => match userQLeaf? env n with | some l => acc.insert l | none => acc
+  knownQNamesCache.set (mod, base, some (gen, merged))
+  return merged
 
 private def stmtsHaveUnwrapAux (knownQ : Std.HashSet String) : Nat → Std.HashSet String → Array Syntax → Bool
   | 0, _, _ => false
@@ -381,13 +411,13 @@ private def peelTrailingQ (knownQ : Std.HashSet String) (isBound : String → Bo
       let rStr := root.toString
       if rest.isEmpty && (rStr == "true" || rStr == "false" || rStr == "none") then
         return mkCIdent (if rStr == "true" then ``Bool.true else if rStr == "false" then ``Bool.false else `Option.none)
-      else if ctx.locals.contains rStr then return qctx.runPure (foldProjTerms ref ⟨mkIdentFrom ref root⟩ rest)
+      else if ctx.locals.contains rStr then return qctx.runPure (foldProjTermsPure ref ⟨mkIdentFrom ref root⟩ rest)
       else if rStr == "ctx" || ctx.envVars.contains rStr then
         if ctx.forbidCtxEnv then
           lowerErr ref s!"`ensures` postcondition in `{ctx.fnName}` cannot reference {if rest.isEmpty && rStr != "ctx" then s!"`env` binding `{rStr}`" else s!"`{rStr}`"} because client decoders re-verify `ensures` on the wire"
-        return qctx.runPure (foldProjTerms ref ⟨mkIdentFrom ref root⟩ rest)
+        return qctx.runPure (foldProjTermsPure ref ⟨mkIdentFrom ref root⟩ rest)
       else if ctx.stateFields.contains rStr then
-        return qctx.runPure (foldProjTerms ref (← resolveStateFieldBase qctx ref ctx root) rest)
+        return qctx.runPure (foldProjTermsPure ref (← resolveStateFieldBase qctx ref ctx root) rest)
       else do
         if !rest.isEmpty then modify fun s => { s with extRoots := pushUnique s.extRoots root }
         return ⟨id⟩
@@ -417,11 +447,11 @@ private abbrev SrvExprM := ReaderT (LowerCtx × PureQuotCtx) LowerM
         let pairs ← mapSrvExpr fields fun f => do
           let op := (f.getArg 1).getAtomVal; if op != "=" then exprErr f s!"`{op}` is not allowed inside a JSON object literal"
           return qctx.runPure (Db.mkPairTerm (Syntax.mkStrLit (f.getArg 0).getId.eraseMacroScopes.toString) (← lowerJsonPayload go (f.getArg 2) fuel))
-        return qctx.runPure do Db.mkAppC `Qed.Json.obj #[← Db.mkListTerm pairs]
+        return qctx.runPure do mkAppC `Qed.Json.obj #[← Db.mkListTerm pairs]
       else if u.getKind == ``qedArrLit then
         let items ← mapSrvExpr (u.getArg 1).getSepArgs (lowerJsonPayload go · fuel)
-        return qctx.runPure do Db.mkAppC `Qed.Json.arr #[← Db.mkListTerm items]
-      else return qctx.runPure (Db.mkAppC `Qed.ToJson.toJson #[← go .val stx])
+        return qctx.runPure do mkAppC `Qed.Json.arr #[← Db.mkListTerm items]
+      else return qctx.runPure (mkAppC `Qed.ToJson.toJson #[← go .val stx])
 
 private def ctxHasIdent (ctx : LowerCtx) (s : String) : Bool := ctx.locals.contains s || ctx.stateFields.contains s || ctx.envVars.contains s
 @[noinline] private def withNormalHoist (act : SrvExprM Term) : SrvExprM Term := withReader (fun (c, q) => ({ c with callHoist := .normal }, q)) act
@@ -514,8 +544,8 @@ private def ctxHasIdent (ctx : LowerCtx) (s : String) : Bool := ctx.locals.conta
     let dotNode : Term := ⟨Syntax.node (.fromRef uDot) ``Lean.Parser.Term.dotIdent #[Syntax.atom (.fromRef uDot) ".", tagId.raw]⟩
     return qctx.runPure `(Qed.Server.mkFailDom (ε := $errTy) ($dotNode : $errTy) $msgTerm)
   if ctx.domainErrTy?.isSome then exprErr stx "cannot mix typed `fail(.tag)` and untyped `fail(...)` inside the same function; use `fail(.tag, msg)`"
-  if rawArgs.size == 1 then return qctx.runPure (Db.mkAppC `Qed.Server.mkFail1 #[← go .val rawArgs[0]![0]])
-  if rawArgs.size == 2 then return qctx.runPure (Db.mkAppC `Qed.Server.mkFail2 #[← go .val rawArgs[0]![0], ← go .val rawArgs[1]![0]])
+  if rawArgs.size == 1 then return qctx.runPure (mkAppC `Qed.Server.mkFail1 #[← go .val rawArgs[0]![0]])
+  if rawArgs.size == 2 then return qctx.runPure (mkAppC `Qed.Server.mkFail2 #[← go .val rawArgs[0]![0], ← go .val rawArgs[1]![0]])
   exprErr stx "`fail(...)` expects `(.tag)`, `(.tag, msg)`, `(message)`, or `(code, message)`"
 
 private def httpRespSpecs : Array (String × Name × Nat) := #[
@@ -548,7 +578,7 @@ private def httpRespSpecs : Array (String × Name × Nat) := #[
           let (posArgs, namedArgs) ← splitCallArgs "Db.postgres" rawArgs (some ["ssrfGuard", "name"])
           if posArgs.size < 1 || posArgs.size > 2 then exprErr stx "`Db.postgres(url[, ssrfGuard = true][, name = \"dynamic_pg\"])` expects a PostgreSQL URL"
           let optV (k : String) (fb? : Option Syntax) (defT : Term) := match (findNamedArg? namedArgs k).orElse fun _ => fb? with | some s => withNormalHoist (go .val s) | none => pure defT
-          return some (qctx.runPure (Db.mkAppC `Qed.Server.Db.PgHandle.connect #[← withNormalHoist (go .val posArgs[0]!), ← optV "ssrfGuard" posArgs[1]? (mkCIdent `Bool.true), ← optV "name" none (Syntax.mkStrLit "dynamic_pg")]))
+          return some (qctx.runPure (mkAppC `Qed.Server.Db.PgHandle.connect #[← withNormalHoist (go .val posArgs[0]!), ← optV "ssrfGuard" posArgs[1]? (mkCIdent `Bool.true), ← optV "name" none (Syntax.mkStrLit "dynamic_pg")]))
         if let some (svcInfo, isDirect) ← liftM (m := CommandElabM) (lookupCallService? ctx aliasName) then
           let some m := svcInfo.methods.find? (·.name == methName) | exprErr stx s!"service `{svcInfo.shortName}` has no method `{methName}`{Qed.Diag.didYouMean methName (svcInfo.methods.toList.map (·.name))}"
           return some (← lowerCheckedCall stx mode rawArgs go (if m.isMonadic then "monadic service method" else "service method") "service method" s!"{svcInfo.shortName}.{methName}"
@@ -573,9 +603,9 @@ private def httpRespSpecs : Array (String × Name × Nat) := #[
         let stT ← match findNamedArg? namedArgs "status" with | some s => go .val s | none => pure (Syntax.mkNumLit (toString defSt))
         if cstr == "bytes" then
           if posArgs.size != 2 then exprErr stx "`bytes(contentType, body[, status = 200])` expects a content type and body"
-          return some (qctx.runPure (Db.mkAppC ctorNm #[← go .val posArgs[0]!, ← go .val posArgs[1]!, stT]))
+          return some (qctx.runPure (mkAppC ctorNm #[← go .val posArgs[0]!, ← go .val posArgs[1]!, stT]))
         if posArgs.size != 1 then exprErr stx s!"`{cstr}(...)` expects one positional argument (and optional `status = ...`)"
-        return some (qctx.runPure (Db.mkAppC ctorNm #[← (if cstr == "json" then lowerJsonPayload go posArgs[0]! else go .val posArgs[0]!), stT]))
+        return some (qctx.runPure (mkAppC ctorNm #[← (if cstr == "json" then lowerJsonPayload go posArgs[0]! else go .val posArgs[0]!), stT]))
   return none
 
 @[noinline] private def hoistAwait (recGo : ExprMode → Syntax → SrvExprM Term) (stx awaitRef callStx : Syntax) (isUnwrap : Bool) (mode : ExprMode) : SrvExprM Term := do
@@ -590,12 +620,18 @@ private def httpRespSpecs : Array (String × Name × Nat) := #[
 @[noinline] private def mkSrvLowerHooks (recGo : ExprMode → Syntax → SrvExprM Term) : LowerHooks SrvExprM :=
   { LowerHooks.mkDefault (fun ref msg => exprErr ref msg) with
     lowerIdent := fun stx id mode => do
-      let (ctx, qctx) ← read; let (cid, q) := peelTrailingQ (← liftM (m := CommandElabM) getKnownQLeafNames) (ctxHasIdent ctx) id
+      let (ctx, qctx) ← read
+      let (cid, q) ← if nameEndsWithQ id.getId then
+          pure (peelTrailingQ (← liftM (m := CommandElabM) getKnownQLeafNames) (ctxHasIdent ctx) id)
+        else pure (id, 0)
       return qctx.runPure (finishTermMode mode (← liftM <| hoistPureUnwraps stx ctx q (← resolveDottedIdent qctx stx ctx cid)))
     lowerProj := fun stx objT fld mode => do
       let (ctx, qctx) ← read
       if fld.isIdent then
-        let (cf, q) := peelTrailingQ (← liftM (m := CommandElabM) getKnownQLeafNames) (fun _ => false) ⟨fld⟩
+        let fldId : Ident := ⟨fld⟩
+        let (cf, q) ← if nameEndsWithQ fldId.getId then
+            pure (peelTrailingQ (← liftM (m := CommandElabM) getKnownQLeafNames) (fun _ => false) fldId)
+          else pure (fldId, 0)
         return qctx.runPure (finishTermMode mode (← liftM <| hoistPureUnwraps stx ctx q (qctx.runPure `(($objT).$cf:ident))))
       else return qctx.runPure (finishTermMode mode (qctx.runPure (mkProjTermPure objT fld)))
     lowerIndex := fun _ arrT idxT mode => do return (← read).2.runPure (finishTermMode mode (← `(srvGetElem($arrT, $idxT))))
@@ -680,12 +716,12 @@ private def pureOvs (ctx : LowerCtx) : Array (String × Ident) := match ctx.stat
   | some esId => do let esT ← (if resetEmit then `(([] : List Qed.Server.WsEmit)) else pure (esId : Term)); Db.mkPairTerm stTerm (← Db.mkPairTerm esT optTerm)
   | none => Db.mkPairTerm stTerm optTerm
 @[noinline] private def wrapLoopStep (isPure : Bool) (lm : Array Ident) (ctor : Name) (val? : Option Term := none) : PureQuotM Term := do
-  let pack ← mkMutPack lm.toList; let step ← Db.mkAppC ctor (val?.elim #[pack] fun v => #[pack, v])
-  if isPure then pure step else Db.mkAppC ``Pure.pure #[step]
+  let pack ← mkMutPack lm.toList; let step ← mkAppC ctor (val?.elim #[pack] fun v => #[pack, v])
+  if isPure then pure step else mkAppC ``Pure.pure #[step]
 @[noinline] private def wrapLoopRet (mode : BlockMode) (ctx : LowerCtx) (val : Term) (pureLeaf : Term → PureQuotM Term) : PureQuotM Term :=
   match ctx.loopMuts? with
   | some lm => wrapLoopStep (mode matches .pure ..) lm ``Qed.QedLoopStep.ret (some val)
-  | none => match mode with | .pure .. => pureLeaf val | .async _ => do Db.mkAppC ``Pure.pure #[← Db.mkOptTerm (some val)] | .infallibleAsync => Db.mkAppC ``Pure.pure #[val]
+  | none => match mode with | .pure .. => pureLeaf val | .async _ => do mkAppC ``Pure.pure #[← mkOptTermPure (some val)] | .infallibleAsync => mkAppC ``Pure.pure #[val]
 @[noinline] private def mkOkLeaf (mode : BlockMode) (ctx : LowerCtx) (valTerm : Term) (isUnitEmpty : Bool := false) : PureQuotM Term := do
   let ok ← match mode with
     | .infallibleAsync => if isUnitEmpty then pure valTerm else `(srvAutoField($valTerm))
@@ -693,17 +729,17 @@ private def pureOvs (ctx : LowerCtx) : Array (String × Ident) := match ctx.stat
         let inner ← match ctx.innerOptTy? with
           | some innerTy => if valTerm.raw.isIdent && let n := valTerm.raw.getId.eraseMacroScopes; n == `none || n == `Option.none then `((none : Option $innerTy)) else `(Qed.Server.SrvLiftOpt.liftOpt (Inner := $innerTy) $valTerm)
           | none => `(srvAutoField($valTerm))
-        let payload ← if ctx.wrapReturnSumInl then Db.mkAppC ``Sum.inl #[inner] else pure inner
-        Db.mkAppC ``Except.ok #[payload]
-  wrapLoopRet mode ctx ok fun v => do match mode with | .pure _ _ sCur => mkPureLeaf ctx (← materializeState sCur (pureOvs ctx)) (← Db.mkOptTerm (some v)) | _ => pure v
+        let payload ← if ctx.wrapReturnSumInl then mkAppC ``Sum.inl #[inner] else pure inner
+        mkAppC ``Except.ok #[payload]
+  wrapLoopRet mode ctx ok fun v => do match mode with | .pure _ _ sCur => mkPureLeaf ctx (← materializeState sCur (pureOvs ctx)) (← mkOptTermPure (some v)) | _ => pure v
 @[noinline] private def mkErrLeaf (mode : BlockMode) (ctx : LowerCtx) (errTerm : Term) : PureQuotM Term := do
-  let errVal ← Db.mkAppC ``Except.error #[errTerm]
-  wrapLoopRet mode ctx errVal fun _ => match mode with | .pure _ s₀ _ => do mkPureLeaf ctx s₀ (← Db.mkOptTerm (some errVal)) true | _ => unreachable!
+  let errVal ← mkAppC ``Except.error #[errTerm]
+  wrapLoopRet mode ctx errVal fun _ => match mode with | .pure _ s₀ _ => do mkPureLeaf ctx s₀ (← mkOptTermPure (some errVal)) true | _ => unreachable!
 @[noinline] private def mkEmptyLeaf (qctx : PureQuotCtx) (mode : BlockMode) (ctx : LowerCtx) : LowerM Term := do
   if let some lm := ctx.loopMuts? then return qctx.runPure (wrapLoopStep (mode matches .pure ..) lm ``Qed.QedLoopStep.next)
   match mode with
   | .pure _ _ sCur => return qctx.runPure do mkPureLeaf ctx (← materializeState sCur (pureOvs ctx)) (mkCIdent `Option.none)
-  | .async _ => return qctx.runPure (Db.mkAppC ``Pure.pure #[mkCIdent `Option.none])
+  | .async _ => return qctx.runPure (mkAppC ``Pure.pure #[mkCIdent `Option.none])
   | .infallibleAsync => lowerErr Syntax.missing s!"missing `return` on fallthrough path of `{ctx.fnName}`"
 
 @[noinline] private def lowerEmitCall (qctx : PureQuotCtx) (ctx : LowerCtx) (stmt : Syntax) (chId : Ident) (rawArgs : Array Syntax) : LowerM (Term × Array HoistedStep) := do
@@ -746,7 +782,7 @@ private def isFailCallExpr (e : Syntax) : Bool :=
   u.getKind == ``qedCall && (u.getArg 0).getKind == ``qedIdent && ((u.getArg 0).getArg 0).getId == `fail
 
 private def srvErrTyTerm (ctx : LowerCtx) : PureQuotM Term :=
-  match ctx.domainErrTy? with | some et => Db.mkAppC `Qed.Server.SrvFailure #[et] | none => pure (mkCIdent `Qed.Server.ApiError)
+  match ctx.domainErrTy? with | some et => mkAppC `Qed.Server.SrvFailure #[et] | none => pure (mkCIdent `Qed.Server.ApiError)
 
 @[noinline] private def wrapUnwrapStep (mode : BlockMode) (ctx : LowerCtx) (tmp : Ident) (valTerm acc : Term) : PureQuotM Term := do
   let (eId, earlyId) := (mkIdent `_e, mkIdent `_early)
@@ -756,9 +792,9 @@ private def srvErrTyTerm (ctx : LowerCtx) : PureQuotM Term :=
       return ← `(match $scrut:term with | Except.error $earlyId:ident => $(← wrapLoopStep (mode matches .pure ..) lm ``Qed.QedLoopStep.ret (some earlyId)) | Except.ok $tmp:ident => $acc)
     match mode with
     | .pure _ s₀ sCur =>
-        let noneVal ← if ctx.wrapReturnSumInl then Db.mkAppC ``Sum.inl #[mkCIdent `Option.none] else pure (mkCIdent `Option.none)
-        let noneLeaf ← mkPureLeaf ctx (← materializeState sCur (pureOvs ctx)) (← Db.mkOptTerm (some (← Db.mkAppC ``Except.ok #[noneVal])))
-        let errLeaf ← mkPureLeaf ctx s₀ (← Db.mkOptTerm (some (← Db.mkAppC ``Except.error #[eId]))) true
+        let noneVal ← if ctx.wrapReturnSumInl then mkAppC ``Sum.inl #[mkCIdent `Option.none] else pure (mkCIdent `Option.none)
+        let noneLeaf ← mkPureLeaf ctx (← materializeState sCur (pureOvs ctx)) (← mkOptTermPure (some (← mkAppC ``Except.ok #[noneVal])))
+        let errLeaf ← mkPureLeaf ctx s₀ (← mkOptTermPure (some (← mkAppC ``Except.error #[eId]))) true
         return ← `(match $scrut:term with | Except.error (Except.ok none) => $noneLeaf | Except.error (Except.error $eId:ident) => $errLeaf | Except.ok $tmp:ident => $acc)
     | .async _ => return ← `(match $scrut:term with | Except.error _early => Pure.pure (some _early) | Except.ok $tmp:ident => $acc)
     | .infallibleAsync => unreachable!
@@ -861,13 +897,13 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
       match ctx.emitAcc? with
       | some _ =>
           let esNext ← freshIdent "_es"; let cont ← recWithState { baseJoinCtx with emitAcc? := some esNext } sNext rest
-          return qctx.runPure do Db.mkAppC `Qed.Server.srvEmitSeq #[br, ← `(fun $sNext:ident $esNext:ident => $cont)]
+          return qctx.runPure do mkAppC `Qed.Server.srvEmitSeq #[br, ← `(fun $sNext:ident $esNext:ident => $cont)]
       | none =>
           let cont ← recWithState baseJoinCtx sNext rest
           if allowPureLetJoin && !blockMayReturnEarly thenStmts && !(elseStmts?.any blockMayReturnEarly) then
             return qctx.runPure `(Qed.Server.srvLetEq (($br : _ × Option Unit).1) (fun $sNext:ident $(← freshIdent "_srvEq"):ident => $cont))
-          else return qctx.runPure do Db.mkAppC `Qed.Server.srvSeq #[br, ← `(fun $sNext:ident => $cont)]
-  | .async _ => let cont ← recSame ctx rest; return qctx.runPure do Db.mkAppC `Qed.Server.srvSeqM #[br, ← `(fun _ => $cont)]
+          else return qctx.runPure do mkAppC `Qed.Server.srvSeq #[br, ← `(fun $sNext:ident => $cont)]
+  | .async _ => let cont ← recSame ctx rest; return qctx.runPure do mkAppC `Qed.Server.srvSeqM #[br, ← `(fun _ => $cont)]
   | .infallibleAsync => unreachable!
 
 @[noinline] private def matchMonadicTarget? (mode : BlockMode) (ctx : LowerCtx) (rawRef uStx : Syntax) (skipUnwrapAwait : Bool) : LowerM (Option Syntax) := do
@@ -893,7 +929,7 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
           let innerRes ← match ctx.innerOptTy? with
             | some innerTy => `(match $liftCall:term with | Except.ok _v => Except.ok (Qed.Server.SrvLiftOpt.liftOpt (Inner := $innerTy) _v) | Except.error _e => Except.error _e)
             | none => pure liftCall
-          let wrappedRes ← match ctx.loopMuts? with | none => Db.mkOptTerm (some innerRes) | some lm => wrapLoopStep true lm ``Qed.QedLoopStep.ret (some innerRes)
+          let wrappedRes ← match ctx.loopMuts? with | none => mkOptTermPure (some innerRes) | some lm => wrapLoopStep true lm ``Qed.QedLoopStep.ret (some innerRes)
           `($callTerm >>= fun $rawId:ident => Pure.pure $wrappedRes)
   let isFail := isFailCallExpr uRet
   if isFail && !ctx.hasFallible then lowerErr retExpr s!"`fail(...)` can only be returned from a fallible `T!` function (`{ctx.fnName}` is not declared `-> ...!`)"
@@ -981,7 +1017,7 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
     else
       let some (targetStx, keyStx) := matchRemoveCall? (stmt.getArg 0) | unreachable!
       let (keyTerm, steps) ← lowerValHoist qctx pCtx keyStx
-      pure (targetStx, steps, fun _ curDict => pure <| qctx.runPure (Db.mkAppC `Qed.Dict.remove #[curDict, keyTerm]))
+      pure (targetStx, steps, fun _ curDict => pure <| qctx.runPure (mkAppC `Qed.Dict.remove #[curDict, keyTerm]))
   let (rootField, pathSteps) ← parseLValPath qctx pCtx lvalStx; let curRoot ← resolveStateFieldBase qctx lvalStx pCtx rootField.getId
   let fNext ← freshIdent s!"_fld_{rootField.getId}_"; let hFNext ← freshIdent "_srvEq"
   let fldStr := rootField.getId.toString
@@ -1039,9 +1075,9 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
           let cont ← lowerRest { aCtx with locals := nextLocals, mutLocals := restMuts } rest
           return qctx.runPure do
             let (eId, vId) := (mkIdent `_e, mkIdent `_v)
-            let errRet ← mkLoopRet (← Db.mkAppC ``Except.error #[eId])
+            let errRet ← mkLoopRet (← mkAppC ``Except.error #[eId])
             if hasEarlyOk then
-              let okRet ← mkLoopRet (← Db.mkAppC ``Except.ok #[vId])
+              let okRet ← mkLoopRet (← mkAppC ``Except.ok #[vId])
               `(match $res:term with | Except.error $eId:ident => $errRet | Except.ok (Sum.inl $vId:ident) => $okRet | Except.ok (Sum.inr $expTuple:term) => $cont)
             else `(match $res:term with | Except.error $eId:ident => $errRet | Except.ok $expTuple:term => $cont))
     else pure (baseAtomCtx, atomStmts, false, fun early => do
@@ -1057,11 +1093,11 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
   let committed := qctx.runPure do
     let atomBody ← if hasEmit then `(let $es0Id:ident : List Qed.Server.WsEmit := []; $rawAtomBody) else pure rawAtomBody
     match isFinish, hasEmit, readOnly with
-    | true, true, _ => Db.mkAppC `Qed.Server.srvFinishEmit #[s0Id, atomBody]
-    | false, true, _ => Db.mkAppC `Qed.Server.srvAtomicCommitEmit #[s0Id, atomBody]
-    | true, false, _ => Db.mkAppC `Qed.Server.srvFinish #[s0Id, atomBody]
+    | true, true, _ => mkAppC `Qed.Server.srvFinishEmit #[s0Id, atomBody]
+    | false, true, _ => mkAppC `Qed.Server.srvAtomicCommitEmit #[s0Id, atomBody]
+    | true, false, _ => mkAppC `Qed.Server.srvFinish #[s0Id, atomBody]
     | false, false, true => pure atomBody
-    | false, false, false => Db.mkAppC `Qed.Server.srvAtomicCommit #[s0Id, atomBody]
+    | false, false, false => mkAppC `Qed.Server.srvAtomicCommit #[s0Id, atomBody]
   let bindId ← freshIdent (if hasEmit then "_atomPair" else "_atomRes")
   let onResBody ← mkOnResult (if hasEmit then qctx.runPure `(($bindId).1) else ⟨bindId.raw⟩)
   liftM <| mkAtomicRunTerm s0Id stateTyTerm committed readOnly hasEmit (some (bindId, fun _ => pure onResBody))
@@ -1076,7 +1112,7 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
   let optArg (named : Array (String × Syntax)) (k : String) (defT : Term) (someTy? : Option Name := none) : LowerM Term :=
     match findNamedArg? named k with
     | none => pure defT
-    | some s => do let v ← ev s; return match someTy? with | some tn => qctx.runPure do Db.mkOptTerm (some (← `(($v : $(mkCIdent tn))))) | none => v
+    | some s => do let v ← ev s; return match someTy? with | some tn => qctx.runPure do mkOptTermPure (some (← `(($v : $(mkCIdent tn))))) | none => v
   if isSend then
     unless ctx.isStreamRoute do lowerErr stmt "`send(...)` is only available inside `stream \"/...\":` routes"
     let (argT, steps) ← withCollectedHoists do
@@ -1085,8 +1121,8 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
       if pos.size > 1 then lowerErr stmt "`send(...)` takes one positional `data` argument; pass `event = ...`, `id = ...`, or `retry = ...` as named arguments"
       let retryT : Term ← match findNamedArg? named "retry" with
         | none => pure noneT
-        | some s => do let v ← ev s; pure <| qctx.runPure do Db.mkOptTerm (some (← `(($v : Qed.Duration).ms)))
-      return qctx.runPure (Db.mkAppC `Qed.Server.SseEvent.mk #[← ev dataStx, ← optArg named "event" noneT (some ``String), ← optArg named "id" noneT (some ``String), retryT])
+        | some s => do let v ← ev s; pure <| qctx.runPure do mkOptTermPure (some (← `(($v : Qed.Duration).ms)))
+      return qctx.runPure (mkAppC `Qed.Server.SseEvent.mk #[← ev dataStx, ← optArg named "event" noneT (some ``String), ← optArg named "id" noneT (some ``String), retryT])
     modify fun s => { s with hasSseOp := true }; return (`Qed.Server.MonadServer.sendSse, argT, steps)
   let (argT, steps) ← withCollectedHoists do
     let (pos, named) ← splitCallArgs fn rawArgs (if isClear then some ["name", "path", "secure"] else some ["name", "value", "path", "httpOnly", "secure", "sameSite", "maxAge", "domain"]) (errRef := stmt)
@@ -1095,7 +1131,7 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
     if isClear then
       let pT ← match (findNamedArg? named "path").orElse (fun _ => pos[1]?) with | some s => ev s | none => pure (Syntax.mkStrLit "/")
       let secT ← match (findNamedArg? named "secure").orElse (fun _ => pos[2]?) with | some s => ev s | none => pure (mkCIdent ``Bool.true)
-      return qctx.runPure (Db.mkAppC `Qed.Server.SetCookie.clear #[nT, pT, secT])
+      return qctx.runPure (mkAppC `Qed.Server.SetCookie.clear #[nT, pT, secT])
     let some valStx := pos[1]? |>.orElse (fun _ => findNamedArg? named "value") | lowerErr stmt "`setCookie(name, value, ...)` requires a cookie value"
     let litStr? (s : Syntax) : Option String := let u := unwrapParens1 s; if u.getKind == ``qedLitStr then some (⟨u.getArg 0⟩ : TSyntax `str).getString else none
     let isLitFalse (s : Syntax) : Bool := let u := unwrapParens1 s; u.getKind == ``qedIdent && (u.getArg 0).getId.eraseMacroScopes == `false
@@ -1114,10 +1150,10 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
       | some s => do
           match parseDurationExprSec? s "`setCookie` `maxAge`" with
           | .error e => lowerErr s e
-          | .ok _ => let v ← ev s; pure <| qctx.runPure do Db.mkOptTerm (some (← `(($v : Qed.Duration).sec)))
+          | .ok _ => let v ← ev s; pure <| qctx.runPure do mkOptTermPure (some (← `(($v : Qed.Duration).sec)))
     let (vT, pT, hoT, ssT, secT, domT) := (← ev valStx, ← optArg named "path" (Syntax.mkStrLit "/"), ← optArg named "httpOnly" (mkCIdent ``Bool.true),
       ← optArg named "sameSite" (mkCIdent `Qed.Server.SameSite.lax), ← optArg named "secure" (mkCIdent (if isHostLit || isSecLit then ``Bool.true else ``Bool.false)), ← optArg named "domain" noneT (some ``String))
-    return qctx.runPure do Db.mkAppC `Qed.Server.SetCookie.mk #[nT, vT, pT, hoT, ← `(($ssT : Qed.Server.SameSite)), secT, maT, domT]
+    return qctx.runPure do mkAppC `Qed.Server.SetCookie.mk #[nT, vT, pT, hoT, ← `(($ssT : Qed.Server.SameSite)), secT, maT, domT]
   modify fun s => { s with hasCookieOp := true }; return (`Qed.Server.MonadServer.setCookie, argT, steps)
 
 @[noinline] private def lowerTxStmt (qctx : PureQuotCtx) (aCtx : LowerCtx) (stmt aliasRef : Syntax) (aliasName : String) (txVar? : Option Ident) (txStmts rest : Array Syntax)
@@ -1137,10 +1173,10 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
   let bodyTerm := wrapTxVar (← recAsync innerCtx txStmts)
   let restTerm? ← if aCtx.loopMuts?.isSome || !(rest.isEmpty || blockAlwaysReturns txStmts) then some <$> recAsync aCtx rest else pure none
   return qctx.runPure do
-    let txRun ← Db.mkAppC `Qed.Server.dbRunTx #[mkIdentFrom aliasRef dbInfo.configConst, ← `(fun ($txId:ident : UInt64) => $bodyTerm), ← `(($(aCtx.ctxTerm?.getD ⟨(mkIdent `ctx).raw⟩)).auth)]
+    let txRun ← mkAppC `Qed.Server.dbRunTx #[mkIdentFrom aliasRef dbInfo.configConst, ← `(fun ($txId:ident : UInt64) => $bodyTerm), ← `(($(aCtx.ctxTerm?.getD ⟨(mkIdent `ctx).raw⟩)).auth)]
     match aCtx.loopMuts?, restTerm? with
     | some lm, some rt => let txRetId := mkIdent `_txRet; let stepRet ← wrapLoopStep false lm ``Qed.QedLoopStep.ret (some txRetId); `($txRun >>= fun | Option.some $txRetId:ident => $stepRet | Option.none => $rt)
-    | none, some rt => Db.mkAppC `Qed.Server.srvSeqM #[txRun, ← `(fun _ => $rt)] | _, _ => pure txRun
+    | none, some rt => mkAppC `Qed.Server.srvSeqM #[txRun, ← `(fun _ => $rt)] | _, _ => pure txRun
 
 @[noinline] private def lowerSrvForFoldCore (qctx : PureQuotCtx) (mode : BlockMode) (ctx : LowerCtx) (stmt : Syntax) (rest : Array Syntax)
     (recBlock : LowerCtx → Array Syntax → LowerM Term) : LowerM Term := do
@@ -1154,10 +1190,10 @@ private def isBareUnwrapExpr (allowAwait : Bool) (knownQ : Std.HashSet String) (
   let (bodyInner, restTerm, isRange, isPure) := (← recBlock { pushPatLocals ctx binderIds with loopMuts? := some usedMuts } bodyStmts, ← recBlock ctx rest, isRangeCallExpr iterStx, mode matches .pure ..)
   let fullTerm := qctx.runPure do
     let (initSt, lam) := (← mkMutPack usedMuts.toList, ← mkForLoopLamPure "_srvElem" stParam binderStx (← wrapMutUnpack stParam usedMuts.toList bodyInner))
-    let someArm ← wrapLoopRet mode ctx ⟨retValId.raw⟩ fun v => do match mode with | .pure _ _ sCur => mkPureLeaf ctx (← materializeState sCur (pureOvs ctx)) (← Db.mkOptTerm (some v)) | _ => pure v
+    let someArm ← wrapLoopRet mode ctx ⟨retValId.raw⟩ fun v => do match mode with | .pure _ _ sCur => mkPureLeaf ctx (← materializeState sCur (pureOvs ctx)) (← mkOptTermPure (some v)) | _ => pure v
     let afterLoop ← wrapMutUnpack resSt usedMuts.toList (← `(match $resRet:ident with | Option.some $retValId:ident => $someArm | Option.none => $restTerm))
-    if isPure then let call ← Db.mkAppC (if isRange then ``Qed.qedForRange else ``Qed.qedForFold) #[iterTerm, initSt, lam]; `(let ($resSt:ident, $resRet:ident) := $call; $afterLoop)
-    else let call ← if isRange then Db.mkAppC `Qed.Server.srvForRangeM #[iterTerm, initSt, lam] else Db.mkAppC `Qed.Server.srvForFoldM #[← Db.mkAppC ``Qed.QedIterable.toList #[iterTerm], initSt, lam]
+    if isPure then let call ← mkAppC (if isRange then ``Qed.qedForRange else ``Qed.qedForFold) #[iterTerm, initSt, lam]; `(let ($resSt:ident, $resRet:ident) := $call; $afterLoop)
+    else let call ← if isRange then mkAppC `Qed.Server.srvForRangeM #[iterTerm, initSt, lam] else mkAppC `Qed.Server.srvForFoldM #[← mkAppC ``Qed.QedIterable.toList #[iterTerm], initSt, lam]
          `($call >>= fun ($resSt:ident, $resRet:ident) => $afterLoop)
   wrapHoists qctx mode ctx steps fullTerm
 
@@ -1246,13 +1282,6 @@ private def formatAwaitLabel (callStx : Syntax) : String :=
     let sn := stxSnippet u
     if !sn.isEmpty && sn.length <= 32 && !sn.contains '\n' then s!"`await {sn}`" else "`await`"
 
-private def advanceBoundForStmt (bound : Std.HashSet String) (st : Syntax) : Std.HashSet String :=
-  match st.getKind with
-  | ``qedStmtLet     => insertBoundNames bound (collectLetBinderIds (st.getArg 1))
-  | ``qedStmtLetMut  => bound.insert (st.getArg 2).getId.eraseMacroScopes.toString
-  | ``qedStmtLetElse => insertBoundNames bound (collectQedPatIds (st.getArg 1))
-  | _                => bound
-
 private partial def findBareStateMutInStmts? (stateFields : Array String) (bound : Std.HashSet String) (stmts : Array Syntax) (i : Nat) : Option (Syntax × String) :=
   if h : i < stmts.size then
     let st := stmts[i]
@@ -1323,81 +1352,31 @@ private def classifyCallEff? (pctx : PlanCtx) (bound : Std.HashSet String) (stx 
                     if !onlyFallible || k != .infallibleLocal then some ⟨stx, k, s!"`{si.shortName}.{m}(...)`"⟩ else none
             | _ => none
 
-mutual
-private partial def findEffInStx? (pctx : PlanCtx) (bound : Std.HashSet String) (stx : Syntax) (onlyFallible : Bool := false) : Option SrvEffInfo :=
+private def effScopedStep (pctx : PlanCtx) (onlyFallible : Bool) (bound : Std.HashSet String) (stx : Syntax) : ScopedStep SrvEffInfo :=
   match stx.getKind with
-  | ``qedStmtAtomic | `Qed.Server.inferredAtomic => none
-  | ``qedAwait => some ⟨stx, .awaitIo, formatAwaitLabel (stx.getArg 1)⟩
+  | ``qedStmtAtomic | `Qed.Server.inferredAtomic | ``qedIdent
+  | ``qedLam1 | ``qedLamN | `Qed.Lang.qedQuantIn | `Qed.Lang.qedQuantVars => .skip
+  | ``qedAwait => .found ⟨stx, .awaitIo, formatAwaitLabel (stx.getArg 1)⟩
   | ``qedStmtDbTransaction =>
       match matchTxStmt? stx with
-      | some (_, al, _, _) => some ⟨stx, .dbTx al, s!"`{al}.transaction:`"⟩
-      | none => none
+      | some (_, al, _, _) => .found ⟨stx, .dbTx al, s!"`{al}.transaction:`"⟩
+      | none => .skip
   | ``qedStmtExpr =>
       match matchNamedStmtCall? stx with
       | some (nm, rawArgs) =>
           if nm == "setCookie" || nm == "clearCookie" || nm == "send" then
-            (rawArgs.findSome? (findEffInStx? pctx bound · onlyFallible)).orElse fun _ =>
-              if onlyFallible then none else some ⟨stx, .infallibleLocal, s!"`{nm}(...)`"⟩
-          else findEffInStx? pctx bound (stx.getArg 0) onlyFallible
-      | none => findEffInStx? pctx bound (stx.getArg 0) onlyFallible
+            .descendOnly rawArgs (fun _ => if onlyFallible then none else some ⟨stx, .infallibleLocal, s!"`{nm}(...)`"⟩)
+          else .descendOnly #[stx.getArg 0]
+      | none => .descendOnly #[stx.getArg 0]
   | ``qedCall =>
-      ((stx.getArg 2).getSepArgs.findSome? (findEffInStx? pctx bound · onlyFallible)).orElse fun _ =>
-        (findEffInStx? pctx bound (stx.getArg 0) onlyFallible).orElse fun _ =>
-          classifyCallEff? pctx bound stx onlyFallible
-  | ``qedLam1 | ``qedLamN | `Qed.Lang.qedQuantIn | `Qed.Lang.qedQuantVars => none
-  | ``qedExprLet =>
-      (findEffInStx? pctx bound (stx.getArg 4) onlyFallible).orElse fun _ =>
-        findEffInStx? pctx (insertBoundNames bound (collectLetBinderIds (stx.getArg 1))) (stx.getArg 6) onlyFallible
-  | ``qedExprFor =>
-      (findEffInStx? pctx bound (stx.getArg 3) onlyFallible).orElse fun _ =>
-        findEffInStx? pctx (insertBoundNames bound (collectQedPatIds (stx.getArg 1))) (stx.getArg 5) onlyFallible
-  | ``qedExprIf =>
-      let (hdrE, patIds) := ifCondParts (stx.getArg 1)
-      (findEffInStx? pctx bound hdrE onlyFallible).orElse fun _ =>
-        (findEffInStx? pctx (insertBoundNames bound patIds) (stx.getArg 3) onlyFallible).orElse fun _ =>
-          (findEffInStx? pctx bound (stx.getArg 4) onlyFallible).orElse fun _ => findEffInStx? pctx bound (stx.getArg 5) onlyFallible
-  | `Qed.Lang.exprElif =>
-      let (hdrE, patIds) := ifCondParts (stx.getArg 1)
-      (findEffInStx? pctx bound hdrE onlyFallible).orElse fun _ =>
-        findEffInStx? pctx (insertBoundNames bound patIds) (stx.getArg 3) onlyFallible
-  | `Qed.Lang.elifClause =>
-      let (hdrE, patIds) := ifCondParts (stx.getArg 1)
-      (findEffInStx? pctx bound hdrE onlyFallible).orElse fun _ =>
-        findEffInStmts? pctx (insertBoundNames bound patIds) (suiteStmts (stx.getArg 3)) 0 onlyFallible
-  | `Qed.Lang.catchSingle =>
-      let b' := if (stx.getArg 0).isIdent then bound.insert (stx.getArg 0).getId.eraseMacroScopes.toString else bound
-      findEffInStmts? pctx b' (suiteStmts (stx.getArg 2)) 0 onlyFallible
-  | `Qed.Lang.qedStmtCase =>
-      findEffInStmts? pctx (insertBoundNames bound (collectCasePatIds (extractCasePatAlts (stx.getArg 1)))) (suiteStmts (stx.getArg 3)) 0 onlyFallible
-  | `Qed.Lang.suite => findEffInStmts? pctx bound (suiteStmts stx) 0 onlyFallible
-  | ``qedStmtLet | ``qedStmtLetMut | ``qedStmtLetElse | ``qedStmtFor | ``qedStmtIf | ``qedStmtMatch =>
-      findEffInStmts? pctx bound #[stx] 0 onlyFallible
-  | _ => stx.getArgs.findSome? (findEffInStx? pctx bound · onlyFallible)
+      .descendOnly ((stx.getArg 2).getSepArgs.push (stx.getArg 0)) (fun _ => classifyCallEff? pctx bound stx onlyFallible)
+  | _ => .descend
 
-private partial def findEffInStmts? (pctx : PlanCtx) (bound : Std.HashSet String) (stmts : Array Syntax) (i : Nat) (onlyFallible : Bool := false) : Option SrvEffInfo :=
-  if h : i < stmts.size then
-    let st := stmts[i]
-    let hit? := match st.getKind with
-      | ``qedStmtLet =>
-          (findEffInStx? pctx bound (st.getArg 4) onlyFallible).orElse fun _ => findEffInStx? pctx bound (st.getArg 5) onlyFallible
-      | ``qedStmtLetMut => findEffInStx? pctx bound (st.getArg 5) onlyFallible
-      | ``qedStmtLetElse =>
-          (findEffInStx? pctx bound (st.getArg 3) onlyFallible).orElse fun _ => findEffInStmts? pctx bound (extractLetElseStmts st) 0 onlyFallible
-      | ``qedStmtFor =>
-          (findEffInStx? pctx bound (st.getArg 3) onlyFallible).orElse fun _ =>
-            findEffInStmts? pctx (insertBoundNames bound (collectLetBinderIds (st.getArg 1))) (suiteStmts (st.getArg 5)) 0 onlyFallible
-      | ``qedStmtIf =>
-          let (hdrE, patIds) := ifCondParts (st.getArg 1)
-          (findEffInStx? pctx bound hdrE onlyFallible).orElse fun _ =>
-            (findEffInStmts? pctx (insertBoundNames bound patIds) (suiteStmts (st.getArg 3)) 0 onlyFallible).orElse fun _ =>
-              (findEffInStx? pctx bound (st.getArg 4) onlyFallible).orElse fun _ => findEffInStx? pctx bound (st.getArg 5) onlyFallible
-      | ``qedStmtMatch =>
-          ((st.getArg 1).getSepArgs.findSome? (findEffInStx? pctx bound · onlyFallible)).orElse fun _ =>
-            (st.getArg 3).getArgs.findSome? (findEffInStx? pctx bound · onlyFallible)
-      | _ => findEffInStx? pctx bound st onlyFallible
-    hit?.orElse fun _ => findEffInStmts? pctx (advanceBoundForStmt bound st) stmts (i + 1) onlyFallible
-  else none
-end
+private def findEffInStx? (pctx : PlanCtx) (bound : Std.HashSet String) (stx : Syntax) (onlyFallible : Bool := false) : Option SrvEffInfo :=
+  findInScopedStx? (effScopedStep pctx onlyFallible) bound stx
+
+private def findEffInStmts? (pctx : PlanCtx) (bound : Std.HashSet String) (stmts : Array Syntax) (i : Nat) (onlyFallible : Bool := false) : Option SrvEffInfo :=
+  findInScopedStmts? (effScopedStep pctx onlyFallible) bound stmts i
 
 private def stmtIsBranching (st : Syntax) : Bool :=
   let k := st.getKind
@@ -1505,17 +1484,20 @@ private structure StmtPlanInfo where
 private def summarizeBlockStmts (pctx : PlanCtx) (bound0 : Std.HashSet String) (stmts : Array Syntax) : Array StmtPlanInfo :=
   (stmts.foldl (init := (#[], bound0)) fun (acc, b) st =>
     let sf := pctx.ctx.stateFields
+    let alwaysTerm := stmtAlwaysTerminates pctx.allowLoopExit st
+    let bareState? := findFreeVarInStx? sf b st true
+    let bareMut? := if bareState?.isSome then findBareStateMutInStmts? sf b #[st] 0 else none
+    let fallthroughState? := if bareState?.isSome && !alwaysTerm then stmtMayFallthroughWith? sf pctx.allowLoopExit false b st else none
+    let fallthroughMut? := if bareMut?.isSome && !alwaysTerm then stmtMayFallthroughWith? sf pctx.allowLoopExit true b st else none
+    let eff? := findEffInStx? pctx b st false
+    let fallibleEff? := match eff? with
+      | none => none
+      | some e => if e.kind == .infallibleLocal then findEffInStx? pctx b st true else some e
     let info : StmtPlanInfo := {
       stx := st, boundBefore := b,
       hasAtomic := stxAny (·.getKind == ``qedStmtAtomic) st,
       hasEmit := stxAny (fun s => (matchSrvEmitStmt? s).isSome) st,
-      alwaysTerm := stmtAlwaysTerminates pctx.allowLoopExit st,
-      bareState? := findFreeVarInStx? sf b st true,
-      bareMut? := findBareStateMutInStmts? sf b #[st] 0,
-      fallthroughState? := stmtMayFallthroughWith? sf pctx.allowLoopExit false b st,
-      fallthroughMut? := stmtMayFallthroughWith? sf pctx.allowLoopExit true b st,
-      eff? := findEffInStx? pctx b st false,
-      fallibleEff? := findEffInStx? pctx b st true }
+      alwaysTerm, bareState?, bareMut?, fallthroughState?, fallthroughMut?, eff?, fallibleEff? }
     (acc.push info, advanceBoundForStmt b st)).1
 
 private def firstStateInInfos? (infos : Array StmtPlanInfo) (start : Nat) : Option (Syntax × String) :=
@@ -1540,8 +1522,8 @@ private def firstFallibleEffInInfos? (infos : Array StmtPlanInfo) (start : Nat) 
 @[noinline] private def planBlockGo : Nat → PlanCtx → Std.HashSet String → Array Syntax → LowerM (Array Syntax)
   | 0, _, _, stmts => return stmts
   | fuel + 1, pctx, bound0, stmts => do
+      if (findFreeVarInStmts? pctx.ctx.stateFields bound0 stmts 0 true).isNone then return stmts
       let infos := summarizeBlockStmts pctx bound0 stmts
-      if !infos.any (·.bareState?.isSome) then return stmts
       let fnName := pctx.ctx.fnName; let sf := pctx.ctx.stateFields
       -- Rule B: bare state inside a `for` loop containing an effect
       if let some loopEff := pctx.inLoopWithEff? then
@@ -1838,8 +1820,8 @@ private def firstFallibleEffInInfos? (infos : Array StmtPlanInfo) (start : Nat) 
           let .pure _ _ sCur := mode | unreachable!
           let expTerm : Term := ⟨stmt.getArg 0⟩
           return qctx.runPure do
-            let payload ← if bCtx.wrapReturnSumInl then Db.mkAppC ``Sum.inr #[expTerm] else pure expTerm
-            mkPureLeaf bCtx (← materializeState sCur (pureOvs ctx)) (← Db.mkOptTerm (some (← Db.mkAppC ``Except.ok #[payload])))
+            let payload ← if bCtx.wrapReturnSumInl then mkAppC ``Sum.inr #[expTerm] else pure expTerm
+            mkPureLeaf bCtx (← materializeState sCur (pureOvs ctx)) (← mkOptTermPure (some (← mkAppC ``Except.ok #[payload])))
       | _ => let sn := stxSnippet stmt; lowerErr stmt s!"unsupported statement{if sn.isEmpty then s!"({k})" else s!" `{sn}`"} in {if isPure then "server" else if isInf then "infallible async" else "async server"} function `{ctx.fnName}`"
 
 @[noinline] private def lowerBlock (mode : BlockMode) (ctx : LowerCtx) (stmts : Array Syntax) : LowerM Term := do

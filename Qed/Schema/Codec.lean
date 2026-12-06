@@ -4,6 +4,7 @@ public import Qed.Prelude
 public import Qed.Notation
 public import Qed.Field
 public import Qed.Date
+public import Qed.View.Core
 
 @[expose] public section
 
@@ -106,24 +107,14 @@ def radios (group : String) (options : List (String × String)) : Codec String :
 @[simp] theorem render_valid_simp {α msg : Type} (c : Codec α) (inForm : Bool) (raw : String) (set : String → msg) :
     Html.validIn ⟨.normal, false, false, inForm⟩ (c.render raw set) = true := c.render_valid inForm raw set
 
-def appendRootAttrs {msg : Type} (extra : List (Attr msg)) : Html msg → Html msg
-  | .element tag attrs kids => .element tag (attrs ++ extra) kids
-  | other => other
-
-private theorem appendRootAttrs_validIn {msg : Type} (ctx : HtmlCtx) (extra : List (Attr msg))
-    (ha : Attr.validList extra = true) (hl : Attr.hasLocalCell extra = false) :
-    ∀ (h : Html msg), Html.validIn ctx h = true → Html.validIn ctx (appendRootAttrs extra h) = true
-  | .text _, hv => hv
-  | .element _ _ _, hv => by
-      simp only [appendRootAttrs, Html.validIn, Attr.validList_append, Attr.hasLocalCell_append, ha, hl, Bool.and_true, Bool.or_false] at hv ⊢
-      exact hv
+abbrev appendRootAttrs {msg : Type} (extra : List (Attr msg)) : Html msg → Html msg := Qed.withAttrs extra
 
 def withAriaInvalid {msg : Type} (bad : Bool) : Html msg → Html msg :=
   appendRootAttrs [attr "aria-invalid" (if bad then "true" else "false")]
 
 theorem withAriaInvalid_validIn {msg : Type} (ctx : HtmlCtx) (bad : Bool) :
     ∀ (h : Html msg), Html.validIn ctx h = true → Html.validIn ctx (withAriaInvalid bad h) = true :=
-  appendRootAttrs_validIn ctx [attr "aria-invalid" (if bad then "true" else "false")] (av_cons (av_kv "aria-invalid" _)) rfl
+  fun h hh => Html.validIn_withAttrs_intro ctx [attr "aria-invalid" (if bad then "true" else "false")] h (av_cons (av_kv "aria-invalid" _)) rfl hh
 
 def fieldTouched (touched : Option String) (field : String) : Bool :=
   match touched with | none => false | some s => s == "*" || Str.contains s ("," ++ field ++ ",")
@@ -161,22 +152,22 @@ def formFieldRow {msg : Type} (inForm wrapLabel bad : Bool) (fid fname label err
     have hBadL : Attr.hasLocalCell (msg := msg) (if bad then [attr "aria-invalid" "true", attr "aria-describedby" (fid ++ "-err"), onBlur onBlurMsg] else [attr "aria-invalid" "false", onBlur onBlurMsg]) = false := by cases bad <;> rfl
     cases wrapLabel with
     | true =>
-      have hCtrl' := appendRootAttrs_validIn ⟨.normal, false, false, ctxInForm⟩
+      have hCtrl' := Html.validIn_withAttrs_intro ⟨.normal, false, false, ctxInForm⟩
         (attr "id" fid :: name fname :: (if bad then [attr "aria-invalid" "true", attr "aria-describedby" (fid ++ "-err"), onBlur onBlurMsg] else [attr "aria-invalid" "false", onBlur onBlurMsg]))
-        (av_cons (av_kv "id" fid) (av_cons (av_kv "name" fname) hBadV)) hBadL ctrl hctrl
+        ctrl (av_cons (av_kv "id" fid) (av_cons (av_kv "name" fname) hBadV)) hBadL hctrl
       have hLbl : Html.validIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (el "label" [cls "qed-label", attr "for" fid] [label]) = true :=
         validIn_nf ctxInForm rfl (hv := av_cons rfl (av_cons (av_kv "for" _)))
       simp only [formFieldRow, ite_true, Html.validListIn, Bool.and_true]
       exact validIn_nf (m := .normal) (p := false) (inter := false) ctxInForm rfl (hv := hRowAttrs) (hk := by
         rw [Html.validListIn_append, hTail]
-        simp only [Bool.and_true, Html.validListIn_ite, Html.validListIn, hLbl, hCtrl', Bool.and_self, ite_self])
+        simp only [Html.validListIn_ite, Html.validListIn, hLbl, hCtrl', Bool.and_self, ite_self])
     | false =>
-      have hCtrl' := appendRootAttrs_validIn ⟨.normal, false, false, ctxInForm⟩ _ hBadV hBadL ctrl hctrl
+      have hCtrl' := Html.validIn_withAttrs_intro ⟨.normal, false, false, ctxInForm⟩ _ ctrl hBadV hBadL hctrl
       have hLeg : Html.validIn (msg := msg) ⟨.normal, false, false, ctxInForm⟩ (el "legend" [cls "qed-label"] [label]) = true := validIn_nf ctxInForm rfl
       simp only [formFieldRow, Bool.false_eq_true, ↓reduceIte, Html.validListIn, Bool.and_true]
       exact validIn_nf (m := .normal) (p := false) (inter := false) ctxInForm rfl (hv := hRowAttrs) (hk := by
         rw [Html.validListIn_append, hTail]
-        simp only [Bool.and_true, Html.validListIn, hLeg, hCtrl', Bool.and_self])
+        simp only [Html.validListIn, hLeg, hCtrl', Bool.and_self])
 
 def formElem {msg : Type} (onSub : msg) (kids : List (Html msg)) : Html msg :=
   el "form" [cls "qed-form", attr "data-qed-form" "true", .flag "novalidate" true, onSubmit onSub] kids
@@ -263,15 +254,6 @@ def ProtoPrefix (k : Nat) (fs tail : List (Nat × Qed.Proto.WireVal)) : Prop :=
   ∃ pre, fs = pre ++ tail ∧ Qed.Proto.AllTagsLe k pre
 theorem protoPrefix_zero (fs : List (Nat × Qed.Proto.WireVal)) : ProtoPrefix 0 fs fs :=
   ⟨[], rfl, fun _ h => nomatch h⟩
-theorem protoPrefix_step {α β : Type} [Qed.LawfulProtoField α] {k : Nat} (v : α)
-    {fs tail : List (Nat × Qed.Proto.WireVal)} {cont : α → Except String β} {res : Except String β}
-    (hpre : ProtoPrefix k fs (Qed.ToProtoField.encodeProtoField (k + 1) v ++ tail))
-    (hgt : Qed.Proto.AllTagsGt (k + 1) tail)
-    (hk : ProtoPrefix (k + 1) fs tail → cont v = res) :
-    (Qed.FromProtoField.decodeProtoField (k + 1) fs >>= cont) = res := by
-  rcases hpre with ⟨pre, heq, hle⟩
-  exact exceptBind_eq (Qed.Proto.decodeProtoField_mid v heq hle hgt)
-    (hk ⟨pre ++ Qed.ToProtoField.encodeProtoField (k + 1) v, Qed.Proto.split_step (k + 1) v heq, Qed.Proto.allTagsLe_append_step hle v⟩)
 theorem protoPrefix_step_map {α γ β : Type} [Qed.LawfulProtoField α] {k : Nat} (v : α) (w : γ)
     {dec : Except String γ} {fs tail : List (Nat × Qed.Proto.WireVal)} {cont : γ → Except String β} {res : Except String β}
     (hpre : ProtoPrefix k fs (Qed.ToProtoField.encodeProtoField (k + 1) v ++ tail))
@@ -282,6 +264,13 @@ theorem protoPrefix_step_map {α γ β : Type} [Qed.LawfulProtoField α] {k : Na
   rcases hpre with ⟨pre, heq, hle⟩
   exact exceptBind_eq (hmap (Qed.Proto.decodeProtoField_mid v heq hle hgt))
     (hk ⟨pre ++ Qed.ToProtoField.encodeProtoField (k + 1) v, Qed.Proto.split_step (k + 1) v heq, Qed.Proto.allTagsLe_append_step hle v⟩)
+theorem protoPrefix_step {α β : Type} [Qed.LawfulProtoField α] {k : Nat} (v : α)
+    {fs tail : List (Nat × Qed.Proto.WireVal)} {cont : α → Except String β} {res : Except String β}
+    (hpre : ProtoPrefix k fs (Qed.ToProtoField.encodeProtoField (k + 1) v ++ tail))
+    (hgt : Qed.Proto.AllTagsGt (k + 1) tail)
+    (hk : ProtoPrefix (k + 1) fs tail → cont v = res) :
+    (Qed.FromProtoField.decodeProtoField (k + 1) fs >>= cont) = res :=
+  protoPrefix_step_map v v hpre hgt id hk
 theorem optionBind_pure_isSome_iff {α β : Type} (o : Option α) (f : α → β) : (o >>= fun a => pure (f a)).isSome = true ↔ o.isSome = true := by cases o <;> rfl
 theorem optionBind_isSome_iff {α β : Type} (o : Option α) (f : α → Option β) {Q : Prop} (hf : ∀ a, (f a).isSome = true ↔ Q) :
     (o >>= f).isSome = true ↔ (o.isSome = true ∧ Q) := by cases o with | none => simp [bind, Option.bind] | some a => simpa [bind, Option.bind] using hf a

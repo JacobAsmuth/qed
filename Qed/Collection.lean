@@ -429,7 +429,8 @@ instance {α : Type} : QedCoalesce (Option α) α := ⟨id⟩
 
 /-- Deduplicates an array preserving first-seen order by key. -/
 def _root_.Array.dedupBy {α β : Type} [BEq β] (xs : Array α) (key : α → β) : Array α :=
-  xs.foldl (init := #[]) fun acc x => let kx := key x; if acc.any (fun y => key y == kx) then acc else acc.push x
+  (xs.foldl (init := (#[], (#[] : Array β))) fun (acc, seen) x =>
+    let kx := key x; if seen.contains kx then (acc, seen) else (acc.push x, seen.push kx)).1
 
 namespace Lang
 

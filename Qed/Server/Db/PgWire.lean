@@ -36,11 +36,10 @@ abbrev readU32BE := Net.readU32BE
   (((ba.push (v >>> 24).toUInt8).push (v >>> 16).toUInt8).push (v >>> 8).toUInt8).push v.toUInt8
 @[inline] private def setU32BEU (ba : ByteArray) (off : Nat) (v : UInt32) : ByteArray :=
   (((ba.set! off (v >>> 24).toUInt8).set! (off + 1) (v >>> 16).toUInt8).set! (off + 2) (v >>> 8).toUInt8).set! (off + 3) v.toUInt8
-@[inline] private def appendBytes (dst src : ByteArray) : ByteArray :=
-  if src.size == 0 then dst else src.copySlice 0 dst dst.size src.size false
+open Qed.Server.Net (appendByteSlice)
 @[inline] private def appendStrUtf8 (dst : ByteArray) (s : String) : ByteArray :=
   let n := s.utf8ByteSize
-  if n == 0 then dst else if n >= 64 then appendBytes dst s.toUTF8 else
+  if n == 0 then dst else if n >= 64 then appendByteSlice dst s.toUTF8 else
     let rec go (i : Nat) (acc : ByteArray) : Nat → ByteArray
       | 0 => acc | rem + 1 => if h : i < s.utf8ByteSize then go (i + 1) (acc.push (s.getUTF8Byte ⟨i⟩ h)) rem else acc
     go 0 dst n
@@ -72,10 +71,9 @@ private def pushU64Ascii (dst : ByteArray) (n : UInt64) : Nat → ByteArray
   if n < 18446744073709551615 then pushU64Ascii dst (UInt64.ofNat n) 20 else appendStrUtf8 dst (toString n)
 @[inline] private def pushIntAscii (dst : ByteArray) (i : Int) : ByteArray :=
   if i < 0 then pushNatAsciiPos (dst.push 45) i.natAbs else pushNatAsciiPos dst i.toNat
-@[inline] private def hexNibble (v : UInt8) : UInt8 := if v < 10 then 48 + v else 87 + v
 private def pushBytesPgHex (dst bs : ByteArray) : ByteArray :=
   let rec go (i : Nat) (acc : ByteArray) : Nat → ByteArray
-    | 0 => acc | rem + 1 => if h : i < bs.size then let b := bs[i]; go (i + 1) ((acc.push (hexNibble (b >>> 4))).push (hexNibble (b &&& 0x0f))) rem else acc
+    | 0 => acc | rem + 1 => if h : i < bs.size then let b := bs[i]; go (i + 1) ((acc.push (Qed.hexByteLower (b >>> 4))).push (Qed.hexByteLower (b &&& 0x0f))) rem else acc
   go 0 ((dst.push 0x5c).push 0x78) bs.size
 private def pushCloseStmtInto (dst : ByteArray) (stmtName : String) : ByteArray :=
   pushCString ((pushU32BEU (dst.push 0x43) (UInt32.ofNat (stmtName.utf8ByteSize + 6))).push 0x53) stmtName
@@ -141,8 +139,8 @@ private def rlsSetConfigSql : String :=
 def encodeExtStep (sql : String) (params : Array SqlVal) (withDescribe : Bool) (withSync : Bool := false) : ByteArray :=
   let tail := if withDescribe then describeExecuteBytes else executePortalBytes
   let out := ByteArray.emptyWithCapacity (sql.utf8ByteSize + 24 + params.size * 24 + tail.size + if withSync then syncBytes.size else 0)
-  let out := appendBytes (pushBindNamedInto (pushParseNamedInto out "" sql) "" params) tail
-  if withSync then appendBytes out syncBytes else out
+  let out := appendByteSlice (pushBindNamedInto (pushParseNamedInto out "" sql) "" params) tail
+  if withSync then appendByteSlice out syncBytes else out
 
 private def beginAndRlsParseBytes : ByteArray := pushParseNamedInto (encodeExtStep "BEGIN" #[] false) "" rlsSetConfigSql
 private def beginRoAndRlsParseBytes : ByteArray := pushParseNamedInto (encodeExtStep "BEGIN TRANSACTION READ ONLY" #[] false) "" rlsSetConfigSql
@@ -154,8 +152,8 @@ def encodeSessionPipeline (userId principalTag claimsJson sql : String) (params 
   let tailBytes := if withCommit then commitSyncBytes else syncBytes
   let out := ByteArray.emptyWithCapacity (headBytes.size + rlsBindSz + executePortalBytes.size +
     sql.utf8ByteSize + 24 + params.size * 24 + describeExecuteBytes.size + tailBytes.size)
-  let out := appendBytes (pushBind3TextsNamedInto (appendBytes out headBytes) "" userId principalTag claimsJson) executePortalBytes
-  appendBytes (appendBytes (pushBindNamedInto (pushParseNamedInto out "" sql) "" params) describeExecuteBytes) tailBytes
+  let out := appendByteSlice (pushBind3TextsNamedInto (appendByteSlice out headBytes) "" userId principalTag claimsJson) executePortalBytes
+  appendByteSlice (appendByteSlice (pushBindNamedInto (pushParseNamedInto out "" sql) "" params) describeExecuteBytes) tailBytes
 
 /-! ### Per-Connection Prepared Statement Cache & Pre-Encoded Wire Templates -/
 
@@ -166,10 +164,10 @@ private def pgStmtNames : Array String := (Array.range pgStmtCacheMax).map fun i
 private def rlsInitParsesBytes : ByteArray :=
   let b := pushParseNamedInto (pushParseNamedInto (pushParseNamedInto ByteArray.empty "q_b" "BEGIN") "q_br" "BEGIN TRANSACTION READ ONLY") "q_r" rlsSetConfigSql
   pushParseNamedInto (pushParseNamedInto b "q_to" pgStmtTimeoutSql) "q_c" "COMMIT"
-private def beginBindExecBytes : ByteArray := appendBytes (pushBindNamedInto ByteArray.empty "q_b" #[]) executePortalBytes
-private def beginRoBindExecBytes : ByteArray := appendBytes (pushBindNamedInto ByteArray.empty "q_br" #[]) executePortalBytes
-private def beginRoAndToExecBytes : ByteArray := appendBytes (appendBytes beginRoBindExecBytes (pushBindNamedInto ByteArray.empty "q_to" #[])) executePortalBytes
-private def commitBindExecSyncBytes : ByteArray := appendBytes (appendBytes (pushBindNamedInto ByteArray.empty "q_c" #[]) executePortalBytes) syncBytes
+private def beginBindExecBytes : ByteArray := appendByteSlice (pushBindNamedInto ByteArray.empty "q_b" #[]) executePortalBytes
+private def beginRoBindExecBytes : ByteArray := appendByteSlice (pushBindNamedInto ByteArray.empty "q_br" #[]) executePortalBytes
+private def beginRoAndToExecBytes : ByteArray := appendByteSlice (appendByteSlice beginRoBindExecBytes (pushBindNamedInto ByteArray.empty "q_to" #[])) executePortalBytes
+private def commitBindExecSyncBytes : ByteArray := appendByteSlice (appendByteSlice (pushBindNamedInto ByteArray.empty "q_c" #[]) executePortalBytes) syncBytes
 private def beginQrLenOff : Nat := beginBindExecBytes.size + 1
 private def beginRoQrLenOff : Nat := beginRoBindExecBytes.size + 1
 private def mkBeginAndQrHead (head : ByteArray) : ByteArray :=
@@ -177,12 +175,12 @@ private def mkBeginAndQrHead (head : ByteArray) : ByteArray :=
 private def beginAndQrBindHeadBytes : ByteArray := mkBeginAndQrHead beginBindExecBytes
 private def beginRoAndQrBindHeadBytes : ByteArray := mkBeginAndQrHead beginRoBindExecBytes
 /-- Pre-encoded `resultFmt=0 + Exec("")`. -/
-private def bindTrailExecBytes : ByteArray := appendBytes (ByteArray.mk #[0, 0]) executePortalBytes
+private def bindTrailExecBytes : ByteArray := appendByteSlice (ByteArray.mk #[0, 0]) executePortalBytes
 /-- Pre-encoded `claims="{}" + resultFmt=0 + Exec("")` for the common empty-claims RLS case. -/
-private def rlsEmptyClaimsExecBytes : ByteArray := appendBytes (ByteArray.mk #[0, 0, 0, 2, 0x7b, 0x7d, 0, 0]) executePortalBytes
+private def rlsEmptyClaimsExecBytes : ByteArray := appendByteSlice (ByteArray.mk #[0, 0, 0, 2, 0x7b, 0x7d, 0, 0]) executePortalBytes
 /-- Pre-encoded `resultFmt=0 + Exec("") + Sync` and `resultFmt=0 + Exec("") + Bind(q_c) + Exec(q_c) + Sync`. -/
-private def bindTrailExecSyncBytes : ByteArray := appendBytes bindTrailExecBytes syncBytes
-private def bindTrailExecCommitSyncBytes : ByteArray := appendBytes bindTrailExecBytes commitBindExecSyncBytes
+private def bindTrailExecSyncBytes : ByteArray := appendByteSlice bindTrailExecBytes syncBytes
+private def bindTrailExecCommitSyncBytes : ByteArray := appendByteSlice bindTrailExecBytes commitBindExecSyncBytes
 private def execSyncExtraLen : Nat := executePortalBytes.size + syncBytes.size
 private def execCommitSyncExtraLen : Nat := executePortalBytes.size + commitBindExecSyncBytes.size
 private def pgStmtBindHeads : Array ByteArray :=
@@ -190,17 +188,16 @@ private def pgStmtBindHeads : Array ByteArray :=
 private def pgStmtBind1Heads : Array ByteArray := pgStmtBindHeads.map fun h => (h.push 0).push 1
 private def pgStmtBind2Heads : Array ByteArray := pgStmtBindHeads.map fun h => (h.push 0).push 2
 private def pgStmtZeroSync : Array ByteArray :=
-  pgStmtNames.map fun nm => appendBytes (appendBytes (pushBindNamedInto ByteArray.empty nm #[]) executePortalBytes) syncBytes
+  pgStmtNames.map fun nm => appendByteSlice (appendByteSlice (pushBindNamedInto ByteArray.empty nm #[]) executePortalBytes) syncBytes
 private def pgStmtZeroCommitSync : Array ByteArray :=
-  pgStmtNames.map fun nm => appendBytes (appendBytes (pushBindNamedInto ByteArray.empty nm #[]) executePortalBytes) commitBindExecSyncBytes
+  pgStmtNames.map fun nm => appendByteSlice (appendByteSlice (pushBindNamedInto ByteArray.empty nm #[]) executePortalBytes) commitBindExecSyncBytes
 
 structure PgStmtEntry where (sql name : String) (slot : Nat) (colKinds : ByteArray)
 structure PgStmtCache where (rlsReady : Bool := false) (nextEvict : Nat := 0) (entries : Array PgStmtEntry := #[])
 private structure StmtMiss where (initRls : Bool) (sql stmtName : String) (slot : Nat) (needClose needParse needDescribe : Bool)
 
 private def sqlMayReturnRows (sql : String) : Bool :=
-  !((sql.startsWith "INSERT " || sql.startsWith "UPDATE " || sql.startsWith "DELETE ") &&
-    !Qed.Str.containsBytes sql "RETURNING" && !Qed.Str.containsBytes sql "returning" && !Qed.Str.containsBytes sql "Returning")
+  !((sql.startsWith "INSERT " || sql.startsWith "UPDATE " || sql.startsWith "DELETE ") && !Net.containsCI sql "returning")
 
 @[inline, specialize] private def findArrIdx0 {α : Type} (arr : Array α) (p : α → Bool) : Option Nat :=
   if h0 : 0 < arr.size then
@@ -216,14 +213,14 @@ private def findStmtEntry (entries : Array PgStmtEntry) (sql : String) : Option 
 
 @[inline] private def pushFastBindExecTail (dst : ByteArray) (slot : Nat) (params : Array SqlVal) (withCommit : Bool) : ByteArray :=
   if params.isEmpty then
-    appendBytes dst (if withCommit then pgStmtZeroCommitSync.getD slot ByteArray.empty else pgStmtZeroSync.getD slot ByteArray.empty)
+    appendByteSlice dst (if withCommit then pgStmtZeroCommitSync.getD slot ByteArray.empty else pgStmtZeroSync.getD slot ByteArray.empty)
   else
     let lenOff := dst.size + 1
     let d1 :=
-      if h1 : params.size = 1 then pushOneParam (appendBytes dst (pgStmtBind1Heads.getD slot ByteArray.empty)) params[0]
-      else if h2 : params.size = 2 then pushOneParam (pushOneParam (appendBytes dst (pgStmtBind2Heads.getD slot ByteArray.empty)) params[0]) params[1]
-      else pushParamsLoop params 0 (pushU16BEU (appendBytes dst (pgStmtBindHeads.getD slot ByteArray.empty)) (UInt32.ofNat params.size)) params.size
-    let out := appendBytes d1 (if withCommit then bindTrailExecCommitSyncBytes else bindTrailExecSyncBytes)
+      if h1 : params.size = 1 then pushOneParam (appendByteSlice dst (pgStmtBind1Heads.getD slot ByteArray.empty)) params[0]
+      else if h2 : params.size = 2 then pushOneParam (pushOneParam (appendByteSlice dst (pgStmtBind2Heads.getD slot ByteArray.empty)) params[0]) params[1]
+      else pushParamsLoop params 0 (pushU16BEU (appendByteSlice dst (pgStmtBindHeads.getD slot ByteArray.empty)) (UInt32.ofNat params.size)) params.size
+    let out := appendByteSlice d1 (if withCommit then bindTrailExecCommitSyncBytes else bindTrailExecSyncBytes)
     setU32BEU out lenOff (UInt32.ofNat (out.size - lenOff - if withCommit then execCommitSyncExtraLen else execSyncExtraLen))
 
 @[noinline] private def mkMissPlan (cache : PgStmtCache) (sql : String) (initRls : Bool) : StmtMiss :=
@@ -239,17 +236,17 @@ private def findStmtEntry (entries : Array PgStmtEntry) (sql : String) : Option 
   let d := if m.needClose then pushCloseStmtInto dst m.stmtName else dst
   let d := if m.needParse then pushParseNamedInto d m.stmtName m.sql else d
   let d := if m.needDescribe then pushDescribeStmtInto d m.stmtName else d
-  appendBytes (appendBytes (pushBindNamedInto d m.stmtName params) executePortalBytes) (if withCommit then commitBindExecSyncBytes else syncBytes)
+  appendByteSlice (appendByteSlice (pushBindNamedInto d m.stmtName params) executePortalBytes) (if withCommit then commitBindExecSyncBytes else syncBytes)
 
 @[inline] private def pushRlsHeader (dst : ByteArray) (initRls readOnly : Bool) (userId principalTag claimsJson : String) (uSz pSz cSz : Nat) : ByteArray :=
-  let d := if initRls then appendBytes dst rlsInitParsesBytes else dst
+  let d := if initRls then appendByteSlice dst rlsInitParsesBytes else dst
   let (headBytes, lenOff) := if readOnly then (beginRoAndQrBindHeadBytes, beginRoQrLenOff) else (beginAndQrBindHeadBytes, beginQrLenOff)
   let qrLenOff := d.size + lenOff
-  let d := setU32BEU (appendBytes d headBytes) qrLenOff (UInt32.ofNat (27 + uSz + pSz + cSz))
+  let d := setU32BEU (appendByteSlice d headBytes) qrLenOff (UInt32.ofNat (27 + uSz + pSz + cSz))
   let d := pushNullableText d userId uSz
   let d := appendStrUtf8 (pushU32BEU d (UInt32.ofNat pSz)) principalTag
-  if claimsJson == "{}" then appendBytes d rlsEmptyClaimsExecBytes
-  else appendBytes (appendStrUtf8 (pushU32BEU d (UInt32.ofNat cSz)) claimsJson) bindTrailExecBytes
+  if claimsJson == "{}" then appendByteSlice d rlsEmptyClaimsExecBytes
+  else appendByteSlice (appendStrUtf8 (pushU32BEU d (UInt32.ofNat cSz)) claimsJson) bindTrailExecBytes
 
 private def finishCachedPipeline (cache : PgStmtCache) (sql : String) (params : Array SqlVal)
     (initRls withCommit : Bool) (headSz : Nat) (mkHead : Nat → ByteArray) : ByteArray × ByteArray × Option StmtMiss :=
@@ -268,7 +265,7 @@ private def encodeCachedExtStep (cache : PgStmtCache) (sql : String) (params : A
 private def encodeCachedReadOnlyPipeline (cache : PgStmtCache) (sql : String) (params : Array SqlVal) : ByteArray × ByteArray × Option StmtMiss :=
   let initRls := !cache.rlsReady
   finishCachedPipeline cache sql params initRls true ((if initRls then rlsInitParsesBytes.size else 0) + beginRoAndToExecBytes.size) fun cap =>
-    appendBytes (if initRls then appendBytes (ByteArray.emptyWithCapacity cap) rlsInitParsesBytes else ByteArray.emptyWithCapacity cap) beginRoAndToExecBytes
+    appendByteSlice (if initRls then appendByteSlice (ByteArray.emptyWithCapacity cap) rlsInitParsesBytes else ByteArray.emptyWithCapacity cap) beginRoAndToExecBytes
 
 private def encodeCachedSessionPipeline (cache : PgStmtCache) (userId principalTag claimsJson sql : String)
     (params : Array SqlVal) (withCommit : Bool) (isReadOnly : Bool := false) : ByteArray × ByteArray × Option StmtMiss :=
@@ -350,15 +347,13 @@ private def parseUInt64Ascii (buf : ByteArray) (i e : Nat) (acc : UInt64) (he : 
       if 48 ≤ b && b ≤ 57 then parseUInt64Ascii buf (i + 1) e (acc * 10 + (b - 48).toUInt64) he rem else 0xFFFFFFFFFFFFFFFF
     else acc
 
-@[inline] private def hexValByte (b : UInt8) : Option UInt8 :=
-  if 48 ≤ b && b ≤ 57 then some (b - 48) else if 97 ≤ b && b ≤ 102 then some (b - 87) else if 65 ≤ b && b ≤ 70 then some (b - 55) else none
-
 private def decodeHexSlice (buf : ByteArray) (s e : Nat) (he : e ≤ buf.size) : Option ByteArray :=
   let len := e - s; if len % 2 != 0 then none else
     let rec go (i : Nat) (out : ByteArray) : Nat → Option ByteArray
-      | 0 => some out | rem + 1 => if h : i + 1 < e then
-          match hexValByte (buf[i]'(by omega)), hexValByte (buf[i + 1]'(by omega)) with
-          | some hi, some lo => go (i + 2) (out.push ((hi <<< 4) ||| lo)) rem | _, _ => none
+      | 0 => some out
+      | rem + 1 => if h : i + 1 < e then
+          let hi := Qed.unhexByteVal (buf[i]'(by omega)); let lo := Qed.unhexByteVal (buf[i + 1]'(by omega))
+          if hi < 16 && lo < 16 then go (i + 2) (out.push ((hi <<< 4) ||| lo)) rem else none
         else some out
     go s (ByteArray.emptyWithCapacity (len / 2)) (len / 2)
 
@@ -445,8 +440,6 @@ private def parseAffectedFromTagSlice (buf : ByteArray) (pStart pEnd : Nat) (he 
 def isLoopbackHost (host : String) : Bool :=
   let h := host.toLower; h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]"
 
-private def hasNulByte (s : String) : Bool := s.toUTF8.data.any (· == 0)
-
 inductive PgSslMode where | disable | prefer | require | verifyCa | verifyFull deriving Inhabited, BEq
 def PgSslMode.toVerifyMode : PgSslMode → UInt8 | .verifyFull => 0 | .verifyCa => 1 | _ => 2
 def PgSslMode.requiresTls : PgSslMode → Bool | .require | .verifyCa | .verifyFull => true | _ => false
@@ -487,7 +480,7 @@ def parsePgUrl (rawUrl : String) : Except String PgConnParams := do
       | _ => .ok (sm, cto)
   let user' := if user.isEmpty then "postgres" else user
   let db' := let d := dbOpt.getD "postgres"; if d.isEmpty then "postgres" else Qed.decodeSeg d
-  if hasNulByte user' || hasNulByte password || hasNulByte host || hasNulByte db' then throw "PostgreSQL URL contains NUL byte"
+  if (Net.findByte user' 0 0).isSome || (Net.findByte password 0 0).isSome || (Net.findByte host 0 0).isSome || (Net.findByte db' 0 0).isSome then throw "PostgreSQL URL contains NUL byte"
   .ok { user := user', password, host, port, database := db', sslMode, connectTimeoutMs }
 
 private def xorBytes (a b : ByteArray) : ByteArray := ByteArray.mk <| (Array.range (min a.size b.size)).map fun i => a.get! i ^^^ b.get! i
@@ -533,9 +526,8 @@ def verifyScramServerFinal (serverFinal : String) (expectedServerSig : ByteArray
 
 /-! ### Live Wire Execution & Per-DSN Connection Pool -/
 
-open Qed.Server.Net (liftE liftP)
+open Qed.Server.Net (liftE liftP liftIO)
 private abbrev PgM := ExceptT String IO
-@[inline] private def liftIO {α : Type} (x : IO α) : PgM α := MonadLift.monadLift (m := IO) x
 private def mapErr {α : Type} (pfx : String) (x : PgM α) : PgM α := ExceptT.mk ((·.mapError fun e => s!"{pfx}: {e}") <$> x.run)
 
 private def readNextFrame (handle : UInt64) (buf : ByteArray) (off maxBytes : Nat) : Nat → PgM (PgFrame × ByteArray × Nat)
@@ -628,9 +620,9 @@ private inductive DrainRes where
 @[inline] private def pushOneDataRow (colKinds : ByteArray) (buf : ByteArray) (pStart pEnd : Nat) (he : pEnd ≤ buf.size)
     (rows : Array DbRow) (err? : Option (Nat × String)) (stepIdx : Nat) : Array DbRow × Option (Nat × String) :=
   let row := parseDataRowFast colKinds buf pStart pEnd he
-  if !row.isEmpty then (if rows.isEmpty then #[row] else rows.push row, err?)
+  if !row.isEmpty then (rows.push row, err?)
   else match parseDataRowSlow colKinds buf pStart pEnd he with
-    | .ok r => (if rows.isEmpty then #[r] else rows.push r, err?)
+    | .ok r => (rows.push r, err?)
     | .error e => (rows, err?.orElse fun _ => some (stepIdx, e))
 
 private def drainDataRowsLoop (colKinds : ByteArray) (buf : ByteArray) (stepIdx : Nat)
@@ -727,7 +719,7 @@ private def collectQueryResultLoop (handle : UInt64) (buf : ByteArray) (off capt
           let chunk ← liftE (Prim.outboundReadSome handle 65536)
           if chunk.isEmpty then throw "unexpected EOF from PostgreSQL server"
           else
-            let nextBuf := if o1 >= buf.size then chunk else if o1 > 0 then appendBytes (buf.extract o1 buf.size) chunk else appendBytes buf chunk
+            let nextBuf := if o1 >= buf.size then chunk else if o1 > 0 then appendByteSlice (buf.extract o1 buf.size) chunk else appendByteSlice buf chunk
             if nextBuf.size > pgMaxFrameBytes + 65536 then throw s!"postgres read buffer exceeded limit ({pgMaxFrameBytes} bytes)"
             collectQueryResultLoop handle nextBuf 0 captureStep st1 p1 c1 gd1 ck1 rows1 tb1 aff1 tag1 err1 fRem readFuel
 
@@ -774,7 +766,7 @@ private def partitionPoolEntries (arr : Array PooledPgEntry) (nowMs : Nat) : Arr
   else (arr, [])
 
 private def connectPg (cfg : PgConnParams) (key : String) : PgM PgConn := do
-  if hasNulByte cfg.user || hasNulByte cfg.password || hasNulByte cfg.database then throw "PostgreSQL connection parameters contain NUL byte"
+  if (Net.findByte cfg.user 0 0).isSome || (Net.findByte cfg.password 0 0).isSome || (Net.findByte cfg.database 0 0).isSome then throw "PostgreSQL connection parameters contain NUL byte"
   let (handleNat, _) ← mapErr "postgres connect failed" <| liftE (Prim.outboundAcquireTimeout 0 cfg.host cfg.port (if cfg.ssrfGuard then 1 else 0) (if cfg.ssrfGuard then Net.isBlockedIpBytes else fun _ => false) (UInt32.ofNat cfg.connectTimeoutMs) (UInt32.ofNat cfg.ioTimeoutMs))
   let handle := UInt64.ofNat handleNat
   let writeOr (lbl : String) (bs : ByteArray) := mapErr s!"postgres {lbl} write failed" <| liftE (Prim.outboundWriteAll handle bs)
@@ -1110,8 +1102,13 @@ def ensurePgvectorInstalled : IO (Except String Unit) := ExceptT.run do
   withDownloadedTarball cacheRoot "pgvector" archive s!"https://github.com/pgvector/pgvector/archive/refs/tags/{archive}" pgvectorSha256 s!"pgvector v{pgvectorVersion}" none fun tmpDir tarPath => do
     let srcDir := s!"{tmpDir}/pgvector-{pgvectorVersion}"
     discard <| liftE (runCmd "tar" #["-xzf", tarPath, "-C", tmpDir])
-    discard <| liftE (runCmd "make" #["-C", srcDir, s!"PG_CONFIG={pgConfig}", "OPTFLAGS=", "-j4"])
-    discard <| liftE (runCmd "make" #["-C", srcDir, s!"PG_CONFIG={pgConfig}", "OPTFLAGS=", "install"])
+    let runQ (c : String) (a : Array String) : PgM (Except String String) := liftIO (try runCmd c a catch _ => pure (.error ""))
+    let sdkArg ← if (← runQ "uname" #["-s"]) == .ok "Darwin" then
+      match ← runQ "xcrun" #["--show-sdk-path"] with | .ok s => pure (if s.isEmpty then #[] else #[s!"PG_SYSROOT={s}"]) | .error _ => pure #[]
+    else pure #[]
+    let baseArgs := #["-C", srcDir, s!"PG_CONFIG={pgConfig}", "OPTFLAGS=", "with_llvm=no"] ++ sdkArg
+    discard <| liftE (runCmd "make" (baseArgs.push "-j4"))
+    discard <| liftE (runCmd "make" (baseArgs.push "install"))
     ensureControlTrusted controlPath; pgvectorEnsuredRef.set true
 
 structure ClusterHandle where (binDir dataDir sockDir : String) (port : UInt16) (suUrl appBaseUrl : String) deriving Inhabited

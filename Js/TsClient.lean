@@ -17,16 +17,19 @@ def readNameMapExt {α : Type} [Inhabited α] (ext : SimplePersistentEnvExtensio
   env.header.moduleNames.size.fold (init := {}) fun i _ acc =>
     (ext.getModuleEntries env i).foldl (fun m x => m.insert (keyOf x) x) acc
 
+def isConstInRootMod (env : Environment) (rootMod : String) : Name → Bool :=
+  let modIdx? := env.getModuleIdx? rootMod.toName
+  fun c => match modIdx?, env.getModuleIdxFor? c with
+    | some ri, some di => ri == di
+    | _, _ => rootMod.isEmpty || c.toString == rootMod || c.toString.startsWith (rootMod ++ ".")
+
 /-! ## Target Server Discovery -/
 
 private def findTargetServer (env : Environment) (rootMod : String) (serverName? : Option String) :
     Except String Qed.ServerInfo := do
   let srvReg := readNameMapExt Qed.serverRegistry (·.serverName) env
   let fsReg := readNameMapExt Qed.Server.fullstackRegistry (·.fullstackName) env
-  let modIdx? := env.getModuleIdx? rootMod.toName
-  let inRoot (c : Name) : Bool := match modIdx?, env.getModuleIdxFor? c with
-    | some ri, some di => ri == di
-    | _, _ => rootMod.isEmpty || c.toString == rootMod || c.toString.startsWith (rootMod ++ ".")
+  let inRoot := isConstInRootMod env rootMod
   let allSrvs := srvReg.toList.map Prod.snd
   let rootSrvs := allSrvs.filter fun si => inRoot (si.serverName ++ `dispatchM)
   let rootFs := (fsReg.toList.map Prod.snd).filter fun fi => inRoot (fi.fullstackName ++ `title)
@@ -108,15 +111,15 @@ private structure ReflectState where
 
 private abbrev ReflectM := StateT ReflectState (Except String)
 
-private def tsReserved : Array String := #[
-  "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
-  "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in",
-  "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof",
-  "var", "void", "while", "with", "yield", "let", "static", "implements", "interface", "package",
-  "private", "protected", "public", "await", "as", "async", "type", "from", "of", "arguments", "eval"]
+private def tsReserved : Std.HashSet String :=
+  ("break case catch class const continue debugger default delete do " ++
+   "else enum export extends false finally for function if import in " ++
+   "instanceof new null return super switch this throw true try typeof " ++
+   "var void while with yield let static implements interface package " ++
+   "private protected public await as async type from of arguments eval").splitOn " " |>.foldl (·.insert ·) {}
 
-private def tsBuiltinTypeNames : Array String := #[
-  "QedDate", "JsonValue", "DomainResult", "QedRpcError", "CallOptions", "ClientOptions", "AuthUser", "SocketStatus"]
+private def tsBuiltinTypeNames : Std.HashSet String :=
+  ("QedDate JsonValue DomainResult QedRpcError CallOptions ClientOptions AuthUser SocketStatus").splitOn " " |>.foldl (·.insert ·) {}
 
 private def sanitizeParamIdent (s : String) : String :=
   let clean := String.ofList <| s.toList.map fun c => if c.isAlphanum || c == '_' || c == '$' then c else '_'
@@ -133,8 +136,6 @@ private def isJsIdent (s : String) : Bool :=
   | [] => false
   | c :: rest => (c.isAlpha || c == '_' || c == '$') && rest.all fun ch => ch.isAlphanum || ch == '_' || ch == '$'
 
-private def tsPropKey (s : String) : String := if isJsIdent s then s else s!"\"{s.replace "\\" "\\\\" |>.replace "\"" "\\\""}\""
-
 private def tsStrLit (s : String) : String :=
   let esc := s.foldl (init := "") fun acc c =>
     match c with
@@ -145,6 +146,8 @@ private def tsStrLit (s : String) : String :=
     | '\t' => acc ++ "\\t"
     | _ => acc.push c
   "\"" ++ esc ++ "\""
+
+private def tsPropKey (s : String) : String := if isJsIdent s then s else tsStrLit s
 
 private def preferredTsName (rawNm : Name) : String :=
   let nm := privateToUserName rawNm
@@ -174,17 +177,15 @@ private def allocTsName (key : String) (rawNm : Name) : ReflectM String := do
         | 0 => base ++ "_0"
         | fuel + 1 => let c := s!"{base}{n}"; if isFree c then c else pick (n + 1) fuel
       pick 2 1000
-  set { st with leanToTs := st.leanToTs.insert key chosen, usedTsNames := st.usedTsNames.insert chosen }
+  modify fun s =>
+    let { leanToTs, usedTsNames, decls, declPending, recursiveNames, usesDate, usesJson } := s
+    { leanToTs := leanToTs.insert key chosen, usedTsNames := usedTsNames.insert chosen, decls, declPending, recursiveNames, usesDate, usesJson }
   return chosen
-
-private def stripMData : Expr → Expr
-  | .mdata _ e => stripMData e
-  | e => e
 
 private def betaApply (fn : Expr) (args : Array Expr) : Expr :=
   let rec go (e : Expr) (i : Nat) : Expr :=
     if h : i < args.size then
-      match stripMData e with
+      match e.consumeMData with
       | .lam _ _ body _ => go (body.instantiate1 args[i]) (i + 1)
       | other => mkAppN other (args.extract i args.size)
     else e
@@ -202,11 +203,11 @@ private def isPropExpr (env : Environment) (e : Expr) : Bool :=
     match fuel with
     | 0 => false
     | fuel' + 1 =>
-        match stripMData cur with
+        match cur.consumeMData with
         | .sort .zero => true
         | .forallE _ _ b _ => go fuel' b
         | other =>
-            match stripMData other.getAppFn with
+            match other.getAppFn.consumeMData with
             | .const nm _ =>
                 if [``Eq, ``Ne, ``And, ``Or, ``Not, ``Iff, ``Exists, ``True, ``False, ``LE.le, ``LT.lt, ``GE.ge, ``GT.gt].contains nm then true
                 else match env.find? nm with
@@ -225,13 +226,13 @@ private def extractToJsonStrTag (e : Expr) : Option String :=
     match fuel with
     | 0 => none
     | fuel' + 1 =>
-        match stripMData cur with
+        match cur.consumeMData with
         | .lit (.strVal s) => if s != "t" && s != "_qed_tag" then some s else none
         | .app f a =>
             -- Look for `Prod.mk "t" (ToJson.toJson "wireTag")` or `Json.str "wireTag"`
-            match stripMData f with
+            match f.consumeMData with
             | .app f2 tagKey =>
-                match stripMData tagKey with
+                match tagKey.consumeMData with
                 | .lit (.strVal k) =>
                     if k == "t" || k == "_qed_tag" then go fuel' a
                     else (go fuel' f2).orElse fun _ => go fuel' a
@@ -246,9 +247,9 @@ private def extractPayloadWireTags (env : Environment) (indNm : Name) (ctors : L
   match env.find? (indNm ++ `toJson) with
   | some (.defnInfo d) =>
       let rec peel (fuel : Nat) (e : Expr) : Expr :=
-        match fuel with | 0 => e | f + 1 => match stripMData e with | .lam _ _ b _ => peel f b | other => other
+        match fuel with | 0 => e | f + 1 => match e.consumeMData with | .lam _ _ b _ => peel f b | other => other
       let body := peel 16 d.value
-      let fn := stripMData body.getAppFn
+      let fn := body.getAppFn.consumeMData
       let args := body.getAppArgs
       if fn.isConstOf (indNm ++ `casesOn) && args.size >= ctors.length then
         let start := args.size - ctors.length
@@ -261,8 +262,8 @@ private def reflectExprAux (env : Environment) (unitEnums : NameMap Qed.UnitEnum
     Nat → Expr → ReflectM TsType
   | 0, e => throw s!"type reflection depth limit exceeded while inspecting `{e}`"
   | fuel + 1, rawE => do
-      let e := stripMData rawE
-      let fn := stripMData e.getAppFn
+      let e := rawE.consumeMData
+      let fn := e.getAppFn.consumeMData
       let args := e.getAppArgs
       let .const nm _ := fn | throw s!"unsupported non-constant type in Qed endpoint signature: `{e}`"
       if nm == ``Qed.Field || nm == ``Qed.Ensured then
@@ -329,12 +330,12 @@ private def reflectExprAux (env : Environment) (unitEnums : NameMap Qed.UnitEnum
             let some (.ctorInfo ci) := env.find? ctorNm | throw s!"missing constructor `{ctorNm}`"
             let mut ty := ci.type
             for i in [:ci.numParams] do
-              match stripMData ty with
+              match ty.consumeMData with
               | .forallE _ _ b _ => ty := b.instantiate1 (args.getD i (.const ``Unit []))
               | _ => break
             let mut fields : Array TsField := #[]
             for fi in [:ci.numFields] do
-              match stripMData ty with
+              match ty.consumeMData with
               | .forallE fNm fTy body _ =>
                   if !isPropExpr env fTy then
                     let rTy ← reflectExprAux env unitEnums fuel fTy
@@ -375,10 +376,10 @@ private def extractRpcWireResp? (env : Environment) (rawRpcConst : Name) : Optio
       let rec go : Nat → Expr → Option Expr
         | 0, _ => none
         | fuel + 1, e =>
-            match stripMData e with
+            match e.consumeMData with
             | .forallE _ dom body _ =>
-                let d := stripMData dom
-                if (stripMData d.getAppFn).isConstOf `Qed.RpcCallback then d.getAppArgs[0]?
+                let d := dom.consumeMData
+                if d.getAppFn.consumeMData.isConstOf `Qed.RpcCallback then d.getAppArgs[0]?
                 else go fuel body
             | _ => none
       go 64 ci.type
@@ -392,7 +393,7 @@ private def extractSendParamNames (env : Environment) (sendHelperConst : Name) (
         | 0 => acc
         | f + 1 =>
             if acc.size >= n then acc
-            else match stripMData e with
+            else match e.consumeMData with
               | .forallE bNm _ body _ =>
                   if skip > 0 then go f (skip - 1) body acc
                   else go f 0 body (acc.push bNm.getString!)
@@ -408,21 +409,23 @@ private def lookupDefVal (env : Environment) (c : Name) (what : String) : Reflec
 private def reflectServer (env : Environment) (srv : Qed.ServerInfo) :
     ReflectM (Array TsRpcSpec × Array TsChannelSpec × Option Qed.Auth.OidcAuthSpec) := do
   let unitEnums := readNameMapExt Qed.unitEnumRegistry (·.fullName) env
-  let mut rpcs : Array TsRpcSpec := #[]
+  let reflectParams (count : Nat) (names : Array String) (typeConsts : Array Name) (fallbackPfx whatPfx : String) : ReflectM (Array (String × TsType)) := do
+    let mut out : Array (String × TsType) := Array.mkEmpty count
+    for i in [:count] do
+      let pNm := names.getD i s!"arg{i}"
+      let pConst := typeConsts.getD i (srv.serverName ++ Name.mkSimple s!"{fallbackPfx}_{i}")
+      out := out.push (pNm, ← reflectType env unitEnums (← lookupDefVal env pConst s!"{whatPfx} `{pNm}`"))
+    return out
+  let mut rpcs : Array TsRpcSpec := Array.mkEmpty srv.methods.size
   for m in srv.methods do
-    let mut params : Array (String × TsType) := #[]
-    for i in [:m.paramCount] do
-      let pNm := (m.paramNames[i]?.map (·.toString)).getD s!"arg{i}"
-      let pConst := m.paramTypeConsts.getD i (srv.serverName ++ Name.mkSimple s!"{m.name}_Param_{i}")
-      let pExpr ← lookupDefVal env pConst s!"RPC `{m.name}` param `{pNm}`"
-      params := params.push (pNm, ← reflectType env unitEnums pExpr)
+    let params ← reflectParams m.paramCount (m.paramNames.map (·.toString)) m.paramTypeConsts s!"{m.name}_Param" s!"RPC `{m.name}` param"
     let some wireResp := extractRpcWireResp? env m.rawRpcConst
       | throw s!"could not determine response type of RPC `{srv.shortName}.{m.name}`"
-    let wr := stripMData wireResp
+    let wr := wireResp.consumeMData
     let (retTy, errEnum?) ←
-      if !m.domainErrTags.isEmpty && (stripMData wr.getAppFn).isConstOf ``Except && wr.getAppArgs.size >= 2 then
-        let errWrap := stripMData wr.getAppArgs[0]!
-        let errTyExpr := if (stripMData errWrap.getAppFn).isConstOf `Qed.RpcDomainError && errWrap.getAppArgs.size >= 1 then errWrap.getAppArgs[0]! else errWrap
+      if !m.domainErrTags.isEmpty && wr.getAppFn.consumeMData.isConstOf ``Except && wr.getAppArgs.size >= 2 then
+        let errWrap := wr.getAppArgs[0]!.consumeMData
+        let errTyExpr := if errWrap.getAppFn.consumeMData.isConstOf `Qed.RpcDomainError && errWrap.getAppArgs.size >= 1 then errWrap.getAppArgs[0]! else errWrap
         let errT ← reflectType env unitEnums errTyExpr
         let okT ← reflectType env unitEnums wr.getAppArgs[1]!
         pure (okT, some errT)
@@ -432,26 +435,17 @@ private def reflectServer (env : Environment) (srv : Qed.ServerInfo) :
   let chReg := readNameMapExt Qed.channelRegistry (·.fullName) env
   let srvChans := (chReg.toList.map Prod.snd).filter fun ch =>
     match ch.kind with | .fullstack sn _ _ => sn == srv.serverName | _ => false
-  let mut chans : Array TsChannelSpec := #[]
+  let mut chans : Array TsChannelSpec := Array.mkEmpty srv.channels.size
   for chName in srv.channels do
     if let some ch := srvChans.find? (·.channelName == chName) then
-      let mut params : Array (String × TsType) := #[]
-      for i in [:ch.paramCount] do
-        let pNm := (ch.paramNames[i]?.map (·.toString)).getD s!"arg{i}"
-        let pConst := ch.paramTypeConsts.getD i (srv.serverName ++ Name.mkSimple s!"{ch.channelName}_Param_{i}")
-        params := params.push (pNm, ← reflectType env unitEnums (← lookupDefVal env pConst s!"channel `{ch.channelName}` param `{pNm}`"))
+      let params ← reflectParams ch.paramCount (ch.paramNames.map (·.toString)) ch.paramTypeConsts s!"{ch.channelName}_Param" s!"channel `{ch.channelName}` param"
       let evTy ← reflectType env unitEnums (← lookupDefVal env ch.eventTypeConst s!"channel `{ch.channelName}` event")
       let joinTy? ← if ch.hasJoinSnapshot then
           some <$> reflectType env unitEnums (← lookupDefVal env ch.joinTypeConst s!"channel `{ch.channelName}` on_join")
         else pure none
       let sendParams? ← if ch.hasSend then
-          let spNames := extractSendParamNames env ch.sendHelperConst ch.sendParamCount
-          let mut sps : Array (String × TsType) := #[]
-          for i in [:ch.sendParamCount] do
-            let spNm := spNames.getD i s!"arg{i}"
-            let spConst := ch.sendParamTypeConsts.getD i (srv.serverName ++ Name.mkSimple s!"{ch.channelName}_SendParam_{i}")
-            sps := sps.push (spNm, ← reflectType env unitEnums (← lookupDefVal env spConst s!"channel `{ch.channelName}` on_send param `{spNm}`"))
-          pure (some sps)
+          some <$> reflectParams ch.sendParamCount (extractSendParamNames env ch.sendHelperConst ch.sendParamCount)
+            ch.sendParamTypeConsts s!"{ch.channelName}_SendParam" s!"channel `{ch.channelName}` on_send param"
         else pure none
       chans := chans.push { name := ch.channelName, params, eventTy := evTy, joinTy?, sendParams? }
   let authSpec? := srv.authName?.bind fun an =>
@@ -502,23 +496,20 @@ private def renderCodecExpr (recNames : Std.HashSet String) : TsType → String
   | .dict k v => s!"_cArr(_cProd({renderCodecExpr recNames k}, {renderCodecExpr recNames v}))"
   | .named n => if recNames.contains n then s!"_cLazy(() => _c_{n})" else s!"_c_{n}"
 
-private def packTupleCodec (recNames : Std.HashSet String) (tys : Array TsType) : String :=
-  if tys.isEmpty then "_cUnit"
+@[noinline, nospecialize] private def packRightNested {α : Type} [Inhabited α] (xs : Array α) (empty : String)
+    (leaf : α → String) (pair : String → String → String) : String :=
+  if xs.isEmpty then empty
   else
-    let rec go (i : Nat) : String :=
-      if h : i + 1 < tys.size then s!"_cProd({renderCodecExpr recNames tys[i]}, {go (i + 1)})"
-      else renderCodecExpr recNames (tys.getD i .unit)
-    termination_by tys.size - i
-    go 0
+    let rec go : Nat → String → String
+      | 0, acc => acc
+      | i + 1, acc => go i (pair (leaf xs[i]!) acc)
+    go (xs.size - 1) (leaf xs[xs.size - 1]!)
+
+private def packTupleCodec (recNames : Std.HashSet String) (tys : Array TsType) : String :=
+  packRightNested tys "_cUnit" (renderCodecExpr recNames) fun a b => s!"_cProd({a}, {b})"
 
 private def packTupleVal (args : Array String) : String :=
-  if args.isEmpty then "undefined"
-  else
-    let rec go (i : Nat) : String :=
-      if h : i + 1 < args.size then s!"[{args[i]}, {go (i + 1)}]"
-      else args.getD i "undefined"
-    termination_by args.size - i
-    go 0
+  packRightNested args "undefined" id fun a b => s!"[{a}, {b}]"
 
 private def renderDeclType : TsDecl → String
   | .structDecl tsName fields =>
@@ -839,23 +830,20 @@ function _toWsUrl(baseUrl: string, path: string): string {
 private def emitClientInterfaceAndFactory (srv : Qed.ServerInfo) (rpcs : Array TsRpcSpec)
     (chans : Array TsChannelSpec) (authSpec? : Option Qed.Auth.OidcAuthSpec) (recNames : Std.HashSet String) : String :=
   let clientIface := s!"{srv.shortName}Client"
+  let fmtParams (ps : Array (String × TsType)) : List String := ps.toList.map fun (n, t) => s!"{sanitizeParamIdent n}: {renderTsType t}"
   let chanSigArgs (ch : TsChannelSpec) : String :=
-    let ps := ch.params.toList.map fun (n, t) => s!"{sanitizeParamIdent n}: {renderTsType t}"
     let joinSig := ch.joinTy?.elim "onJoin?: () => void" fun jt => s!"onJoin?: (snapshot: {renderTsType jt}) => void"
     let handlers := s!"handlers: \{ onEvent: (event: {renderTsType ch.eventTy}) => void; {joinSig}; onError?: (message: string) => void; onStatus?: (status: SocketStatus) => void }"
-    ", ".intercalate (ps ++ [handlers])
+    ", ".intercalate (fmtParams ch.params ++ [handlers])
   let rpcIfaceLines := rpcs.toList.map fun r =>
-    let ps := r.params.toList.map fun (n, t) => s!"{sanitizeParamIdent n}: {renderTsType t}"
-    let psStr := ", ".intercalate (ps ++ ["opts?: CallOptions"])
+    let psStr := ", ".intercalate (fmtParams r.params ++ ["opts?: CallOptions"])
     let retStr := match r.errEnum? with
       | some e => s!"Promise<DomainResult<{renderTsType r.retTy}, {renderTsType e}>>"
       | none => s!"Promise<{renderTsType r.retTy}>"
     s!"  {r.name}({psStr}): {retStr};"
   let chanIfaceLines := chans.toList.map fun ch =>
     let handle := match ch.sendParams? with
-      | some sps =>
-          let spStr := ", ".intercalate (sps.toList.map fun (n, t) => s!"{sanitizeParamIdent n}: {renderTsType t}")
-          s!"\{ send({spStr}): void; unsubscribe(): void }"
+      | some sps => s!"\{ send({", ".intercalate (fmtParams sps)}): void; unsubscribe(): void }"
       | none => "{ unsubscribe(): void }"
     s!"    {ch.name}({chanSigArgs ch}): {handle};"
   let authIface := match authSpec? with
@@ -866,13 +854,12 @@ private def emitClientInterfaceAndFactory (srv : Qed.ServerInfo) (rpcs : Array T
   let rpcImplLines := rpcs.toList.map fun r =>
     let pNames := r.params.map fun (n, _) => sanitizeParamIdent n
     let pTys := r.params.map Prod.snd
-    let ps := r.params.toList.map fun (n, t) => s!"{sanitizeParamIdent n}: {renderTsType t}"
     let reqCodec := packTupleCodec recNames pTys
     let reqVal := packTupleVal pNames
     let respCodec := match r.errEnum? with
       | some e => s!"_cDomainResult({renderCodecExpr recNames e}, {renderCodecExpr recNames r.retTy})"
       | none => renderCodecExpr recNames r.retTy
-    s!"    {r.name}({", ".intercalate (ps ++ ["opts?: CallOptions"])}) \{\n      return callRpc({tsStrLit r.name}, {reqCodec}, {respCodec}, {reqVal}, opts);\n    },"
+    s!"    {r.name}({", ".intercalate (fmtParams r.params ++ ["opts?: CallOptions"])}) \{\n      return callRpc({tsStrLit r.name}, {reqCodec}, {respCodec}, {reqVal}, opts);\n    },"
   let wsBody := if chans.isEmpty then "" else
     let wsPath := s!"/_qed/ws/{srv.shortName}"
 "  let _ws: WebSocket | null = null;
@@ -976,8 +963,7 @@ private def emitClientInterfaceAndFactory (srv : Qed.ServerInfo) (rpcs : Array T
       | some (sps : Array (String × TsType)) =>
           let spNames := sps.map fun p => sanitizeParamIdent p.1
           let spTys := sps.map Prod.snd
-          let spStr := ", ".intercalate (sps.toList.map fun p => s!"{sanitizeParamIdent p.1}: {renderTsType p.2}")
-          s!"\{ send({spStr}) \{ h.sendPayload(_encodeMsg({packTupleCodec recNames spTys}, {packTupleVal spNames})); }, unsubscribe: h.unsubscribe }"
+          s!"\{ send({", ".intercalate (fmtParams sps)}) \{ h.sendPayload(_encodeMsg({packTupleCodec recNames spTys}, {packTupleVal spNames})); }, unsubscribe: h.unsubscribe }"
       | none => "{ unsubscribe: h.unsubscribe }"
     s!"      {ch.name}({chanSigArgs ch}) \{\n        const h = _addSub({tsStrLit ch.name}, _encodeMsg({pCodec}, {pVal}), {joinCb}, (b) => handlers.onEvent(_decodeMsg({evCodec}, b)), handlers.onError, handlers.onStatus);\n        return {retHandle};\n      },"
   let chansImpl := if chans.isEmpty then "" else s!"    channels: \{\n{"\n".intercalate chanImplLines}\n    },\n"

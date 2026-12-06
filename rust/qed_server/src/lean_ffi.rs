@@ -63,8 +63,9 @@ static EMPTY_STR: OnceLock<LeanRef> = OnceLock::new();
 #[inline] pub fn mk_opt(v: Option<*mut LeanObj>) -> *mut LeanObj { v.map_or_else(|| qed_lean_box(0), |o| mk_ctor(1, o, ptr::null_mut())) }
 #[inline] pub fn mk_io_unit() -> *mut LeanObj { mk_io_ok(qed_lean_box(0)) }
 #[inline] pub fn mk_io_bool(b: bool) -> *mut LeanObj { mk_io_ok(qed_lean_box(b as usize)) }
+#[cold] pub fn mk_io_except_err(msg: &str) -> *mut LeanObj { mk_io_ok(mk_ctor(0, mk_str(msg), ptr::null_mut())) }
 #[inline] pub fn mk_io_except<T, E: AsRef<str>>(res: Result<T, E>, f: impl FnOnce(T) -> *mut LeanObj) -> *mut LeanObj {
-    mk_io_ok(match res { Ok(v) => mk_ctor(1, f(v), ptr::null_mut()), Err(e) => mk_ctor(0, mk_str(e.as_ref()), ptr::null_mut()) })
+    match res { Ok(v) => mk_io_ok(mk_ctor(1, f(v), ptr::null_mut())), Err(e) => mk_io_except_err(e.as_ref()) }
 }
 #[inline] pub fn mk_io_except_unit<E: AsRef<str>>(res: Result<(), E>) -> *mut LeanObj { mk_io_except(res, |()| qed_lean_box(0)) }
 #[inline] pub fn with_lean_thread(f: impl FnOnce()) { unsafe { lean_initialize_thread() }; f(); unsafe { lean_finalize_thread() }; }

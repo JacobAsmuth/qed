@@ -3,11 +3,14 @@ import Js.Backend
 import Js.TsClient
 import Js.VerifyEnv.EnvDecode
 import Qed.Deploy
-import QedElab.Cloud.Elab
+import QedElab.Cloud.Registry
 import Qed.Cloud.GcpApi
 import Qed.Server.Db.Migrate
+import Lean.Compiler.CSimpAttr
+import Lean.Compiler.ImplementedByAttr
+import Lean.Util.Path
 open Lean
-open Js.TsClient (readNameMapExt)
+open Js.TsClient (readNameMapExt isConstInRootMod)
 
 private def parseEntry (s : String) : Name × String :=
   match s.splitOn ":" with | [d] => (d.toName, d) | [d, e] => (d.toName, e) | _ => (s.toName, s)
@@ -31,11 +34,11 @@ private def findOLeanMetaIn (sp : SearchPath) (modName : Name) : IO (System.File
   return (p, ← p.symlinkMetadata)
 
 private def filterSpForRoot (sp : SearchPath) (root : String) : IO SearchPath := do
-  let mut out : SearchPath := []
+  let mut out : Array System.FilePath := #[]
   for dir in sp do
-    if ← (dir / root).pathExists then out := out ++ [dir]
-    else if ← (dir / (root ++ ".olean")).pathExists then out := out ++ [dir]
-  return if out.isEmpty then sp else out
+    if ← (dir / root).pathExists then out := out.push dir
+    else if ← (dir / (root ++ ".olean")).pathExists then out := out.push dir
+  return if out.isEmpty then sp else out.toList
 
 private structure ModuleStamp where
   realPath : String
@@ -506,15 +509,15 @@ private def tcSummaryHeader? : IO (Option String) := do
   catch _ => return none
 
 private def insertTcModSummary (st : TcSummaryCache) (m : Name) (ent : TcModSummary) : TcSummaryCache :=
-  let badAx := ent.badAxioms.foldl (init := st.badAxioms) fun a (k, v) => a.insert k v
-  let badPart := ent.badPartials.foldl (init := st.badPartials) fun a k => a.insert k
-  let badMut := ent.badMutRefs.foldl (init := st.badMutRefs) fun a k => a.insert k
-  let tcU := ent.tcUnsafe.foldl (init := st.tcUnsafe) fun a k => a.insert k
-  let cs := ent.csimps.foldl (init := st.csimps) fun a (f, t) =>
-    let cur := a.getD f #[]; if cur.contains t then a else a.insert f (cur.push t)
-  let initL := ent.initLeanConsts.foldl (init := st.initLeanConsts) fun a k => a.insert k
-  { st with
-    byMod := st.byMod.insert m ent, badAxioms := badAx, badPartials := badPart,
+  let { loaded, byMod, badAxioms, badPartials, badMutRefs, tcUnsafe, csimps, initLeanConsts } := st
+  let badAx := ent.badAxioms.foldl (init := badAxioms) fun a (k, v) => a.insert k v
+  let badPart := ent.badPartials.foldl (init := badPartials) fun a k => a.insert k
+  let badMut := ent.badMutRefs.foldl (init := badMutRefs) fun a k => a.insert k
+  let tcU := ent.tcUnsafe.foldl (init := tcUnsafe) fun a k => a.insert k
+  let cs := ent.csimps.foldl (init := csimps) fun a (f, t) =>
+    a.alter f fun | some cur => some (if cur.contains t then cur else cur.push t) | none => some #[t]
+  let initL := ent.initLeanConsts.foldl (init := initLeanConsts) fun a k => a.insert k
+  { loaded, byMod := byMod.insert m ent, badAxioms := badAx, badPartials := badPart,
     badMutRefs := badMut, tcUnsafe := tcU, csimps := cs, initLeanConsts := initL }
 
 private def parseNameList (s : String) : Array Name :=
@@ -601,12 +604,15 @@ private def scanSingleTcMod (tcIdx : ToolchainIndex) (st : TcSummaryCache) (m : 
         let e := match sc with | .global e | .scoped _ e => e
         let f := cloneName e.fromDeclName; let t := cloneName e.toDeclName
         locCsimps := locCsimps.push (f, t)
-        let cur := csMap.getD f #[]; if !cur.contains t then csMap := csMap.insert f (cur.push t)
+        csMap := csMap.alter f fun | some cur => some (if cur.contains t then cur else cur.push t) | none => some #[t]
       let irEntries := Js.moduleIrEntries env idx
-      let mut irBodies : Std.HashMap Name Lean.IR.FnBody := Std.HashMap.emptyWithCapacity irEntries.size
+      let mut irCallees : Std.HashMap Name (Array Name) := Std.HashMap.emptyWithCapacity irEntries.size
+      let mut irDeclCallees : Array (Name × Array Name) := Array.mkEmpty irEntries.size
       for d in irEntries do
         if let .fdecl (f := irN) (body := b) .. := d then
-          irBodies := irBodies.insert irN b
+          let cs := Js.callees b #[]
+          irCallees := irCallees.insert irN cs
+          irDeclCallees := irDeclCallees.push (irN, cs)
           if Js.isMutableRefConst irN then locMut := locMut.insert (cloneName irN)
           if isInitLean irN then locLean := locLean.insert (cloneName irN)
       for ci in consts do
@@ -642,10 +648,7 @@ private def scanSingleTcMod (tcIdx : ToolchainIndex) (st : TcSummaryCache) (m : 
         pmCh := false
         let isPart (c : Name) := locPart.contains c || st.badPartials.contains c
         let isMut (c : Name) := locMut.contains c || st.badMutRefs.contains c || Js.isMutableRefConst c
-        let irHits (irN : Name) (pred : Name → Bool) : Bool :=
-          match irBodies.get? irN with
-          | some b => (Js.callees b #[]).any pred
-          | none => false
+        let irHits (irN : Name) (pred : Name → Bool) : Bool := (irCallees.get? irN).any (·.any pred)
         for (f, t) in locCsimps do
           if !isPart f && isPart t then locPart := locPart.insert f; pmCh := true
           if !isMut f && isMut t then locMut := locMut.insert f; pmCh := true
@@ -662,11 +665,9 @@ private def scanSingleTcMod (tcIdx : ToolchainIndex) (st : TcSummaryCache) (m : 
           let c := ci.name
           if !isPart c && constHits ci isPart then locPart := locPart.insert (cloneName c); pmCh := true
           if !isMut c && constHits ci isMut then locMut := locMut.insert (cloneName c); pmCh := true
-        for d in irEntries do
-          if let .fdecl (f := irN) (body := b) .. := d then
-            let cs := Js.callees b #[]
-            if !isPart irN && cs.any isPart then locPart := locPart.insert (cloneName irN); pmCh := true
-            if !isMut irN && cs.any isMut then locMut := locMut.insert (cloneName irN); pmCh := true
+        for (irN, cs) in irDeclCallees do
+          if !isPart irN && cs.any isPart then locPart := locPart.insert (cloneName irN); pmCh := true
+          if !isMut irN && cs.any isMut then locMut := locMut.insert (cloneName irN); pmCh := true
     return {
       tcImports := deps,
       badAxioms := locAx.toList.toArray,
@@ -744,7 +745,9 @@ private def discoverAndImportModules (modNames : Array Name) (tcIdx : ToolchainI
   let mut modAllRoots : Array Name := #[]
   let mut modAllSet : Std.HashSet Name := {}
   let mut modPubRoots : Array Name := #[]
+  let mut modPubSet : Std.HashSet Name := {}
   let mut nonModRoots : Array Name := #[]
+  let mut nonModSet : Std.HashSet Name := {}
   let mut fwOleans : Array (Name × System.FilePath) := #[]
   let mut stubElabMods : Std.HashSet Name := {}
   let mut tcPrivMods : Std.HashSet Name := {}
@@ -789,11 +792,11 @@ private def discoverAndImportModules (modNames : Array Name) (tcIdx : ToolchainI
             if !modAllSet.contains m then modAllSet := modAllSet.insert m; modAllRoots := modAllRoots.push m
           else
             fwOleans := fwOleans.push (m, ol)
-            if modNames.contains m then modPubRoots := modPubRoots.push m
+            if modNames.contains m && !modPubSet.contains m then modPubSet := modPubSet.insert m; modPubRoots := modPubRoots.push m
         else
-          if !nonModRoots.contains m then nonModRoots := nonModRoots.push m
+          if !nonModSet.contains m then nonModSet := nonModSet.insert m; nonModRoots := nonModRoots.push m
     if pass == 0 && skipQed && needFwPriv then
-      modPubRoots := #[]
+      modPubRoots := #[]; modPubSet := {}
       for (fm, _) in fwOleans do stack := stack.push fm
       pass := 1
     else
@@ -825,8 +828,8 @@ private def discoverAndImportModules (modNames : Array Name) (tcIdx : ToolchainI
         arts ← loadTcMod arts tm (loadedTcPriv.contains tm) true
         if loadedTcPriv.contains tm then
           if !modAllSet.contains tm then modAllSet := modAllSet.insert tm; modAllRoots := modAllRoots.push tm
-        else if !modPubRoots.contains tm then
-          modPubRoots := modPubRoots.push tm
+        else if !modPubSet.contains tm then
+          modPubSet := modPubSet.insert tm; modPubRoots := modPubRoots.push tm
   if !wantElab then
     arts := arts.insert `QedElab tcIdx.stubArt
     for em in stubElabMods.toList do arts := arts.insert em tcIdx.stubArt
@@ -1112,9 +1115,7 @@ private def extractFromEnv (env : Environment) (rootMod : String)
   let dbReg := readNameMapExt Qed.Server.databaseRegistry (·.dbName) env
   let authReg := readNameMapExt Qed.Server.authRegistry (·.authName) env
   let extReg := readNameMapExt Qed.Server.externalRegistry (·.serviceName) env
-  let modIdx? := env.getModuleIdx? rootMod.toName
-  let inRootMod (c : Name) : Bool := match modIdx?, env.getModuleIdxFor? c with
-    | some ri, some di => ri == di | _, _ => rootMod.isEmpty || c.toString == rootMod || c.toString.startsWith (rootMod ++ ".")
+  let inRootMod := isConstInRootMod env rootMod
   let server? : Option Qed.ServerInfo := match targetServer? with
     | some n => srvReg.find? n | none => if explicitTarget then none else (srvReg.toList.find? fun (_, si) => inRootMod (si.serverName ++ `dispatchM)).map Prod.snd
   let databases : List Qed.Server.DatabaseInfo := dbReg.toList.filterMap fun (_, di) =>

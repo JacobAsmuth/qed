@@ -877,7 +877,7 @@ private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
         | .status vT => `($statusId = $vT) | .prop p => pure p
       foldrPQ srvExTraceSpecs (← `(($chkT) ∧ ($rest))) fun (nm, path) body => do
         if !termMentionsRoot nm.toString chkT then return body
-        mkLetBindTerm (mkIdent nm).raw none (← foldProjTerms stId.raw ⟨stId.raw⟩ path) body
+        mkLetBindTerm (mkIdent nm).raw none (← foldProjTermsPure stId.raw ⟨stId.raw⟩ path) body
 
 @[noinline] private def elabSrvExamples (isService : Bool) (exampleClauses : Array Syntax)
     (serviceMethods : Array ServiceMethodInfo := #[]) (rpcWireMap : Std.HashMap String (Term × Term × Option Ident × Term) := {})
@@ -905,23 +905,19 @@ private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
       let fp ← if termMentionsRoot "_env" fp then `(let $envId:ident : Qed.Server.Eval.EvalEnv := {}; $fp) else pure fp
       return (fp, ← noUnusedVarsPure (← `(command| $[$doc?:docComment]? private theorem $thmId:ident : $fp:term := by qedCloseServerExample)))
     let stBefore ← get; withSrvNoInfo (withRef exId <| elabSrvCmd cmdFast); liftM (liftTermElabM Meta.resetCache); let stAfter ← get
-    return (seen.insert exNm, acc.push (exId, stBefore.messages.reported.size, stAfter.messages.reported.size, stBefore.messages.unreported.size, stAfter.messages.unreported.size, stBefore.snapshotTasks.size, stAfter.snapshotTasks.size, fullProp))
+    let ((r0, u0), (r1, u1)) := (Qed.Diag.msgLogMark stBefore.messages, Qed.Diag.msgLogMark stAfter.messages)
+    return (seen.insert exNm, acc.push (exId, r0, r1, u0, u1, stBefore.snapshotTasks.size, stAfter.snapshotTasks.size, fullProp))
   deferSrvProof do
     let cur ← get
-    let hasSliceErr (arr : PersistentArray Message) (lo hi : Nat) : Bool :=
-      Id.run do
-        for i in [lo:min hi arr.size] do
-          if arr[i]!.severity == .error then return true
-        return false
     let failed := launched.filter fun (_, r0, r1, u0, u1, t0, t1, _) =>
-      hasSliceErr cur.messages.reported r0 r1 || hasSliceErr cur.messages.unreported u0 u1 ||
+      Qed.Diag.hasSliceErr cur.messages.reported r0 r1 || Qed.Diag.hasSliceErr cur.messages.unreported u0 u1 ||
       (cur.snapshotTasks.extract t0 t1).any (Qed.Diag.snapshotTreeHasErrors 64 ·.get)
     if failed.isEmpty then return true
     modify fun s => { s with messages := savedLog0, snapshotTasks := savedTasks0 }
     foldlCmd failed () fun _ (exId, r0, r1, u0, u1, _, _, fp) => do
-      let beforeR := (← get).messages.reported.size; let beforeU := (← get).messages.unreported.size
+      let (beforeR, beforeU) := Qed.Diag.msgLogMark (← get).messages
       Elab.withEnableInfoTree false <| withRef exId <| elabPureCmd do noUnusedVarsPure (← `(command| example : $fp:term := by qedDiagnoseServerExample))
-      if !hasNewErrors (← get).messages beforeR beforeU then
+      if !Qed.Diag.hasNewLogErrors (← get).messages beforeR beforeU then
         let mut replayed := false
         for i in [r0:min r1 cur.messages.reported.size] do
           let m := cur.messages.reported[i]!
@@ -936,13 +932,13 @@ private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
 
 @[noinline] private def withCmdRollback (failedReg : SimplePersistentEnvExtension Name (NameMap Name)) (fullName : Name) (run : Nat → Nat → CommandElabM Unit) : CommandElabM Unit := do
   let (savedEnv, priorLog, priorTasks) := (← getEnv, (← get).messages, (← get).snapshotTasks.size)
-  let (priorRep, priorUnrep, priorKinds) := (priorLog.reported.size, priorLog.unreported.size, priorLog.loggedKinds)
+  let ((priorRep, priorUnrep), priorKinds) := (Qed.Diag.msgLogMark priorLog, priorLog.loggedKinds)
   let rollback : CommandElabM Unit := do
     setEnv (failedReg.addEntry savedEnv fullName)
-    modify fun s => let m := s.messages; { s with messages := { reported := filterNewWarnings m.reported priorRep, unreported := filterNewWarnings m.unreported priorUnrep, loggedKinds := priorKinds } }
+    modify fun s => let m := s.messages; { s with messages := { reported := Qed.Diag.filterNewWarnings m.reported priorRep, unreported := Qed.Diag.filterNewWarnings m.unreported priorUnrep, loggedKinds := priorKinds } }
   try run priorRep priorUnrep catch ex => rollback; throw ex
   let asyncErr := ((← get).snapshotTasks.extract priorTasks (← get).snapshotTasks.size).any fun t => Qed.Diag.snapshotTreeHasErrors 64 t.get
-  if hasNewErrors (← get).messages priorRep priorUnrep || asyncErr then rollback
+  if Qed.Diag.hasNewLogErrors (← get).messages priorRep priorUnrep || asyncErr then rollback
 
 @[noinline] private def elabHelpersLoop (isService : Bool) (helperClauses : Array Syntax) : SrvElabM (Option (Array ServiceMethodInfo × Array SrvHelperSig × Array Ident)) :=
   foldOptSrv helperClauses (#[], #[], #[]) fun (mInfos, hSigs, shIds) hlc => do

@@ -19,7 +19,7 @@ def axiomsManifest : FilePath := "scripts" / "axioms.lean"
 def env (k : String) : IO (Option String) := IO.getEnv k
 def nonEmptyEnv (k : String) : IO (Option String) := do return (← env k).bind fun s => let t := s.cliTrim; if t.isEmpty then none else some t
 def optOrEnv (o : Option String) (k : String) : IO (Option String) := o.elim (nonEmptyEnv k) (pure ∘ some)
-def homeDir? : IO (Option FilePath) := do return (← nonEmptyEnv "HOME").map FilePath.mk
+private def homeDir? : IO (Option FilePath) := do return (← nonEmptyEnv "HOME").map FilePath.mk
 def qedCacheHome? : IO (Option FilePath) := do
   if let some d ← nonEmptyEnv "QED_CACHE_DIR" then return some (FilePath.mk d)
   return (← homeDir?).map (· / ".qed")
@@ -36,7 +36,6 @@ def frameworkHome : IO FilePath := do
     if ← (legacy / "lakefile.toml").pathExists then return legacy
   return FilePath.mk "."
 def runtimeFile (name : String) : IO FilePath := return (← frameworkHome) / "runtime" / name
-def modLeanPath (mod : String) : FilePath := FilePath.mk ((mod.replace "." "/") ++ ".lean")
 def resolveModLeanPath (mod : String) : IO FilePath := do
   let rel := (mod.replace "." "/") ++ ".lean"
   let staged := qedSrcDir / rel
@@ -91,6 +90,11 @@ structure CliParseConfig (σ : Type) where
   unknownErr : String → String
   missingErr : String → String := fun f => s!"missing value for `{f}`"
 
+@[noinline, nospecialize] def CliParseConfig.forCmd {σ : Type} (cmdName : String) (flags : List (CliFlagSpec σ)) (allowPos : Bool) : CliParseConfig σ :=
+  { flags, allowEq := true, allowPos,
+    unknownErr := fun f => s!"unknown `{cmdName}` flag: `{redactArg f}`",
+    missingErr := fun f => s!"missing argument for `{cmdName}` flag: `{redactArg f}`" }
+
 @[noinline, nospecialize] def parseCliFlags {σ : Type} (cfg : CliParseConfig σ) (init : σ) (args : List String) : Except String (σ × List String) :=
   let findBool (a : String) := cfg.flags.findSome? fun | .bool ns u => if ns.contains a then some u else none | _ => none
   let findVal (a : String) := cfg.flags.findSome? fun | .val ns u => if ns.contains a then some u else none | _ => none
@@ -125,18 +129,11 @@ def nonEmptyLines (s : String) : List String := (s.splitOn "\n").map String.cliT
 def splitWords (s : String) : List String := ((s.replace "\n" " ").splitOn " ").filter (!·.isEmpty)
 def parsePort (s : String) (default : Nat := 8000) : UInt16 := (s.toNat?.getD default).toUInt16
 
-private def importModsFromTokens (toks : List String) : Option (List String) :=
-  let dropAll : List String → List String | "all" :: r => r | r => r
-  match toks with
-  | "import" :: ds | "public" :: "import" :: ds | "private" :: "import" :: ds | "meta" :: "import" :: ds => some (dropAll ds)
-  | "public" :: "meta" :: "import" :: ds | "private" :: "meta" :: "import" :: ds => some (dropAll ds)
-  | _ => none
-
 def parseLeanImports (src : String) : Array String :=
   (src.splitOn "\n").foldl (init := #[]) fun imps raw =>
-    match importModsFromTokens (tokenizeCodeLine raw) with
+    match parseImportSpec (tokenizeCodeLine raw) with
     | none => imps
-    | some ds => ds.foldl (init := imps) fun acc d => let m := takeIdentChars d; if m.isEmpty then acc else acc.push m
+    | some (_, _, _, ds) => ds.foldl (init := imps) fun acc d => let m := takeIdentChars d; if m.isEmpty then acc else acc.push m
 
 private partial def readImportHeaderLoop (h : IO.FS.Handle) (depth : Nat) (acc : Array String) : IO (Array String) := do
   let raw ← h.getLine
@@ -153,13 +150,13 @@ private partial def readImportHeaderLoop (h : IO.FS.Handle) (depth : Nat) (acc :
       let toks := tokenizeCodeLine raw
       match toks with
       | [] | ["module"] | ["prelude"] => readImportHeaderLoop h 0 acc
-      | _ => match importModsFromTokens toks with
-          | some ds =>
+      | _ => match parseImportSpec toks with
+          | some (_, _, _, ds) =>
               let acc' := ds.foldl (init := acc) fun a d => let m := takeIdentChars d; if m.isEmpty then a else a.push m
               readImportHeaderLoop h 0 acc'
           | none => return acc
 
-@[noinline] def readLeanHeaderImports (path : FilePath) : IO (Array String) := do
+@[noinline] private def readLeanHeaderImports (path : FilePath) : IO (Array String) := do
   let h ← IO.FS.Handle.mk path .read
   readImportHeaderLoop h 0 #[]
 
@@ -257,7 +254,7 @@ def isNoisyPlumbingMsg (msg : String) : Bool :=
   ["hvalid", "valid_view", "hview", "hpres"].any fun p =>
     msg.contains s!"could not synthesize default value for parameter '{p}' using tactics"
 
-@[noinline] def formatLakeDiagnostics (raw : String) (allowColor : Bool := true) : IO String := do
+@[noinline] private def formatLakeDiagnostics (raw : String) (allowColor : Bool := true) : IO String := do
   let color ← andB allowColor ((fun v => (v.getD "").isEmpty) <$> env "NO_COLOR")
   let (out, _, _) ← (raw.splitOn "\n").foldlM (init := ((#[] : Array String), false, false)) fun (out, skipBullets, hasPretty) line => do
     let t := line.cliTrim
@@ -328,16 +325,29 @@ initialize toolchainInfoCache : IO.Ref (Option (Option (String × String))) ← 
 private def isSafeAbsCachePath (p : String) : Bool :=
   p.startsWith "/" && !p.contains ".." && !p.contains '\n' && !p.contains '\r' && !p.contains '\x00'
 
-private def writeFileAtomic (path : FilePath) (content : String) : IO Unit := do
-  if (← symlinkType? path) == some .symlink then return ()
+@[noinline] def writeFileAtomicChecked (path : FilePath) (content dirLabel fileLabel : String) : ExceptT String IO Unit := do
+  if let some dir := path.parent then
+    if !dir.toString.isEmpty then
+      if (← symlinkType? dir) == some .symlink then
+        throw s!"refusing to use symlinked {dirLabel} directory `{dir}`"
+      try IO.FS.createDirAll dir catch e => throw s!"failed to create {dirLabel} directory `{dir}`: {e}"
+      try IO.setAccessRights dir { user := { read := true, write := true, execution := true } }
+      catch e => throw s!"failed to set mode 0700 on `{dir}`: {e}"
+  if let some ty ← symlinkType? path then
+    if ty != .file then throw s!"refusing to overwrite symlink or non-regular {fileLabel} `{path}`"
   let tmp : FilePath := path.toString ++ s!".{← IO.monoNanosNow}.tmp"
-  if (← symlinkType? tmp) == some .symlink then return ()
+  if (← symlinkType? tmp).isSome then throw s!"refusing to overwrite existing temp file `{tmp}`"
   try
     IO.FS.writeFile tmp ""
     IO.setAccessRights tmp { user := { read := true, write := true } }
     IO.FS.writeFile tmp content
     IO.FS.rename tmp path
-  catch _ => removeIfExists tmp
+  catch e =>
+    removeIfExists tmp
+    throw s!"failed to securely write {fileLabel} `{path}`: {e}"
+
+private def writeFileAtomic (path : FilePath) (content : String) : IO Unit := do
+  discard <| (writeFileAtomicChecked path content "target" "file").run
 
 private def ensurePrivateCacheDir (dir : FilePath) : IO Bool := do
   if let some ty ← symlinkType? dir then
@@ -411,7 +421,7 @@ initialize serverLinkerCache : IO.Ref (Option (Option (String × Array String ×
     | _, _, _ => pure none
   serverLinkerCache.set (some res?); return res?
 
-def pathToModule (base p : FilePath) : Option String :=
+private def pathToModule (base p : FilePath) : Option String :=
   let (s, pref) := (p.toString, base.toString ++ "/")
   let rel := if s.startsWith pref then (s.drop pref.length).toString else s
   if rel.endsWith ".lean" then some ((rel.dropEnd 5).toString.replace "/" ".") else none
@@ -631,7 +641,7 @@ private def writeLakeStamp (targets : Array String) : IO Unit := do
   let next := (prev.filter (!·.startsWith (key ++ "\t"))).take 15 ++ [s!"{key}\t{fp}"]
   writeFileAtomic sp ("\n".intercalate next ++ "\n")
 
-@[noinline] def lakeBuildUpToDate (targets : Array String) : IO Bool := do
+@[noinline] private def lakeBuildUpToDate (targets : Array String) : IO Bool := do
   let some (key, fp) ← scanLakeState targets | return false
   readLakeStampMatch key fp
 
@@ -800,6 +810,24 @@ def QedjsEnv.runOut (q : QedjsEnv) (args : Array String) (quiet : Bool := false)
   else if !quiet then
     (out.splitOn "\n").forM fun line => let t := line.cliTrim; if !t.isEmpty && !t.startsWith "HAS_CSS:" && !t.startsWith "STYLESHEET:" then IO.println line else pure ()
   return (code == 0, out)
+
+@[noinline] def QedjsEnv.runTempJson (q : QedjsEnv) (dir : FilePath) (fileName errPrefix jsonErrPrefix : String)
+    (mkArgs : FilePath → Array String) : ExceptT String IO Qed.Json := do
+  IO.FS.createDirAll dir
+  let dirReal ← IO.FS.realPath dir
+  let outPath := dir / fileName
+  if ← outPath.pathExists then throw s!"unexpected existing temp file `{outPath}`"
+  let ioAct : IO (Except String Qed.Json) := try
+    let (code, out) ← shOut q.bin.toString (mkArgs outPath) (q.envWith none)
+    if code != 0 then pure (.error s!"{errPrefix}: {out.cliTrim}")
+    else do
+      let realOut ← IO.FS.realPath outPath
+      if !realOut.toString.startsWith (dirPrefix dirReal) then
+        pure (.error s!"temp file resolved outside `{dirReal}`")
+      else
+        pure <| (Qed.Json.parse (← IO.FS.readFile realOut).cliTrim).mapError (s!"{jsonErrPrefix}: {·}")
+  finally removeIfExists outPath
+  ExceptT.mk ioAct
 
 end Qed.Cli
 end

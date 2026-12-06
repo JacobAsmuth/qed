@@ -251,14 +251,24 @@ def evalWindowRows (db : MemDb) (t : MemTable) (tn : SqlIdent) (cols : List SqlI
     (groupByKey (fun item => win.partitionBy.map (getRowCol t.columns item.1 ·.raw)) indexed).foldl (init := Array.replicate indexed.length SqlVal.null) fun outArr (_, part0) =>
       let part := sortBySpecs (fun item e => evalRow db [(tn.raw, t.columns, item.1)] e) win.orderBy part0
       let (orderKeys, partRows, pArr) := ((part.map fun (r, _) => win.orderBy.map fun sp => evalRow db [(tn.raw, t.columns, r)] sp.expr).toArray, part.map Prod.fst, part.toArray)
+      let off := win.offset?.getD 1
       (List.range pArr.size).foldl (init := outArr) fun arr pos =>
-        let ((_, origIdx), myKey, off) := (pArr[pos]!, orderKeys[pos]!, win.offset?.getD 1)
-        let firstSame := (List.range (pos + 1)).find? (orderKeys[·]! == myKey) |>.getD pos
-        let lastSame := (List.range pArr.size).reverse.find? (orderKeys[·]! == myKey) |>.getD pos
+        let (_, origIdx) := pArr[pos]!
         let v : SqlVal := match winKindToAgg? win.kind, win.kind with
-          | some ak, _ => evalAggOnRows ak win.col? (.text ",") t.columns (if win.orderBy.isEmpty then partRows else partRows.take (lastSame + 1))
-          | none, .rowNumber => .int (Int.ofNat (pos + 1)) | none, .rank => .int (Int.ofNat (firstSame + 1))
-          | none, .denseRank => .int (Int.ofNat (((List.range pos).foldl (init := ([] : List (List SqlVal))) fun ds j => let kj := orderKeys[j]!; if kj == myKey || ds.contains kj then ds else kj :: ds).length + 1))
+          | some ak, _ =>
+              let rows := if win.orderBy.isEmpty then partRows else
+                let myKey := orderKeys[pos]!
+                let lastSame := (List.range pArr.size).reverse.find? (orderKeys[·]! == myKey) |>.getD pos
+                partRows.take (lastSame + 1)
+              evalAggOnRows ak win.col? (.text ",") t.columns rows
+          | none, .rowNumber => .int (Int.ofNat (pos + 1))
+          | none, .rank =>
+              let myKey := orderKeys[pos]!
+              let firstSame := (List.range (pos + 1)).find? (orderKeys[·]! == myKey) |>.getD pos
+              .int (Int.ofNat (firstSame + 1))
+          | none, .denseRank =>
+              let myKey := orderKeys[pos]!
+              .int (Int.ofNat (((List.range pos).foldl (init := ([] : List (List SqlVal))) fun ds j => let kj := orderKeys[j]!; if kj == myKey || ds.contains kj then ds else kj :: ds).length + 1))
           | none, .lag => if pos >= off then win.col?.elim .null fun c => getRowCol t.columns pArr[pos - off]!.1 c.raw else .null
           | none, .lead => if pos + off < pArr.size then win.col?.elim .null fun c => getRowCol t.columns pArr[pos + off]!.1 c.raw else .null
           | none, _ => .null

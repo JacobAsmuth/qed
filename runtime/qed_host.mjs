@@ -14,12 +14,14 @@ const isKeyEv = (ev) => ev === 'keydown' || ev === 'keyup' || ev === 'keypress';
 const payloadFor = (ev, t, e) => isKeyEv(ev) ? e.key
   : (ev === 'toggle' || ev === 'beforetoggle') ? (e.newState || (t.open ? 'open' : 'closed'))
   : (ev === 'change' && t.type === 'checkbox') ? (t.checked ? 'true' : 'false') : (t.value != null ? String(t.value) : '');
+const hasWin = typeof window !== 'undefined', byId = (id) => document.getElementById(id), mkEl = (t, p) => Object.assign(document.createElement(t), p);
+let _tzKey = '', _tzFmt = null;
 const tzOffsetAt = (tz, iso) => tryRun(() => {
   if (!tz) return '0';
   const raw = String(iso || '').trim().replace(/[ t]/, 'T'), hasT = raw.includes('T');
   const hasOff = hasT && /(?:Z|[+-]\d\d(?::?\d\d)?)$/i.test(raw), s = hasOff ? raw.replace(/[+-]\d\d$/, '$&:00') : raw, T = globalThis.Temporal;
   if (T?.ZonedDateTime) return String(Math.round((hasOff ? T.Instant.from(s).toZonedDateTimeISO(tz) : T.ZonedDateTime.from(`${s}[${tz}]`)).offsetNanoseconds / 6e10));
-  const fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'shortOffset' });
+  const fmt = tz === _tzKey ? _tzFmt : (_tzFmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'shortOffset' }), _tzKey = tz, _tzFmt);
   const offAt = (ms) => {
     const m = /GMT([+\-\u2212])(\d+)(?::(\d+))?/.exec(fmt.formatToParts(new Date(ms)).find((x) => x.type === 'timeZoneName')?.value || '');
     return m ? (m[1] === '+' ? 1 : -1) * (int0(m[2]) * 60 + int0(m[3])) : 0;
@@ -35,17 +37,16 @@ const attached = new Set();
 const remount = (app = currentApp, stateJson, localsJson, isTimeTravel = false) => {
   if (!app) return null;
   active?.teardown(); lastPopParent = null;
-  const root = document.getElementById('app'); if (root) root.replaceChildren();
-  document.getElementById('qed-state')?.remove();
+  byId('app')?.replaceChildren(); byId('qed-state')?.remove();
   if (typeof stateJson === 'string' && stateJson.length > 0) globalThis.__qedHmrState = stateJson;
   const next = mountApp(app, isTimeTravel);
   if (localsJson && localsJson !== '{}') tryRun(() => next.restore(localsJson));
   return next;
 };
-if (typeof window !== 'undefined') window.__qedHost = { remount, active: () => active };
+if (hasWin) window.__qedHost = { remount, active: () => active };
 
 function ensureEvent(event) {
-  const root = document.getElementById('app');
+  const root = byId('app');
   if (!root || attached.has(event)) return;
   attached.add(event);
   if (event === 'escape') return window.addEventListener('keydown', (e) => {
@@ -121,12 +122,8 @@ function mountApp(app, isTimeTravel = false) {
   const aborts = new Map(), timers = new Map(), rawTimers = new Set(), wsConns = new Map();
   const init = () => app.qed_init(W), localSnapshot = () => $.ioVal(app.qed_local_snapshot(W)), localRestore = (s) => app.qed_local_restore(s, W);
   const dehydrate = () => (typeof app.qed_dehydrate === 'function' ? $.ioVal(app.qed_dehydrate(W)) : '');
-  const emitDev = (ev, extra) => typeof window !== 'undefined' && window.__qedDevHook?.(ev, { ...extra, state: tryRun(dehydrate, '') || '', locals: tryRun(localSnapshot, '') || '', ts: Date.now() });
-  const w = (fn, kind, ...keys) => (...a) => {
-    const r = app['qed_' + fn](...a, W);
-    if (typeof window !== 'undefined' && window.__qedDevHook) emitDev('action', { kind, inFlightHttp: aborts.size, ...Object.fromEntries(keys.map((k, i) => [k, k === 'ok' ? !!a[i] : a[i]])) });
-    return r;
-  };
+  const emitDev = (ev, extra) => hasWin && window.__qedDevHook?.(ev, { ...extra, state: tryRun(dehydrate, '') || '', locals: tryRun(localSnapshot, '') || '', ts: Date.now() });
+  const w = (fn, kind, ...keys) => { const f = app['qed_' + fn]; return (...a) => { const r = f(...a, W); if (hasWin && window.__qedDevHook) emitDev('action', { kind, inFlightHttp: aborts.size, ...Object.fromEntries(keys.map((k, i) => [k, k === 'ok' ? !!a[i] : a[i]])) }); return r; }; };
   const dispatch = w('dispatch', 'dispatch', 'id'), dispatchStr = w('dispatch_str', 'dispatchStr', 'id', 'value');
   const httpDone = w('http_done', 'http', 'id', 'ok'), httpBytesDone = w('http_bytes_done', 'httpBytes', 'id', 'ok');
   const urlChanged = w('url_changed', 'url', 'path'), effectDone = w('effect_done', 'effect', 'id'), streamDone = w('stream_done', 'streamDone', 'id');
@@ -168,20 +165,20 @@ function mountApp(app, isTimeTravel = false) {
       case 'location.assign': if (/^(?:https?:\/\/|mailto:|tel:|\/(?![/\\])|[#?])/.test(a)) location.assign(a); break;
       case 'history.back': case 'history.forward': history[kind.slice(8)](); break;
       case 'clipboard.write': navigator.clipboard?.writeText(a).catch(() => {}); break;
-      case 'dom.focus': case 'dom.blur': case 'dom.select': document.getElementById(a)?.[kind.slice(4)]?.(); break;
-      case 'dom.scrollIntoView': document.getElementById(a)?.scrollIntoView?.({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ? 'instant' : 'smooth' }); break;
+      case 'dom.focus': case 'dom.blur': case 'dom.select': byId(a)?.[kind.slice(4)]?.(); break;
+      case 'dom.scrollIntoView': byId(a)?.scrollIntoView?.({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ? 'instant' : 'smooth' }); break;
       case 'document.title': document.title = a; break;
       case 'signal.set': g.setSignal(a, b); break;
       case 'event.listen': ensureEvent(a); break;
-      case 'file.download': { const u = URL.createObjectURL(new Blob([c], { type: b || 'text/plain' })); Object.assign(document.createElement('a'), { href: u, download: a }).click(); setTimeout(() => URL.revokeObjectURL(u), 1000); break; }
+      case 'file.download': { const u = URL.createObjectURL(new Blob([c], { type: b || 'text/plain' })); mkEl('a', { href: u, download: a }).click(); setTimeout(() => URL.revokeObjectURL(u), 1000); break; }
       case 'css.inject': if (a && !document.querySelector('link[data-qed-styles]')) {
-        const s = document.getElementById('qed-styles') || document.head.appendChild(Object.assign(document.createElement('style'), { id: 'qed-styles' })); if (s.textContent !== a) s.textContent = a; } break;
+        const s = byId('qed-styles') || document.head.appendChild(mkEl('style', { id: 'qed-styles' })); if (s.textContent !== a) s.textContent = a; } break;
       default: console.warn('qed: unknown effect', kind);
     }
   };
   const toB64 = (buf) => { const b = new Uint8Array(buf); let out = ''; for (let i = 0; i < b.length; i += 12288) out += btoa(String.fromCharCode(...b.subarray(i, i + 12288))); return out; };
   const pickFile = (accept, id, maxBytes, asBytes) => {
-    const input = Object.assign(document.createElement('input'), { type: 'file', ...(accept ? { accept } : {}) });
+    const input = mkEl('input', { type: 'file', ...(accept ? { accept } : {}) });
     const reply = (v) => !disposed && effectDone(id, typeof v === 'string' ? v : JSON.stringify(v));
     const cancel = () => reply('{"error":"cancelled"}');
     input.addEventListener('cancel', cancel);
@@ -265,7 +262,7 @@ function initGoogleOneTap() {
     if (globalThis.google?.accounts?.id) return start();
     const url = 'https://accounts.google.com/gsi/client';
     gsiPol ||= tryRun(() => globalThis.trustedTypes?.createPolicy('qed-gsi', { createScriptURL: (u) => { if (u === url) return u; throw new TypeError('blocked script URL'); } }), null);
-    const s = Object.assign(document.createElement('script'), { async: true, defer: true, onload: start });
+    const s = mkEl('script', { async: true, defer: true, onload: start });
     s.src = gsiPol ? gsiPol.createScriptURL(url) : url; document.head.appendChild(s);
   }).catch(() => {});
 }

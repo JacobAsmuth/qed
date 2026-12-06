@@ -987,28 +987,30 @@ private def narrowCoversCols (n : RlsNarrowSchema) (cols : List String) : Bool :
   let allowed := n.cols.map fun (c, _) => c.raw
   cols.all (allowed.contains ·)
 
-private def findNarrowView (cfg : DbConfig) (tbl : SqlIdent) (usedCols : List String) : Option RlsNarrowSchema :=
-  match cfg.tables.find? (·.name == tbl) with
-  | none => none
-  | some t =>
-      let bestCol := t.rlsNarrows.foldl (init := (none : Option RlsNarrowSchema)) fun best? n =>
-        match n.kind with
-        | .colRead [] =>
-            if narrowCoversCols n usedCols then
-              match best? with | some b => if n.cols.length < b.cols.length then some n else best? | none => some n
-            else best?
-        | _ => best?
-      bestCol.orElse fun _ => t.rlsNarrows.find? fun n => match n.kind with | .readMeta => narrowCoversCols n usedCols | _ => false
+private def findNarrowTable (cfg : DbConfig) (tbl : SqlIdent) : Option TableSchema :=
+  cfg.tables.find? fun t => t.name == tbl && !t.rlsNarrows.isEmpty
+
+private def findNarrowView (t : TableSchema) (usedCols : List String) : Option RlsNarrowSchema :=
+  let bestCol := t.rlsNarrows.foldl (init := (none : Option RlsNarrowSchema)) fun best? n =>
+    match n.kind with
+    | .colRead [] =>
+        if narrowCoversCols n usedCols then
+          match best? with | some b => if n.cols.length < b.cols.length then some n else best? | none => some n
+        else best?
+    | _ => best?
+  bestCol.orElse fun _ => t.rlsNarrows.find? fun n => match n.kind with | .readMeta => narrowCoversCols n usedCols | _ => false
+
+@[inline] private def matchColEq (tblRaw : String) (e : SqlExpr) (ok : SqlIdent → Bool) : Option (SqlIdent × SqlExpr) :=
+  match e with
+  | .binOp .eq (.col id) val | .binOp .eq val (.col id) =>
+      if ok id && (val.collectOwnCols tblRaw false).isEmpty then some (id, val) else none
+  | _ => none
 
 private def extractColEqFromConjuncts (tblRaw : String) (col : SqlIdent) : List SqlExpr → Option (SqlExpr × List SqlExpr)
   | [] => none
   | c :: rest =>
-      let hit? : Option SqlExpr := match c with
-        | .binOp .eq (.col id) rhs => if id == col && (rhs.collectOwnCols tblRaw false).isEmpty then some rhs else none
-        | .binOp .eq lhs (.col id) => if id == col && (lhs.collectOwnCols tblRaw false).isEmpty then some lhs else none
-        | _ => none
-      match hit? with
-      | some v => some (v, rest)
+      match matchColEq tblRaw c (· == col) with
+      | some (_, v) => some (v, rest)
       | none => (extractColEqFromConjuncts tblRaw col rest).map fun (v, r) => (v, c :: r)
 
 private def extractByArgs (tblRaw : String) : List (SqlIdent × SqlColType) → List SqlExpr → Option (List (SqlExpr × SqlColType) × List SqlExpr)
@@ -1031,16 +1033,8 @@ private def partitionCountConjuncts (tblRaw : String) (allowed : List (SqlIdent 
     List SqlExpr → List (SqlIdent × SqlColType × SqlExpr) → List SqlExpr → List (SqlIdent × SqlColType × SqlExpr) × List SqlExpr
   | [], eqs, rem => (eqs.reverse, rem.reverse)
   | c :: cs, eqs, rem =>
-      let eq? : Option (SqlIdent × SqlColType × SqlExpr) := match c with
-        | .binOp .eq (.col id) rhs =>
-            if (rhs.collectOwnCols tblRaw false).isEmpty && !eqs.any (·.1 == id) then
-              (allowed.find? fun (a, t) => a == id && isCountFilterType t).map fun (_, t) => (id, t, rhs)
-            else none
-        | .binOp .eq lhs (.col id) =>
-            if (lhs.collectOwnCols tblRaw false).isEmpty && !eqs.any (·.1 == id) then
-              (allowed.find? fun (a, t) => a == id && isCountFilterType t).map fun (_, t) => (id, t, lhs)
-            else none
-        | _ => none
+      let eq? := (matchColEq tblRaw c fun id => !eqs.any (·.1 == id)).bind fun (id, val) =>
+        (allowed.find? fun (a, t) => a == id && isCountFilterType t).map fun (_, t) => (id, t, val)
       match eq? with
       | some item => partitionCountConjuncts tblRaw allowed cs (item :: eqs) rem
       | none => partitionCountConjuncts tblRaw allowed cs eqs (c :: rem)
@@ -1055,38 +1049,43 @@ private def collectWinSpecsCols (tblRaw : String) (ws : List SqlWinSpec) : List 
   ws.flatMap fun w => w.col?.elim [] (fun c => [c.raw]) ++ w.partitionBy.map (·.raw) ++ collectOrderSpecsCols tblRaw w.orderBy
 
 private def rewriteSelectArmForConfig (cfg : DbConfig) (a : SqlSelectArm) : SqlSelectArm :=
-  let used := a.cols.map (·.raw) ++ a.whereExpr.collectOwnCols a.table.raw false
-  match findNarrowView cfg a.table used with
-  | some v => { a with table := v.sqlName, whereExpr := a.whereExpr.rewriteQualTbl a.table v.sqlName }
+  match findNarrowTable cfg a.table with
   | none => a
+  | some t =>
+      let used := a.cols.map (·.raw) ++ a.whereExpr.collectOwnCols a.table.raw false
+      match findNarrowView t used with
+      | some v => { a with table := v.sqlName, whereExpr := a.whereExpr.rewriteQualTbl a.table v.sqlName }
+      | none => a
 
 private def rewriteCteForConfig (cfg : DbConfig) (d : SqlCteDef) : SqlCteDef :=
-  let aggAliases := (List.range d.aggs.length).map fun i => "_a" ++ toString i
-  let used := d.cols.map (·.raw) ++ collectAggSpecsCols d.table.raw d.aggs ++ d.whereExpr.collectOwnCols d.table.raw false ++
-    (d.having?.elim [] (·.collectOwnCols d.table.raw false) ++ collectOrderSpecsCols d.table.raw d.orderBy).filter (!aggAliases.contains ·)
-  match findNarrowView cfg d.table used with
-  | some v =>
-      { d with
-          table := v.sqlName, whereExpr := d.whereExpr.rewriteQualTbl d.table v.sqlName,
-          aggs := d.aggs.map fun a => { a with filter? := a.filter?.map (·.rewriteQualTbl d.table v.sqlName) },
-          having? := d.having?.map (·.rewriteQualTbl d.table v.sqlName), orderBy := rewriteOrderSpecsTbl d.table v.sqlName d.orderBy }
+  match findNarrowTable cfg d.table with
   | none => d
+  | some t =>
+      let aggAliases := (List.range d.aggs.length).map fun i => "_a" ++ toString i
+      let used := d.cols.map (·.raw) ++ collectAggSpecsCols d.table.raw d.aggs ++ d.whereExpr.collectOwnCols d.table.raw false ++
+        (d.having?.elim [] (·.collectOwnCols d.table.raw false) ++ collectOrderSpecsCols d.table.raw d.orderBy).filter (!aggAliases.contains ·)
+      match findNarrowView t used with
+      | some v =>
+          { d with
+              table := v.sqlName, whereExpr := d.whereExpr.rewriteQualTbl d.table v.sqlName,
+              aggs := d.aggs.map fun a => { a with filter? := a.filter?.map (·.rewriteQualTbl d.table v.sqlName) },
+              having? := d.having?.map (·.rewriteQualTbl d.table v.sqlName), orderBy := rewriteOrderSpecsTbl d.table v.sqlName d.orderBy }
+      | none => d
 
 /-- Compiles `q` against `cfg`, routing narrow `policy readMeta` / `policy read(cols)` / `policy read(cols) by (...)` /
     `policy count` queries to their locked-down column-restricted views or `SECURITY DEFINER` helpers when present. -/
 def SqlQuery.compileForConfig (cfg : DbConfig) (q : SqlQuery) : String × Array SqlVal :=
   match q with
-  | .select tbl cols w ord lim off dist fu oEs sc? =>
+  | .select tbl cols w ord lim off dist fu oEs sc? => if let some t := findNarrowTable cfg tbl then
       let byMatch? : Option (RlsNarrowSchema × List (SqlExpr × SqlColType) × List SqlExpr) :=
         if lim == some 1 && off.isNone && !dist && fu.isNone && !cols.isEmpty then
-          (cfg.tables.find? (·.name == tbl)).bind fun t =>
-            t.rlsNarrows.findSome? fun n => match n.kind with
-              | .colRead (b :: bs) =>
-                  (extractByArgs tbl.raw (b :: bs) w.splitAnd).bind fun (byArgs, rem) =>
-                    let remUsed := cols.map (·.raw) ++ ord.map (·.1.raw) ++ collectOrderSpecsCols tbl.raw oEs ++
-                      sc?.elim [] (·.collectOwnCols tbl.raw false) ++ rem.flatMap (·.collectOwnCols tbl.raw false)
-                    if narrowCoversCols n remUsed then some (n, byArgs, rem) else none
-              | _ => none
+          t.rlsNarrows.findSome? fun n => match n.kind with
+            | .colRead (b :: bs) =>
+                (extractByArgs tbl.raw (b :: bs) w.splitAnd).bind fun (byArgs, rem) =>
+                  let remUsed := cols.map (·.raw) ++ ord.map (·.1.raw) ++ collectOrderSpecsCols tbl.raw oEs ++
+                    sc?.elim [] (·.collectOwnCols tbl.raw false) ++ rem.flatMap (·.collectOwnCols tbl.raw false)
+                  if narrowCoversCols n remUsed then some (n, byArgs, rem) else none
+            | _ => none
         else none
       match byMatch? with
       | some (n, byArgs, rem) =>
@@ -1099,65 +1098,71 @@ def SqlQuery.compileForConfig (cfg : DbConfig) (q : SqlQuery) : String × Array 
       | none =>
           let used := cols.map (·.raw) ++ w.collectOwnCols tbl.raw false ++ ord.map (·.1.raw) ++
             collectOrderSpecsCols tbl.raw oEs ++ sc?.elim [] (·.collectOwnCols tbl.raw false)
-          match findNarrowView cfg tbl used with
+          match findNarrowView t used with
           | some v => (SqlQuery.select v.sqlName cols (w.rewriteQualTbl tbl v.sqlName) ord lim off dist fu
               (rewriteOrderSpecsTbl tbl v.sqlName oEs) (sc?.map (·.rewriteQualTbl tbl v.sqlName))).compile
           | none => q.compile
-  | .count tbl w dc =>
+    else q.compile
+  | .count tbl w dc => if let some t := findNarrowTable cfg tbl then
       let fallbackView : String × Array SqlVal :=
         let used := dc.map (·.raw) ++ w.collectOwnCols tbl.raw false
-        match findNarrowView cfg tbl used with
+        match findNarrowView t used with
         | some v => (SqlQuery.count v.sqlName (w.rewriteQualTbl tbl v.sqlName) dc).compile
         | none => q.compile
       if !dc.isEmpty then fallbackView
-      else
-        match (cfg.tables.find? (·.name == tbl)).bind fun t => t.rlsNarrows.find? (·.kind == .count) with
-        | none => fallbackView
-        | some n =>
-            let (eqs, rem) := partitionCountConjuncts tbl.raw n.cols w.splitAnd [] []
-            let remSub := rem.map (·.substOwnCols tbl.raw eqs)
-            if remSub.all fun e => (e.collectOwnCols tbl.raw false).isEmpty then
-              if remSub.isEmpty then
-                if eqs.isEmpty then ("SELECT \"public\"." ++ n.sqlName.quoteIdent ++ "('{}'::jsonb)", #[])
-                else let (jSql, p1) := compileJoinWith ", " compileJsonbPairItem 0 eqs #[]
-                  ("SELECT \"public\"." ++ n.sqlName.quoteIdent ++ "(jsonb_build_object(" ++ jSql ++ "))", p1)
-              else
-                let (gSql, p1) := (SqlExpr.joinAnd remSub).compile #[]
-                if eqs.isEmpty then ("SELECT CASE WHEN (" ++ gSql ++ ") THEN \"public\"." ++ n.sqlName.quoteIdent ++ "('{}'::jsonb) ELSE 0::bigint END", p1)
-                else let (jSql, p2) := compileJoinWith ", " compileJsonbPairItem 0 eqs p1
-                  ("SELECT CASE WHEN (" ++ gSql ++ ") THEN \"public\"." ++ n.sqlName.quoteIdent ++ "(jsonb_build_object(" ++ jSql ++ ")) ELSE 0::bigint END", p2)
-            else fallbackView
-  | .groupAggregate op tbl gCols aggCol? w ord lim off hav? =>
+      else match t.rlsNarrows.find? (·.kind == .count) with
+      | none => fallbackView
+      | some n =>
+          let (eqs, rem) := partitionCountConjuncts tbl.raw n.cols w.splitAnd [] []
+          let remSub := rem.map (·.substOwnCols tbl.raw eqs)
+          if remSub.all fun e => (e.collectOwnCols tbl.raw false).isEmpty then
+            let callWith (p0 : Array SqlVal) : String × Array SqlVal :=
+              if eqs.isEmpty then ("\"public\"." ++ n.sqlName.quoteIdent ++ "('{}'::jsonb)", p0)
+              else let (jSql, pOut) := compileJoinWith ", " compileJsonbPairItem 0 eqs p0
+                ("\"public\"." ++ n.sqlName.quoteIdent ++ "(jsonb_build_object(" ++ jSql ++ "))", pOut)
+            if remSub.isEmpty then let (cSql, p1) := callWith #[]; ("SELECT " ++ cSql, p1)
+            else let (gSql, p1) := (SqlExpr.joinAnd remSub).compile #[]
+                 let (cSql, p2) := callWith p1
+                 ("SELECT CASE WHEN (" ++ gSql ++ ") THEN " ++ cSql ++ " ELSE 0::bigint END", p2)
+          else fallbackView
+    else q.compile
+  | .groupAggregate op tbl gCols aggCol? w ord lim off hav? => if let some t := findNarrowTable cfg tbl then
       let used := gCols.map (·.raw) ++ aggCol?.elim [] (fun c => [c.raw]) ++ w.collectOwnCols tbl.raw false ++ hav?.elim [] (·.collectOwnCols tbl.raw false)
-      match findNarrowView cfg tbl used with
+      match findNarrowView t used with
       | some v => (SqlQuery.groupAggregate op v.sqlName gCols aggCol? (w.rewriteQualTbl tbl v.sqlName) ord lim off (hav?.map (·.rewriteQualTbl tbl v.sqlName))).compile
       | none => q.compile
-  | .multiAgg tbl gCols aggs w hav? oEs lim off =>
+    else q.compile
+  | .multiAgg tbl gCols aggs w hav? oEs lim off => if let some t := findNarrowTable cfg tbl then
       let aggAliases := (List.range aggs.length).map fun i => "_a" ++ toString i
       let used := gCols.map (·.raw) ++ collectAggSpecsCols tbl.raw aggs ++ w.collectOwnCols tbl.raw false ++
         (hav?.elim [] (·.collectOwnCols tbl.raw false) ++ collectOrderSpecsCols tbl.raw oEs).filter (!aggAliases.contains ·)
-      match findNarrowView cfg tbl used with
+      match findNarrowView t used with
       | some v => (SqlQuery.multiAgg v.sqlName gCols (aggs.map fun a => { a with filter? := a.filter?.map (·.rewriteQualTbl tbl v.sqlName) })
           (w.rewriteQualTbl tbl v.sqlName) (hav?.map (·.rewriteQualTbl tbl v.sqlName)) (rewriteOrderSpecsTbl tbl v.sqlName oEs) lim off).compile
       | none => q.compile
-  | .windowSelect tbl cols ws w q? oEs lim off =>
+    else q.compile
+  | .windowSelect tbl cols ws w q? oEs lim off => if let some t := findNarrowTable cfg tbl then
       let winAliases := (List.range ws.length).map fun i => "_w" ++ toString i
       let used := cols.map (·.raw) ++ collectWinSpecsCols tbl.raw ws ++ w.collectOwnCols tbl.raw false ++
         (q?.elim [] (·.collectOwnCols tbl.raw false) ++ collectOrderSpecsCols tbl.raw oEs).filter (!winAliases.contains ·)
-      match findNarrowView cfg tbl used with
+      match findNarrowView t used with
       | some v => (SqlQuery.windowSelect v.sqlName cols (ws.map fun wi => { wi with orderBy := rewriteOrderSpecsTbl tbl v.sqlName wi.orderBy })
           (w.rewriteQualTbl tbl v.sqlName) (q?.map (·.rewriteQualTbl tbl v.sqlName)) (rewriteOrderSpecsTbl tbl v.sqlName oEs) lim off).compile
       | none => q.compile
+    else q.compile
   | .setOp first rest oEs lim off =>
-      (SqlQuery.setOp (rewriteSelectArmForConfig cfg first) (rest.map fun (op, a) => (op, rewriteSelectArmForConfig cfg a)) oEs lim off).compile
-  | .recurseSelect tbl ccs ocs sw jo rw md oEs lim off =>
+      if !cfg.tables.any (!·.rlsNarrows.isEmpty) then q.compile
+      else (SqlQuery.setOp (rewriteSelectArmForConfig cfg first) (rest.map fun (op, a) => (op, rewriteSelectArmForConfig cfg a)) oEs lim off).compile
+  | .recurseSelect tbl ccs ocs sw jo rw md oEs lim off => if let some t := findNarrowTable cfg tbl then
       let used := ccs.map (·.raw) ++ ocs.map (·.raw) ++ sw.collectOwnCols tbl.raw false ++ jo.collectOwnCols tbl.raw false ++
         rw.collectOwnCols tbl.raw false ++ collectOrderSpecsCols tbl.raw oEs
-      match findNarrowView cfg tbl used with
+      match findNarrowView t used with
       | some v => (SqlQuery.recurseSelect v.sqlName ccs ocs (sw.rewriteQualTbl tbl v.sqlName) (jo.rewriteQualTbl tbl v.sqlName) (rw.rewriteQualTbl tbl v.sqlName) md (rewriteOrderSpecsTbl tbl v.sqlName oEs) lim off).compile
       | none => q.compile
+    else q.compile
   | .joinSelect bt bCols bw js ord lim off oEs ctes =>
-      if ctes.isEmpty then q.compile else (SqlQuery.joinSelect bt bCols bw js ord lim off oEs (ctes.map (rewriteCteForConfig cfg))).compile
+      if ctes.isEmpty || !cfg.tables.any (!·.rlsNarrows.isEmpty) then q.compile
+      else (SqlQuery.joinSelect bt bCols bw js ord lim off oEs (ctes.map (rewriteCteForConfig cfg))).compile
   | _ => q.compile
 
 end Qed.Server.Db

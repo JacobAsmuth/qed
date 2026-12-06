@@ -109,12 +109,13 @@
   const tryJson = (s) => s ? tryCall(() => JSON.parse(s), null) : null;
   const fmtShort = (v) => v === null ? 'null' : v === undefined ? '∅' : typeof v === 'string' ? JSON.stringify(v.length > 22 ? v.slice(0, 20) + '…' : v)
     : Array.isArray(v) ? `[${v.length}]` : typeof v === 'object' ? `{${Object.keys(v).length}}` : String(v);
+  const isMap = (x) => x && typeof x === 'object' && !Array.isArray(x);
   const summarizeDiff = (prev, next) => {
     if (prev === next) return '(no state change)';
     const a = tryJson(prev), b = tryJson(next);
-    if (a && b && typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) {
+    if (isMap(a) && isMap(b)) {
       const parts = [];
-      for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (JSON.stringify(a[k]) !== JSON.stringify(b[k]) && parts.push(`${k}: ${fmtShort(a[k])} → ${fmtShort(b[k])}`) >= 3) break;
+      for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (a[k] !== b[k] && JSON.stringify(a[k]) !== JSON.stringify(b[k]) && parts.push(`${k}: ${fmtShort(a[k])} → ${fmtShort(b[k])}`) >= 3) break;
       if (parts.length) return parts.join(' · ');
     }
     return `${fmtShort(a)} → ${fmtShort(b)}`;
@@ -127,7 +128,8 @@
     local: locTag, localStr: locTag, wsText: (d) => `ws text #${d.cid}`, wsBytes: (d) => `ws bin #${d.cid}`, port: (d) => `port ${d.name || ''}`,
   };
   const PRED_TEXT = { pending: 'predict', hit: 'predict hit', rollback: 'rollback' };
-  const curSnap = () => (activeSnapIdx >= 0 && activeSnapIdx < history.length) ? history[activeSnapIdx] : (history[history.length - 1] ?? null);
+  const lastH = () => history[history.length - 1], diffOf = (e, i) => e.diff ??= summarizeDiff(history[i - 1].state, e.state);
+  const curSnap = () => (activeSnapIdx >= 0 && activeSnapIdx < history.length) ? history[activeSnapIdx] : (lastH() ?? null);
   const prettyState = () => { const raw = curSnap()?.state ?? (window.qed?.dehydrate?.() || ''); if (!raw) return '(empty: no dehydrated state)'; const p = tryJson(raw); return p !== null ? JSON.stringify(p, null, 2) : raw; };
   const renderStatePane = () => {
     const el = $('state-json'), text = prettyState(), q = stateFilter.trim().toLowerCase();
@@ -138,42 +140,43 @@
     el.replaceChildren(...matched.flatMap((ln, i) => (i ? ['\n'] : []).concat(splitRe(ln, re, (m) => h('mark', null, m[0])))));
   };
   const updateBadge = () => setChip('pill-badge', timeTravelActive ? `TT #${activeSnapIdx}` : String(history.length), timeTravelActive ? 'pill-badge tt' : 'pill-badge');
+  const byId = (id) => document.getElementById(id);
   const renderActionsPane = () => {
-    $('tab-count').textContent = String(history.length); updateBadge();
-    const showTt = timeTravelActive && activeSnapIdx >= 0 && activeSnapIdx < history.length;
-    if (showTt) $('tt-label').textContent = `Time-travel: snapshot #${activeSnapIdx} of #${history.length - 1}`;
+    const n = history.length, showTt = timeTravelActive && activeSnapIdx >= 0 && activeSnapIdx < n;
+    $('tab-count').textContent = String(n); updateBadge();
+    if (showTt) $('tt-label').textContent = `Time-travel: snapshot #${activeSnapIdx} of #${n - 1}`;
     $('tt-banner').classList.toggle('show', showTt);
-    if (!history.length) return $('action-list').replaceChildren(h('div', 'dt-empty', 'No actions recorded yet.'));
+    if (!n) return $('action-list').replaceChildren(h('div', 'dt-empty', 'No actions recorded yet.'));
     $('action-list').replaceChildren(...history.map((e, i) => {
-      const cur = i === activeSnapIdx;
+      const cur = i === activeSnapIdx, df = diffOf(e, i);
       return h('div', cur ? 'dt-row current' : 'dt-row',
         h('div', 'dt-row-top',
           h('div', 'dt-row-title', h('span', 'dt-idx', `#${i}`), h('span', null, e.label), e.predict ? h('span', `dt-pred ${e.predict}`, PRED_TEXT[e.predict] || e.predict) : null),
           h('div', 'dt-row-meta', h('span', 'dt-time', fmtTime(e.ts)), h('button', { class: cur ? 'dt-btn' : 'dt-btn primary', type: 'button', 'data-jump': i }, cur ? 'Current' : 'Jump'))),
-        h('div', { class: 'dt-diff', title: e.diff }, e.diff));
+        h('div', { class: 'dt-diff', title: df }, df));
     }).reverse());
   };
   const renderDevTools = () => drawerOpen ? (renderStatePane(), renderActionsPane()) : updateBadge();
   const jumpToSnapshot = (idx) => {
-    if (idx < 0 || idx >= history.length) return;
+    const n = history.length; if (idx < 0 || idx >= n) return;
     if (!window.__qedHost) return showToast('error', 'State restore hook unavailable', 1800);
-    activeSnapIdx = idx; timeTravelActive = idx !== history.length - 1;
-    window.__qedDevRestore(history[idx].state, history[idx].locals); renderDevTools();
+    activeSnapIdx = idx; timeTravelActive = idx !== n - 1;
+    const s = history[idx]; window.__qedDevRestore(s.state, s.locals); renderDevTools();
     showToast('ok', timeTravelActive ? `Jumped to snapshot #${idx}` : 'Resumed latest state', 1500);
   };
   const toggleDrawer = (force) => { mountUi(); drawerOpen = typeof force === 'boolean' ? force : !drawerOpen; $('drawer').classList.toggle('open', drawerOpen); if (drawerOpen) renderDevTools(); };
-  const setTab = (name) => { for (const t of ['state', 'actions']) { $('tab-' + t).classList.toggle('active', t === name); $('pane-' + t).classList.toggle('active', t === name); } renderDevTools(); };
+  const setTab = (name) => { for (const t of ['state', 'actions']) for (const p of ['tab-', 'pane-']) $(p + t).classList.toggle('active', t === name); renderDevTools(); };
   const resetToLatest = () => { activeSnapIdx = history.length - 1; timeTravelActive = false; renderDevTools(); };
 
   const captureFocus = () => {
-    const el = document.activeElement, root = document.getElementById('app');
+    const el = document.activeElement, root = byId('app');
     if (!el || !root?.contains(el)) return null;
     return { id: el.id || null, name: el.getAttribute('name') || null, tag: el.tagName, idx: [...root.querySelectorAll(el.tagName)].indexOf(el),
       sel: typeof el.selectionStart === 'number' ? [el.selectionStart, el.selectionEnd ?? el.selectionStart] : null };
   };
   const restoreFocus = (info) => {
-    const root = info && document.getElementById('app');
-    const target = root && ((info.id && document.getElementById(info.id)) || (info.name && root.querySelector(`${info.tag.toLowerCase()}[name="${CSS.escape(info.name)}"]`)) || (info.idx >= 0 ? root.querySelectorAll(info.tag)[info.idx] : null));
+    const root = info && byId('app');
+    const target = root && ((info.id && byId(info.id)) || (info.name && root.querySelector(`${info.tag.toLowerCase()}[name="${CSS.escape(info.name)}"]`)) || (info.idx >= 0 ? root.querySelectorAll(info.tag)[info.idx] : null));
     if (typeof target?.focus === 'function') tryCall(() => { target.focus({ preventScroll: true }); if (info.sel && typeof target.setSelectionRange === 'function') target.setSelectionRange(...info.sel); });
   };
   const hotSwapStyles = (buildId) => Promise.all([...document.querySelectorAll('link[rel="stylesheet"]')].flatMap((oldLink) => {
@@ -188,31 +191,31 @@
   window.__qedDevRestore = (stateJson, localsJson) => !!window.__qedHost?.remount(undefined, stateJson, localsJson, true);
   window.__qedHotReload = async (buildId, opts = {}) => {
     if ((opts.kind || 'hmr') === 'css') { await hotSwapStyles(buildId); return { mode: 'css', preserved: true }; }
-    if (!window.__qedHost) throw new Error('qed host unavailable');
-    const { scrollX, scrollY } = window, focus = captureFocus(), cur = window.__qedHost.active();
-    const savedState = cur ? (tryCall(() => cur.dehydrate(), '') || '') : '', savedLocals = cur ? (tryCall(() => cur.snapshot(), '') || '') : '';
+    const qh = window.__qedHost; if (!qh) throw new Error('qed host unavailable');
+    const { scrollX, scrollY } = window, focus = captureFocus(), cur = qh.active();
+    const curStr = (m) => cur ? (tryCall(() => cur[m](), '') || '') : '', savedState = curStr('dehydrate'), savedLocals = curStr('snapshot');
     const nextApp = await import(`/app.mjs?t=${encodeURIComponent(buildId)}`);
     await hotSwapStyles(buildId);
-    const next = window.__qedHost.remount(nextApp, savedState, savedLocals);
+    const next = qh.remount(nextApp, savedState, savedLocals);
     const preserved = !!(savedState && next && tryCall(() => next.dehydrate() === savedState, false));
     window.scrollTo(scrollX, scrollY); restoreFocus(focus);
     return { mode: 'hmr', preserved };
   };
   window.__qedDevHook = (kind, d) => {
     if (!d || (kind === 'mount' && d.isTimeTravel) || (kind !== 'mount' && kind !== 'action')) return;
-    const prev = history[history.length - 1] ?? null, state = d.state || '', diff = prev ? summarizeDiff(prev.state, state) : 'initial state';
+    const prev = lastH() ?? null, state = d.state || '';
     let label = prev ? 'hmr mount' : 'init', predict = null;
     if (kind === 'action') {
-      label = LABELS[d.kind]?.(d) ?? (d.kind || 'update');
-      const inFlightNow = typeof d.inFlightHttp === 'number' ? d.inFlightHttp : 0;
-      if ((d.kind === 'dispatch' || d.kind === 'dispatchStr') && inFlightNow > prevInFlightHttp && prev && prev.state !== state) predict = 'pending';
-      else if ((d.kind === 'http' || d.kind === 'httpBytes') && pendingPredictIdx >= 0 && pendingPredictIdx < history.length) {
-        predict = history[pendingPredictIdx].predict = state === history[pendingPredictIdx].state ? 'hit' : 'rollback'; pendingPredictIdx = -1;
+      const dk = d.kind, inFlightNow = typeof d.inFlightHttp === 'number' ? d.inFlightHttp : 0;
+      label = LABELS[dk]?.(d) ?? (dk || 'update');
+      if ((dk === 'dispatch' || dk === 'dispatchStr') && inFlightNow > prevInFlightHttp && prev && prev.state !== state) predict = 'pending';
+      else if ((dk === 'http' || dk === 'httpBytes') && pendingPredictIdx >= 0 && pendingPredictIdx < history.length) {
+        const p = history[pendingPredictIdx]; predict = p.predict = state === p.state ? 'hit' : 'rollback'; pendingPredictIdx = -1;
       }
       prevInFlightHttp = inFlightNow;
     }
-    history.push({ label, state, locals: d.locals || '', diff, predict, ts: d.ts || Date.now() });
-    if (history.length > MAX_HISTORY) { history.shift(); if (pendingPredictIdx >= 0) pendingPredictIdx--; }
+    history.push({ label, state, locals: d.locals || '', diff: prev ? null : 'initial state', predict, ts: d.ts || Date.now() });
+    if (history.length > MAX_HISTORY) { diffOf(history[1], 1); history.shift(); if (pendingPredictIdx >= 0) pendingPredictIdx--; }
     if (predict === 'pending') pendingPredictIdx = history.length - 1;
     resetToLatest();
   };

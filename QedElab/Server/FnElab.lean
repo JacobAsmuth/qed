@@ -113,17 +113,12 @@ def SrvElabCtx.envIdents (c : SrvElabCtx) : Array Ident := c.envDecls.map (·.id
 @[noinline] def elabSrvPure (k : PureQuotM (TSyntax `command)) : SrvElabM Unit := liftM <| elabPureCmd k
 @[noinline] def elabSrvPureCmds (k : PureQuotM (Array (TSyntax `command))) : SrvElabM Unit := liftM <| elabPureCmds k
 
-def filterNewWarnings (arr : PersistentArray Message) (priorSize : Nat) : PersistentArray Message :=
-  let lst := arr.toList
-  ((lst.take priorSize) ++ (lst.drop priorSize).filter (·.severity != .warning)).foldl (·.push ·) {}
-def hasNewErrors (log : MessageLog) (priorRep priorUnrep : Nat) : Bool :=
-  (log.reported.toList.drop priorRep).any (·.severity == .error) || (log.unreported.toList.drop priorUnrep).any (·.severity == .error)
-@[noinline] def hasSrvErrors : SrvElabM Bool := do let c ← read; return hasNewErrors (← get).messages c.priorRep c.priorUnrep
+@[noinline] def hasSrvErrors : SrvElabM Bool := do let c ← read; return Qed.Diag.hasNewLogErrors (← get).messages c.priorRep c.priorUnrep
 @[noinline] def recordSrvExtRoots (roots : Array Name) : SrvElabM Unit := do (← read).extRootsRef.modify fun acc => roots.foldl pushUnique acc
 @[noinline] def recordSrvLowerState (lSt : LowerState) : SrvElabM Unit := recordSrvExtRoots lSt.extRoots
 @[noinline] def deferSrvProof (act : CommandElabM Bool) : SrvElabM Unit := do (← read).deferredProofs.modify (·.push act)
 @[noinline] def deferSrvCmd (cmd : TSyntax `command) : SrvElabM Unit := do
-  let c ← read; deferSrvProof do elabCommand cmd; return !hasNewErrors (← get).messages c.priorRep c.priorUnrep
+  let c ← read; deferSrvProof do elabCommand cmd; return !Qed.Diag.hasNewLogErrors (← get).messages c.priorRep c.priorUnrep
 @[noinline] def deferSrvPure (k : PureQuotM (TSyntax `command)) : SrvElabM Unit := do deferSrvCmd (← runSrvPQ k)
 
 @[noinline] def blockHasMonadicEffectM (stmts : Array Syntax) : SrvElabM Bool := do
@@ -812,7 +807,7 @@ def ElabHandlerRes.isReadOnly (r : ElabHandlerRes) : Bool := !r.mutatesState && 
   elabSrvCmd defCmd; if (← hasSrvErrors) then return none
   if let some ic := invCmd? then
     if isStatefulPure && isReadOnly then deferSrvCmd ic else deferSrvProof do
-      elabCommand ic; if hasNewErrors (← get).messages c.priorRep c.priorUnrep then return false
+      elabCommand ic; if Qed.Diag.hasNewLogErrors (← get).messages c.priorRep c.priorUnrep then return false
       (elabServerFnInvariants (!isStatefulPure) fnStr fnIdent targetId allBinderIds allBinderTys targetCall).run c
   if let some ec := ensCmd? then deferSrvCmd ec
   let (runExpr, pureRunKind) ← if isStatefulPure then pure (← liftM <| mkAtomicRunTerm (mkIdent `_sSnap) ⟨c.stateId.raw⟩ callExpr isReadOnly hasEmit, if isReadOnly && !hasEmit then .statefulReadOnly callExpr else .monadic)

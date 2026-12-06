@@ -79,21 +79,13 @@ private def emitCloudPlan (mod envStr prStr prodProject nonProdProject tenantStr
     (outDir : FilePath) (deployName? : Option String) (needBuild : Bool) (noVerifyCache : Bool := false) : ExceptT String IO GcpPlan := do
   let expectedKey ← liftP (DeployKey.mkCheckedStr prodProject nonProdProject tenantStr appStr envStr prStr)
   let some q ← resolveQedjsEnv (needBuild := needBuild) | throw "could not locate qedjs binary"
-  let planDir : FilePath := ".qed" / "plans"; IO.FS.createDirAll planDir; let planDirReal ← IO.FS.realPath planDir
-  let planPath : FilePath := planDir / s!"cloud_plan_{← Qed.Server.Prim.randomHex 16}.json"
-  if ← planPath.pathExists then throw s!"unexpected existing plan temp file `{planPath}`"
-  let args := (if noVerifyCache then #["--no-verify-cache"] else #[]) ++
-    #["--emit-cloud-plan", planPath.toString, mod, envStr, prStr, prodProject, nonProdProject, tenantStr, appStr, buildHash] ++
-    (if ← outDir.pathExists then #["--assets-dir", outDir.toString] else #[]) ++ (deployName?.elim #[] fun d => #["--deploy", d]) ++ #[mod]
-  let res ← liftIO <| try
-    let out ← IO.Process.output { cmd := q.bin.toString, args, env := #[("LEAN_PATH", some q.leanPath)] }
-    if out.exitCode != 0 then pure (.error s!"failed to compile cloud plan: {(out.stderr ++ out.stdout).cliTrim}")
-    else do
-      let planReal ← IO.FS.realPath planPath
-      if !planReal.toString.startsWith (dirPrefix planDirReal) then pure (.error s!"cloud plan file resolved outside `{planDirReal}`")
-      else pure <| (Qed.Json.parse (← IO.FS.readFile planReal).cliTrim).mapError (s!"invalid cloud plan JSON: {·}") >>= GcpPlan.fromJson
-  finally removeIfExists planPath
-  let plan ← liftP res
+  let hasOutDir ← outDir.pathExists
+  let planJson ← q.runTempJson (".qed" / "plans") s!"cloud_plan_{← Qed.Server.Prim.randomHex 16}.json"
+    "failed to compile cloud plan" "invalid cloud plan JSON" fun planPath =>
+      (if noVerifyCache then #["--no-verify-cache"] else #[]) ++
+      #["--emit-cloud-plan", planPath.toString, mod, envStr, prStr, prodProject, nonProdProject, tenantStr, appStr, buildHash] ++
+      (if hasOutDir then #["--assets-dir", outDir.toString] else #[]) ++ (deployName?.elim #[] fun d => #["--deploy", d]) ++ #[mod]
+  let plan ← liftP (GcpPlan.fromJson planJson)
   if plan.key != expectedKey then throw s!"cloud plan key mismatch: got `{renderKeySlug plan.key}`, expected `{renderKeySlug expectedKey}`"
   if plan.buildHash != buildHash then throw s!"cloud plan buildHash mismatch: got `{plan.buildHash}`, expected `{buildHash}`"
   return plan

@@ -15,10 +15,9 @@ open Qed Qed.Server Qed.Server.Db Qed.Server.Db.Migrate
 
 /-! ### 1. Catalog Helpers & Connection Utilities -/
 
+open Qed.Server.Net (liftE liftP liftIO)
 private abbrev EM := ExceptT String IO
-private abbrev TxM := ExceptT String (StateT PgWire.PgConn IO)
-private abbrev liftE {α : Type} (x : IO (Except String α)) : EM α := ExceptT.mk x
-@[inline] private def liftIO {α : Type} (x : IO α) : EM α := MonadLift.monadLift (m := IO) x
+abbrev TxM := ExceptT String (StateT PgWire.PgConn IO)
 private def mapErrE {α : Type} (pfx : String) (x : IO (Except String α)) : EM α := ExceptT.mk ((·.mapError fun e => s!"{pfx}: {e}") <$> x)
 
 private def cellStr? (r : DbRow) (i : Nat) : Option String := match r[i]? with | some (.text s) => some s | _ => none
@@ -32,14 +31,14 @@ private def hasAuthUsersSql : String := "SELECT 1 FROM pg_class c JOIN pg_namesp
 def isLoopbackPgUrl (url : String) : Bool :=
   match PgWire.parsePgUrl url with | .ok p => PgWire.isLoopbackHost p.host | .error _ => false
 
-private def ensureLocalPgvectorIfNeeded (url : String) (exts : List String) : IO (Except String Unit) :=
+def ensureLocalPgvectorIfNeeded (url : String) (exts : List String) : IO (Except String Unit) :=
   if exts.contains "vector" && isLoopbackPgUrl url then PgWire.LocalPg.ensurePgvectorInstalled else pure (.ok ())
 
 private def clearPoolForUrl (url : String) (ssrfGuard : Bool) : IO Unit := do
   if let .ok cfg := PgWire.parsePgUrl url then PgWire.clearPoolKey ({ cfg with ssrfGuard }).poolKey
 
 private def acquirePgUrl (url : String) (ssrfGuard : Bool) (errPfx : String := "") : EM PgWire.PgConn := do
-  let pgCfg ← ExceptT.mk (pure (PgWire.parsePgUrl url))
+  let pgCfg ← liftP (PgWire.parsePgUrl url)
   let acq := PgWire.acquireConn { pgCfg with ssrfGuard }
   let (conn, _) ← if errPfx.isEmpty then liftE acq else mapErrE errPfx acq
   return conn
@@ -50,17 +49,18 @@ private def rollbackAndRelease (c : PgWire.PgConn) (markBad : Bool := false) : I
     PgWire.releaseConn (if markBad then { cRb with healthy := false } else cRb)
   else PgWire.releaseConn (if markBad then { c with healthy := false } else c)
 
-@[noinline] private def txSimple (sql : String) (errPfx : String := "") : TxM Unit := do
+@[noinline] def txSimple (sql : String) (errPfx : String := "") : TxM Unit := do
   let (res, c') ← PgWire.execSimpleOnConn (← get) sql; set c'
   match res with | .ok cOk => set cOk | .error e => throw (if errPfx.isEmpty then e else s!"{errPfx}: {e}")
 
-@[noinline] private def txQuery (sql : String) (ps : Array SqlVal := #[]) (errPfx : String := "") : TxM DbResult := do
+@[noinline] def txQuery (sql : String) (ps : Array SqlVal := #[]) (errPfx : String := "") : TxM DbResult := do
   let (res, c') ← PgWire.execOnConn (← get) sql ps; set c'
   match res with | .ok (r, cOk) => set cOk; return r | .error e => throw (if errPfx.isEmpty then e else s!"{errPfx}: {e}")
 
-@[noinline, nospecialize] private def withPgTxConn {α : Type} (url : String) (ssrfGuard : Bool) (commit : Bool := true) (act : TxM α) : IO (Except String α) := ExceptT.run do
+@[noinline, nospecialize] def withPgTxConn {α : Type} (url : String) (ssrfGuard : Bool) (commit : Bool := true)
+    (act : TxM α) (readOnly : Bool := false) : IO (Except String α) := ExceptT.run do
   let conn ← acquirePgUrl url ssrfGuard
-  let cBegun ← match ← liftIO (PgWire.execSimpleOnConn conn "BEGIN") with
+  let cBegun ← match ← liftIO (PgWire.execSimpleOnConn conn (if readOnly then "BEGIN READ ONLY" else "BEGIN")) with
     | (.ok c, _) => pure c | (.error e, c1) => liftIO (PgWire.releaseConn { c1 with healthy := false }); throw e
   match ← liftIO (act.run.run cBegun) with
   | (.error e, cErr) => liftIO (rollbackAndRelease cErr); throw e
@@ -147,18 +147,20 @@ private def groupRowsBy {α : Type} (rows : Array DbRow) (f : DbRow → Option (
   rows.foldl (init := {}) fun m r => match f r with | some (k, v) => m.insert k (v :: m.getD k []) | none => m
 
 def introspectPgCatalog (url : String) (ssrfGuard : Bool := false) (dbName? : Option String := none) : IO (Except String LiveDbCatalog) := ExceptT.run do
-  let qRead (sql : String) (ps : Array SqlVal := #[]) := liftE (PgWire.execParameterized url sql ps ssrfGuard (isReadOnly := true))
-  let roleBypassRes ← qRead "SELECT COALESCE(rolsuper OR rolbypassrls, false) FROM pg_roles WHERE rolname = current_user"
+  let (roleBypassRes, extRes, tblRes, colRes, conRes, idxRes, polRes, trgRes, fnRes, viewRes) ←
+    liftE <| withPgTxConn url ssrfGuard false (readOnly := true) do
+      let roleBypassRes ← txQuery "SELECT COALESCE(rolsuper OR rolbypassrls, false) FROM pg_roles WHERE rolname = current_user"
+      let extRes ← txQuery "SELECT extname FROM pg_extension ORDER BY extname"
+      let tblRes ← txQuery "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity, pg_has_role(current_user, c.relowner, 'MEMBER') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') ORDER BY c.relname"
+      let colRes ← txQuery "SELECT c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, a.atthasdef FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum"
+      let conRes ← txQuery "SELECT c.relname, con.conname, con.contype::text, con.convalidated, COALESCE((SELECT json_agg(a.attname ORDER BY u.ord)::text FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum), '[]'), COALESCE(fc.relname, ''), COALESCE((SELECT json_agg(a.attname ORDER BY u.ord)::text FROM unnest(con.confkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = u.attnum), '[]'), con.confdeltype::text, pg_catalog.pg_get_constraintdef(con.oid, true) FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_class fc ON fc.oid = con.confrelid WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') ORDER BY c.relname, con.conname"
+      let idxRes ← txQuery "SELECT t.relname, i.relname, ix.indisunique, ix.indisvalid, pg_catalog.pg_get_indexdef(ix.indexrelid) FROM pg_index ix JOIN pg_class t ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = current_schema() AND NOT ix.indisprimary ORDER BY t.relname, i.relname"
+      let polRes ← txQuery "SELECT tablename, policyname FROM pg_policies WHERE schemaname = current_schema() ORDER BY tablename, policyname"
+      let trgRes ← txQuery "SELECT c.relname, tr.tgname, COALESCE(array_to_string(p.proconfig, E'\\n'), '') FROM pg_trigger tr JOIN pg_class c ON c.oid = tr.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_proc p ON p.oid = tr.tgfoid WHERE n.nspname = current_schema() AND NOT tr.tgisinternal ORDER BY c.relname, tr.tgname"
+      let fnRes ← txQuery "SELECT p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid), p.prosecdef, COALESCE(array_to_string(p.proconfig, E'\\n'), ''), pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE'), pg_catalog.has_function_privilege(current_user, p.oid, 'EXECUTE'), pg_has_role(current_user, p.proowner, 'MEMBER') FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = current_schema() AND (p.proname LIKE 'qed_fn_%' OR p.proname LIKE 'qed_by_%' OR p.proname LIKE 'qed_cnt_%') ORDER BY p.proname"
+      let viewRes ← txQuery "SELECT c.relname, COALESCE(array_to_string(c.reloptions, E'\\n'), ''), pg_catalog.has_table_privilege('public', c.oid, 'SELECT'), pg_catalog.has_table_privilege(current_user, c.oid, 'SELECT'), pg_has_role(current_user, c.relowner, 'MEMBER') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind = 'v' AND c.relname LIKE 'qed_v_%' ORDER BY c.relname"
+      return (roleBypassRes, extRes, tblRes, colRes, conRes, idxRes, polRes, trgRes, fnRes, viewRes)
   let runtimeRoleBypass := roleBypassRes.rows[0]?.map (cellBool · 0) |>.getD false
-  let extRes ← qRead "SELECT extname FROM pg_extension ORDER BY extname"
-  let tblRes ← qRead "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity, pg_has_role(current_user, c.relowner, 'MEMBER') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') ORDER BY c.relname"
-  let colRes ← qRead "SELECT c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, a.atthasdef FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum"
-  let conRes ← qRead "SELECT c.relname, con.conname, con.contype::text, con.convalidated, COALESCE((SELECT json_agg(a.attname ORDER BY u.ord)::text FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum), '[]'), COALESCE(fc.relname, ''), COALESCE((SELECT json_agg(a.attname ORDER BY u.ord)::text FROM unnest(con.confkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = u.attnum), '[]'), con.confdeltype::text, pg_catalog.pg_get_constraintdef(con.oid, true) FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_class fc ON fc.oid = con.confrelid WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') ORDER BY c.relname, con.conname"
-  let idxRes ← qRead "SELECT t.relname, i.relname, ix.indisunique, ix.indisvalid, pg_catalog.pg_get_indexdef(ix.indexrelid) FROM pg_index ix JOIN pg_class t ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = current_schema() AND NOT ix.indisprimary ORDER BY t.relname, i.relname"
-  let polRes ← qRead "SELECT tablename, policyname FROM pg_policies WHERE schemaname = current_schema() ORDER BY tablename, policyname"
-  let trgRes ← qRead "SELECT c.relname, tr.tgname, COALESCE(array_to_string(p.proconfig, E'\\n'), '') FROM pg_trigger tr JOIN pg_class c ON c.oid = tr.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_proc p ON p.oid = tr.tgfoid WHERE n.nspname = current_schema() AND NOT tr.tgisinternal ORDER BY c.relname, tr.tgname"
-  let fnRes ← qRead "SELECT p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid), p.prosecdef, COALESCE(array_to_string(p.proconfig, E'\\n'), ''), pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE'), pg_catalog.has_function_privilege(current_user, p.oid, 'EXECUTE'), pg_has_role(current_user, p.proowner, 'MEMBER') FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = current_schema() AND (p.proname LIKE 'qed_fn_%' OR p.proname LIKE 'qed_by_%' OR p.proname LIKE 'qed_cnt_%') ORDER BY p.proname"
-  let viewRes ← qRead "SELECT c.relname, COALESCE(array_to_string(c.reloptions, E'\\n'), ''), pg_catalog.has_table_privilege('public', c.oid, 'SELECT'), pg_catalog.has_table_privilege(current_user, c.oid, 'SELECT'), pg_has_role(current_user, c.relowner, 'MEMBER') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind = 'v' AND c.relname LIKE 'qed_v_%' ORDER BY c.relname"
   let hasMigrationsTbl := tblRes.rows.any (cellStr? · 0 == some "_qed_migrations")
   let hasAuthUsers := tblRes.rows.any (cellStr? · 0 == some "_qed_auth_users")
   let hasMetaCol := colRes.rows.any fun r => cellStr? r 0 == some "_qed_migrations" && cellStr? r 1 == some "meta_json"
@@ -316,7 +318,7 @@ structure PreFlightOutcome where (failures : List (PreFlightCheck × Int) := [])
 private def liveTableHasRls (live : LiveDbCatalog) (tbl : String) : Bool :=
   (live.tables.find? (·.name == tbl)).map (fun t => t.rlsEnabled || t.rlsForced) |>.getD false
 
-private def toggleTableGuardsSql (tbl : String) (toggleRls toggleTrg enable : Bool) : List String :=
+def toggleTableGuardsSql (tbl : String) (toggleRls toggleTrg enable : Bool) : List String :=
   let verb := if enable then "ENABLE" else "DISABLE"
   let rls := if toggleRls then [s!"ALTER TABLE {quotePgIdent tbl} {verb} ROW LEVEL SECURITY"] else []
   let trg := if toggleTrg then [s!"ALTER TABLE {quotePgIdent tbl} {verb} TRIGGER USER"] else []
@@ -353,7 +355,8 @@ def runPreFlightChecks (url : String) (ssrfGuard : Bool) (live : LiveDbCatalog) 
 private def runPreFlightChecksOnConn (hasBypass : Bool) (live : LiveDbCatalog) (checks : List PreFlightCheck) : TxM PreFlightOutcome := do
   let failsRev ← checks.foldlM (init := []) fun fs ck => do
     let res ← withTableGuardsOnConn ck.table (liveTableHasRls live ck.table && !hasBypass) false (txQuery ck.sql #[] s!"pre-flight `{ck.label}` failed")
-    return if (res.rows[0]?.bind (cellInt? · 0)).getD 0 > 0 then (ck, (res.rows[0]?.bind (cellInt? · 0)).getD 0) :: fs else fs
+    let cnt := (res.rows[0]?.bind (cellInt? · 0)).getD 0
+    return if cnt > 0 then (ck, cnt) :: fs else fs
   return { failures := failsRev.reverse }
 
 private def formatPreFlightFailures (hdr : String) (fails : List (PreFlightCheck × Int)) : String :=
@@ -429,10 +432,13 @@ private def reencryptOneBatch (tbl : TableSchema) (newCol : String) (pkCols pkTy
   let whereCl := if cursor?.isSome then s!" WHERE {mkKeysetGtClause pkCols 1 (some pkTypes)}" else ""
   let res ← txQuery s!"SELECT {pkSel}, {quotePgIdent newCol} FROM {tbl.name.quoteIdent}{whereCl} ORDER BY {ordSql} LIMIT {lim}" (cursor?.getD #[])
   if res.rows.isEmpty then return (0, none)
-  let flat ← res.rows.foldlM (init := #[]) fun acc row => do
-    return (acc.push (← ExceptT.mk (reencryptCell encMeta oldAad newAad (row.getD pkCols.length .null)))) ++ row.extract 0 pkCols.length
-  writeParamChunks res.rows.size (1 + pkCols.length) flat (mkBulkReencryptSql tbl newCol pkCols pkTypes) fun sql ps => discard <| txQuery sql ps
-  return (res.rows.size, some (res.rows[res.rows.size - 1]!.extract 0 pkCols.length))
+  let pkLen := pkCols.length
+  let rec pushPk (row : DbRow) (i : Nat) (a : Array SqlVal) : Nat → Array SqlVal
+    | 0 => a | rem + 1 => pushPk row (i + 1) (a.push (row.getD i .null)) rem
+  let flat ← res.rows.foldlM (init := Array.mkEmpty (res.rows.size * (1 + pkLen))) fun acc row => do
+    return pushPk row 0 (acc.push (← ExceptT.mk (reencryptCell encMeta oldAad newAad (row.getD pkLen .null)))) pkLen
+  writeParamChunks res.rows.size (1 + pkLen) flat (mkBulkReencryptSql tbl newCol pkCols pkTypes) fun sql ps => discard <| txQuery sql ps
+  return (res.rows.size, some (res.rows[res.rows.size - 1]!.extract 0 pkLen))
 
 @[noinline, nospecialize] private def runKeysetBatches {m : Type → Type} [Monad m] [MonadExcept String m] (lim : Nat) (errLabel : String)
     (step : Option (Array SqlVal) → Nat → m (Nat × Option (Array SqlVal))) (initCur? : Option (Array SqlVal) := none) (initTotal : Nat := 0) : m Nat :=
@@ -446,10 +452,10 @@ private def reencryptOneBatch (tbl : TableSchema) (newCol : String) (pkCols pkTy
 private def reencryptRenamedColumnOnConn (hasBypass tableHasRls : Bool) (tbl : TableSchema)
     (oldCol newCol : String) (encMeta : EncColMeta) (batchSize : Nat := 1000) (pingLock : IO Unit := pure ()) : TxM Nat := do
   let pkCols := tbl.effectivePk; if pkCols.isEmpty then throw s!"cannot re-encrypt `{tbl.name.raw}.{newCol}` without a primary key"
-  let lim := max 1 batchSize
+  let (pkTypes, oldAad, newAad, lim) := (pkColTypesFor tbl pkCols, s!"{tbl.name.raw}.{oldCol}".toUTF8, s!"{tbl.name.raw}.{newCol}".toUTF8, max 1 batchSize)
   withTableGuardsOnConn tbl.name.raw (tableHasRls && !hasBypass) tbl.rlsUpdateTrigger?.isSome do
     runKeysetBatches lim s!"re-encryption on `{tbl.name.raw}.{newCol}`" fun cur? _ => do
-      pingLock; reencryptOneBatch tbl newCol pkCols (pkColTypesFor tbl pkCols) encMeta s!"{tbl.name.raw}.{oldCol}".toUTF8 s!"{tbl.name.raw}.{newCol}".toUTF8 lim cur?
+      pingLock; reencryptOneBatch tbl newCol pkCols pkTypes encMeta oldAad newAad lim cur?
 
 def reencryptRenamedColumn (url : String) (ssrfGuard hasBypass tableHasRls : Bool) (tbl : TableSchema)
     (oldCol newCol : String) (encMeta : EncColMeta) (batchSize : Nat := 1000)
@@ -523,7 +529,7 @@ def executeMigrationPlan (url : String) (target : DbSchemaSnap) (renames : List 
     if target.usesTwoRoleRls then
       if let some rRole := opts.runtimeRole? then liftE (verifyTwoRoleSeparation url opts.ssrfGuard rRole)
     let live ← liftE (introspectPgCatalog url opts.ssrfGuard (some target.name))
-    let plan ← ExceptT.mk (pure (planMigrationChecked live target renames))
+    let plan ← liftP (planMigrationChecked live target renames)
     if plan.isEmpty then
       if target.usesTwoRoleRls then
         if let some rRole := opts.runtimeRole? then liftE (grantTwoRoleRuntimePrivileges url opts.ssrfGuard rRole target.tables target.rlsFns (skipVerify := true))
@@ -536,7 +542,7 @@ def executeMigrationPlan (url : String) (target : DbSchemaSnap) (renames : List 
     let preImm ← liftE (runPreFlightChecks url opts.ssrfGuard live immChecks true false opts.lockTimeoutMs)
     if !preImm.failures.isEmpty then throw (formatPreFlightFailures "pre-flight data checks failed (no schema changes applied)" preImm.failures)
     liftIO (preImm.skipped.forM fun note => opts.log s!"  ! {note}")
-    let hasBypass := (← liftIO (probeRoleBypassRls url opts.ssrfGuard)).toOption.getD false
+    let hasBypass := live.runtimeRoleBypass
     let ledgerId ← liftE (ledgerBegin url opts.ssrfGuard target.name plan.targetHash opts.mode.toString (plan.renderSql opts.mode opts.lockTimeoutMs opts.stmtTimeoutMs))
     let (preOps, postOps) := plan.ops.partition (·.phase ≤ 6)
     let runBody : IO (Except String Nat) := match opts.mode with
@@ -653,12 +659,13 @@ private def copyAuthUsersIfPresent (fromUrl toUrl : String) (ssrfGuard : Bool) (
       | some ps => (s!"SELECT \"sub\", \"created_at\"::text FROM \"_qed_auth_users\" WHERE \"sub\" > $1 ORDER BY \"sub\" ASC LIMIT {lim}", ps)
     let res ← liftE (PgWire.execParameterized fromUrl selSql selPs ssrfGuard (isReadOnly := true))
     if res.rows.isEmpty then return (0, none)
-    let pairs := res.rows.filterMap fun r => match r[0]?, r[1]? with | some a, some b => some (a, b) | _, _ => none
-    if pairs.size > 0 then
-      let valsSql := ", ".intercalate ((List.range pairs.size).map fun i => s!"(${2 * i + 1}, CAST(${2 * i + 2} AS BIGINT))")
-      let flat := pairs.foldl (init := #[]) fun acc (a, b) => (acc.push a).push b
+    let flat := res.rows.foldl (init := Array.mkEmpty (res.rows.size * 2)) fun acc r =>
+      match r[0]?, r[1]? with | some a, some b => (acc.push a).push b | _, _ => acc
+    let nPairs := flat.size / 2
+    if nPairs > 0 then
+      let valsSql := ", ".intercalate ((List.range nPairs).map fun i => s!"(${2 * i + 1}, CAST(${2 * i + 2} AS BIGINT))")
       discard <| liftE (PgWire.execParameterized toUrl s!"INSERT INTO \"_qed_auth_users\" (\"sub\", \"created_at\") VALUES {valsSql} ON CONFLICT (\"sub\") DO NOTHING" flat ssrfGuard)
-    return (pairs.size, res.rows[res.rows.size - 1]?.bind (cellStr? · 0) |>.map fun s => #[.text s])
+    return (nPairs, res.rows[res.rows.size - 1]?.bind (cellStr? · 0) |>.map fun s => #[.text s])
   liftIO (log s!"  ▸ copied {copied} row(s) of `_qed_auth_users`"); return copied
 
 private def syncTableSequences (toUrl : String) (ssrfGuard : Bool) (tables : List TableSchema) : IO (Except String Unit) := ExceptT.run do
@@ -670,7 +677,7 @@ private def syncTableSequences (toUrl : String) (ssrfGuard : Bool) (tables : Lis
 private def samePgEndpoint (u1 u2 : String) : Bool :=
   match PgWire.parsePgUrl u1, PgWire.parsePgUrl u2 with
   | .ok p1, .ok p2 =>
-      let norm (h : String) := let lo := h.toLower; if lo == "localhost" || lo == "::1" || lo == "[::1]" then "127.0.0.1" else lo
+      let norm (h : String) := if PgWire.isLoopbackHost h then "127.0.0.1" else h.toLower
       norm p1.host == norm p2.host && p1.port == p2.port && p1.database == p2.database
   | _, _ => u1.trimAscii.toString == u2.trimAscii.toString
 
@@ -698,15 +705,15 @@ def copyDatabase (fromUrl toUrl : String) (target : DbSchemaSnap) (renames : Lis
   withMigrationLock toUrl opts.ssrfGuard s!"qed_migrate:{target.name}" fun pingLock => ExceptT.run do
     let fromLive ← mapErrE "failed introspecting source DB" (introspectPgCatalog fromUrl opts.ssrfGuard (some target.name))
     let toLive ← mapErrE "failed introspecting target DB" (introspectPgCatalog toUrl opts.ssrfGuard (some target.name))
-    ExceptT.mk (pure (validateCopyCompatibility fromLive target renames))
+    liftP (validateCopyCompatibility fromLive target renames)
     if !force && toLive.appliedCopyHash? == some targetHash && (planMigration toLive target []).isEmpty then
       liftIO (opts.log s!"  ✓ target DB `{target.name}` already completed copy for schema hash {targetHash}; skipping copy"); return { skipped := true }
     let neededEncKeys := target.tables.flatMap fun t =>
       let tblRenames := renames.filter (·.table == t.name.raw)
       ((target.encCols.lookup t.name.raw).getD []).filterMap fun em => if tblRenames.any (·.newCol == em.colName) || !em.prevKeys.isEmpty then some (t.name.raw, em.colName) else none
     liftE (verifyEncryptionKeys target neededEncKeys); liftE (ensureLocalPgvectorIfNeeded toUrl target.extensions)
-    let fromBypass := (← liftIO (probeRoleBypassRls fromUrl opts.ssrfGuard)).toOption.getD false
-    let toBypass := (← liftIO (probeRoleBypassRls toUrl opts.ssrfGuard)).toOption.getD false
+    let fromBypass := fromLive.runtimeRoleBypass
+    let toBypass := toLive.runtimeRoleBypass
     let ledgerId ← liftE (ledgerBegin toUrl opts.ssrfGuard target.name targetHash "copy-to-new-db" s!"-- copy {target.name} ({target.tables.length} tables)")
     let disabledRlsRef ← liftIO (IO.mkRef ([] : List String))
     let toDdl (s : String) : EM Unit := liftE (PgWire.execDdl toUrl s opts.ssrfGuard)
@@ -746,13 +753,19 @@ def copyDatabase (fromUrl toUrl : String) (target : DbSchemaSnap) (renames : Lis
           let srcPkTypes := srcPkCols.map fun pk => (srcTbl.columns.find? (·.name == pk)).map (·.pgType) |>.getD "TEXT"
           let srcReadCols := (srcPkCols ++ colSources.filterMap fun (_, s?) => s?.map Prod.fst).eraseDups
           let srcColIdx (nm : String) : Nat := (srcReadCols.findIdx? (· == nm)).getD 0
+          let srcPkIdxs : Array Nat := srcPkCols.toArray.map srcColIdx
+          let colPlans : Array (SqlVal ⊕ (Nat × Option (EncColMeta × ByteArray × ByteArray))) :=
+            (colSources.map fun (col, src?) => match src? with
+              | none => Sum.inl (parseCopyDefaultText col)
+              | some (sn, none) => Sum.inr (srcColIdx sn, none)
+              | some (sn, some em) => Sum.inr (srcColIdx sn, some (em, s!"{t.name.raw}.{sn}".toUTF8, s!"{t.name.raw}.{col.name.raw}".toUTF8))).toArray
           let srcHasRls := srcTbl.rlsEnabled || srcTbl.rlsForced
           let selColsSql := ", ".intercalate (srcReadCols.zipIdx.map fun (cn, i) => s!"{t.name.quoteIdent}.{quotePgIdent cn}::text AS \"_c{i}\"")
           let transformBatch (rows : Array DbRow) : EM (Array SqlVal) :=
-            rows.foldlM (init := #[]) fun acc row => colSources.foldlM (init := acc) fun a (col, src?) => match src? with
-              | none => return a.push (parseCopyDefaultText col)
-              | some (sn, none) => return a.push (row.getD (srcColIdx sn) .null)
-              | some (sn, some em) => a.push <$> liftE (reencryptCell em s!"{t.name.raw}.{sn}".toUTF8 s!"{t.name.raw}.{col.name.raw}".toUTF8 (row.getD (srcColIdx sn) .null))
+            rows.foldlM (init := Array.mkEmpty (rows.size * colPlans.size)) fun acc row => colPlans.foldlM (init := acc) fun a plan => match plan with
+              | .inl defVal => return a.push defVal
+              | .inr (idx, none) => return a.push (row.getD idx .null)
+              | .inr (idx, some (em, oldAad, newAad)) => a.push <$> liftE (reencryptCell em oldAad newAad (row.getD idx .null))
           if srcPkCols.isEmpty then
             let totalCopied ← liftE <| withPgTxConn toUrl opts.ssrfGuard true do
               txSimple s!"TRUNCATE TABLE {t.name.quoteIdent}"
@@ -778,7 +791,7 @@ def copyDatabase (fromUrl toUrl : String) (target : DbSchemaSnap) (renames : Lis
               if srcRes.rows.isEmpty then saveState t.name.raw .null copied true; return (0, none)
               let flatParams ← transformBatch srcRes.rows; let nRows := srcRes.rows.size
               writeParamChunks nRows t.columns.length flatParams (mkBulkInsertSql t.name t.columns · t.effectivePk) fun sql ps => discard <| toExec sql ps
-              let nextCur := srcPkCols.toArray.map fun pk => srcRes.rows[nRows - 1]!.getD (srcColIdx pk) .null
+              let nextCur := srcPkIdxs.map fun idx => srcRes.rows[nRows - 1]!.getD idx .null
               saveState t.name.raw (.text (toJson nextCur).render) (copied + nRows) (nRows < lim)
               return (nRows, some nextCur)
             liftIO (opts.log s!"  ▸ copied table `{t.name.raw}`: {totalRows} row(s)"); return totalRows

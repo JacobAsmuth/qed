@@ -37,6 +37,12 @@ def EnvMap.set {α : Type} (m : EnvMap α) (e : DeployEnv) (v : α) : EnvMap α 
   match e with | .dev => { m with dev := v } | .preview => { m with preview := v } | .staging => { m with staging := v } | .prod => { m with prod := v }
 def EnvMap.mapM {m : Type → Type} [Monad m] {α β : Type} (f : DeployEnv → α → m β) (mp : EnvMap α) : m (EnvMap β) := do
   return { dev := ← f .dev mp.dev, preview := ← f .preview mp.preview, staging := ← f .staging mp.staging, prod := ← f .prod mp.prod }
+def EnvMap.resolveActive {α : Type} (m : EnvMap α) (devMode : Bool) (activeEnv? : Option DeployEnv) : α :=
+  if devMode then m.dev
+  else match activeEnv? with
+    | some .preview => m.preview
+    | some .staging => m.staging
+    | _ => m.prod
 
 theorem EnvMap.get_set_eq {α : Type} (m : EnvMap α) (e : DeployEnv) (v : α) : (m.set e v).get e = v := by cases e <;> rfl
 theorem EnvMap.get_set_ne {α : Type} (m : EnvMap α) {e₁ e₂ : DeployEnv} (v : α) (hne : e₁ ≠ e₂) :
@@ -62,7 +68,9 @@ inductive DbCluster where | prodCluster | nonProdCluster
 deriving Inhabited, DecidableEq
 
 def managedPostgresSecretVar (dbName : String) : String :=
-  "QED_MANAGED_DB_" ++ String.ofList (dbName.toUpper.toList.map fun c => if ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') || c == '_' then c else '_')
+  "QED_MANAGED_DB_" ++ Qed.Str.ofListFast ((Qed.Str.toChars dbName).map fun c =>
+    let u := if 'a' ≤ c && c ≤ 'z' then Char.ofNat (c.toNat - 32) else c
+    if ('A' ≤ u && u ≤ 'Z') || ('0' ≤ u && u ≤ '9') || u == '_' then u else '_')
 
 inductive DbEnvSpec where
   | managedPostgres (dbName : String) (env : DeployEnv)
@@ -117,7 +125,7 @@ def isDnsAlnum (c : Char) : Bool := isDnsAlpha c || ('0' ≤ c && c ≤ '9')
 def isDnsLabelChar (c : Char) : Bool := isDnsAlnum c || c == '-'
 def isAsciiAlpha (c : Char) : Bool := ('A' ≤ c && c ≤ 'Z') || ('a' ≤ c && c ≤ 'z')
 def isAsciiAlnum (c : Char) : Bool := isAsciiAlpha c || ('0' ≤ c && c ≤ '9')
-def asciiToLower (c : Char) : Char := if 'A' ≤ c && c ≤ 'Z' then Char.ofNat (c.toNat + 32) else c
+abbrev asciiToLower : Char → Char := Qed.asciiLowerChar
 def isAsciiDigit (c : Char) : Bool := '0' ≤ c && c ≤ '9'
 
 /-- Validate a bounded ASCII identifier with head/body character predicates and optional tail guard. -/
@@ -139,7 +147,7 @@ def Env.hasCtrlOrWs (s : String) (extra : String := "") (forbidWs : Bool := true
 /-- Strip a single trailing `'/'` if present. -/
 def trimTrailingSlash (s : String) : String :=
   match (Qed.Str.toChars s).reverse with
-  | '/' :: rest => String.ofList rest.reverse
+  | '/' :: rest => Qed.Str.ofListFast rest.reverse
   | _ => s
 
 /-- Pure, kernel-reducible character splitter on `List Char`. -/
@@ -207,7 +215,7 @@ def HostPattern.render : HostPattern → String | .exact h => h | .wildcard s =>
 def HostPattern.isValid : HostPattern → Bool | .exact s | .wildcard s => isValidHostname s
 def HostPattern.parse? (raw : String) : Option HostPattern :=
   match Qed.Str.toChars raw with
-  | '*' :: '.' :: rest => let suf := String.ofList rest; if isValidHostname suf then some (.wildcard suf) else none
+  | '*' :: '.' :: rest => let suf := Qed.Str.ofListFast rest; if isValidHostname suf then some (.wildcard suf) else none
   | _ => if isValidHostname raw then some (.exact raw) else none
 
 def HostPattern.matches (pat : HostPattern) (h : String) : Bool :=
@@ -236,7 +244,7 @@ def extractUrlHost (raw : String) : String :=
   let hostChars := match (splitCharAux '@' auth []).getLast?.getD [] with
     | '[' :: rest => if rest.contains ']' then (rest.takeWhile (· != ']')).takeWhile (· != '%') else []
     | cs => cs.takeWhile (· != ':')
-  String.ofList (hostChars.reverse.dropWhile (· == '.')).reverse
+  Qed.Str.ofListFast (hostChars.reverse.dropWhile (· == '.')).reverse
 
 def parseIpv6HexGroup (cs : List Char) : Option Nat := if cs.isEmpty || cs.length > 4 then none else parseBaseAux 16 0xFFFF 0 cs
 
@@ -298,7 +306,7 @@ def parseHttpsHostPort? (raw : String) (allowTrailingSlash : Bool := false)
           c.toNat ≤ 32 || c.toNat == 127 || c.isWhitespace) then none
       else
         let checkHost (hc : List Char) : Option String :=
-          let h := String.ofList (if lowercaseHost then hc.map asciiToLower else hc)
+          let h := Qed.Str.ofListFast (if lowercaseHost then hc.map asciiToLower else hc)
           if isValidHostname h then some h else none
         match splitCharAux ':' auth [] with
         | [hc] => (checkHost hc).map (·, none)
@@ -378,11 +386,7 @@ def isValidProxyHops (h : Nat) : Bool := h ≤ maxTrustedProxyHops
 /-- Resolve the active compiled-in auth public origin for the current execution mode and environment.
     In production binaries, `origins.dev` is compiled as `none`, so even `--dev` cannot enable dev origins. -/
 def resolveAuthOrigin (origins : EnvMap (Option String)) (devMode : Bool) (activeEnv? : Option DeployEnv) : Option String :=
-  if devMode then origins.dev
-  else match activeEnv? with
-    | some .preview => origins.preview
-    | some .staging => origins.staging
-    | _ => origins.prod
+  origins.resolveActive devMode activeEnv?
 
 /-- Validate a safe project-relative path (no leading `/`/`-`, no `..`/`.`/`~` segments, no trailing `/`, no control/query/backslash chars). -/
 def isValidRelProjectPath (raw : String) : Bool :=
@@ -404,12 +408,7 @@ def isValidTsClientPath (raw : String) : Bool :=
 /-- Resolve the active compiled-in CORS allowlist for the current execution mode and environment.
     In production binaries, `origins.dev` is compiled as `#[]`, so even `--dev` cannot enable dev origins. -/
 def resolveCorsOrigins (origins : EnvMap (Array String)) (devMode : Bool) (activeEnv? : Option DeployEnv) : Option String :=
-  let arr :=
-    if devMode then origins.dev
-    else match activeEnv? with
-      | some .preview => origins.preview
-      | some .staging => origins.staging
-      | _ => origins.prod
+  let arr := origins.resolveActive devMode activeEnv?
   if arr.isEmpty then none else some (Qed.Str.intercalate "," arr.toList)
 
 theorem isValidCorsOrigin_rejects_wildcard (e : DeployEnv) : isValidCorsOrigin e "*" = false := by
@@ -428,7 +427,7 @@ theorem isValidRelProjectPath_rejects_traversal :
 
 theorem resolveCorsOrigins_dev_stripped_even_with_devFlag (m : EnvMap (Array String)) (e? : Option DeployEnv)
     (hdev : m.dev = #[]) : resolveCorsOrigins m true e? = none := by
-  simp [resolveCorsOrigins, hdev]
+  simp [resolveCorsOrigins, EnvMap.resolveActive, hdev]
 
 theorem resolveCorsOrigins_nondev_ignores_dev_env (m : EnvMap (Array String)) :
     resolveCorsOrigins m false (some .dev) = resolveCorsOrigins m false (some .prod) := rfl
@@ -442,7 +441,7 @@ theorem isValidCsp_rejects_unsafe_eval_and_wildcards :
 
 theorem resolveAuthOrigin_dev_stripped (m : EnvMap (Option String)) (e? : Option DeployEnv)
     (hdev : m.dev = none) : resolveAuthOrigin m true e? = none := by
-  simp [resolveAuthOrigin, hdev]
+  simp [resolveAuthOrigin, EnvMap.resolveActive, hdev]
 
 theorem resolveAuthOrigin_nondev_ignores_dev_env (m : EnvMap (Option String)) :
     resolveAuthOrigin m false (some .dev) = resolveAuthOrigin m false (some .prod) := rfl

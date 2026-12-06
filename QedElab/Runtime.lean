@@ -241,13 +241,16 @@ def elabQedInternalAutoDehydrate : TermElab := fun stx expectedType? => match st
         let goodFields ← Qed.Verify.Core.foldlMeta (getStructureFieldsFlattened env fn (includeSubobjectFields := false)) #[] fun acc f => do
           if (← fieldJsonStatus modelTy f).any Prod.snd then return acc.push f else return acc
         if !goodFields.isEmpty then
-          let saved ← saveState; let preMsgs := (← Core.getMessageLog).toList.length
+          let saved ← saveState; let preMsgs := Qed.Diag.msgLogSize (← Core.getMessageLog)
           let sliceAttempt? ← try
               let dSlice ← elabStructFieldsSlice stx initVal modelTy (goodFields.map (mkIdentFrom stx))
               let fn4 := mkApp4 (Lean.mkConst ``Qed.Internal.App.withDehydrate) modelTy msgTy dSlice appVal
               let pfMVar ← mkFreshExprMVar (← inferType fn4).bindingDomain!
               let unsolved ← Tactic.run pfMVar.mvarId! (runProveDehydrate false); let pf ← instantiateMVars pfMVar
-              if unsolved.isEmpty && !pf.hasExprMVar then if ((← Core.getMessageLog).toList.drop preMsgs).all (·.severity != .error) then pure (some (Lean.mkApp fn4 pf)) else pure none else pure none
+              if unsolved.isEmpty && !pf.hasExprMVar then
+                let curLog ← Core.getMessageLog
+                if !Qed.Diag.hasSliceErr curLog.unreported preMsgs curLog.unreported.size then pure (some (Lean.mkApp fn4 pf)) else pure none
+              else pure none
             catch _ => pure none
           if let some wrapped := sliceAttempt? then return wrapped
           restoreState saved

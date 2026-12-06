@@ -18,7 +18,7 @@ namespace Qed.Server.Db
 open Lean Meta Elab Tactic in
 @[noinline] def elabQedDbProve : Tactic := fun stx => do
   let unfoldNames ← liftMetaM <| Qed.Verify.Core.mapMeta (stx.getArg 2).getSepArgs fun id => resolveGlobalConstNoOverload id
-  let simpNames := Qed.Verify.Core.dbBaseSimpNames.push ``eq_self; let simprocs := #[``Qed.Server.qedReduceStrLen]
+  let simpNames := Qed.Verify.Core.dbBaseSimpNames.push ``eq_self; let simprocs := #[``Qed.Verify.Core.qedReduceStringLength]
   let okOpaque ← Qed.Verify.Core.tryRestoreM false id do
     let g0 ← getMainGoal
     let g1 ← g0.withContext do
@@ -244,15 +244,15 @@ private def validateCrossTableAnyIn (tables : Array ParsedTable) (stx : Syntax) 
             let rs := root.toString
             if rest.isEmpty && (rs == "true" || rs == "false" || rs == "none") then
               pure (mkCIdent (if rs == "none" then `Option.none else if mode == .propInv then (if rs == "true" then ``True else ``False) else (if rs == "true" then ``Bool.true else ``Bool.false)))
-            else if locals.contains rs then pure (qctx.runPure (foldProjTerms ref ⟨mkIdentFrom ref root⟩ rest))
+            else if locals.contains rs then pure (qctx.runPure (foldProjTermsPure ref ⟨mkIdentFrom ref root⟩ rest))
             else if rs == "row" then
               if !allowRow then mkDbErr ref "`row` is not in scope inside `database` `fn` (pass needed row fields as parameters)"
-              pure (qctx.runPure (foldProjTerms ref ⟨rowVar.raw⟩ rest))
-            else if rs == "old" && !rest.isEmpty && oldVar?.isSome then pure (qctx.runPure (foldProjTerms ref ⟨oldVar?.get!.raw⟩ rest))
+              pure (qctx.runPure (foldProjTermsPure ref ⟨rowVar.raw⟩ rest))
+            else if rs == "old" && !rest.isEmpty && oldVar?.isSome then pure (qctx.runPure (foldProjTermsPure ref ⟨oldVar?.get!.raw⟩ rest))
             else if rs == "ctx" then
               let some cv := ctxVar? | mkDbErr ref "`ctx` is only in scope inside `policy ... requires ...` and `database` `fn`"
-              pure (qctx.runPure (foldProjTerms ref ⟨cv.raw⟩ rest))
-            else if allowRow && colNames.contains rs then pure (qctx.runPure do foldProjTerms ref (← `($rowVar.$(mkIdentFrom ref root))) rest)
+              pure (qctx.runPure (foldProjTermsPure ref ⟨cv.raw⟩ rest))
+            else if allowRow && colNames.contains rs then pure (qctx.runPure do foldProjTermsPure ref (← `($rowVar.$(mkIdentFrom ref root))) rest)
             else if rest.isEmpty && snapVar?.isSome && tables.any (·.tableName == rs) then pure (qctx.runPure `($(snapVar?.get!).$(mkIdentFrom ref root)))
             else pure ⟨id.raw⟩
       return if mode == .propInv && comps != [`true] && comps != [`false] then qctx.runPure `(qedAsProp($t)) else t
@@ -605,7 +605,7 @@ private def optSqlStr (ps : Array String) : Term := quote (if ps.isEmpty then no
 
 @[noinline] private def mkColSchemaTermPure (tableName : String) (colNames : Array String) (col : ParsedCol) : PureQuotM Term := do
   let refT ← match col.refs? with
-    | some (rt, rc) => mkOptTerm (some (← mkPairTerm (← mkSqlIdentTermPure (stxIdStr rt)) (← mkSqlIdentTermPure (stxIdStr rc))))
+    | some (rt, rc) => mkOptTermPure (some (← mkPairTerm (← mkSqlIdentTermPure (stxIdStr rt)) (← mkSqlIdentTermPure (stxIdStr rc))))
     | none => pure (mkCIdent `Option.none)
   let onDelT := mkCIdent <| match col.onDelete with
     | .noAction => `Qed.Server.Db.OnDeleteAction.noAction | .cascade => `Qed.Server.Db.OnDeleteAction.cascade
@@ -1167,9 +1167,9 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
     (migEp? : Option Term) (migEnvMap? : Option (Qed.Cloud.EnvMap Term)) (rlsFns : Array RlsFnSchema)
     (tableSchemaTerms backfillTerms : Array Term) : PureQuotM (Array (TSyntax `command)) := do
   let mkDb (s : Name) := mkIdentFrom dbIdent (dbName ++ s); let (configId, ensureId, mId) := (mkDb `config, mkDb `ensureSchema, mkIdent `m)
-  let envEndpointsTerm ← mkOptTerm <| ← if hasExplicitEnv then
+  let envEndpointsTerm ← mkOptTermPure <| ← if hasExplicitEnv then
       some <$> mkAppC `Qed.Cloud.EnvMap.mk #[resolved.dev.1, resolved.preview.1, resolved.staging.1, resolved.prod.1] else pure none
-  let migEnvEndpointsTerm ← mkOptTerm <| ← match migEnvMap? with
+  let migEnvEndpointsTerm ← mkOptTermPure <| ← match migEnvMap? with
     | some mm => some <$> mkAppC `Qed.Cloud.EnvMap.mk #[mm.dev, mm.preview, mm.staging, mm.prod]
     | none => pure none
   let rlsFnTerms ← Lang.mapPQ rlsFns mkRlsFnSchemaTermPure
@@ -1178,9 +1178,9 @@ private def tablePolicyNames (t : ParsedTable) : Array String :=
     t.indexes.foldl (init := acc1) fun a idx => match idx.method? with
       | some (mId, _) => match stxIdStr mId with | "hnsw" | "ivfflat" => pushUnique a "vector" | "trgm" => pushUnique a "pg_trgm" | _ => a
       | none => a
-  let cfgVal ← mkAppC `Qed.Server.Db.DbConfig.mk #[Syntax.mkStrLit dbShort, resolved.prod.1, ← mkOptTerm devEp?, envEndpointsTerm,
+  let cfgVal ← mkAppC `Qed.Server.Db.DbConfig.mk #[Syntax.mkStrLit dbShort, resolved.prod.1, ← mkOptTermPure devEp?, envEndpointsTerm,
     quote isManaged, ← mkListTerm tableSchemaTerms, ← mkListTerm backfillTerms, quote false, ← mkStrListPure exts,
-    ← mkOptTerm migEp?, migEnvEndpointsTerm, ← mkListTerm rlsFnTerms]
+    ← mkOptTermPure migEp?, migEnvEndpointsTerm, ← mkListTerm rlsFnTerms]
   let tblMetaTerms ← Lang.mapPQ tables fun t => do
     let sub (leaf : Name) := mkIdentFrom t.ident (dbName ++ t.ident.getId ++ leaf)
     let (hasR, hasI, hasU, hasD) := (!t.readPols.isEmpty, !t.insertPols.isEmpty, !t.updatePols.isEmpty, !t.deletePols.isEmpty)

@@ -675,6 +675,7 @@ private def classifyQedjsError (out : String) : BuildStatus :=
 
 structure BuildHooks where
   startVerify? : Option (String → Array String → Bool → Bool → IO (Option (Option QedjsEnv × Array String × Bool × List (Task (Except IO.Error Bool))))) := none
+  migrateDev?  : Option (String → IO Bool) := none
   onDevReload  : IO Unit := pure ()
 
 @[noinline] private def verifyServerOnlyPhase (q : QedjsEnv) (mod : String) (genDir modOlean : FilePath) (emitDeploy : Bool)
@@ -872,16 +873,17 @@ def cmdManifest (args : List String) : IO UInt32 := do
 
 private structure ManifestServerOpts where
   (shortName? clientOut? staticDir? : Option String := none)
-  (hasAuth : Bool := false)
+  (hasAuth hasDatabases : Bool := false)
 
 private def readManifestServerOpts (dir : FilePath) : IO ManifestServerOpts := do
   let some raw ← readTrimmed? (dir / "qed_deploy.json") | return {}
   let .ok j := Qed.Json.parse raw | return {}
   let hasAuth := (j.get? "auth").any (fun | .obj _ => true | _ => false)
+  let hasDatabases := (j.get? "databases").any (fun | .arr xs => !xs.isEmpty | _ => false)
   match j.get? "server" with
   | some sj@(.obj _) =>
-      return { shortName? := sj.strAt? "shortName", clientOut? := sj.strAt? "client", staticDir? := sj.strAt? "static", hasAuth }
-  | _ => return { hasAuth }
+      return { shortName? := sj.strAt? "shortName", clientOut? := sj.strAt? "client", staticDir? := sj.strAt? "static", hasAuth, hasDatabases }
+  | _ => return { hasAuth, hasDatabases }
 
 private def resolveDeclaredStaticDir (mOpts : ManifestServerOpts) (fallback : FilePath) : FilePath :=
   match mOpts.staticDir? with
@@ -971,6 +973,12 @@ private def refreshDevTsClient (mod? : Option String) (mOpts : ManifestServerOpt
       let (ok, out) ← emitTsClientWith q mod cOut mOpts.shortName? (skipVerify := true)
       if ok then IO.println (green s!"✓ {out.cliTrim}") else IO.eprintln (yellow s!"! client codegen: {out.cliTrim}")
 
+private def runDevMigrateIfNeeded (hooks : BuildHooks) (mod? : Option String) (mOpts : ManifestServerOpts) : IO Unit := do
+  if mOpts.hasDatabases then
+    if let some runMig := hooks.migrateDev? then
+      let mod ← mod?.elim jsRoot pure
+      if !(← runMig mod) then IO.eprintln (yellow "! `qed migrate --env dev` failed; fix the schema/DB error and save or run `qed migrate`")
+
 @[noinline] private partial def devWatchLoop (hooks : BuildHooks) (qh : FilePath) (port sseUrl : String) (portNum : UInt16)
     (sse? : Option Watch.DevSseServer) (devEnv : Array (String × Option String)) (mod? : Option String) (st : DevWatchState) : IO UInt32 := do
   let (st, leanChg, cssChg, rtChg) ← match st.watcher? with
@@ -993,6 +1001,7 @@ private def refreshDevTsClient (mod? : Option String) (mOpts : ManifestServerOpt
         let nowNative ← (devDir / "server").pathExists
         let srvChanged ← orB (st.isNative != nowNative || nextStaticDir != st.curStaticDir) (andB nowNative ((prevSrv != ·) <$> mtimeNs (devDir / "server")))
         let st ← if srvChanged then
+            runDevMigrateIfNeeded hooks mod? mOpts
             st.curServer.kill; discard <| st.curServer.wait; let (restarted, nat) ← spawnDevChild nextStaticDir port devEnv; waitHealthy portNum
             pure { st with curServer := restarted, isNative := nat, curStaticDir := nextStaticDir }
           else pure st
@@ -1022,6 +1031,7 @@ private def refreshDevTsClient (mod? : Option String) (mOpts : ManifestServerOpt
   let staticDir := resolveDeclaredStaticDir mOpts devDir
   let (devEnv, devAuthNote) ← if initOk then
       refreshDevTsClient mod? mOpts
+      runDevMigrateIfNeeded hooks mod? mOpts
       let auth ← if ← andB mOpts.hasAuth ((·.isNone) <$> env "QED_AUTH_ISSUER") then
           let ap ← Qed.Server.Prim.freePort
           discard <| IO.Process.spawn { cmd := (← IO.appPath).toString, args := #["dev-auth", toString ap.toNat], stdin := .null, stdout := .null, stderr := .inherit }

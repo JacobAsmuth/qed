@@ -1060,7 +1060,7 @@ private def runPrincipalSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
       c.check "[principal] cron/cleanup returned deleted:1" (resp?.any fun r => r.status == 200 && hasSubstr ((String.fromUTF8? r.body).getD "") "\"deleted\":1")
     let rls := DbChecks.PrincipalDb.rlsDdl
     let onceRc ←
-      if !(← Native.initDatabases #[DbChecks.PrincipalDb.config]) then pure (1 : UInt32)
+      if !(← Native.migrateDatabase DbChecks.PrincipalDb.config).isOk || !(← Native.initDatabases #[DbChecks.PrincipalDb.config]) then pure (1 : UInt32)
       else Native.runServerJobsOnly "BuildJobSrv" (some DbChecks.PrincipalDb.config) () DbChecks.BuildJobSrv.jobs ["--once"]
     c.checkAll [
       ("[principal] runServerJobsOnly --once exits 0 on LocalPg", onceRc == 0),
@@ -2002,6 +2002,14 @@ private def runTwoRoleSecDefPgSuite (c : TestChecker) : IO Unit := do
                   let modPlan := Migrate.planMigration liveMod updatedSnap
                   c.check "[two-role-pg] modified fn emits syncRlsFn op" (modPlan.ops.any fun | .syncRlsFn f => f.name == "isOperator" | _ => false)
 
+              -- 7. Two-role `_qed_auth_users` existence & INSERT/DELETE privilege verification
+              c.checkErrContains "[two-role-pg] verifyAuthUsersTable rejects missing _qed_auth_users" (← MigrateExec.verifyAuthUsersTable appUrl false targetSnap.name) "missing required table"
+              c.expectOk "[two-role-pg] executeMigrationPlan with hasAuthUsers creates & grants _qed_auth_users"
+                (← MigrateExec.executeMigrationPlan migUrl { targetSnap with hasAuthUsers := true } [] { runtimeRole? := some "qed_app" }) fun _ => do
+                  c.expectOk "[two-role-pg] verifyAuthUsersTable passes after migration" (← MigrateExec.verifyAuthUsersTable appUrl false targetSnap.name) fun () => pure ()
+                  c.expectOk "[two-role-pg] revoke INSERT on _qed_auth_users" (← PgWire.execDdl migUrl "REVOKE INSERT ON TABLE \"_qed_auth_users\" FROM \"qed_app\"") fun () => do
+                    c.checkErrContains "[two-role-pg] verifyAuthUsersTable catches missing INSERT privilege" (← MigrateExec.verifyAuthUsersTable appUrl false targetSnap.name) "INSERT/DELETE privileges"
+
 rollback_env qedServerMain DbChecks.BuildJobSrv
 rollback_env qedServerMain DbChecks.PrincipalApi
 
@@ -2014,9 +2022,10 @@ public def run : IO Bool := do
       runTasks [
         checkLeakGate c "QedTests.DbChecks" #["DbChecks.VaultDb.config", "DbChecks.VaultDb.secrets", "DbChecks.VaultDb.ensureSchema", "DbChecks.VaultDb.ddl", "DbChecks.VaultDb.rlsDdl", "DbChecks.VaultApi.dispatchM", "DbChecks.VaultApi.createNote_handler", "DbChecks.RichTypesApi.dispatchM", "DbChecks.RichTypesApi.searchVectorOwned_handler", "DbChecks.RichTypesApi.searchVectorPublic_handler", "DbChecks.RichTypesApi.searchFts_handler", "DbChecks.RichTypesApi.findByTagAndJson_handler", "DbChecks.RichTypesApi.filterRegexAndCoalesce_handler", "DbChecks.AnalyticsApi.dispatchM", "DbChecks.AnalyticsApi.employeesWithManager_handler", "DbChecks.AnalyticsApi.ordersWithRates_handler", "DbChecks.AnalyticsApi.orgsFullJoinTargets_handler", "DbChecks.AnalyticsApi.allNamesUnion_handler", "DbChecks.AnalyticsApi.paidOrBigOrders_handler", "DbChecks.AnalyticsApi.avgOrderPrice_handler", "DbChecks.AnalyticsApi.orgStatsMulti_handler", "DbChecks.AnalyticsApi.publicOrgTotals_handler", "DbChecks.AnalyticsApi.top2OrdersPerOrg_handler", "DbChecks.AnalyticsApi.publicTopOrderPerOrg_handler", "DbChecks.AnalyticsApi.folderSubtree_handler", "DbChecks.AnalyticsApi.orgsWithOrderStats_handler", "DbChecks.AnalyticsApi.orgsWithPaidTitles_handler"],
         runMovedDbChecks c,
-        withTestPgDb c "[pg-vault] provision DB" "vault" fun vaultUrl =>
-          withNativeServer c "[pg-vault] native server healthy" dir (dbEnv vaultUrl) (dev := true) (workers := 2) fun srv =>
-            runVaultSuite c "pg-vault" srv vaultUrl aliceTok bobTok (testRestart := true),
+        withTestPgDb c "[pg-vault] provision DB" "vault" fun vaultUrl => do
+          c.expectOk "[pg-vault] migrate VaultDb" (← MigrateExec.executeMigrationPlan vaultUrl (Migrate.DbSchemaSnap.ofDbConfig DbChecks.VaultDb.config)) fun _ =>
+            withNativeServer c "[pg-vault] native server healthy" dir (dbEnv vaultUrl) (dev := true) (workers := 2) fun srv =>
+              runVaultSuite c "pg-vault" srv vaultUrl aliceTok bobTok (testRestart := true),
         withTestPgDb c "[pg-shop] provision DB" "shop" fun shopUrl => runShopDirectSuite c "pg-shop" shopUrl,
         withTestPgDb c "[enc-db] provision DB" "enc_vault" fun encUrl => runEncryptedColumnSuite c encUrl,
         withTestPgDb c "[enc-rot] provision DB" "rot_vault" fun rotUrl => runKeyRotationAndMetaSuite c rotUrl,

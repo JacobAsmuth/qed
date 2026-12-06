@@ -138,7 +138,7 @@ def grantTwoRoleRuntimePrivileges (migUrl : String) (ssrfGuard : Bool) (runtimeR
     (rlsFns.map fun fn => s!"GRANT EXECUTE ON FUNCTION \"public\".{quotePgIdent fn.sqlName}({fn.paramSig}) TO {qRole}") ++
     narrowGrants ++
     (if hasMigTbl then [s!"GRANT SELECT ON TABLE \"_qed_migrations\" TO {qRole}"] else []) ++
-    (if hasAuthTbl then [s!"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE \"_qed_auth_users\" TO {qRole}"] else [])
+    (if hasAuthTbl then [s!"GRANT SELECT, INSERT, DELETE ON TABLE \"_qed_auth_users\" TO {qRole}"] else [])
   if !stmts.isEmpty then liftE (PgWire.execDdl migUrl (";\n".intercalate stmts ++ ";\n") ssrfGuard)
 
 /-! ### 2. Deep PostgreSQL Catalog Introspection & Startup Verification -/
@@ -224,14 +224,19 @@ def verifyDatabaseSchema (url : String) (ssrfGuard : Bool) (cfg : DbConfig) (req
       let errs := verifyRuntimeCompat live cfg requireAuthUsers
       if errs.isEmpty then return .ok ()
       let extra := if errs.length > 6 then s!" (+{errs.length - 6} more)" else ""
-      return .error (ApiError.internal s!"database `{cfg.name}` schema mismatch in prod: {"; ".intercalate (errs.take 6)}{extra}. Run `qed migrate` before starting the server.")
+      return .error (ApiError.internal s!"database `{cfg.name}` schema mismatch: {"; ".intercalate (errs.take 6)}{extra}. Run `qed migrate` before starting the server.")
 
 def verifyAuthUsersTable (url : String) (ssrfGuard : Bool) (dbName : String) : IO (Except ApiError Unit) := do
-  match ← PgWire.execParameterized url hasAuthUsersSql #[] ssrfGuard (isReadOnly := true) with
+  let sql := "SELECT has_table_privilege(current_user, c.oid, 'INSERT') AND has_table_privilege(current_user, c.oid, 'DELETE') " ++
+    "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = '_qed_auth_users'"
+  match ← PgWire.execParameterized url sql #[] ssrfGuard (isReadOnly := true) with
   | .error e => return .error (ApiError.internal s!"database `{dbName}` read-only `_qed_auth_users` check failed: {e}")
   | .ok res =>
-      if !res.rows.isEmpty then return .ok ()
-      else return .error (ApiError.internal s!"database `{dbName}` missing required table `_qed_auth_users` in prod. Run `qed migrate` before starting the server.")
+      if res.rows.isEmpty then
+        return .error (ApiError.internal s!"database `{dbName}` missing required table `_qed_auth_users`. Run `qed migrate` before starting the server.")
+      else if !(res.rows[0]?.map (cellBool · 0) |>.getD false) then
+        return .error (ApiError.internal s!"database `{dbName}` runtime role lacks INSERT/DELETE privileges on `_qed_auth_users`. Run `qed migrate` before starting the server.")
+      else return .ok ()
 
 /-! ### 3. Advisory Lock (64-bit + Heartbeat), Migration Ledger & Retry Runner -/
 

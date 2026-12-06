@@ -153,6 +153,9 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
           let issuerUrl := s!"http://127.0.0.1:{devAuthPort}"
           let postTokenForm (pairs : List (String × String)) := httpReq devAuthPort "POST" "/token" #[("Content-Type", "application/x-www-form-urlencoded")] (encodeFormBody pairs).toUTF8
           withTestPgDb c "AuthApp test PostgreSQL database provisioned" "auth_notes" fun authDbUrl => do
+            match ← Db.MigrateExec.executeMigrationPlan authDbUrl (Db.Migrate.DbSchemaSnap.ofDbConfig AuthChecks.AuthNotesDb.config [] true) with
+            | .error e => c.check "AuthApp test DB migrated" false e; return
+            | .ok _ => c.check "AuthApp test DB migrated" true
             withNativeServer c "AuthApp native server started cleanly" outDir #[("QED_AUTH_ISSUER", some issuerUrl), ("QED_AUTH_AUDIENCE", some "qed-cloud-test"),
                 ("QED_AUTH_CLIENT_ID", some "qed-cloud-test"), ("AUTH_NOTES_DB_URL", some authDbUrl)] (dev := true) (workers := 0) fun appProc => do
               c.checkStatus "unauthenticated /_qed/auth/me returns 401" (← httpReq appProc.port "GET" "/_qed/auth/me") 401
@@ -320,7 +323,10 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
         let (legacyTok, validV1, expiredV1) := (← signLegacySessionToken strictSec "usr_legacy", ← signExpiringSessionToken strictSec "usr_v1" (nowS + 3600), ← signExpiringSessionToken strictSec "usr_exp" 1)
         let mintInst := withMockEnvInst (inferInstance : MonadServer IO) fun v => pure (if v == "QED_AUTH_SECRET" then some strictSec else none)
         let validV3 := match ← @Qed.Server.mintBearerToken IO _ mintInst "usr_v3" 3600 "QED_AUTH_SECRET" with | .ok t => t | .error _ => ""
-        withTestPgDb c "strict AuthApp test PostgreSQL database provisioned" "auth_strict" fun strictDbUrl =>
+        withTestPgDb c "strict AuthApp test PostgreSQL database provisioned" "auth_strict" fun strictDbUrl => do
+          match ← Db.MigrateExec.executeMigrationPlan strictDbUrl (Db.Migrate.DbSchemaSnap.ofDbConfig AuthChecks.AuthNotesDb.config [] true) with
+          | .error e => c.check "strict AuthApp test DB migrated" false e; return
+          | .ok _ => c.check "strict AuthApp test DB migrated" true
           withNativeServer c "strict AuthApp native server healthy" outDir
               #[("QED_DEPLOY_ENV", some "preview"), ("QED_AUTH_ISSUER", some "https://idp.example.com"),
                 ("QED_AUTH_SECRET", some strictSec), ("QED_ALLOWED_ORIGINS", some "https://evil.test"),

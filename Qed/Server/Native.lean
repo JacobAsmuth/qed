@@ -571,15 +571,9 @@ private def checkAllStartup {α β ε : Type} (xs : Array α) (run : α → IO (
   xs.foldlM (init := true) fun ok x => do match ← run x with | .ok _ => return ok | .error e => IO.eprintln (errMsg x e); return false
 def verifyRequiredSecrets (secrets : Array String) : IO Bool :=
   checkAllStartup secrets requireSecretEnv fun name _ => s!"✗ missing required secret `{name}` (set `{name}` before starting the server)"
-private def shouldReadOnlyVerifyOnBoot : IO Bool := do
-  let (rawEnv?, onCr) ← loadDeployEnvFlags
-  return match rawEnv?.bind fun s => Qed.Cloud.DeployEnv.parse? (trimWs s).toLower with
-    | some .prod | some .staging => true | some .dev | some .preview => false | none => onCr
-
-def initDatabases (dbs : Array Db.DbConfig) : IO Bool := do
-  let readOnly ← shouldReadOnlyVerifyOnBoot
-  checkAllStartup dbs (fun cfg => if readOnly then withResolvedDb cfg none fun tr => Db.MigrateExec.verifyDatabaseSchema tr.url tr.ssrfGuard cfg else (·.map fun _ => ()) <$> migrateDatabase cfg)
-    fun cfg e => s!"✗ database `{cfg.name}` initialization failed: {e.message}"
+def initDatabases (dbs : Array Db.DbConfig) : IO Bool :=
+  checkAllStartup dbs (fun cfg => withResolvedDb cfg none fun tr => Db.MigrateExec.verifyDatabaseSchema tr.url tr.ssrfGuard cfg)
+    fun cfg e => s!"✗ database `{cfg.name}` schema check failed: {e.message}"
 
 def NativeDbHooks.live : NativeDbHooks := {
   mkCache := fun p => some <$> mkDbResolveCache p
@@ -608,11 +602,7 @@ def NativeDbHooks.live : NativeDbHooks := {
         | .error e => (if conn'.healthy then putPgTx tid (.active dbCfg conn') else Db.PgWire.releaseConn conn'); return .error (ApiError.internal e)
   dbTxCommit := fun tid => withPgTx tid (finishPgTxEntry · "COMMIT")
   dbTxRollback := fun tid => do if let some entry ← popPgTx tid then discard <| finishPgTxEntry entry "ROLLBACK"
-  ensureAuthUsers := fun cfg => do
-    let ro ← shouldReadOnlyVerifyOnBoot
-    withResolvedDb cfg none fun tr =>
-      if ro then Db.MigrateExec.verifyAuthUsersTable tr.url tr.ssrfGuard cfg.name
-      else mapApi (Db.PgWire.execDdl tr.url "CREATE TABLE IF NOT EXISTS \"_qed_auth_users\" (\"sub\" TEXT PRIMARY KEY, \"created_at\" BIGINT NOT NULL)" tr.ssrfGuard)
+  ensureAuthUsers := fun cfg => withResolvedDb cfg none fun tr => Db.MigrateExec.verifyAuthUsersTable tr.url tr.ssrfGuard cfg.name
   claimAuthUser := fun cfg sub => withResolvedDb cfg none fun tr => do
     (·.map (!·.rows.isEmpty)) <$> mapApi (Db.PgWire.execParameterized tr.url "INSERT INTO \"_qed_auth_users\" (\"sub\", \"created_at\") VALUES ($1, $2) ON CONFLICT (\"sub\") DO NOTHING RETURNING \"sub\"" #[.text sub, .int (Int.ofNat (← Prim.nowMs).toNat)] tr.ssrfGuard)
   releaseAuthUser := fun cfg sub => do if let .ok tr ← resolveDbConfig cfg then discard <| Db.PgWire.execParameterized tr.url "DELETE FROM \"_qed_auth_users\" WHERE \"sub\" = $1" #[.text sub] tr.ssrfGuard }
@@ -976,7 +966,7 @@ private def isBlockingRpcPath (methods : Array String) (pathOnly : String) (pfxB
       spec.clientSecretEnv?.elim fm.requiredSecrets fun sec => if fm.requiredSecrets.contains sec then fm.requiredSecrets else fm.requiredSecrets.push sec else fm.requiredSecrets
   if !(← verifyRequiredSecrets reqSecrets) then return 1
   if fm.authHookFlags.1 then if let (some dbCfg, some db) := (fm.primaryDb?, caps.db?) then
-    if let .error e ← db.ensureAuthUsers dbCfg then IO.eprintln s!"✗ failed to initialize `_qed_auth_users` table: {e.message}"; return 1
+    if let .error e ← db.ensureAuthUsers dbCfg then IO.eprintln s!"✗ `_qed_auth_users` schema check failed: {e.message}"; return 1
   let loop ← initHttpLoopCtx fm.staticDir fm.devMode fm.csp
   let authOrigin? := Qed.Cloud.resolveAuthOrigin fm.authPublicOrigins fm.devMode activeEnv?
   let oidcRt? ← match fm.authSpec?, caps.oidc? with | some spec, some hooks => hooks.initRuntime spec loop.cfg.authSecrets fm.devMode authOrigin? | _, _ => pure none

@@ -166,14 +166,14 @@ private def runTrustBoundaryChecks (c : TestChecker) (root : FilePath) (scratch 
     IO.FS.writeFile (nmDir / "qed_rt.mjs") (← IO.FS.readFile (root / "runtime" / "qed_rt.mjs"))
     let nmJs := nmDir / "out.mjs"
     let nmEnv := #[("LEAN_PATH", some s!"{nmDir}:{lp}")]
-    let (nmCode, nmOut, nmErr) ← runCmd qedjs #["--no-verify-cache", "--skip-qed", "--verify-mods", "NonModElabSpec", "--rt", (root / "runtime" / "qed_rt.mjs").toString, nmJs.toString, "NonModElabSpec", "--", "testElabSpecs:testElabSpecs"] (cwd := some root) (env := nmEnv)
+    let (nmCode, nmOut, nmErr) ← runCmd qedjs #["--no-verify-cache", "--verify-mods", "NonModElabSpec", "--rt", (root / "runtime" / "qed_rt.mjs").toString, nmJs.toString, "NonModElabSpec", "--", "testElabSpecs:testElabSpecs"] (cwd := some root) (env := nmEnv)
     c.check "qedjs resolves stubbed QedElab specializations for non-module app" (nmCode == 0) (nmOut ++ nmErr)
     if nmCode == 0 then
       let (nc, no, ne) ← runCmd "node" #["--input-type=module", "-e", s!"import \{ testElabSpecs } from '{nmJs}'; if (testElabSpecs() !== 1) process.exit(1); console.log('OK');"]
       c.check "emitted JS from QedElab specialization fallback executes cleanly in Node" (nc == 0 && no.contains "OK") (no ++ ne)
   let (snComp, snCompErr) ← compileTempLeanMod nmDir "SneakNonModElab" "import Qed\nimport QedElab.Diag\ndef sneak : Nat := Qed.Diag.editDistance \"a\" \"b\"\n" lp
   if snComp == 0 then
-    let (sc, so, se) ← runCmd qedjs #["--no-verify-cache", "--skip-qed", "--skip-verify", (nmDir / "sneak.mjs").toString, "SneakNonModElab", "--", "sneak:sneak"] (cwd := some root) (env := #[("LEAN_PATH", some s!"{nmDir}:{lp}")])
+    let (sc, so, se) ← runCmd qedjs #["--no-verify-cache", "--skip-verify", (nmDir / "sneak.mjs").toString, "SneakNonModElab", "--", "sneak:sneak"] (cwd := some root) (env := #[("LEAN_PATH", some s!"{nmDir}:{lp}")])
     c.check "non-module direct QedElab call still rejected even with --skip-verify" (sc != 0 && (so ++ se).contains "unloaded framework/elaborator constant") (so ++ se)
   else
     c.check "SneakNonModElab fixture compiles" false snCompErr
@@ -275,10 +275,16 @@ public def run : IO Bool := do
       c.check s!"manifest {key} hashed" (isHashedMjs pfx p) p
     forList [("unhashed dist/app.mjs removed", distDir / "app.mjs", false), ("dev client qed_dev.mjs omitted from prod dist", distDir / "qed_dev.mjs", false), ("native dist/server binary built", distDir / "server", true)] fun (lbl, p, want) => do
       c.check lbl ((← p.pathExists) == want)
-    let appJs ← IO.FS.readFile (distDir / dropChars appPath)
+    let appJsFile := distDir / dropChars appPath
+    let appJs ← IO.FS.readFile appJsFile
     c.checkAll [("app bundle contains qed_init", appJs.contains "qed_init"), ("app bundle exports qed_dehydrate for HMR", appJs.contains "qed_dehydrate"),
       ("minified prod app.mjs removes _g0 internal prefix", !appJs.contains "function _g0(" && !appJs.contains "const _g0 "),
-      ("minified prod app.mjs strips /* comments */", !appJs.contains "/* "), ("minified prod app.mjs preserves $ runtime calls", appJs.contains "$.")]
+      ("minified prod app.mjs strips /* comments */", !appJs.contains "/* "), ("minified prod app.mjs preserves $ runtime calls", appJs.contains "$."),
+      ("prod app.mjs does not lower initialize decls to throw new Error('unreachable')", !appJs.contains "$.memo(()=>{throw new Error('unreachable');})")]
+    let (bootCode, bootOut, bootErr) ← runCmd "node" #["--input-type=module", "-e",
+      s!"const m = await import('{appJsFile}'); m.__main(0); const r = m.qed_dehydrate(0); if (!r || r.t !== 0 || !String(r.f[0]).includes('1')) \{ console.error('bad dehydrate', r); process.exit(1); } console.log('OK:' + r.f[0]);"]
+    c.check "external prod app.mjs executes __main(0) and qed_dehydrate(0) cleanly in Node (issue #30)"
+      (bootCode == 0 && bootOut.contains "OK:") (bootOut ++ bootErr)
     let secretDir := appDir / "dist-secret"; IO.FS.createDirAll secretDir
     IO.FS.writeFile (secretDir / "leak.txt") "TOP_SECRET_SIBLING"
     discard <| runCmd "ln" #["-s", (secretDir / "leak.txt").toString, (distDir / "escape.txt").toString]
@@ -532,8 +538,8 @@ public def run : IO Bool := do
     let (nvcCode, nvcOut, nvcErr) ← runCmd cli #["check", "--no-verify-cache"] (cwd := some appDir) (env := cleanEnv)
     c.check "qed check --no-verify-cache ignores workspace caches and rejects partial def"
       (nvcCode != 0 && (nvcOut ++ nvcErr).contains "kernel gate:") (nvcOut ++ nvcErr)
-    -- 3. `qedjs --verify-env --skip-qed Lean App` cannot bypass private-decl verification in `App`
-    let (mixCode, mixOut, mixErr) ← runCmd "lake" #["env", qedjs, "--no-verify-cache", "--verify-env", "--skip-qed", "Lean", "App"] (cwd := some appDir) (env := cleanEnv)
+    -- 3. `qedjs --verify-env Lean App` cannot bypass private-decl verification in `App`
+    let (mixCode, mixOut, mixErr) ← runCmd "lake" #["env", qedjs, "--no-verify-cache", "--verify-env", "Lean", "App"] (cwd := some appDir) (env := cleanEnv)
     c.check "qedjs --verify-env Lean App does not bypass private partial decl check in App"
       (mixCode != 0 && (mixOut ++ mixErr).contains "spin") (mixOut ++ mixErr)
     if let .error e ← IO.wait tSide then throw e

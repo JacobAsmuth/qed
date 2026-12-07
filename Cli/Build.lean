@@ -614,7 +614,7 @@ private def classifyQedjsError (out : String) : BuildStatus :=
 
 @[noinline] private def buildClientPhase (q : QedjsEnv) (mod : String) (clientAppExpr? cssAppExpr? : Option String)
     (fwRoot outDir genDir rtPath modOlean : FilePath) (prod wantMap sameClient emitDeploy : Bool)
-    (verifyTarget? : Option (Array String × Bool)) (noVerifyCache : Bool := false) : IO (Except BuildStatus (Bool × List String)) := do
+    (verifyTarget? : Option (Array String)) (noVerifyCache : Bool := false) : IO (Except BuildStatus (Bool × List String)) := do
   let drvOlean := fwRoot / ".lake" / "build" / "lib" / "lean" / "Qed" / "Driver.olean"
   let jsDeps := #[q.bin, rtPath, modOlean] ++ (if ← andB clientAppExpr?.isSome drvOlean.pathExists then #[drvOlean] else #[])
   let (appMjs, appMap, cssPath, cssMetaPath, deployBasePath) := (outDir / "app.mjs", outDir / "app.mjs.map", outDir / "styles.css", genDir / "css_meta.txt", genDir / "deploy_base.json")
@@ -628,10 +628,10 @@ private def classifyQedjsError (out : String) : BuildStatus :=
     else pure none
   let cacheArgs := if noVerifyCache then #["--no-verify-cache"] else #[]
   if let some res := cached? then
-    if let some (vMods, skipFw) := verifyTarget? then
-      if !(← q.run (cacheArgs ++ #["--verify-env"] ++ (if skipFw then #["--skip-qed"] else #[]) ++ vMods) (quiet := true)) then return .error .verifyFailed
+    if let some vMods := verifyTarget? then
+      if !(← q.run (cacheArgs ++ #["--verify-env"] ++ vMods) (quiet := true)) then return .error .verifyFailed
     return .ok res
-  let vArgs := verifyTarget?.elim #[] fun (vMods, skipFw) => (if skipFw then #["--skip-qed"] else #[]) ++ #["--verify-mods", ",".intercalate vMods.toList]
+  let vArgs := verifyTarget?.elim #[] fun vMods => #["--verify-mods", ",".intercalate vMods.toList]
   let (runArgs, modsArg, entriesArg) := clientAppExpr?.elim (#[], #[mod], driverEntries) fun e => (#["--run-app", e], #[mod, "Qed.Driver"], driverEntriesNoMain)
   let args := cacheArgs ++ (if prod then #["--min"] else #[]) ++ (if wantMap then #["--sourcemap"] else #[]) ++ #["--rt", rtPath.toString] ++ runArgs ++
     (cssAppExpr?.elim #[] fun e => #["--css", cssPath.toString, e]) ++ (if emitDeploy then #["--deploy-manifest", deployBasePath.toString, mod] else #[]) ++ vArgs ++
@@ -679,33 +679,32 @@ private def classifyQedjsError (out : String) : BuildStatus :=
   if !ok then removeIfExists srvTmp; return (false, false) else return (true, true)
 
 structure BuildHooks where
-  startVerify? : Option (String → Array String → Bool → Bool → IO (Option (Option QedjsEnv × Array String × Bool × List (Task (Except IO.Error Bool))))) := none
+  startVerify? : Option (String → Array String → Bool → Bool → IO (Option (Option QedjsEnv × Array String × List (Task (Except IO.Error Bool))))) := none
   migrateDev?  : Option (String → IO Bool) := none
   onDevReload  : IO Unit := pure ()
 
 @[noinline] private def verifyServerOnlyPhase (q : QedjsEnv) (mod : String) (genDir modOlean : FilePath) (emitDeploy : Bool)
-    (verifyTarget? : Option (Array String × Bool)) (noVerifyCache : Bool := false) : IO (Except BuildStatus (Bool × List String)) := do
+    (verifyTarget? : Option (Array String)) (noVerifyCache : Bool := false) : IO (Except BuildStatus (Bool × List String)) := do
   let cacheArgs := if noVerifyCache then #["--no-verify-cache"] else #[]
   let deployBasePath := genDir / "deploy_base.json"
-  let skipFw := (verifyTarget?.map Prod.snd).getD true
-  let vMods := (verifyTarget?.map Prod.fst).getD #[mod]
+  let vMods := verifyTarget?.getD #[mod]
   if emitDeploy then
     if verifyTarget?.isNone && !noVerifyCache then
       if ← isUpToDate deployBasePath #[q.bin, modOlean] then return .ok (false, [])
     let modsArg := if vMods.contains mod then vMods else vMods.push mod
-    let args := cacheArgs ++ (if skipFw then #["--skip-qed"] else #[]) ++ #["--emit-deploy-manifest", deployBasePath.toString, mod] ++ modsArg
+    let args := cacheArgs ++ #["--emit-deploy-manifest", deployBasePath.toString, mod] ++ modsArg
     let (ok, out) ← q.runOut args (quiet := true)
     if !ok then return .error (classifyQedjsError out)
     return .ok (false, [])
-  if let some (mods, sf) := verifyTarget? then
-    let args := cacheArgs ++ #["--verify-env"] ++ (if sf then #["--skip-qed"] else #[]) ++ mods
+  if let some mods := verifyTarget? then
+    let args := cacheArgs ++ #["--verify-env"] ++ mods
     let (ok, out) ← q.runOut args (quiet := true)
     if !ok then return .error (classifyQedjsError out)
   return .ok (false, [])
 
 @[noinline] private def buildWithNativeServer (mod : String) (clientAppExpr? cssAppExpr? serverMainSrc? : Option String)
     (outDir : FilePath) (prod alreadyBuilt cObjsBuilt wantMap : Bool) (sseUrl : String)
-    (emitDeploy : Bool := false) (verifyTarget? : Option (Array String × Bool) := none)
+    (emitDeploy : Bool := false) (verifyTarget? : Option (Array String) := none)
     (postTasks : List (Task (Except IO.Error Bool)) := []) (qedjs? : Option QedjsEnv := none)
     (prebuilt : Bool := false) (noVerifyCache : Bool := false) : IO BuildStatus := do
   let isServerOnly := clientAppExpr?.isNone && cssAppExpr?.isNone && serverMainSrc?.isSome
@@ -786,7 +785,7 @@ private def isModuleFile (mod : String) : IO Bool := do
   go 0 128
 
 private def buildJsStatus (outDir : FilePath) (prod : Bool) (alreadyBuilt cObjsBuilt fastClientDev sourceMap : Bool := false)
-    (sseUrl : String := "") (mod? : Option String := none) (emitDeploy : Bool := false) (verifyTarget? : Option (Array String × Bool) := none)
+    (sseUrl : String := "") (mod? : Option String := none) (emitDeploy : Bool := false) (verifyTarget? : Option (Array String) := none)
     (postTasks : List (Task (Except IO.Error Bool)) := []) (qedjs? : Option QedjsEnv := none)
     (prebuilt : Bool := false) (noVerifyCache : Bool := false) : IO BuildStatus := do
   let mod ← mod?.elim jsRoot pure
@@ -904,8 +903,8 @@ private def resolveDeclaredStaticDir (mOpts : ManifestServerOpts) (fallback : Fi
       | .raw => pure (if mod?.isSome then #[mod] else #[])
       | .ssr _ | .server _ => pure ((if mod?.isSome then #[mod] else #[]) ++ (← cObjs ()))
       | _ => pure ((if mod?.isSome then #[mod] else #[]) ++ #["Qed.Driver"] ++ (← cObjs ()))
-    let some (q?, vMods, skipFw, post) ← startVer mod extraLakeTargets prod noVerifyCache | do IO.eprintln (red "✗ verification failed"); return 1
-    pure (true, !extraLakeTargets.isEmpty, some (vMods, skipFw), post, q?)
+    let some (q?, vMods, post) ← startVer mod extraLakeTargets prod noVerifyCache | do IO.eprintln (red "✗ verification failed"); return 1
+    pure (true, !extraLakeTargets.isEmpty, some vMods, post, q?)
   let outDir := outDir?.getD (if prod then distDir else devDir)
   if outDir?.isNone then step s!"compiling Lean → {outDir}/"
   match ← buildJsStatus outDir prod alreadyBuilt cObjsBuilt false wantMap "" (some mod) true verifyTarget? postTasks q? effPrebuilt noVerifyCache with

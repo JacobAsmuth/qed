@@ -1089,7 +1089,7 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
     "    requires auth(uid)\n    return await db.notes.where(r => r.ownerId == uid).count()?\n"
   let (fc, ferr) ← compileMod "RlsGateFixture" fixtureSrc
   if fc != 0 then c.check "[rls-gate] compile base fixture" false ferr; return
-  let (pc, pout, perr) ← runCmd qedjs #["--verify-env", "--skip-qed", "RlsGateFixture"] (env := env)
+  let (pc, pout, perr) ← runCmd qedjs #["--verify-env", "RlsGateFixture"] (env := env)
   c.check "[rls-gate] positive control passes --verify-env" (pc == 0) (pout ++ perr)
   let attacks : List (String × String × String) := [
     ("direct_dbExec",
@@ -1184,7 +1184,7 @@ private def runRlsGateNegativeSuite (c : TestChecker) (tmpDir : String) : IO Uni
     String.intercalate "\n" (attacks.map fun (_, src, _) => src)
   let (ac, aerr) ← compileMod "RlsGateAttacks" atkSrc
   if ac != 0 then c.check "[rls-gate] compile batched attack module" false aerr; return
-  let (ec, eout, eerr) ← runCmd qedjs #["--verify-env", "--skip-qed", "RlsGateAttacks"] (env := env)
+  let (ec, eout, eerr) ← runCmd qedjs #["--verify-env", "RlsGateAttacks"] (env := env)
   c.check "[rls-gate] --verify-env rejects RlsGateAttacks end-to-end" (ec != 0) (eout ++ eerr)
   let declArgs := attacks.toArray.map fun (tag, _, _) => s!"atk_{tag}"
   let (vc, vout, verr) ← runCmd qedjs (#["--verify-decl-each", "RlsGateAttacks", "--"] ++ declArgs) (env := env)

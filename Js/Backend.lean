@@ -477,6 +477,10 @@ def collectProgramExterns (env : Environment) (roots : List Name) (envVerifiedAl
   let csimpRepls ← verifyReachableWithCSimp env names roots envVerifiedAll hints
   verifyNoServerLeakInClient env names; verifyNoServerLeakInClientExprs env roots names (some csimpRepls)
   let externSet ← names.foldlM (init := ({} : Std.HashSet String)) fun s n => match findEnvDecl env n with
+    | some (.fdecl _ xs _ .unreachable _) =>
+        if xs.isEmpty && (getInitFnNameFor? env n).isNone then
+          throw s!"missing `[init]` metadata for zero-arg `.unreachable` decl `{n}` (private `.olean` not loaded?)"
+        else pure s
     | some (.fdecl ..) => pure s | some (.extern ..) => pure (s.insert (mangle n)) | none => throw s!"no IR for `{n}` (not compiled?)"
   return (names, externSet.toList.mergeSort (· < ·))
 

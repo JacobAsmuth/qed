@@ -22,8 +22,8 @@ private def defaultBaselineCheck (q : QedjsEnv) (mod : String) (strict noVerifyC
 private def defaultBuildHooks : BuildHooks := {
   startVerify? := some fun mod extraLakeTargets prod noVerifyCache => do
     let some (q?, post) ← startVerifyPostBuild (checkExterns := false) (extraLakeTargets := extraLakeTargets) (targetMod? := some mod) (strictBaseline := prod) (baselineCheck? := some defaultBaselineCheck) (noVerifyCache := noVerifyCache) | return none
-    let (vMods, skipFw) ← kernelVerifyTarget (some mod)
-    return some (q?, vMods, skipFw, post),
+    let vMods ← kernelVerifyTarget (some mod)
+    return some (q?, vMods, post),
   migrateDev? := some fun mod => (· == 0) <$> cmdMigrate ["--skip-build", "--env", "dev", "--mod", mod],
   onDevReload := do if ← isInRepo then discard effectsCovered
 }

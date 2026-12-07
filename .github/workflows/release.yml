@@ -161,15 +161,19 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.ver.outputs.version }}
           files: |
             artifacts/qed-sdk-*.tar.gz
             artifacts/SHA256SUMS.txt
 
       - name: Pack and publish npm packages
-        if: env.NODE_AUTH_TOKEN != ''
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN secret is not set; skipping npm publish" >&2
+            exit 0
+          fi
           VER="${{ steps.ver.outputs.version }}"
           node scripts/pack_npm.mjs \
             --version "$VER" \

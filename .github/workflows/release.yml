@@ -183,5 +183,5 @@ jobs:
             --bin "darwin-arm64=artifacts/qed-darwin-arm64" \
             --bin "darwin-x64=artifacts/qed-darwin-x64"
           for pkg in qed-cli-linux-x64 qed-cli-linux-arm64 qed-cli-darwin-arm64 qed-cli-darwin-x64 qed-cli create-qed; do
-            npm publish --access public "npm-dist/${pkg}"
+            (cd "npm-dist/${pkg}" && npm publish --access public)
           done

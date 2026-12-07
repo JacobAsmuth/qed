@@ -15,8 +15,45 @@ permissions:
   id-token: write
 
 jobs:
+  prepare:
+    name: Validate Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine and verify release version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            VER="$INPUT_VERSION"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release version: $VER" >&2
+            exit 1
+          fi
+          SRC_VER="$(sed -n 's/^def qedVersion : String := "\([^"]*\)"/\1/p' Cli/QedSrc.lean | head -n 1)"
+          if [ -z "$SRC_VER" ]; then
+            echo "failed to parse qedVersion from Cli/QedSrc.lean" >&2
+            exit 1
+          fi
+          if [ "$SRC_VER" != "$VER" ]; then
+            echo "version mismatch: release tag/input is '$VER', but Cli/QedSrc.lean has qedVersion = '$SRC_VER'" >&2
+            echo "Bump qedVersion in Cli/QedSrc.lean to \"$VER\" before tagging v$VER." >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
   build-sdk:
     name: Build Prebuilt SDK (${{ matrix.target }})
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -43,22 +80,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Determine release version
-        id: ver
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ -n "$INPUT_VERSION" ]; then
-            VER="$INPUT_VERSION"
-          else
-            VER="${GITHUB_REF_NAME#v}"
-          fi
-          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "invalid release version: $VER" >&2
-            exit 1
-          fi
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -102,7 +123,7 @@ jobs:
 
       - name: Stage stripped SDK and package tarball
         run: |
-          VER="${{ steps.ver.outputs.version }}"
+          VER="${{ needs.prepare.outputs.version }}"
           TARGET="${{ matrix.target }}"
           mkdir -p release-out
           QED_HOME="$PWD" .lake/build/bin/qed stage-sdk --strip staged-sdk
@@ -117,7 +138,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release & npm Packages
-    needs: build-sdk
+    needs: [prepare, build-sdk]
     runs-on: ubuntu-latest
 
     steps:
@@ -131,22 +152,6 @@ jobs:
 
       - name: Upgrade npm for OIDC Trusted Publishing
         run: npm install -g npm@latest && npm --version
-
-      - name: Determine release version
-        id: ver
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ -n "$INPUT_VERSION" ]; then
-            VER="$INPUT_VERSION"
-          else
-            VER="${GITHUB_REF_NAME#v}"
-          fi
-          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "invalid release version: $VER" >&2
-            exit 1
-          fi
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -163,14 +168,14 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.ver.outputs.version }}
+          tag_name: v${{ needs.prepare.outputs.version }}
           files: |
             artifacts/qed-sdk-*.tar.gz
             artifacts/SHA256SUMS.txt
 
       - name: Pack and publish npm packages (OIDC Trusted Publishing)
         run: |
-          VER="${{ steps.ver.outputs.version }}"
+          VER="${{ needs.prepare.outputs.version }}"
           node scripts/pack_npm.mjs \
             --version "$VER" \
             --out npm-dist \

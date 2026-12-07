@@ -432,9 +432,9 @@ private def oleanArtFor (emptyStub olean : System.FilePath) (withPriv : Bool := 
   let irParts := if !hasIr then #[] else if withIr then #[irSig, ir] else #[emptyStub]
   return ImportArtifacts.ofArrays #[oleanParts, irParts]
 
-private def importExportedCore (rootImps : Array Import) (arts : NameMap ImportArtifacts) : IO Environment := do
+private def importExportedCore (rootImps : Array Import) (arts : NameMap ImportArtifacts) (leakEnv : Bool := true) : IO Environment := do
   let (_, st) ← (importModulesCore rootImps (globalLevel := .exported) (arts := arts) (isExported := false)).run
-  finalizeImport st rootImps {} (trustLevel := 1024) (leakEnv := true) (loadExts := false) (level := .exported) (isModule := false)
+  finalizeImport st rootImps {} (trustLevel := 1024) (leakEnv := leakEnv) (loadExts := false) (level := .exported) (isModule := false)
 
 initialize toolchainIndexRef : IO.Ref (Option ToolchainIndex) ← IO.mkRef none
 
@@ -907,72 +907,82 @@ private def extractMissingIrDecl? (err : String) : Option String :=
     | _ :: rest :: _ => match rest.splitOn delim with | d :: _ => if d.isEmpty then none else some d | _ => none
     | _ => none
 
-private def candidateLeanModsForDecl (sysLib : System.FilePath) (declStr : String) : IO (Array (Name × System.FilePath)) := do
-  let isTcRoot (s : String) := s == "Lean" || s == "Lake" || s == "Init" || s == "Std"
-  let tail := match declStr.splitOn "._at_." with
-    | [] => declStr
-    | parts => parts.getLast!
+private def candidateModsForDecl (sysLib : System.FilePath) (fwRoot? : Option System.FilePath) (declStr : String) : IO (Array (Name × System.FilePath)) := do
+  let rootDir? (s : String) : Option System.FilePath :=
+    if s == "Lean" || s == "Lake" || s == "Init" || s == "Std" then some sysLib
+    else if s == "QedElab" || s == "Qed" then fwRoot? else none
+  let collectPrefix (base : System.FilePath) (segs : Array String) : IO (Array (Name × System.FilePath)) :=
+    let rec go : Nat → IO (Array (Name × System.FilePath))
+      | 0 | 1 => return #[]
+      | k + 2 => do
+          let pref := segs.extract 0 (k + 2); let modName := pref.foldl Name.mkStr .anonymous
+          let relDir := pref.foldl (init := base) fun p s => p / s
+          let olean := System.FilePath.mk (relDir.toString ++ ".olean")
+          let mut out : Array (Name × System.FilePath) := #[]; let mut seen : Std.HashSet Name := {}
+          if ← olean.pathExists then out := out.push (modName, olean); seen := seen.insert modName
+          if ← relDir.isDir then
+            for e in ← relDir.readDir do
+              if e.fileName.endsWith ".olean" then
+                let m := Name.str modName (e.fileName.dropEnd 6).toString
+                if !seen.contains m then out := out.push (m, e.path); seen := seen.insert m
+          if !out.isEmpty then return out else go (k + 1)
+    go segs.size
+  let tail := match declStr.splitOn "._at_." with | [] => declStr | parts => parts.getLast!
   if tail.startsWith "_private." then
-    match ((tail.drop 9).toString).splitOn ".0." with
-    | modStr :: _ =>
-        let segs := (modStr.splitOn ".").toArray
-        if segs.size >= 2 && isTcRoot segs[0]! then
-          let modName := segs.foldl Name.mkStr .anonymous
-          let olean := System.FilePath.mk ((segs.foldl (init := sysLib) fun p s => p / s).toString ++ ".olean")
-          if ← olean.pathExists then return #[(modName, olean)]
-    | _ => pure ()
+    if let modStr :: _ := ((tail.drop 9).toString).splitOn ".0." then
+      let segs := (modStr.splitOn ".").toArray
+      if let some base := segs[0]?.bind rootDir? then
+        let olean := System.FilePath.mk ((segs.foldl (init := base) fun p s => p / s).toString ++ ".olean")
+        if ← olean.pathExists then return #[(segs.foldl Name.mkStr .anonymous, olean)]
   let segs := (tail.splitOn ".").toArray
-  if segs.size < 2 || !isTcRoot segs[0]! then return #[]
-  let rec go : Nat → IO (Array (Name × System.FilePath))
-    | 0 | 1 => return #[]
-    | k + 2 => do
-        let pref := segs.extract 0 (k + 2)
-        let modName := pref.foldl Name.mkStr .anonymous
-        let relDir := pref.foldl (init := sysLib) fun p s => p / s
-        let olean := System.FilePath.mk (relDir.toString ++ ".olean")
-        let mut out : Array (Name × System.FilePath) := #[]
-        let mut seen : Std.HashSet Name := {}
-        if ← olean.pathExists then out := out.push (modName, olean); seen := seen.insert modName
-        if ← relDir.isDir then
-          for e in ← relDir.readDir do
-            if e.fileName.endsWith ".olean" then
-              let m := Name.str modName (e.fileName.dropEnd 6).toString
-              if !seen.contains m then out := out.push (m, e.path); seen := seen.insert m
-        if !out.isEmpty then return out
-        go (k + 1)
-  go segs.size
+  if segs.size < 2 then return #[]
+  let some base := rootDir? segs[0]! | return #[]
+  let mut out ← collectPrefix base segs
+  if segs[0]! == "Qed" then
+    for c in ← collectPrefix base (segs.set! 0 "QedElab") do if !out.any (·.1 == c.1) then out := out.push c
+  return out
 
-private def loadTcModIrIntoEnv (tcIdx : ToolchainIndex) (env : Environment) (tcMod : Name) (olean : System.FilePath) : IO Environment := do
-  let art ← oleanArtFor tcIdx.emptyStub olean (withPriv := false) (withIr := true)
-  if art.irParts.isEmpty then return env
-  let envOne ← importExportedCore #[{ module := tcMod, isExported := true, isMeta := true, importAll := false }] (tcIdx.stubAll.insert tcMod art)
-  let some idx := envOne.header.moduleNames.idxOf? tcMod | return env
+private def isolatedIrImport (tcIdx : ToolchainIndex) (fwRoot? : Option System.FilePath) (m : Name) (ol : System.FilePath) :
+    IO (Option (Array Import × NameMap ImportArtifacts)) := do
+  if Js.isFrameworkModule m then
+    let some fwRoot := fwRoot? | return none
+    let olReal ← IO.FS.realPath ol
+    if !isStrictlyInsideDir fwRoot olReal then
+      fail s!"module provenance gate: framework module `{m}` resolved to `{olReal}` outside Qed library `{fwRoot}`"
+    checkAuxOleanParts fwRoot ol m "framework" "Qed library"
+  let irSig := ol.withExtension "ir.sig"; let ir := ol.withExtension "ir"
+  if !(← if ← irSig.pathExists then ir.pathExists else pure false) then return none
+  let mut arts := tcIdx.stubAll.insert m (ImportArtifacts.ofArrays #[#[ol], #[irSig, ir]])
+  if !Js.isToolchainModule m then
+    for (im, _) in (← readModMetaOnly ol false).2 do if im != m then arts := arts.insert im tcIdx.stubArt
+  return some (#[{ module := m, isExported := true, isMeta := true, importAll := false }], arts)
+
+private def probeModHasIrDecl (tcIdx : ToolchainIndex) (fwRoot? : Option System.FilePath) (m : Name) (ol : System.FilePath) (targetName : Name) : IO Bool := do
+  let some (imps, arts) ← isolatedIrImport tcIdx fwRoot? m ol | return false
+  withTempEnv (importExportedCore imps arts (leakEnv := false)) fun envOne => pure (Lean.IR.findEnvDecl envOne targetName).isSome
+
+private def loadModIrIntoEnv (tcIdx : ToolchainIndex) (fwRoot? : Option System.FilePath) (env : Environment) (m : Name) (ol : System.FilePath) : IO Environment := do
+  let some (imps, arts) ← isolatedIrImport tcIdx fwRoot? m ol | return env
+  let envOne ← importExportedCore imps arts
+  let some idx := envOne.header.moduleNames.idxOf? m | return env
   return (Js.moduleIrEntries envOne idx).foldl (init := env) Lean.IR.declMapExt.addEntry
 
-private def findTcModWithIrDecl (tcIdx : ToolchainIndex) (tcRoots : Array Name)
+private def findModWithIrDecl (tcIdx : ToolchainIndex) (tcRoots : Array Name) (fwRoot? : Option System.FilePath)
     (loadedIr : Std.HashSet Name) (targetName : Name) : IO (Option (Name × System.FilePath)) := do
-  let st ← getTcSummaryCache
-  let mut vis : Std.HashSet Name := {}
-  let mut stack := tcRoots
-  while !stack.isEmpty do
-    let m := stack.back!; stack := stack.pop
-    if !vis.contains m then
-      vis := vis.insert m
-      if let some ent := st.byMod.get? m then
-        for d in ent.tcImports do
-          if !vis.contains d then stack := stack.push d
+  if !tcRoots.isEmpty then
+    let st ← getTcSummaryCache; let mut vis : Std.HashSet Name := {}; let mut stack := tcRoots
+    while !stack.isEmpty do
+      let m := stack.back!; stack := stack.pop
+      if !vis.contains m then
+        vis := vis.insert m
+        if let some ent := st.byMod.get? m then for d in ent.tcImports do if !vis.contains d then stack := stack.push d
+        if !loadedIr.contains m then
+          if let some ol := tcIdx.tcPaths.find? m then
+            if ← probeModHasIrDecl tcIdx none m ol targetName then return some (m, ol)
+  if let some fwRoot := fwRoot? then
+    for (m, ol) in (← collectTcPathsDir (fwRoot / "QedElab") `QedElab tcIdx.stubArt ({}, {})).1.toList do
       if !loadedIr.contains m then
-        if let some ol := tcIdx.tcPaths.find? m then
-          let irSig := ol.withExtension "ir.sig"; let ir := ol.withExtension "ir"
-          let hasIr ← if ← irSig.pathExists then ir.pathExists else pure false
-          if hasIr then
-            let art := ImportArtifacts.ofArrays #[#[ol], #[irSig, ir]]
-            let imps := #[({ module := m, isExported := true, isMeta := true, importAll := false } : Import)]
-            let mkOne : IO Environment := do
-              let (_, ist) ← (importModulesCore imps (globalLevel := .exported) (arts := tcIdx.stubAll.insert m art) (isExported := false)).run
-              finalizeImport ist imps {} (trustLevel := 1024) (leakEnv := false) (loadExts := false) (level := .exported) (isModule := false)
-            let found ← withTempEnv mkOne fun envOne => pure (Lean.IR.findEnvDecl envOne targetName).isSome
-            if found then return some (m, ol)
+        if ← probeModHasIrDecl tcIdx (some fwRoot) m ol targetName then return some (m, ol)
   return none
 
 private def runWithVerifyFallback {α : Type} (env : Environment) (baseHints : Js.VerifyHints)
@@ -980,34 +990,26 @@ private def runWithVerifyFallback {α : Type} (env : Environment) (baseHints : J
   match f env baseHints with
   | .ok v => return (env, .ok v)
   | .error firstErr =>
-      if (extractMissingIrDecl? firstErr).isNone then
-        return (env, .error firstErr)
+      if (extractMissingIrDecl? firstErr).isNone then return (env, .error firstErr)
       let sysLib := (← Lean.findSysroot) / "lib" / "lean"
+      let fwRoot? ← try some <$> resolveTrustedFwRoot catch _ => pure none
       let tcIdx ← getToolchainIndex
       let rec go : Nat → Environment → Std.HashSet Name → String → IO (Environment × Except String α)
         | 0, curEnv, _, err => return (curEnv, .error err)
         | fuel + 1, curEnv, loadedIr, err => do
             let some declStr := extractMissingIrDecl? err | return (curEnv, .error err)
-            let targetName := declStr.toName
-            let cands ← candidateLeanModsForDecl sysLib declStr
-            let mut nextEnv := curEnv
-            let mut nextLoaded := loadedIr
-            let mut addedAny := false
+            let targetName := declStr.toName; let cands ← candidateModsForDecl sysLib fwRoot? declStr
+            let mut nextEnv := curEnv; let mut nextLoaded := loadedIr; let mut addedAny := false
             for (m, ol) in cands do
               if !nextLoaded.contains m then
-                nextLoaded := nextLoaded.insert m
-                nextEnv ← loadTcModIrIntoEnv tcIdx nextEnv m ol
-                addedAny := true
-                if (Lean.IR.findEnvDecl nextEnv targetName).isSome then break
-            if (Lean.IR.findEnvDecl nextEnv targetName).isNone && !tcRoots.isEmpty then
-              if let some (m, ol) ← findTcModWithIrDecl tcIdx tcRoots nextLoaded targetName then
-                nextLoaded := nextLoaded.insert m
-                nextEnv ← loadTcModIrIntoEnv tcIdx nextEnv m ol
-                addedAny := true
+                if ← (if cands.size == 1 then pure true else probeModHasIrDecl tcIdx fwRoot? m ol targetName) then
+                  nextLoaded := nextLoaded.insert m; nextEnv ← loadModIrIntoEnv tcIdx fwRoot? nextEnv m ol; addedAny := true
+                  if (Lean.IR.findEnvDecl nextEnv targetName).isSome then break
+            if (Lean.IR.findEnvDecl nextEnv targetName).isNone then
+              if let some (m, ol) ← findModWithIrDecl tcIdx tcRoots fwRoot? nextLoaded targetName then
+                nextLoaded := nextLoaded.insert m; nextEnv ← loadModIrIntoEnv tcIdx fwRoot? nextEnv m ol; addedAny := true
             if !addedAny then return (nextEnv, .error err)
-            match f nextEnv baseHints with
-            | .ok v => return (nextEnv, .ok v)
-            | .error err' => go fuel nextEnv nextLoaded err'
+            match f nextEnv baseHints with | .ok v => return (nextEnv, .ok v) | .error err' => go fuel nextEnv nextLoaded err'
       go 64 env {} firstErr
 
 private def buildJsBundle (env : Environment) (avail? : Option (Std.HashSet String))

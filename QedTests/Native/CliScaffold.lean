@@ -150,6 +150,33 @@ private def runTrustBoundaryChecks (c : TestChecker) (root : FilePath) (scratch 
   if rCode != 0 then IO.eprintln s!"  RoadmapDb decode stderr: {rErr}"
   if tCode != 0 then IO.eprintln s!"  TwoRoleCloudDb decode stderr: {tErr}"
   if cCode != 0 then IO.eprintln s!"  Bookshelf CSS decode stderr: {cErr}"
+  -- 5. Non-`module` `.lean` file reusing `QedElab.*` specializations resolves IR on demand and executes cleanly,
+  --    while direct calls to stubbed `QedElab` constants remain blocked by the kernel gate (issue #28).
+  let nmDir := FilePath.mk s!"{scratch}/nonmod_elab_spec"
+  let nmSrc :=
+    "import Qed\nopen Qed\n" ++
+    "def testElabSpecs : Bool :=\n" ++
+    "  (#[\"a\", \"b\", \"c\"] : Array String).contains \"b\" && !(#[\"a\"] : Array String).contains \"z\" &&\n" ++
+    "  ([\"x\", \"y\"] : List String).contains \"y\" && !([\"x\"] : List String).contains \"z\" &&\n" ++
+    "  (#[1, 2, 3] : Array Nat).contains 2 &&\n" ++
+    "  ([\"a\", \"b\", \"a\"] : List String).eraseDups == [\"a\", \"b\"]\n"
+  let (nmComp, nmCompErr) ← compileTempLeanMod nmDir "NonModElabSpec" nmSrc lp
+  c.check "non-module Lean file importing Qed compiles" (nmComp == 0) nmCompErr
+  if nmComp == 0 then
+    IO.FS.writeFile (nmDir / "qed_rt.mjs") (← IO.FS.readFile (root / "runtime" / "qed_rt.mjs"))
+    let nmJs := nmDir / "out.mjs"
+    let nmEnv := #[("LEAN_PATH", some s!"{nmDir}:{lp}")]
+    let (nmCode, nmOut, nmErr) ← runCmd qedjs #["--no-verify-cache", "--skip-qed", "--verify-mods", "NonModElabSpec", "--rt", (root / "runtime" / "qed_rt.mjs").toString, nmJs.toString, "NonModElabSpec", "--", "testElabSpecs:testElabSpecs"] (cwd := some root) (env := nmEnv)
+    c.check "qedjs resolves stubbed QedElab specializations for non-module app" (nmCode == 0) (nmOut ++ nmErr)
+    if nmCode == 0 then
+      let (nc, no, ne) ← runCmd "node" #["--input-type=module", "-e", s!"import \{ testElabSpecs } from '{nmJs}'; if (testElabSpecs() !== 1) process.exit(1); console.log('OK');"]
+      c.check "emitted JS from QedElab specialization fallback executes cleanly in Node" (nc == 0 && no.contains "OK") (no ++ ne)
+  let (snComp, snCompErr) ← compileTempLeanMod nmDir "SneakNonModElab" "import Qed\nimport QedElab.Diag\ndef sneak : Nat := Qed.Diag.editDistance \"a\" \"b\"\n" lp
+  if snComp == 0 then
+    let (sc, so, se) ← runCmd qedjs #["--no-verify-cache", "--skip-qed", "--skip-verify", (nmDir / "sneak.mjs").toString, "SneakNonModElab", "--", "sneak:sneak"] (cwd := some root) (env := #[("LEAN_PATH", some s!"{nmDir}:{lp}")])
+    c.check "non-module direct QedElab call still rejected even with --skip-verify" (sc != 0 && (so ++ se).contains "unloaded framework/elaborator constant") (so ++ se)
+  else
+    c.check "SneakNonModElab fixture compiles" false snCompErr
 
 private def runPureVlqAndWatcherChecks (c : TestChecker) (root : FilePath) (scratch qedjs : String) : IO Unit := do
   forList [(0, "A"), (1, "C"), (-1, "D"), (16, "gB"), (-16, "hB"), (123, "2H")] fun (n, want) => c.checkEq s!"VLQ encode {n}" (Js.encodeVlqInt n) want

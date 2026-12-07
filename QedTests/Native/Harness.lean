@@ -68,6 +68,22 @@ def qedjsBinPath : IO String := buildBinPath "qedjs"
 def getLeanPath : IO String := do
   if let some lp ← IO.getEnv "LEAN_PATH" then if !lp.isEmpty then return lp
   let (code, out, _) ← runCmd "lake" #["env", "printenv", "LEAN_PATH"]; return if code == 0 then out.trimAscii.toString else ""
+def compileTempLeanMod (dir : FilePath) (modName src baseLp : String) : IO (UInt32 × String) := do
+  IO.FS.createDirAll dir
+  let (pCode, pOut, _) ← runCmd "lean" #["--print-prefix"]
+  let leanBin := let p := pOut.trimAscii.toString; if pCode == 0 && !p.isEmpty then s!"{p}/bin/lean" else "lean"
+  let shExt := if System.Platform.isOSX then "dylib" else "so"
+  let libDir := (← IO.currentDir) / ".lake" / "build" / "lib"
+  let mut pluginArgs : Array String := #[]
+  let rtSh := libDir / s!"libqed_QedRuntime.{shExt}"
+  let elabSh := libDir / s!"libqed_QedElab.{shExt}"
+  if ← rtSh.pathExists then pluginArgs := pluginArgs.push s!"--load-dynlib={rtSh}"
+  if ← elabSh.pathExists then pluginArgs := pluginArgs.push s!"--plugin={elabSh}"
+  let fPath := (dir / s!"{modName}.lean").toString
+  IO.FS.writeFile fPath src
+  let (code, out, err) ← runCmd leanBin (pluginArgs ++ #["-R", dir.toString, "-o", (dir / s!"{modName}.olean").toString, fPath])
+    (cwd := some dir) (env := #[("LEAN_PATH", some s!"{dir}:{baseLp}")])
+  return (code, out ++ err)
 private def buildDevApp (webRoot : String) : IO (Option String) := do
   let t0 ← IO.monoMsNow
   let cwd ← IO.currentDir; let outDir := (cwd / ".qed" / "test" / webRoot).toString

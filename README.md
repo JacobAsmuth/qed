@@ -220,21 +220,37 @@ See [How Qed works](docs/architecture.md) and [Rendering & DOM proofs](docs/rend
 
 ## Get started
 
-**Prerequisites:** Bash, Git, and `curl` for the installer. The installer sets up `elan` and `rustup`/`cargo` if missing, installs Qed into `~/.qed`, downloads the pinned Lean toolchain, and builds the `qed` CLI.
+**Install via npm** (macOS `arm64`/`x64` and Linux `x64`/`arm64`; requires Node.js 18+ and `curl`, no Rust toolchain required):
 
 ```bash
-curl -sSfL https://raw.githubusercontent.com/JacobAsmuth/qed/main/install.sh | bash
-export PATH="$HOME/.elan/bin:$HOME/.qed/bin:$PATH"
+npm install -g @qed-lang/cli
 qed new myapp
 cd myapp
 qed dev
 ```
 
+Or scaffold a project directly with `npm create qed myapp`. On first run (or via `qed setup`), `qed` installs `elan` if missing and downloads the SHA-256-verified prebuilt Qed SDK into `~/.qed/`.
+
 Open **http://localhost:8000** to see the `Quantity` app running with live reload. If an invariant fails during `qed dev`, the rebuild stops with the exact proof goal while the dev server keeps serving the last working build.
+
+### Build from source
+
+To install from `main` instead of prebuilt release artifacts (requires Bash, Git, and `curl`; installs `elan` and `rustup`/`cargo` if missing):
+
+```bash
+curl -sSfL https://raw.githubusercontent.com/JacobAsmuth/qed/main/install.sh | bash
+export PATH="$HOME/.elan/bin:$HOME/.qed/bin:$PATH"
+```
+
+### Editor support
+
+Qed includes a built-in Language Server (`qed lsp`) providing live proof diagnostics, hover types, go-to-definition, completions, and document symbols for `.qed` files, plus a VS Code extension in [editors/vscode](editors/vscode) with a standalone TextMate grammar ([qed.tmLanguage.json](editors/vscode/syntaxes/qed.tmLanguage.json)) and snippets.
 
 ### CLI commands
 
 ```bash
+qed setup      # download and cache elan + the prebuilt Qed SDK
+qed lsp        # start the Qed Language Server (stdio JSON-RPC)
 qed check      # verify all proofs, axioms, and client-isolation checks
 qed build      # production client bundle and native server → dist/
 qed client     # generate a typed TypeScript client SDK for a Qed server

@@ -30,7 +30,7 @@ jobs:
             elan_triple: aarch64-unknown-linux-gnu
             elan_sha256: bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
           - target: darwin-arm64
-            os: macos-14
+            os: macos-latest
             elan_triple: aarch64-apple-darwin
             elan_sha256: 168e74a381e01c4d6d322f04dc72ab08fec416cbfb3aaa7805f209231f61acf6
           - target: darwin-x64
@@ -98,7 +98,7 @@ jobs:
           mkdir -p .lake/build/lib
           cp rust/qed_server/target/release/libqed_server.a .lake/build/lib/libqed_server.a
           strip -S .lake/build/lib/libqed_server.a 2>/dev/null || true
-          lake build qed qedjs QedElab Qed Qed.Ui Qed.Driver QedRuntime:static QedServer:static
+          lake build qed qedjs QedElab Qed Qed.Ui Qed.Driver QedRuntime:static QedRuntime:shared QedServer:static
 
       - name: Stage stripped SDK and package tarball
         run: |

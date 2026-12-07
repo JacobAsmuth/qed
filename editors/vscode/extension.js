@@ -40,7 +40,7 @@ function startClient() {
   next.start().catch((err) => {
     if (client === next) client = undefined;
     vscode.window.showErrorMessage(
-      `Failed to start Qed Language Server (${command} lsp): ${err.message || err}. Install with: npm install -g qed-cli`
+      `Failed to start Qed Language Server (${command} lsp): ${err.message || err}. Install with: npm install -g @qed-lang/cli`
     );
   });
 }

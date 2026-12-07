@@ -1,11 +1,11 @@
-# qed-cli
+# @qed-lang/cli
 
 CLI and Language Server (`qed lsp`) for [Qed](https://github.com/JacobAsmuth/qed), a full-stack web framework where the compiler proves your app's behavior at compile time.
 
 ## Install
 
 ```bash
-npm install -g qed-cli
+npm install -g @qed-lang/cli
 qed new myapp
 cd myapp
 qed dev

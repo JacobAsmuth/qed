@@ -24,8 +24,8 @@ function resolveBinary() {
     return require.resolve(`${pkg}/bin/qed`);
   } catch (_) {
     console.error(
-      `qed-cli: missing platform package "${pkg}" for ${key}.\n` +
-      `Reinstall without --no-optional (e.g. npm install -g qed-cli).`
+      `@qed-lang/cli: missing platform package "${pkg}" for ${key}.\n` +
+      `Reinstall without --no-optional (e.g. npm install -g @qed-lang/cli).`
     );
     process.exit(1);
   }

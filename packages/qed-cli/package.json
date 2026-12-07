@@ -1,11 +1,14 @@
 {
-  "name": "qed-cli",
-  "version": "0.1.0",
+  "name": "@qed-lang/cli",
+  "version": "0.1.2",
   "description": "CLI and Language Server for Qed, a full-stack web framework where the compiler proves your app's behavior.",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
-    "url": "https://github.com/JacobAsmuth/qed"
+    "url": "git+https://github.com/JacobAsmuth/qed.git"
   },
   "homepage": "https://github.com/JacobAsmuth/qed",
   "keywords": [
@@ -16,7 +19,7 @@
     "lsp"
   ],
   "bin": {
-    "qed": "./bin/qed.js"
+    "qed": "bin/qed.js"
   },
   "files": [
     "bin",
@@ -26,9 +29,9 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "qed-cli-darwin-arm64": "0.1.0",
-    "qed-cli-darwin-x64": "0.1.0",
-    "qed-cli-linux-x64": "0.1.0",
-    "qed-cli-linux-arm64": "0.1.0"
+    "qed-cli-darwin-arm64": "0.1.2",
+    "qed-cli-darwin-x64": "0.1.2",
+    "qed-cli-linux-x64": "0.1.2",
+    "qed-cli-linux-arm64": "0.1.2"
   }
 }

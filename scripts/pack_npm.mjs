@@ -80,7 +80,7 @@ function buildPlatformPkg(outDir, target, binPath, version) {
     version,
     description: `Prebuilt native qed binary for ${target}.`,
     license: 'MIT',
-    repository: { type: 'git', url: 'https://github.com/JacobAsmuth/qed' },
+    repository: { type: 'git', url: 'git+https://github.com/JacobAsmuth/qed.git' },
     os: meta.os,
     cpu: meta.cpu,
     files: ['bin/qed'],
@@ -123,7 +123,7 @@ function main() {
   builtDirs.push(cliDir);
 
   const createDir = buildWrapperPkg(opts.out, 'create-qed', opts.version, (pkg) => {
-    pkg.dependencies = { 'qed-cli': opts.version };
+    pkg.dependencies = { '@qed-lang/cli': opts.version };
   });
   builtDirs.push(createDir);
 

@@ -127,8 +127,10 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+          node-version: '24'
+
+      - name: Upgrade npm for OIDC Trusted Publishing
+        run: npm install -g npm@latest && npm --version
 
       - name: Determine release version
         id: ver
@@ -166,14 +168,8 @@ jobs:
             artifacts/qed-sdk-*.tar.gz
             artifacts/SHA256SUMS.txt
 
-      - name: Pack and publish npm packages
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Pack and publish npm packages (OIDC Trusted Publishing)
         run: |
-          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "NPM_TOKEN secret is not set; skipping npm publish" >&2
-            exit 0
-          fi
           VER="${{ steps.ver.outputs.version }}"
           node scripts/pack_npm.mjs \
             --version "$VER" \
@@ -183,5 +179,5 @@ jobs:
             --bin "darwin-arm64=artifacts/qed-darwin-arm64" \
             --bin "darwin-x64=artifacts/qed-darwin-x64"
           for pkg in qed-cli-linux-x64 qed-cli-linux-arm64 qed-cli-darwin-arm64 qed-cli-darwin-x64 qed-cli create-qed; do
-            (cd "npm-dist/${pkg}" && npm publish --access public)
+            (cd "npm-dist/${pkg}" && npm publish --provenance --access public)
           done

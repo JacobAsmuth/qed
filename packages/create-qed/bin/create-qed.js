@@ -9,7 +9,7 @@ if (args.length === 0 || args[0] === '-h' || args[0] === '--help') {
   process.exit(args.length === 0 ? 1 : 0);
 }
 
-const qedLauncher = require.resolve('qed-cli/bin/qed.js');
+const qedLauncher = require.resolve('@qed-lang/cli/bin/qed.js');
 const res = spawnSync(process.execPath, [qedLauncher, 'new', ...args], { stdio: 'inherit' });
 if (res.error) {
   console.error(`create-qed: failed to run qed new: ${res.error.message}`);

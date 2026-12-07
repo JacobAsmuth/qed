@@ -107,8 +107,8 @@ def main():
         canaries = [
             ("Examples/Counter.lean (lean)", lean_base + ["-o", os.path.join(tmp, "Examples", "Counter.olean"), "Examples/Counter.lean"], lean_env, 400.0),
             ("Examples/CloudBooks.lean (lean)", lean_base + ["-o", os.path.join(tmp, "Examples", "CloudBooks.olean"), "Examples/CloudBooks.lean"], lean_env, 550.0),
-            ("Examples.CloudBooks (qedjs --verify-env)", [qedjs, "--verify-env", "--skip-qed", "Examples.CloudBooks"], lean_env, 250.0),
-            ("Unstyled Int span (qedjs --skip-qed --css)", [qedjs, "--skip-qed", "--css", os.path.join(tmp, "styles.css"), "MemCanaryCss.app", os.path.join(tmp, "out.mjs"), "MemCanaryCss", "--", "MemCanaryCss.app:app"], css_env, 260.0),
+            ("Examples.CloudBooks (qedjs --verify-env)", [qedjs, "--verify-env", "Examples.CloudBooks"], lean_env, 250.0),
+            ("Unstyled Int span (qedjs --css)", [qedjs, "--css", os.path.join(tmp, "styles.css"), "MemCanaryCss.app", os.path.join(tmp, "out.mjs"), "MemCanaryCss", "--", "MemCanaryCss.app:app"], css_env, 260.0),
             ("lake build --no-build Qed", ["lake", "build", "--no-build", "Qed"], env, 180.0),
             ("QedTests/DbChecksCore.lean (lean)", lean_base + ["-o", os.path.join(tmp, "QedTests", "DbChecksCore.olean"), "QedTests/DbChecksCore.lean"], lean_env, 1150.0),
         ]

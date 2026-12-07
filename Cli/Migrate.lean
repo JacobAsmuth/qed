@@ -147,12 +147,11 @@ private def migrateUsage : String :=
 
 def emitDbSchemaBaseline (q : QedjsEnv) (mod : String) (deployName? dbName? : Option String := none)
     (skipVerify : Bool := false) (noVerifyCache : Bool := false) : ExceptT String IO SchemaBaseline := do
-  let skipQed ← liftIO ((!·) <$> isInRepo)
   let j ← q.runTempJson (".qed" / "plans") s!"db_schema_{← Qed.Server.Prim.randomHex 16}.json"
     "failed to extract compiled database schema" "invalid schema JSON" fun outPath =>
       (if noVerifyCache then #["--no-verify-cache"] else #[]) ++
       #["--emit-db-schema", outPath.toString, mod] ++
-      (if skipVerify then #["--skip-verify"] else if skipQed then #["--skip-qed"] else #[]) ++
+      (if skipVerify then #["--skip-verify"] else #[]) ++
       (deployName?.elim #[] fun d => #["--deploy", d]) ++
       (dbName?.elim #[] fun d => #["--db", d])
   liftP (fromJson j)

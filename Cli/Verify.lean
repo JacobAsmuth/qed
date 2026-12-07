@@ -847,29 +847,29 @@ private def ensureQedjsEnv (q? : Option QedjsEnv) (needBuild : Bool := true) : I
 
 private def addUniq (xs : Array String) (m : String) : Array String := if xs.contains m then xs else xs.push m
 
-def kernelVerifyTarget (targetMod? : Option String := none) : IO (Array String × Bool) := do
+def kernelVerifyTarget (targetMod? : Option String := none) : IO (Array String) := do
   let (root, hasExamples) := (← webRoot, ← isInRepo)
   if hasExamples then
-    let mods := targetMod?.elim id (fun tm ms => addUniq ms tm) (addUniq #[
+    return targetMod?.elim id (fun tm ms => addUniq ms tm) (addUniq #[
       "Qed", "Qed.Style.Proofs", "Qed.Ui", "Qed.Driver", "Qed.Server.Native", "Qed.Server.Db.Migrate", "Qed.Server.Db.MigrateExec", "Qed.Cloud.Proofs", "Qed.Cloud.GcpApi", "Qed.Cloud.Executor",
       "Qed.Proofs.DomArena", "Qed.Proofs.ViewPatch", "Qed.Proofs.KeyedReconcile", "Qed.Proofs.Hydration", "Js.Backend", "Js.Proofs",
       "Examples.Counter", "Examples.Todo", "Examples.Signup", "Examples.Chat", "Examples.Bookshelf", "Examples.CloudBooks", "Examples.LiveRoom",
       "QedTests.ServerChecks", "QedTests.DbChecks", "QedTests.SpeculativeChecks", "QedTests.JsGate", "QedTests.VerificationChecks", "QedTests.CloudChecks"] root)
-    return (mods, false)
   else if let some tm := targetMod? then
-    return (#[tm], true)
+    return #[tm]
   else
     let jsMod ← jsRoot; let mut mods := #[root]
     if ← (← resolveModLeanPath jsMod).pathExists then mods := addUniq mods jsMod
-    return (mods, true)
+    return mods
 
 @[noinline] private def kernelEnvClean (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (targetMod? : Option String := none)
     (noVerifyCache : Bool := false) : IO Bool := do
-  let (mods, skipFw) ← kernelVerifyTarget targetMod?
-  let some q ← ensureQedjsEnv q? skipFw | return false
-  if skipFw && !alreadyBuilt then if (← shLakeBuildFast mods (noCache := noVerifyCache)) != 0 then return false
+  let mods ← kernelVerifyTarget targetMod?
+  let external := !(← isInRepo)
+  let some q ← ensureQedjsEnv q? external | return false
+  if external && !alreadyBuilt then if (← shLakeBuildFast mods (noCache := noVerifyCache)) != 0 then return false
   let cacheArgs := if noVerifyCache then #["--no-verify-cache"] else #[]
-  q.run (cacheArgs ++ #["--verify-env"] ++ (if skipFw then #["--skip-qed"] else #[]) ++ mods) (quiet := true)
+  q.run (cacheArgs ++ #["--verify-env"] ++ mods) (quiet := true)
 
 @[noinline] private def externsCovered (q? : Option QedjsEnv := none) (alreadyBuilt : Bool := false) (noVerifyCache : Bool := false)
     (targetMod? : Option String := none) : IO Bool := do

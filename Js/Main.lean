@@ -761,7 +761,7 @@ private def discoverAndImportModules (modNames : Array Name) (tcIdx : ToolchainI
     while !stack.isEmpty do
       let m := stack.back!; stack := stack.pop
       let isFw := Js.isFrameworkModule m
-      let wantPriv := !skipQed || !isFw || forceFwPriv
+      let wantPriv := !skipQed || !isFw || forceFwPriv || (needJsIr && m == `Qed.Driver.Runtime)
       let already := if wantPriv then visitedPriv.contains m else visited.contains m
       if !already && !Js.isToolchainModule m && (wantElab || m.getRoot != `QedElab) then
         visited := visited.insert m
@@ -863,7 +863,6 @@ private structure JsCliFlags where
   min : Bool := false
   sourceMap : Bool := false
   skipVerify : Bool := false
-  skipQed : Bool := false
   rt? : Option String := none
   css? : Option (String × String) := none
   deployOut? : Option (String × String) := none
@@ -879,7 +878,6 @@ private def parseJsFlags : List String → JsCliFlags → Except String (JsCliFl
   | "--min" :: r, f => parseJsFlags r { f with min := true }
   | "--sourcemap" :: r, f => parseJsFlags r { f with sourceMap := true }
   | "--skip-verify" :: r, f => parseJsFlags r { f with skipVerify := true }
-  | "--skip-qed" :: r, f => parseJsFlags r { f with skipQed := true }
   | "--rt" :: p :: r, f => parseJsFlags r { f with rt? := some p }
   | "--run-app" :: a :: r, f => parseJsFlags r { f with runApp? := some a }
   | "--assets-dir" :: d :: r, f => parseJsFlags r { f with assetsDir? := some d }
@@ -1145,18 +1143,24 @@ private def buildDeployManifest (env : Environment) (rootMod : String) (deployNa
   let manifest : Qed.Deploy.DeployManifest := { extractFromEnv env rootMod (resolveDeployServer env deploy?) (explicitTarget := deploy?.isSome) with deploy?, assets }
   orThrow manifest.validate; return (manifest, deploy?)
 
-private def prepareDeployManifest (rootMod : String) (rest : List String) (initSkipQed : Bool := false) :
+private def hasFrameworkMod (mods : List String) : Bool := mods.any (Js.isFrameworkModule ·.toName)
+
+private def prepareDeployManifest (rootMod : String) (rest : List String) :
     IO (Nat × Qed.Deploy.DeployManifest × Option Qed.Cloud.DeploySpec × Option String) := do
-  let (flags, mods) ← orThrow (parseJsFlags rest { skipQed := initSkipQed })
-  let (loaded, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods) flags.skipQed
-  let verifiedDecls ← verifyLoadedEnv loaded ctx (skipFw := flags.skipQed)
+  let (flags, mods) ← orThrow (parseJsFlags rest {})
+  let targetMods := if mods.isEmpty then [rootMod] else mods
+  let skipFw := !hasFrameworkMod targetMods
+  let (loaded, ctx) ← loadEnvWithCache targetMods skipFw
+  let verifiedDecls ← verifyLoadedEnv loaded ctx (skipFw := skipFw)
   let (manifest, deploy?) ← buildDeployManifest loaded.env rootMod flags.deployName? flags.assetsDir?
   return (verifiedDecls, manifest, deploy?, flags.deployOut?.map (·.1))
 
-private def extractDbSchemaBaseline (rootMod : String) (rest : List String) (initSkipQed : Bool := false) : IO Qed.Server.Db.Migrate.SchemaBaseline := do
-  let (flags, mods) ← orThrow (parseJsFlags rest { skipQed := initSkipQed })
-  let (loaded, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods) (flags.skipQed || flags.skipVerify)
-  if !flags.skipVerify then discard <| verifyLoadedEnv loaded ctx (skipFw := flags.skipQed)
+private def extractDbSchemaBaseline (rootMod : String) (rest : List String) : IO Qed.Server.Db.Migrate.SchemaBaseline := do
+  let (flags, mods) ← orThrow (parseJsFlags rest {})
+  let targetMods := if mods.isEmpty then [rootMod] else mods
+  let skipFw := flags.skipVerify || !hasFrameworkMod targetMods
+  let (loaded, ctx) ← loadEnvWithCache targetMods skipFw
+  if !flags.skipVerify then discard <| verifyLoadedEnv loaded ctx (skipFw := skipFw)
   let env := loaded.env
   let srvReg := readNameMapExt Qed.serverRegistry (·.serverName) env
   let dbReg := readNameMapExt Qed.Server.databaseRegistry (·.dbName) env
@@ -1204,45 +1208,46 @@ public def main (args : List String) : IO Unit := do
   if preDash.contains "--no-verify-cache" then noVerifyCacheRef.set true
   let cleanPre := preDash.filter (· != "--no-verify-cache")
   let args := if postDash.isEmpty && !args.contains "--" then cleanPre else cleanPre ++ ("--" :: postDash)
-  let (preSkip, args) := match args with | "--skip-qed" :: r => (true, r) | _ => (false, args)
   match args with
   | "--emit-deploy-manifest" :: outJson :: rootMod :: rest =>
-    let (_, m, _, _) ← prepareDeployManifest rootMod rest preSkip; writeFileMkdir outJson (m.render ++ "\n")
+    let (_, m, _, _) ← prepareDeployManifest rootMod rest; writeFileMkdir outJson (m.render ++ "\n")
     IO.println s!"wrote {outJson} (mode={m.mode}, secrets={m.secrets.length}, dbs={m.databases.length}, egress={m.egress.length}, auth={m.auth?.isSome})"
   | "--emit-db-schema" :: outJson :: rootMod :: rest =>
-    let b ← extractDbSchemaBaseline rootMod rest preSkip
+    let b ← extractDbSchemaBaseline rootMod rest
     writeOrPrint outJson (Qed.Json.render (Qed.toJson b)) s!"dbs={b.databases.length}, hash={b.schemaHash}"
   | "--emit-ts-client" :: outTs :: rootMod :: rest =>
-    let (flags, mods) ← orThrow (parseJsFlags rest { skipQed := preSkip })
-    let (loaded, ctx) ← loadEnvWithCache (if mods.isEmpty then [rootMod] else mods) (flags.skipQed || flags.skipVerify)
-    if !flags.skipVerify then discard <| verifyLoadedEnv loaded ctx (skipFw := flags.skipQed)
+    let (flags, mods) ← orThrow (parseJsFlags rest {})
+    let targetMods := if mods.isEmpty then [rootMod] else mods
+    let skipFw := flags.skipVerify || !hasFrameworkMod targetMods
+    let (loaded, ctx) ← loadEnvWithCache targetMods skipFw
+    if !flags.skipVerify then discard <| verifyLoadedEnv loaded ctx (skipFw := skipFw)
     let (tsCode, summary) ← orThrow (Js.TsClient.emitTsClient loaded.env rootMod flags.serverName?)
     if outTs == "-" then IO.print tsCode else writeFileMkdir outTs tsCode; IO.println s!"wrote {outTs} ({summary})"
   | "--emit-cloud-plan" :: outJson :: rootMod :: envStr :: prStr :: prodProject :: nonProdProject :: tenantStr :: appStr :: buildHash :: rest =>
     let key ← orThrow (Qed.Cloud.DeployKey.mkCheckedStr prodProject nonProdProject tenantStr appStr envStr prStr)
-    let (verifiedDecls, manifest, deploy?, manifestOut?) ← prepareDeployManifest rootMod rest preSkip
+    let (verifiedDecls, manifest, deploy?, manifestOut?) ← prepareDeployManifest rootMod rest
     if let some mPath := manifestOut? then
       writeFileMkdir mPath (manifest.render ++ "\n")
     let spec := deploy?.getD { name := rootMod, appName := rootMod }; orThrow spec.validate
     let p := Qed.Cloud.compileInfra key buildHash spec manifest
     IO.println s!"kernel-verified {verifiedDecls} declarations across 1 root module(s)"
     writeOrPrint outJson (Qed.Json.render p.toJson) s!"service={p.cloudRunName}, regions={p.regions.length}, secrets={p.secretNames.length}"
-  | "--verify-env" :: rest =>
-    let skipFw := preSkip || rest.contains "--skip-qed"; let mods := rest.filter (· ≠ "--skip-qed")
-    if mods.isEmpty then fail "usage: qedjs --verify-env [--skip-qed] <module>…"
-    IO.println s!"kernel-verified {← verifyModsAuto mods skipFw} declarations across {mods.length} root module(s)"
+  | "--verify-env" :: mods =>
+    if mods.isEmpty then fail "usage: qedjs --verify-env <module>…"
+    IO.println s!"kernel-verified {← verifyModsAuto mods (!hasFrameworkMod mods)} declarations across {mods.length} root module(s)"
   | "--check-externs" :: rtPath :: rest =>
     let (mods, entryArgs) := splitDashes rest
     if mods.isEmpty || entryArgs.isEmpty then fail "usage: qedjs --check-externs <rt.mjs> <module>… -- <decl>[:<export>]…"
-    let (loaded, ctx) ← loadEnvWithCache mods false (needJsIr := true)
-    let (_, res) ← runWithVerifyFallback loaded.env ctx.hints (fun e h => Js.collectProgramExterns e (entryArgs.map (parseEntry · |>.1)) false h) loaded.tcRoots
+    let (loaded, ctx) ← loadEnvWithCache mods true (needJsIr := true)
+    let (_, res) ← runWithVerifyFallback loaded.env { ctx.hints with skipFramework := true } (fun e h => Js.collectProgramExterns e (entryArgs.map (parseEntry · |>.1)) false h) loaded.tcRoots
     let (_, externs) ← orThrow res
     orThrow (Js.checkRtExterns (Js.rtExports (← IO.FS.readFile rtPath)) externs)
   | "--check-leak-each" :: rest =>
     let (mod, decls) ← parseModDecls "usage: qedjs --check-leak-each <module> <decl1> [<decl2> ...]" rest
-    let loaded ← loadEnv [mod] preSkip (needJsIr := true)
+    let skipFw := !Js.isFrameworkModule mod.toName
+    let loaded ← loadEnv [mod] skipFw (needJsIr := true)
     let mut env := loaded.env; let mut failed := 0
-    let baseHints : Js.VerifyHints := { tcSummary := loaded.tcHints }
+    let baseHints : Js.VerifyHints := { tcSummary := loaded.tcHints, skipFramework := skipFw }
     for decl in decls do
       let (env', res) ← runWithVerifyFallback env baseHints (fun e h => Js.collectProgramExterns e [(parseEntry decl).1] false h) loaded.tcRoots
       env := env'
@@ -1255,22 +1260,22 @@ public def main (args : List String) : IO Unit := do
     if failed > 0 then fail s!"leak gate check failed for {failed}/{decls.length} declaration(s) in `{mod}`"
   | "--verify-decl-each" :: rest =>
     let (mod, decls) ← parseModDecls "usage: qedjs --verify-decl-each <module> [--] <decl1> [<decl2> ...]" rest
-    let loaded ← loadEnv [mod] preSkip
+    let loaded ← loadEnv [mod] (!Js.isFrameworkModule mod.toName)
     let baseHints : Js.VerifyHints := { tcSummary := loaded.tcHints }
     let (_, res) ← runWithVerifyFallback loaded.env baseHints (fun e h =>
       Js.verifyDeclsInModule e mod.toName (decls.map String.toName) h) loaded.tcRoots
     for (decl, res) in ← orThrow res do
       match res with | .error err => IO.println s!"REJECT\t{decl}\t{err.replace "\n" " "}" | .ok () => IO.println s!"ALLOW\t{decl}\tok"
   | _ =>
-    let (flags, cleanArgs) ← orThrow (parseJsFlags args { skipQed := preSkip })
+    let (flags, cleanArgs) ← orThrow (parseJsFlags args {})
     match splitDashes cleanArgs with
     | (out :: mods, rest) =>
       let extraMods := flags.verifyMods.filter (!mods.contains ·)
       let doVerify := flags.css?.isSome || flags.deployOut?.isSome || !flags.verifyMods.isEmpty
-      let skipQedImp := flags.skipQed || (!doVerify && flags.skipVerify)
-      let (loaded, extraInEnv) ← if extraMods.isEmpty then pure (← importRaw mods skipQedImp (needJsIr := true), true)
-        else if let some combined ← tryImportRaw (mods ++ extraMods) skipQedImp (needJsIr := true) then pure (combined, true)
-        else pure (← importRaw mods skipQedImp (needJsIr := true), false)
+      let skipFw := !hasFrameworkMod flags.verifyMods
+      let (loaded, extraInEnv) ← if extraMods.isEmpty then pure (← importRaw mods skipFw (needJsIr := true), true)
+        else if let some combined ← tryImportRaw (mods ++ extraMods) skipFw (needJsIr := true) then pure (combined, true)
+        else pure (← importRaw mods skipFw (needJsIr := true), false)
       let mut env := loaded.env
       let stamps ← verifyModuleProvenance env
       let avail? ← flags.rt?.mapM fun rtPath => Js.rtExports <$> IO.FS.readFile rtPath
@@ -1278,16 +1283,16 @@ public def main (args : List String) : IO Unit := do
       let cacheCtx ← loadVerifyCacheCtx env stamps
       let cacheCtx := { cacheCtx with hints := { cacheCtx.hints with tcSummary := loaded.tcHints } }
       if doVerify then
-        let (env', vRes) ← runWithVerifyFallback env cacheCtx.hints (fun e h => Js.verifyProjectEnv e (skipFramework := flags.skipQed) h) loaded.tcRoots
+        let (env', vRes) ← runWithVerifyFallback env cacheCtx.hints (fun e h => Js.verifyProjectEnv e (skipFramework := skipFw) h) loaded.tcRoots
         env := env'
         discard <| orThrow vRes
-        if !extraInEnv then discard <| verifyModsAuto extraMods flags.skipQed
+        if !extraInEnv then discard <| verifyModsAuto extraMods skipFw
       let preDeploy? ← if flags.assetsDir?.isNone then
           match flags.deployOut? with
           | some (_, rootMod) => some <$> (·.1) <$> buildDeployManifest env rootMod flags.deployName? none
           | none => pure none
         else pure none
-      let (env', js, smJson, mapName) ← buildJsBundle env avail? out rest flags.min flags.sourceMap runApp? (envVerifiedAll := doVerify && !flags.skipQed) { cacheCtx.hints with skipFramework := skipQedImp } loaded.tcRoots
+      let (env', js, smJson, mapName) ← buildJsBundle env avail? out rest flags.min flags.sourceMap runApp? (envVerifiedAll := doVerify && !skipFw) { cacheCtx.hints with skipFramework := skipFw } loaded.tcRoots
       env := env'
       let cssRes? ← match flags.css? with
         | some (_, appDecl) => orThrow (Js.decodeCssForApp env (parseEntry appDecl).1)
@@ -1302,5 +1307,5 @@ public def main (args : List String) : IO Unit := do
         if let some (deployOut, rootMod) := flags.deployOut? then
           let (m, _) ← buildDeployManifest env rootMod flags.deployName? flags.assetsDir?
           writeFileMkdir deployOut (m.render ++ "\n")
-      saveVerifyCacheCtx env cacheCtx (doVerify && !flags.skipQed) (populateCleanAxioms := doVerify)
+      saveVerifyCacheCtx env cacheCtx (doVerify && !skipFw) (populateCleanAxioms := doVerify)
     | ([], _) => fail "usage: qedjs [--min] [--sourcemap] [--rt <rt.mjs>] [--run-app <appDecl>] [--css <out.css> <appDecl>] [--deploy-manifest <out.json> <rootMod>] <out.mjs> <module>… -- <decl>[:<export>]…"

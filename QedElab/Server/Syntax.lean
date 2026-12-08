@@ -113,7 +113,7 @@ private def srvExErrP (k : Name) : Parser :=
 private def srvExItemP : Parser :=
   posNode `Qed.Server.srvExWith (atomic (symbol "with") >> (
     node `Qed.Server.srvExWithEq    (atomic ((identEq `now <|> identEq `session <|> identEq `query <|> identEq `body <|> identEq `principal <|> identEq `ctx <|> identEq `state <|> identEq `user <|> identEq `role) >> "=") >> qExpr) <|>
-    node `Qed.Server.srvExWithStrEq (atomic (identEq `env <|> identEq `header <|> identEq `file) >> strLit >> "=" >> qExpr) <|>
+    node `Qed.Server.srvExWithStrEq (atomic (identEq `env <|> identEq `header <|> identEq `cookie <|> identEq `file) >> strLit >> "=" >> qExpr) <|>
     node `Qed.Server.srvExWithHttp  (atomic (identEq `http) >> srvExMethod >> strLit >> "=>" >> (
       srvExErrP `Qed.Server.srvExHttpErr <|>
       node `Qed.Server.srvExHttpOk  (numLit >> optional (checkLineEq >> qExpr)))) <|>

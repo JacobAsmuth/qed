@@ -1024,6 +1024,7 @@ server [stateless] AppServer:                           -- stateless forbids in-
     with env "WEBHOOK_SECRET" = "whsec_test"
     with user = "u1"                                    -- also: with user = none, with role = "admin", with principal = .system "cron", with session = true
     with header "x-custom" = "1"
+    with cookie "theme" = "dark"
     with query = "a=1"
     with body = "{\"ok\":true}"
     with http POST "https://api.example.com/charge" => 200 "{\"id\":\"ch_1\"}"  -- or => error(500, "err")

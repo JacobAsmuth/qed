@@ -398,7 +398,8 @@ server VaultExApi:
     requires auth
     noHttp, noDbWrite
     let hdr = if let some(h) = ctx.header("x-tag"): h else: "none"
-    return text(f"{hdr}:{ctx.query}:{ctx.body}")
+    let ck = ctx.cookie("theme") ?? "default"
+    return text(f"{hdr}:{ck}:{ctx.query}:{ctx.body}")
   example seedAndListMeta:
     with user = "alice"
     with db vault_items = [{ id = "v1", ownerId = "alice", label = "prod-db", payload = "sec1" }, { id = "v2", ownerId = "bob", label = "other", payload = "sec2" }]
@@ -435,6 +436,13 @@ server VaultExApi:
     with body = "hi"
     post "/echo"
     expect status == 200
+    expect body == "v1:default:q=1:hi"
+    with cookie "theme" = "dark"
+    post "/echo"
+    expect body == "v1:dark:q=1:hi"
+    with cookie "theme" = "light"
+    post "/echo"
+    expect body == "v1:light:q=1:hi"
 bad_svc "Server invariant `noHttp` failed in `sneaky`" BadNoHttpSvc :
   fn sneaky(id: String) -> String!:
     noHttp
@@ -1495,6 +1503,21 @@ bad_srv "`__Host-` cookies must not specify a `domain` attribute" BadHostCookieD
 bad_srv "`__Host-` cookies must use `path = \"/\"`" BadHostCookiePath : rpc f() -> Unit: setCookie("__Host-sid", "v", path = "/app")
 bad_srv "`__Host-` cookies must set `secure = true`" BadHostCookieInsecure : rpc f() -> Unit: setCookie("__Host-sid", "v", secure = false)
 bad_srv "invalid cookie `domain` \"localhost\": must be a valid multi-label domain" BadCookieDomainLocal : rpc f() -> Unit: setCookie("sid", "v", domain = "localhost")
+bad_srv "`with header \"cookie\"` in `example badCk` does not populate `ctx.cookie(...)`; use `with cookie \"name\" = \"value\"` instead" BadWithHeaderCookie : rpc ping() -> Nat: return 1 ||
+  example badCk:
+    with header "cookie" = "theme=dark"
+    call ping()
+    expect ok(1)
+bad_srv "`with header \"Cookie\"` in `example badCk` does not populate `ctx.cookie(...)`; use `with cookie \"name\" = \"value\"` instead" BadWithHeaderCookieCap : rpc ping() -> Nat: return 1 ||
+  example badCk:
+    with header "Cookie" = "theme=dark"
+    call ping()
+    expect ok(1)
+bad_srv "`with cookie` in `example badCk` requires a non-empty cookie name" BadWithCookieEmpty : rpc ping() -> Nat: return 1 ||
+  example badCk:
+    with cookie "" = "v"
+    call ping()
+    expect ok(1)
 server StaticOnlySrv:
   static "web/dist"
   rpc ping() -> Nat: return 1

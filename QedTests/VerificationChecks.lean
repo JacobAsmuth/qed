@@ -489,6 +489,11 @@ expect_warn "proof term 'VerificationChecks.warnBigUserThm' has" in
 set_option linter.qedProofSize.threshold 50 in
 private theorem warnBigUserThm : (List.range 20).length = 20 := by cbv
 
+private def bigDiagSampleStr : String := "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+expect_warn "[cbv/simp, blowup=String.toLower (maxStr=36B via VerificationChecks.bigDiagSampleStr), moduleOpaque=String.startsWith]" in
+set_option linter.qedProofSize.threshold 50 in
+private theorem warnBigBlowupDiag : bigDiagSampleStr.toLower.startsWith "abc" = true := by cbv
+
 expect_warn "proof term 'VerificationChecks.WarnProofSizeComp." in
 set_option linter.qedProofSize.threshold 50 in
 component WarnProofSizeComp:

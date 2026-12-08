@@ -767,7 +767,15 @@ private inductive SrvExStep where
               else do let v ← lowerSrvExVal vStx; runPQ (mkOptTermPure (some v))
             push (.withEq `user uTerm)
           else push (.withEq kw (← lowerSrvExVal vStx))
-      | `Qed.Server.srvExWithStrEq => push (.withStrEq (sub.getArg 0).getId.eraseMacroScopes (⟨sub.getArg 1⟩ : TSyntax `str).getString (← lowerSrvExVal (sub.getArg 3)))
+      | `Qed.Server.srvExWithStrEq =>
+          let (kw, keyStx) := ((sub.getArg 0).getId.eraseMacroScopes, sub.getArg 1)
+          let key := (⟨keyStx⟩ : TSyntax `str).getString
+          let trimmed := key.trimAscii.toString
+          if kw == `header && Qed.Server.Net.eqCI trimmed "cookie" then
+            errAt keyStx s!"`with header \"{key}\"` in `example {ctx.exNm}` does not populate `ctx.cookie(...)`; use `with cookie \"name\" = \"value\"` instead"
+          if kw == `cookie && trimmed.isEmpty then
+            errAt keyStx s!"`with cookie` in `example {ctx.exNm}` requires a non-empty cookie name"
+          push (.withStrEq kw key (← lowerSrvExVal (sub.getArg 3)))
       | `Qed.Server.srvExWithHttp =>
           let (meth, url, rhs) := ((sub.getArg 1).getId.eraseMacroScopes.toString.toUpper, (⟨sub.getArg 2⟩ : TSyntax `str).getString, sub.getArg 4)
           if rhs.getKind == `Qed.Server.srvExHttpErr then
@@ -833,7 +841,11 @@ private def srvExEqSpecs : Array (Name × Bool × Name × Option Name) := #[
       else if kw == `ctx then letR ctxId (← mkAscribePure vT (mkCIdent ``Qed.Server.RequestCtx))
       else letR stId (← mkAppC ``Qed.Server.Eval.setShared #[stId, ← mkAscribePure vT ctx.stateTy])
   | .withStrEq kw k vT =>
-      let (tgt, fn) := if kw == `env then (envId, ``Qed.Server.Eval.setEnvVar) else if kw == `file then (stId, ``Qed.Server.Eval.seedMemFile) else (ctxId, ``Qed.Server.Eval.setHeader)
+      let (tgt, fn) := match kw with
+        | `env => (envId, ``Qed.Server.Eval.setEnvVar)
+        | `file => (stId, ``Qed.Server.Eval.seedMemFile)
+        | `cookie => (ctxId, ``Qed.Server.Eval.setCookie)
+        | _ => (ctxId, ``Qed.Server.Eval.setHeader)
       letR tgt (← mkAppC fn #[tgt, Syntax.mkStrLit k, vT])
   | .withHttp isOk m u code p? =>
       let codeT ← if isOk then mkAscribePure ⟨code.raw⟩ (mkCIdent ``UInt32) else pure ⟨code.raw⟩

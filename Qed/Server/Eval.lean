@@ -507,6 +507,7 @@ def setSession (c : RequestCtx) (b : Bool) : RequestCtx := c.withAuth (AuthToken
 def setQuery (c : RequestCtx) (q : String) : RequestCtx := { c with query := q }
 def setBody (c : RequestCtx) (b : String) : RequestCtx := { c with body := b }
 def setHeader (c : RequestCtx) (k v : String) : RequestCtx := { c with headers := (k, v) :: c.headers }
+def setCookie (c : RequestCtx) (k v : String) : RequestCtx := { c with cookies := (k, v) :: c.cookies }
 def setRole (c : RequestCtx) (r : String) : RequestCtx := c.withAuth (AuthToken.ofRaw c.auth.principal (("role", r) :: c.auth.claims) c.auth.authMethod)
 def setUser (c : RequestCtx) : Option String → RequestCtx
   | none => c.withAuth (AuthToken.ofRaw .anonymous c.auth.claims .none)

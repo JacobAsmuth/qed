@@ -849,7 +849,10 @@ private def maxStrLitBytesWith (sub : Name → Nat) : Expr → Nat → Nat
 private def expandDefLit (env : Environment) (go : Expr → Nat) (c : Name) : Nat :=
   if isSkipLitRoot c then 0
   else match env.find? c with
-    | some (.defnInfo d) => if d.value.isLambda || d.value.approxDepth ≥ 24 then 0 else go d.value
+    | some (.defnInfo d) =>
+        if d.value.isLambda || d.value.approxDepth ≥ 24 ||
+           d.type.isConstOf `Qed.Server.Db.DbConfig || d.type.isConstOf `Qed.Server.Db.TableSchema then 0
+        else go d.value
     | _ => 0
 
 private def maxStrLitBytesGo (env : Environment) : Nat → Expr → Nat
@@ -928,23 +931,19 @@ private def collectCompConsts (e : Expr) : Array Name :=
   let seeds := (collectCompConsts e).foldl (init := ([] : List (Name × Name))) fun acc c => (c, c) :: acc
   bfs 1024 {} seeds.reverse []
 
+private def isBlowupPrim (includeByteOps : Bool) (strBytes arrSize minLongBytes minArrSize minSlowStrBytes minLenBytes : Nat) (c : Name) : Bool :=
+  (if c == ``String.length then strBytes ≥ max minSlowStrBytes minLenBytes else strBytes ≥ minSlowStrBytes && isSlowKernelStrPrim c) ||
+  (c == ``String.intercalate && arrSize ≥ 16) ||
+  (includeByteOps && strBytes ≥ minLongBytes && isByteKernelStrPrim c) ||
+  (arrSize ≥ minArrSize && isSlowKernelArrPrim c) || ((strBytes ≥ minArrSize || arrSize ≥ minArrSize) && isSlowKernelByteArrPrim c)
+
 /-- Check if evaluating `e` in the kernel would hit a super-quadratic / `O(n²)` `String`, `Array`,
     or `ByteArray` primitive. Returns the offending `(rootConst, targetPrim)` when found. -/
 @[noinline] def findKernelBlowupCause (env : Environment) (e : Expr)
     (includeByteOps : Bool := false) (minLongBytes : Nat := 256) (minArrSize : Nat := 32)
     (minSlowStrBytes : Nat := 0) (minLenBytes : Nat := 0) : Option (Name × Name) :=
-  let strBytes := maxStrLitBytes env e
-  let arrSize := maxArrLitSize env e
-  let slowStr := strBytes ≥ minSlowStrBytes
-  let slowLen := strBytes ≥ max minSlowStrBytes minLenBytes
-  let longStr := includeByteOps && strBytes ≥ minLongBytes
-  let largeArr := arrSize ≥ minArrSize
-  let largeByteArr := strBytes ≥ minArrSize || arrSize ≥ minArrSize
-  findReachableConstPair env e fun c =>
-    (if c == ``String.length then slowLen else slowStr && isSlowKernelStrPrim c) ||
-    (c == ``String.intercalate && arrSize ≥ 16) ||
-    (longStr && isByteKernelStrPrim c) ||
-    (largeArr && isSlowKernelArrPrim c) || (largeByteArr && isSlowKernelByteArrPrim c)
+  findReachableConstPair env e
+    (isBlowupPrim includeByteOps (maxStrLitBytes env e) (maxArrLitSize env e) minLongBytes minArrSize minSlowStrBytes minLenBytes)
 
 @[noinline] private def formatOpaqueStdlibHint? (env : Environment) (e : Expr) : Option MessageData :=
   match findReachableConstPair env e (fun c => opaqueStdlibHints.any (·.1 == c)) with
@@ -1239,9 +1238,6 @@ private def isPrivateCtorOpaqueConst (c : Name) : Bool :=
   c == `Qed.Server.Db.PgHandle.connect || c == `Qed.Secret.ofString
 
 private def privateCtorSimpNames : Array Name := #[
-  `Qed.Server.Eval.setUser, `Qed.Server.Eval.setRole, `Qed.Server.Eval.setSession,
-  `Qed.Server.Eval.setPrincipal, `Qed.Server.Eval.setQuery, `Qed.Server.Eval.setBody,
-  `Qed.Server.Eval.setHeader,
   `Qed.Server.RequestCtx.withAuth, `Qed.Server.RequestCtx.forUser, `Qed.Server.RequestCtx.forPrincipal,
   `Qed.Server.RequestCtx.principal, `Qed.Server.RequestCtx.userId, `Qed.Server.RequestCtx.claims,
   `Qed.Server.RequestCtx.authMethod, `Qed.Server.RequestCtx.claim, `Qed.Server.RequestCtx.hasClaim,
@@ -1313,12 +1309,15 @@ private def collectUnfoldsDFS (depth limit : Nat) (e : Expr) (step : Name → Op
 
 private def collectPrivUnfolds (env : Environment) (e : Expr) : Array Name :=
   collectUnfoldsDFS 4 32 e fun c =>
+    let isEval := c.getPrefix == `Qed.Server.Eval
     let (isAuth, isExec) := match c with
       | .str _ s => (s == "fromCtx" || s == "fromLookup", s.endsWith "_exec" || s.endsWith "_handler")
       | _ => (false, false)
-    if !isAuth && (env.getModuleIdxFor? c).isSome then none
+    if !isAuth && !isEval && (env.getModuleIdxFor? c).isSome then none
     else match env.find? c with
-      | some (.defnInfo d) => if isAuth || isExec || mentionsPrivOrNatRepr d then some d.value else none
+      | some (.defnInfo d) =>
+          if isEval then if d.type.getForallBody.isConstOf `Qed.Server.RequestCtx then some d.value else none
+          else if isAuth || isExec || mentionsPrivOrNatRepr d then some d.value else none
       | _ => none
 
 /-- Substitute `_ctx` and `Qed.Secret` `let`-bindings so private `AuthToken`/`Secret` projections
@@ -2318,6 +2317,43 @@ register_option linter.qedProofSize.threshold : Nat := { defValue := 25000, desc
 
 private abbrev ProofSizeLinterState := Nat × PersistentHashMap Name ConstantInfo
 
+@[noinline] private def diagnoseBigProof (env : Environment) (ty val : Expr) : String :=
+  let fmtPair (p : Name × Name) :=
+    let (r, t) := (privateToUserName p.1, privateToUserName p.2)
+    if r == t then s!"{t}" else s!"{t} via {r}"
+  let valConsts := val.getUsedConstants
+  let scanStr (cs : Array Name) (init : Nat × Option Name) :=
+    cs.foldl (init := init) fun (best, src?) c =>
+      let n := expandDefLit env (maxStrLitBytesGo env 1) c
+      if n > best then (n, some c) else (best, src?)
+  let (bestStr, bestStrSrc?) := scanStr valConsts (scanStr (collectCompConsts ty) (maxStrLitBytesWith (fun _ => 0) ty 0, none))
+  let arrSz := maxArrLitSize env ty
+  let pred := isBlowupPrim (!isStyleContrastGoal ty) bestStr arrSz 256 32 32 64
+  let blowup? := (findReachableConstPair env ty pred).orElse fun _ => (valConsts.find? pred).map fun c => (c, c)
+  let hasGrind := valConsts.any fun c => c.getRoot == `Lean && c.toString.startsWith "Lean.Grind."
+  let hasRewrite := valConsts.contains ``Eq.trans && (valConsts.contains ``congrArg || valConsts.contains ``congrFun || valConsts.contains ``congr)
+  let hasDecide := valConsts.contains ``of_decide_eq_true
+  let shape :=
+    if hasGrind then "grind"
+    else if hasRewrite then (if hasDecide then "decide+cbv/simp" else "cbv/simp")
+    else if hasDecide then "decide"
+    else ""
+  let blowPart? := blowup?.map fun bp =>
+    let lim :=
+      if bestStr ≥ 32 then s!" (maxStr={bestStr}B{bestStrSrc?.elim "" fun s => s!" via {privateToUserName s}"})"
+      else if arrSz ≥ 16 then s!" (maxArr={arrSz})"
+      else ""
+    s!"blowup={fmtPair bp}{lim}"
+  let privPart? := if env.header.isModule then (findReachableConstPair env ty isPrivateCtorOpaqueConst).map fun p => s!"privateCtor={fmtPair p}" else none
+  let modPart? := if env.header.isModule then (findReachableConstPair env ty isModuleOpaqueEvalConst isEvalRuntimeStepConst).map fun p => s!"moduleOpaque={fmtPair p}" else none
+  String.intercalate ", " <| [
+    if shape.isEmpty then none else some shape,
+    blowPart?,
+    if valConsts.any isHeavyBitwiseLoop then some "heavyBitwise" else none,
+    privPart?,
+    modPart?
+  ].filterMap id
+
 @[noinline] private def runQedProofSizeLinter (stx : Syntax) (prev : ProofSizeLinterState) :
     Elab.Command.CommandElabM ProofSizeLinterState := do
   let env ← getEnv; let curGen := env.constGen
@@ -2330,16 +2366,19 @@ private abbrev ProofSizeLinterState := Nat × PersistentHashMap Name ConstantInf
   Lean.withSetOptionIn (fun innerStx => do
     unless Lean.Linter.getLinterValue linter.qedProofSize (← Lean.Linter.getLinterOptions) do return
     let thresh := linter.qedProofSize.threshold.get (← getOptions)
-    let mut big : Array (Name × Nat) := #[]
+    let mut big : Array (Name × Nat × Expr × Expr) := #[]
     for (nm, ci) in curMap do
       if !prevMap.contains nm then
         if let .thmInfo ti := ci then
           if (← ti.value.numObjs) > thresh then
-            let n ← (ShareCommon.shareCommon ti.value).numObjs
-            if n > thresh then big := big.push (privateToUserName nm, n)
-    for (name, n) in big.qsort (fun a b => if a.2 != b.2 then a.2 > b.2 else a.1.toString < b.1.toString) do
+            let shared := ShareCommon.shareCommon ti.value
+            let n ← shared.numObjs
+            if n > thresh then big := big.push (privateToUserName nm, n, ti.type, shared)
+    for (name, n, ty, val) in big.qsort (fun a b => if a.2.1 != b.2.1 then a.2.1 > b.2.1 else a.1.toString < b.1.toString) do
+      let diag := diagnoseBigProof env ty val
+      let diagPart := if diag.isEmpty then "" else s!" [{diag}]"
       Lean.Linter.logLint linter.qedProofSize innerStx
-        m!"proof term '{name}' has {n} Expr objects (threshold {thresh}); consider compositional lemmas or kernel-fast Qed.Str.* specs (suppress with `set_option linter.qedProofSize false`).") stx
+        m!"proof term '{name}' has {n} Expr objects (threshold {thresh}){diagPart}; consider compositional lemmas or kernel-fast Qed.Str.* specs (suppress with `set_option linter.qedProofSize false`).") stx
   return nextSt
 
 initialize do

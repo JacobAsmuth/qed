@@ -204,14 +204,19 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(); let addr = listener.local_addr().unwrap();
         let pair = || { let (c, s) = (TcpStream::connect(addr).unwrap(), listener.accept().unwrap().0); s.set_nonblocking(true).unwrap(); (c, s) };
         let ((mut healthy_cli, healthy_srv), (stalled_cli, mut stalled_srv)) = (pair(), pair());
-        crate::set_sockopt(stalled_srv.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, 4096);
+        crate::set_sockopt(stalled_srv.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, 16384);
         crate::set_sockopt(stalled_srv.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDLOWAT, 1);
         crate::set_sockopt(stalled_cli.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, 4096);
         let fill = |s: &mut TcpStream, buf: &[u8], limit: usize| {
             assert!((0..limit).any(|_| match s.write(buf) { Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true, Ok(0) | Err(_) => panic!("unexpected write error before saturation"), Ok(_) => false }), "failed to saturate loopback send buffer");
         };
-        for _ in 0..2 { fill(&mut stalled_srv, &[b'x'; 4096], 4096); fill(&mut stalled_srv, &[b'x'; 1], 16384); std::thread::sleep(Duration::from_millis(5)); }
-        fill(&mut stalled_srv, &[b'x'; 4096], 4096); fill(&mut stalled_srv, &[b'x'; 1], 16384);
+        let mut pfd = [libc::pollfd { fd: stalled_srv.as_raw_fd(), events: libc::POLLOUT, revents: 0 }];
+        assert!((0..1024).any(|_| {
+            fill(&mut stalled_srv, &[b'x'; 16384], 4096);
+            fill(&mut stalled_srv, &[b'x'; 1], 32768);
+            pfd[0].revents = 0;
+            poll_fds(&mut pfd, 25) == 0
+        }), "stalled loopback peer never reached zero receive window");
         let hub = SseHub::new(vec![stalled_srv, healthy_srv]); hub.publish("{\"status\":\"ok\"}");
         assert_eq!((lock_unpoison(&hub.clients).len(), lock_unpoison(&hub.last_frame).as_deref()), (1, Some(&b"data: {\"status\":\"ok\"}\n\n"[..])));
         healthy_cli.set_read_timeout(Some(Duration::from_secs(1))).unwrap();

@@ -359,6 +359,12 @@ private def indexCFile (src : String) : CFileIndex := indexCFileLoop (src.splitO
 private def pushUniqPath (arr : Array FilePath) (p : FilePath) : Array FilePath := if arr.contains p then arr else arr.push p
 private def isUpperStart (s : String) : Bool := let b := s.toUTF8; b.size > 0 && 65 ≤ b.get! 0 && b.get! 0 ≤ 90
 
+private def stripLeanCSymPrefix (s : String) : String :=
+  let s1 := if s.startsWith "_init_" then (s.drop 6).toString else s
+  if s1.startsWith "lp_qed_" then (s1.drop 7).toString
+  else if s1.startsWith "l_" then (s1.drop 2).toString
+  else s1
+
 private def hintPathsForSym (sym : String) (qedIrDir : FilePath) : IO (Array FilePath) := do
   let mut out : Array FilePath := #[]
   if sym.contains "__private_" then
@@ -368,7 +374,7 @@ private def hintPathsForSym (sym : String) (qedIrDir : FilePath) : IO (Array Fil
         let p := qedIrDir / ((modRaw.replace "_" "/") ++ ".c")
         if ← p.pathExists then out := pushUniqPath out p
   let tail := (sym.splitOn "___at___00").getLastD sym
-  let cleaned := match tail.splitOn "_0__" with | _ :: rest :: _ => rest | _ => tail
+  let cleaned := stripLeanCSymPrefix (match tail.splitOn "_0__" with | _ :: rest :: _ => rest | _ => tail)
   let segs := (cleaned.splitOn "_").takeWhile isUpperStart
   if segs.head? == some "Qed" || segs.head? == some "QedElab" then
     for k in (List.range segs.length).reverse do
@@ -387,6 +393,20 @@ private def qedInitBuiltinDecls : Array String := #[
 private structure ShimCtx where
   (rtSyms localDefs : Std.HashSet String) (qedIrDir : FilePath) (metaModCFiles allQedCFiles : Array FilePath)
 
+private def probeCFile (sym : String) (p : FilePath) (cur : Std.HashMap String CFileIndex) :
+    IO (Option (FilePath × CFileIndex) × Std.HashMap String CFileIndex) := do
+  let key := p.toString
+  match cur.get? key with
+  | some idx => return (if idx.defines sym then some (p, idx) else none, cur)
+  | none =>
+      if ← p.pathExists then
+        let src ← IO.FS.readFile p
+        if src.contains sym then
+          let idx := indexCFile src
+          let cur' := cur.insert key idx
+          return (if idx.defines sym then some (p, idx) else none, cur')
+      return (none, cur)
+
 private def findDefFile (ctx : ShimCtx) (sym : String) (hintFile? : Option FilePath) (parsed : Std.HashMap String CFileIndex) :
     IO (Option (FilePath × CFileIndex) × Std.HashMap String CFileIndex) := do
   let mut cur := parsed
@@ -396,22 +416,29 @@ private def findDefFile (ctx : ShimCtx) (sym : String) (hintFile? : Option FileP
       | some i => pure i
       | none => let i := indexCFile (← IO.FS.readFile hf); cur := cur.insert key i; pure i
     if idx.defines sym then return (some (hf, idx), cur)
-  let candidates ← if sym.startsWith "lp_qed_" || sym.startsWith "_init_lp_qed_" then
-      (· ++ ctx.allQedCFiles) <$> hintPathsForSym sym ctx.qedIrDir
-    else pure ctx.metaModCFiles
+  let (hintFiles, fallbackFiles) ← if sym.startsWith "lp_qed_" || sym.startsWith "_init_lp_qed_" then do
+      let hs ← hintPathsForSym sym ctx.qedIrDir
+      pure (hs, ctx.allQedCFiles)
+    else pure (#[], ctx.metaModCFiles)
   let mut checked : Std.HashSet String := {}
-  for p in candidates do
+  for p in hintFiles do
     let key := p.toString
     if !checked.contains key then
       checked := checked.insert key
-      match cur.get? key with
-      | some idx => if idx.defines sym then return (some (p, idx), cur)
-      | none =>
-          if ← p.pathExists then
-            let src ← IO.FS.readFile p
-            if src.contains sym then
-              let idx := indexCFile src; cur := cur.insert key idx
-              if idx.defines sym then return (some (p, idx), cur)
+      let (hit?, cur') ← probeCFile sym p cur; cur := cur'
+      if let some hit := hit? then return (some hit, cur)
+  for p in fallbackFiles do
+    let key := p.toString
+    if !checked.contains key then
+      if let some idx := cur.get? key then
+        checked := checked.insert key
+        if idx.defines sym then return (some (p, idx), cur)
+  for p in fallbackFiles do
+    let key := p.toString
+    if !checked.contains key then
+      checked := checked.insert key
+      let (hit?, cur') ← probeCFile sym p cur; cur := cur'
+      if let some hit := hit? then return (some hit, cur)
   return (none, cur)
 
 private partial def extractClosureLoop (ctx : ShimCtx) (queue : Array (String × Option FilePath))

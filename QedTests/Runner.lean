@@ -23,7 +23,7 @@ private def parseRunnerArgs : List String → Bool → Option Nat → List Strin
       else parseRunnerArgs rest timing jobs? (a :: suites)
 
 private def runSuites (suites : Array (String × IO Bool)) (jobs? : Option Nat := none) : IO UInt32 := do
-  let defaultJobs := if System.Platform.isOSX then 2 else 4
+  let defaultJobs := if System.Platform.isOSX then 2 else 3
   let nWorkers := max 1 (min (max 1 (jobs?.getD defaultJobs)) suites.size)
   let nextIdx ← Std.Mutex.new (0 : Nat)
   let failedCnt ← Std.Mutex.new (0 : Nat)

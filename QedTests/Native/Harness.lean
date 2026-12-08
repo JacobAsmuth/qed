@@ -8,6 +8,7 @@ public import Qed.Proto.Lawful
 public import Qed.Json.Lawful
 public import Init.System.Platform
 public import Init.Data.Range
+import Std.Sync.Mutex
 
 public section
 open System (FilePath)
@@ -402,9 +403,24 @@ def runParallelAllIdx (n : Nat) (f : Nat → IO Bool) : IO Bool := do
   let tasks ← (Array.range n).mapM fun i => IO.asTask (prio := .dedicated) (f i)
   tasks.allM fun t => return (← IO.wait t).toOption == some true
 def runParallelAll (n : Nat) (f : IO Bool) : IO Bool := runParallelAllIdx n fun _ => f
-def runTasks (acts : List (IO Unit)) : IO Unit := do
-  let ts ← acts.mapM fun a => (IO.asTask (prio := .dedicated) a : IO (Task (Except IO.Error Unit)))
-  ts.forM fun t => do if let .error e ← IO.wait t then throw e
+def runTasks (acts : List (IO Unit)) (maxConcurrency : Nat := 4) : IO Unit := do
+  let arr := acts.toArray
+  let nWorkers := min (max 1 maxConcurrency) arr.size
+  if nWorkers <= 1 then
+    for act in arr do act
+    return
+  let nextIdx ← Std.Mutex.new (0 : Nat)
+  let rec workerLoop : Nat → IO Unit
+    | 0 => pure ()
+    | fuel + 1 => do
+        let idx ← nextIdx.atomically do
+          let i ← get; set (i + 1); pure i
+        if h : idx < arr.size then
+          arr[idx]
+          workerLoop fuel
+  let workers ← (Array.range nWorkers).mapM fun _ =>
+    (IO.asTask (prio := .dedicated) (workerLoop arr.size) : IO (Task (Except IO.Error Unit)))
+  workers.forM fun t => do if let .error e ← IO.wait t then throw e
 
 end QedTests.Native
 end

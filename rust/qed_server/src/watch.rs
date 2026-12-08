@@ -33,8 +33,8 @@ fn wait_with_coalesce(timeout_ms: u32, mut mask: u32, mut poll_once: impl FnMut(
         let Some(rem) = rem_duration(deadline) else { return 0 };
         match poll_once(rem) { Err(()) => return CHANGE_ERROR, Ok(None) => return 0, Ok(Some(m)) => mask |= m }
     }
-    let cap = Instant::now() + Duration::from_millis(120);
-    while let Some(rem) = rem_duration(cap) { match poll_once(rem.min(Duration::from_millis(35))) { Ok(Some(m)) => mask |= m, _ => break } }
+    let cap = Instant::now() + Duration::from_millis(180);
+    while let Some(rem) = rem_duration(cap) { match poll_once(rem.min(Duration::from_millis(50))) { Ok(Some(m)) => mask |= m, _ => break } }
     mask
 }
 
@@ -204,8 +204,14 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(); let addr = listener.local_addr().unwrap();
         let pair = || { let (c, s) = (TcpStream::connect(addr).unwrap(), listener.accept().unwrap().0); s.set_nonblocking(true).unwrap(); (c, s) };
         let ((mut healthy_cli, healthy_srv), (stalled_cli, mut stalled_srv)) = (pair(), pair());
-        crate::set_sockopt(stalled_srv.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, 4096); crate::set_sockopt(stalled_cli.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, 4096);
-        assert!((0..4096).any(|_| match stalled_srv.write(&[b'x'; 4096]) { Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true, Ok(0) | Err(_) => panic!("unexpected write error before saturation"), Ok(_) => false }), "failed to saturate loopback send buffer");
+        crate::set_sockopt(stalled_srv.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, 4096);
+        crate::set_sockopt(stalled_srv.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDLOWAT, 1);
+        crate::set_sockopt(stalled_cli.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, 4096);
+        let fill = |s: &mut TcpStream, buf: &[u8], limit: usize| {
+            assert!((0..limit).any(|_| match s.write(buf) { Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true, Ok(0) | Err(_) => panic!("unexpected write error before saturation"), Ok(_) => false }), "failed to saturate loopback send buffer");
+        };
+        for _ in 0..2 { fill(&mut stalled_srv, &[b'x'; 4096], 4096); fill(&mut stalled_srv, &[b'x'; 1], 16384); std::thread::sleep(Duration::from_millis(5)); }
+        fill(&mut stalled_srv, &[b'x'; 4096], 4096); fill(&mut stalled_srv, &[b'x'; 1], 16384);
         let hub = SseHub::new(vec![stalled_srv, healthy_srv]); hub.publish("{\"status\":\"ok\"}");
         assert_eq!((lock_unpoison(&hub.clients).len(), lock_unpoison(&hub.last_frame).as_deref()), (1, Some(&b"data: {\"status\":\"ok\"}\n\n"[..])));
         healthy_cli.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -222,7 +228,7 @@ mod tests {
         let watcher = Arc::new(Mutex::new(os_watch::OsWatcher::open(proj.to_str().unwrap(), rt.to_str().unwrap(), [".lake".into()].into()).unwrap()));
         let wait_bg = || { let w = watcher.clone(); std::thread::spawn(move || lock_unpoison(&w).wait(1500)) };
         let t = wait_bg(); std::thread::sleep(Duration::from_millis(20));
-        { let mut f = std::fs::File::create(&lean_p).unwrap(); std::thread::sleep(Duration::from_millis(10)); f.write_all(b"def x := 2\n").unwrap(); std::thread::sleep(Duration::from_millis(10)); }
+        { let mut f = std::fs::File::create(&lean_p).unwrap(); std::thread::sleep(Duration::from_millis(5)); f.write_all(b"def x := 2\n").unwrap(); std::thread::sleep(Duration::from_millis(5)); }
         assert_eq!((t.join().unwrap(), lock_unpoison(&watcher).wait(60)), (CHANGE_LEAN, 0));
         for (path, bytes, want) in [(&qed_p, &b"component A:\n  view:\n    <span/>\n"[..], CHANGE_LEAN), (&css_p, &b"body{color:red}\n"[..], CHANGE_CSS), (&rt_p, b"// v2\n", CHANGE_RUNTIME)] {
             let tn = wait_bg(); std::thread::sleep(Duration::from_millis(20)); std::fs::write(path, bytes).unwrap(); assert_eq!(tn.join().unwrap(), want);

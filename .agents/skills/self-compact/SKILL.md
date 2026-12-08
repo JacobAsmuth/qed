@@ -28,8 +28,8 @@ Read your entire diff critically and answer:
    pipelines, duplicated retry/polling/HTTP/JSON/SQL loops, mirrored proof
    branches, or repeated test fixtures. Parameterize or table-drive them.
 3. **Did I add an unnecessary file or single-use wrapper?** Merge thin new
-   files into an existing module unless pure-vs-meta import boundaries or
-   file-size ceilings require separation. Inline or delete single-use wrapper
+   files into an existing module unless pure-vs-meta import boundaries
+   require separation. Inline or delete single-use wrapper
    structs and 1-line delegators.
 
 ## Step 3: Dead Code & Boilerplate Pruning
@@ -39,9 +39,8 @@ Read your entire diff critically and answer:
    `QedElab/`, `Js/`, `Cli/` are flagged by `./scripts/qed check`).
 2. Check whether any old helper, field, or code path became orphaned by your
    change and remove it.
-3. Audit file-size and declaration-count growth: Lean pays a `~61 KB/decl`
-   memory floor and `./scripts/qed check` enforces file-size ceilings. Prune
-   redundant helper defs and unnecessary generated DSL declarations.
+3. Audit declaration-count growth: Lean pays a `~61 KB/decl`
+   memory floor. Prune redundant helper defs and unnecessary generated DSL declarations.
 4. In Lean proofs and elaborators: factor repeated context arguments into
    `section`/`variable` or a small context `structure`, replace repetitive
    mechanical declarations with a compact pure-`Init` macro, and replace

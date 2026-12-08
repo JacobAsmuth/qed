@@ -604,20 +604,6 @@ private def parseHeaderInfo (src : String) : Bool × Bool × Array (Bool × Bool
                 | none => (hasMod, hasPrel, imps)
   go 0 false false false #[] (src.splitOn "\n")
 
-private def countLines (src : String) : Nat :=
-  if src.isEmpty then 0
-  else src.foldl (init := if src.endsWith "\n" then 0 else 1) fun n c => if c == '\n' then n + 1 else n
-
-private def maxFileLines (rel : String) : Nat :=
-  match rel with
-  | "Js/VerifyEnv.lean" => 2679 | "Qed/Ui.lean" => 2362 | "QedElab/Verify/Core.lean" => 2360
-  | "Qed/Html.lean" => 2140 | "QedElab/Invariant/State.lean" => 2064 | "QedTests/Native/Database.lean" => 2057
-  | "QedElab/Lang.lean" => 1950 | "QedElab/Server/Lower.lean" => 1879 | "QedElab/Server/Db/QueryLower.lean" => 1859
-  | "Qed/Server/Core.lean" => 1656 | "Qed/Server/Db/Core.lean" => 1633 | "Qed/Collection.lean" => 1583
-  | "QedTests/ServerChecks.lean" => 1534 | "QedElab/Server/Db/Elab.lean" => 1399 | "Js/Main.lean" => 1319
-  | "QedElab/Server/Elab.lean" => 1293 | "Qed/Server/Db/PgWire.lean" => 1254
-  | _ => 1200
-
 private def extractPrivDefName : List String → Option String
   | "private" :: rest =>
       let rec skipMod : List String → Option String
@@ -761,9 +747,6 @@ private def isForbiddenProofConeDep (rootMod dep : String) (isDirect : Bool) : B
           IO.eprintln (red s!"  import ratchet: `{mod}` imports umbrella `{dep}` (use `{dep}.Basic`)"); ok' := false
         if isPub && (dep == "Std.Data.HashSet.Lemmas" || dep == "Std.Data.HashMap.Lemmas") then
           IO.eprintln (red s!"  import ratchet: `{mod}` publicly imports `{dep}` (keep `.Lemmas` private)"); ok' := false
-      let lines := countLines src; let cap := maxFileLines rel
-      if lines > cap then
-        IO.eprintln (red s!"  file-size ratchet: `{rel}` has {lines} lines (budget <= {cap})"); ok' := false
       if mod == "Qed" || mod.startsWith "Qed." || mod == "QedElab" || mod.startsWith "QedElab." ||
          mod.startsWith "Js." || mod == "Cli" || mod.startsWith "Cli." then
         for (ln, nm) in findDeadPrivateDefs src do

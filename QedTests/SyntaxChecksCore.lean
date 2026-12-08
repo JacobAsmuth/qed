@@ -980,7 +980,7 @@ component DiagExSpanComp:
     expect count == 99
 
 /--
-@ +7:4...23
+@ +7:12...23
 error: Type mismatch
 -/
 #guard_msgs (error, drop warning, positions := true, substring := true) in
@@ -991,6 +991,77 @@ component DiagMutFnSpanComp:
     count += 1
   mut fn badMut():
     count = "not a nat"
+  view:
+    <span>{count}</span>
+
+-- Issue #32: polymorphic literals in state/ephemeral/let mut assignments inside nested `if` + `let`
+component Issue32PolyLitComp:
+  state text : String = ""
+  state flag : Bool = false
+  state count : Nat = 0
+  state opt : Nat? = none
+  ephemeral items : Nat[] = []
+
+  action go:
+    if flag: return
+    let x = text
+    if x.isEmpty: return
+    let mut acc : Nat = 1
+    if x == "reset":
+      acc = 0
+    count = 0
+    opt = none
+    items = []
+    count += acc
+
+  action setText(s: String):
+    text = s
+    count = 7
+    opt = some(7)
+    items = [1, 2]
+
+  view:
+    <div>{count}</div>
+
+  invariant countBounded: count <= 7
+  example goResetsFields:
+    .setText("hello")
+    .go
+    expect count == 1 and opt == none and items == []
+
+-- Issue #32: per-action helper isolation reports exact assignment spans independently with zero update/app cascades
+/--
+@ +8:12...18
+error: Type mismatch
+  "oops"
+has type
+  String
+but is expected to have type
+  Nat
+---
+@ +11:11...14
+error: failed to synthesize instance of type class
+  OfNat String 123
+numerals are polymorphic in Lean, but the numeral `123` cannot be used in a context where the expected type is
+  String
+due to the absence of the instance above
+
+Hint: Type class instance resolution failures can be inspected with the `set_option trace.Meta.synthInstance true` command.
+-/
+#guard_msgs (error, drop warning, positions := true) in
+rollback_env
+component DiagActionIsolComp:
+  state count : Nat = 0
+  state note : String = ""
+  action ok1:
+    count += 1
+  action bad1:
+    count = "oops"
+    note = "after"
+  action bad2:
+    note = 123
+  action ok2:
+    count = 0
   view:
     <span>{count}</span>
 

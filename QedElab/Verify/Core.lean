@@ -145,13 +145,29 @@ def getCachedSimpThms (key : String) (names : Array Name) (dsimpOnly : Bool := f
   let deps := collectLocalSimpDeps (← getEnv) st
   simpThmsCache.modify (·.insert cacheKey (st, deps)); return st
 
-/-- Resolve a component `update`/`app` ident and include its generated hoisted helpers (`stepOwn`, `_reconcileHoisted`) when present. -/
+/-- Register declarations for delta-unfolding (`SimpEntry.toUnfold`) in Lean's default `simp` set
+    without invoking `getEqnsFor?` equation generation (which can time out on large `match`/`if` defs). -/
+@[noinline] def addSimpToUnfold (fullNames : Array Name) (isPrivate : Bool := false) : Command.CommandElabM Unit := do
+  if fullNames.isEmpty then return
+  if let some ext ← Command.liftCoreM (Meta.getSimpExtension? `simp) then
+    Qed.Lang.withQedExporting isPrivate do
+      for nm in fullNames do
+        if (← getEnv).contains nm then
+          ext.add (.toUnfold nm) .global
+
+/-- Resolve a component `update`/`app` ident and include its generated helpers (`stepOwn`, `_reconcileHoisted`, `_act_*`) when present. -/
 def resolveCompUpdateUnfolds (idStx : Syntax) : CoreM (Array Name) := do
   let some cn ← try some <$> resolveGlobalConstNoOverload idStx catch _ => pure none | return #[]
   let env ← getEnv; let pfx := cn.getPrefix; let base := #[cn]
   if pfx.isAnonymous then return base
-  let extras := if cn.getString! == "app" then #[pfx ++ `update, pfx ++ `stepOwn, pfx ++ `_reconcileHoisted] else #[pfx ++ `stepOwn, pfx ++ `_reconcileHoisted]
-  return extras.foldl (init := base) fun acc aux => if env.contains aux && !acc.contains aux then acc.push aux else acc
+  let auxSubs := #[Qed.compStepOwnSub, Qed.compReconcileSub]
+  let extras := (if cn.getString! == "app" then #[`update] ++ auxSubs else auxSubs).map (pfx ++ ·)
+  let actExtras : Array Name := match env.find? (pfx ++ `Msg) with
+    | some (.inductInfo iv) => iv.ctors.foldl (init := #[]) fun acc c => match c with
+        | .str _ s => let aux := pfx ++ Qed.compActionSub (Name.mkSimple s); if env.contains aux then acc.push aux else acc
+        | _ => acc
+    | _ => #[]
+  return (extras ++ actExtras).foldl (init := base) fun acc aux => if env.contains aux && !acc.contains aux then acc.push aux else acc
 
 @[noinline, nospecialize] def withFreshHeartbeatsT {α : Type} (k : TacticM α) : TacticM α := Core.withCurrHeartbeats k
 @[noinline] def isPropSafe (ty : Expr) : MetaM Bool := try isProp ty catch _ => pure false

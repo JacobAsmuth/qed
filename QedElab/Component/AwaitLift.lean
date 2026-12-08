@@ -225,9 +225,9 @@ private abbrev LiftRecFn := Array (Ident × Term) → Array (Ident × Term) → 
         return (arms.push (mkCaseStx ac.st patS bLifted), wildArms, covFailed || tag == "failed")
 
 private def pushSite (ctx : RewriteCtx) (keyPfx : String) (ctor : Name) (params : Array (Ident × Term)) (stmts : Array Syntax)
-    (assigns : Array SiteAssign := #[]) (viewFrames : Array ViewBinderFrame := #[]) : IO Unit :=
+    (assigns : Array SiteAssign := #[]) (viewFrames : Array ViewBinderFrame := #[]) (ref : Syntax := .missing) : IO Unit :=
   let hasPending := params.any fun (_, ty) => ty.raw.isIdent && ty.raw.getId.eraseMacroScopes == pendingCapTyName
-  ctx.accum.modify fun a => { a with sites := a.sites.push { key := s!"{keyPfx}:{ctor}", ctor, params, assigns, stmts? := some stmts, viewFrames := if hasPending then viewFrames else #[] } }
+  ctx.accum.modify fun a => { a with sites := a.sites.push { key := s!"{keyPfx}:{ctor}", ctor, params, assigns, stmts? := some stmts, viewFrames := if hasPending then viewFrames else #[], ref } }
 
 private def pushSpecDisp (ctx : RewriteCtx) (ctor : Name) (params : Array (Ident × Term)) (stmts : Array Syntax) : IO Unit :=
   ctx.accum.modify fun a => { a with specDispatches := a.specDispatches.push (.mk ctor params stmts) }
@@ -241,7 +241,7 @@ private def pushSpecDisp (ctx : RewriteCtx) (ctor : Name) (params : Array (Ident
   let (okPat, okBody) ← Lang.runPQ (mkOkPatAndBodyPure ac prep okStmts)
   let (catchArms, wildArms, covFailed) ← buildCatchArms ctx liftRec ac prep contParams restForFallback?
   let tail := if wildArms.isEmpty && !covFailed then #[mkWildPassCase ac.st] else #[]
-  pushSite ctx "cont" contCtor contParams #[mkMatchStx ac.st outVarId (#[mkCaseStx ac.st okPat okBody] ++ catchArms ++ wildArms ++ tail)] (viewFrames := viewFrames)
+  pushSite ctx "cont" contCtor contParams #[mkMatchStx ac.st outVarId (#[mkCaseStx ac.st okPat okBody] ++ catchArms ++ wildArms ++ tail)] (viewFrames := viewFrames) (ref := ac.st)
   if let some restCls := restCls? then pushSpecDisp ctx contCtor contParams #[mkMatchStx ac.st outVarId #[mkCaseStx ac.st okPat restCls, mkWildPassCase ac.st]]
   mkRpcPerformStmt ctx ac.st ac.rpcId ac.srvInfo ac.mInfo contCtor prep.callArgs prep.rpcCallArgs
 
@@ -274,13 +274,13 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
       | .ensured, some ec    => `(Qed.Ensured $rawValTy ($(← mkAppTermsPure (mkIdent ec) prep.rpcCallArgs)))
       | _, _                 => pure rawValTy
     return (ty, ← `(Nat), ← mkUnpackedBodyPure ac.st wrapKind specValId (some ac.xId) (← prependOptTyPure info ac.xId ac.optTy? restArr))
-  let preCtor? : Option Name ← if preStmts.any stmtHasStateMutation then let c := mkNm "specPre"; pushSite ctx "specPre" c actionParams preStmts (viewFrames := viewFrames); pure (some c) else pure none
-  pushSite ctx "specCont" specContCtor (prep.capturedParams.push (specValId, contPayloadTy)) specContBody (viewFrames := viewFrames)
+  let preCtor? : Option Name ← if preStmts.any stmtHasStateMutation then let c := mkNm "specPre"; pushSite ctx "specPre" c actionParams preStmts (viewFrames := viewFrames) (ref := ac.st); pure (some c) else pure none
+  pushSite ctx "specCont" specContCtor (prep.capturedParams.push (specValId, contPayloadTy)) specContBody (viewFrames := viewFrames) (ref := ac.st)
   let nextOuter := shadowOuter ac.outerParams ac.xId (some rawValTy)
   let regSubBranch (pfx valPfx : String) (bId? : Option Ident) (bOuter : Array (Ident × Term)) (bStmts : Array Syntax) : CommandElabM Name := do
     let (ctor, valId) := (mkNm pfx, mkId valPfx); let bParams := prep.capturedParams.push (valId, contPayloadTy)
     let (lifted, cls?) ← liftRec bParams bOuter ac.localNames bStmts
-    pushSite ctx pfx ctor bParams (← Lang.runPQ (mkUnpackedBodyPure ac.st wrapKind valId bId? lifted)) (viewFrames := viewFrames)
+    pushSite ctx pfx ctor bParams (← Lang.runPQ (mkUnpackedBodyPure ac.st wrapKind valId bId? lifted)) (viewFrames := viewFrames) (ref := ac.st)
     if let some cls := cls? then pushSpecDisp ctx ctor bParams cls
     return ctor
   let confirmCtor? ← onConfirm?.mapM fun (_, ocStmts) => regSubBranch "specConfirm" "specConfVal" (some ac.xId) nextOuter ocStmts
@@ -292,10 +292,10 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
   let catchCtor? : Option Name ← if ac.parsedCatch.isEmpty then pure none else do
     let (cCtor, cOutId) := (mkNm "specCatch", mkId "specCatchOut"); let cParams := prep.capturedParams.push (cOutId, prep.outTyTerm)
     let (cArms, cWilds, _) ← buildCatchArms ctx liftRec ac prep cParams none
-    pushSite ctx "specCatch" cCtor cParams #[mkMatchStx ac.st cOutId (cArms ++ cWilds ++ (if cWilds.isEmpty then #[mkWildPassCase ac.st] else #[]))] (viewFrames := viewFrames)
+    pushSite ctx "specCatch" cCtor cParams #[mkMatchStx ac.st cOutId (cArms ++ cWilds ++ (if cWilds.isEmpty then #[mkWildPassCase ac.st] else #[]))] (viewFrames := viewFrames) (ref := ac.st)
     pure (some cCtor)
   let (specResCtor, txIdParam, predParam, outParam) := (mkNm "specRes", mkId "specTxId", mkId "specPred", mkId "specOut")
-  pushSite ctx "specRes" specResCtor (#[(txIdParam, natTy)] ++ prep.capturedParams ++ #[(predParam, rawValTy), (outParam, prep.outTyTerm)]) #[mkPassSt info] (viewFrames := viewFrames)
+  pushSite ctx "specRes" specResCtor (#[(txIdParam, natTy)] ++ prep.capturedParams ++ #[(predParam, rawValTy), (outParam, prep.outTyTerm)]) #[mkPassSt info] (viewFrames := viewFrames) (ref := ac.st)
   ctx.accum.modify fun a => { a with specResolves := a.specResolves.push (.mk specResCtor txIdParam prep.capturedParams predParam outParam ac.mInfo prep.catchHasNone specContCtor confirmCtor? rollbackCtor? catchCtor? ac.st) }
   let fbPerfSt ← registerAwaitContSite ctx viewFrames liftRec ac prep none fun fbParams => do
     let (ocFbLifted, _) ← if onConfirmStmts.isEmpty then pure (#[], none) else liftRec fbParams nextOuter ac.localNames onConfirmStmts
@@ -479,7 +479,7 @@ private partial def checkAsyncFnCycles (fnMap : Std.HashMap Name CompFnDecl) (ed
     if !params.isEmpty && !ds.isEmpty then
       throwErrorAt errRef s!"action `{name}` declares explicit parameter(s) and cannot use the `_` placeholder; assign explicitly (e.g. `{ds[0]!.field} = {params[0]!.1.getId}`)"
     pure ds
-  pushSite baseCtx kindPrefix name params stmts dummyAssigns
+  pushSite baseCtx kindPrefix name params stmts dummyAssigns (ref := nameRef)
 
 private def checkCompParams (spec : ComponentSpec) (kindLabel : String) (ownerName : Name) (params : Array (Ident × Term)) : CommandElabM Unit := do
   discard <| Lang.foldlCmd params (#[] : Array Name) fun seen (pId, _) => do

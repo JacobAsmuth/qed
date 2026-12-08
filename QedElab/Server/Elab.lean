@@ -1076,7 +1076,7 @@ private def computeSsrHasBlocking (env : Environment) (srvInfo : ServerInfo) (cl
   if !allHasBlocking || !srvInfo.methods.any (·.isAsync) then false
   else match env.find? (cliCompName ++ `Msg) with
     | some (.inductInfo indVal) =>
-        let (msgName, updName, stepOwnName, recName) := (cliCompName ++ `Msg, cliCompName ++ `update, cliCompName ++ `stepOwn, cliCompName ++ `_reconcileHoisted)
+        let (msgName, updName, stepOwnName, recName) := (cliCompName ++ `Msg, cliCompName ++ `update, cliCompName ++ Qed.compStepOwnSub, cliCompName ++ Qed.compReconcileSub)
         match extractMsgCasesArms? env msgName indVal recName updName with
         | none => true
         | some updArms =>

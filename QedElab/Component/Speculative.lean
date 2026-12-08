@@ -122,6 +122,13 @@ initialize currentCompSessionRef : IO.Ref (Option Ident)              ← IO.mkR
 @[noinline] def mkSpecClassifyCmds (spec : ComponentSpec) : CommandElabM (Array CmdStx) := do
   if !spec.hasSpeculative then return #[]
   let dispBodies ← Lang.mapCmd spec.specDispatches fun da => return (da, ← compileClassifyStmts spec da.stmts.toList)
+  let (ns, env) := (← getCurrNamespace, ← getEnv)
+  let dsimpIds : Array Ident :=
+    (#[compStepOwnSub, compReconcileSub] ++ spec.specNodes.map fun n => compActionSub n.contCtor).foldl (init := #[spec.updateId]) fun acc sub =>
+      if env.contains (ns ++ spec.t.getId ++ sub) then
+        let id := spec.id sub
+        if acc.any (·.getId == id.getId) then acc else acc.push id
+      else acc
   Lang.runPQ do
     let clsId := spec.id `_specClassify
     let dispArms ← Lang.mapPQ dispBodies fun (da, rhs0) => do
@@ -138,7 +145,7 @@ initialize currentCompSessionRef : IO.Ref (Option Ident)              ← IO.mkR
               (preCmd : Qed.Cmd $(spec.msgId)) (specMsg : $(spec.msgId)) (rpcCmd : Nat → Qed.Cmd $(spec.msgId))
               (h : $clsId s m = Qed.SpecAction.dispatch preMsg? preCmd specMsg rpcCmd) : ∀ s', ($(spec.updateId) s' specMsg).2 = Qed.Cmd.none := by
             intro s'; unfold $clsId at h; cases m <;> dsimp only at h
-            all_goals repeat (first | (injection h with _ _ _hspec _; subst _hspec; dsimp only [$(spec.updateId):ident]; repeat (first | rfl | (split <;> try dsimp only))) | (cases h) | (split at h <;> try dsimp only at h)))]
+            all_goals repeat (first | (injection h with _ _ _hspec _; subst _hspec; dsimp only [$[$dsimpIds:ident],*]; repeat (first | rfl | (split <;> try dsimp only))) | (cases h) | (split at h <;> try dsimp only at h)))]
 
 /-! ## Deferred RPC, Predict & Channel Contract Verification -/
 

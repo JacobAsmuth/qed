@@ -268,10 +268,13 @@ private def queryMethTable : List (String × Nat × Name × Bool) :=
       fallbackCmd
 
 private structure CompCompileEnv where
-  (mutLocals : Array Ident := #[]) (loopMuts? : Option (Array Ident) := none) (loopDepth : Nat := 0)
+  (mutLocals : Array Ident := #[]) (mutLocalTys : Array (Name × Term) := #[])
+  (loopMuts? : Option (Array Ident) := none) (loopDepth : Nat := 0)
 
 private def CompCompileEnv.shadowLocals (env : CompCompileEnv) (names : Array Name) : CompCompileEnv :=
-  if names.isEmpty then env else { env with mutLocals := env.mutLocals.filter fun m => !names.contains m.getId.eraseMacroScopes }
+  if names.isEmpty then env else
+    { env with mutLocals := env.mutLocals.filter fun m => !names.contains m.getId.eraseMacroScopes,
+               mutLocalTys := env.mutLocalTys.filter fun (nm, _) => !names.contains nm }
 
 @[noinline] private partial def compileStmts (spec : ComponentSpec) (env : CompCompileEnv) (sBase : Term)
     (mutated : Array Name) (out? : Option Term) (cmds : Array Term) (stmts : List Syntax) : CommandElabM Term := do
@@ -298,7 +301,8 @@ private def CompCompileEnv.shadowLocals (env : CompCompileEnv) (names : Array Na
           if spec.scopeNames.contains nm then
             throwErrorAt lId s!"`let mut {nm}` shadows component field `{nm}`; use a different variable name"
           let (rhsT, ty?) := (← lowerCompExpr .val (s.getArg 5), ← lowerOptType (s.getArg 3))
-          let cont ← compileStmts spec { env with mutLocals := env.mutLocals.push lId } sBase mutated out? cmds rest
+          let nextTys := match ty? with | some ty => env.mutLocalTys.push (nm, ty) | none => env.mutLocalTys
+          let cont ← compileStmts spec { env with mutLocals := env.mutLocals.push lId, mutLocalTys := nextTys } sBase mutated out? cmds rest
           Lang.runPQ (mkLetBindTerm lId.raw ty? rhsT cont)
       | ``qedStmtLet    =>
           let bIds := collectLetBinderIds (s.getArg 1)
@@ -330,7 +334,7 @@ private def CompCompileEnv.shadowLocals (env : CompCompileEnv) (names : Array Na
           let usedMuts := usedStateIds ++ usedLocalIds
           let usedStateNames := usedStateIds.map (·.getId.eraseMacroScopes)
           let sFlushed ← Lang.runPQ (flushMutatedPure sBase mutated)
-          let loopEnv : CompCompileEnv := { mutLocals := env.mutLocals, loopMuts? := some usedMuts, loopDepth := env.loopDepth + 1 }
+          let loopEnv : CompCompileEnv := { mutLocals := env.mutLocals, mutLocalTys := env.mutLocalTys, loopMuts? := some usedMuts, loopDepth := env.loopDepth + 1 }
           let bodyInner ← compileStmts spec loopEnv sFlushed usedStateNames out? cmds bodyStmts.toList
           let restTerm ← compileStmts spec { env with loopDepth := env.loopDepth + 1 } sFlushed usedStateNames out? cmds rest
           Lang.runPQ (mkPureForTerm env.loopDepth bStx iterStx usedMuts env.loopMuts? iterTerm bodyInner restTerm none)
@@ -345,7 +349,8 @@ private def CompCompileEnv.shadowLocals (env : CompCompileEnv) (names : Array Na
           if let some act := tryMatchLocalMut? env.mutLocals s then
             let newVal ← lowerCompMutAct act (← lowerCompExpr .val act.rhsSyntax)
             let cont ← compileStmts spec env sBase mutated out? cmds rest
-            Lang.runPQ (mkLetBindTerm act.targetIdent.raw none newVal cont)
+            let ty? := (env.mutLocalTys.find? (·.1 == act.targetIdent.getId.eraseMacroScopes)).map (·.2)
+            Lang.runPQ (mkLetBindTerm act.targetIdent.raw ty? newVal cont)
           else if let some (_, fname, path) := (if sk == ``qedStmtAssign then parseCompLVal? (s.getArg 0) else none).filter (fun (_, fn, _) => spec.bindNames.contains fn) then
             if env.loopMuts?.isSome then throwErrorAt s s!"cannot assign `bind` field `{fname}` inside a `for` loop in a component action"
             let op := atomStr (s.getArg 1)
@@ -497,94 +502,138 @@ private def isPendingCapTy (ty : Term) : Bool :=
     | none => r
   return (resolvedSites, { spec with specDispatches := newDispatches, specResolves := newResolves })
 
-@[noinline] private def mkMsgInductiveCmds (spec : ComponentSpec) (sites : Array SetSite) : CommandElabM (Array CmdStx) := do
-  let siteSpecs ← Lang.mapCmd sites fun site => do
-    if !site.params.isEmpty then return (site.ctor, site.params)
-    let paramAssigns := site.assigns.filter (·.val?.isNone)
-    let mut ps : Array (Ident × Term) := #[]
-    for (a, i) in paramAssigns.zipIdx do
-      ps := ps.push (siteAssignParamId paramAssigns.size i, ← resolveNestedFieldTy spec a)
-    return (site.ctor, ps)
-  Lang.runPQ do
-    let keyB := (mkIdent `key, ← `(String))
-    let c0 ← Lang.mapPQ siteSpecs fun (c, ps) => mkCtorPure c ps
-    let c1 ← match spec.route? with | some rd => do pure (c0.push (← mkCtorPure `_onRoute #[(mkIdent `_r, rd.ty)])) | none => pure c0
-    let c2 ← if spec.hasAnySession then do pure (c1.push (← mkCtorPure `_onSession #[(mkIdent `_u, ← `(Option String))])) else pure c1
-    let c3 ← if spec.outTy?.isSome then do pure (c2.push (← mkCtorPure `_emit #[(mkIdent `_o, spec.id `Out)])) else pure c2
-    let c4 ← Lang.foldlPQ spec.collections c3 fun cs (colField, colChild) => return cs.push (← mkCtorPure colField.getId #[keyB, (mkIdent `msg, mkIdent (colChild.getId ++ `Msg))])
-    let c5 ← Lang.foldlPQ spec.queries c4 fun cs q => return cs.push (← mkCtorPure q.ctorName #[keyB, (mkIdent `res, ← `(Resource $(q.msgTy)))])
-    let c6 ← Lang.foldlPQ spec.subscriptions c5 fun cs sub => do
-      let joinTy : Term ← if sub.chInfo.hasJoinSnapshot then pure (mkIdent sub.chInfo.joinTypeConst : Term) else `(Unit)
-      return cs ++ #[← mkCtorPure (sub.ctor "Join") #[keyB, (mkIdent `snap, joinTy)], ← mkCtorPure (sub.ctor "Msg") #[keyB, (mkIdent `ev, sub.msgEvTy)],
-                     ← mkCtorPure (sub.ctor "Status") #[keyB, (mkIdent `st, ← `(Qed.SocketStatus))]]
-    let c7 ← Lang.foldlPQ spec.hoisted c6 fun cs h => return cs.push (← mkCtorPure h.ctorName #[(mkIdent `msg, mkIdent (h.info.fullName ++ `Msg))])
-    let ctors ← Lang.foldlPQ spec.resetForms c7 fun cs rf => return cs.push (← mkCtorPure rf.ctorName)
-    let indCmd ← if ctors.isEmpty then `(command| inductive $(spec.msgId)) else `(command| inductive $(spec.msgId) where $[$ctors:ctor]*)
-    let portCmds ← Lang.mapPQ spec.portOuts fun po =>
-      `(command| def $(spec.id po.id.getId) (x : $(po.ty)) : Cmd $(spec.msgId) := Cmd.port $(Syntax.mkStrLit po.id.getId.toString) (Json.render (ToJson.toJson x)))
-    let outCmds := #[indCmd] ++ portCmds
-    if spec.outTy?.isSome then return outCmds.push (← `(command| instance $(spec.id (`Out ++ `instCoeMsg)):ident : Coe $(spec.id `Out) $(spec.msgId) := ⟨$(spec.msgCtor `_emit)⟩))
-    return outCmds
+@[noinline] private def mkMsgInductiveCmdsPure (spec : ComponentSpec) (siteSpecs : Array (Name × Array (Ident × Term))) : PureQuotM (Array CmdStx) := do
+  let keyB := (mkIdent `key, ← `(String))
+  let c0 ← Lang.mapPQ siteSpecs fun (c, ps) => mkCtorPure c ps
+  let c1 ← match spec.route? with | some rd => do pure (c0.push (← mkCtorPure `_onRoute #[(mkIdent `_r, rd.ty)])) | none => pure c0
+  let c2 ← if spec.hasAnySession then do pure (c1.push (← mkCtorPure `_onSession #[(mkIdent `_u, ← `(Option String))])) else pure c1
+  let c3 ← if spec.outTy?.isSome then do pure (c2.push (← mkCtorPure `_emit #[(mkIdent `_o, spec.id `Out)])) else pure c2
+  let c4 ← Lang.foldlPQ spec.collections c3 fun cs (colField, colChild) => return cs.push (← mkCtorPure colField.getId #[keyB, (mkIdent `msg, mkIdent (colChild.getId ++ `Msg))])
+  let c5 ← Lang.foldlPQ spec.queries c4 fun cs q => return cs.push (← mkCtorPure q.ctorName #[keyB, (mkIdent `res, ← `(Resource $(q.msgTy)))])
+  let c6 ← Lang.foldlPQ spec.subscriptions c5 fun cs sub => do
+    let joinTy : Term ← if sub.chInfo.hasJoinSnapshot then pure (mkIdent sub.chInfo.joinTypeConst : Term) else `(Unit)
+    return cs ++ #[← mkCtorPure (sub.ctor "Join") #[keyB, (mkIdent `snap, joinTy)], ← mkCtorPure (sub.ctor "Msg") #[keyB, (mkIdent `ev, sub.msgEvTy)],
+                   ← mkCtorPure (sub.ctor "Status") #[keyB, (mkIdent `st, ← `(Qed.SocketStatus))]]
+  let c7 ← Lang.foldlPQ spec.hoisted c6 fun cs h => return cs.push (← mkCtorPure h.ctorName #[(mkIdent `msg, mkIdent (h.info.fullName ++ `Msg))])
+  let ctors ← Lang.foldlPQ spec.resetForms c7 fun cs rf => return cs.push (← mkCtorPure rf.ctorName)
+  let indCmd ← if ctors.isEmpty then `(command| inductive $(spec.msgId)) else `(command| inductive $(spec.msgId) where $[$ctors:ctor]*)
+  let portCmds ← Lang.mapPQ spec.portOuts fun po =>
+    `(command| def $(spec.id po.id.getId) (x : $(po.ty)) : Cmd $(spec.msgId) := Cmd.port $(Syntax.mkStrLit po.id.getId.toString) (Json.render (ToJson.toJson x)))
+  let outCmds := #[indCmd] ++ portCmds
+  if spec.outTy?.isSome then return outCmds.push (← `(command| instance $(spec.id (`Out ++ `instCoeMsg)):ident : Coe $(spec.id `Out) $(spec.msgId) := ⟨$(spec.msgCtor `_emit)⟩))
+  return outCmds
 
-@[noinline] private def mkSiteUpdateArm (spec : ComponentSpec) (site : SetSite) : CommandElabM MatchAltStx := do
+@[noinline] private def mkActionHelperPure (spec : ComponentSpec) (pBinders : Array BinderStx) (retTy : Term)
+    (ref : Syntax) (ctor : Name) (params : Array (Ident × Term)) (body : Term) : PureQuotM (CmdStx × MatchAltStx × Name) := withRef ref do
+  let actName := spec.t.getId ++ compActionSub ctor
+  let actId := mkIdentFrom ref actName
+  let actBinders ← Lang.mapPQ params fun (pid, pty) => `(bracketedBinder| ($pid:ident : $pty))
+  let cmd ← `(command| set_option linter.unusedVariables false in def $actId $[$pBinders:bracketedBinder]* (s : $(spec.stateId)) $[$actBinders:bracketedBinder]* : $retTy := $body)
+  let patIds : Array Term := params.map (⟨·.1.raw⟩)
+  let call ← appWithPropsPure spec actId (#[← `(s)] ++ patIds)
+  let cFull := spec.msgCtor ctor
+  let arm ← if patIds.isEmpty then `(Lean.Parser.Term.matchAltExpr| | $cFull:ident => $call)
+    else `(Lean.Parser.Term.matchAltExpr| | $cFull:ident $patIds* => $call)
+  return (cmd, arm, actName)
+
+@[noinline] private def mkSiteUpdateArm (spec : ComponentSpec) (pBinders : Array BinderStx) (retTy : Term) (compLbl : String)
+    (site : SetSite) (siteParams : Array (Ident × Term)) : CommandElabM (MatchAltStx × Option (Syntax × String × CmdStx × Name)) := do
   let siteRef : Syntax :=
-    if let some s0 := site.stmts?.bind (·[0]?) then s0
-    else if let some p0 := site.params[0]? then p0.1.raw
+    if !site.ref.isMissing then site.ref
+    else if let some s0 := site.stmts?.bind (·[0]?) then s0
+    else if let some p0 := siteParams[0]? then p0.1.raw
     else spec.t.raw
+  let paramNames : Array Name := siteParams.map (·.1.getId.eraseMacroScopes)
   withRef siteRef do
-    let rhs0 ← match site.stmts? with
-      | some stmts =>
-          if stmts.all fun st => ![``qedStmtAssign, ``qedStmtExpr, ``qedStmtIf, ``qedStmtLetElse, ``qedStmtMatch, ``qedStmtFor, ``qedStmtBreak, ``qedStmtContinue, ``qedStmtPass].contains st.getKind then
-            let lbl := if site.isInline then "inline JSX handler" else s!"action `{site.ctor}`"
-            throwErrorAt stmts[0]! s!"{lbl} has no state update or effect; add a state assignment, effect, or `pass`"
-          compileStmts spec {} (← Lang.runPQ `(s)) #[] none #[] stmts.toList
-      | none => Lang.runPQ do mkUpdateRetPure spec (← flushAssignsPure (← `(s)) site.assigns) site.send?
-    Lang.runPQ do
-      let paramNames : Array Name := site.params.map (·.1.getId.eraseMacroScopes)
-      let (cFull, rhs) := (spec.msgCtor site.ctor, ← bindMentionedFieldsPure spec (mentionsIdent rhs0.raw) rhs0 (exclude := paramNames.contains))
-      if !site.params.isEmpty then let ids : Array Term := site.params.map (⟨·.1.raw⟩); `(Lean.Parser.Term.matchAltExpr| | $cFull:ident $ids* => $rhs)
-      else
-        let numP := (site.assigns.filter (·.val?.isNone)).size
-        let patIds : Array Term := (Array.range numP).map fun i => ⟨(siteAssignParamId numP i).raw⟩
-        if patIds.isEmpty then `(Lean.Parser.Term.matchAltExpr| | $cFull:ident => $rhs)
-        else `(Lean.Parser.Term.matchAltExpr| | $cFull:ident $patIds* => $rhs)
+    match site.stmts? with
+    | some stmts =>
+        if stmts.all fun st => ![``qedStmtAssign, ``qedStmtExpr, ``qedStmtIf, ``qedStmtLetElse, ``qedStmtMatch, ``qedStmtFor, ``qedStmtBreak, ``qedStmtContinue, ``qedStmtPass].contains st.getKind then
+          let lbl := if site.isInline then "inline JSX handler" else s!"action `{site.ctor}`"
+          throwErrorAt stmts[0]! s!"{lbl} has no state update or effect; add a state assignment, effect, or `pass`"
+        let rhs0 ← compileStmts spec {} (← Lang.runPQ `(s)) #[] none #[] stmts.toList
+        let siteWhat : String :=
+          if site.key.startsWith "action:" then s!"action `{site.ctor}` in {compLbl}"
+          else if site.key.startsWith "port:" then s!"`port {site.ctor}` in {compLbl}"
+          else if site.isInline then s!"inline handler in {compLbl}"
+          else s!"continuation `{site.ctor}` in {compLbl}"
+        let (cmd, arm, actName) ← Lang.runPQ do
+          let rhs ← bindMentionedFieldsPure spec (mentionsIdent rhs0.raw) rhs0 (exclude := paramNames.contains)
+          mkActionHelperPure spec pBinders retTy siteRef site.ctor siteParams rhs
+        return (arm, some (siteRef, siteWhat, cmd, actName))
+    | none =>
+        let arm ← Lang.runPQ do
+          let rhs0 ← mkUpdateRetPure spec (← flushAssignsPure (← `(s)) site.assigns) site.send?
+          let (cFull, rhs) := (spec.msgCtor site.ctor, ← bindMentionedFieldsPure spec (mentionsIdent rhs0.raw) rhs0 (exclude := paramNames.contains))
+          let patIds : Array Term := siteParams.map (⟨·.1.raw⟩)
+          if patIds.isEmpty then `(Lean.Parser.Term.matchAltExpr| | $cFull:ident => $rhs)
+          else `(Lean.Parser.Term.matchAltExpr| | $cFull:ident $patIds* => $rhs)
+        return (arm, none)
 
-@[noinline] private def mkSubUpdateArms (spec : ComponentSpec) (sub : SubDecl) (unchanged : Term) : CommandElabM (Array MatchAltStx) := do
+@[noinline] private def mkSubUpdateArms (spec : ComponentSpec) (pBinders : Array BinderStx) (retTy : Term) (compLbl : String)
+    (sub : SubDecl) (unchanged : Term) : CommandElabM (Array MatchAltStx × Array (Syntax × String × CmdStx) × Array Name) := do
   let (subNm, wsKeyId) := (sub.id, mkIdent (subKeyFnName spec.t.getId sub))
-  let (snapId, evId, stId) := (mkIdent `_wsnap, mkIdent `_wev, mkIdent `_wst)
-  let (sBase, sWithSt, statusFb) ← Lang.runPQ do let sw ← `({ s with $subNm:ident := $stId:ident }); return (← `(s), sw, ← mkUpdateRetPure spec sw)
+  let (wkId, snapId, evId, stId) := (mkIdent `_wk, mkIdent `_wsnap, mkIdent `_wev, mkIdent `_wst)
+  let (sBase, sWithSt, statusFb, strTy, joinTy, statusTy) ← Lang.runPQ do
+    let sw ← `({ s with $subNm:ident := $stId:ident })
+    let jTy : Term ← if sub.chInfo.hasJoinSnapshot then pure (mkIdent sub.chInfo.joinTypeConst : Term) else `(Unit)
+    return (← `(s), sw, ← mkUpdateRetPure spec sw, ← `(String), jTy, ← `(Qed.SocketStatus))
   let bindOpt (valExpr : Term) (b? : Option Syntax) (b : Term) : PureQuotM Term :=
     match b? with | some bStx => if bStx.isIdent then `(let $(⟨bStx⟩):ident := $valExpr; $b) else pure b | none => pure b
-  let mkArm (ctorName : Name) (valId : Ident) (sB fallback : Term) (handler? : Option (Option Syntax × Array Syntax))
-      (wrapBody : Option Syntax → Term → PureQuotM Term) (skipField? : Option Name := none) : CommandElabM MatchAltStx := do
-    withRef (handler?.bind (·.2[0]?) |>.getD sub.id.raw) do
-      let compiled? ← handler?.mapM fun (b?, stmts) => return (b?, ← compileStmts spec {} sB #[] none #[] stmts.toList)
-      Lang.runPQ do
-        let body ← match compiled? with
-          | some (b?, b) => wrapBody b? (← bindMentionedFieldsPure spec (mentionsIdent b.raw) b (exclude := fun g => skipField? == some g))
-          | none => pure fallback
-        `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor ctorName):ident _wk $valId:ident => if $(← appWithPropsPure spec wsKeyId #[← `(s)]) == _wk then $body else $unchanged)
-  return #[
-    ← mkArm (sub.ctor "Join") snapId sBase unchanged sub.onJoin? (bindOpt snapId),
-    ← mkArm (sub.ctor "Msg") evId sBase unchanged (sub.onMsg?.map fun (b, ss) => (some b, ss)) fun b? b => do
+  let mkArm (ctorName : Name) (valId : Ident) (valTy sB fallback : Term) (handler? : Option (Option Syntax × Array Syntax))
+      (wrapBody : Option Syntax → Term → PureQuotM Term) (skipField? : Option Name := none) :
+      CommandElabM (MatchAltStx × Option (Syntax × String × CmdStx × Name)) := do
+    let armRef := handler?.bind (·.2[0]?) |>.getD sub.id.raw
+    withRef armRef do
+      match handler? with
+      | none =>
+          let arm ← Lang.runPQ do
+            `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor ctorName):ident $wkId:ident $valId:ident => if $(← appWithPropsPure spec wsKeyId #[← `(s)]) == $wkId:ident then $fallback else $unchanged)
+          return (arm, none)
+      | some (b?, stmts) =>
+          let compiled ← compileStmts spec {} sB #[] none #[] stmts.toList
+          let (cmd, arm, actName) ← Lang.runPQ do
+            let inner ← wrapBody b? (← bindMentionedFieldsPure spec (mentionsIdent compiled.raw) compiled (exclude := fun g => skipField? == some g))
+            let body ← `(if $(← appWithPropsPure spec wsKeyId #[← `(s)]) == $wkId:ident then $inner else $unchanged)
+            mkActionHelperPure spec pBinders retTy armRef ctorName #[(wkId, strTy), (valId, valTy)] body
+          return (arm, some (armRef, s!"`subscribe {sub.id.getId}` in {compLbl}", cmd, actName))
+  let items := #[
+    ← mkArm (sub.ctor "Join") snapId joinTy sBase unchanged sub.onJoin? (bindOpt snapId),
+    ← mkArm (sub.ctor "Msg") evId sub.msgEvTy sBase unchanged (sub.onMsg?.map fun (b, ss) => (some b, ss)) fun b? b => do
         if sub.hasMsgEnsured then bindOpt (← `(($evId:ident).val)) b? (← `(have _hWsEns := ($evId:ident).ok; $b)) else bindOpt evId b? b,
-    ← mkArm (sub.ctor "Status") stId sWithSt statusFb (sub.onStatus?.map fun (b, ss) => (some b, ss))
+    ← mkArm (sub.ctor "Status") stId statusTy sWithSt statusFb (sub.onStatus?.map fun (b, ss) => (some b, ss))
         (skipField? := some subNm.getId) fun b? b => do bindOpt stId b? (← `(let $(mkIdent subNm.getId):ident := $stId:ident; $b))]
+  return items.foldl (init := (#[], #[], #[])) fun (arms, cmds, nms) (arm, h?) => match h? with
+    | some (ref, what, cmd, nm) => (arms.push arm, cmds.push (ref, what, cmd), nms.push nm)
+    | none => (arms.push arm, cmds, nms)
 
-@[noinline] private def mkOwnUpdateArms (spec : ComponentSpec) (sites : Array SetSite) (unchanged : Term) : CommandElabM (Array MatchAltStx) := do
-  let arms0 ← Lang.mapCmd sites (mkSiteUpdateArm spec)
-  let arms1 ← match spec.route? with
-    | none => pure arms0
+@[noinline] private def mkOwnUpdateArms (spec : ComponentSpec) (pBinders : Array BinderStx) (retTy : Term) (compLbl : String)
+    (siteSpecs : Array (SetSite × Array (Ident × Term))) (unchanged : Term) :
+    CommandElabM (Array MatchAltStx × Array (Syntax × String × CmdStx) × Array Name) := do
+  let (arms0, cmds0, nms0) ← Lang.foldlCmd siteSpecs (#[], #[], #[]) fun (arms, cmds, nms) (site, ps) => do
+    let (arm, h?) ← mkSiteUpdateArm spec pBinders retTy compLbl site ps
+    return match h? with
+      | some (ref, what, cmd, nm) => (arms.push arm, cmds.push (ref, what, cmd), nms.push nm)
+      | none => (arms.push arm, cmds, nms)
+  let (arms1, cmds1, nms1) ← match spec.route? with
+    | none => pure (arms0, cmds0, nms0)
     | some rd => do
         let rVal := mkIdent `_r; let sWithR ← Lang.runPQ `({ s with $(rd.field):ident := $rVal:ident })
         let compiledAlts ← Lang.mapCmd rd.alts fun alt => withRef alt do
           return (← liftMacroM (lowerCasePatAlts (alt.getArg 1)), ← compileStmts spec {} sWithR #[] none #[] (suiteStmts (alt.getArg 3)).toList)
-        pure (arms0.push (← withRef rd.field <| Lang.runPQ do
-          let rhs0 ← if compiledAlts.isEmpty then mkUpdateRetPure spec sWithR else do
+        if compiledAlts.isEmpty then
+          let arm ← withRef rd.field <| Lang.runPQ do
+            let rhs0 ← mkUpdateRetPure spec sWithR
+            let rhs ← bindMentionedFieldsPure spec (mentionsIdent rhs0.raw) rhs0 (exclude := (· == rd.field.getId))
+            `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor `_onRoute):ident $rVal:ident => let $(mkIdent rd.field.getId):ident := $rVal:ident; $rhs)
+          pure (arms0.push arm, cmds0, nms0)
+        else
+          let (cmd, arm, actName) ← withRef rd.field <| Lang.runPQ do
             let alts ← Lang.mapPQ compiledAlts fun (ps, b) => mkMatchAltFromAlts ps b
-            `(match $rVal:ident with $[$alts:matchAlt]*)
-          let rhs ← bindMentionedFieldsPure spec (mentionsIdent rhs0.raw) rhs0 (exclude := (· == rd.field.getId))
-          `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor `_onRoute):ident $rVal:ident => let $(mkIdent rd.field.getId):ident := $rVal:ident; $rhs)))
+            let rhs0 ← `(match $rVal:ident with $[$alts:matchAlt]*)
+            let rhs ← bindMentionedFieldsPure spec (mentionsIdent rhs0.raw) rhs0 (exclude := (· == rd.field.getId))
+            let body ← `(let $(mkIdent rd.field.getId):ident := $rVal:ident; $rhs)
+            mkActionHelperPure spec pBinders retTy rd.field.raw `_onRoute #[(rVal, rd.ty)] body
+          pure (arms0.push arm, cmds0.push (rd.field.raw, s!"`route` handler in {compLbl}", cmd), nms0.push actName)
   let extra ← Lang.runPQ do
     let a0 ← if spec.hasAnySession then do pure #[← `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor `_onSession):ident _u => $(← mkUpdateRetPure spec (← `($(spec.id `setSession) s _u))))] else pure #[]
     let a1 ← if spec.outTy?.isSome then do pure (a0.push (← `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor `_emit):ident _o => $(← mkUpdateRetPure spec (← `(s)) (some (← `(_o))))))) else pure a0
@@ -595,7 +644,9 @@ private def isPendingCapTy (ty : Term) : Bool :=
       let keyBound ← appWithPropsPure spec (mkIdent (queryKeyFnName spec.t.getId q)) #[← `(s)]
       let plainRes ← if q.rpc.hasMsgEnsured then `($(mkIdent `Qed.Resource.stripEnsured) _qr) else `(_qr)
       return xs.push (← `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor q.ctorName):ident _qk _qr => $(← mkUpdateRetPure spec (← `({ s with $(q.id):ident := (s.$(q.id):ident).putRev _qk $plainRes $keyBound })))))
-  Lang.foldlCmd spec.subscriptions (arms1 ++ extra) fun acc sub => return acc ++ (← mkSubUpdateArms spec sub unchanged)
+  Lang.foldlCmd spec.subscriptions (arms1 ++ extra, cmds1, nms1) fun (arms, cmds, nms) sub => do
+    let (sa, sc, sn) ← mkSubUpdateArms spec pBinders retTy compLbl sub unchanged
+    return (arms ++ sa, cmds ++ sc, nms ++ sn)
 
 private def mkHoistedGuardedPure (spec : ComponentSpec) (h : HoistedSub) (stateVar fallback : Term)
     (keyTerm? : Option Term) (alwaysCheckKey : Bool) (mkBody : Option Term → PureQuotM Term) : PureQuotM Term := do
@@ -708,12 +759,20 @@ private def mkHoistedGuardedPure (spec : ComponentSpec) (h : HoistedSub) (stateV
         let propsBody ← bindMentionedFieldsPure spec (mentionsIdent pr.raw) pr
         return cs.push (← `(command| set_option linter.unusedVariables false in def $(mkIdent (subPropsDefName spec.t.getId h)) $[$pBinders:bracketedBinder]* (s : $(spec.stateId)) : Option $(mkIdent (h.info.fullName ++ `Props)) := $propsBody))
 
-@[noinline] def mkMsgAndUpdateCmds (spec : ComponentSpec) (sites : Array SetSite) : CommandElabM (Array (Syntax × String × CmdStx)) := do
+@[noinline] def mkMsgAndUpdateCmds (spec : ComponentSpec) (sites : Array SetSite) :
+    CommandElabM (Array (Syntax × String × CmdStx) × Array (Syntax × String × CmdStx) × Array (Syntax × String × CmdStx) × Array Name) := do
   let compLbl := s!"component `{spec.t.getId}`"
   let tagAll (ref : Syntax) (what : String) (cs : Array CmdStx) : Array (Syntax × String × CmdStx) := cs.map (ref, what, ·)
   Lang.foldlCmd spec.queries () fun _ q =>
     if q.rpc.hasMsgEnsured && q.rpc.mInfo.ensPredConst.isNone then throwErrorAt q.rpc.rpcRef "internal: missing server `ensures` predicate in `query`" else pure ()
-  let msgCmds := tagAll spec.t.raw s!"`Msg` of {compLbl}" (← mkMsgInductiveCmds spec sites)
+  let siteSpecs ← Lang.mapCmd sites fun site => do
+    if !site.params.isEmpty then return (site, site.params)
+    let paramAssigns := site.assigns.filter (·.val?.isNone)
+    let mut ps : Array (Ident × Term) := #[]
+    for (a, i) in paramAssigns.zipIdx do
+      ps := ps.push (siteAssignParamId paramAssigns.size i, ← resolveNestedFieldTy spec a)
+    return (site, ps)
+  let msgCmds := tagAll spec.t.raw s!"`Msg` of {compLbl}" (← Lang.runPQ (mkMsgInductiveCmdsPure spec (siteSpecs.map fun (s, ps) => (s.ctor, ps))))
   let (pBinders, retTy, unchanged, helperCmds) ← Lang.runPQ do
     let pBinders ← mkPropsBindersPure spec
     let retTy : Term ← match spec.outTy?, spec.hasEffects with
@@ -742,7 +801,7 @@ private def mkHoistedGuardedPure (spec : ComponentSpec) (h : HoistedSub) (stateV
     return (f.id.raw, s!"`mut fn {f.id.getId}` in {compLbl}", cmd)
   let hoistCmds ← Lang.foldlCmd spec.hoisted #[] fun cs h => withRef h.fieldId do
     return cs ++ tagAll h.fieldId.raw s!"hoisted child `{h.fieldId.getId}` in {compLbl}" (← mkHoistedLifecycleCmds spec pBinders h)
-  let ownArms ← mkOwnUpdateArms spec sites unchanged
+  let (ownArms, actCmds, actNames) ← mkOwnUpdateArms spec pBinders retTy compLbl siteSpecs unchanged
   let tailCmds ← Lang.runPQ do
     let hasLifecycleHoisted := spec.hoisted.any HoistedSub.hasLifecycle
     let cs : Array CmdStx ← if hasLifecycleHoisted then do pure #[← mkReconcileHoistedCmdPure spec pBinders retTy] else pure #[]
@@ -763,9 +822,9 @@ private def mkHoistedGuardedPure (spec : ComponentSpec) (h : HoistedSub) (stateV
       return fullArms.push (← `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor rf.ctorName) => $(← bindMentionedFieldsPure spec (mentionsIdent ab.raw) ab)))
     let fullArms ← if ownArms.isEmpty then pure fa1 else do pure (fa1.push (← `(Lean.Parser.Term.matchAltExpr| | _m => $(← appWithPropsPure spec stepOwnId #[← `(s), ← `(_m)]))))
     return cs ++ #[← mkUpdDef stepOwnId (ownArms ++ subNoops ++ rfNoops), ← mkUpdDef spec.updateId fullArms (reconcile := true)]
-  return msgCmds ++ helperCmds ++ mutFnCmds ++ hoistCmds ++ tagAll spec.t.raw s!"`update` of {compLbl}" tailCmds
+  return (msgCmds, helperCmds ++ mutFnCmds ++ hoistCmds ++ actCmds, tagAll spec.t.raw s!"`update` of {compLbl}" tailCmds, actNames)
 
-@[noinline] def mkViewCmdsPure (spec : ComponentSpec) (body' : Term) (msgAndUpdateCmds : Array (Syntax × String × CmdStx)) : PureQuotM (Array (Syntax × String × CmdStx)) := do
+@[noinline] def mkViewCmdsPure (spec : ComponentSpec) (body' : Term) (includeUpdateDeps : Bool := true) : PureQuotM (Array (Syntax × String × CmdStx)) := do
   let (renderId, pBinders) := (spec.id `_qed_render, ← mkPropsBindersPure spec)
   let viewLbl := s!"`view:` of component `{spec.t.getId}`"
   let tagV (cs : Array CmdStx) : Array (Syntax × String × CmdStx) := cs.map (spec.body, viewLbl, ·)
@@ -777,13 +836,13 @@ private def mkHoistedGuardedPure (spec : ComponentSpec) (h : HoistedSub) (stateV
     let vCmds ← withRef spec.body do return #[
       ← `(command| def $renderId {$pMsg : Type} $[$pBinders:bracketedBinder]* ($wrapId : $(spec.msgId) → $pMsg) (s : $(spec.stateId)) $[$slotBinders:bracketedBinder]* : Html $pMsg := $viewBody),
       ← `(command| def $(spec.viewId) $[$pBinders:bracketedBinder]* (s : $(spec.stateId)) : Html $(spec.msgId) := $(← appWithPropsPure spec renderId #[← `(id), ← `(s)]))]
-    return msgAndUpdateCmds ++ tagV vCmds
+    return tagV vCmds
   let rendered ← appWithPropsPure spec spec.viewId #[← `(s)]
   let vCmds0 ← withRef spec.body do return #[
     ← `(command| def $(spec.viewId) $[$pBinders:bracketedBinder]* (s : $(spec.stateId)) : Html $(spec.msgId) := $viewBody),
     ← `(command| def $renderId {parentMsg : Type} $[$pBinders:bracketedBinder]* (route : $(spec.msgId) → parentMsg) (s : $(spec.stateId)) : Html parentMsg := ($rendered).map route)]
-  let cmds0 := msgAndUpdateCmds ++ tagV vCmds0
-  if !spec.outTy?.isNone || spec.hasEffects then return cmds0
+  let cmds0 := tagV vCmds0
+  if !includeUpdateDeps || !spec.outTy?.isNone || spec.hasEffects then return cmds0
   let compId := spec.id `_qed_toComponent; let compExpr ← appWithPropsPure spec compId
   let cmds1 := cmds0 ++ tagV #[
     ← (match spec.keyF? with

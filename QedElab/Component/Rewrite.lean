@@ -38,7 +38,7 @@ structure SiteAssign where mk :: (field : Name) (path : Array Name := #[]) (val?
 structure SetSite where mk ::
   (key : String) (ctor : Name) (params : Array (Ident × Term) := #[]) (assigns : Array SiteAssign := #[])
   (send? : Option Term := none) (stmts? : Option (Array Syntax) := none)
-  (isInline : Bool := false) (viewFrames : Array ViewBinderFrame := #[])
+  (isInline : Bool := false) (viewFrames : Array ViewBinderFrame := #[]) (ref : Syntax := .missing)
 structure PortOutDecl where mk :: (id : Ident) (ty : Term)
 structure PortInDecl  where mk :: (id argId : Ident) (argTy : Term) (body : Syntax)
 
@@ -543,7 +543,7 @@ private def lowerEmitCallWith (ctx : RewriteCtx) (lowerE : Syntax → CommandEla
   let rw := rwWith ctx inLambda
   let lowerE (e : Syntax) : CommandElabM Term := do lowerCompExpr .val (← rw e)
   let regQueryCtrl (key base : String) : CommandElabM Syntax := do
-    let ctor ← registerKeyedSite ctx.accum key base fun ctor => { key, ctor, stmts? := some #[Syntax.node stx.getHeadInfo ``qedStmtExpr #[stx]] }
+    let ctor ← registerKeyedSite ctx.accum key base fun ctor => { key, ctor, stmts? := some #[Syntax.node stx.getHeadInfo ``qedStmtExpr #[stx]], ref := stx }
     return mkRawExpr (← Lang.runPQ (wrapMsgArityPure ctx.wrapMsg? 0 ⟨ctx.spec.msgCtor ctor⟩))
   match matchIdentMethodCall? stx with
   | some (poId, "send", rawArgs) =>
@@ -758,7 +758,7 @@ private partial def isStatefulHandlerExpr (ctx : RewriteCtx) (inCtrl : Bool) (e 
   let callArgs := capCallArgs ++ evCallArgs
   let key := s!"inline:{(← ctx.accum.get).sites.size}"
   let ctor ← registerKeyedSite ctx.accum key "_inline" fun ctor =>
-    { key, ctor, params := siteParams, stmts? := some rwStmts, isInline := true, viewFrames := if capturedNames.isEmpty then #[] else ctx.viewFrames }
+    { key, ctor, params := siteParams, stmts? := some rwStmts, isInline := true, viewFrames := if capturedNames.isEmpty then #[] else ctx.viewFrames, ref := attrRef }
   let body ← Lang.runPQ do
     let appT ← mkAppTermsPure ⟨ctx.spec.msgCtor ctor⟩ callArgs
     let wrapped ← wrapMsgArityPure ctx.wrapMsg? 0 appT
@@ -1155,15 +1155,16 @@ def checkTopLevelMountable (spec : ComponentSpec) (ref : Syntax) (featureDesc : 
   let checkField (ref : Syntax) (fname : Name) : CommandElabM Name := do
     if strict && !spec.fieldNames.contains fname then throwNotMutableStateField ref s!"`{fname}`" fname spec.fieldNames spec.propNames spec.letNames
     pure fname
-  let mkBind (fname : Name) (rhs : Term) : Option (Name × (Term → CommandElabM Term)) :=
-    some (fname, fun cont => Lang.runPQ `(let $(mkIdent fname):ident := $rhs; $cont))
+  let mkBind (rootId : Syntax) (fname : Name) (rhs : Term) : Option (Name × (Term → CommandElabM Term)) :=
+    let ty? := (spec.states.find? (·.id.getId == fname)).bind fun d => if d.ty.raw.isMissing then none else some d.ty
+    some (fname, fun cont => withRef s <| Lang.runPQ (mkLetBindTerm (mkIdentFrom rootId fname).raw ty? rhs cont))
   match s.getKind with
   | ``qedStmtAssign =>
       let (lhs, op, rhsRaw) := (s.getArg 0, atomStr (s.getArg 1), s.getArg 2)
       if let some (rootId, path) := parseLValStx? lhs then
         let fname ← checkField rootId rootId.getId.eraseMacroScopes
         let rhsT ← if strict && op == "=" && isPlaceholder rhsRaw then Lang.runPQ `(v) else lowerCompExpr .val rhsRaw
-        return mkBind fname (← lowerCompMutAct (.assign (mkIdentFrom rootId fname) path op rhsRaw) rhsT)
+        return mkBind rootId fname (← lowerCompMutAct (.assign (mkIdentFrom rootId fname) path op rhsRaw) rhsT)
       else if strict then
         let lhsStr := stxSnippet lhs
         throwErrorAt s s!"unsupported assignment{if lhsStr.isEmpty then "" else s!" `{lhsStr} {op} ...`"} in component action; expected `field = val`, `field.sub = val`, compound assignment (`+=`, `-=`, `*=`, ...), or `arr[i] = val`"
@@ -1180,7 +1181,7 @@ def checkTopLevelMountable (spec : ComponentSpec) (ref : Syntax) (featureDesc : 
         return none
       let fname ← checkField rootId rootId.getId.eraseMacroScopes
       let act := if isPush then LocalMutAction.push (mkIdentFrom rootId fname) path argStx else LocalMutAction.remove (mkIdentFrom rootId fname) path argStx
-      return mkBind fname (← lowerCompMutAct act (← lowerCompExpr .val argStx))
+      return mkBind rootId fname (← lowerCompMutAct act (← lowerCompExpr .val argStx))
   | _ => return none
 
 end CompElab

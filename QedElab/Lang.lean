@@ -1507,6 +1507,10 @@ export Qed.Lang (PureQuotCtx PureQuotM runPureQuot parseOptTacSeq)
 
 open Lean Meta Elab Tactic Command Term PrettyPrinter
 
+def compStepOwnSub   : Name := `stepOwn
+def compReconcileSub : Name := `_reconcileHoisted
+def compActionSub (ctor : Name) : Name := Name.mkSimple s!"_act_{ctor}"
+
 def qedLooksGenerated (n : Name) : Bool := match n with
   | .str _ s => !["_qed_render", "_qed_renderTag", "_qed_mount", "_qed_mountWithOpt"].contains s && (n.isInternalDetail ||
       ["casesOn", "recOn", "rec", "brecOn", "below", "ibelow", "noConfusion", "noConfusionType", "toCtorIdx", "ofNat", "print", "parse", "toSeg", "fromSeg", "toJson", "fromJson"].contains s ||

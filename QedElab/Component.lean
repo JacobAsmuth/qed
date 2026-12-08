@@ -360,14 +360,25 @@ private def withOpenNs {α : Type} (ns : Name) (k : CommandElabM α) : CommandEl
     specDispatches := acc.specDispatches, specNodes := acc.specNodes, specResolves := acc.specResolves
   } acc.hoisted acc.formDrafts acc.resetForms
   currentCompSessionRef.set spec.sessionField?
+  let hasErrsSince (eb tb : Nat) : CommandElabM Bool := do
+    if (← getErrorCount) > eb then return true
+    return Qed.Diag.hasNewSnapshotErrors (← get).snapshotTasks tb
   let (errsBefore, tasksBefore) := (← getErrorCount, (← get).snapshotTasks.size)
-  let hasCompErrs : CommandElabM Bool := do
-    if (← getErrorCount) > errsBefore then return true
-    return Qed.Diag.hasNewSnapshotErrors (← get).snapshotTasks tasksBefore
+  let hasCompErrs : CommandElabM Bool := hasErrsSince errsBefore tasksBefore
   if !spec.pureFns.isEmpty then elabCmdsCtx (← mkPureCompFnCmds spec ((spec.states ++ spec.props).map fun d => (d.id.getId, d.ty)))
   let (sites, spec) ← resolveInlineSiteCaptures spec acc.sites
-  let msgAndUpd ← mkMsgAndUpdateCmds spec sites
-  elabCmdsCtx (← Lang.runPQ (mkViewCmdsPure spec rw.body msgAndUpd))
+  let (msgCmds, preUpdCmds, updCmds, actNames) ← mkMsgAndUpdateCmds spec sites
+  let (msgErrs0, msgTasks0) := (← getErrorCount, (← get).snapshotTasks.size)
+  elabCmdsCtx msgCmds
+  if ← hasErrsSince msgErrs0 msgTasks0 then return
+  let (preErrs0, preTasks0) := (← getErrorCount, (← get).snapshotTasks.size)
+  elabCmdsCtx preUpdCmds
+  let ns ← getCurrNamespace
+  Qed.Verify.Core.addSimpToUnfold (actNames.map (ns ++ ·))
+  let preFailed ← hasErrsSince preErrs0 preTasks0
+  if !preFailed then elabCmdsCtx updCmds
+  let updFailed ← if preFailed then pure true else hasErrsSince preErrs0 preTasks0
+  elabCmdsCtx (← Lang.runPQ (mkViewCmdsPure spec rw.body !updFailed))
   if ← hasCompErrs then return
   let (mountCmds, hasStart, hasLocalDef) ← mkCodecAndMountCmds spec rw.starts (Syntax.mkStrLit compNs.toString)
   let compLbl := s!"component `{spec.t.getId}`"

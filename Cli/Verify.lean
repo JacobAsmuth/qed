@@ -689,6 +689,69 @@ private def findDeadPrivateDefs (src : String) : Array (Nat × String) :=
     let counts := countCandRefs cs cs.size mask 0 false init
     cands.foldl (init := #[]) fun acc (ln, full, leaf) => if counts.getD leaf 0 <= 1 then acc.push (ln, full) else acc
 
+private partial def scanAttrBlock (cs : Array Char) (n i ln depth : Nat) (hasSimp hasInline : Bool) :
+    Nat × Nat × Bool × Bool :=
+  if i >= n then (i, ln, hasSimp, hasInline)
+  else
+    let c := cs[i]!
+    if c == '\n' then scanAttrBlock cs n (i + 1) (ln + 1) depth hasSimp hasInline
+    else if c == '[' then scanAttrBlock cs n (i + 1) ln (depth + 1) hasSimp hasInline
+    else if c == ']' then
+      if depth <= 1 then (i + 1, ln, hasSimp, hasInline)
+      else scanAttrBlock cs n (i + 1) ln (depth - 1) hasSimp hasInline
+    else if Lean.isIdFirst c then
+      let ni := scanIdentEnd cs n (i + 1)
+      let hs := hasSimp || (depth == 1 && matchWord cs i ni "simp")
+      let hi := hasInline || (depth == 1 && matchWord cs i ni "inline")
+      scanAttrBlock cs n ni ln depth hs hi
+    else scanAttrBlock cs n (i + 1) ln depth hasSimp hasInline
+
+private partial def nextDeclIsDef (cs : Array Char) (n i : Nat) : Bool :=
+  if i >= n then false
+  else
+    let c := cs[i]!
+    if c == ' ' || c == '\t' || c == '\r' || c == '\n' then nextDeclIsDef cs n (i + 1)
+    else if at2 cs n i '-' '-' then nextDeclIsDef cs n (skipLine cs n (i + 2))
+    else if at2 cs n i '/' '-' then nextDeclIsDef cs n (enterBlockComment cs n i 0 0).1
+    else if at2 cs n i '@' '[' then
+      let (ni, _, _, _) := scanAttrBlock cs n (i + 2) 0 1 false false
+      nextDeclIsDef cs n ni
+    else if Lean.isIdFirst c then
+      let ni := scanIdentEnd cs n (i + 1)
+      if matchWord cs i ni "def" then true
+      else if matchWord cs i ni "private" || matchWord cs i ni "protected" || matchWord cs i ni "noncomputable" ||
+              matchWord cs i ni "partial" || matchWord cs i ni "unsafe" || matchWord cs i ni "meta" then
+        nextDeclIsDef cs n ni
+      else false
+    else false
+
+private partial def findSynthSimpDefsGo (cs : Array Char) (n i ln : Nat) (acc : Array Nat) : Array Nat :=
+  if i >= n then acc
+  else
+    let c := cs[i]!
+    if c == '\n' then findSynthSimpDefsGo cs n (i + 1) (ln + 1) acc
+    else if at2 cs n i '-' '-' then findSynthSimpDefsGo cs n (skipLine cs n (i + 2)) ln acc
+    else if at2 cs n i '/' '-' then
+      let (ni, nln, _) := enterBlockComment cs n i ln 0
+      findSynthSimpDefsGo cs n ni nln acc
+    else if isRawStrStart cs n i (i > 0 && Lean.isIdRest cs[i - 1]!) then
+      let (ni, _, _, nln, _) := scanRawStr cs n i ln 0
+      findSynthSimpDefsGo cs n ni nln acc
+    else if c == '"' then
+      let (ni, nln, _) := scanStrLoop cs n false (i + 1) ln
+      findSynthSimpDefsGo cs n ni nln acc
+    else if c == '\'' then
+      findSynthSimpDefsGo cs n (if i + 1 < n && cs[i + 1]! != '\'' then scanCharLit cs n i else i + 1) ln acc
+    else if at2 cs n i '@' '[' then
+      let (ni, nln, hasSimp, hasInline) := scanAttrBlock cs n (i + 2) ln 1 false false
+      let acc' := if hasSimp && !hasInline && nextDeclIsDef cs n ni then acc.push ln else acc
+      findSynthSimpDefsGo cs n ni nln acc'
+    else findSynthSimpDefsGo cs n (i + 1) ln acc
+
+private def findSynthSimpDefs (src : String) : Array Nat :=
+  let cs := strToChars src
+  findSynthSimpDefsGo cs cs.size 0 1 #[]
+
 private partial def pubConeGo (pubAdj : Std.HashMap String (Array String)) : List String → Std.HashSet String → Std.HashSet String
   | [], vis => vis
   | cur :: rest, vis =>
@@ -751,6 +814,9 @@ private def isForbiddenProofConeDep (rootMod dep : String) (isDirect : Bool) : B
          mod.startsWith "Js." || mod == "Cli" || mod.startsWith "Cli." then
         for (ln, nm) in findDeadPrivateDefs src do
           IO.eprintln (red s!"  dead private def `{nm}` in {rel}:{ln}"); ok' := false
+      if mod == "QedElab" || mod.startsWith "QedElab." then
+        for ln in findSynthSimpDefs src do
+          IO.eprintln (red s!"  elab ratchet: `{rel}:{ln}` uses `@[simp] def` (triggers `getEqnsFor?` blowup on `match`/`if` bodies); register delta unfolding via `Qed.Verify.Core.addSimpToUnfold` instead"); ok' := false
       let allImps := (if mod == "QedElab" then rawImps.filter (!·.2.1) else rawImps).map (·.2.2)
       let pubImps := (rawImps.filter fun (isPub, isMeta, _) => isPub && !isMeta).map (·.2.2)
       return (mAll.insert mod allImps, mPub.insert mod pubImps, ok')

@@ -233,11 +233,18 @@ private def conciseInternalErr (raw : String) : String :=
   let joined := String.intercalate " " lines
   if joined.length > 260 then (joined.take 260).toString ++ "..." else joined
 
-private def internalErrHint (raw : String) : String :=
+private def isSynthSimpDef (cmd : TSyntax `command) : Bool :=
+  (cmd.raw.find? (·.getKind == ``Lean.Parser.Command.definition)).isSome &&
+  (cmd.raw.find? (·.getKind == ``Lean.Parser.Attr.simp)).isSome
+
+private def internalErrHint (raw : String) (synthSimpDef : Bool := false) : String :=
   if raw.contains "maximum recursion depth" then
     "A simplifier rewrite or definition unfolding looped inside Qed's automatic prover (not a `maxRecDepth` setting issue). Try simplifying the expression/helper, adding an explicit `prove:` block, or filing a Qed bug with this message."
   else if raw.contains "maximum number of heartbeats" || raw.contains "deterministic) timeout" || raw.contains "deterministic timeout" then
-    "Automatic verification timed out (heartbeat budget exceeded). Try splitting complex logic into smaller helpers or adding an explicit `prove:` block."
+    if synthSimpDef then
+      "Synthesized `@[simp] def` triggers `getEqnsFor?` equation generation, which can time out on `match`/`if` bodies. Register delta unfolding via `Qed.Verify.Core.addSimpToUnfold` (`SimpEntry.toUnfold`) instead."
+    else
+      "Automatic verification timed out (heartbeat budget exceeded). Try splitting complex logic into smaller helpers or adding an explicit `prove:` block."
   else if raw.contains "unknown free variable" then
     "An internal elaborator variable escaped its local scope (likely a Qed compiler bug). Please report a minimal repro with this message."
   else
@@ -275,7 +282,7 @@ private def formatGoalSummary? (goals : List MVarId) (stripPrefixes : List Strin
       throwErrorAt tgtRef m!"Internal prover error while {what} (stage: {stage}):\n  • underlying error: {conciseInternalErr raw}{goalLine}\n\nHint: {internalErrHint raw}"
 
 private partial def annotateInternalMsgsGo (n : Nat) (what : String) (fbPos? fbEndPos? : Option String.Pos.Raw)
-    (fm : FileMap) (i : Nat) (out : PersistentArray Message) : IO (PersistentArray Message) := do
+    (fm : FileMap) (synthSimpDef : Bool) (i : Nat) (out : PersistentArray Message) : IO (PersistentArray Message) := do
   if i >= n then return out
   let m := out[i]!
   let out' ← if m.severity == .error then do
@@ -284,26 +291,26 @@ private partial def annotateInternalMsgsGo (n : Nat) (what : String) (fbPos? fbE
         let (pos, endPos) := if m.pos == { line := 1, column := 0 } then
             match fbPos? with | some fp => (fm.toPosition fp, fbEndPos?.map fm.toPosition) | none => (m.pos, m.endPos)
           else (m.pos, m.endPos)
-        pure (out.set i { m with pos, endPos, data := m!"Internal elaboration error in {what}:\n  • underlying error: {conciseInternalErr raw}\n\nHint: {internalErrHint raw}" })
+        pure (out.set i { m with pos, endPos, data := m!"Internal elaboration error in {what}:\n  • underlying error: {conciseInternalErr raw}\n\nHint: {internalErrHint raw synthSimpDef}" })
       else pure out
     else pure out
-  annotateInternalMsgsGo n what fbPos? fbEndPos? fm (i + 1) out'
+  annotateInternalMsgsGo n what fbPos? fbEndPos? fm synthSimpDef (i + 1) out'
 
 private def annotateInternalMsgs (arr : PersistentArray Message) (lo : Nat) (what : String)
-    (fbPos? fbEndPos? : Option String.Pos.Raw) (fm : FileMap) : IO (PersistentArray Message) :=
+    (fbPos? fbEndPos? : Option String.Pos.Raw) (fm : FileMap) (synthSimpDef : Bool) : IO (PersistentArray Message) :=
   if !hasSliceErr arr lo arr.size then pure arr
-  else annotateInternalMsgsGo arr.size what fbPos? fbEndPos? fm lo arr
+  else annotateInternalMsgsGo arr.size what fbPos? fbEndPos? fm synthSimpDef lo arr
 
 private partial def annotateSnapshotTree (what : String) (fbPos? fbEndPos? : Option String.Pos.Raw)
-    (fm : FileMap) (tree : Language.SnapshotTree) : BaseIO Language.SnapshotTree := do
+    (fm : FileMap) (synthSimpDef : Bool) (tree : Language.SnapshotTree) : BaseIO Language.SnapshotTree := do
   let log := tree.element.diagnostics.msgLog
   let diags' ← if !log.hasErrors then pure tree.element.diagnostics else do
-    let rep' := (← (annotateInternalMsgs log.reported 0 what fbPos? fbEndPos? fm).toBaseIO).toOption.getD log.reported
-    let unrep' := (← (annotateInternalMsgs log.unreported 0 what fbPos? fbEndPos? fm).toBaseIO).toOption.getD log.unreported
+    let rep' := (← (annotateInternalMsgs log.reported 0 what fbPos? fbEndPos? fm synthSimpDef).toBaseIO).toOption.getD log.reported
+    let unrep' := (← (annotateInternalMsgs log.unreported 0 what fbPos? fbEndPos? fm synthSimpDef).toBaseIO).toOption.getD log.unreported
     Language.Snapshot.Diagnostics.ofMessageLog { log with reported := rep', unreported := unrep' }
   let children' ← tree.children.mapM fun ct =>
     ct.bindIO (cancelTk? := ct.cancelTk?) fun child => do
-      let c' ← annotateSnapshotTree what fbPos? fbEndPos? fm child
+      let c' ← annotateSnapshotTree what fbPos? fbEndPos? fm synthSimpDef child
       pure (Language.SnapshotTask.finished ct.stx? c')
   return { element := { tree.element with diagnostics := diags' }, children := children' }
 
@@ -322,7 +329,7 @@ private partial def annotateSnapshotTree (what : String) (fbPos? fbEndPos? : Opt
       let raw ← msg.toString
       if !ex.isRuntime && !isInternalErrMsg false raw then throw ex
       let tgtRef := if ref.getPos?.isSome then ref else errRef
-      throwErrorAt tgtRef m!"Internal elaboration error in {what}:\n  • underlying error: {conciseInternalErr raw}\n\nHint: {internalErrHint raw}"
+      throwErrorAt tgtRef m!"Internal elaboration error in {what}:\n  • underlying error: {conciseInternalErr raw}\n\nHint: {internalErrHint raw (isSynthSimpDef cmd)}"
   let st1 ← get
   let (log, tasks) := (st1.messages, st1.snapshotTasks)
   let hasSyncErr := hasNewLogErrors log priorRep priorUnrep
@@ -330,16 +337,17 @@ private partial def annotateSnapshotTree (what : String) (fbPos? fbEndPos? : Opt
   if hasSyncErr || hasNewTasks then
     let fm ← getFileMap
     let (fbPos?, fbEndPos?) := (ref.getPos?, ref.getTailPos?)
+    let synthSimpDef := isSynthSimpDef cmd
     let log' ← if !hasSyncErr then pure log else do
-      let rep' ← annotateInternalMsgs log.reported priorRep what fbPos? fbEndPos? fm
-      let unrep' ← annotateInternalMsgs log.unreported priorUnrep what fbPos? fbEndPos? fm
+      let rep' ← annotateInternalMsgs log.reported priorRep what fbPos? fbEndPos? fm synthSimpDef
+      let unrep' ← annotateInternalMsgs log.unreported priorUnrep what fbPos? fbEndPos? fm synthSimpDef
       pure { log with reported := rep', unreported := unrep' }
     let tasks' ← if !hasNewTasks then pure tasks else do
       let mut out := tasks
       for i in [priorTasks:tasks.size] do
         let t := out[i]!
         let t' ← t.bindIO (cancelTk? := t.cancelTk?) fun tree => do
-          let tree' ← annotateSnapshotTree what fbPos? fbEndPos? fm tree
+          let tree' ← annotateSnapshotTree what fbPos? fbEndPos? fm synthSimpDef tree
           pure (Language.SnapshotTask.finished t.stx? tree')
         out := out.set! i t'
       pure out

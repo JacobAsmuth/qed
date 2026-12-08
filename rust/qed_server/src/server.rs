@@ -543,6 +543,7 @@ fn create_listener(bind_ip: IpAddr, port: u16, allow_reuseport: bool) -> io::Res
     #[cfg(not(target_os = "linux"))] let ty = libc::SOCK_STREAM;
     let fd = unsafe { libc::socket(if bind_ip.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 }, ty, 0) };
     if fd < 0 { return Err(io::Error::last_os_error()); }
+    #[cfg(not(target_os = "linux"))] crate::set_nonblock_cloexec(fd);
     set_sockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1); if allow_reuseport { set_sockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1); }
     set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
     if matches!(bind_ip, IpAddr::V6(v6) if v6.is_unspecified()) { set_sockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 0); }
@@ -551,7 +552,7 @@ fn create_listener(bind_ip: IpAddr, port: u16, allow_reuseport: bool) -> io::Res
         IpAddr::V6(v6) => bind_and_listen::<libc::sockaddr_in6>(fd, |r| { (r.sin6_family, r.sin6_port, r.sin6_addr) = (libc::AF_INET6 as _, port.to_be(), libc::in6_addr { s6_addr: v6.octets() }); }),
     };
     if !ok { let err = io::Error::last_os_error(); close_fd(fd); return Err(err); }
-    #[cfg(not(target_os = "linux"))] crate::set_nonblocking(fd); Ok(fd)
+    Ok(fd)
 }
 fn decode_sockaddr(st: &MaybeUninit<libc::sockaddr_storage>) -> (IpAddr, u16) {
     match unsafe { (*st.as_ptr()).ss_family as libc::c_int } {
@@ -570,7 +571,10 @@ fn accept_nonblock(listen_fd: libc::c_int) -> AcceptRes {
         let (mut st, mut len) = (MaybeUninit::<libc::sockaddr_storage>::zeroed(), std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t);
         #[cfg(target_os = "linux")] let fd = unsafe { libc::accept4(listen_fd, st.as_mut_ptr() as *mut libc::sockaddr, &mut len, libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
         #[cfg(not(target_os = "linux"))] let fd = unsafe { libc::accept(listen_fd, st.as_mut_ptr() as *mut libc::sockaddr, &mut len) };
-        if fd >= 0 { return AcceptRes::Conn(fd, decode_sockaddr(&st).0); }
+        if fd >= 0 {
+            #[cfg(not(target_os = "linux"))] crate::set_nonblock_cloexec(fd);
+            return AcceptRes::Conn(fd, decode_sockaddr(&st).0);
+        }
         match last_errno() {
             libc::EINTR => continue,
             e if is_wouldblock(e) => return AcceptRes::Again,
@@ -816,7 +820,6 @@ impl Worker {
             match accept_nonblock(self.listen_fd) {
                 AcceptRes::Conn(fd, ip_addr) => {
                     if self.conns.len() >= MAX_CONNS_PER_WORKER { close_fd(fd); continue; }
-                    #[cfg(not(target_os = "linux"))] crate::set_nonblocking(fd);
                     set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
                     let Some((slot_idx, token)) = self.conns.alloc_slot() else { close_fd(fd); continue; };
                     if !self.poller.add_read(fd, token) { self.conns.cancel_slot(slot_idx); close_fd(fd); continue; }
@@ -1106,7 +1109,7 @@ fn prepare_server(
 fn spawn_extra_workers(init: &ServerInit) -> Vec<thread::JoinHandle<()>> {
     (1..init.num_workers as usize).map(|idx| {
         let (st, ps, cbs_c, rl_c, bind_ip, port, proxy_trust) = (init.state.clone(), init.pools.clone(), init.cbs.clone(), init.rl.clone(), init.bind_ip, init.port, init.proxy_trust);
-        #[cfg(not(target_os = "linux"))] let dup_fd = unsafe { libc::dup(init.first_fd) };
+        #[cfg(not(target_os = "linux"))] let dup_fd = crate::dup_cloexec(init.first_fd);
         thread::spawn(move || with_lean_thread(move || {
             #[cfg(target_os = "linux")] let fd = create_listener(bind_ip, port, true).map_err(|e| format!("bind {bind_ip}:{port}: {e}"));
             #[cfg(not(target_os = "linux"))] let fd = if dup_fd >= 0 { Ok(dup_fd) } else { Err("dup listener socket") };
@@ -1444,5 +1447,29 @@ mod tests {
         assert_eq!(encode_ws_mux_hdr(&mut hdr, 0x01020304, 10), (7, 3)); assert_eq!(&hdr[..7], &[0x82, 15, 0x12, 1, 2, 3, 4]);
         assert_eq!(encode_ws_mux_hdr(&mut hdr, 7, 200), (9, 5)); assert_eq!(&hdr[..9], &[0x82, 126, 0, 205, 0x12, 0, 0, 0, 7]);
         assert_eq!(encode_ws_mux_hdr(&mut hdr, 9, 70000), (15, 11)); assert_eq!((hdr[1], hdr[10]), (127, 0x12));
+    }
+    #[test]
+    fn listener_and_accepted_sockets_are_cloexec_and_rebind_while_child_runs() {
+        let check_flags = |fd: libc::c_int, label: &str| {
+            assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC, 0, "{label} must set FD_CLOEXEC");
+            assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK, 0, "{label} must set O_NONBLOCK");
+        };
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let lfd = create_listener(ip, 0, false).unwrap();
+        check_flags(lfd, "listener");
+        #[cfg(not(target_os = "linux"))] let dup_fd = { let d = crate::dup_cloexec(lfd); assert!(d >= 0); check_flags(d, "dup listener"); d };
+        let port = bound_port(lfd);
+        let _cli = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let afd = loop { match accept_nonblock(lfd) { AcceptRes::Conn(fd, _) => break fd, AcceptRes::Again => std::thread::sleep(Duration::from_millis(2)), _ => panic!("accept failed") } };
+        check_flags(afd, "accepted");
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        close_fd(afd);
+        drop(_cli);
+        #[cfg(not(target_os = "linux"))] close_fd(dup_fd);
+        close_fd(lfd);
+        let rebound = create_listener(ip, port, false).expect("port must rebind immediately while child process is alive");
+        close_fd(rebound);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

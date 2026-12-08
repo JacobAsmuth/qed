@@ -196,7 +196,7 @@ ffi_export! {
 
 fn flock_file(path: &str, nonblock: bool) -> Result<libc::c_int, String> {
     let cs = CString::new(path).map_err(|_| "invalid lock path".to_owned())?;
-    let fd = unsafe { libc::open(cs.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o644) };
+    let fd = unsafe { libc::open(cs.as_ptr(), libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC, 0o644) };
     if fd < 0 { return Err(format!("open lock failed: {}", std::io::Error::last_os_error())); }
     let op = libc::LOCK_EX | if nonblock { libc::LOCK_NB } else { 0 };
     loop {
@@ -272,9 +272,13 @@ mod tests {
         let path = tmp.0.join("build.lock");
         let pstr = path.to_str().unwrap();
         let fd1 = flock_file(pstr, true).unwrap();
+        assert_ne!(unsafe { libc::fcntl(fd1, libc::F_GETFD) } & libc::FD_CLOEXEC, 0, "flock fd must be CLOEXEC");
         assert_eq!(flock_file(pstr, true).unwrap_err(), "busy");
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
         close_fd(fd1);
-        let fd2 = flock_file(pstr, true).unwrap();
+        let fd2 = flock_file(pstr, true).expect("lock must be released even while child process is alive");
         close_fd(fd2);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

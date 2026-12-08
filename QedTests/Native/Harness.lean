@@ -284,31 +284,73 @@ def TestChecker.checkJsonInt (c : TestChecker) (label : String) (j : Qed.Json) (
 @[noinline, nospecialize] def TestChecker.checkRpcProtoBy {α β : Type} [Qed.FromProto α] [BEq β] [Repr β] (c : TestChecker) (label : String) (res : Except String HttpResp) (f : α → β) (want : β) : IO Unit := c.checkProtoBy label (res.map (·.body)) f want
 @[noinline, nospecialize] def TestChecker.checkRpcProto {α : Type} [Qed.FromProto α] [BEq α] [Repr α] (c : TestChecker) (label : String) (res : Except String HttpResp) (want : α) : IO Unit := c.checkProtoBy label (res.map (·.body)) id want
 
-private def waitHealthLoop (port : UInt16) (deadline : Nat) : Nat → IO Bool
-  | 0 => pure false
+private initialize claimedTestPortsRef : IO.Ref (Array UInt16) ← IO.mkRef #[]
+def allocTestPort : IO UInt16 :=
+  let rec go : Nat → IO UInt16
+    | 0 => Prim.freePort
+    | fuel + 1 => do
+        let p ← Prim.freePort
+        if p == 0 then go fuel
+        else
+          let claimed ← claimedTestPortsRef.modifyGet fun ps =>
+            if ps.contains p then (false, ps) else (true, ps.push p)
+          if claimed then return p else go fuel
+  go 32
+abbrev ServerChild := IO.Process.Child ⟨.null, .null, .piped⟩
+private def waitHealthLoop (port : UInt16) (child : ServerChild) (deadline : Nat) : Nat → IO (Except String Unit)
+  | 0 => pure (.error s!"health check timed out on port {port}")
   | fuel + 1 => do
-      if let .ok r ← httpReq port "GET" "/_qed/health" then if r.status == 200 then return true
-      if (← Prim.nowMs).toNat >= deadline then return false else IO.sleep 30; waitHealthLoop port deadline fuel
-private def waitHealth (port : UInt16) (timeoutMs : Nat := 5000) : IO Bool := do waitHealthLoop port ((← Prim.nowMs).toNat + timeoutMs) 200
-private def spawnNullProc (cmd : String) (args : Array String) (env : Array (String × Option String)) (cwd? : Option System.FilePath := none) : IO (IO.Process.Child ⟨.null, .null, .null⟩) :=
-  IO.Process.spawn { cmd, args, env, cwd := cwd?, stdin := .null, stdout := .null, stderr := .null }
+      if let .ok r ← httpReq port "GET" "/_qed/health" then if r.status == 200 then return .ok ()
+      if let some code ← child.tryWait then return .error s!"server exited early (code {code}) on port {port}"
+      if (← Prim.nowMs).toNat >= deadline then return .error s!"health check timed out on port {port}"
+      else IO.sleep 30; waitHealthLoop port child deadline fuel
+private def waitHealth (port : UInt16) (child : ServerChild) (timeoutMs : Nat := 15000) : IO (Except String Unit) := do
+  waitHealthLoop port child ((← Prim.nowMs).toNat + timeoutMs) 500
+private def spawnServerProc (cmd : String) (args : Array String) (env : Array (String × Option String)) (cwd? : Option System.FilePath := none) : IO ServerChild :=
+  IO.Process.spawn { cmd, args, env, cwd := cwd?, stdin := .null, stdout := .null, stderr := .piped }
 
-structure NativeServerProc where (port : UInt16) (cmd : String) (args : Array String) (env : Array (String × Option String)) (cwd? : Option System.FilePath := none) (childRef : IO.Ref (IO.Process.Child ⟨.null, .null, .null⟩))
+structure NativeServerProc where (port : UInt16) (cmd : String) (args : Array String) (env : Array (String × Option String)) (cwd? : Option System.FilePath := none) (childRef : IO.Ref ServerChild)
 def NativeServerProc.stop (s : NativeServerProc) : IO Unit := do
   let ch ← s.childRef.get; (try ch.kill catch _ => pure ()); try discard <| ch.wait catch _ => pure ()
-def NativeServerProc.restart (s : NativeServerProc) : IO Bool := do s.stop; IO.sleep 50; s.childRef.set (← spawnNullProc s.cmd s.args s.env s.cwd?); waitHealth s.port
+def NativeServerProc.restart (s : NativeServerProc) : IO Bool := do
+  s.stop; IO.sleep 50
+  let ch ← spawnServerProc s.cmd s.args s.env s.cwd?
+  s.childRef.set ch
+  return (← waitHealth s.port ch).isOk
+private def withNativeEnv (extraEnv : Array (String × Option String)) : IO (Array (String × Option String)) := do
+  match ← Qed.Server.Db.PgWire.LocalPg.getSharedBaseUrl? with
+  | some baseUrl =>
+      if extraEnv.any (·.1 == "QED_LOCAL_PG_URL") then pure extraEnv
+      else pure (extraEnv.push ("QED_LOCAL_PG_URL", some baseUrl))
+  | none => pure extraEnv
+private def startNativeProc (bin : String) (args : Array String) (port : UInt16) (effEnv : Array (String × Option String)) (cwd? : Option System.FilePath := none) :
+    IO (Except String NativeServerProc) := do
+  let ch ← spawnServerProc bin args effEnv cwd?
+  let srv : NativeServerProc := { port, cmd := bin, args, env := effEnv, cwd?, childRef := ← IO.mkRef ch }
+  match ← waitHealth port ch with
+  | .ok () => return .ok srv
+  | .error msg =>
+      srv.stop
+      let err := (← try ch.stderr.readToEnd catch _ => pure "").trimAscii.toString
+      return .error (if err.isEmpty then msg else s!"{msg}: {err}")
 def withNativeBin (c : TestChecker) (label bin : String) (args : Array String) (port : UInt16) (extraEnv : Array (String × Option String) := #[]) (k : NativeServerProc → IO Unit) (cwd? : Option System.FilePath := none) : IO Unit := do
-  let effEnv ← match ← Qed.Server.Db.PgWire.LocalPg.getSharedBaseUrl? with
-    | some baseUrl =>
-        if extraEnv.any (·.1 == "QED_LOCAL_PG_URL") then pure extraEnv
-        else pure (extraEnv.push ("QED_LOCAL_PG_URL", some baseUrl))
-    | none => pure extraEnv
-  let srv : NativeServerProc := { port, cmd := bin, args, env := effEnv, cwd?, childRef := ← IO.mkRef (← spawnNullProc bin args effEnv cwd?) }
-  try let ok ← waitHealth port; c.check label ok; if ok then k srv finally srv.stop
+  let effEnv ← withNativeEnv extraEnv
+  match ← startNativeProc bin args port effEnv cwd? with
+  | .ok srv => try c.check label true; k srv finally srv.stop
+  | .error err => c.check label false err
 def withNativeServer (c : TestChecker) (label dir : String) (extraEnv : Array (String × Option String) := #[]) (dev : Bool := true) (workers : Nat := 0) (k : NativeServerProc → IO Unit) (extraArgs : Array String := #[]) : IO Unit := do
-  let port ← Prim.freePort
-  let args := #[dir, toString port] ++ (if dev then #["--dev"] else #[]) ++ (if workers > 0 then #["--workers", toString workers] else #[]) ++ extraArgs
-  withNativeBin c label (dir ++ "/server") args port extraEnv k
+  let effEnv ← withNativeEnv extraEnv
+  let rec attempt : Nat → IO Unit
+    | 0 => pure ()
+    | rem + 1 => do
+        let port ← allocTestPort
+        let args := #[dir, toString port] ++ (if dev then #["--dev"] else #[]) ++ (if workers > 0 then #["--workers", toString workers] else #[]) ++ extraArgs
+        match ← startNativeProc (dir ++ "/server") args port effEnv none with
+        | .ok srv => try c.check label true; k srv finally srv.stop
+        | .error err =>
+            if rem > 0 && err.contains "Address already in use" then attempt rem
+            else c.check label false err
+  attempt 3
 /-- Provision a fresh isolated PostgreSQL database on the shared test cluster. -/
 def mkTestPgDbUrl (dbPrefix : String) : IO (Except String String) := do
   let rand ← Prim.randomHex 4

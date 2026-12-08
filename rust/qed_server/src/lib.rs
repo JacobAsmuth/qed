@@ -15,9 +15,13 @@ pub(crate) fn available_cpus() -> usize { let n = unsafe { libc::sysconf(libc::_
 #[inline] pub(crate) fn wait_unpoison<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> { cv.wait(g).unwrap_or_else(|e| e.into_inner()) }
 pub(crate) fn set_sockopt(fd: libc::c_int, level: libc::c_int, name: libc::c_int, val: libc::c_int) { unsafe { let _ = libc::setsockopt(fd, level, name, &val as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _); } }
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn set_nonblocking(fd: libc::c_int) { unsafe { let f = libc::fcntl(fd, libc::F_GETFL, 0); if f >= 0 { let _ = libc::fcntl(fd, libc::F_SETFL, f | libc::O_NONBLOCK); } } }
+fn set_cloexec(fd: libc::c_int) { unsafe { let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC); } }
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn set_nonblock_cloexec(fd: libc::c_int) { set_cloexec(fd); unsafe { let f = libc::fcntl(fd, libc::F_GETFL, 0); if f >= 0 { let _ = libc::fcntl(fd, libc::F_SETFL, f | libc::O_NONBLOCK); } } }
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn dup_cloexec(fd: libc::c_int) -> libc::c_int { unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) } }
 #[cfg(target_os = "macos")] pub(crate) const ZERO_KEV: libc::kevent = libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
-#[cfg(target_os = "macos")] pub(crate) fn kqueue_new() -> libc::c_int { unsafe { libc::kqueue() } }
+#[cfg(target_os = "macos")] pub(crate) fn kqueue_new() -> libc::c_int { let fd = unsafe { libc::kqueue() }; if fd >= 0 { set_cloexec(fd); } fd }
 #[cfg(target_os = "macos")] pub(crate) fn kevent_call(kq: libc::c_int, ch: &[libc::kevent], ev: &mut [libc::kevent], ts: Option<&libc::timespec>) -> libc::c_int { unsafe { libc::kevent(kq, ch.as_ptr(), ch.len() as _, ev.as_mut_ptr(), ev.len() as _, ts.map_or(std::ptr::null(), |t| t as *const _)) } }
 pub(crate) fn poll_fds(pfds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> libc::c_int { unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) } }
 pub(crate) fn poll_in(fd: libc::c_int, timeout_ms: libc::c_int) -> libc::c_int { poll_fds(&mut [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }], timeout_ms) }
@@ -35,7 +39,7 @@ impl WakeFd {
         #[cfg(target_os = "linux")] { let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) }; Self(fd, fd) }
         #[cfg(not(target_os = "linux"))] {
             let mut fds = [-1; 2];
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 { for fd in fds { set_nonblocking(fd); unsafe { let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC); } } }
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 { for fd in fds { set_nonblock_cloexec(fd); } }
             Self(fds[0], fds[1])
         }
     }

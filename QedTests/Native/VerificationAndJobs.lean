@@ -452,8 +452,9 @@ public def run : IO Bool := do
     (← Qed.Server.runServerJobs ioJobs (stopFlag? := some stopFlag) (maxTicks := 5)).forM fun t => do if let .error e ← IO.wait t then c.check "job task exited cleanly" false (toString e)
     let st1 ← Prim.atomicRead box id; c.checkEq "heartbeat & markReset ran 5 ticks" (st1.ticks, st1.resets) (5, 5); c.check "final state preserves bounded invariant" (st1.ticks ≤ 50)
     let (box2, ioJobs2, stopFlag2) ← mkJobs; let tasks2 ← Qed.Server.spawnServerJobs ioJobs2 (stopFlag? := some stopFlag2) (maxTicks := 1000)
-    IO.sleep 60; stopFlag2.set true; tasks2.forM fun t => discard <| IO.wait t
-    let st2 ← Prim.atomicRead box2 id; c.check "background job ticked before stopFlag" (st2.ticks ≥ 1 && st2.ticks < 50)
+    discard <| waitUntil 100 10 (return (← Prim.atomicRead box2 (·.ticks)) ≥ 1)
+    stopFlag2.set true; tasks2.forM fun t => discard <| IO.wait t
+    let st2 ← Prim.atomicRead box2 id; c.check "background job ticked before stopFlag" (st2.ticks ≥ 1 && st2.ticks < 50) s!"ticks={st2.ticks}"
     letI : MonadServer IO := srvInst
     do
       Qed.Time.sleep (Duration.ofMs 5)

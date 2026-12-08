@@ -336,7 +336,7 @@ public def run : IO Bool := do
         let rawStaticDir := FilePath.mk s!"{scratch}/raw-static"
         IO.FS.createDirAll rawStaticDir
         IO.FS.writeFile (rawStaticDir / "index.html") "<!doctype html><html><body>RAW_STATIC_OK</body></html>"
-        let startPort ← Prim.freePort
+        let startPort ← allocTestPort
         withNativeBin c "qed start serves static directory in-process" cli #["start", rawStaticDir.toString, toString startPort] startPort cleanEnv fun _ => do
           c.checkHttp "qed start static GET /" (← httpReq startPort "GET" "/") (contains := ["RAW_STATIC_OK"])
         let (hCode, hOut, _) ← runCmd cli #["--help"] (env := cleanEnv)
@@ -412,7 +412,7 @@ public def run : IO Bool := do
         ("standalone server build omits Qed index.html", !(← (srvOut / "index.html").pathExists)),
         ("standalone server build auto-emits declared TS client without --client flag", ← tsClientOut.pathExists)]
       let emptyStatic := appDir / ".qed" / "empty-static"; IO.FS.createDirAll emptyStatic
-      let apiPort ← Prim.freePort
+      let apiPort ← allocTestPort
       withNativeBin c "standalone dev API server healthy" (srvOut / "server").toString #[emptyStatic.toString, toString apiPort, "--dev"] apiPort
           (cleanEnv ++ #[("QED_ALLOWED_ORIGINS", some "https://evil.example.com")]) fun _ => do
         c.checkStatus "headless standalone server GET / returns 404 without index.html" (← httpReq apiPort "GET" "/") 404
@@ -467,7 +467,7 @@ public def run : IO Bool := do
           c.checkJsonStr "manifest server.client" j "server.client" ".qed/api_client.ts"
           c.checkJsonStr "manifest server.static" j "server.static" ".qed/external-spa"
           c.checkJsonArr "manifest server.origins.prod" j "server.origins.prod" (·.any (·.str? == some "https://app.example.com"))
-        let spaPort ← Prim.freePort
+        let spaPort ← allocTestPort
         withNativeBin c "standalone prod server uses compiled-in static + prod origins" (distDir / "server").toString #[] spaPort
             (cleanEnv ++ #[("PORT", some (toString spaPort)), ("QED_ALLOWED_ORIGINS", some "http://localhost:5173")]) (cwd? := some appDir) fun _ => do
           c.checkHttp "external SPA GET / serves index.html via compiled-in static" (← httpReq spaPort "GET" "/") (contains := ["EXTERNAL_SPA_SHELL"]) (notContains := ["qed_dev.mjs"])
@@ -517,7 +517,7 @@ public def run : IO Bool := do
             ((xs[1]!.atPath "windowMs").bind (·.num?) |>.bind (·.toInt?)) == some 60000 &&
             ((xs[1]!.atPath "burst").bind (·.num?) |>.bind (·.toInt?)) == some 3
           c.checkJsonInt "manifest server.proxyHops == 1" j "server.proxyHops" 1
-        let polPort ← Prim.freePort
+        let polPort ← allocTestPort
         withNativeBin c "policy server healthy" (polOut / "server").toString #[polOut.toString, toString polPort, "--dev"] polPort
             (cleanEnv ++ #[("QED_CSP", some "off"), ("QED_RATE_LIMIT_RPS", some "9999")]) fun _ => do
           -- Req #1 (uses 1/2 of 2/s and 1/3 of 3/m)

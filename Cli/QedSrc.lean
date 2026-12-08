@@ -10,7 +10,7 @@ def String.cliTrim (s : String) : String := s.trimAscii.toString
 
 namespace Qed.Cli
 
-def qedVersion : String := "0.1.2"
+def qedVersion : String := "0.2.0"
 def qedSrcDir : FilePath := ".qed" / "src"
 
 private def qedSkipDirs : List String :=

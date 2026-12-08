@@ -11,6 +11,7 @@ name = "Qed"
 [[lean_lib]]
 name = "QedElab"
 precompileModules = true
+defaultFacets = ["leanArts", "shared"]
 
 [[lean_lib]]
 name = "QedRuntime"

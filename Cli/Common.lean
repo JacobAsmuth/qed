@@ -254,28 +254,56 @@ def isNoisyPlumbingMsg (msg : String) : Bool :=
   ["hvalid", "valid_view", "hview", "hpres"].any fun p =>
     msg.contains s!"could not synthesize default value for parameter '{p}' using tactics"
 
+private structure LakeDiagState where
+  skipBullets : Bool := false
+  hasPretty   : Bool := false
+  hasDiag     : Bool := false
+
+private def stripCrLf (s : String) : String :=
+  let s1 := if s.endsWith "\n" then (s.dropEnd 1).toString else s
+  if s1.endsWith "\r" then (s1.dropEnd 1).toString else s1
+
+@[noinline] private def formatLakeDiagLine (color includeProgress : Bool) (st : LakeDiagState) (line : String) :
+    IO (LakeDiagState × Array String × Array String) := do
+  let t := line.cliTrim
+  if ["error: Lean exited with code 1", "error: build failed", "info: stderr:"].contains t || t.startsWith "trace: .>" then
+    return (st, #[], #[])
+  if t == "Some required targets logged failures:" then
+    return ({ st with skipBullets := true }, #[], #[])
+  if st.skipBullets && t.startsWith "- " then
+    return (st, #[], #[])
+  if ["✔ [", "⚠ [", "✖ [", "ℹ [", "Build completed successfully"].any (t.startsWith ·) then
+    let termLines := if includeProgress then #[s!"  {t}"] else #[]
+    return ({ st with skipBullets := false, hasPretty := false }, termLines, #[])
+  match parseLeanDiagLine line with
+  | some (sev, path, ln, col, msg) =>
+      if isNoisyPlumbingMsg msg then return ({ st with skipBullets := false }, #[], #[])
+      let (rPath, rLn, rCol) ← remapLeanDiagPath path ln col
+      let mk (useColor : Bool) : IO (Array String) := do
+        let snippet ← readSourceSnippet rPath rLn rCol useColor
+        let hdr := s!"{paint useColor (if sev == "error" then "1;31" else "1;33") sev}: {paint useColor "1" s!"{rPath}:{rLn}:{rCol}"}"
+        let mut arr := if st.hasDiag then #["", hdr] else #[hdr]
+        if !snippet.isEmpty then arr := arr.push snippet
+        if !msg.isEmpty then arr := arr.push s!"  {msg}"
+        return arr
+      let termLines ← mk color
+      let plainLines ← if color then mk false else pure termLines
+      return ({ skipBullets := false, hasPretty := true, hasDiag := true }, termLines, plainLines)
+  | none =>
+      if t.isEmpty then return ({ st with skipBullets := false }, #[], #[])
+      let mk (useColor : Bool) : String :=
+        if t.startsWith "Hint:" then s!"  {paint useColor "1;36" "Hint:"}{(t.drop 5).toString}"
+        else if t.startsWith "• " then s!"    {paint useColor "1;31" "•"} {(t.drop 2).toString}"
+        else if st.hasPretty then s!"  {line}" else line
+      let termLine := mk color
+      let plainLine := if color then mk false else termLine
+      return ({ st with skipBullets := false, hasDiag := true }, #[termLine], #[plainLine])
+
 @[noinline] private def formatLakeDiagnostics (raw : String) (allowColor : Bool := true) : IO String := do
   let color ← andB allowColor ((fun v => (v.getD "").isEmpty) <$> env "NO_COLOR")
-  let (out, _, _) ← (raw.splitOn "\n").foldlM (init := ((#[] : Array String), false, false)) fun (out, skipBullets, hasPretty) line => do
-    let t := line.cliTrim
-    if ["error: Lean exited with code 1", "error: build failed", "info: stderr:"].contains t || ["trace: .>", "✔ [", "ℹ [", "✖ ["].any (t.startsWith ·) then
-      return (out, skipBullets, hasPretty)
-    if t == "Some required targets logged failures:" then return (out, true, hasPretty)
-    if skipBullets && t.startsWith "- " then return (out, true, hasPretty)
-    match parseLeanDiagLine line with
-    | some (sev, path, ln, col, msg) =>
-        if isNoisyPlumbingMsg msg then
-          return (out, false, hasPretty)
-        let (rPath, rLn, rCol) ← remapLeanDiagPath path ln col
-        let snippet ← readSourceSnippet rPath rLn rCol color
-        let o1 := (if out.isEmpty then out else out.push "").push s!"{paint color (if sev == "error" then "1;31" else "1;33") sev}: {paint color "1" s!"{rPath}:{rLn}:{rCol}"}"
-        let o2 := if snippet.isEmpty then o1 else o1.push snippet
-        return (if msg.isEmpty then o2 else o2.push s!"  {msg}", false, true)
-    | none =>
-        let o' := if t.startsWith "Hint:" then out.push s!"  {paint color "1;36" "Hint:"}{(t.drop 5).toString}"
-          else if t.startsWith "• " then out.push s!"    {paint color "1;31" "•"} {(t.drop 2).toString}"
-          else if !t.isEmpty then out.push (if hasPretty then s!"  {line}" else line) else out
-        return (o', false, hasPretty)
+  let (_, out) ← (raw.splitOn "\n").foldlM (init := (({} : LakeDiagState), (#[] : Array String))) fun (st, acc) line => do
+    let (st', ls, _) ← formatLakeDiagLine color false st line
+    return (st', acc ++ ls)
   let formatted := "\n".intercalate out.toList
   return if formatted.cliTrim.isEmpty then raw else formatted ++ "\n"
 
@@ -303,7 +331,43 @@ private def shCapture (diag : Bool) (cmd : String) (args : Array String) (extraE
     if diag then IO.eprint (← formatLakeDiagnostics out true); lastBuildErrorRef.set (← formatLakeDiagnostics out false) else IO.eprint out
   return code
 def shQuiet (cmd : String) (args : Array String) (extraEnv : Array (String × Option String) := #[]) : IO UInt32 := shCapture false cmd args extraEnv
-def shLakeBuild (args : Array String) : IO UInt32 := shCapture true "lake" args
+
+private def emitLakeStreamLine (color : Bool) (acc : LakeDiagState × Array String × Array String × Bool) (rawLine : String) :
+    IO (LakeDiagState × Array String × Array String × Bool) := do
+  let (st, plainAcc, rawAcc, printed) := acc
+  let line := stripCrLf rawLine
+  let (st', termLines, plainLines) ← formatLakeDiagLine color true st line
+  let printed' ← if termLines.isEmpty then pure printed else do
+    let err ← IO.getStderr
+    for l in termLines do err.putStrLn l
+    err.flush
+    pure true
+  return (st', plainAcc ++ plainLines, rawAcc.push line, printed')
+
+private partial def streamLakeStdout (h : IO.FS.Handle) (color : Bool)
+    (acc : LakeDiagState × Array String × Array String × Bool) : IO (LakeDiagState × Array String × Array String × Bool) := do
+  let raw ← h.getLine
+  if raw.isEmpty then return acc
+  streamLakeStdout h color (← emitLakeStreamLine color acc raw)
+
+@[noinline] def shLakeBuild (args : Array String) : IO UInt32 := do
+  let color ← (fun v => (v.getD "").isEmpty) <$> env "NO_COLOR"
+  let child ← IO.Process.spawn { cmd := "lake", args, env := ← withMimallocDefaults, stdin := .inherit, stdout := .piped, stderr := .piped }
+  let tErr ← IO.asTask child.stderr.readToEnd
+  let acc0 ← streamLakeStdout child.stdout color ({}, #[], #[], false)
+  let errOut := (← IO.wait tErr).toOption.getD ""
+  let (_, plain, raw, printed) ← if errOut.isEmpty then pure acc0 else (errOut.splitOn "\n").foldlM (emitLakeStreamLine color) acc0
+  let code ← child.wait
+  if code != 0 then
+    let plainText := "\n".intercalate plain.toList
+    if plainText.cliTrim.isEmpty then
+      let rawText := "\n".intercalate raw.toList
+      if !printed && !rawText.cliTrim.isEmpty then IO.eprintln rawText; (← IO.getStderr).flush
+      lastBuildErrorRef.set rawText
+    else
+      lastBuildErrorRef.set (plainText ++ "\n")
+  return code
+
 def shLean (leanPath : String) (args : Array String) : IO UInt32 := shCapture true "lean" args #[("LEAN_PATH", some leanPath)]
 def onPath (cmd : String) : IO Bool := do
   if cmd.isEmpty || cmd.contains '\x00' then return false

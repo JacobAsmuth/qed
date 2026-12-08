@@ -206,6 +206,7 @@ termination_by hypSplitFuel
     | _ => pure #[]
   let updNames := updUnfolds ++ relevantAppLemmas (← getEnv) (← collectGoalConsts (← getMainGoal) true)
   let updCtx ← mkDynamicSimpCtx updNames none (withEqns := false); let dCtx ← mkEmptyDsimpCtx
+  let (userDsimpCtx, _) ← mkCachedSimpCtx "invPropValDsimp" #[``Qed.Lang.QedVal.val, ``id] { zetaDelta := false } #[] true
   let (caseMap, orderedCaseIds) ← parseProveCases nm proveCases
   let seenCasesRef ← IO.mkRef ({} : Std.HashSet Name); let allCtorsRef ← IO.mkRef (#[] : Array Name)
   let step : TacticM Unit := do
@@ -220,7 +221,7 @@ termination_by hypSplitFuel
         seenCasesRef.modify (·.insert ctorTag)
         let runUser (ctx : Meta.Simp.Context) : TacticM Bool := do
           let some g1 ← simpGoalOnly g ctx | setGoals []; return true
-          let some g2 ← simpGoalAllHyps g1 dCtx (dsimpOnly := true) | setGoals []; return true
+          let some g2 ← simpGoalAllHyps g1 userDsimpCtx (dsimpOnly := true) | setGoals []; return true
           setGoals [g2]; evalTactic tacSeq; return (← getGoals).isEmpty
         if let some fCtx := fastUpdCtx? then if ← tryRestoreM false id (runUser fCtx) then return
         discard <| runUser updCtx; return

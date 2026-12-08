@@ -159,10 +159,22 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Package VS Code extension (.vsix)
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          node -e '
+            const fs = require("fs");
+            const p = "editors/vscode/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            pkg.version = process.argv[1];
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          ' "$VER"
+          (cd editors/vscode && npm install --omit=dev --no-audit --no-fund && npx --yes @vscode/vsce package --allow-missing-repository -o "../../artifacts/qed-lang-${VER}.vsix")
+
       - name: Generate SHA256SUMS.txt
         run: |
           cd artifacts
-          sha256sum qed-sdk-*.tar.gz > SHA256SUMS.txt
+          sha256sum qed-sdk-*.tar.gz qed-lang-*.vsix > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -171,6 +183,7 @@ jobs:
           tag_name: v${{ needs.prepare.outputs.version }}
           files: |
             artifacts/qed-sdk-*.tar.gz
+            artifacts/qed-lang-*.vsix
             artifacts/SHA256SUMS.txt
 
       - name: Pack and publish npm packages (OIDC Trusted Publishing)

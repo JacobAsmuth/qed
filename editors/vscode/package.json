@@ -1,8 +1,8 @@
 {
   "name": "qed-lang",
   "displayName": "Qed",
-  "description": "Syntax highlighting, snippets, and Language Server support for Qed (.qed) verified web apps.",
-  "version": "0.1.0",
+  "description": "Syntax highlighting, snippets, Proof Goals panel, formatting, and Language Server support for Qed (.qed) verified web apps.",
+  "version": "0.2.1",
   "publisher": "qed-lang",
   "license": "MIT",
   "repository": {
@@ -14,17 +14,22 @@
   },
   "categories": [
     "Programming Languages",
+    "Formatters",
     "Linters",
     "Snippets"
   ],
   "activationEvents": [
-    "onLanguage:qed"
+    "onLanguage:qed",
+    "onCommand:qed.toggleGoalView",
+    "onCommand:qed.restartServer",
+    "onCommand:qed.runCheck",
+    "onCommand:qed.formatDocument"
   ],
   "main": "./extension.js",
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Syntax highlighting and snippets remain available in Restricted Mode; the Qed Language Server requires a trusted workspace.",
+      "description": "Syntax highlighting and snippets remain available in Restricted Mode; the Qed Language Server, Proof Goals panel, and CLI commands require a trusted workspace.",
       "restrictedConfigurations": [
         "qed.serverPath"
       ]
@@ -57,13 +62,41 @@
         "path": "./snippets/qed.json"
       }
     ],
+    "commands": [
+      {
+        "command": "qed.toggleGoalView",
+        "title": "Qed: Show Proof Goals",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "qed.restartServer",
+        "title": "Qed: Restart Language Server"
+      },
+      {
+        "command": "qed.runCheck",
+        "title": "Qed: Run Check (qed check)"
+      },
+      {
+        "command": "qed.formatDocument",
+        "title": "Qed: Format Document"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "editorLangId == qed",
+          "command": "qed.toggleGoalView",
+          "group": "navigation"
+        }
+      ]
+    },
     "configuration": {
       "title": "Qed",
       "properties": {
         "qed.serverPath": {
           "type": "string",
           "default": "",
-          "description": "Path to the `qed` CLI executable used to start `qed lsp`. Leave empty for automatic discovery (workspace node_modules, PATH, ~/.qed/bin/qed)."
+          "description": "Path to the `qed` CLI executable used to start `qed lsp`. Leave empty for automatic discovery (workspace node_modules, ~/.qed/bin/qed, PATH)."
         },
         "qed.trace.server": {
           "type": "string",

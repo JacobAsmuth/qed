@@ -87,5 +87,41 @@
       "invariant ${1:rule}: ${2:true}"
     ],
     "description": "Add a compile-time invariant"
+  },
+  "Qed Proof Block": {
+    "prefix": "prove",
+    "body": [
+      "prove:",
+      "  ${1:omega}"
+    ],
+    "description": "Drop into a Lean 4 tactic proof block"
+  },
+  "Qed Example Trace": {
+    "prefix": "example",
+    "body": [
+      "example ${1:happyPath}:",
+      "  ${2:actionName}()",
+      "  expect ${3:true}"
+    ],
+    "description": "Add a compile-time behavioral example trace"
+  },
+  "Qed RPC": {
+    "prefix": "rpc",
+    "body": [
+      "rpc ${1:handler}(${2:arg}: ${3:Nat}) -> ${4:Nat}!:",
+      "  requires ctx.userId != none",
+      "  return ${2:arg}"
+    ],
+    "description": "Add a typed server RPC endpoint"
+  },
+  "Qed External API": {
+    "prefix": "external",
+    "body": [
+      "external ${1:PartnerApi}:",
+      "  base \"https://${2:api.example.com}\"",
+      "  auth bearer(secret(\"${3:PARTNER_API_KEY}\"))",
+      "  get \"/${4:health}\" ${5:health}() -> Bool"
+    ],
+    "description": "Declare a typed external HTTP API client"
   }
 }

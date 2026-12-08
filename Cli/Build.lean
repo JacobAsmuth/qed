@@ -927,7 +927,7 @@ def cmdStart (args : List String := []) : IO UInt32 := do
   else Qed.Server.Native.runStaticDir sDir.toString (parsePort portStr) false
 
 private inductive DevServerHandle where
-  | proc (child : IO.Process.Child ⟨.null, .null, .inherit⟩)
+  | proc (child : IO.Process.Child ⟨.null, .inherit, .inherit⟩)
   | staticBg (handle : UInt64)
 
 private def DevServerHandle.isNative : DevServerHandle → Bool
@@ -937,11 +937,18 @@ private def DevServerHandle.stop : DevServerHandle → IO Unit
   | .proc child => do child.kill; discard <| child.wait
   | .staticBg h => Qed.Server.Prim.stopNative h
 
-private def startDevServer (staticDir : FilePath) (port : String) (extraEnv : Array (String × Option String) := #[]) : IO (Except String DevServerHandle) := do
+structure DevCliOpts where
+  (mod? port? host? : Option String := none)
+  devExts : Array String := #[]
+
+private def startDevServer (staticDir : FilePath) (port : String) (host? : Option String := none)
+    (devExts : Array String := #[]) (extraEnv : Array (String × Option String) := #[]) : IO (Except String DevServerHandle) := do
   if ← (devDir / "server").pathExists then
-    let child ← IO.Process.spawn { cmd := (devDir / "server").toString, args := #[staticDir.toString, port, "--dev"], env := extraEnv, stdin := .null, stdout := .null, stderr := .inherit }
+    let extArgs := devExts.foldl (init := #[]) fun a p => a.push "--dev-ext" |>.push p
+    let srvEnv := match host? with | some h => extraEnv.push ("HOST", some h) | none => extraEnv
+    let child ← IO.Process.spawn { cmd := (devDir / "server").toString, args := #[staticDir.toString, port, "--dev"] ++ extArgs, env := srvEnv, stdin := .null, stdout := .inherit, stderr := .inherit }
     return .ok (.proc child)
-  match ← Qed.Server.Native.startStaticDir staticDir.toString (parsePort port) true with
+  match ← Qed.Server.Native.startStaticDir staticDir.toString (parsePort port) true host? with
   | .ok (h, _) => return .ok (.staticBg h)
   | .error e => return .error e
 private def waitHealthyLoop (port : UInt16) (deadline : Nat) : Nat → IO Unit
@@ -954,8 +961,8 @@ private def scanDevMtimes (qh : FilePath) : IO (Int × Int × Int) := do
   let newest (dir : FilePath) (ext : String) (sk : List String) : IO Int := do (← collect dir ext sk).foldlM (init := 0) fun best p => return max best ((← mtimeNs p).getD 0)
   let srcMt := max (← newest "." "lean" devSkipDirs) (← newest "." "qed" devSkipDirs)
   return (srcMt, ← newest "." "css" devSkipDirs, ← newest (qh / "runtime") "mjs" [])
-private def publishDevStatus (outDir : FilePath) (sse? : Option Watch.DevSseServer) (status : String) (kind : String := "hmr") (errText : String := "") (durationMs : Nat := 0) (bumpId : Bool := true) : IO Unit := do
-  let json ← writeDevStatusJson outDir status kind errText durationMs bumpId ((sse?.map (·.url)).getD "")
+private def publishDevStatus (outDir : FilePath) (sse? : Option Watch.DevSseServer) (rootDir status : String) (kind : String := "hmr") (errText : String := "") (durationMs : Nat := 0) (bumpId : Bool := true) : IO Unit := do
+  let json ← writeDevStatusJson outDir status kind errText durationMs bumpId ((sse?.map (·.url)).getD "") rootDir
   if let some srv := sse? then srv.publish json
 
 private structure DevWatchState where
@@ -963,6 +970,8 @@ private structure DevWatchState where
   (leanMt cssMt rtMt : Int)
   curServer : DevServerHandle
   curStaticDir : FilePath
+  devAuthStarted : Bool := false
+  devEnv : Array (String × Option String) := #[]
 
 private def refreshDevTsClient (mod? : Option String) (mOpts : ManifestServerOpts) : IO Unit := do
   if let some cOut := mOpts.clientOut?.filter Qed.Cloud.isValidTsClientPath then
@@ -977,8 +986,20 @@ private def runDevMigrateIfNeeded (hooks : BuildHooks) (mod? : Option String) (m
       let mod ← mod?.elim jsRoot pure
       if !(← runMig mod) then IO.eprintln (yellow "! `qed migrate --env dev` failed; fix the schema/DB error and save or run `qed migrate`")
 
-@[noinline] private partial def devWatchLoop (hooks : BuildHooks) (qh : FilePath) (port sseUrl : String) (portNum : UInt16)
-    (sse? : Option Watch.DevSseServer) (devEnv : Array (String × Option String)) (mod? : Option String) (st : DevWatchState) : IO UInt32 := do
+private def ensureDevAuth (mOpts : ManifestServerOpts) (started : Bool) (curEnv : Array (String × Option String)) :
+    IO (Bool × Bool × Array (String × Option String) × String) := do
+  if started || !mOpts.hasAuth then return (started, false, curEnv, "")
+  if (← env "QED_AUTH_ISSUER").isSome then return (true, false, curEnv, "")
+  match ← DevAuth.startDevAuthServer 0 with
+  | .ok (_, ap) =>
+      let u := s!"http://127.0.0.1:{ap.toNat}"
+      return (true, true, curEnv.push ("QED_AUTH_ISSUER", some u), s!" + dev-auth ({u})")
+  | .error e =>
+      IO.eprintln (yellow s!"! dev-auth failed: {e}")
+      return (false, false, curEnv, "")
+
+@[noinline] private partial def devWatchLoop (hooks : BuildHooks) (qh : FilePath) (rootDir port sseUrl : String) (portNum : UInt16)
+    (host? : Option String) (devExts : Array String) (sse? : Option Watch.DevSseServer) (mod? : Option String) (st : DevWatchState) : IO UInt32 := do
   let (st, leanChg, cssChg, rtChg) ← match st.watcher? with
     | some w => let ev ← w.wait 1000; if ev.error then w.close; pure ({ st with watcher? := none }, false, false, false) else pure (st, ev.lean, ev.css, ev.runtime)
     | none => do
@@ -987,29 +1008,32 @@ private def runDevMigrateIfNeeded (hooks : BuildHooks) (mod? : Option String) (m
         else if cR > st.rtMt then pure ({ st with rtMt := cR }, false, false, true) else pure (st, false, false, false)
   let tStart ← IO.monoMsNow
   let finishOk (kind msg : String) (post : IO Unit := pure ()) : IO Unit := do
-    let ms := (← IO.monoMsNow) - tStart; publishDevStatus devDir sse? "ok" kind "" ms true; post; IO.println (green s!"✓ {msg}{ms}ms)")
+    let ms := (← IO.monoMsNow) - tStart; publishDevStatus devDir sse? rootDir "ok" kind "" ms true; post; IO.println (green s!"✓ {msg}{ms}ms)")
   let cssMeta (_ : Unit) := do loadCssMeta (".qed" / "gen" / (← mod?.elim jsRoot pure) / "css_meta.txt")
   let st ← if leanChg then
-      step "change detected, rebuilding"; clearLastBuildError; syncQedSources; publishDevStatus devDir sse? "building" "hmr" "" 0 false
+      step "change detected, rebuilding"; clearLastBuildError; syncQedSources; publishDevStatus devDir sse? rootDir "building" "hmr" "" 0 false
       let (prevApp, prevCss, prevSrv) := (← fileHash? (devDir / "app.mjs"), ← fileHash? (devDir / "styles.css"), ← mtimeNs (devDir / "server"))
       if (← buildJsStatus devDir false false false true true sseUrl mod? true) matches .ok then
         let mOpts ← readManifestServerOpts devDir
         refreshDevTsClient mod? mOpts
+        let (authStarted, authJustStarted, devEnv', authNote) ← ensureDevAuth mOpts st.devAuthStarted st.devEnv
+        if authJustStarted then IO.println (green s!"✓ started local{authNote}")
         let nextStaticDir := resolveDeclaredStaticDir mOpts devDir
         let nowNative ← (devDir / "server").pathExists
-        let srvChanged ← orB (st.curServer.isNative != nowNative || nextStaticDir != st.curStaticDir) (andB nowNative ((prevSrv != ·) <$> mtimeNs (devDir / "server")))
+        let srvChanged ← orB (authJustStarted || st.curServer.isNative != nowNative || nextStaticDir != st.curStaticDir) (andB nowNative ((prevSrv != ·) <$> mtimeNs (devDir / "server")))
+        let stBase := { st with devAuthStarted := authStarted, devEnv := devEnv' }
         let st ← if srvChanged then
             runDevMigrateIfNeeded hooks mod? mOpts
-            st.curServer.stop
-            match ← startDevServer nextStaticDir port devEnv with
+            stBase.curServer.stop
+            match ← startDevServer nextStaticDir port host? devExts devEnv' with
             | .ok restarted =>
                 if restarted.isNative then waitHealthy portNum
-                pure { st with curServer := restarted, curStaticDir := nextStaticDir }
-            | .error e => IO.eprintln (red s!"✗ failed to restart dev server: {e}"); pure st
-          else pure st
+                pure { stBase with curServer := restarted, curStaticDir := nextStaticDir }
+            | .error e => IO.eprintln (red s!"✗ failed to restart dev server: {e}"); pure stBase
+          else pure stBase
         let isCss ← andB (!srvChanged) (do if prevApp == (← fileHash? (devDir / "app.mjs")) then pure (prevCss != (← fileHash? (devDir / "styles.css"))) else pure false)
         finishOk (if isCss then "css" else "hmr") s!"reloaded ({if isCss then "css" else "hmr"}, " hooks.onDevReload; pure st
-      else publishDevStatus devDir sse? "error" "hmr" (← getLastBuildError) ((← IO.monoMsNow) - tStart) false; IO.eprintln (red "✗ build failed, fix and save again"); pure st
+      else publishDevStatus devDir sse? rootDir "error" "hmr" (← getLastBuildError) ((← IO.monoMsNow) - tStart) false; IO.eprintln (red "✗ build failed, fix and save again"); pure st
     else if cssChg then do
       if let some (_, sheets) ← cssMeta () then copyLocalStylesheets devDir sheets
       finishOk "css" "styles updated ("; pure st
@@ -1017,41 +1041,43 @@ private def runDevMigrateIfNeeded (hooks : BuildHooks) (mod? : Option String) (m
       step "runtime change detected, reloading"; let (hasCss, sheets) := (← cssMeta ()).getD (false, [])
       writeClientShell devDir false hasCss sheets sseUrl; finishOk "full" "reloaded runtime ("; pure st
     else pure st
-  devWatchLoop hooks qh port sseUrl portNum sse? devEnv mod? st
+  devWatchLoop hooks qh rootDir port sseUrl portNum host? devExts sse? mod? st
 
-@[noinline] def cmdDev (hooks : BuildHooks) (mod? : Option String := none) : IO UInt32 := do
+@[noinline] def cmdDev (hooks : BuildHooks) (opts : DevCliOpts := {}) : IO UInt32 := do
   if !(← ensureProjectSdkLink) then return 1
   syncQedSources
-  IO.FS.createDirAll devDir; let qh ← frameworkHome
+  IO.FS.createDirAll devDir; let qh ← frameworkHome; let rootDir ← realCwdStr
   let sse? := (← Watch.DevSseServer.start 0).toOption
   let sseUrl := (sse?.map (·.url)).getD ""; let initWatcher? := (← Watch.FileWatcher.open "." (qh / "runtime").toString devSkipDirs.toArray).toOption
   let (initLeanMt, initCssMt, initRtMt) ← if initWatcher?.isSome then pure (0, 0, 0) else scanDevMtimes qh
   let t0 ← IO.monoMsNow; step "initial build"; clearLastBuildError
-  let initOk := (← buildJsStatus devDir false false false true true sseUrl mod? true) matches .ok
+  let initOk := (← buildJsStatus devDir false false false true true sseUrl opts.mod? true) matches .ok
   let elapsed := (← IO.monoMsNow) - t0
   let mOpts ← if initOk then readManifestServerOpts devDir else pure {}
   let staticDir := resolveDeclaredStaticDir mOpts devDir
-  let (devEnv, devAuthNote) ← if initOk then
-      refreshDevTsClient mod? mOpts
-      runDevMigrateIfNeeded hooks mod? mOpts
-      let auth ← if ← andB mOpts.hasAuth ((·.isNone) <$> env "QED_AUTH_ISSUER") then
-          match ← DevAuth.startDevAuthServer 0 with
-          | .ok (_, ap) => let u := s!"http://127.0.0.1:{ap.toNat}"; pure (#[("QED_AUTH_ISSUER", some u)], s!" + dev-auth ({u})")
-          | .error e => IO.eprintln (yellow s!"! dev-auth failed: {e}"); pure (#[], "")
-        else pure (#[], "")
-      publishDevStatus devDir sse? "ok" "hmr" "" elapsed true; pure auth
-    else publishDevStatus devDir sse? "error" "hmr" (← getLastBuildError) elapsed true; IO.eprintln (red "initial build failed, fix the error and save; dev will rebuild"); pure (#[], "")
-  let port := (← env "PORT").getD devPort
-  let initServer ← match ← startDevServer staticDir port devEnv with
+  let (authStarted, devEnv, devAuthNote) ← if initOk then
+      refreshDevTsClient opts.mod? mOpts
+      runDevMigrateIfNeeded hooks opts.mod? mOpts
+      let (started, _, envArr, note) ← ensureDevAuth mOpts false #[]
+      publishDevStatus devDir sse? rootDir "ok" "hmr" "" elapsed true
+      pure (started, envArr, note)
+    else
+      publishDevStatus devDir sse? rootDir "error" "hmr" (← getLastBuildError) elapsed true
+      IO.eprintln (red "initial build failed, fix the error and save; dev will rebuild")
+      pure (false, #[], "")
+  let port ← match opts.port? with | some p => pure p | none => do pure ((← env "PORT").getD devPort)
+  let initServer ← match ← startDevServer staticDir port opts.host? opts.devExts devEnv with
     | .ok s => pure s
     | .error e => IO.eprintln (red s!"✗ {e}"); return 1
-  let st : DevWatchState := { watcher? := initWatcher?, leanMt := initLeanMt, cssMt := initCssMt, rtMt := initRtMt, curServer := initServer, curStaticDir := staticDir }
+  let st : DevWatchState := { watcher? := initWatcher?, leanMt := initLeanMt, cssMt := initCssMt, rtMt := initRtMt, curServer := initServer, curStaticDir := staticDir, devAuthStarted := authStarted, devEnv }
   if initServer.isNative then waitHealthy (parsePort port)
   let watchTag := match st.watcher?, sse? with | some _, some _ => "OS watch + SSE push" | some _, none => "OS watch" | none, some _ => "SSE push" | none, none => "watching"
-  let isSrvOnly := (← resolveAppMode (← mod?.elim jsRoot pure)) matches .server _
+  let isSrvOnly := (← resolveAppMode (← opts.mod?.elim jsRoot pure)) matches .server _
   let modeTag := if isSrvOnly then (if mOpts.staticDir?.isSome then "   (Native + Static)" else "   (Native API)") else if st.curServer.isNative then "   (Native + SSR + HMR)" else "   (HMR)"
-  IO.println (green s!"\nqed dev → http://localhost:{port}{modeTag}{devAuthNote}   ({watchTag}; Ctrl-C to stop)\n")
-  devWatchLoop hooks qh port sseUrl (parsePort port) sse? devEnv mod? st
+  let dispHost := opts.host?.getD "localhost"
+  let extNote := if opts.devExts.isEmpty then "" else s!" + {opts.devExts.size} dev-ext"
+  IO.println (green s!"\nqed dev → http://{dispHost}:{port}{modeTag}{devAuthNote}{extNote}   ({watchTag}; Ctrl-C to stop)\n")
+  devWatchLoop hooks qh rootDir port sseUrl (parsePort port) opts.host? opts.devExts sse? opts.mod? st
 
 end Qed.Cli
 end

@@ -75,18 +75,29 @@ function testVscodeAndGrammar() {
   assert.equal(pkg.capabilities?.untrustedWorkspaces?.supported, 'limited');
   assert.ok(pkg.capabilities.untrustedWorkspaces.restrictedConfigurations.includes('qed.serverPath'),
     'qed.serverPath must be restricted in untrusted workspaces');
+  assert.equal(pkg.version, readRepoVersion(), 'editors/vscode/package.json version must match qedVersion');
+  const cmdIds = (pkg.contributes.commands || []).map((c) => c.command);
+  for (const want of ['qed.toggleGoalView', 'qed.restartServer', 'qed.runCheck', 'qed.formatDocument']) {
+    assert.ok(cmdIds.includes(want), `VS Code extension must declare command ${want}`);
+  }
   const extSrc = fs.readFileSync(path.join(extDir, 'extension.js'), 'utf8');
   assert.ok(extSrc.includes('vscode.workspace.isTrusted') && extSrc.includes('onDidGrantWorkspaceTrust'),
     'extension.js must gate LSP launch on Workspace Trust');
+  assert.ok(extSrc.includes('$/lean/plainGoal'), 'extension.js must query $/lean/plainGoal for Proof Goals panel');
   const hostPath = path.join(ROOT, 'runtime', 'qed_host.mjs');
+  const devPath = path.join(ROOT, 'runtime', 'qed_dev.mjs');
   execFileSync(process.execPath, ['--check', hostPath]);
+  execFileSync(process.execPath, ['--check', devPath]);
   const hostSrc = fs.readFileSync(hostPath, 'utf8');
+  const devSrc = fs.readFileSync(devPath, 'utf8');
   assert.ok(hostSrc.includes('timers = new Map()'), 'runtime/qed_host.mjs must store keyed timers in a Map');
+  assert.ok(devSrc.includes('(?:qed|lean|mjs|rs|css)') && devSrc.includes('projectRoot'),
+    'runtime/qed_dev.mjs must link .qed files using workspace projectRoot');
   assert.equal(grammar.scopeName, 'source.qed');
-  assert.ok(Object.keys(snippets).length >= 6, 'at least 6 snippets defined');
+  assert.ok(Object.keys(snippets).length >= 10, 'at least 10 snippets defined');
 
   execFileSync(process.execPath, ['--check', path.join(extDir, 'extension.js')]);
-  ok('extension.js passes syntax check, Workspace Trust gates, qed_host Map timers, and JSON parse cleanly');
+  ok('extension.js passes syntax check, Workspace Trust gates, Proof Goals, qed_dev .qed links, qed_host Map timers, and JSON parse cleanly');
 
   // Verify every #include resolves and every regex compiles cleanly.
   const repo = grammar.repository || {};
@@ -258,7 +269,9 @@ async function testQedLsp(scratch) {
     });
     assert.equal(initRes.capabilities.textDocumentSync.change, 1, 'LSP enforces full-sync change mode');
     assert.equal(initRes.capabilities.documentSymbolProvider, true, 'LSP advertises documentSymbolProvider');
-    ok('initialize negotiated full-sync + documentSymbolProvider');
+    assert.equal(initRes.capabilities.documentFormattingProvider, true, 'LSP advertises documentFormattingProvider');
+    assert.equal(initRes.capabilities.codeActionProvider, true, 'LSP advertises codeActionProvider');
+    ok('initialize negotiated full-sync + documentSymbol + formatting + codeAction');
 
     lsp.notify('initialized', {});
 
@@ -294,6 +307,15 @@ async function testQedLsp(scratch) {
     }
     ok('hover request completed cleanly without leaking internal prefixes');
 
+    // Qed-aware dot-variant completion inside `<button onClick={.dec...}>`
+    const comp = await lsp.request('textDocument/completion', {
+      textDocument: { uri: appUri },
+      position: { line: 9, character: 26 },
+    });
+    const compItems = Array.isArray(comp) ? comp : (comp && Array.isArray(comp.items) ? comp.items : []);
+    assert.ok(compItems.some((it) => it.label === 'decrease'), `expected Qed action completion 'decrease', got ${JSON.stringify(compItems.slice(0, 8))}`);
+    ok('completion merged Qed dot-variant action suggestions cleanly');
+
     // Break invariant `Quantity.inRange` by dropping `if quantity > 1:` guard.
     const brokenText = validText.replace('if quantity > 1: quantity -= 1', 'quantity -= 1');
     const brokenDiagP = lsp.waitDiag(
@@ -319,13 +341,74 @@ async function testQedLsp(scratch) {
     );
     ok(`didChange invariant failure remapped cleanly to App.qed line ${invErr.range.start.line + 1}`);
 
-    // Fix invariant and verify diagnostics clear back to 0 errors.
+    // Quick-fix codeAction on failing invariant diagnostic
+    const actions = await lsp.request('textDocument/codeAction', {
+      textDocument: { uri: appUri },
+      range: invErr.range,
+      context: { diagnostics: [invErr] },
+    });
+    assert.ok(Array.isArray(actions) && actions.some((a) => (a.title || '').includes('prove:') && JSON.stringify(a).includes('case decrease: omega')),
+      `expected prove: quick-fix codeAction with case decrease, got ${JSON.stringify(actions)}`);
+    ok('codeAction offered quick fix to insert `prove:` tactic block for failing action');
+
+    // Formatting via textDocument/formatting on messy indentation
+    const messyText = validText.replace(/^  /gm, '    ').replace('component Quantity:', 'component Quantity :');
+    lsp.notify('textDocument/didChange', {
+      textDocument: { uri: appUri, version: 3 },
+      contentChanges: [{ text: messyText }],
+    });
+    const fmtEdits = await lsp.request('textDocument/formatting', {
+      textDocument: { uri: appUri },
+      options: { tabSize: 2, insertSpaces: true },
+    });
+    assert.ok(Array.isArray(fmtEdits) && fmtEdits.length === 1 && fmtEdits[0].newText === validText,
+      `expected formatting edit restoring canonical App.qed, got ${JSON.stringify(fmtEdits)}`);
+    ok('textDocument/formatting normalized messy .qed back to canonical 2-space style');
+
+    // Fix invariant and test $/lean/plainGoal inside an explicit prove: block
+    const proveText = validText.replace(
+      '  invariant inRange: 1 <= quantity <= 10',
+      '  invariant inRange: 1 <= quantity <= 10\n    prove:\n      case decrease: split <;> (try dsimp) <;> omega'
+    );
+    const proveDiagP = lsp.waitDiag(
+      (p) => p.uri === appUri && p.diagnostics.length === 0,
+      'clean prove: block diagnostics'
+    );
+    lsp.notify('textDocument/didChange', {
+      textDocument: { uri: appUri, version: 4 },
+      contentChanges: [{ text: proveText }],
+    });
+    await proveDiagP;
+    const goalRes = await lsp.request('$/lean/plainGoal', {
+      textDocument: { uri: appUri },
+      position: { line: 8, character: 21 },
+    });
+    assert.ok(goalRes && typeof goalRes.rendered === 'string' && goalRes.rendered.length > 0,
+      `expected non-empty $/lean/plainGoal at tactic start, got ${JSON.stringify(goalRes)}`);
+    assert.ok(!goalRes.rendered.includes('_qed_s.') && !goalRes.rendered.includes('QedVal.val') && !goalRes.rendered.includes('≤'),
+      `plainGoal leaked internal Lean syntax: ${goalRes.rendered}`);
+    ok('$/lean/plainGoal inside prove: block returned clean Qed-formatted goal');
+
+    // External .qed creation triggers syncQedSources via workspace/didChangeWatchedFiles
+    const helperQed = path.join(appDir, 'App', 'Extra.qed');
+    fs.mkdirSync(path.dirname(helperQed), { recursive: true });
+    fs.writeFileSync(helperQed, 'fn double(n: Nat) -> Nat:\n  return n * 2\n', 'utf8');
+    lsp.notify('workspace/didChangeWatchedFiles', {
+      changes: [{ uri: `file://${fs.realpathSync(helperQed)}`, type: 1 }],
+    });
+    // Wait for bridge to process notification via a quick synchronous documentSymbol roundtrip
+    await lsp.request('textDocument/documentSymbol', { textDocument: { uri: appUri } });
+    assert.ok(fs.existsSync(path.join(appDir, '.qed', 'src', 'App', 'Extra.lean')),
+      'didChangeWatchedFiles must sync newly created App/Extra.qed into .qed/src/App/Extra.lean');
+    ok('workspace/didChangeWatchedFiles synced new .qed file into .qed/src/');
+
+    // Restore original App.qed and verify diagnostics clear
     const fixedDiagP = lsp.waitDiag(
       (p) => p.uri === appUri && p.diagnostics.length === 0,
       'cleared diagnostics after fix'
     );
     lsp.notify('textDocument/didChange', {
-      textDocument: { uri: appUri, version: 3 },
+      textDocument: { uri: appUri, version: 5 },
       contentChanges: [{ text: validText }],
     });
     await fixedDiagP;
@@ -352,6 +435,16 @@ async function testSdkSetupAndNpm(scratch) {
   const ver = readRepoVersion();
   const target = hostTarget();
   const stagedDir = path.join(scratch, 'staged-sdk');
+  const staticLibs = ['libqed_QedRuntime.a', 'libqed_QedServer.a'].map(
+    (f) => path.join(ROOT, '.lake', 'build', 'lib', f)
+  );
+  if (staticLibs.some((p) => !fs.existsSync(p))) {
+    execFileSync('lake', ['build', 'QedRuntime:static', 'QedServer:static'], {
+      cwd: ROOT,
+      env: cleanEnv(),
+      stdio: 'inherit',
+    });
+  }
   execFileSync('python3', [path.join(ROOT, 'scripts', 'stage_sdk.py'), '--strip', stagedDir], {
     cwd: ROOT,
     env: cleanEnv({ QED_HOME: ROOT }),

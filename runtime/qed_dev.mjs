@@ -5,7 +5,7 @@
   if (window.__qedDevClientActive) return;
   window.__qedDevClientActive = true;
 
-  let lastId = null, lastStatus = null, lastError = '', overlayDismissedFor = null, hidingOverlay = false, toastTimer = null, inFlight = false, offlineCount = 0;
+  let lastId = null, lastStatus = null, lastError = '', projectRoot = '', overlayDismissedFor = null, hidingOverlay = false, toastTimer = null, inFlight = false, offlineCount = 0;
   let sseUrl = document.querySelector('meta[name="qed-dev-sse"]')?.getAttribute('content') || '', eventSource = null, sseConnected = false, pollTimer = null;
   let drawerOpen = false, stateFilter = '', history = [], activeSnapIdx = -1, timeTravelActive = false, prevInFlightHttp = 0, pendingPredictIdx = -1;
   const MAX_HISTORY = 200;
@@ -96,11 +96,20 @@
     while ((m = re.exec(s)) !== null) { if (m.index > last) out.push(s.slice(last, m.index)); out.push(mk(m)); last = m.index + m[0].length; }
     if (last < s.length) out.push(s.slice(last)); return out;
   };
+  const editorBase = () => {
+    const raw = tryCall(() => localStorage.getItem('qed_editor_scheme'), '') || '';
+    return /^[a-z][a-z0-9+.-]*:\/\/file\/$/i.test(raw) ? raw : 'vscode://file/';
+  };
+  const resolveEditorPath = (f) => {
+    if (f.startsWith('/') || !projectRoot) return f;
+    return `${projectRoot.replace(/\/+$/, '')}/${f.replace(/^\.\//, '')}`;
+  };
   const showOverlay = (errText) => {
     mountUi(); hidingOverlay = false;
+    const base = editorBase();
     $('errbody').replaceChildren(...splitRe(errText || 'Build failed. Check terminal output for details.',
-      /([A-Za-z0-9_./-]+\.(?:lean|mjs|rs|css)):(\d+)(?::(\d+))?/g,
-      ([full, f, l, c]) => h('a', { class: 'file-link', 'data-loc': full, href: `vscode://file/${encodeURI(f)}:${l}:${c || '1'}`, title: `Click to open ${full} (Alt+click to copy)` }, full)));
+      /([A-Za-z0-9_./-]+\.(?:qed|lean|mjs|rs|css)):(\d+)(?::(\d+))?/g,
+      ([full, f, l, c]) => h('a', { class: 'file-link', 'data-loc': full, href: `${base}${encodeURI(resolveEditorPath(f))}:${l}:${c || '1'}`, title: `Click to open ${full} (Alt+click to copy)` }, full)));
     if (!dlg.open) tryCall(() => dlg.showModal ? dlg.showModal() : dlg.setAttribute('open', ''));
   };
   const hideOverlay = () => { if (dlg.open) { if (dlg.close) { hidingOverlay = true; tryCall(() => dlg.close()); } else dlg.removeAttribute('open'); } };
@@ -245,6 +254,7 @@
   async function handleStatus(st) {
     if (!st || typeof st !== 'object') return;
     offlineCount = 0;
+    if (typeof st.root === 'string' && st.root) projectRoot = st.root;
     if (st.sseUrl && st.sseUrl !== sseUrl) { sseUrl = st.sseUrl; connectSse(); }
     const first = lastId === null; if (first) lastId = st.id;
     if (st.status === 'building') { if (!first && lastStatus !== 'building') showToast('building', 'Rebuilding…'); else if (first) $('pill-dot').className = 'dot ok'; return (lastStatus = 'building'); }

@@ -210,6 +210,40 @@ private def runPureVlqAndWatcherChecks (c : TestChecker) (root : FilePath) (scra
   IO.FS.writeFile (collideDir / "Dup.qed") sampleClient
   IO.FS.writeFile (collideDir / "Dup.lean") "def x := 1\n"
   let collideErr ← try Qed.Cli.syncQedSources collideDir; pure "" catch e => pure e.toString
+  -- Formatter idempotency & normalization checks (including all 7 Examples/*.qed)
+  let messyQed := "\n\nstyle card :\n    background-color :   #ffffff\n    color: #111827   \n\n\ncomponent Demo :\n\tstate x = 1\n    action inc(a: Nat,b: Nat)->Unit:\n        if x < 10 :\n            x += 1\n    view :\n        <div>\n            <span>{x}</span>\n        </div>\n\n"
+  let fmtOnce := Qed.Cli.formatQedSource messyQed
+  let fmtTwice := Qed.Cli.formatQedSource fmtOnce
+  let exFiles ← Qed.Cli.collectQedFiles (root / "Examples")
+  let exIdem ← exFiles.allM fun f => do
+    let s ← IO.FS.readFile f
+    let f1 := Qed.Cli.formatQedSource s
+    return Qed.Cli.formatQedSource f1 == f1
+  -- Symlinked workspace LSP URI resolution & Qed hover/completion/codeAction checks
+  let symRealDir := FilePath.mk s!"{scratch}/lsp_real"
+  let symAliasDir := FilePath.mk s!"{scratch}/lsp_alias"
+  IO.FS.createDirAll symRealDir
+  IO.FS.writeFile (symRealDir / "App.qed") sampleClient
+  let symRealStr := (← IO.FS.realPath symRealDir).toString
+  let symLspRef ← IO.mkRef false
+  withSymlink symRealStr symAliasDir.toString do
+    let hit? ← Qed.Cli.Lsp.qedUriToLeanTargetIO symRealStr (Qed.Cli.Lsp.pathToUri (symAliasDir / "App.qed").toString)
+    let trav? ← Qed.Cli.Lsp.qedUriToLeanTargetIO symRealStr (Qed.Cli.Lsp.pathToUri (symAliasDir / ".." / "escape.qed").toString)
+    symLspRef.set (hit?.isSome && trav?.isNone)
+  let symLspOk ← symLspRef.get
+  let cleanHov := Qed.Cli.Lsp.cleanHoverText "_qed_s.items : Array String → Option ℕ ∧ a ≤ b"
+  let dotComps := Qed.Cli.Lsp.qedCompletionsAt "component Demo:\n  action increase:\n    pass\n  view:\n    <button onClick={.inc}>+</button>\n" 4 25
+  let cssComps := Qed.Cli.Lsp.qedCompletionsAt "style card:\n  back" 1 6
+  let jsxComps := Qed.Cli.Lsp.qedCompletionsAt "component Demo:\n  view:\n    <Ui." 2 8
+  IO.FS.writeFile (symRealDir / "lakefile.toml") "name = \"app\"\n\n[[lean_lib]]\nname = \"App\"\nsrcDir = \".qed/src\"\n"
+  let qActions ← Qed.Cli.Lsp.qedCodeActionsFor symRealStr (Qed.Cli.Lsp.pathToUri (symRealDir / "App.qed").toString)
+    "component Q:\n  state x = 1\n  invariant ok: x >= 1\n" [
+      .obj [("message", .str "Invariant `Q.ok` failed:\n  • action `dec` must satisfy: x >= 1"),
+            ("range", .obj [("start", .obj [("line", .num ⟨2, 0⟩), ("character", .num ⟨2, 0⟩)]),
+                            ("end", .obj [("line", .num ⟨2, 0⟩), ("character", .num ⟨20, 0⟩)])])],
+      .obj [("message", .str "Hint: Found `Shared.qed` at the project root, add `roots = [\"App\", \"Shared\"]` to `[[lean_lib]]` in `lakefile.toml`.")]]
+  let actionsJson := Qed.Json.render (.arr qActions)
+  let devStJson ← Qed.Cli.writeDevStatusJson (FilePath.mk s!"{scratch}/devst") "ok" "hmr" "" 5 true "" "/abs/workspace"
   c.checkAll [
     ("translateQedSource client-only imports Qed.Client + Qed.Ui + open Qed",
       trClient.startsWith "module\nprelude\npublic import Qed.Client\npublic import Qed.Ui\nopen Qed\ncomponent Demo:"),
@@ -231,7 +265,22 @@ private def runPureVlqAndWatcherChecks (c : TestChecker) (root : FilePath) (scra
       Qed.Cli.stagedLeanRoots? "name = \"app\"\nsrcDir = \".qed/src\"\n[[lean_lib]]\nname = \"App\"\n" == none &&
       Qed.Cli.stagedLeanRoots? "[[lean_lib]]\nname = \"Web\"\nsrcDir = \".qed/src\"\nroots = [\"Web\", \"Shared\"]\n" == some #["Web", "Shared"]),
     ("syncQedSources rejects colliding .qed and .lean files at the same path",
-      collideErr.contains "conflicting source files `Dup.qed` and `Dup.lean`")]
+      collideErr.contains "conflicting source files `Dup.qed` and `Dup.lean`"),
+    ("formatQedSource normalizes 4-space/tabs, CSS colons, commas, arrows, trailing colons, and is idempotent",
+      fmtOnce == fmtTwice && fmtOnce.contains "style card:\n  background-color: #ffffff\n" &&
+      fmtOnce.contains "component Demo:\n  state x = 1\n  action inc(a: Nat, b: Nat) -> Unit:\n    if x < 10:\n      x += 1\n"),
+    ("formatQedSource is idempotent across all Examples/*.qed", !exFiles.isEmpty && exIdem),
+    ("qedUriToLeanTargetIO resolves symlinked workspace URI and rejects traversal", symLspOk),
+    ("cleanHoverText formats Lean Unicode/Array/Option into Qed ASCII syntax",
+      cleanHov == "items : String[] -> Nat? and a <= b"),
+    ("qedCompletionsAt provides dot-variant, CSS property, and JSX component completions",
+      dotComps.any (·.strAt? "label" == some "increase") &&
+      cssComps.any (·.strAt? "label" == some "background-color") &&
+      jsxComps.any (·.strAt? "label" == some "Ui.Card")),
+    ("qedCodeActionsFor offers prove: stub and lakefile.toml roots quick fix",
+      actionsJson.contains "Insert `prove:` tactic block" && actionsJson.contains "case dec: omega" && actionsJson.contains "roots = [\\\"App\\\", \\\"Shared\\\"]"),
+    ("writeDevStatusJson emits workspace root for absolute overlay file links",
+      devStJson.contains "\"root\":\"/abs/workspace\"")]
   runTasks [
     (runSpecShimContractChecks c root scratch),
     (runTrustBoundaryChecks c root scratch qedjs),
@@ -364,11 +413,38 @@ public def run : IO Bool := do
           c.checkHttp "qed start static GET /" (← httpReq startPort "GET" "/") (contains := ["RAW_STATIC_OK"])
         let (hCode, hOut, _) ← runCmd cli #["--help"] (env := cleanEnv)
         c.check "qed --help groups Core/Cloud/Tooling and omits removed commands"
-          (hCode == 0 && hOut.contains "Core:" && hOut.contains "Cloud:" && hOut.contains "Tooling:" &&
+          (hCode == 0 && hOut.contains "Core:" && hOut.contains "Cloud:" && hOut.contains "Tooling:" && hOut.contains "fmt [path]" &&
             ["preview", "client [out]", "manifest", "stage-sdk", "dev-auth", "__serve", "__dev-auth"].all (!hOut.contains ·)) hOut
         forList ["--version", "-V"] fun flag => do
           let (vc, vOut, vErr) ← runCmd cli #[flag] (env := cleanEnv)
           c.check s!"qed {flag} exits 0 and prints version" (vc == 0 && vOut.trimAscii.toString == s!"qed {Qed.Cli.qedVersion}") (vOut ++ vErr)
+        forList ["new", "dev", "build", "start", "check", "test", "fmt", "lsp", "setup", "doctor"] fun subCmd => do
+          let (sc, sOut, sErr) ← runCmd cli #[subCmd, "--help"] (cwd := some (FilePath.mk scratch)) (env := cleanEnv)
+          c.check s!"qed {subCmd} --help exits 0 and prints Usage" (sc == 0 && sOut.contains s!"Usage: qed {subCmd}") (sOut ++ sErr)
+        c.check "qed new --help does not create a `--help` directory" (!(← (FilePath.mk s!"{scratch}/--help").pathExists))
+        let (hdCode, hdOut, hdErr) ← runCmd cli #["help", "dev"] (env := cleanEnv)
+        c.check "qed help dev prints dev options (--port, --dev-ext)" (hdCode == 0 && hdOut.contains "--port" && hdOut.contains "--dev-ext") (hdOut ++ hdErr)
+        let (bpCode, _, bpErr) ← runCmd cli #["dev", "--port", "99999"] (cwd := some appDir) (env := cleanEnv)
+        let (beCode, _, beErr) ← runCmd cli #["dev", "--dev-ext", "Stripe=https://evil.example.com"] (cwd := some appDir) (env := cleanEnv)
+        c.checkAll [
+          ("qed dev rejects out-of-range --port", bpCode != 0 && bpErr.contains "invalid port"),
+          ("qed dev rejects non-loopback --dev-ext", beCode != 0 && beErr.contains "loopback")]
+        -- User-project `qed fmt` & `qed test` end-to-end checks
+        let fmtScratch := FilePath.mk s!"{scratch}/fmt_sample.qed"
+        IO.FS.writeFile fmtScratch "component Mini :\n    state n = 0\n    action up :\n        n += 1\n    view :\n        <span>{n}</span>\n"
+        let (fc1, _, _) ← runCmd cli #["fmt", "--check", fmtScratch.toString] (cwd := some appDir) (env := cleanEnv)
+        let (fRun, fOut, fErr) ← runCmd cli #["fmt", fmtScratch.toString] (cwd := some appDir) (env := cleanEnv)
+        let (fc2, fc2Out, fc2Err) ← runCmd cli #["fmt", "--check", fmtScratch.toString] (cwd := some appDir) (env := cleanEnv)
+        let fmtResult ← IO.FS.readFile fmtScratch
+        c.checkAll [
+          ("qed fmt --check fails on unformatted .qed file", fc1 != 0),
+          ("qed fmt formats unformatted .qed file cleanly", fRun == 0 && fmtResult.contains "component Mini:\n  state n = 0\n  action up:\n    n += 1\n"),
+          ("qed fmt --check passes after qed fmt", fc2 == 0 && fc2Out.contains "formatted")]
+        if fRun != 0 then IO.eprintln s!"  qed fmt err: {fOut ++ fErr}"
+        if fc2 != 0 then IO.eprintln s!"  qed fmt --check err: {fc2Out ++ fc2Err}"
+        let (utCode, utOut, utErr) ← runCmd cli #["test"] (cwd := some appDir) (env := cleanEnv)
+        c.check "qed test succeeds in user project without qedtest executable"
+          (utCode == 0 && utOut.contains "verified proofs & examples in App") (utOut ++ utErr)
         forList ["preview", "client", "manifest", "serve", "stage-sdk", "dev-auth", "__serve", "__dev-auth"] fun removedCmd => do
           let (rc, _, err) ← runCmd cli #[removedCmd] (env := cleanEnv)
           c.check s!"removed command `qed {removedCmd}` exits non-zero" (rc != 0 && err.contains "unknown command") err),

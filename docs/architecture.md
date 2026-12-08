@@ -36,7 +36,7 @@ Lean app: schemas, routers, components, and optional external/database/server/fu
            * In-memory SSR via App.ssrRenderNativeBytes
            * /_qed/rpc/<Server>/<fn> binary Protobuf RPCs
            * /_qed/ws/<Server> multiplexed RFC 6455 WebSockets
-           * PostgreSQL v3 wire protocol with SCRAM-SHA-256 auth and managed local Postgres 17
+           * PostgreSQL v3 wire protocol with SCRAM-SHA-256 auth and managed local Postgres 19
 ```
 
 ### Browser Rendering and DOM Updates

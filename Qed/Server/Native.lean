@@ -632,8 +632,13 @@ private abbrev WireParts := ByteArray × ByteArray
 private structure WsFragState where (active : Bool := false) (opcode : UInt8 := 0) (buf : ByteArray := ByteArray.empty)
 
 private def logAndRedactApiErr (devMode : Bool) (scope : String) (e : ApiError) : IO String := do
-  if !devMode && e.httpStatus >= 500 then IO.eprintln s!"[qed 5xx] {scope}: {e.message}"
+  if e.httpStatus >= 500 then IO.eprintln s!"[qed 5xx] {scope}: {e.message}"
   return e.wireMessage devMode
+
+private def logDevReq (devMode : Bool) (method path : String) (status t0 : Nat) : IO Unit := do
+  if devMode then
+    let ms := (← IO.monoMsNow) - t0
+    IO.eprintln s!"  [dev] {method} {path} -> {status} ({ms}ms)"
 
 @[noinline] private def handleMuxPayload (wsDispatchFn : WsDispatchFn) (wsProjectFn? : Option WsProjectFn) (devMode : Bool) (ctx : RequestCtx) (rawFrame : ByteArray) (subs : WsSubs) :
     IO (ByteArray × WsSubs × Array Prim.WsSubOp) := do
@@ -845,14 +850,20 @@ private def apiErrWireParts (devMode : Bool) (req : ParsedReqHead) (pathOnly : S
   (·.map (·, ByteArray.empty)) <$> hooks.handleRoute rt req pathOnly ctx.query ctx.cookies ctx.userId ctx.claims isHead onAuthCallback? body corsHdrs
 
 @[noinline] private def handleFsRpcRoute (fs : FullstackRt) (req : ParsedReqHead) (ctx : RequestCtx) (pathOnly : String) (isHead : Bool) (body : ByteArray) (corsHdrs : List (String × String)) : IO WireParts := do
+  let t0 ← if fs.fm.devMode then IO.monoMsNow else pure 0
   let secCors := mergeVaryHeader (applyCorsHeaders fs.loop.prodSecHdrs corsHdrs) fetchMetadataVary
   let isProtoCt (v : String) := let (lo, hi) := trimWsRange v 0 ((findByte v 0 59).getD v.utf8ByteSize); eqCIRange v lo hi "application/x-protobuf" 0 22
   if let .error (code, msg) := (do checkOriginAndFetchSite req fs.allowedOrigins? false "RPC" (!fs.fm.devMode) fs.allowDevLoopback; if req.dupCt || !req.contentType?.any isProtoCt then throw (415, "RPC requires Content-Type: application/x-protobuf") : Except (Nat × String) Unit) then
+    logDevReq fs.fm.devMode req.method pathOnly code t0
     return formatTextParts code msg isHead req.keepAlive secCors
   let (res, cookies) ← fs.dispatchFn ctx (Qed.Str.sliceBytes pathOnly fs.rpcPrefixBytes pathOnly.utf8ByteSize) body
   match res with
-  | .ok respBytes => return if cookies.isEmpty && corsHdrs.isEmpty then formatOkProtoParts respBytes isHead req.keepAlive (!fs.fm.devMode) else formatHttpParts 200 "application/x-protobuf" respBytes isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := secCors) (cookiesArr := cookies)
-  | .error apiErr => apiErrWireParts fs.fm.devMode req pathOnly apiErr cookies secCors
+  | .ok respBytes =>
+      logDevReq fs.fm.devMode req.method pathOnly 200 t0
+      return if cookies.isEmpty && corsHdrs.isEmpty then formatOkProtoParts respBytes isHead req.keepAlive (!fs.fm.devMode) else formatHttpParts 200 "application/x-protobuf" respBytes isHead req.keepAlive false (cacheControl? := some "private, no-store") (extraHeaders := secCors) (cookiesArr := cookies)
+  | .error apiErr =>
+      logDevReq fs.fm.devMode req.method pathOnly apiErr.httpStatus.toNat t0
+      apiErrWireParts fs.fm.devMode req pathOnly apiErr cookies secCors
 
 @[noinline] private def serveSpaIndexFallback (fs : FullstackRt) (req : ParsedReqHead) (isHead : Bool) (corsHdrs : List (String × String)) : IO WireParts := do
   match ← Prim.readStaticFile fs.loop.staticDirFd "index.html" (if isHead then 1 else 0) with
@@ -862,6 +873,7 @@ private def apiErrWireParts (devMode : Bool) (req : ParsedReqHead) (pathOnly : S
   | none => return formatTextParts 404 "not found" isHead req.keepAlive (applyCorsHeaders fs.loop.prodSecHdrs corsHdrs)
 
 @[noinline] private def handleFsSsrRoute (fs : FullstackRt) (req : ParsedReqHead) (ctx : RequestCtx) (isHead : Bool) : IO WireParts := do
+  let t0 ← if fs.fm.devMode then IO.monoMsNow else pure 0
   let ssrDispatchBytes (reqMethod url : String) (reqBody : ByteArray) : IO (Except String ByteArray) := do
     let uPath := (findByte url 0 63).elim url fun q => String.Pos.Raw.extract url ⟨0⟩ ⟨q⟩
     if reqMethod == "POST" && uPath.startsWith fs.rpcPrefix then
@@ -875,6 +887,7 @@ private def apiErrWireParts (devMode : Bool) (req : ParsedReqHead) (pathOnly : S
       if let some gz ← tryGzip rawHtml true then
         return formatPrebuiltHtmlParts (if isPriv then (if req.keepAlive then fs.ssrAuthGzipTailKA else fs.ssrAuthGzipTailClose) else if req.keepAlive then fs.ssrGzipTailKA else fs.ssrGzipTailClose) gz false
     return formatPrebuiltHtmlParts (if isPriv then (if req.keepAlive then fs.ssrAuthPlainTailKA else fs.ssrAuthPlainTailClose) else if req.keepAlive then fs.ssrPlainTailKA else fs.ssrPlainTailClose) rawHtml isHead
+  logDevReq fs.fm.devMode req.method req.pathOnly ssrStatus t0
   let finalHtml := if !fs.fm.devMode then rawHtml else (String.fromUTF8? rawHtml).elim rawHtml fun h => (h.replace "</body>" "<script type=\"module\" src=\"/qed_dev.mjs\"></script>\n</body>").toUTF8
   let redirectHdrs := if ssrStatus ∈ [301, 302, 303, 307, 308] then (headMeta.redirect.orElse fun _ => headMeta.canonical).elim [] fun loc => if isSafeUrl loc then [("Location", sanitizeHeader loc)] else [] else []
   let varyVal := if isPriv then "Accept-Encoding, Cookie" else "Accept-Encoding"
@@ -908,15 +921,20 @@ private def isBlockingRpcPath (methods : Array String) (pathOnly : String) (pfxB
   if pathOnly.startsWith "/_qed/auth/" then if let (some hooks, some rt) := (fs.caps.oidc?, fs.oidcRt?) then if let some r ← handleFsAuthRoute fs hooks rt req ctx pathOnly isHead body corsHdrs then return r
   if isRpc then return ← handleFsRpcRoute fs req ctx pathOnly isHead body corsHdrs
   if !pathOnly.startsWith "/_qed/" then if let some httpDispatchFn := fs.httpDispatchFn? then
+    let t0 ← if fs.fm.devMode then IO.monoMsNow else pure 0
     let isCsrfGated := isMutatingHttpMethod effMethod && !isNonCookie
     let routeSecCors := if isCsrfGated then mergeVaryHeader secCors fetchMetadataVary else secCors
     if isCsrfGated then
       if let .error (code, msg) := checkOriginAndFetchSite req fs.allowedOrigins? false "HTTP route" (!fs.fm.devMode) fs.allowDevLoopback then
+        logDevReq fs.fm.devMode effMethod pathOnly code t0
         return formatTextParts code msg isHead req.keepAlive routeSecCors
     let (hRes, cookies) ← httpDispatchFn ctx effMethod pathOnly
     match hRes with
-    | .error apiErr => return ← apiErrWireParts fs.fm.devMode req pathOnly apiErr cookies routeSecCors
+    | .error apiErr =>
+        logDevReq fs.fm.devMode effMethod pathOnly apiErr.httpStatus.toNat t0
+        return ← apiErrWireParts fs.fm.devMode req pathOnly apiErr cookies routeSecCors
     | .ok (some resp) =>
+        logDevReq fs.fm.devMode effMethod pathOnly resp.status t0
         let baseHdrs := addMissingHdrs resp.headers (if startsWithCI resp.contentType "text/html" then fs.htmlSecHdrs else fs.loop.prodSecHdrs)
         let isPriv := ctx.isAuthenticated || !cookies.isEmpty || !resp.cookies.isEmpty
         let extraHdrs := applyCorsHeaders (if isPriv then mergeVaryHeader baseHdrs "Cookie" else baseHdrs) corsHdrs
@@ -1097,7 +1115,7 @@ def runStandaloneApp {Model Msg : Type} (app : Qed.App Model Msg) (title : Strin
   runFullstackCore {} (renderStyleSheet app.styles) app.stylesheets (fun sh t s p d u => app.ssrRenderNativeWithStatus sh t s p d (sessionUser := u))
     { title, serverShortName := "_app", port, staticDir, devMode, numWorkers, blockingMethods? := some #[], ssrHasBlocking? := some false }
     (fun _ _ _ => pure (.error (ApiError.notFound "no RPC server configured"), #[])) (isStandalone := true)
-private def mkStaticDirHandler (staticDir : String) (devMode : Bool) :
+private def mkStaticDirHandler (staticDir : String) (devMode : Bool) (host? : Option String := none) :
     IO (String × (ByteArray → ByteArray → String → Nat → IO (Prim.HttpHeadAction ParsedReqHead Unit)) × (ParsedReqHead → ByteArray → String → IO WireParts)) := do
   let (loop, assetCache?) := (← initHttpLoopCtx staticDir devMode, ← if devMode then pure none else some <$> Prim.mkStateBox (∅ : Std.HashMap String CachedStaticAsset))
   let dispatch (req : ParsedReqHead) (_ : ByteArray) (_ : String) : IO WireParts := do
@@ -1112,14 +1130,14 @@ private def mkStaticDirHandler (staticDir : String) (devMode : Bool) :
     match parseRequestHead hB with
     | .error (c, m) => return .doneClose (formatErrorResponse c m)
     | .ok req => if req.contentLen <= inB.size then return finishHeadParts req (← dispatch req ByteArray.empty ip) req.contentLen else return if req.keepAlive then .needBodyKeep req.contentLen req else .needBodyClose req.contentLen req
-  return (loop.cfg.bindHost, onHead, dispatch)
+  return (host?.getD loop.cfg.bindHost, onHead, dispatch)
 
 def runStaticDir (staticDir : String) (port : UInt16) (devMode : Bool := false) : IO UInt32 := do
   let (host, onHead, dispatch) ← mkStaticDirHandler staticDir devMode
   Prim.serveNativeCore (Ctx := Unit) host port 1 ByteArray.empty 255 ({} : WsFragState) onHead dispatch closedWsBytes (fun _ _ _ => pure ()) none
 
-def startStaticDir (staticDir : String) (port : UInt16) (devMode : Bool := false) : IO (Except String (UInt64 × UInt16)) := do
-  let (host, onHead, dispatch) ← mkStaticDirHandler staticDir devMode
+def startStaticDir (staticDir : String) (port : UInt16) (devMode : Bool := false) (host? : Option String := none) : IO (Except String (UInt64 × UInt16)) := do
+  let (host, onHead, dispatch) ← mkStaticDirHandler staticDir devMode host?
   Prim.startNativeCore (Ctx := Unit) host port 1 ByteArray.empty 255 ({} : WsFragState) onHead dispatch closedWsBytes (fun _ _ _ => pure ()) none
 
 end Qed.Server.Native

@@ -306,7 +306,7 @@
         },
         {
           "name": "keyword.other.clause.qed",
-          "match": "\\b(?:import|public|private|open|module|prelude|view|head|title|description|canonical|meta|redirect|stylesheet|route|start|key|readOnly|onJoin|onSend|onLeave|onMessage|onStatus|reconnect|use|env|secret|dev|local|url|migrationUrl|base|ssrfGuard|provider|client|origins|origin|loopback|static|csp|rateLimit|burst|proxyHops|primaryKey|immutable|unique|index|references|onDelete|setNull|read|readMeta|write|insert|update|delete|extends|status|onPr|teamOnly)\\b"
+          "match": "\\b(?:import|public|private|open|module|prelude|view|head|title|description|canonical|meta|redirect|stylesheet|route|start|key|readOnly|onJoin|onSend|onLeave|onMessage|onStatus|reconnect|project|blindTo|use|env|secret|dev|local|url|migrationUrl|base|ssrfGuard|provider|client|origins|origin|loopback|static|csp|rateLimit|burst|proxyHops|primaryKey|immutable|unique|index|references|onDelete|setNull|read|readMeta|write|insert|update|delete|extends|status|onPr|teamOnly|stateless|every|cron|json|html|text|cookie|header|param|body)\\b"
         },
         {
           "name": "storage.type.qed",
@@ -316,7 +316,7 @@
     },
     "types": {
       "name": "support.type.builtin.qed",
-      "match": "\\b(?:Nat|Int|Float|Bool|String|Date|Html|Url|Resource|Cached|Form|Proto|Vector|Unit|Option|List|Array|IO|Prop|Type)\\b"
+      "match": "\\b(?:Nat|Int|Float|Bool|String|Char|Date|Bytes|Json|Secret|Timestamp|Duration|Uuid|WebhookUrl|SqlIdent|SqlVal|DbRow|Html|Url|Resource|Cached|Form|Proto|Vector|Unit|UInt8|UInt32|UInt64|Int64|Option|List|Array|IO|Prop|Type)\\b"
     },
     "constants": {
       "name": "constant.language.qed",

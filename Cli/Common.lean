@@ -414,13 +414,15 @@ def onPath (cmd : String) : IO Bool := do
   return (← shOut "bash" #["-c", "command -v -- \"$1\" >/dev/null 2>&1", "_", cmd]).1 == 0
 
 def writeDevStatusJson (outDir : FilePath) (status : String) (kind : String := "hmr")
-    (errText : String := "") (durationMs : Nat := 0) (bumpId : Bool := true) (sseUrl : String := "") : IO String := do
+    (errText : String := "") (durationMs : Nat := 0) (bumpId : Bool := true) (sseUrl : String := "") (rootDir : String := "") : IO String := do
   IO.FS.createDirAll outDir; let buildIdPath := outDir / "__build_id"
   let idStr ← if ← orB bumpId ((!·) <$> buildIdPath.pathExists) then
       let id := toString (← IO.monoMsNow); IO.FS.writeFile buildIdPath id; pure id
     else pure (← IO.FS.readFile buildIdPath).cliTrim
   let json := Qed.Json.render (.obj ([("id", .str idStr), ("status", .str status), ("kind", .str kind),
-    ("durationMs", .num ⟨Int.ofNat durationMs, 0⟩), ("error", .str errText)] ++ (if sseUrl.isEmpty then [] else [("sseUrl", .str sseUrl)]))) ++ "\n"
+    ("durationMs", .num ⟨Int.ofNat durationMs, 0⟩), ("error", .str errText)] ++
+    (if sseUrl.isEmpty then [] else [("sseUrl", .str sseUrl)]) ++
+    (if rootDir.isEmpty then [] else [("root", .str rootDir)]))) ++ "\n"
   let tmp := outDir / "__dev_status.tmp"; IO.FS.writeFile tmp json; IO.FS.rename tmp (outDir / "__dev_status"); return json
 
 initialize leanPathCache : IO.Ref (Option String) ← IO.mkRef none

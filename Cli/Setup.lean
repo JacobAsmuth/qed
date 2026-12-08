@@ -216,6 +216,8 @@ private def lakefileUsesQedSdkLink (projectRoot : FilePath) : IO Bool := do
 
 def ensureProjectSdkLink (projectRoot : FilePath := ".") : IO Bool := do
   if !(← lakefileUsesQedSdkLink projectRoot) then return true
+  if !(← isInRepo) then
+    if !(← ensureElanInstalled) then return false
   let some sdk ← ensureSdkReady | return false
   let some sdkReal ← realPath? sdk | do IO.eprintln (red s!"✗ cannot resolve Qed SDK path `{sdk}`"); return false
   let linkDir := projectRoot / ".qed"

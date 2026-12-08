@@ -321,5 +321,288 @@ def remapLeanDiagPath (path : String) (ln col : Nat) : IO (String × Nat × Nat)
       else if ← (FilePath.mk leanCand).pathExists then return (leanCand, ln, col)
       else return (path, ln, col)
 
+def collectQedFiles (root : FilePath := ".") : IO (Array FilePath) :=
+  collect root "qed" qedSkipDirs
+
+/-! ### `.qed` Source Formatter (`qed fmt` & LSP `textDocument/formatting`) -/
+
+private def measureLeadingIndent (line : String) : Nat × String :=
+  let rec go (cols : Nat) : List Char → Nat × String
+    | ' ' :: rest => go (cols + 1) rest
+    | '\t' :: rest => go (cols + 4) rest
+    | rest => (cols, String.ofList rest)
+  go 0 line.toList
+
+private def trimRightWs (s : String) : String :=
+  s.trimAsciiEnd.toString
+
+private def splitLineComment (s : String) : String × String :=
+  let rec go (inStr esc inChar : Bool) (acc : List Char) : List Char → String × String
+    | [] => (String.ofList acc.reverse, "")
+    | c :: rest =>
+        if inStr then
+          go (if esc then true else c != '"') (if esc then false else c == '\\') false (c :: acc) rest
+        else if inChar then
+          go false (if esc then false else c == '\\') (if esc then true else c != '\'') (c :: acc) rest
+        else if c == '"' then
+          go true false false (c :: acc) rest
+        else if c == '\'' && match rest with | '\\' :: _ => true | _ :: '\'' :: _ => true | _ => false then
+          go false false true (c :: acc) rest
+        else if c == '-' && rest.head? == some '-' then
+          (String.ofList acc.reverse, String.ofList (c :: rest))
+        else
+          go false false false (c :: acc) rest
+  go false false false [] s.toList
+
+private def isCssPropIdent (s : String) : Bool :=
+  match s.toList with
+  | c :: rest => ('a' ≤ c && c ≤ 'z') && rest.all fun ch => ('a' ≤ ch && ch ≤ 'z') || ('0' ≤ ch && ch ≤ '9') || ch == '-'
+  | [] => false
+
+private def stripTrailingSpacesBeforeColon (code : String) : String :=
+  let t := trimRightWs code
+  if !t.endsWith ":" then t
+  else
+    let before := trimRightWs (t.dropEnd 1).toString
+    if before.isEmpty || before.endsWith ":" || before.endsWith "=" then t
+    else before ++ ":"
+
+private def formatStyleCodeLine (trimmed : String) : String :=
+  let (rawCode, cmt) := splitLineComment trimmed
+  let code := trimRightWs rawCode
+  let formatted :=
+    if code.isEmpty || code.startsWith "@" || code.startsWith ":" || code.startsWith "invariant " ||
+       code.startsWith "dark:" || code.startsWith "light:" || code.startsWith "reset:" ||
+       code.startsWith "from:" || code.startsWith "to:" then
+      stripTrailingSpacesBeforeColon code
+    else
+      match code.splitOn ":" with
+      | lhs :: rhs :: rest =>
+          let prop := lhs.cliTrim
+          let val := (":".intercalate (rhs :: rest)).cliTrim
+          if isCssPropIdent prop && !val.isEmpty then s!"{prop}: {val}"
+          else stripTrailingSpacesBeforeColon code
+      | _ => code
+  if cmt.isEmpty then formatted
+  else if formatted.isEmpty then trimRightWs cmt
+  else formatted ++ " " ++ trimRightWs cmt
+
+private def dropLeadingSpaces : List Char → List Char
+  | [] => []
+  | c :: r => if c == ' ' || c == '\t' then dropLeadingSpaces r else c :: r
+
+private theorem dropLeadingSpaces_length_le : ∀ xs, (dropLeadingSpaces xs).length ≤ xs.length
+  | [] => Nat.le_refl 0
+  | c :: r => by
+      dsimp only [dropLeadingSpaces]
+      split
+      · exact Nat.le_trans (dropLeadingSpaces_length_le r) (Nat.le_succ _)
+      · exact Nat.le_refl _
+
+private def dropTrailingSpacesRev : List Char → List Char
+  | ' ' :: r | '\t' :: r => dropTrailingSpacesRev r
+  | xs => xs
+
+private def formatInlineCode (code : String) : String :=
+  let rec go (inStr esc inChar : Bool) (out : List Char) (xs : List Char) : String :=
+    match xs with
+    | [] => String.ofList out.reverse
+    | c :: rest =>
+        if inStr then
+          go (if esc then true else c != '"') (if esc then false else c == '\\') false (c :: out) rest
+        else if inChar then
+          go false (if esc then false else c == '\\') (if esc then true else c != '\'') (c :: out) rest
+        else if c == '"' then
+          go true false false (c :: out) rest
+        else if c == '\'' && match rest with | '\\' :: _ => true | _ :: '\'' :: _ => true | _ => false then
+          go false false true (c :: out) rest
+        else if c == ',' then
+          let out1 := ',' :: dropTrailingSpacesRev out
+          let rest' := dropLeadingSpaces rest
+          let out2 := match rest' with
+            | [] => out1
+            | nxt :: _ => if nxt == ')' || nxt == ']' || nxt == '}' || nxt == ',' || nxt == ':' then out1 else ' ' :: out1
+          go false false false out2 rest'
+        else if c == '-' && rest.head? == some '>' then
+          let out0 := dropTrailingSpacesRev out
+          let out1 := match out0 with
+            | [] => out0
+            | prev :: _ => if prev == '(' || prev == '[' then out0 else ' ' :: out0
+          let rest' := dropLeadingSpaces (rest.drop 1)
+          let out2 := '>' :: '-' :: out1
+          let out3 := if rest'.isEmpty then out2 else ' ' :: out2
+          go false false false out3 rest'
+        else if c == '(' || c == '[' then
+          let rest' := dropLeadingSpaces rest
+          go false false false (c :: out) rest'
+        else if c == ')' || c == ']' then
+          let out1 := if out.isEmpty then out else dropTrailingSpacesRev out
+          go false false false (c :: out1) rest
+        else
+          go false false false (c :: out) rest
+    termination_by xs.length
+    decreasing_by
+      all_goals
+        have h1 := dropLeadingSpaces_length_le rest
+        have h2 := dropLeadingSpaces_length_le (rest.drop 1)
+        simp only [List.length_cons, List.length_drop] at *
+        omega
+  stripTrailingSpacesBeforeColon (go false false false [] code.toList)
+
+private def formatQedCodeLine (trimmed : String) : String :=
+  let (rawCode, cmt) := splitLineComment trimmed
+  let code := trimRightWs rawCode
+  let gapLen := rawCode.length - code.length
+  let formatted := formatInlineCode code
+  if cmt.isEmpty then formatted
+  else if formatted.isEmpty then trimRightWs cmt
+  else formatted ++ String.ofList (List.replicate (max 1 gapLen) ' ') ++ trimRightWs cmt
+
+private def scanLineDelims (code : String) (initDepth : Int) (initInTag : Bool) : Int × Bool × Bool :=
+  let rec go (inStr esc inChar inTag seenCloseTag : Bool) (depth : Int) (xs : List Char) : Int × Bool × Bool :=
+    match xs with
+    | [] => (depth, inTag, seenCloseTag)
+    | c :: rest =>
+        if inStr then
+          go (if esc then true else c != '"') (if esc then false else c == '\\') false inTag seenCloseTag depth rest
+        else if inChar then
+          go false (if esc then false else c == '\\') (if esc then true else c != '\'') inTag seenCloseTag depth rest
+        else if c == '"' then
+          go true false false inTag seenCloseTag depth rest
+        else if c == '\'' && match rest with | '\\' :: _ => true | _ :: '\'' :: _ => true | _ => false then
+          go false false true inTag seenCloseTag depth rest
+        else if c == '(' || c == '[' || c == '{' then
+          go false false false inTag seenCloseTag (depth + 1) rest
+        else if c == ')' || c == ']' || c == '}' then
+          go false false false inTag seenCloseTag (if depth > 0 then depth - 1 else 0) rest
+        else if depth == 0 && c == '<' then
+          match rest.head? with
+          | some '/' => go false false false false true depth rest
+          | some nxt =>
+              if nxt.isAlpha then go false false false true false depth rest
+              else go false false false inTag seenCloseTag depth rest
+          | none => go false false false inTag seenCloseTag depth rest
+        else if depth == 0 && inTag && c == '/' && rest.head? == some '>' then
+          go false false false false true depth (rest.drop 1)
+        else if depth == 0 && inTag && c == '>' then
+          go false false false false false depth rest
+        else
+          go false false false inTag seenCloseTag depth rest
+    termination_by xs.length
+    decreasing_by all_goals (simp only [List.length_cons, List.length_drop]; omega)
+  go false false false initInTag false initDepth code.toList
+
+private def popIndentStack (stk : Array (Nat × Nat)) (orig : Nat) : Array (Nat × Nat) :=
+  let rec go (s : Array (Nat × Nat)) : Array (Nat × Nat) :=
+    if _h : s.size > 1 then
+      if s.back!.1 > orig then go s.pop else s
+    else s
+    termination_by s.size
+    decreasing_by simp only [Array.size_pop]; omega
+  go stk
+
+private def isBlockHeaderStart (toks : List String) (kw : String) : Bool :=
+  match toks with
+  | k :: _ => takeIdentChars k == kw
+  | [] => false
+
+private def isJsxMarkupLine (trimmed : String) (inView : Bool) (inTag : Bool) : Bool :=
+  trimmed.startsWith "<" || inTag ||
+    (inView && !trimmed.startsWith "{" && !trimmed.startsWith "--" && !trimmed.startsWith "case " &&
+      !trimmed.startsWith "else" && !trimmed.startsWith "elif " && !trimmed.startsWith "if " &&
+      !trimmed.startsWith "match " && !trimmed.startsWith "for ")
+
+def formatQedSource (src : String) : String :=
+  let normalized := (src.replace "\r\n" "\n").replace "\r" "\n"
+  let lines := (normalized.splitOn "\n").toArray
+  let rec go (i blockDepth : Nat) (inStyle inProve inView : Option Nat)
+      (stk : Array (Nat × Nat)) (delimD : Int) (inTag prevColon prevJsxOpen prevBlank : Bool)
+      (out : Array String) : Array String :=
+    if h : i < lines.size then
+      let raw := lines[i]
+      if blockDepth > 0 then
+        let opens := (raw.splitOn "/-").length - 1
+        let closes := (raw.splitOn "-/").length - 1
+        go (i + 1) (blockDepth + opens - closes) inStyle inProve inView stk delimD inTag prevColon prevJsxOpen false (out.push (trimRightWs raw))
+      else
+        let (orig, rest) := measureLeadingIndent raw
+        let trimmed := trimRightWs rest
+        if trimmed.isEmpty then
+          if out.isEmpty || prevBlank then
+            go (i + 1) 0 inStyle inProve inView stk delimD inTag prevColon prevJsxOpen true out
+          else
+            go (i + 1) 0 inStyle inProve inView stk delimD inTag prevColon prevJsxOpen true (out.push "")
+        else if trimmed.startsWith "/-" then
+          let opens := (trimmed.splitOn "/-").length - 1
+          let closes := (trimmed.splitOn "-/").length - 1
+          let stk1 := popIndentStack stk orig
+          let top := stk1.back!
+          let tgt := if orig > top.1 then top.2 + 2 else top.2
+          let lineOut := String.ofList (List.replicate tgt ' ') ++ trimmed
+          go (i + 1) (opens - closes) inStyle inProve inView stk delimD inTag prevColon prevJsxOpen false (out.push lineOut)
+        else if trimmed.startsWith "--" then
+          let stk1 := popIndentStack stk orig
+          let top := stk1.back!
+          let tgt := if orig > top.1 then top.2 + 2 else top.2
+          let lineOut := String.ofList (List.replicate tgt ' ') ++ trimmed
+          go (i + 1) 0 inStyle inProve inView stk delimD inTag prevColon prevJsxOpen false (out.push lineOut)
+        else
+          let stk1 := popIndentStack stk orig
+          let top := stk1.back!
+          let (tgt, stk2) :=
+            if orig == top.1 then (top.2, stk1)
+            else if orig > top.1 then
+              let nextTgt :=
+                if prevColon || prevJsxOpen then top.2 + 2
+                else if inTag || delimD > 0 then top.2 + (orig - top.1)
+                else top.2 + 2
+              (nextTgt, stk1.push (orig, nextTgt))
+            else (top.2, stk1)
+          let dropScope (s? : Option Nat) : Option Nat := s?.bind fun b => if tgt <= b then none else some b
+          let inStyle' := dropScope inStyle
+          let inProve' := dropScope inProve
+          let inView' := dropScope inView
+          let (rawCode, _) := splitLineComment trimmed
+          let codeTrim := trimRightWs rawCode
+          let toks := tokenizeCodeLine trimmed
+          let isStyleLine := inStyle'.isSome
+          let isProveLine := inProve'.isSome
+          let isJsxLine := isJsxMarkupLine trimmed inView'.isSome inTag
+          let body :=
+            if isProveLine then trimmed
+            else if isStyleLine then formatStyleCodeLine trimmed
+            else if isJsxLine then trimmed
+            else formatQedCodeLine trimmed
+          let (delimD', inTag', closedTag) :=
+            if isStyleLine || isProveLine then (0, false, false)
+            else scanLineDelims codeTrim delimD inTag
+          let endsColon := !isProveLine && (stripTrailingSpacesBeforeColon codeTrim).endsWith ":"
+          let endsJsxOpen := !isStyleLine && !isProveLine && !inTag' && !closedTag &&
+            codeTrim.endsWith ">" && !codeTrim.endsWith "/>" && (codeTrim.startsWith "<" || inTag)
+          let nextStyle :=
+            if inStyle'.isSome then inStyle'
+            else if endsColon && (isBlockHeaderStart toks "style" || isBlockHeaderStart toks "tokens") then some tgt
+            else none
+          let nextProve :=
+            if inProve'.isSome then inProve'
+            else if endsColon && isBlockHeaderStart toks "prove" then some tgt
+            else none
+          let nextView :=
+            if inView'.isSome then inView'
+            else if endsColon && isBlockHeaderStart toks "view" then some tgt
+            else none
+          let lineOut := String.ofList (List.replicate tgt ' ') ++ body
+          go (i + 1) 0 nextStyle nextProve nextView stk2 delimD' inTag' endsColon endsJsxOpen false (out.push lineOut)
+    else
+      let rec dropEndBlanks (a : Array String) : Array String :=
+        if _h : a.size > 0 then
+          if a.back!.isEmpty then dropEndBlanks a.pop else a
+        else a
+        termination_by a.size
+        decreasing_by simp only [Array.size_pop]; omega
+      dropEndBlanks out
+  let outLines := go 0 0 none none none #[(0, 0)] 0 false false false false #[]
+  if outLines.isEmpty then "" else "\n".intercalate outLines.toList ++ "\n"
+
 end Qed.Cli
 end

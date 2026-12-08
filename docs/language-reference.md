@@ -81,7 +81,7 @@ The Qed parser enforces indentation and specific spacing rules around several op
 
 ## 2. Core Grammar
 
-The unified core grammar in `Qed/Lang.lean` is shared across `fn`, `component`, `server`, `service`, `database`, `external`, `schema`, `enum`, `field`, `const`, `router`, `auth`, `deploy`, `invariant`, and JSX `{...}` expressions.
+The unified core grammar in `QedElab/Lang.lean` is shared across `fn`, `component`, `server`, `service`, `database`, `external`, `schema`, `enum`, `field`, `const`, `router`, `auth`, `deploy`, `invariant`, and JSX `{...}` expressions.
 
 ### 2.1 Types
 
@@ -145,7 +145,7 @@ Listed from highest precedence to lowest:
 | 10 | `for pat in xs: body` | Maps over `Array`, `List`, or `range(...)`. Flattens fragments in JSX. |
 | 10 | `match e1, e2: case p1 \| p2: body` | Pattern match expression |
 
-**Built-in expression helpers lowered by `Qed/Lang.lean`:**
+**Built-in expression helpers lowered by `QedElab/Lang.lean`:**
 
 - `range(stop)`, `range(start, stop)`, and `range(start, stop, step)` return `List Nat`.
 - Verified ordering and extrema helpers work on both `Array` and `List` in method or function style:

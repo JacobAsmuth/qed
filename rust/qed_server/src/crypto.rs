@@ -191,7 +191,12 @@ ffi_export! {
         }, identity)
     };
     qed_server_file_lock(path_obj: *mut LeanObj, nonblock: u8) => mk_io_except(flock_file(val(path_obj).as_str(), nonblock != 0), |fd| box_u64(fd as u64));
-    qed_server_file_unlock(fd: u64) => { close_fd(fd as libc::c_int); mk_io_unit() };
+    qed_server_file_unlock(fd: u64) => {
+        let raw = fd as libc::c_int;
+        unsafe { libc::flock(raw, libc::LOCK_UN); }
+        close_fd(raw);
+        mk_io_unit()
+    };
 }
 
 fn flock_file(path: &str, nonblock: bool) -> Result<libc::c_int, String> {

@@ -33,14 +33,20 @@ ensure_rust_lib() {
 
 bootstrap_cli() {
   ensure_rust_lib
-  # Build the CLI (skip `lake` altogether when `.lake/build/bin/qed` is newer than CLI sources).
-  if [ ! -x .lake/build/bin/qed ] || \
-     [ -n "$(find Cli.lean Cli Qed/Cloud Qed/Server/Prim.lean Qed/Server/Db/Core.lean Qed/Server/Db/PgWire.lean Qed/Server/Db/Migrate.lean Qed/Server/Db/MigrateExec.lean Qed/Server/Native.lean .lake/build/lib/libqed_server.a lakefile.toml lean-toolchain -newer .lake/build/bin/qed 2>/dev/null | head -1)" ]; then
+  local bin=".lake/build/bin/qed"
+  local stamp=".lake/build/bin/.qed.cli.stamp"
+  # Rebuild the CLI whenever any Cli/, Qed/ (excluding Proofs), build config, or Rust lib changed
+  # since the last verified `lake build qed` stamp, while skipping `lake` entirely when up to date.
+  if [ ! -x "$bin" ] || [ ! -f "$stamp" ] || [ "$bin" -nt "$stamp" ] || \
+     [ -n "$(find Cli.lean Cli Qed .lake/build/lib/libqed_server.a lakefile.toml lean-toolchain \
+       \( -path 'Qed/Proofs' -o -path 'Qed/Proofs/*' \) -prune -o \
+       -type f -newer "$stamp" -print 2>/dev/null | head -1)" ]; then
     if ! lake build qed >/dev/null 2>&1; then
       echo "qed: failed to build the CLI" >&2
       lake build qed   # re-run to show the error
       exit 1
     fi
+    touch "$stamp"
   fi
 }
 

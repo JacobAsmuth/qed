@@ -148,7 +148,7 @@ Hint: Ensure `.where(r => ...)` (together with `requires` / `if` guards) implies
 - **Row-level policies:** `policy read` / `write` / `insert` / `update` / `delete` are checked on every query against `ctx` and `row`.
 - **Column & transition checks:** Column `where` rules, `immutable` fields, `old(...)` invariants, and `transition` rules are proved on every `insert` and `update`, and `where` constraints connect through `requires` back to client RPC callers.
 - **Parameterized queries:** Query values are always sent as bound parameters, never interpolated into SQL strings.
-- **PostgreSQL-native:** Production runs on PostgreSQL over Qed's verified v3 wire protocol with automatic migrations and `FORCE ROW LEVEL SECURITY`. Local development and tests using `dev local` or `local` auto-manage an isolated local PostgreSQL 17 server with identical RLS enforcement.
+- **PostgreSQL-native:** Production runs on PostgreSQL over Qed's verified v3 wire protocol with automatic migrations and `FORCE ROW LEVEL SECURITY`. Local development and tests using `dev local` or `local` auto-manage an isolated local PostgreSQL 19 server with identical RLS enforcement.
 
 See [DbChecks](QedTests/DbChecks.lean) for positive and negative compile-time examples.
 
@@ -244,26 +244,30 @@ export PATH="$HOME/.elan/bin:$HOME/.qed/bin:$PATH"
 
 ### Editor support
 
-Qed includes a built-in Language Server (`qed lsp`) providing live proof diagnostics, hover types, go-to-definition, completions, and document symbols for `.qed` files, plus a VS Code extension in [editors/vscode](editors/vscode) with a standalone TextMate grammar ([qed.tmLanguage.json](editors/vscode/syntaxes/qed.tmLanguage.json)) and snippets.
+Qed includes a built-in Language Server (`qed lsp`) providing live proof diagnostics, Qed-formatted hover types, proof-goal inspection for `prove:` blocks, go-to-definition, completions, quick fixes, formatting (`qed fmt`), and document symbols for `.qed` files, plus a VS Code extension in [editors/vscode](editors/vscode) with a standalone TextMate grammar ([qed.tmLanguage.json](editors/vscode/syntaxes/qed.tmLanguage.json)) and snippets. See [Editor setup](docs/editors.md) for VS Code, Neovim, Zed, Helix, and Emacs configuration.
 
 ### CLI commands
 
 ```bash
 qed setup      # download and cache elan + the prebuilt Qed SDK
 qed lsp        # start the Qed Language Server (stdio JSON-RPC)
+qed fmt        # format .qed files (supports --check and --stdin)
 qed check      # verify all proofs, axioms, and client-isolation checks
 qed build      # production client bundle and native server → dist/
 qed start      # serve the production build (default: dist/)
-qed test       # run native test suites
+qed test       # verify proofs/examples or run native test suites
 qed doctor     # inspect local dependencies
 qed clean      # remove build outputs
 ```
+
+Run `qed <command> --help` for per-command flags (for example `qed dev --port 3000 --dev-ext Stripe=http://127.0.0.1:4010`).
 
 ---
 
 ## Learn more
 
 - **[Language reference](docs/language-reference.md):** Complete grammar, types, `schema`, `router`, `component` & JSX, unified `style` blocks, invariants & `example` traces, `external`, `auth`, `database`, `server`, `fullstack`, `deploy`, and stdlib.
+- **[Editor setup](docs/editors.md):** VS Code extension, Proof Goals panel, formatting, and Neovim / Zed / Helix / Emacs LSP configuration.
 - **[Example tour](Examples/README.md):** Seven progressive examples: [Counter](Examples/Counter.qed), [Todo](Examples/Todo.qed), [Signup](Examples/Signup.qed), [Chat](Examples/Chat.qed), [Bookshelf](Examples/Bookshelf.qed), [CloudBooks](Examples/CloudBooks.qed), and [LiveRoom](Examples/LiveRoom.qed).
 - **[How Qed works](docs/architecture.md):** Compilation pipeline, trusted computing base, verification gates, and source map.
 - **[Rendering & DOM proofs](docs/rendering.md):** Direct signal updates, keyed reconciliation, and verified memoization.

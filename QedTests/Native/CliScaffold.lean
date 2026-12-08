@@ -300,6 +300,36 @@ public def run : IO Bool := do
     let secretDir := appDir / "dist-secret"; IO.FS.createDirAll secretDir
     IO.FS.writeFile (secretDir / "leak.txt") "TOP_SECRET_SIBLING"
     discard <| runCmd "ln" #["-s", (secretDir / "leak.txt").toString, (distDir / "escape.txt").toString]
+    let diagPortOwner (p : UInt16) : IO String := do
+      let (_, lo, _) ← try runCmd "lsof" #["-nP", s!"-iTCP:{p}"] catch _ => pure (1, "", "")
+      let (_, ns, _) ← try runCmd "netstat" #["-an", "-p", "tcp"] catch _ => pure (1, "", "")
+      let nsLines := (ns.splitOn "\n").filter (fun l => l.contains s!".{p} " || l.contains s!":{p} ")
+      return s!"lsof=[{lo.trimAscii}] netstat=[{"; ".intercalate nsLines}]"
+    match ← Native.startStaticDir distDir.toString 0 true with
+    | .error e => c.check "in-process startStaticDir started cleanly" false e
+    | .ok (staticHandle, staticPort) =>
+      try
+        c.check "in-process startStaticDir bound ephemeral port" (staticPort != 0)
+        c.checkStatus "in-process startStaticDir serves hashed asset 200" (← httpReq staticPort "GET" appPath) 200
+        c.checkHttp "in-process startStaticDir GET /__dev_status" (← httpReq staticPort "GET" "/__dev_status") (contains := ["\"status\":\"ok\""])
+      finally
+        Prim.stopNative staticHandle
+      -- Verify stopNative released the listener socket immediately so the same port can be rebound.
+      -- If another parallel suite's `allocTestPort` already claimed `staticPort`, re-test stop+rebind on a claimed port.
+      let rebindPort ← do
+        if ← tryClaimTestPort staticPort then pure staticPort
+        else
+          let p ← allocTestPort
+          match ← Native.startStaticDir distDir.toString p true with
+          | .ok (ht, _) => Prim.stopNative ht; pure p
+          | .error _ => pure p
+      match ← Native.startStaticDir distDir.toString rebindPort true with
+      | .error e =>
+          let diag ← diagPortOwner rebindPort
+          c.check "in-process startStaticDir rebinds immediately after stopNative" false s!"{e} ({diag})"
+      | .ok (h2, p2) =>
+        try c.checkEq "in-process startStaticDir rebinds same port after stopNative" p2 rebindPort
+        finally Prim.stopNative h2
     runTasks [
       (withNativeServer c "standalone native server healthy" distDir.toString #[] (dev := false) (k := fun srv => do
         c.checkHttp "SSR GET /" (← httpReq srv.port "GET" "/") (contains := ["<span>1</span>", hostPath])
@@ -307,21 +337,6 @@ public def run : IO Bool := do
         forList [("blocks /../dist-secret/leak.txt", "/../dist-secret/leak.txt"), ("blocks /%2e%2e%2fdist-secret/leak.txt", "/%2e%2e%2fdist-secret/leak.txt"), ("blocks symlink /escape.txt", "/escape.txt")] fun (lbl, p) =>
           c.checkRawNoLeak srv.port lbl p "TOP_SECRET_SIBLING")),
       (do
-        match ← Native.startStaticDir distDir.toString 0 true with
-        | .error e => c.check "in-process startStaticDir started cleanly" false e
-        | .ok (staticHandle, staticPort) =>
-          try
-            c.check "in-process startStaticDir bound ephemeral port" (staticPort != 0)
-            c.checkStatus "in-process startStaticDir serves hashed asset 200" (← httpReq staticPort "GET" appPath) 200
-            c.checkHttp "in-process startStaticDir GET /__dev_status" (← httpReq staticPort "GET" "/__dev_status") (contains := ["\"status\":\"ok\""])
-          finally
-            Prim.stopNative staticHandle
-          -- Verify stopNative released the listener socket immediately so the same port can be rebound.
-          match ← Native.startStaticDir distDir.toString staticPort true with
-          | .error e => c.check "in-process startStaticDir rebinds immediately after stopNative" false e
-          | .ok (h2, p2) =>
-            try c.checkEq "in-process startStaticDir rebinds same port after stopNative" p2 staticPort
-            finally Prim.stopNative h2
         let lockPath := s!"{scratch}/test_build.lock"
         match ← Prim.fileLock lockPath 1 with
         | .error e => c.check "Prim.fileLock acquires exclusive lock" false e

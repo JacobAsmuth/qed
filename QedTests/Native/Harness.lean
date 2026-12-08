@@ -285,16 +285,15 @@ def TestChecker.checkJsonInt (c : TestChecker) (label : String) (j : Qed.Json) (
 @[noinline, nospecialize] def TestChecker.checkRpcProto {α : Type} [Qed.FromProto α] [BEq α] [Repr α] (c : TestChecker) (label : String) (res : Except String HttpResp) (want : α) : IO Unit := c.checkProtoBy label (res.map (·.body)) id want
 
 private initialize claimedTestPortsRef : IO.Ref (Array UInt16) ← IO.mkRef #[]
+def tryClaimTestPort (p : UInt16) : IO Bool :=
+  if p == 0 then pure false
+  else claimedTestPortsRef.modifyGet fun ps => if ps.contains p then (false, ps) else (true, ps.push p)
 def allocTestPort : IO UInt16 :=
   let rec go : Nat → IO UInt16
     | 0 => Prim.freePort
     | fuel + 1 => do
         let p ← Prim.freePort
-        if p == 0 then go fuel
-        else
-          let claimed ← claimedTestPortsRef.modifyGet fun ps =>
-            if ps.contains p then (false, ps) else (true, ps.push p)
-          if claimed then return p else go fuel
+        if ← tryClaimTestPort p then return p else go fuel
   go 32
 abbrev ServerChild := IO.Process.Child ⟨.null, .null, .piped⟩
 private def waitHealthLoop (port : UInt16) (child : ServerChild) (deadline : Nat) : Nat → IO (Except String Unit)

@@ -89,6 +89,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-lake-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-
 
+      - name: Run Rust unit tests
+        run: LEAN_INCLUDE_DIR="$(lean --print-prefix)/include" cargo test --manifest-path rust/qed_server/Cargo.toml
+
       - name: Build CLI and verify proofs, axioms & gates
         run: ./scripts/qed check
 

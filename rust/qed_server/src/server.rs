@@ -1108,7 +1108,8 @@ fn prepare_server(
 
 fn spawn_extra_workers(init: &ServerInit) -> Vec<thread::JoinHandle<()>> {
     (1..init.num_workers as usize).map(|idx| {
-        let (st, ps, cbs_c, rl_c, bind_ip, port, proxy_trust) = (init.state.clone(), init.pools.clone(), init.cbs.clone(), init.rl.clone(), init.bind_ip, init.port, init.proxy_trust);
+        let (st, ps, cbs_c, rl_c, proxy_trust) = (init.state.clone(), init.pools.clone(), init.cbs.clone(), init.rl.clone(), init.proxy_trust);
+        #[cfg(target_os = "linux")] let (bind_ip, port) = (init.bind_ip, init.port);
         #[cfg(not(target_os = "linux"))] let dup_fd = crate::dup_cloexec(init.first_fd);
         thread::spawn(move || with_lean_thread(move || {
             #[cfg(target_os = "linux")] let fd = create_listener(bind_ip, port, true).map_err(|e| format!("bind {bind_ip}:{port}: {e}"));
@@ -1467,8 +1468,19 @@ mod tests {
         drop(_cli);
         #[cfg(not(target_os = "linux"))] close_fd(dup_fd);
         close_fd(lfd);
-        let rebound = create_listener(ip, port, false).expect("port must rebind immediately while child process is alive");
-        close_fd(rebound);
+        let mut lfd2 = create_listener(ip, port, false).expect("port must rebind immediately while child process is alive");
+        for _ in 0..16 {
+            let mut cli = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            let afd2 = loop { match accept_nonblock(lfd2) { AcceptRes::Conn(fd, _) => break fd, AcceptRes::Again => std::thread::sleep(Duration::from_millis(1)), _ => panic!("accept failed") } };
+            assert!(matches!(send_raw(afd2, b"ok".as_ptr() as *const _, 2), SendRes::Done(2)));
+            close_fd(afd2);
+            let mut buf = [0u8; 8];
+            let _ = cli.read(&mut buf);
+            drop(cli);
+            close_fd(lfd2);
+            lfd2 = create_listener(ip, port, false).expect("rapid rebind after server-closed HTTP-like conn must succeed");
+        }
+        close_fd(lfd2);
         let _ = child.kill();
         let _ = child.wait();
     }

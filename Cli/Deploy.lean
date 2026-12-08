@@ -121,7 +121,9 @@ private def emitCloudPlan (mod envStr prStr prodProject nonProdProject tenantStr
   if nonProdProject.isEmpty || prodProject == nonProdProject then throw "prod and non-prod GCP projects must be distinct (pass distinct `--prod-project` and `--nonprod-project`)"
   let (tenantStr, appStr) := (opts.tenantStr?.getD "1", opts.appIdStr?.getD "1")
   if !opts.skipBuild then
-    if opts.dryRun || opts.checkDrift || opts.teardown then if (← shLakeBuild #["build", mod]) != 0 then throw s!"failed to build `{mod}`"
+    if opts.dryRun || opts.checkDrift || opts.teardown then
+      liftIO syncQedSources
+      if (← shLakeBuild #["build", mod]) != 0 then throw s!"failed to build `{mod}`"
     else if (← buildProd mod outDir opts.noVerifyCache) != 0 then throw "production build failed"
   let plan ← emitCloudPlan mod opts.envStr opts.prStr prodProject nonProdProject tenantStr appStr (← computeBuildHash outDir mod) outDir opts.deployName? (!opts.skipBuild) opts.noVerifyCache
   let region := plan.regions.headD .us_central1

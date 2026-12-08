@@ -1,9 +1,3 @@
-module
-prelude
-public import Qed.Client
-public import Qed.Ui
-open Qed
-
 namespace Counter
 
 style shell:

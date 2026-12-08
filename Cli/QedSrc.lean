@@ -91,29 +91,30 @@ private def rewriteBareImport (line : String) : String :=
   let ws := (line.take (line.length - trimmed.length)).toString
   if trimmed.startsWith "import " || trimmed.startsWith "import\t" then ws ++ "public " ++ trimmed else line
 
-private def scanHeaderPass (lines : Array String) : Bool × Nat × Bool × Array Nat :=
-  let rec go (i depth : Nat) (seenFirst isMod : Bool) (lastImp : Option Nat) (hasQed : Bool) (rewritten : Array Nat) :
-      Bool × Nat × Bool × Array Nat :=
+private def scanHeaderPass (lines : Array String) : Bool × Nat × Bool × Bool × Array Nat :=
+  let rec go (i depth : Nat) (seenFirst isMod : Bool) (lastImp : Option Nat) (hasQed hasUi : Bool) (rewritten : Array Nat) :
+      Bool × Nat × Bool × Bool × Array Nat :=
     if h : i < lines.size then
       let raw := lines[i]
       let opens := (raw.splitOn "/-").length - 1
       let closes := (raw.splitOn "-/").length - 1
-      if depth > 0 then go (i + 1) (depth + opens - closes) seenFirst isMod lastImp hasQed rewritten
+      if depth > 0 then go (i + 1) (depth + opens - closes) seenFirst isMod lastImp hasQed hasUi rewritten
       else
         let t := raw.cliTrim
-        if t.isEmpty || t.startsWith "--" then go (i + 1) 0 seenFirst isMod lastImp hasQed rewritten
+        if t.isEmpty || t.startsWith "--" then go (i + 1) 0 seenFirst isMod lastImp hasQed hasUi rewritten
         else if t.startsWith "/-" && !t.startsWith "/--" && !t.startsWith "/-!" then
-          go (i + 1) (opens - closes) seenFirst isMod lastImp hasQed rewritten
+          go (i + 1) (opens - closes) seenFirst isMod lastImp hasQed hasUi rewritten
         else
           let toks := tokenizeCodeLine raw
-          if !seenFirst && toks == ["module"] then (true, 0, true, #[])
+          if !seenFirst && toks == ["module"] then (true, 0, true, true, #[])
           else match parseImportSpec toks with
             | some (isBare, _, _, ds) =>
                 let qedHit := hasQed || ds.any fun d => let m := takeIdentChars d; m == "Qed" || m == "Qed.Client" || m == "Qed.Prelude"
-                go (i + 1) 0 true isMod (some i) qedHit (if isBare then rewritten.push i else rewritten)
-            | none => (isMod, lastImp.elim 0 (· + 1), hasQed, rewritten)
-    else (isMod, lastImp.elim 0 (· + 1), hasQed, rewritten)
-  go 0 0 false false none false #[]
+                let uiHit := hasUi || ds.any fun d => let m := takeIdentChars d; m == "Qed.Ui" || m == "Qed.Prelude"
+                go (i + 1) 0 true isMod (some i) qedHit uiHit (if isBare then rewritten.push i else rewritten)
+            | none => (isMod, lastImp.elim 0 (· + 1), hasQed, hasUi, rewritten)
+    else (isMod, lastImp.elim 0 (· + 1), hasQed, hasUi, rewritten)
+  go 0 0 false false none false false #[]
 
 private def scanBodyPass (lines : Array String) (startIdx : Nat) : Bool × Bool :=
   let rec go (i depth : Nat) (needsFull hasOpen : Bool) : Bool × Bool :=
@@ -139,14 +140,15 @@ private def scanBodyPass (lines : Array String) (startIdx : Nat) : Bool × Bool 
 
 def translateQedSource (src : String) : String × QedLineMap :=
   let lines := (src.splitOn "\n").toArray
-  let (hasModule, bodyStart, hasQedImp, rewritten) := scanHeaderPass lines
+  let (hasModule, bodyStart, hasQedImp, hasUiImp, rewritten) := scanHeaderPass lines
   if hasModule then
     (src, { preLines := 0, openInsertAt := none, rewrittenImportLines := #[], totalQedLines := lines.size })
   else
     let (needsFull, hasOpen) := scanBodyPass lines bodyStart
     let pre : Array String :=
-      if hasQedImp then #["module", "prelude"]
-      else #["module", "prelude", if needsFull then "public import Qed" else "public import Qed.Client"]
+      #["module", "prelude"] ++
+      (if hasQedImp then #[] else #[if needsFull then "public import Qed" else "public import Qed.Client"]) ++
+      (if hasUiImp then #[] else #["public import Qed.Ui"])
     let preLines := pre.size
     let headLines := (Array.range bodyStart).map fun idx =>
       let ln := lines[idx]!
@@ -185,13 +187,85 @@ def writeStagedRelFile (dstRoot : FilePath) (rel content : String) : IO (Except 
   discard <| writeIfChanged (dstRoot / rel) content
   return .ok ()
 
+def stripTomlComment (s : String) : String :=
+  let rec go (inDq inSq esc : Bool) (out : String) : List Char → String
+    | [] => out
+    | c :: rest =>
+        if esc then go inDq inSq false (out.push c) rest
+        else if inDq then go (c != '"') false (c == '\\') (out.push c) rest
+        else if inSq then go false (c != '\'') false (out.push c) rest
+        else if c == '#' then out
+        else go (c == '"') (c == '\'') false (out.push c) rest
+  (go false false false "" s.toList).cliTrim
+
+def tomlStrVal? (line key : String) : Option String :=
+  match (stripTomlComment line).splitOn "=" with
+  | lhs :: rhs :: rest =>
+      if lhs.cliTrim != key then none
+      else
+        let v := ("=".intercalate (rhs :: rest)).cliTrim
+        if v.length >= 2 && ((v.startsWith "\"" && v.endsWith "\"") || (v.startsWith "'" && v.endsWith "'")) then
+          some ((v.drop 1).dropEnd 1).toString
+        else none
+  | _ => none
+
+def splitTomlBlocks (src : String) : List (List String) :=
+  let finish (cur : List String) (acc : List (List String)) :=
+    let b := (cur.dropWhile (·.cliTrim.isEmpty)).reverse
+    if b.isEmpty then acc else b :: acc
+  let rec go (cur : List String) (acc : List (List String)) : List String → List (List String)
+    | [] => (finish cur acc).reverse
+    | ln :: rest =>
+        if (stripTomlComment ln).startsWith "[" then go [ln] (finish cur acc) rest
+        else go (ln :: cur) acc rest
+  go [] [] (src.splitOn "\n")
+
+def parseIdentArrayAfter (joined sep : String) : Array String :=
+  match joined.splitOn sep with
+  | _ :: rest :: _ =>
+      (((rest.splitOn "]").headD "").splitOn ",").foldl (init := #[]) fun acc raw =>
+        let t := raw.cliTrim
+        let t' := if t.startsWith "\"" || t.startsWith "'" || t.startsWith "`" then (t.drop 1).toString else t
+        let m := takeIdentChars t'
+        if m.isEmpty then acc else acc.push m
+  | _ => #[]
+
+def stripSrcExt? (rel : String) : Option String :=
+  if rel.endsWith ".lean" then some (rel.dropEnd 5).toString
+  else if rel.endsWith ".qed" then some (rel.dropEnd 4).toString
+  else none
+
+def stagedLeanRoots? (lakeTomlSrc : String) : Option (Array String) :=
+  let hasQedSrcDir (blk : List String) : Bool :=
+    blk.any fun l => (tomlStrVal? l "srcDir").any fun v => v == ".qed/src" || v == ".qed/src/"
+  let blocks := splitTomlBlocks lakeTomlSrc
+  let hasTopSrcDir := blocks.any fun blk =>
+    !blk.head?.any (fun l => (stripTomlComment l).startsWith "[") && hasQedSrcDir blk
+  if hasTopSrcDir then none
+  else
+    let roots := blocks.foldl (init := #[]) fun acc blk =>
+      let hdr := blk.head?.map stripTomlComment |>.getD ""
+      if (hdr != "[[lean_lib]]" && hdr != "[[lean_exe]]") || !hasQedSrcDir blk then acc
+      else
+        let joined := " ".intercalate ((blk.drop 1).map stripTomlComment)
+        let explicit := parseIdentArrayAfter joined "roots = ["
+        let globs := (parseIdentArrayAfter joined "globs = [").map fun g =>
+          if g.endsWith "." then (g.dropEnd 1).toString else g
+        let base :=
+          if !explicit.isEmpty then explicit
+          else
+            let r? := if hdr == "[[lean_exe]]" then
+                (blk.findSome? (tomlStrVal? · "root")).orElse fun _ => blk.findSome? (tomlStrVal? · "name")
+              else blk.findSome? (tomlStrVal? · "name")
+            r?.elim #[] (#[·])
+        (base ++ globs).foldl (init := acc) fun a r => if r.isEmpty || a.contains r then a else a.push r
+    if roots.isEmpty then none else some roots
+
 def syncQedSources (root : FilePath := ".") : IO Unit := do
   let qedFiles ← collect root "qed" qedSkipDirs
-  let usesSrcDir ← do
-    if !qedFiles.isEmpty then pure true
-    else
-      let lf := root / "lakefile.toml"
-      if ← lf.pathExists then pure ((← IO.FS.readFile lf).contains ".qed/src") else pure false
+  let lf := root / "lakefile.toml"
+  let lakeToml? ← if ← lf.pathExists then some <$> IO.FS.readFile lf else pure none
+  let usesSrcDir := !qedFiles.isEmpty || lakeToml?.any (·.contains ".qed/src")
   if !usesSrcDir then return ()
   let dstRoot := root / qedSrcDir
   let safeWrite (rel content : String) : IO Unit := do
@@ -203,10 +277,22 @@ def syncQedSources (root : FilePath := ".") : IO Unit := do
     let rel := relFromRoot root qf
     if rel.endsWith ".qed" then
       let leanRel := (rel.dropEnd 4).toString ++ ".lean"
+      if ← (root / FilePath.mk leanRel).pathExists then
+        throw (IO.userError s!"conflicting source files `{rel}` and `{leanRel}` (both map to the same module); remove one")
       expected := expected.insert leanRel
       let (translated, _) := translateQedSource (← IO.FS.readFile qf)
       safeWrite leanRel translated
-  for lf in ← collect root "lean" qedSkipDirs do
+  let leanFiles : Array FilePath ← match lakeToml?.bind stagedLeanRoots? with
+    | none => collect root "lean" qedSkipDirs
+    | some roots =>
+        roots.foldlM (init := #[]) fun acc r => do
+          let rPath := r.replace "." "/"
+          let single := root / FilePath.mk (rPath ++ ".lean")
+          let acc1 ← match ← try some <$> single.symlinkMetadata catch _ => pure none with
+            | some md => pure (if md.type == .file then acc.push single else acc)
+            | none => pure acc
+          return acc1 ++ (← collect (root / rPath) "lean" qedSkipDirs)
+  for lf in leanFiles do
     let rel := relFromRoot root lf
     if rel != "lakefile.lean" && !expected.contains rel then
       expected := expected.insert rel

@@ -42,7 +42,7 @@ A standard project created with `qed new myapp` contains two files:
 - `lakefile.toml`: depends on the prebuilt `qed` SDK and declares `lean_lib App` targeting `.qed/src`.
 - `App.qed` (or `Web.qed` / `App.lean` / `Web.lean`): main Qed module.
 
-`qed dev`, `qed build`, and `qed check` locate the root module by checking `--mod <Module>`, then `Web.qed` / `Web.lean`, then `App.qed` / `App.lean`, and finally `Examples/Counter.lean`. Inside that module, Qed detects the app mode in priority order:
+`qed dev`, `qed build`, and `qed check` locate the root module by checking `--mod <Module>`, then `Web.qed` / `Web.lean`, then `App.qed` / `App.lean`, and finally `Examples/Counter.qed` / `Examples/Counter.lean`. Inside that module, Qed detects the app mode in priority order:
 
 1. The first `fullstack Name:` block, which builds client JavaScript and a native server with RPC, WebSockets, and SSR.
 2. A `Qed.run AppExpr` declaration for a standalone SSR app.
@@ -587,7 +587,7 @@ style mutedLabel:
 
 ### 5.3 Built-in Theme & Pure UI Primitives (`Qed.Ui`)
 
-Import the opt-in `Qed.Ui` module to use `Ui.Theme` (a neutral light/dark token palette with kernel-proved WCAG 2.2 AA/AAA contrast, zero-specificity `:where(...)` base resets, and default styling for `<Schema.Form>`) along with pure, contrast- and accessibility-verified UI primitives:
+Available automatically in `.qed` files (or via `import Qed.Ui` in `.lean` modules), `Qed.Ui` provides `Ui.Theme` (a neutral light/dark token palette with kernel-proved WCAG 2.2 AA/AAA contrast, zero-specificity `:where(...)` base resets, and default styling for `<Schema.Form>`) along with pure, contrast- and accessibility-verified UI primitives:
 
 - **Shared enums & data types:** `Ui.ButtonVariant` (`.primary`, `.secondary`, `.ghost`, `.danger`), `Ui.Size` (`.sm`, `.md`, `.lg`), `Ui.Tone` (`.neutral`, `.info`, `.success`, `.warning`, `.danger`), `Ui.TabItem`, `Ui.PageItem`, `Ui.ToastItem`, `Ui.CalendarMonth`, `Ui.TzOption` (`Ui.commonTimezones`).
 - **Actions & navigation:** `<Ui.Button variant size disabled loading ariaLabel title onClick>`, `<Ui.LinkButton href variant size external ariaLabel title>` (`href` accepts any typed `Router` route or `Url`).

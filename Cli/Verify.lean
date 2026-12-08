@@ -766,14 +766,18 @@ private def collectRepoLeanFiles (qh : FilePath) : IO (Array (FilePath × String
   let mut raw : Array FilePath := #[]
   for d in #["Qed", "QedElab", "Js", "Cli", "Examples", "QedTests"] do
     let dp := qh / d
-    if ← dp.pathExists then raw := raw ++ (← collect dp "lean")
+    if ← dp.pathExists then
+      raw := raw ++ (← collect dp "lean")
+      if d == "Examples" then raw := raw ++ (← collect dp "qed")
   for top in #["Qed.lean", "QedElab.lean", "Cli.lean"] do
     let fp := qh / top
     if ← fp.pathExists then raw := raw.push fp
   return raw.foldl (init := #[]) fun acc f =>
     let s := f.toString
     let rel := if s.startsWith pref then (s.drop pref.length).toString else s
-    if rel.endsWith ".lean" then acc.push (f, rel, (rel.dropEnd 5).toString.replace "/" ".") else acc
+    match stripSrcExt? rel with
+    | some stem => acc.push (f, rel, stem.replace "/" ".")
+    | none => acc
 
 private def isBannedUmbrellaImp (dep : String) : Bool :=
   dep == "Init.Grind" || dep == "Init.Sym" ||
@@ -794,7 +798,8 @@ private def isForbiddenProofConeDep (rootMod dep : String) (isDirect : Bool) : B
   let (adj, pubAdj, okFiles) ← files.foldlM
     (init := (({} : Std.HashMap String (Array String)), ({} : Std.HashMap String (Array String)), true))
     fun (mAll, mPub, ok) (f, rel, mod) => do
-      let src ← IO.FS.readFile f
+      let rawSrc ← IO.FS.readFile f
+      let src := if rel.endsWith ".qed" then (translateQedSource rawSrc).1 else rawSrc
       let (hasMod, hasPrel, rawImps) := parseHeaderInfo src
       let mut ok' := ok
       if !hasMod then
@@ -875,7 +880,7 @@ private def fileBytes (p : FilePath) : IO Nat := do
   let files ← collectRepoLeanFiles qh
   let mut qedBytes := 0; let mut cliBytes := 0; let mut ok := true
   for (_, rel, mod) in files do
-    let stem := (rel.dropEnd 5).toString
+    let stem := (stripSrcExt? rel).getD rel
     let ob ← fileBytes (oleanRoot / (stem ++ ".olean"))
     if mod == "Qed" || mod.startsWith "Qed." then qedBytes := qedBytes + ob
     else if mod == "Cli" || mod.startsWith "Cli." then cliBytes := cliBytes + ob

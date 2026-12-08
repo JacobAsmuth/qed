@@ -271,6 +271,7 @@ private def checkRenamesMatchAnyDb (dbs : List DbSchemaSnap) (renames : List Ren
   liftP (validateMigrateOpts opts)
   let mod ← opts.mod?.elim (liftIO jsRoot) pure
   if !opts.skipBuild then
+    liftIO syncQedSources
     liftIO (step s!"building `{mod}`")
     if (← liftIO (shLakeBuild #["build", mod])) != 0 then throw s!"failed to build `{mod}`"
   let some q ← liftIO (resolveQedjsEnv (needBuild := !opts.skipBuild)) | throw "could not locate `qedjs` binary"

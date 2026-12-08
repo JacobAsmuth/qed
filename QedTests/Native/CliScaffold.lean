@@ -195,15 +195,20 @@ private def runPureVlqAndWatcherChecks (c : TestChecker) (root : FilePath) (scra
   let sampleMod := "module\nprelude\npublic import Qed.Client\n"
   let (trMod, lmMod) := Qed.Cli.translateQedSource sampleMod
   let tokRemapped := Qed.Cli.Lsp.remapSemanticTokensData lmClient
-    (#[0, 0, 6, 0, 0, 4, 0, 9, 1, 0, 1, 2, 5, 2, 0].toList.map fun n => Qed.Json.num ⟨Int.ofNat n, 0⟩)
+    (#[0, 0, 6, 0, 0, 5, 0, 9, 1, 0, 1, 2, 5, 2, 0].toList.map fun n => Qed.Json.num ⟨Int.ofNat n, 0⟩)
   let symsJson := Qed.Json.render (Qed.Cli.Lsp.extractQedDocumentSymbols sampleClient)
+  let collideDir := FilePath.mk s!"{scratch}/collide_qed"
+  IO.FS.createDirAll collideDir
+  IO.FS.writeFile (collideDir / "Dup.qed") sampleClient
+  IO.FS.writeFile (collideDir / "Dup.lean") "def x := 1\n"
+  let collideErr ← try Qed.Cli.syncQedSources collideDir; pure "" catch e => pure e.toString
   c.checkAll [
-    ("translateQedSource client-only imports Qed.Client + open Qed",
-      trClient.startsWith "module\nprelude\npublic import Qed.Client\nopen Qed\ncomponent Demo:"),
+    ("translateQedSource client-only imports Qed.Client + Qed.Ui + open Qed",
+      trClient.startsWith "module\nprelude\npublic import Qed.Client\npublic import Qed.Ui\nopen Qed\ncomponent Demo:"),
     ("translateQedSource client line round-trip",
       (List.range 4).all fun i => lmClient.leanToQedLine (lmClient.qedToLeanLine i) == i),
-    ("translateQedSource server upgrades to Qed + rewrites bare import",
-      trImp.contains "public import Qed\n" && trImp.contains "public import Qed.Ui\n" && lmImp.rewrittenImportLines == #[1]),
+    ("translateQedSource server upgrades to Qed + rewrites bare import without duplicating Qed.Ui",
+      trImp.contains "public import Qed\n" && (trImp.splitOn "public import Qed.Ui").length == 2 && lmImp.rewrittenImportLines == #[1]),
     ("translateQedSource server line/col round-trip",
       (List.range 6).all (fun i => lmImp.leanToQedLine (lmImp.qedToLeanLine i) == i) &&
       lmImp.leanToQedCol (lmImp.qedToLeanLine 1) (lmImp.qedToLeanCol 1 7) == 7),
@@ -212,7 +217,13 @@ private def runPureVlqAndWatcherChecks (c : TestChecker) (root : FilePath) (scra
     ("remapSemanticTokensData drops header tokens and shifts body lines",
       tokRemapped.length == 10 && Qed.Json.render (.arr tokRemapped) == "[0,0,9,1,0,1,2,5,2,0]"),
     ("extractQedDocumentSymbols extracts component + state + view",
-      symsJson.contains "\"Demo\"" && symsJson.contains "\"x\"" && symsJson.contains "\"view\"")]
+      symsJson.contains "\"Demo\"" && symsJson.contains "\"x\"" && symsJson.contains "\"view\""),
+    ("stagedLeanRoots? scopes mirroring to srcDir = .qed/src targets only",
+      Qed.Cli.stagedLeanRoots? "name = \"qed\"\n[[lean_lib]]\nname = \"Qed\"\n[[lean_lib]]\nname = \"Examples\"\nsrcDir = \".qed/src\"\nglobs = [\"Examples.+\"]\n" == some #["Examples"] &&
+      Qed.Cli.stagedLeanRoots? "name = \"app\"\nsrcDir = \".qed/src\"\n[[lean_lib]]\nname = \"App\"\n" == none &&
+      Qed.Cli.stagedLeanRoots? "[[lean_lib]]\nname = \"Web\"\nsrcDir = \".qed/src\"\nroots = [\"Web\", \"Shared\"]\n" == some #["Web", "Shared"]),
+    ("syncQedSources rejects colliding .qed and .lean files at the same path",
+      collideErr.contains "conflicting source files `Dup.qed` and `Dup.lean`")]
   runTasks [
     (runSpecShimContractChecks c root scratch),
     (runTrustBoundaryChecks c root scratch qedjs),
@@ -578,6 +589,14 @@ public def run : IO Bool := do
     let (mixCode, mixOut, mixErr) ← runCmd "lake" #["env", qedjs, "--no-verify-cache", "--verify-env", "Lean", "App"] (cwd := some appDir) (env := cleanEnv)
     c.check "qedjs --verify-env Lean App does not bypass private partial decl check in App"
       (mixCode != 0 && (mixOut ++ mixErr).contains "spin") (mixOut ++ mixErr)
+    -- 4. Importing a root-level `.qed` file outside `lakefile.toml` roots emits an actionable hint
+    IO.FS.writeFile (appDir / "Shared.qed") "fn double(n: Nat) -> Nat:\n  return n * 2\n"
+    IO.FS.writeFile appQed ("import Shared\n\n" ++ validSrc)
+    let (urCode, urOut, urErr) ← runCmd cli #["check"] (cwd := some appDir) (env := cleanEnv)
+    let urCombined := urOut ++ urErr
+    c.check "importing unrooted Shared.qed reports actionable lakefile.toml hint"
+      (urCode != 0 && urCombined.contains "Found `Shared.qed` at the project root" && urCombined.contains "App/Shared.qed" && urCombined.contains "roots = [\"App\", \"Shared\"]")
+      urCombined
     if let .error e ← IO.wait tSide then throw e
   c.finish
 

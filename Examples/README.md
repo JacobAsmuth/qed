@@ -2,7 +2,7 @@
 
 Seven focused examples walking through every layer of Qed: components and invariants, `Qed.Ui` accessible components, `forEach` collections and scoped CSS, validated forms, streaming effects, routed SSR, full-stack RPCs, and multiplexed or third-party WebSockets.
 
-User projects scaffolded with `qed new` use standalone `.qed` files with no Lean module header (`App.qed`). The repository examples below use `.lean` wrappers (`module; prelude; public import Qed`) so Lake can import them directly into the framework's axiom and integration test gates.
+All seven examples are standalone `.qed` files with no Lean module header, staged automatically into `.qed/src/` by `qed` and compiled directly into the framework's axiom and integration test gates.
 
 ## Running the examples
 
@@ -36,13 +36,13 @@ Run all proof checks and the 7 native test suites from the repo root:
 
 ## Tour
 
-1. **[Counter.lean](Counter.lean)**: Basic component state, explicit `action`s, DOM focus preservation across updates, and an automatic `0 <= count` invariant.
-2. **[Todo.lean](Todo.lean)**: Child `Row` components inside a parent `collection` using `push`, `filter`, and `sortBy`, scoped `style` blocks, and `forEach` invariants lifting both child state and view styling rules.
-3. **[Signup.lean](Signup.lean)**: A `schema` with `where` validation predicates, automatic JSON and Protobuf codecs, and a self-hosted `<Account.Form reset onSubmit={...}/>` gated on schema validity.
-4. **[Chat.lean](Chat.lean)**: Streaming Server-Sent Events with `Cmd.stream`, loop rendering, and an effect-safety invariant `pending -> 0 < turns.length`.
-5. **[Bookshelf.lean](Bookshelf.lean)**: Routed SPA and native SSR app combining `router`, `<Book.Form>`, `style` blocks and design tokens, `Resource` HTTP requests, `<Await>`, `Cmd.pushUrl`, and SSR hydration.
-6. **[CloudBooks.lean](CloudBooks.lean)**: Full-stack app pairing typed `external` HTTP APIs and a stateful native `server` with `invariant`, `requires`/`ensures`, `atomic:`, and `session` auth alongside a `Storefront` client component.
-7. **[LiveRoom.lean](LiveRoom.lean)**: Full-stack WebSocket app combining multiplexed binary server `channel`s with `onJoin`, `onSend`, `onLeave`, and transactional `emit`, plus third-party `external` `ws` feeds with per-subscription `reconnect` policies.
+1. **[Counter.qed](Counter.qed)**: Basic component state, explicit `action`s, DOM focus preservation across updates, and an automatic `0 <= count` invariant.
+2. **[Todo.qed](Todo.qed)**: Child `Row` components inside a parent `collection` using `push`, `filter`, and `sortBy`, scoped `style` blocks, and `forEach` invariants lifting both child state and view styling rules.
+3. **[Signup.qed](Signup.qed)**: A `schema` with `where` validation predicates, automatic JSON and Protobuf codecs, and a self-hosted `<Account.Form reset onSubmit={...}/>` gated on schema validity.
+4. **[Chat.qed](Chat.qed)**: Streaming Server-Sent Events with `Cmd.stream`, loop rendering, and an effect-safety invariant `pending -> 0 < turns.length`.
+5. **[Bookshelf.qed](Bookshelf.qed)**: Routed SPA and native SSR app combining `router`, `<Book.Form>`, `style` blocks and design tokens, `Resource` HTTP requests, `<Await>`, `Cmd.pushUrl`, and SSR hydration.
+6. **[CloudBooks.qed](CloudBooks.qed)**: Full-stack app pairing typed `external` HTTP APIs and a stateful native `server` with `invariant`, `requires`/`ensures`, `atomic:`, and `session` auth alongside a `Storefront` client component.
+7. **[LiveRoom.qed](LiveRoom.qed)**: Full-stack WebSocket app combining multiplexed binary server `channel`s with `onJoin`, `onSend`, `onLeave`, and transactional `emit`, plus third-party `external` `ws` feeds with per-subscription `reconnect` policies.
 
 ---
 

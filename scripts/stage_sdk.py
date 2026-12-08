@@ -55,7 +55,7 @@ def main(argv) -> int:
     dst, lib_dir, is_osx = Path(pos[0]), home / ".lake/build/lib", sys.platform == "darwin"
     ext = "dylib" if is_osx else "so"
     for req in [lib_dir / f for f in ("libqed_server.a", "libqed_QedRuntime.a", "libqed_QedServer.a",
-            f"libqed_QedRuntime.{ext}", f"libqed_QedElab.{ext}", "lean/Qed.olean", "lean/QedElab.olean")]:
+            f"libqed_QedRuntime.{ext}", f"libqed_QedElab.{ext}", "lean/Qed.olean", "lean/Qed/Ui.olean", "lean/QedElab.olean")]:
         if not req.exists():
             sys.exit(f"missing prebuilt artifact `{req}`; run `./scripts/qed check && lake build QedRuntime:static QedServer:static` first")
 

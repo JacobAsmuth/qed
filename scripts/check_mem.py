@@ -87,8 +87,24 @@ def main():
 
     lp = resolve_lean_path(root, env)
     lean_env = {**env, "LEAN_PATH": lp}
+    counter_src = os.path.join(".qed", "src", "Examples", "Counter.lean")
+    cloudbooks_src = os.path.join(".qed", "src", "Examples", "CloudBooks.lean")
+    staged_pairs = (
+        (os.path.join("Examples", "Counter.qed"), counter_src),
+        (os.path.join("Examples", "CloudBooks.qed"), cloudbooks_src),
+    )
+    if any((not os.path.exists(dst)) or os.path.getmtime(src) > os.path.getmtime(dst) for src, dst in staged_pairs):
+        sync_p = subprocess.run(
+            ["lean", "--stdin"],
+            input="module\nmeta import Cli.QedSrc\n#eval Qed.Cli.syncQedSources\n",
+            env=lean_env, capture_output=True, text=True,
+        )
+        if sync_p.returncode != 0 or any(not os.path.exists(dst) for _, dst in staged_pairs):
+            sys.stderr.write(f"error: failed to sync `.qed/src` (run `./scripts/qed check` first):\n{(sync_p.stderr or sync_p.stdout).strip()}\n")
+            return 1
     lean_flags = ([f"--load-dynlib={dynlib}"] if os.path.exists(dynlib) else []) + [f"--plugin={plugin}"]
     lean_base = ["lean", "--root=."] + lean_flags
+    lean_staged = ["lean", "--root=.qed/src"] + lean_flags
     results = []
 
     with tempfile.TemporaryDirectory(prefix="qed_mem_canary_") as tmp:
@@ -105,8 +121,8 @@ def main():
 
         css_env = {**env, "LEAN_PATH": tmp + os.pathsep + lp}
         canaries = [
-            ("Examples/Counter.lean (lean)", lean_base + ["-o", os.path.join(tmp, "Examples", "Counter.olean"), "Examples/Counter.lean"], lean_env, 400.0),
-            ("Examples/CloudBooks.lean (lean)", lean_base + ["-o", os.path.join(tmp, "Examples", "CloudBooks.olean"), "Examples/CloudBooks.lean"], lean_env, 550.0),
+            ("Examples/Counter.qed (lean)", lean_staged + ["-o", os.path.join(tmp, "Examples", "Counter.olean"), counter_src], lean_env, 400.0),
+            ("Examples/CloudBooks.qed (lean)", lean_staged + ["-o", os.path.join(tmp, "Examples", "CloudBooks.olean"), cloudbooks_src], lean_env, 550.0),
             ("Examples.CloudBooks (qedjs --verify-env)", [qedjs, "--verify-env", "Examples.CloudBooks"], lean_env, 250.0),
             ("Unstyled Int span (qedjs --css)", [qedjs, "--css", os.path.join(tmp, "styles.css"), "MemCanaryCss.app", os.path.join(tmp, "out.mjs"), "MemCanaryCss", "--", "MemCanaryCss.app:app"], css_env, 260.0),
             ("lake build --no-build Qed", ["lake", "build", "--no-build", "Qed"], env, 180.0),

@@ -122,6 +122,7 @@ def webRoot : IO String :=
   firstExistingMod [
     (FilePath.mk "Web.qed", "Web"), (FilePath.mk "Web.lean", "Web"),
     (FilePath.mk "App.qed", "App"), (FilePath.mk "App.lean", "App"),
+    (FilePath.mk "Examples" / "Counter.qed", "Examples.Counter"),
     (FilePath.mk "Examples" / "Counter.lean", "Examples.Counter")]
 
 def jsRoot : IO String := webRoot
@@ -192,8 +193,8 @@ private def scanAppModeLines (depth : Nat) (nsStack : List String) (lastTop last
 def resolveAppMode (mod : String) : IO AppMode := do
   let qedPath : FilePath := FilePath.mk ((mod.replace "." "/") ++ ".qed")
   let leanPath ← resolveModLeanPath mod
-  let path ← if ← leanPath.pathExists then pure leanPath
-    else if ← qedPath.pathExists then pure qedPath
+  let path ← if ← qedPath.pathExists then pure qedPath
+    else if ← leanPath.pathExists then pure leanPath
     else return .raw
   let src ← IO.FS.readFile path
   match scanAppModeLines 0 [] none none none (src.splitOn "\n") with
@@ -264,6 +265,39 @@ private def stripCrLf (s : String) : String :=
   let s1 := if s.endsWith "\n" then (s.dropEnd 1).toString else s
   if s1.endsWith "\r" then (s1.dropEnd 1).toString else s1
 
+private def extractUnknownModName? (text : String) : Option String :=
+  let takeAfter (marker : String) (close : Char) : Option String :=
+    match text.splitOn marker with
+    | _ :: rest :: _ =>
+        let nm := (rest.takeWhile (· != close)).toString
+        if !nm.isEmpty && isSafeRelPath (nm.replace "." "/") then some nm else none
+    | _ => none
+  (takeAfter "unknown module prefix '" '\'').orElse fun _ =>
+    (takeAfter "unknown target `" '`').orElse fun _ =>
+      takeAfter "unknown module `" '`'
+
+def unrootedQedHint? (text : String) : IO (Option String) := do
+  let some mod := extractUnknownModName? text | return none
+  let top := (mod.splitOn ".").headD mod
+  let qedFile : FilePath := FilePath.mk (top ++ ".qed")
+  let qedDir : FilePath := FilePath.mk top
+  let hasQedFile ← qedFile.pathExists
+  let hasQedDir ← if hasQedFile then pure false else
+    if ← qedDir.isDir then pure !(← collect qedDir "qed").isEmpty else pure false
+  if !hasQedFile && !hasQedDir then return none
+  let some lfSrc ← readTrimmed? "lakefile.toml" | return none
+  let some roots := stagedLeanRoots? lfSrc | return none
+  if roots.contains top then return none
+  let found := if hasQedFile then s!"`{top}.qed`" else s!"`{top}/`"
+  let primary := roots[0]?.getD "App"
+  let rootList := ", ".intercalate ((roots.push top).toList.map (s!"\"{·}\""))
+  let moveTip := if hasQedFile then s!"move it to `{primary}/{top}.qed` (and `import {primary}.{top}`)"
+    else s!"move it under `{primary}/{top}/` (and `import {primary}.{top}.*`)"
+  return some s!"Hint: Found {found} at the project root, but `lakefile.toml` only exposes `{", ".intercalate roots.toList}`. Either {moveTip}, or add `roots = [{rootList}]` to `[[lean_lib]]` in `lakefile.toml`."
+
+private def fmtHintLine (useColor : Bool) (h : String) : String :=
+  s!"  {paint useColor "1;36" "Hint:"}{(h.drop 5).toString}"
+
 @[noinline] private def formatLakeDiagLine (color includeProgress : Bool) (st : LakeDiagState) (line : String) :
     IO (LakeDiagState × Array String × Array String) := do
   let t := line.cliTrim
@@ -280,25 +314,30 @@ private def stripCrLf (s : String) : String :=
   | some (sev, path, ln, col, msg) =>
       if isNoisyPlumbingMsg msg then return ({ st with skipBullets := false }, #[], #[])
       let (rPath, rLn, rCol) ← remapLeanDiagPath path ln col
+      let hint? ← unrootedQedHint? msg
       let mk (useColor : Bool) : IO (Array String) := do
         let snippet ← readSourceSnippet rPath rLn rCol useColor
         let hdr := s!"{paint useColor (if sev == "error" then "1;31" else "1;33") sev}: {paint useColor "1" s!"{rPath}:{rLn}:{rCol}"}"
         let mut arr := if st.hasDiag then #["", hdr] else #[hdr]
         if !snippet.isEmpty then arr := arr.push snippet
         if !msg.isEmpty then arr := arr.push s!"  {msg}"
+        if let some h := hint? then arr := arr.push (fmtHintLine useColor h)
         return arr
       let termLines ← mk color
       let plainLines ← if color then mk false else pure termLines
       return ({ skipBullets := false, hasPretty := true, hasDiag := true }, termLines, plainLines)
   | none =>
       if t.isEmpty then return ({ st with skipBullets := false }, #[], #[])
-      let mk (useColor : Bool) : String :=
-        if t.startsWith "Hint:" then s!"  {paint useColor "1;36" "Hint:"}{(t.drop 5).toString}"
-        else if t.startsWith "• " then s!"    {paint useColor "1;31" "•"} {(t.drop 2).toString}"
-        else if st.hasPretty then s!"  {line}" else line
-      let termLine := mk color
-      let plainLine := if color then mk false else termLine
-      return ({ st with skipBullets := false, hasDiag := true }, #[termLine], #[plainLine])
+      let hint? ← unrootedQedHint? t
+      let mk (useColor : Bool) : Array String :=
+        let base :=
+          if t.startsWith "Hint:" then fmtHintLine useColor t
+          else if t.startsWith "• " then s!"    {paint useColor "1;31" "•"} {(t.drop 2).toString}"
+          else if st.hasPretty then s!"  {line}" else line
+        match hint? with | some h => #[base, fmtHintLine useColor h] | none => #[base]
+      let termLines := mk color
+      let plainLines := if color then mk false else termLines
+      return ({ st with skipBullets := false, hasDiag := true }, termLines, plainLines)
 
 @[noinline] private def formatLakeDiagnostics (raw : String) (allowColor : Bool := true) : IO String := do
   let color ← andB allowColor ((fun v => (v.getD "").isEmpty) <$> env "NO_COLOR")
@@ -489,7 +528,7 @@ initialize serverLinkerCache : IO.Ref (Option (Option (String × Array String ×
 private def pathToModule (base p : FilePath) : Option String :=
   let (s, pref) := (p.toString, base.toString ++ "/")
   let rel := if s.startsWith pref then (s.drop pref.length).toString else s
-  if rel.endsWith ".lean" then some ((rel.dropEnd 5).toString.replace "/" ".") else none
+  (stripSrcExt? rel).map (·.replace "/" ".")
 
 def fileStamp (p : FilePath) : IO (Option (Int × UInt64)) := do
   if !(← p.pathExists) then return none
@@ -514,43 +553,6 @@ def findLakefile? (dir : FilePath := ".") : IO (Option FilePath) := do
   if ← lean.pathExists then return some lean
   return none
 
-private def stripTomlComment (s : String) : String :=
-  let rec go (inDq inSq esc : Bool) (out : String) : List Char → String
-    | [] => out
-    | c :: rest =>
-        if esc then go inDq inSq false (out.push c) rest
-        else if inDq then go (c != '"') false (c == '\\') (out.push c) rest
-        else if inSq then go false (c != '\'') false (out.push c) rest
-        else if c == '#' then out
-        else go (c == '"') (c == '\'') false (out.push c) rest
-  (go false false false "" s.toList).cliTrim
-
-private def tomlStrVal? (line key : String) : Option String :=
-  match (stripTomlComment line).splitOn "=" with
-  | lhs :: rhs :: rest =>
-      if lhs.cliTrim != key then none
-      else
-        let v := ("=".intercalate (rhs :: rest)).cliTrim
-        if v.length >= 2 && ((v.startsWith "\"" && v.endsWith "\"") || (v.startsWith "'" && v.endsWith "'")) then
-          some ((v.drop 1).dropEnd 1).toString
-        else none
-  | _ => none
-
-private def trimTrailingBlankLines (ls : List String) : List String :=
-  (ls.reverse.dropWhile (·.cliTrim.isEmpty)).reverse
-
-private def splitTomlBlocks (src : String) : List (List String) :=
-  let finish (cur : List String) (acc : List (List String)) :=
-    let b := trimTrailingBlankLines cur.reverse
-    if b.isEmpty then acc else b :: acc
-  let rec go (cur : List String) (acc : List (List String)) : List String → List (List String)
-    | [] => (finish cur acc).reverse
-    | ln :: rest =>
-        let t := stripTomlComment ln
-        if t.startsWith "[" then go [ln] (finish cur acc) rest
-        else go (ln :: cur) acc rest
-  go [] [] (src.splitOn "\n")
-
 private def hasNonQedRequire (lakePath : FilePath) (src : String) : Bool :=
   if lakePath.extension == some "toml" then
     (splitTomlBlocks src).any fun blk =>
@@ -568,19 +570,8 @@ private def extractLakeLibLines (lakeSrc libName : String) : List String :=
 
 private def parseLakeLibRoots (lakeSrc libName : String) : Array String :=
   let joined := " ".intercalate ((extractLakeLibLines lakeSrc libName).drop 1)
-  let after? := match joined.splitOn "roots = [" with
-    | _ :: rest :: _ => some rest
-    | _ => match joined.splitOn "roots := #[" with
-      | _ :: rest :: _ => some rest
-      | _ => none
-  match after? with
-  | some rest =>
-      (((rest.splitOn "]").headD "").splitOn ",").foldl (init := #[]) fun acc raw =>
-        let t := raw.cliTrim
-        let t' := if t.startsWith "\"" || t.startsWith "`" then (t.drop 1).toString else t
-        let m := takeIdentChars t'
-        if m.isEmpty then acc else acc.push m
-  | none => #[]
+  let r := parseIdentArrayAfter joined "roots = ["
+  if !r.isEmpty then r else parseIdentArrayAfter joined "roots := #["
 
 private structure LakeScan where
   memo : Std.HashMap String Bool := {}
@@ -609,6 +600,9 @@ private partial def scanMod (inRepo : Bool) (qedPkgDir : FilePath) (needCObj : B
   let some (leanMt, leanSz) ← fileStamp leanPath | return none
   let some (oleanMt, oleanSz) ← fileStamp oleanPath | return none
   let mut cur := st.mix s!"m|{mod}|{leanSz}|{leanMt}|{oleanSz}|{oleanMt}"
+  let qedPath : FilePath := FilePath.mk ((mod.replace "." "/") ++ ".qed")
+  if let some (qMt, qSz) ← fileStamp qedPath then
+    cur := cur.mix s!"q|{mod}|{qSz}|{qMt}"
   for dep in (← readLeanHeaderImports leanPath) do
     if !["Init", "Std", "Lean", "Lake"].contains ((dep.splitOn ".").headD dep) then
       let some cur' ← scanMod inRepo qedPkgDir false dep cur | return none
@@ -681,10 +675,11 @@ private def scanExe (inRepo : Bool) (qedPkgDir : FilePath) (exeName rootMod : St
       else if t == "qedtest" && inRepo then scanExe inRepo qedPkgDir "qedtest" "QedTests.Runner" true st
       else if t.startsWith "+" && t.endsWith ":c.o" then scanMod inRepo qedPkgDir true ((t.drop 1).dropEnd 4).toString st
       else if inRepo && (t == "Examples" || t == "QedTests" || t == "Cli") then do
-        let files := (← collect t "lean").qsort (·.toString < ·.toString)
-        if files.isEmpty then pure none else files.foldlM (init := some (st.mix s!"g|{t}|{files.size}")) fun a? f => do
+        let files := (← collect t "lean") ++ (← collect t "qed")
+        let sortedMods := (files.filterMap (pathToModule "." ·)).qsort (· < ·)
+        let mods := sortedMods.foldl (init := #[]) fun acc m => if acc.back? == some m then acc else acc.push m
+        if mods.isEmpty then pure none else mods.foldlM (init := some (st.mix s!"g|{t}|{mods.size}")) fun a? mod => do
           let some cur := a? | return none
-          let some mod := pathToModule "." f | return none
           scanMod inRepo qedPkgDir false mod cur
       else if ["QedServer", "QedProofs", "JsProofs", "Js", "QedRuntime"].contains t then do
         let roots := parseLakeLibRoots lakeSrc t

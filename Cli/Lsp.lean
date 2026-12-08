@@ -378,6 +378,11 @@ private def handleServerMsg (stateM : Std.Mutex BridgeState) (raw : String) : IO
     let remapped ← (params.arrAt "diagnostics").filterMapM fun d => do
       if (d.strAt? "message").any isNoisyPlumbingMsg then return none
       let d1 := match d.get? "range" with | some r => jSet d "range" (remapRange false lm r) | none => d
+      let d1 ← match d1.strAt? "message" with
+        | some m => match ← unrootedQedHint? m with
+            | some hint => pure (jSet d1 "message" (.str (m ++ "\n\n" ++ hint)))
+            | none => pure d1
+        | none => pure d1
       let d2 ← match d1.get? "relatedInformation" with
         | some (.arr ris) => do
             let ris' ← ris.mapM fun ri => do

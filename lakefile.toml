@@ -59,6 +59,7 @@ moreLinkArgs = ["-pthread"]
 
 [[lean_lib]]
 name = "Examples"
+srcDir = ".qed/src"
 globs = ["Examples.+"]
 moreLeancArgs = ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 

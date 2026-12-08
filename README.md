@@ -96,7 +96,7 @@ component Checkout:
 - **End-to-end `requires` & `ensures`:** Calling `Store.placeOrder(qty)` proves session auth and parameter preconditions at the client call site. Server `ensures` postconditions are re-checked on incoming wire bytes and feed directly into client component invariants.
 - **Typed errors, optimistic UI & reactive queries:** `fail(.tag)` enforces exhaustive `await ... catch:` handling; `await ... predict` gives verified optimistic updates with automatic rollback on failure; `query` declarations enforce read-only endpoints with SSR preloading and stale-response rejection; `fullstack` proves every client RPC targets a mounted server method while keeping server secrets out of client JS.
 
-See [CloudBooks](Examples/CloudBooks.lean) for a complete full-stack app, and [LiveRoom](Examples/LiveRoom.lean) for multiplexed & third-party WebSockets.
+See [CloudBooks](Examples/CloudBooks.qed) for a complete full-stack app, and [LiveRoom](Examples/LiveRoom.qed) for multiplexed & third-party WebSockets.
 
 ---
 
@@ -170,7 +170,7 @@ From this single `schema`, Qed generates:
 - `Order.parse`, returning `Order?` where every field carries a compile-time proof of its constraints.
 - Matching JSON and binary Protobuf codecs that enforce the exact same rules on the wire.
 
-See [Signup](Examples/Signup.lean) and [Bookshelf](Examples/Bookshelf.lean) for complete schema-backed forms. Schemas also accept context parameters like `schema Appt(today: Date):` for rules checked against live state.
+See [Signup](Examples/Signup.qed) and [Bookshelf](Examples/Bookshelf.qed) for complete schema-backed forms. Schemas also accept context parameters like `schema Appt(today: Date):` for rules checked against live state.
 
 ---
 
@@ -264,7 +264,7 @@ qed clean      # remove build outputs
 ## Learn more
 
 - **[Language reference](docs/language-reference.md):** Complete grammar, types, `schema`, `router`, `component` & JSX, unified `style` blocks, invariants & `example` traces, `external`, `auth`, `database`, `server`, `fullstack`, `deploy`, and stdlib.
-- **[Example tour](Examples/README.md):** Seven progressive examples: [Counter](Examples/Counter.lean), [Todo](Examples/Todo.lean), [Signup](Examples/Signup.lean), [Chat](Examples/Chat.lean), [Bookshelf](Examples/Bookshelf.lean), [CloudBooks](Examples/CloudBooks.lean), and [LiveRoom](Examples/LiveRoom.lean).
+- **[Example tour](Examples/README.md):** Seven progressive examples: [Counter](Examples/Counter.qed), [Todo](Examples/Todo.qed), [Signup](Examples/Signup.qed), [Chat](Examples/Chat.qed), [Bookshelf](Examples/Bookshelf.qed), [CloudBooks](Examples/CloudBooks.qed), and [LiveRoom](Examples/LiveRoom.qed).
 - **[How Qed works](docs/architecture.md):** Compilation pipeline, trusted computing base, verification gates, and source map.
 - **[Rendering & DOM proofs](docs/rendering.md):** Direct signal updates, keyed reconciliation, and verified memoization.
 

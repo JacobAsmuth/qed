@@ -365,7 +365,7 @@ private def stripLeanCSymPrefix (s : String) : String :=
   else if s1.startsWith "l_" then (s1.drop 2).toString
   else s1
 
-private def hintPathsForSym (sym : String) (qedIrDir : FilePath) : IO (Array FilePath) := do
+def hintPathsForSym (sym : String) (qedIrDir : FilePath) : IO (Array FilePath) := do
   let mut out : Array FilePath := #[]
   if sym.contains "__private_" then
     for part in (sym.splitOn "__private_").drop 1 do

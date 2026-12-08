@@ -56,6 +56,7 @@ public def main (args : List String) : IO UInt32 := do
   let unknown : IO UInt32 := do IO.eprintln s!"unknown command: {" ".intercalate args}"; discard usage; return 1
   match args with
   | [] | ["help"] | ["--help"] | ["-h"] => usage
+  | ["--version"] | ["-V"] => do IO.println s!"qed {qedVersion}"; return 0
   | ["clean"]      => cmdClean
   | ["doctor"]     => cmdDoctor
   | ["lsp"]        => Lsp.cmdLsp

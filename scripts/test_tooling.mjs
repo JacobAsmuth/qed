@@ -440,11 +440,13 @@ async function testSdkSetupAndNpm(scratch) {
   const npmCreate = path.join(consumerDir, 'node_modules', '.bin', 'create-qed');
   const npmEnv = cleanEnv({ QED_CACHE_DIR: cacheDir });
 
+  const verOut = execFileSync(npmQed, ['--version'], { cwd: consumerDir, env: npmEnv, encoding: 'utf8' }).trim();
+  assert.equal(verOut, `qed ${ver}`, `qed --version matches repo version (got: ${verOut})`);
   const helpOut = execFileSync(npmQed, ['--help'], { cwd: consumerDir, env: npmEnv, encoding: 'utf8' });
   assert.ok(helpOut.includes('lsp') && helpOut.includes('setup'), 'qed --help lists lsp & setup');
   const docOut = execFileSync(npmQed, ['doctor'], { cwd: consumerDir, env: npmEnv, encoding: 'utf8' });
   assert.ok(docOut.includes('qed-sdk'), 'qed doctor detects cached qed-sdk');
-  ok('npm-installed `qed --help` and `qed doctor` work against cached SDK');
+  ok('npm-installed `qed --version`, `qed --help`, and `qed doctor` work against cached SDK');
 
   const createdApp = path.join(scratch, 'npm-myapp');
   execFileSync(npmCreate, [createdApp], { cwd: consumerDir, env: npmEnv, stdio: 'pipe' });

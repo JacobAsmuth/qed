@@ -100,3 +100,6 @@ jobs:
 
       - name: Run full test suite
         run: ./scripts/qed test --timing
+
+      - name: Run tooling & packaging E2E tests
+        run: node scripts/test_tooling.mjs

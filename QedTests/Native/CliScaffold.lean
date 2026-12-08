@@ -64,6 +64,14 @@ private def runSpecShimContractChecks (c : TestChecker) (root : FilePath) (scrat
     (diagSpec?.isSome && dbElabSpec?.isSome && closedSpec?.isSome && eagerInitSym?.isSome)
     s!"diag={diagSpec?} db={dbElabSpec?} closed={closedSpec?} eager={eagerInitSym?}"
   if targets.isEmpty then return
+  let uiC := irDir / "Qed" / "Ui.c"
+  let uiHints ← Qed.Cli.hintPathsForSym "lp_qed_Qed_Ui_toneSymbol" irDir
+  let uiInitHints ← Qed.Cli.hintPathsForSym "_init_lp_qed_Qed_Ui_hourOptions" irDir
+  let (uiShimC, _) ← Qed.Cli.extractSpecShimsC #["lp_qed_Qed_Ui_toneSymbol"] rtSyms {} irDir
+  c.checkAll [
+    ("hintPathsForSym resolves lp_qed_Qed_Ui_* directly to Qed/Ui.c first", uiHints[0]? == some uiC),
+    ("hintPathsForSym resolves _init_lp_qed_Qed_Ui_* directly to Qed/Ui.c first", uiInitHints[0]? == some uiC),
+    ("extractSpecShimsC extracts lp_qed_Qed_Ui_toneSymbol cleanly", uiShimC.contains " lp_qed_Qed_Ui_toneSymbol(")]
   let (shimC, initLines) ← Qed.Cli.extractSpecShimsC targets rtSyms {} irDir
   c.checkAll [
     ("extractSpecShimsC emits all discovered _spec__ defs", targets.all fun s => shimC.contains s!" {s}(" || shimC.contains s!" {s};"),
@@ -358,6 +366,9 @@ public def run : IO Bool := do
         c.check "qed --help groups Core/Cloud/Tooling and omits removed commands"
           (hCode == 0 && hOut.contains "Core:" && hOut.contains "Cloud:" && hOut.contains "Tooling:" &&
             ["preview", "client [out]", "manifest", "stage-sdk", "dev-auth", "__serve", "__dev-auth"].all (!hOut.contains ·)) hOut
+        forList ["--version", "-V"] fun flag => do
+          let (vc, vOut, vErr) ← runCmd cli #[flag] (env := cleanEnv)
+          c.check s!"qed {flag} exits 0 and prints version" (vc == 0 && vOut.trimAscii.toString == s!"qed {Qed.Cli.qedVersion}") (vOut ++ vErr)
         forList ["preview", "client", "manifest", "serve", "stage-sdk", "dev-auth", "__serve", "__dev-auth"] fun removedCmd => do
           let (rc, _, err) ← runCmd cli #[removedCmd] (env := cleanEnv)
           c.check s!"removed command `qed {removedCmd}` exits non-zero" (rc != 0 && err.contains "unknown command") err),

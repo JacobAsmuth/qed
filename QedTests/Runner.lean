@@ -25,28 +25,15 @@ private def parseRunnerArgs : List String → Bool → Option Nat → List Strin
 private def runSuites (suites : Array (String × IO Bool)) (jobs? : Option Nat := none) : IO UInt32 := do
   let defaultJobs := if System.Platform.isOSX then 2 else 3
   let nWorkers := max 1 (min (max 1 (jobs?.getD defaultJobs)) suites.size)
-  let nextIdx ← Std.Mutex.new (0 : Nat)
   let failedCnt ← Std.Mutex.new (0 : Nat)
-  let rec workerLoop : Nat → IO Unit
-    | 0 => pure ()
-    | fuel + 1 => do
-        let idx ← nextIdx.atomically do
-          let i ← get; set (i + 1); pure i
-        if h : idx < suites.size then
-          let (name, fn) := suites[idx]
-          try
-            if !(← fn) then failedCnt.atomically (modify (· + 1))
-          catch e =>
-            IO.eprintln s!"  ✗ {name}: exception: {e}"
-            (← IO.getStderr).flush
-            failedCnt.atomically (modify (· + 1))
-          workerLoop fuel
-  let workers ← (Array.range nWorkers).mapM fun _ =>
-    IO.asTask (prio := .dedicated) (workerLoop suites.size)
-  for w in workers do
-    if let .error e ← IO.wait w then
-      IO.eprintln s!"  ✗ worker exception: {e}"; (← IO.getStderr).flush
+  let acts : List (IO Unit) := suites.toList.map fun (name, fn) => do
+    try
+      if !(← fn) then failedCnt.atomically (modify (· + 1))
+    catch e =>
+      IO.eprintln s!"  ✗ {name}: exception: {e}"
+      (← IO.getStderr).flush
       failedCnt.atomically (modify (· + 1))
+  QedTests.Native.runTasks acts (maxConcurrency := nWorkers)
   let failed ← failedCnt.atomically get
   if failed == 0 then
     IO.println s!"\x1b[32m✓ {suites.size}/{suites.size} test suites passed\x1b[0m"

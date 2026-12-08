@@ -56,7 +56,9 @@ theorem normalizePublicOrigin_smoke :
     normalizePublicOrigin? "" = none := by decide
 
 def ResolvedOidcConfig.googleOneTapEnabled (cfg : ResolvedOidcConfig) : Bool := cfg.issuer == "https://accounts.google.com" && !cfg.clientId.isEmpty
-private def ResolvedOidcConfig.ssrfGuard (cfg : ResolvedOidcConfig) : Bool := !(cfg.devMode && ["http://127.0.0.1", "http://localhost"].any fun p => cfg.issuer == p || cfg.issuer.startsWith (p ++ ":"))
+private def isLoopbackHttpUrl (u : String) : Bool :=
+  ["http://127.0.0.1", "http://localhost"].any fun p => u == p || u.startsWith (p ++ ":") || u.startsWith (p ++ "/")
+private def ResolvedOidcConfig.ssrfGuard (cfg : ResolvedOidcConfig) : Bool := !(cfg.devMode && isLoopbackHttpUrl cfg.issuer)
 structure OidcRuntime where (cfg : ResolvedOidcConfig) (cache : Prim.StateBox OidcCacheState)
 
 abbrev nowSec : IO Nat := Prim.nowSec
@@ -117,19 +119,23 @@ private def cachedTtl {α : Type} (rt : OidcRuntime) (force : Bool) (readHit : O
 
 private def isAllowedOidcEndpointUrl (devMode : Bool) (u : String) : Bool :=
   !u.isEmpty && !hasCtlOrCrlf u false && !u.contains ' ' &&
-    (u.startsWith "https://" || (devMode && u.startsWith "http://"))
+    (u.startsWith "https://" || (devMode && isLoopbackHttpUrl u))
+
+def isAllowedOidcIssuerUrl (devMode : Bool) (u : String) : Bool :=
+  isAllowedOidcEndpointUrl devMode u && !u.contains '?' && !u.contains '#' && !u.contains '\\' && !u.contains '@'
 
 def fetchDiscovery (httpExec : HttpExecFn) (rt : OidcRuntime) (force : Bool := false) : IO (Except String OidcDiscovery) :=
   cachedTtl rt force (fun st => st.discovery?.map fun c => (c, c.fetchedAtSec)) (fun now => do
-    match ← execJsonHttp httpExec "GET" (rt.cfg.issuer ++ "/.well-known/openid-configuration") (ssrfGuard := rt.cfg.ssrfGuard) with
+    let issBase := stripTrailingSlashes rt.cfg.issuer
+    match ← execJsonHttp httpExec "GET" (issBase ++ "/.well-known/openid-configuration") (ssrfGuard := rt.cfg.ssrfGuard) with
     | .error e => return .error e
     | .ok j =>
         let some rawIss := j.strAt? "issuer" | return .error "oidc discovery missing `issuer`"
         let iss := stripTrailingSlashes (trimWs rawIss)
-        if iss != rt.cfg.issuer then return .error s!"oidc discovery issuer mismatch: expected `{rt.cfg.issuer}`, got `{iss}`"
+        if iss != issBase then return .error s!"oidc discovery issuer mismatch: expected `{rt.cfg.issuer}`, got `{trimWs rawIss}`"
         let some jwksUri := j.strAt? "jwks_uri" | return .error "oidc discovery missing `jwks_uri`"
-        let authEp := j.strAtD "authorization_endpoint" (rt.cfg.issuer ++ "/authorize")
-        let tokEp := j.strAtD "token_endpoint" (rt.cfg.issuer ++ "/token")
+        let authEp := j.strAtD "authorization_endpoint" (issBase ++ "/authorize")
+        let tokEp := j.strAtD "token_endpoint" (issBase ++ "/token")
         if !isAllowedOidcEndpointUrl rt.cfg.devMode jwksUri || !isAllowedOidcEndpointUrl rt.cfg.devMode authEp || !isAllowedOidcEndpointUrl rt.cfg.devMode tokEp then
           return .error "oidc discovery endpoint URL has disallowed scheme or control characters"
         return .ok { issuer := iss, jwksUri, fetchedAtSec := now, authorizationEndpoint := authEp, tokenEndpoint := tokEp })
@@ -143,13 +149,51 @@ def fetchJwks (httpExec : HttpExecFn) (rt : OidcRuntime) (force : Bool := false)
         | .error e => return .error e | .ok j => let keys := parseJwks j; return if keys.isEmpty then .error "oidc JWKS contained no supported RS256/ES256 signing keys" else .ok keys)
     (fun keys now st => { st with jwks := keys, jwksFetchedAt := now, lastMissRefresh := if force then now else st.lastMissRefresh })
 
-def verifyOidcJwt (httpExec : HttpExecFn) (rt : OidcRuntime) (token : String) (expectedNonce? : Option String := none) (maxIatAgeSec : Nat := 3600) : IO (Except String JwtClaims) := do
-  let parsed ← match parseCompactJwt token with | .ok p => pure p | .error e => return .error e
-  let keys0 ← match ← fetchJwks httpExec rt false with | .ok k => pure k | .error e => return .error e
+private def verifyOidcJwtWith (httpExec : HttpExecFn) (rt : OidcRuntime) (vcfg : OidcValidationCfg) (token : String) : IO (Except (Bool × String) JwtClaims) := do
+  let parsed ← match parseCompactJwt token with | .ok p => pure p | .error e => return .error (false, e)
+  let keys0 ← match ← fetchJwks httpExec rt false with | .ok k => pure k | .error e => return .error (true, e)
   let now ← nowSec
   let keys ← match findMatchingJwk keys0 parsed.header.alg parsed.header.kid? with
-    | some _ => pure keys0 | none => if now >= (← Prim.atomicRead rt.cache (·.lastMissRefresh)) + 10 then (·.toOption.getD keys0) <$> fetchJwks httpExec rt true else pure keys0
-  (·.map (·.claims)) <$> verifyParsedJwtWithKeys { issuer := rt.cfg.issuer, audience := rt.cfg.audience, clockSkewSec := 60, expectedNonce?, clientId? := some rt.cfg.clientId, maxIatAgeSec } keys parsed now
+    | some _ => pure keys0
+    | none =>
+        let shouldRefresh ← Prim.atomicModify rt.cache fun st =>
+          if now >= st.lastMissRefresh + 10 then ({ st with lastMissRefresh := now }, true) else (st, false)
+        if shouldRefresh then
+          match ← fetchJwks httpExec rt true with | .ok k => pure k | .error e => return .error (true, e)
+        else pure keys0
+  match ← verifyParsedJwtWithKeys vcfg keys parsed now with
+  | .ok vc => return .ok vc.claims
+  | .error e => return .error (false, e)
+
+def verifyOidcJwt (httpExec : HttpExecFn) (rt : OidcRuntime) (token : String) (expectedNonce? : Option String := none) (maxIatAgeSec : Nat := 3600) : IO (Except String JwtClaims) :=
+  (·.mapError Prod.snd) <$> verifyOidcJwtWith httpExec rt { issuer := rt.cfg.issuer, audience := rt.cfg.audience, clockSkewSec := 60, expectedNonce?, clientId? := some rt.cfg.clientId, maxIatAgeSec } token
+
+abbrev SystemOidcCache := Prim.StateBox (Array (String × OidcRuntime))
+
+def mkSystemOidcCache : IO SystemOidcCache := Prim.mkStateBox #[]
+
+private def getOrCreateSystemOidcRt (cache : SystemOidcCache) (issuer : String) (devMode : Bool) : IO OidcRuntime := do
+  if let some (_, rt) ← Prim.atomicRead cache (·.find? fun (k, _) => k == issuer) then return rt
+  let fresh : OidcRuntime := {
+    cfg := { name := "system", issuer, audience := "", clientId := "", devMode },
+    cache := ← Prim.mkStateBox ({} : OidcCacheState) }
+  Prim.atomicModify cache fun arr =>
+    match arr.find? fun (k, _) => k == issuer with
+    | some (_, existing) => (arr, existing)
+    | none => if arr.size < 64 then (arr.push (issuer, fresh), fresh) else (arr, fresh)
+
+def verifySystemOidcJwt (httpExec : HttpExecFn) (cache? : Option SystemOidcCache) (devMode : Bool) (issuer audience token : String) : IO (Except ApiError OidcTokenClaims) := do
+  let iss := trimWs issuer
+  if !isAllowedOidcIssuerUrl devMode iss then
+    return .error (ApiError.internal "invalid OIDC issuer URL (HTTPS required)")
+  let rt ← match cache? with
+    | some c => getOrCreateSystemOidcRt c iss devMode
+    | none => pure { cfg := { name := "system", issuer := iss, audience := "", clientId := "", devMode }, cache := ← Prim.mkStateBox ({} : OidcCacheState) }
+  let vcfg : OidcValidationCfg := { issuer := iss, audience, clockSkewSec := 60, expectedNonce? := none, clientId? := none, maxIatAgeSec := 86400, allowSingleAudAzp := true }
+  match ← verifyOidcJwtWith httpExec rt vcfg token with
+  | .ok jc => return .ok { iss := jc.iss, sub := jc.sub, aud := jc.aud, exp := jc.exp, email? := jc.email?, emailVerified := jc.emailVerified }
+  | .error (true, _) => return .error ⟨503, "OIDC provider unavailable"⟩
+  | .error (false, _) => return .error (ApiError.unauthorized "invalid OIDC token")
 
 @[inline] private def hmacVerifyPure (key payload sigBytes : @& ByteArray) : Bool :=
   Qed.Crypto.constEqBytes (Qed.Crypto.hmacSha256Bytes key payload) sigBytes

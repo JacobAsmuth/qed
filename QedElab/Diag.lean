@@ -25,10 +25,18 @@ def editDistance (a b : String) : Nat := Id.run do
 def suggestClosest (needle : String) (candidates : List String) : Option String :=
   if needle.isEmpty then none else
     let maxDist := if needle.length <= 3 then 1 else if needle.length <= 7 then 2 else 3
-    (candidates.foldl (init := none) fun (best : Option (Nat × String)) cand =>
+    let byDist := (candidates.foldl (init := none) fun (best : Option (Nat × String)) cand =>
       if cand == needle then best else
         let d := editDistance needle cand
         if d <= maxDist && best.all (d < ·.1) then some (d, cand) else best).map (·.2)
+    match byDist with
+    | some c => some c
+    | none =>
+      if needle.length < 3 then none else
+        let lo := needle.toLower
+        match candidates.filter fun cand => cand != needle && cand.toLower.startsWith lo with
+        | [single] => some single
+        | _ => none
 
 def didYouMean (needle : String) (candidates : List String) : String :=
   (suggestClosest needle candidates).elim "" (s!" (did you mean `{·}`?)")
@@ -142,6 +150,27 @@ def snapshotTreeHasErrors : Nat → Language.SnapshotTree → Bool
   | 0, tree => tree.element.diagnostics.msgLog.hasErrors
   | fuel + 1, tree => tree.element.diagnostics.msgLog.hasErrors || tree.children.any (snapshotTreeHasErrors fuel ·.get)
 
+/-- Check whether any `SnapshotTask` added since `priorTasks` recorded an error. -/
+def hasNewSnapshotErrors (tasks : Array (Language.SnapshotTask Language.SnapshotTree)) (priorTasks : Nat) : Bool :=
+  let rec go (i : Nat) : Bool :=
+    if h : i < tasks.size then
+      if snapshotTreeHasErrors 64 tasks[i].get then true else go (i + 1)
+    else false
+  go priorTasks
+
+/-- Synchronously drain `SnapshotTask`s added since `priorTasks`, folding their diagnostics into
+    `Command.State.messages` and dropping the tasks so rolled-back environments are not pinned in memory. -/
+@[noinline] def drainSnapshotTasks (priorTasks : Nat) : CommandElabM Unit := do
+  let st ← get
+  if st.snapshotTasks.size <= priorTasks then return
+  let rec collect (i : Nat) (acc : MessageLog) : MessageLog :=
+    if h : i < st.snapshotTasks.size then
+      let acc' := st.snapshotTasks[i].get.getAll.foldl (· ++ ·.diagnostics.msgLog) acc
+      collect (i + 1) acc'
+    else acc
+  let drained := collect priorTasks .empty
+  modify fun s => { s with messages := s.messages ++ drained, snapshotTasks := s.snapshotTasks.extract 0 priorTasks }
+
 @[inline] def msgLogSize (log : MessageLog) : Nat := log.unreported.size
 @[inline] def msgLogMark (log : MessageLog) : Nat × Nat := (log.reported.size, log.unreported.size)
 
@@ -186,6 +215,135 @@ def throwUnsolvedGoals (header : MessageData) (footer : MessageData := m!"") (re
     | none => (lines, "")
   let fullMsg := m!"{header}{if shown.isEmpty then m!"" else m!"\n{String.intercalate "\n" shown.toList}{extra}"}{footer}"
   match ref? with | some ref => throwErrorAt ref fullMsg | none => throwError fullMsg
+
+private def isInternalErrMsg (includeTacticFail : Bool := true) (s : String) : Bool :=
+  if s.startsWith "Internal prover error while " || s.startsWith "Internal elaboration error in " then false
+  else if s.contains "\n\nHint:" && !s.contains "Additional diagnostic information" then false
+  else
+    s.contains "maximum recursion depth" || s.contains "maximum number of heartbeats" ||
+    s.contains "deterministic) timeout" || s.contains "deterministic timeout" ||
+    s.contains "unknown free variable" || s.contains "unknown metavariable" ||
+    s.contains "deep recursion" || s.contains "PANIC" ||
+    (includeTacticFail && (s.contains "Tactic '" || s.contains "Tactic `" || s.contains "tactic '" || s.contains "tactic `") && s.contains "failed")
+
+private def conciseInternalErr (raw : String) : String :=
+  let lines := (raw.splitOn "\n").filterMap fun l =>
+    let t := l.trimAscii.toString
+    if t.isEmpty || t.startsWith "use `set_option" || t.startsWith "Note: Use `set_option" || t.startsWith "Hint: Additional diagnostic information" then none else some t
+  let joined := String.intercalate " " lines
+  if joined.length > 260 then (joined.take 260).toString ++ "..." else joined
+
+private def internalErrHint (raw : String) : String :=
+  if raw.contains "maximum recursion depth" then
+    "A simplifier rewrite or definition unfolding looped inside Qed's automatic prover (not a `maxRecDepth` setting issue). Try simplifying the expression/helper, adding an explicit `prove:` block, or filing a Qed bug with this message."
+  else if raw.contains "maximum number of heartbeats" || raw.contains "deterministic) timeout" || raw.contains "deterministic timeout" then
+    "Automatic verification timed out (heartbeat budget exceeded). Try splitting complex logic into smaller helpers or adding an explicit `prove:` block."
+  else if raw.contains "unknown free variable" then
+    "An internal elaborator variable escaped its local scope (likely a Qed compiler bug). Please report a minimal repro with this message."
+  else
+    "An unexpected internal prover error occurred. Try simplifying the expression, adding an explicit `prove:` block, or reporting a minimal repro."
+
+private def formatGoalSummary? (goals : List MVarId) (stripPrefixes : List String := []) : MetaM (Option String) := do
+  let some g := goals.head? | return none
+  try
+    let ty ← g.withContext (instantiateMVars (← g.getType))
+    let headStr := match ty.getAppFn.constName? with | some c => s!" (head `{c}`)" | none => ""
+    let pp ← g.withContext (ppQedExpr ty stripPrefixes)
+    let trimmed := if pp.length > 180 then (pp.take 180).toString ++ "..." else pp
+    return some s!"{trimmed}{headStr}"
+  catch _ => return none
+
+/-- Wrap unexpected internal Lean/prover exceptions (`maxRecDepth`, timeouts, leaked fvars, raw tactic
+    crashes) with Qed construct, stage, current goal head, and actionable guidance, while letting
+    already-formatted Qed diagnostics and internal control exceptions pass through untouched. -/
+@[noinline, nospecialize] def withInternalProverDiag {α : Type} (what stage : String)
+    (ref? : Option Syntax := none) (stripPrefixes : List String := []) (k : TacticM α) : TacticM α :=
+  tryCatchRuntimeEx k fun ex => do
+    match ex with
+    | .internal .. => throw ex
+    | .error errRef msg =>
+      let raw ← msg.toString
+      if !ex.isRuntime && !isInternalErrMsg true raw then throw ex
+      if raw.startsWith "Internal prover error while " || raw.startsWith "Internal elaboration error in " then throw ex
+      let goalLine ← Core.withCurrHeartbeats do
+        match ← formatGoalSummary? (← getGoals) stripPrefixes with
+        | some gs => pure s!"\n  • current goal: {gs}"
+        | none => pure ""
+      let tgtRef := match ref? with
+        | some r => if r.getPos?.isSome then r else errRef
+        | none => errRef
+      throwErrorAt tgtRef m!"Internal prover error while {what} (stage: {stage}):\n  • underlying error: {conciseInternalErr raw}{goalLine}\n\nHint: {internalErrHint raw}"
+
+private partial def annotateInternalMsgsGo (n : Nat) (what : String) (fbPos? fbEndPos? : Option String.Pos.Raw)
+    (fm : FileMap) (i : Nat) (out : PersistentArray Message) : IO (PersistentArray Message) := do
+  if i >= n then return out
+  let m := out[i]!
+  let out' ← if m.severity == .error then do
+      let raw ← m.data.toString
+      if isInternalErrMsg false raw then
+        let (pos, endPos) := if m.pos == { line := 1, column := 0 } then
+            match fbPos? with | some fp => (fm.toPosition fp, fbEndPos?.map fm.toPosition) | none => (m.pos, m.endPos)
+          else (m.pos, m.endPos)
+        pure (out.set i { m with pos, endPos, data := m!"Internal elaboration error in {what}:\n  • underlying error: {conciseInternalErr raw}\n\nHint: {internalErrHint raw}" })
+      else pure out
+    else pure out
+  annotateInternalMsgsGo n what fbPos? fbEndPos? fm (i + 1) out'
+
+private def annotateInternalMsgs (arr : PersistentArray Message) (lo : Nat) (what : String)
+    (fbPos? fbEndPos? : Option String.Pos.Raw) (fm : FileMap) : IO (PersistentArray Message) :=
+  if !hasSliceErr arr lo arr.size then pure arr
+  else annotateInternalMsgsGo arr.size what fbPos? fbEndPos? fm lo arr
+
+private partial def annotateSnapshotTree (what : String) (fbPos? fbEndPos? : Option String.Pos.Raw)
+    (fm : FileMap) (tree : Language.SnapshotTree) : BaseIO Language.SnapshotTree := do
+  let log := tree.element.diagnostics.msgLog
+  let diags' ← if !log.hasErrors then pure tree.element.diagnostics else do
+    let rep' := (← (annotateInternalMsgs log.reported 0 what fbPos? fbEndPos? fm).toBaseIO).toOption.getD log.reported
+    let unrep' := (← (annotateInternalMsgs log.unreported 0 what fbPos? fbEndPos? fm).toBaseIO).toOption.getD log.unreported
+    Language.Snapshot.Diagnostics.ofMessageLog { log with reported := rep', unreported := unrep' }
+  let children' ← tree.children.mapM fun ct =>
+    ct.bindIO (cancelTk? := ct.cancelTk?) fun child => do
+      let c' ← annotateSnapshotTree what fbPos? fbEndPos? fm child
+      pure (Language.SnapshotTask.finished ct.stx? c')
+  return { element := { tree.element with diagnostics := diags' }, children := children' }
+
+/-- Elaborate a synthesized command under `ref`, wrapping any raw Lean internal errors logged or
+    thrown during elaboration (both sync and `Elab.async` snapshot tasks) with `what` context
+    while leaving normal user diagnostics untouched. -/
+@[noinline] def elabCmdWithContext (ref : Syntax) (what : String) (cmd : TSyntax `command) : CommandElabM Unit := do
+  let st0 ← get
+  let ((priorRep, priorUnrep), priorTasks) := (msgLogMark st0.messages, st0.snapshotTasks.size)
+  try
+    withRef ref (elabCommand cmd)
+  catch ex =>
+    match ex with
+    | .internal .. => throw ex
+    | .error errRef msg =>
+      let raw ← msg.toString
+      if !ex.isRuntime && !isInternalErrMsg false raw then throw ex
+      let tgtRef := if ref.getPos?.isSome then ref else errRef
+      throwErrorAt tgtRef m!"Internal elaboration error in {what}:\n  • underlying error: {conciseInternalErr raw}\n\nHint: {internalErrHint raw}"
+  let st1 ← get
+  let (log, tasks) := (st1.messages, st1.snapshotTasks)
+  let hasSyncErr := hasNewLogErrors log priorRep priorUnrep
+  let hasNewTasks := tasks.size > priorTasks
+  if hasSyncErr || hasNewTasks then
+    let fm ← getFileMap
+    let (fbPos?, fbEndPos?) := (ref.getPos?, ref.getTailPos?)
+    let log' ← if !hasSyncErr then pure log else do
+      let rep' ← annotateInternalMsgs log.reported priorRep what fbPos? fbEndPos? fm
+      let unrep' ← annotateInternalMsgs log.unreported priorUnrep what fbPos? fbEndPos? fm
+      pure { log with reported := rep', unreported := unrep' }
+    let tasks' ← if !hasNewTasks then pure tasks else do
+      let mut out := tasks
+      for i in [priorTasks:tasks.size] do
+        let t := out[i]!
+        let t' ← t.bindIO (cancelTk? := t.cancelTk?) fun tree => do
+          let tree' ← annotateSnapshotTree what fbPos? fbEndPos? fm tree
+          pure (Language.SnapshotTask.finished t.stx? tree')
+        out := out.set! i t'
+      pure out
+    modify fun s => { s with messages := log', snapshotTasks := tasks' }
 
 def probeTermElabOk (action : Term.TermElabM Bool) : CommandElabM Bool := do
   let saved ← get; let preCount := msgLogSize saved.messages

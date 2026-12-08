@@ -896,4 +896,167 @@ bad_comp "inline JSX handler" BadInlineInvFail :
 check_decls [Html5FlagsValidComp.app_view_eq, LengthInvComp.capped, LengthInvComp.app_view_eq,
   InlinePureStmtComp.view, UnifiedInlineComp.nonNeg, UnifiedInlineComp.view, InlineAwaitComp.app_view_eq]
 
+-- Diagnostics: per-clause source spans on deferred server proofs and component clauses
+external DiagPingExt:
+  base "https://example.com"
+  get "/ping" ping() -> String
+
+/--
+@ +6:4...23
+error: Server postcondition `ensures result > 10` failed in `bad`:
+-/
+#guard_msgs (error, drop warning, positions := true, substring := true) in
+rollback_env
+server stateless DiagEnsSpanSrv:
+  rpc ok() -> Nat:
+    return 1
+  rpc bad(n: Nat) -> Nat:
+    ensures result > 10
+    return n
+
+/--
+@ +6:4...10
+error: Server invariant `noHttp` failed in `POST /b`:
+  • must satisfy:  (Server.ServerEffect.httpCall req).isHttp = false
+
+Hint: Remove or guard the forbidden effect in `POST /b`, or ensure every helper it calls satisfies `noHttp`.
+-/
+#guard_msgs (error, drop warning, positions := true, substring := true) in
+rollback_env
+server stateless DiagNoHttpSpanSrv:
+  get "/a":
+    return text("ok")
+  post "/b":
+    noHttp
+    let _ = await DiagPingExt.ping()?
+    return text("ok")
+
+/--
+@ +3:12...23
+error: `external` service `DiagPingExt` does not need a `use` declaration; call `DiagPingExt.<endpoint>(...)` directly in `server DiagUseExtSrv`
+-/
+#guard_msgs (error, drop warning, positions := true, substring := true) in
+rollback_env
+server stateless DiagUseExtSrv:
+  use api : DiagPingExt
+  rpc hello() -> String:
+    return "hi"
+
+/--
+@ +4:16...23
+error: unknown column modifier `primary` on `metrics.id` (did you mean `primaryKey`?)
+-/
+#guard_msgs (error, drop warning, positions := true, substring := true) in
+rollback_env
+database DiagDbColTypo:
+  table metrics:
+    id : String primary
+
+/--
+@ +4:18...34
+error: unhandled fallible `await` expression; append `?` to propagate errors or use `let x = await ... catch err:` to handle them inline
+-/
+#guard_msgs (error, drop warning, positions := true, substring := true) in
+rollback_env
+server stateless DiagAwaitSpanSrv:
+  rpc leak() -> String!:
+    let _ = await DiagPingExt.ping()
+    return "ok"
+
+/--
+@ +8:10...15
+error: Example `DiagExSpanComp.badEx` failed to prove `count == 99`:
+-/
+#guard_msgs (error, drop warning, positions := true, substring := true) in
+rollback_env
+component DiagExSpanComp:
+  state count : Nat = 0
+  action inc:
+    count += 1
+  view:
+    <span>{count}</span>
+  example badEx:
+    .inc
+    expect count == 99
+
+/--
+@ +7:4...23
+error: Type mismatch
+-/
+#guard_msgs (error, drop warning, positions := true, substring := true) in
+rollback_env
+component DiagMutFnSpanComp:
+  state count : Nat = 0
+  action inc:
+    count += 1
+  mut fn badMut():
+    count = "not a nat"
+  view:
+    <span>{count}</span>
+
+-- Diagnostics: internal elaboration & prover errors report Qed construct, stage, and actionable hint
+/--
+@ +6:7...11
+error: Internal elaboration error in `POST /b` in server `DiagLowHbSrv`:
+-/
+#guard_msgs (error, drop warning, positions := true, substring := true) in
+set_option Elab.async false in
+rollback_env set_option maxHeartbeats 120 in
+server stateless DiagLowHbSrv:
+  get "/a":
+    return text("ok")
+  post "/b":
+    let x = 1 + 2 + 3 + 4 + 5
+    return text(toString(x))
+
+/--
+@ +6:7...11
+error: Internal elaboration error in `POST /b` in server `DiagAsyncLowHbSrv`:
+  • underlying error: (deterministic) timeout at `whnf`, maximum number of heartbeats (120) has been reached
+
+Hint: Automatic verification timed out (heartbeat budget exceeded). Try splitting complex logic into smaller helpers or adding an explicit `prove:` block.
+-/
+#guard_msgs (error, drop warning, positions := true) in
+set_option Elab.async true in
+rollback_env set_option maxHeartbeats 120 in
+server stateless DiagAsyncLowHbSrv:
+  get "/a":
+    return text("ok")
+  post "/b":
+    let x = 1 + 2 + 3 + 4 + 5
+    return text(toString(x))
+
+section DiagProverWrap
+def diagLoopFn (n : Nat) : Nat := n
+private theorem diagLoop_cycle (n : Nat) : diagLoopFn n = diagLoopFn (n + 0) := by simp [diagLoopFn]
+attribute [local simp] diagLoop_cycle
+
+/--
+@ +8:12...22
+error: Internal prover error while verifying invariant `DiagLoopComp.keepTricky` in `DiagLoopComp.update` (stage: step:bump):
+-/
+#guard_msgs (error, drop warning, positions := true, substring := true) in
+rollback_env set_option maxRecDepth 200 in
+component DiagLoopComp:
+  state n : Nat = 0
+  action bump:
+    n = diagLoopFn(n + 1)
+  view:
+    <span>{n}</span>
+  invariant keepTricky: n == diagLoopFn(n + 1)
+
+/--
+@ +6:4...39
+error: Internal prover error while verifying `ensures: result == diagLoopFn(n + 1)` in `loopRpc` (stage: step-discharge):
+-/
+#guard_msgs (error, drop warning, positions := true, substring := true) in
+rollback_env set_option maxHeartbeats 15000 in
+server stateless DiagLoopSrv:
+  rpc ok() -> Nat:
+    return 1
+  rpc loopRpc(n: Nat) -> Nat:
+    ensures result == diagLoopFn(n + 1)
+    return diagLoopFn(n)
+end DiagProverWrap
+
 end SyntaxChecks

@@ -99,12 +99,13 @@ def parseJwtClaims (j : Json) : Except String JwtClaims := do
 
 structure OidcValidationCfg where
   (issuer audience : String) (clockSkewSec : Nat := 60) (expectedNonce? : Option String := none)
-  (clientId? : Option String := none) (maxIatAgeSec : Nat := 3600)
+  (clientId? : Option String := none) (maxIatAgeSec : Nat := 3600) (allowSingleAudAzp : Bool := false)
 deriving Inhabited
 def OidcValidationCfg.expectedClientId (cfg : OidcValidationCfg) : String := cfg.clientId?.getD cfg.audience
 structure VerifiedClaims (cfg : OidcValidationCfg) (nowSec : Nat) where
   (claims : JwtClaims) (alg : JwtAlg) (hIss : claims.iss = cfg.issuer) (hAud : cfg.audience ∈ claims.aud)
-  (hAzpMulti : claims.aud.length > 1 → claims.azp?.isSome) (hAzpMatch : ∀ a, claims.azp? = some a → a = cfg.expectedClientId)
+  (hAzpMulti : claims.aud.length > 1 → claims.azp?.isSome)
+  (hAzpMatch : (cfg.allowSingleAudAzp = false ∨ claims.aud.length > 1) → ∀ a, claims.azp? = some a → a = cfg.expectedClientId)
   (hNotExpired : nowSec < claims.exp + cfg.clockSkewSec)
   (hIat : ∃ iat, claims.iat? = some iat ∧ iat ≤ nowSec + cfg.clockSkewSec ∧ nowSec ≤ iat + cfg.maxIatAgeSec + cfg.clockSkewSec ∧ iat ≤ claims.exp)
   (hNbf : ∀ n, claims.nbf? = some n → n ≤ nowSec + cfg.clockSkewSec) (hSub : claims.sub ≠ "") (hNonce : ∀ en, cfg.expectedNonce? = some en → claims.nonce? = some en)
@@ -115,7 +116,7 @@ def validateJwtClaims : Except String (VerifiedClaims cfg nowSec) :=
   if hIss : c.iss = cfg.issuer then
     if hAud : cfg.audience ∈ c.aud then
       if hAzpM : c.aud.length ≤ 1 ∨ c.azp?.isSome then
-        if hAzpEq : c.azp?.all (· == cfg.expectedClientId) then
+        if hAzpEq : (cfg.allowSingleAudAzp && decide (c.aud.length ≤ 1)) || c.azp?.all (· == cfg.expectedClientId) then
           if hExp : nowSec < c.exp + cfg.clockSkewSec then
             match hIatCase : c.iat? with
             | none => .error "jwt: missing `iat` claim"
@@ -126,7 +127,9 @@ def validateJwtClaims : Except String (VerifiedClaims cfg nowSec) :=
                       if hSub : c.sub ≠ "" then
                         if hNbf : c.nbf?.all (· ≤ nowSec + cfg.clockSkewSec) then
                           let hAzpMulti : c.aud.length > 1 → c.azp?.isSome := fun hgt => hAzpM.elim (fun hle => absurd hgt (Nat.not_lt.mpr hle)) id
-                          let hAzpMatch : ∀ a, c.azp? = some a → a = cfg.expectedClientId := fun a ha => by simp [ha] at hAzpEq; exact hAzpEq
+                          let hAzpMatch : (cfg.allowSingleAudAzp = false ∨ c.aud.length > 1) → ∀ a, c.azp? = some a → a = cfg.expectedClientId := fun hMode a ha => by
+                            simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, ha, Option.all_some, beq_iff_eq] at hAzpEq
+                            exact hAzpEq.elim (fun ⟨hT, hLe⟩ => hMode.elim (fun hF => by rw [hF] at hT; cases hT) (fun hGt => absurd hGt (Nat.not_lt.mpr hLe))) id
                           let hIatPf : ∃ i, c.iat? = some i ∧ i ≤ nowSec + cfg.clockSkewSec ∧ nowSec ≤ i + cfg.maxIatAgeSec + cfg.clockSkewSec ∧ i ≤ c.exp := ⟨iat, hIatCase, hIatFut, hIatAge, hIatExp⟩
                           let hNbfPf : ∀ n, c.nbf? = some n → n ≤ nowSec + cfg.clockSkewSec := fun n hn => by simp [hn] at hNbf; exact hNbf
                           match hNonceCase : cfg.expectedNonce? with
@@ -152,8 +155,10 @@ theorem validateJwtClaims_rejects_wrong_audience (h : cfg.audience ∉ c.aud) : 
 theorem validateJwtClaims_rejects_empty_sub (h : c.sub = "") : (validateJwtClaims cfg nowSec alg c).isOk = false := validateJwtClaims_err_of cfg nowSec alg c fun vc hc => vc.hSub (hc ▸ h)
 theorem validateJwtClaims_rejects_multi_aud_missing_azp (hLen : c.aud.length > 1) (hAzp : c.azp? = none) : (validateJwtClaims cfg nowSec alg c).isOk = false :=
   validateJwtClaims_err_of cfg nowSec alg c fun vc hc => by have h := vc.hAzpMulti (hc ▸ hLen); rw [hc, hAzp] at h; cases h
-theorem validateJwtClaims_rejects_wrong_azp (a : String) (hAzp : c.azp? = some a) (hne : a ≠ cfg.expectedClientId) : (validateJwtClaims cfg nowSec alg c).isOk = false :=
-  validateJwtClaims_err_of cfg nowSec alg c fun vc hc => hne (vc.hAzpMatch a (hc ▸ hAzp))
+theorem validateJwtClaims_rejects_wrong_azp (a : String) (hAzp : c.azp? = some a) (hne : a ≠ cfg.expectedClientId) (hMode : cfg.allowSingleAudAzp = false ∨ c.aud.length > 1) : (validateJwtClaims cfg nowSec alg c).isOk = false :=
+  validateJwtClaims_err_of cfg nowSec alg c fun vc hc => hne (vc.hAzpMatch (hc ▸ hMode) a (hc ▸ hAzp))
+theorem validateJwtClaims_rejects_multi_aud_wrong_azp (a : String) (hLen : c.aud.length > 1) (hAzp : c.azp? = some a) (hne : a ≠ cfg.expectedClientId) : (validateJwtClaims cfg nowSec alg c).isOk = false :=
+  validateJwtClaims_rejects_wrong_azp cfg nowSec alg c a hAzp hne (Or.inr hLen)
 theorem validateJwtClaims_rejects_missing_iat (h : c.iat? = none) : (validateJwtClaims cfg nowSec alg c).isOk = false :=
   validateJwtClaims_err_of cfg nowSec alg c fun vc hc => by rcases vc.hIat with ⟨_, hi, _⟩; rw [hc, h] at hi; cases hi
 theorem validateJwtClaims_rejects_future_iat (iat : Nat) (h : c.iat? = some iat) (hf : ¬ (iat ≤ nowSec + cfg.clockSkewSec)) : (validateJwtClaims cfg nowSec alg c).isOk = false :=

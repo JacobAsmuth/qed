@@ -17,20 +17,21 @@ def queryKeyFnName    (tId : Name) (q : QueryDecl) : Name := tId ++ Name.mkSimpl
 def queryFetchFnName  (tId : Name) (q : QueryDecl) : Name := tId ++ Name.mkSimple s!"_qFetch_{q.id.getId}"
 def subKeyFnName      (tId : Name) (sub : SubDecl) : Name := tId ++ Name.mkSimple s!"_wsKey_{sub.id.getId}"
 
-@[noinline] def mkPureCompFnCmds (spec : ComponentSpec) (fieldTys : Array (Name × Term)) : CommandElabM (Array CmdStx) :=
+@[noinline] def mkPureCompFnCmds (spec : ComponentSpec) (fieldTys : Array (Name × Term)) : CommandElabM (Array (Syntax × String × CmdStx)) :=
   Lang.foldlCmd spec.pureFns #[] fun cmds f => do
     let some retTy := f.retTy? | return cmds
     let capPairs ← Lang.mapCmd f.capturedFields fun cn => do
       let some (_, ty) := fieldTys.find? (·.1 == cn) | throwErrorAt f.id s!"internal: missing resolved type for field `{cn}` in `fn {f.id.getId}`"
       return (mkIdent cn, ty)
     let isUnitRet := retTy.raw.isIdent && retTy.raw.getId.eraseMacroScopes == `Unit
-    let body0 ← lowerPureFnStmts s!"fn {spec.t.getId}.{f.id.getId}" f.stmts.toList (lowerCompExpr .val) (lowerCompExpr .propGuard) (allowImplicitUnit := isUnitRet)
+    let body0 ← withRef f.id <| lowerPureFnStmts s!"fn {spec.t.getId}.{f.id.getId}" f.stmts.toList (lowerCompExpr .val) (lowerCompExpr .propGuard) (allowImplicitUnit := isUnitRet)
     let pNames := f.params.map (·.1.getId.eraseMacroScopes)
-    return cmds.push (← Lang.runPQ do
+    let cmd ← withRef f.id <| Lang.runPQ do
       let bodyT ← bindMentionedLetsPure spec.lets body0 (exclude := pNames.contains)
       let mkB := fun (id, ty) => `(bracketedBinder| ($id:ident : $ty))
       let (capBinders, pBinders) := (← Lang.mapPQ capPairs mkB, ← Lang.mapPQ f.params mkB)
-      `(command| set_option linter.unusedVariables false in def $(spec.id f.id.getId) $[$capBinders:bracketedBinder]* $[$pBinders:bracketedBinder]* : $retTy := $bodyT))
+      `(command| set_option linter.unusedVariables false in def $(spec.id f.id.getId) $[$capBinders:bracketedBinder]* $[$pBinders:bracketedBinder]* : $retTy := $bodyT)
+    return cmds.push (f.id.raw, s!"`fn {f.id.getId}` in component `{spec.t.getId}`", cmd)
 
 private partial def anonymizePat (stx : Syntax) : Syntax :=
   let mapSep (n : Syntax) := Syntax.node n.getHeadInfo n.getKind (n.getArgs.map fun a => if a.isAtom then a else anonymizePat a)
@@ -101,7 +102,7 @@ private def resolveStructFieldTypes (compName structKind : Name) (decls : Array 
         let ty ← try Term.elabType tyT.raw catch _ => return false
         if !((← Meta.trySynthInstance (← Meta.mkAppM ``DecidableEq #[ty])) matches .some _) then return false
       return true
-    Lang.elabPureCmd do
+    Lang.elabPureCmd (what := s!"`Out` of component `{spec.t.getId}`") (ref? := some spec.t.raw) do
       let ctors := (← Lang.mapPQ spec.events fun ev => mkCtorPure ev.id.getId ev.params) ++
         (← Lang.mapPQ (spec.binds.zip bdTys) fun (bd, ty) => mkCtorPure (bindSetName bd.id.getId) #[(mkIdent `v, ty)])
       if allDecEq then `(command| inductive $(spec.id `Out) where $[$ctors:ctor]* deriving DecidableEq)
@@ -114,7 +115,7 @@ private def resolveStructFieldTypes (compName structKind : Name) (decls : Array 
   let allStates := spec.states ++ extraSession ++ formDrafts ++ hoisted.map fun h =>
     { id := h.fieldId, ty? := some (mkIdent (h.info.fullName ++ `State)), def? := some (mkIdent (h.info.fullName ++ `init)) }
   let (propBinders, stateBinders) := (← Lang.mapCmd allProps mkStructBinder, ← Lang.mapCmd allStates mkStructBinder)
-  Lang.elabPureCmds do return #[
+  Lang.elabPureCmds (what := s!"`Props`/`State` of component `{spec.t.getId}`") (ref? := some spec.t.raw) do return #[
     ← `(command| structure $(spec.propsId) where $[$propBinders:structExplicitBinder]*),
     ← `(command| structure $(spec.stateId) where $[$stateBinders:structExplicitBinder]*)]
   let (resolvedProps, resolvedStates) := (← resolveStructFieldTypes spec.t.getId `Props allProps, ← resolveStructFieldTypes spec.t.getId `State allStates)
@@ -526,22 +527,27 @@ private def isPendingCapTy (ty : Term) : Bool :=
     return outCmds
 
 @[noinline] private def mkSiteUpdateArm (spec : ComponentSpec) (site : SetSite) : CommandElabM MatchAltStx := do
-  let rhs0 ← match site.stmts? with
-    | some stmts =>
-        if stmts.all fun st => ![``qedStmtAssign, ``qedStmtExpr, ``qedStmtIf, ``qedStmtLetElse, ``qedStmtMatch, ``qedStmtFor, ``qedStmtBreak, ``qedStmtContinue, ``qedStmtPass].contains st.getKind then
-          let lbl := if site.isInline then "inline JSX handler" else s!"action `{site.ctor}`"
-          throwErrorAt stmts[0]! s!"{lbl} has no state update or effect; add a state assignment, effect, or `pass`"
-        compileStmts spec {} (← Lang.runPQ `(s)) #[] none #[] stmts.toList
-    | none => Lang.runPQ do mkUpdateRetPure spec (← flushAssignsPure (← `(s)) site.assigns) site.send?
-  Lang.runPQ do
-    let paramNames : Array Name := site.params.map (·.1.getId.eraseMacroScopes)
-    let (cFull, rhs) := (spec.msgCtor site.ctor, ← bindMentionedFieldsPure spec (mentionsIdent rhs0.raw) rhs0 (exclude := paramNames.contains))
-    if !site.params.isEmpty then let ids : Array Term := site.params.map (⟨·.1.raw⟩); `(Lean.Parser.Term.matchAltExpr| | $cFull:ident $ids* => $rhs)
-    else
-      let numP := (site.assigns.filter (·.val?.isNone)).size
-      let patIds : Array Term := (Array.range numP).map fun i => ⟨(siteAssignParamId numP i).raw⟩
-      if patIds.isEmpty then `(Lean.Parser.Term.matchAltExpr| | $cFull:ident => $rhs)
-      else `(Lean.Parser.Term.matchAltExpr| | $cFull:ident $patIds* => $rhs)
+  let siteRef : Syntax :=
+    if let some s0 := site.stmts?.bind (·[0]?) then s0
+    else if let some p0 := site.params[0]? then p0.1.raw
+    else spec.t.raw
+  withRef siteRef do
+    let rhs0 ← match site.stmts? with
+      | some stmts =>
+          if stmts.all fun st => ![``qedStmtAssign, ``qedStmtExpr, ``qedStmtIf, ``qedStmtLetElse, ``qedStmtMatch, ``qedStmtFor, ``qedStmtBreak, ``qedStmtContinue, ``qedStmtPass].contains st.getKind then
+            let lbl := if site.isInline then "inline JSX handler" else s!"action `{site.ctor}`"
+            throwErrorAt stmts[0]! s!"{lbl} has no state update or effect; add a state assignment, effect, or `pass`"
+          compileStmts spec {} (← Lang.runPQ `(s)) #[] none #[] stmts.toList
+      | none => Lang.runPQ do mkUpdateRetPure spec (← flushAssignsPure (← `(s)) site.assigns) site.send?
+    Lang.runPQ do
+      let paramNames : Array Name := site.params.map (·.1.getId.eraseMacroScopes)
+      let (cFull, rhs) := (spec.msgCtor site.ctor, ← bindMentionedFieldsPure spec (mentionsIdent rhs0.raw) rhs0 (exclude := paramNames.contains))
+      if !site.params.isEmpty then let ids : Array Term := site.params.map (⟨·.1.raw⟩); `(Lean.Parser.Term.matchAltExpr| | $cFull:ident $ids* => $rhs)
+      else
+        let numP := (site.assigns.filter (·.val?.isNone)).size
+        let patIds : Array Term := (Array.range numP).map fun i => ⟨(siteAssignParamId numP i).raw⟩
+        if patIds.isEmpty then `(Lean.Parser.Term.matchAltExpr| | $cFull:ident => $rhs)
+        else `(Lean.Parser.Term.matchAltExpr| | $cFull:ident $patIds* => $rhs)
 
 @[noinline] private def mkSubUpdateArms (spec : ComponentSpec) (sub : SubDecl) (unchanged : Term) : CommandElabM (Array MatchAltStx) := do
   let (subNm, wsKeyId) := (sub.id, mkIdent (subKeyFnName spec.t.getId sub))
@@ -551,12 +557,13 @@ private def isPendingCapTy (ty : Term) : Bool :=
     match b? with | some bStx => if bStx.isIdent then `(let $(⟨bStx⟩):ident := $valExpr; $b) else pure b | none => pure b
   let mkArm (ctorName : Name) (valId : Ident) (sB fallback : Term) (handler? : Option (Option Syntax × Array Syntax))
       (wrapBody : Option Syntax → Term → PureQuotM Term) (skipField? : Option Name := none) : CommandElabM MatchAltStx := do
-    let compiled? ← handler?.mapM fun (b?, stmts) => return (b?, ← compileStmts spec {} sB #[] none #[] stmts.toList)
-    Lang.runPQ do
-      let body ← match compiled? with
-        | some (b?, b) => wrapBody b? (← bindMentionedFieldsPure spec (mentionsIdent b.raw) b (exclude := fun g => skipField? == some g))
-        | none => pure fallback
-      `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor ctorName):ident _wk $valId:ident => if $(← appWithPropsPure spec wsKeyId #[← `(s)]) == _wk then $body else $unchanged)
+    withRef (handler?.bind (·.2[0]?) |>.getD sub.id.raw) do
+      let compiled? ← handler?.mapM fun (b?, stmts) => return (b?, ← compileStmts spec {} sB #[] none #[] stmts.toList)
+      Lang.runPQ do
+        let body ← match compiled? with
+          | some (b?, b) => wrapBody b? (← bindMentionedFieldsPure spec (mentionsIdent b.raw) b (exclude := fun g => skipField? == some g))
+          | none => pure fallback
+        `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor ctorName):ident _wk $valId:ident => if $(← appWithPropsPure spec wsKeyId #[← `(s)]) == _wk then $body else $unchanged)
   return #[
     ← mkArm (sub.ctor "Join") snapId sBase unchanged sub.onJoin? (bindOpt snapId),
     ← mkArm (sub.ctor "Msg") evId sBase unchanged (sub.onMsg?.map fun (b, ss) => (some b, ss)) fun b? b => do
@@ -570,8 +577,9 @@ private def isPendingCapTy (ty : Term) : Bool :=
     | none => pure arms0
     | some rd => do
         let rVal := mkIdent `_r; let sWithR ← Lang.runPQ `({ s with $(rd.field):ident := $rVal:ident })
-        let compiledAlts ← Lang.mapCmd rd.alts fun alt => return (← liftMacroM (lowerCasePatAlts (alt.getArg 1)), ← compileStmts spec {} sWithR #[] none #[] (suiteStmts (alt.getArg 3)).toList)
-        pure (arms0.push (← Lang.runPQ do
+        let compiledAlts ← Lang.mapCmd rd.alts fun alt => withRef alt do
+          return (← liftMacroM (lowerCasePatAlts (alt.getArg 1)), ← compileStmts spec {} sWithR #[] none #[] (suiteStmts (alt.getArg 3)).toList)
+        pure (arms0.push (← withRef rd.field <| Lang.runPQ do
           let rhs0 ← if compiledAlts.isEmpty then mkUpdateRetPure spec sWithR else do
             let alts ← Lang.mapPQ compiledAlts fun (ps, b) => mkMatchAltFromAlts ps b
             `(match $rVal:ident with $[$alts:matchAlt]*)
@@ -700,34 +708,40 @@ private def mkHoistedGuardedPure (spec : ComponentSpec) (h : HoistedSub) (stateV
         let propsBody ← bindMentionedFieldsPure spec (mentionsIdent pr.raw) pr
         return cs.push (← `(command| set_option linter.unusedVariables false in def $(mkIdent (subPropsDefName spec.t.getId h)) $[$pBinders:bracketedBinder]* (s : $(spec.stateId)) : Option $(mkIdent (h.info.fullName ++ `Props)) := $propsBody))
 
-@[noinline] def mkMsgAndUpdateCmds (spec : ComponentSpec) (sites : Array SetSite) : CommandElabM (Array CmdStx) := do
+@[noinline] def mkMsgAndUpdateCmds (spec : ComponentSpec) (sites : Array SetSite) : CommandElabM (Array (Syntax × String × CmdStx)) := do
+  let compLbl := s!"component `{spec.t.getId}`"
+  let tagAll (ref : Syntax) (what : String) (cs : Array CmdStx) : Array (Syntax × String × CmdStx) := cs.map (ref, what, ·)
   Lang.foldlCmd spec.queries () fun _ q =>
     if q.rpc.hasMsgEnsured && q.rpc.mInfo.ensPredConst.isNone then throwErrorAt q.rpc.rpcRef "internal: missing server `ensures` predicate in `query`" else pure ()
-  let msgCmds ← mkMsgInductiveCmds spec sites
+  let msgCmds := tagAll spec.t.raw s!"`Msg` of {compLbl}" (← mkMsgInductiveCmds spec sites)
   let (pBinders, retTy, unchanged, helperCmds) ← Lang.runPQ do
     let pBinders ← mkPropsBindersPure spec
     let retTy : Term ← match spec.outTy?, spec.hasEffects with
       | none, false => `($(spec.stateId)) | some o, false => `($(spec.stateId) × Option $o)
       | none, true  => `($(spec.stateId) × Cmd $(spec.msgId)) | some o, true => `($(spec.stateId) × Option $o × Cmd $(spec.msgId))
-    let c0 : Array CmdStx ← match spec.effectiveSessionField? with
+    let c0 : Array (Syntax × String × CmdStx) ← match spec.effectiveSessionField? with
       | none => pure #[]
       | some sfId =>
           let sessChildren := spec.hoisted.filter (·.info.hasSession)
           let fIds := #[sfId] ++ sessChildren.map (·.fieldId)
           let fVals := #[← `(_u)] ++ (← Lang.mapPQ sessChildren fun h => `($(mkIdent (h.info.fullName ++ `setSession)) s.$(h.fieldId):ident _u))
-          pure #[← `(command| @[reducible] def $(spec.id `setSession) (s : $(spec.stateId)) (_u : Option String) : $(spec.stateId) := { s with $[$fIds:ident := $fVals],* })]
-    let c1 ← Lang.foldlPQ spec.queries c0 fun cs q => return cs ++ (← mkQueryHelperCmdsPure spec pBinders q)
-    let c2 ← Lang.foldlPQ spec.subscriptions c1 fun cs sub => do
+          pure #[(spec.t.raw, s!"`setSession` of {compLbl}", ← `(command| @[reducible] def $(spec.id `setSession) (s : $(spec.stateId)) (_u : Option String) : $(spec.stateId) := { s with $[$fIds:ident := $fVals],* }))]
+    let c1 ← Lang.foldlPQ spec.queries c0 fun cs q => do
+      let qcs ← withRef q.id (mkQueryHelperCmdsPure spec pBinders q)
+      return cs ++ tagAll q.id.raw s!"`query {q.id.getId}` in {compLbl}" qcs
+    let c2 ← Lang.foldlPQ spec.subscriptions c1 fun cs sub => withRef sub.id do
       let keyBody ← mkSubBranchesPure spec sub (← `("")) false fun qaIds => mkAppTermsPure (mkIdentFrom sub.chanRef sub.chInfo.keyHelperConst) (qaIds.map (⟨·.raw⟩))
-      return cs.push (← `(command| set_option linter.unusedVariables false in def $(mkIdent (subKeyFnName spec.t.getId sub)) $[$pBinders:bracketedBinder]* (s : $(spec.stateId)) : String := $keyBody))
+      return cs.push (sub.id.raw, s!"`subscribe {sub.id.getId}` in {compLbl}", ← `(command| set_option linter.unusedVariables false in def $(mkIdent (subKeyFnName spec.t.getId sub)) $[$pBinders:bracketedBinder]* (s : $(spec.stateId)) : String := $keyBody))
     return (pBinders, retTy, ← mkUpdateRetPure spec (← `(s)), c2)
   let sIdT ← Lang.runPQ `(s)
-  let mutFnCmds ← Lang.mapCmd spec.mutFns fun f => do
+  let mutFnCmds ← Lang.mapCmd spec.mutFns fun f => withRef f.id do
     let rawBody ← compileStmts spec {} sIdT #[] none #[] f.stmts.toList
-    Lang.runPQ do
+    let cmd ← Lang.runPQ do
       let fnBinders ← Lang.mapPQ f.params fun (pid, pty) => `(bracketedBinder| ($pid:ident : $pty))
       `(command| set_option linter.unusedVariables false in def $(spec.id f.id.getId) $[$pBinders:bracketedBinder]* (s : $(spec.stateId)) $[$fnBinders:bracketedBinder]* : $retTy := $(← bindMentionedFieldsPure spec (mentionsIdent rawBody.raw) rawBody))
-  let hoistCmds ← Lang.foldlCmd spec.hoisted #[] fun cs h => return cs ++ (← mkHoistedLifecycleCmds spec pBinders h)
+    return (f.id.raw, s!"`mut fn {f.id.getId}` in {compLbl}", cmd)
+  let hoistCmds ← Lang.foldlCmd spec.hoisted #[] fun cs h => withRef h.fieldId do
+    return cs ++ tagAll h.fieldId.raw s!"hoisted child `{h.fieldId.getId}` in {compLbl}" (← mkHoistedLifecycleCmds spec pBinders h)
   let ownArms ← mkOwnUpdateArms spec sites unchanged
   let tailCmds ← Lang.runPQ do
     let hasLifecycleHoisted := spec.hoisted.any HoistedSub.hasLifecycle
@@ -749,32 +763,36 @@ private def mkHoistedGuardedPure (spec : ComponentSpec) (h : HoistedSub) (stateV
       return fullArms.push (← `(Lean.Parser.Term.matchAltExpr| | $(spec.msgCtor rf.ctorName) => $(← bindMentionedFieldsPure spec (mentionsIdent ab.raw) ab)))
     let fullArms ← if ownArms.isEmpty then pure fa1 else do pure (fa1.push (← `(Lean.Parser.Term.matchAltExpr| | _m => $(← appWithPropsPure spec stepOwnId #[← `(s), ← `(_m)]))))
     return cs ++ #[← mkUpdDef stepOwnId (ownArms ++ subNoops ++ rfNoops), ← mkUpdDef spec.updateId fullArms (reconcile := true)]
-  return msgCmds ++ helperCmds ++ mutFnCmds ++ hoistCmds ++ tailCmds
+  return msgCmds ++ helperCmds ++ mutFnCmds ++ hoistCmds ++ tagAll spec.t.raw s!"`update` of {compLbl}" tailCmds
 
-@[noinline] def mkViewCmdsPure (spec : ComponentSpec) (body' : Term) (msgAndUpdateCmds : Array CmdStx) : PureQuotM (Array CmdStx) := do
+@[noinline] def mkViewCmdsPure (spec : ComponentSpec) (body' : Term) (msgAndUpdateCmds : Array (Syntax × String × CmdStx)) : PureQuotM (Array (Syntax × String × CmdStx)) := do
   let (renderId, pBinders) := (spec.id `_qed_render, ← mkPropsBindersPure spec)
-  let viewBody ← bindMentionedFieldsPure spec (mentionsIdent body'.raw) body'
+  let viewLbl := s!"`view:` of component `{spec.t.getId}`"
+  let tagV (cs : Array CmdStx) : Array (Syntax × String × CmdStx) := cs.map (spec.body, viewLbl, ·)
+  let viewBody ← withRef spec.body <| bindMentionedFieldsPure spec (mentionsIdent body'.raw) body'
   if spec.hasSlotsOrKids then
     let (pMsg, wrapId) := (mkIdent `_msg, mkIdent `_wrap)
     let sb0 ← Lang.mapPQ spec.slots fun sl => do `(bracketedBinder| ($(sl.id) : Html $pMsg := $(← sl.def?.getDM `(Qed.Html.empty))))
     let slotBinders ← if spec.hasChildren then do pure (sb0.push (← `(bracketedBinder| ($(mkIdent `children) : List (Html $pMsg) := [])))) else pure sb0
-    return msgAndUpdateCmds ++ #[
+    let vCmds ← withRef spec.body do return #[
       ← `(command| def $renderId {$pMsg : Type} $[$pBinders:bracketedBinder]* ($wrapId : $(spec.msgId) → $pMsg) (s : $(spec.stateId)) $[$slotBinders:bracketedBinder]* : Html $pMsg := $viewBody),
       ← `(command| def $(spec.viewId) $[$pBinders:bracketedBinder]* (s : $(spec.stateId)) : Html $(spec.msgId) := $(← appWithPropsPure spec renderId #[← `(id), ← `(s)]))]
+    return msgAndUpdateCmds ++ tagV vCmds
   let rendered ← appWithPropsPure spec spec.viewId #[← `(s)]
-  let cmds0 := msgAndUpdateCmds ++ #[
+  let vCmds0 ← withRef spec.body do return #[
     ← `(command| def $(spec.viewId) $[$pBinders:bracketedBinder]* (s : $(spec.stateId)) : Html $(spec.msgId) := $viewBody),
     ← `(command| def $renderId {parentMsg : Type} $[$pBinders:bracketedBinder]* (route : $(spec.msgId) → parentMsg) (s : $(spec.stateId)) : Html parentMsg := ($rendered).map route)]
+  let cmds0 := msgAndUpdateCmds ++ tagV vCmds0
   if !spec.outTy?.isNone || spec.hasEffects then return cmds0
   let compId := spec.id `_qed_toComponent; let compExpr ← appWithPropsPure spec compId
-  let cmds1 := cmds0 ++ #[
+  let cmds1 := cmds0 ++ tagV #[
     ← (match spec.keyF? with
       | some kf => `(command| def $(spec.id `_qed_renderTag) {parentMsg : Type} (p : $(spec.propsId)) (route : String → $(spec.msgId) → parentMsg) (s : $(spec.stateId)) (k : String := toString s.$(mkIdent kf.getId.eraseMacroScopes)) : Html parentMsg := ($rendered).map (route k))
       | none    => `(command| def $(spec.id `_qed_renderTag) {parentMsg : Type} (p : $(spec.propsId)) (route : $(spec.msgId) → parentMsg) (s : $(spec.stateId)) : Html parentMsg := ($rendered).map route)),
     ← `(command| $[$(spec.doc?):docComment]? def $compId $[$pBinders:bracketedBinder]* : Component $(spec.stateId) $(spec.msgId) := { update := $(← appWithPropsPure spec spec.updateId), view := $(← appWithPropsPure spec spec.viewId) })]
   let some kf := spec.keyF? | return cmds1
   let keyOfId := spec.id `keyOf
-  return cmds1 ++ #[
+  return cmds1 ++ tagV #[
     ← `(command| def $keyOfId (s : $(spec.stateId)) : String := toString s.$(mkIdent kf.getId.eraseMacroScopes)),
     ← `(command| def $(spec.id `updateKeyed) $[$pBinders:bracketedBinder]* (rows : Array $(spec.stateId)) (k : String) (msg : $(spec.msgId)) : Array $(spec.stateId) := Component.updateKeyed $compExpr $keyOfId rows k msg)]
 

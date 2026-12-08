@@ -46,11 +46,11 @@ def compIfLet             : Parser := node `Qed.compIfLet (atomic (symbol "let" 
 private def compIfCond    : Parser := node `Qed.compIfCond (atomic (symbol "if") >> (compIfLet <|> sepBy1 pExpr ","))
 private def compInvName   : Parser := node `Qed.compInvName (ident >> ":")
 private def compInvProveCaseP : Parser :=
-  posNode `Qed.compInvProveCase (atomic (kw "case" >> sepBy1 ident "," >> ":") >> checkColGt "expected indented proof tactics" >> Parser.Tactic.tacticSeq)
+  posNode `Qed.compInvProveCase (atomic (kw "case" >> sepBy1 ident "," >> ":") >> checkColGt "indented proof tactics" >> Parser.Tactic.tacticSeq)
 private def compInvProveClause : Parser :=
   node `Qed.compInvProveClause (
-    atomic (checkColGt "expected indented `prove:` block" >> identEq `prove >> ":") >>
-    checkColGt "expected indented proof tactics or `case <action>:` proofs" >>
+    atomic (checkColGt "indented `prove:` block" >> identEq `prove >> ":") >>
+    checkColGt "indented proof tactics or `case <action>:` proofs" >>
     (node `Qed.compInvProveCases (many1Indent compInvProveCaseP) <|> node `Qed.compInvProveTac Parser.Tactic.tacticSeq))
 def compInvariantClause : Parser := posNode `Qed.compInvariantClause (
   atomic (identEq `invariant >> compInvName) >> pExpr >> (
@@ -75,9 +75,9 @@ def compExampleClause : Parser := posNode `Qed.compExampleClause (
   atomic (symbol "example" >> ident) >>
   optional (checkNoWsBefore "" >> "(" >> commaSep1 compParam >> ")") >>
   optional (symbol "where" >> sepBy1 pExpr ",") >> ":" >>
-  (node `Qed.compExInline (checkLineEq >> sepBy1 compExStep "," >> "->" >> pExpr >>
+  (node `Qed.compExInline (checkLineEq "same-line `example` assertion" >> sepBy1 compExStep "," >> "->" >> pExpr >>
      optional (node `Qed.compExEmits (atomic (identEq `emits) >> pExpr))) <|>
-   node `Qed.compExBlock (checkColGt "expected indented `example` steps" >> many1Indent compExBlockItem)) >>
+   node `Qed.compExBlock (checkColGt "indented `example` steps" >> many1Indent compExBlockItem)) >>
   qedOptProof)
 
 private def compHeadDirective : Parser :=
@@ -94,15 +94,15 @@ def compClause : Parser :=
   posNode `Qed.compLetClause (atomic (symbol "let" >> optional (kw "mut") >> qedLetBinder >> optional (":" >> pType) >> "=") >> pExpr) <|>
   kwNode `Qed.compKeyClause `key ident <|>
   kwNode `Qed.compEventClause `event (ident >> compParamsOpt) <|>
-  kwNode `Qed.compStartClause `start ((checkLineEq <|> checkColGt) >> pExpr) <|>
-  kwNode `Qed.compRouteClause `route (optional ident >> optional (":" >> pType) >> "=" >> pExpr >> optional (":" >> many1 (checkColGt >> qedStmtCase))) <|>
+  kwNode `Qed.compStartClause `start ((checkLineEq "same-line `start` expression" <|> checkColGt "indented `start` expression") >> pExpr) <|>
+  kwNode `Qed.compRouteClause `route (optional ident >> optional (":" >> pType) >> "=" >> pExpr >> optional (":" >> many1 (checkColGt "indented `case` arm" >> qedStmtCase))) <|>
   posNode `Qed.compPortClause (atomic (identEq `port >> ident) >> (
     node `Qed.compPortOutTail (":" >> pType) <|>
     node `Qed.compPortInTail ("(" >> ident >> ":" >> pType >> ")" >> ":" >> qedSuite))) <|>
   posNode `Qed.compRpcQueryClause (atomic (identEq `query >> ident >> optional (":" >> pType) >> "=") >> ident >> "(" >> commaSep pExpr >> ")" >> optional compIfCond) <|>
   posNode `Qed.compSubscribeClause (
     atomic (identEq `subscribe >> ident >> "=") >> ident >> "(" >> commaSep pExpr >> ")" >> optional compIfCond >>
-    optional (indentedBlock "expected indented `subscribe` handlers" (
+    optional (indentedBlock "indented `subscribe` handlers" (
       reconnectClause `Qed.compSubReconnect <|>
       kwNode `Qed.compSubOnJoin `onJoin (optional (checkLineEq >> "(" >> qedBinder >> ")") >> ":" >> qedSuite) <|>
       kwNode `Qed.compSubOnMsg `onMessage ("(" >> qedBinder >> ")" >> ":" >> qedSuite) <|>
@@ -111,16 +111,16 @@ def compClause : Parser :=
     atomic (identEq `style >> ident) >> optional Qed.StyleDsl.styleExtendsClause >> ":" >> Qed.StyleDsl.cssBlockItems) <|>
   kwNode `Qed.compStylesheetClause `stylesheet strLit <|>
   posNode `Qed.compHeadClause (
-    atomic (identEq `head) >> indentedBlock "expected indented `head` directives"
-      (posNode `Qed.compHeadCase (atomic (kw "case") >> qedCasePats >> indentedBlock "expected indented `head` directives" compHeadDirective) <|> compHeadDirective)) <|>
+    atomic (identEq `head) >> indentedBlock "indented `head` directives"
+      (posNode `Qed.compHeadCase (atomic (kw "case") >> qedCasePats >> indentedBlock "indented `head` directives" compHeadDirective) <|> compHeadDirective)) <|>
   posNode `Qed.compFnClause (atomic (optional (kw "mut") >> identEq `fn) >> ident >> compParamsOpt >> optional ("->" >> pType) >> ":" >> qedSuite) <|>
   kwNode `Qed.compActionClause `action (ident >> compParamsOpt >> ":" >> qedSuite) <|>
   compInvAny
 
 def componentCmd : Parser := opaqueP (node `Qed.componentCmd (
   optional Command.docComment >>
-  withPosition (atomic (identEq `component >> ident >> ":") >> many (checkColGt >> compClause) >>
-    checkColGt >> identEq `view >> ":" >> (checkLineEq <|> checkColGt) >> pExpr >> many (checkColGt >> compInvAny))))
+  withPosition (atomic (identEq `component >> ident >> ":") >> many (checkColGt "indented `component` clause" >> compClause) >>
+    checkColGt "indented `component` clause or `view:`" >> identEq `view >> ":" >> (checkLineEq "same-line `view:` expression" <|> checkColGt "indented `view:` expression") >> pExpr >> many (checkColGt "indented `component` invariant or example" >> compInvAny))))
 
 end CompParsers
 

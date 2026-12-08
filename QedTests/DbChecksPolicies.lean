@@ -563,6 +563,105 @@ server stateless BuildJobSrv:
     call poll()
     expect ok(false)
 
+server stateless OidcSystemApi:
+  use db : PrincipalDb
+  let cronAudience = env("TEST_OIDC_AUDIENCE", "")
+  let cronEmail    = env("TEST_OIDC_EMAIL", "")
+  let ciSub        = env("TEST_CI_SUB", "")
+  invariant allRoutesAuthed: all r in routes: r.requiresAuth
+
+  post "/cron/oidc-cleanup":
+    requires system("cleanup",
+      oidc = "https://accounts.google.com",
+      audience = cronAudience,
+      email = cronEmail)
+    noHttp
+    let n = await db.deployments.where(r => r.status == "stale").delete()?
+    return json({ deleted = n })
+
+  post "/ci/oidc-deploy":
+    requires system("github",
+      oidc = "https://token.actions.githubusercontent.com",
+      audience = "https://api.example.com",
+      sub = ciSub,
+      header = "x-serverless-authorization")
+    let dep = await db.deployments.insert(id = "dep_oidc_1", ownerId = "alice", status = "queued")?
+    return json({ id = dep.id })
+
+  post "/ci/oidc-both":
+    requires system("github",
+      oidc = "https://accounts.google.com",
+      audience = "https://api.example.com",
+      email = "ci@proj.iam.gserviceaccount.com",
+      sub = "103948273615243546576")
+    let dep = await db.deployments.insert(id = "dep_oidc_2", ownerId = "alice", status = "queued")?
+    return json({ id = dep.id })
+
+  example oidcFailClosedAndHeaderChecks:
+    with db db.deployments = [{ id = "d1", ownerId = "alice", status = "stale" }]
+    post "/cron/oidc-cleanup"
+    expect status == 500
+    with env "TEST_OIDC_AUDIENCE" = "https://svc.example.com"
+    post "/cron/oidc-cleanup"
+    expect status == 500
+    with env "TEST_OIDC_EMAIL" = "scheduler@proj.iam.gserviceaccount.com"
+    post "/cron/oidc-cleanup"
+    expect status == 401
+    with header "authorization" = "Bearer unknown-tok"
+    post "/cron/oidc-cleanup"
+    expect status == 401
+    expect dbCount("deployments") == 1
+
+  example oidcEmailVerificationAndExpiry:
+    with db db.deployments = [{ id = "d1", ownerId = "alice", status = "stale" }]
+    with env "TEST_OIDC_AUDIENCE" = "https://svc.example.com"
+    with env "TEST_OIDC_EMAIL" = "scheduler@proj.iam.gserviceaccount.com"
+    with header "authorization" = "Bearer tok-unver"
+    with oidc "tok-unver" => { issuer = "https://accounts.google.com", audience = "https://svc.example.com", email = "scheduler@proj.iam.gserviceaccount.com" }
+    post "/cron/oidc-cleanup"
+    expect status == 401
+    with header "authorization" = "Bearer tok-wrong-email"
+    with oidc "tok-wrong-email" => { issuer = "https://accounts.google.com", audience = "https://svc.example.com", email = "evil@gmail.com", emailVerified = true }
+    post "/cron/oidc-cleanup"
+    expect status == 401
+    with header "authorization" = "Bearer tok-wrong-aud"
+    with oidc "tok-wrong-aud" => { issuer = "https://accounts.google.com", audience = "https://other.example.com", email = "scheduler@proj.iam.gserviceaccount.com", emailVerified = true }
+    post "/cron/oidc-cleanup"
+    expect status == 401
+    with header "authorization" = "Bearer tok-expired"
+    with oidc "tok-expired" => { issuer = "https://accounts.google.com", audience = "https://svc.example.com", email = "scheduler@proj.iam.gserviceaccount.com", emailVerified = true, exp = 1699999000 }
+    post "/cron/oidc-cleanup"
+    expect status == 401
+    with header "authorization" = "Bearer tok-outage"
+    with oidc "tok-outage" => error(503, "OIDC provider unavailable")
+    post "/cron/oidc-cleanup"
+    expect status == 503
+    with header "authorization" = "Bearer tok-good"
+    with oidc "tok-good" => { issuer = "https://accounts.google.com", audience = "https://svc.example.com", email = "scheduler@proj.iam.gserviceaccount.com", emailVerified = true }
+    post "/cron/oidc-cleanup"
+    expect status == 200
+    expect dbCount("deployments") == 0
+
+  example oidcSubCustomHeaderAndDualPin:
+    with env "TEST_CI_SUB" = "repo:myorg/myrepo:ref:refs/heads/main"
+    with oidc "gh-tok" => { issuer = "https://token.actions.githubusercontent.com", audience = "https://api.example.com", sub = "repo:myorg/myrepo:ref:refs/heads/main" }
+    with header "authorization" = "Bearer gh-tok"
+    post "/ci/oidc-deploy"
+    expect status == 401
+    with header "x-serverless-authorization" = "Bearer gh-tok"
+    post "/ci/oidc-deploy"
+    expect status == 200
+    expect dbCount("deployments") == 1
+    with header "authorization" = "Bearer bad-sub"
+    with oidc "bad-sub" => { issuer = "https://accounts.google.com", audience = "https://api.example.com", email = "ci@proj.iam.gserviceaccount.com", emailVerified = true, sub = "wrong-sub" }
+    post "/ci/oidc-both"
+    expect status == 401
+    with header "authorization" = "Bearer both-ok"
+    with oidc "both-ok" => { issuer = "https://accounts.google.com", audience = "https://api.example.com", email = "ci@proj.iam.gserviceaccount.com", emailVerified = true, sub = "103948273615243546576" }
+    post "/ci/oidc-both"
+    expect status == 200
+    expect dbCount("deployments") == 2
+
 -- Negative compile-time tests for Phase 2 principals & route guards
 bad_srv "`requires system(...)` is only supported on HTTP routes" [stateless] BadSystemOnRpc :
   use db : PrincipalDb || let s = env("S", "") ||
@@ -604,6 +703,46 @@ bad_srv "Database delete policy `PrincipalDb.deployments.delete` failed" [statel
   every 1s poll -> Bool!:
     let _ = await db.deployments.where(r => r.status == "stale").delete()?
     return true
+bad_srv "`oidc` issuer URL in `requires system(\"cron\", ...)` must start with `https://`" [stateless] BadOidcHttpIssuer :
+  use db : PrincipalDb ||
+  post "/hook":
+    requires system("cron", oidc = "http://accounts.google.com", audience = "https://api.example.com", email = "a@b.com")
+    return text("ok")
+bad_srv "`oidc = ...` in `requires system(\"cron\", ...)` requires `audience = ...`" [stateless] BadOidcMissingAud :
+  use db : PrincipalDb ||
+  post "/hook":
+    requires system("cron", oidc = "https://accounts.google.com", email = "a@b.com")
+    return text("ok")
+bad_srv "`oidc = ...` in `requires system(\"cron\", ...)` requires `email = ...` or `sub = ...`" [stateless] BadOidcMissingIdentity :
+  use db : PrincipalDb ||
+  post "/hook":
+    requires system("cron", oidc = "https://accounts.google.com", audience = "https://api.example.com")
+    return text("ok")
+bad_srv "`prefix`/`tolerance` are not valid with `oidc = ...`" [stateless] BadOidcWithTolerance :
+  use db : PrincipalDb ||
+  post "/hook":
+    requires system("cron", oidc = "https://accounts.google.com", audience = "https://api.example.com", sub = "s1", tolerance = 5m)
+    return text("ok")
+bad_srv "`audience`/`email`/`sub` are only valid with `oidc = ...`" [stateless] BadBearerWithAud :
+  use db : PrincipalDb || let s = env("S", "") ||
+  post "/hook":
+    requires system("cron", bearer = s, audience = "https://api.example.com")
+    return text("ok")
+bad_srv "`oidc` in `requires system(\"cron\", ...)` must be non-empty" [stateless] BadOidcEmptyIssuer :
+  use db : PrincipalDb ||
+  post "/hook":
+    requires system("cron", oidc = "", audience = "https://api.example.com", sub = "s1")
+    return text("ok")
+bad_srv "`header` in `requires system(\"cron\", ...)` must be a non-empty HTTP header name" [stateless] BadOidcBadHeader :
+  use db : PrincipalDb ||
+  post "/hook":
+    requires system("cron", oidc = "https://accounts.google.com", audience = "https://api.example.com", sub = "s1", header = "bad header")
+    return text("ok")
+bad_srv "unknown `secret` or `env` variable `missingAud`" [stateless] BadOidcUnknownAud :
+  use db : PrincipalDb ||
+  post "/hook":
+    requires system("cron", oidc = "https://accounts.google.com", audience = missingAud, sub = "s1")
+    return text("ok")
 bad_db_tbl "cannot combine `principal = ...` with `user`/`role`/`session`" BadMixedPrincipalEx docs :
   id : String primaryKey || policy read requires ctx.principal == .system("stripe") || example d1: id = "d1" ||
   example read badMix:
@@ -744,5 +883,30 @@ bad_db_tbl "cannot compile `policy update` on `items` to PostgreSQL RLS SQL" Bad
   policy read requires some(row.ownerId) == ctx.userId ||
   policy update requires some(old.ownerId) == ctx.userId and customOpaqueCheck(row.id)
 
+-- Regression: `noHttp` across all DB query wrappers (including chained `abbrev`s `dbCount`/`dbSumNat`/`dbSumInt`/`dbAggOpt`/`dbDelete` -> `dbRun` -> `dbRunChecked`)
+database NoHttpAllDb:
+  local
+  table metrics:
+    id : String primaryKey where 1 <= id.length <= 64
+    qty : Nat
+    delta : Int
+    tag : String
+    policy read, write requires true
+
+server stateless NoHttpAllApi:
+  use db : NoHttpAllDb
+  post "/all-db":
+    noHttp
+    let _ = await db.metrics.select()?
+    let _ = await db.metrics.where(r => r.tag == "a").findOne()?
+    let _ = await db.metrics.where(r => r.tag == "a").count()?
+    let _ = await db.metrics.where(r => r.tag == "a").sum(r => r.qty)?
+    let _ = await db.metrics.where(r => r.tag == "a").sum(r => r.delta)?
+    let _ = await db.metrics.where(r => r.tag == "a").min(r => r.qty)?
+    let _ = await db.metrics.where(r => r.tag == "a").max(r => r.qty)?
+    let _ = await db.metrics.where(r => r.tag == "a").delete()?
+    let _ = await db.metrics.insert(id = "m1", qty = 1, delta = -1, tag = "b")?
+    let _ = await db.metrics.where(r => r.tag == "b").updateOne({ qty = 2 })?
+    return text("ok")
 
 end DbChecks

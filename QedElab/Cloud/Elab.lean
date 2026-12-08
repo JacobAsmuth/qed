@@ -24,11 +24,11 @@ def deployRegionsClause : Parser := kwNode `Qed.Cloud.deployRegionsClause `regio
 def deployDomainClause : Parser := kwNode `Qed.Cloud.deployDomainClause `domain strLit
 def deployComputeClause : Parser := kwNode `Qed.Cloud.deployComputeClause `compute ident
 def deployTimeoutClause : Parser := kwNode `Qed.Cloud.deployTimeoutClause `timeout qedDurationLit
-def deployPreviewBlockClause : Parser := kwNode `Qed.Cloud.deployPreviewBlockClause `preview (indentedBlock "expected indented `preview:` clauses" deployPreviewClauseP)
+def deployPreviewBlockClause : Parser := kwNode `Qed.Cloud.deployPreviewBlockClause `preview (indentedBlock "indented `preview:` clauses" deployPreviewClauseP)
 def deployInvClause : Parser := posNode `Qed.Cloud.deployInvClause (namedInvBody >> qedOptProof)
 def deployClauseP : Parser := opaqueP (
   deployAppClause <|> deployRegionsClause <|> deployDomainClause <|> deployComputeClause <|> deployTimeoutClause <|> deployPreviewBlockClause <|> deployInvClause)
-def deployCmd : Parser := topBlockCmd `Qed.Cloud.deployCmd (identEq `deploy >> ident) "expected indented `deploy` clauses" (categoryParser `deployClause 0)
+def deployCmd : Parser := topBlockCmd `Qed.Cloud.deployCmd (identEq `deploy >> ident) "indented `deploy` clauses" (categoryParser `deployClause 0)
 end DeployParsers
 
 open Lean Elab Command Qed.Lang Qed.Server
@@ -159,7 +159,7 @@ def elabDeployCmd : CommandElab := fun stx => Qed.Lang.withQedPublicScope false 
         s!"`auth {ai.shortName}` uses `managed` auth (which enables the persona-switcher Preview IdP on previews), so `preview:` cannot set `protection public`.\n\nHint: Set `protection teamOnly` inside `preview:`."
       if let some issDef := ai.spec.issuerDefault? then
         failIf depIdent (isLocalhostUrl issDef) s!"`auth {ai.shortName}` has a loopback `issuer` default (`{issDef}`), which must not ship to production.\n\nHint: Switch to `managed [...]` or use `secret(...)` instead of a loopback `env(..., \"{issDef}\")` default for production deployments."
-  Lang.elabPureCmds (mkDeployHeaderCmdsPure doc? depIdent depName spec)
+  Lang.elabPureCmds (mkDeployHeaderCmdsPure doc? depIdent depName spec) (what := s!"deploy `{depName}`") (ref? := some depIdent.raw)
   if !p.invs.isEmpty then
     let specCId : Term := mkCIdent (fullDepName ++ `spec)
     let (compT, toT, regT, domT, prevT) ← Lang.runPQ do

@@ -80,6 +80,15 @@ server AuthApi:
   rpc approveInteractive() -> String!:
     requires auth(user), ctx.isSession, user.emailVerified
     return user.id
+  let sysOidcIssuer = env("QED_SYS_OIDC_ISSUER", "http://127.0.0.1:8001")
+  let sysOidcAud    = env("QED_SYS_OIDC_AUD", "sys-cron-aud")
+  let sysOidcEmail  = env("QED_SYS_OIDC_EMAIL", "admin@qed.dev")
+  post "/internal/oidc-cron":
+    requires system("cron", oidc = sysOidcIssuer, audience = sysOidcAud, email = sysOidcEmail)
+    return json({ ok = true, principal = "cron", isAuth = ctx.isAuthenticated })
+  post "/internal/oidc-serverless":
+    requires system("ci", oidc = sysOidcIssuer, audience = sysOidcAud, sub = "usr_admin", header = "x-serverless-authorization")
+    return json({ ok = true, principal = "ci" })
 /-- Documented app router. -/
 router AuthRoute:
   home      = "/"
@@ -96,6 +105,7 @@ fullstack AuthApp:
   title "Auth Test App"
 check_decls [CloudAuth.shortSession, CloudAuth.hasGoogle, CloudAuth.notManaged,
   Qed.Auth.validateJwtClaims_rejects_multi_aud_missing_azp, Qed.Auth.validateJwtClaims_rejects_wrong_azp,
+  Qed.Auth.validateJwtClaims_rejects_multi_aud_wrong_azp,
   Qed.Auth.validateJwtClaims_rejects_missing_iat, Qed.Auth.validateJwtClaims_rejects_future_iat,
   Qed.Auth.validateJwtClaims_rejects_stale_iat, Qed.Auth.validateJwtClaims_rejects_nbf,
   Qed.Auth.validateJwtClaims_rejects_wrong_nonce, Qed.Server.SetCookie.effective_host_invariants,

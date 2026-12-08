@@ -49,21 +49,22 @@ open Lean Meta Elab Tactic Qed.Verify.Core
       if ← closeLeaf g' then setGoals [] else setGoals [g']; discard <| tryTac (requireClosed := true) (Qed.Lang.runPQTactic `(tactic| qedAutoClose))
 
 @[noinline] private def runDischargeReachable (upd initT : Term) (nm : Ident) (labelLit : StrLit) : TacticM Unit := withFreshHeartbeatsT do
-  if let g0 :: _ ← getGoals then
-    if (← g0.withContext (Lean.instantiateMVars (← g0.getType))).getUsedConstants.contains ``Qed.optSat then
-      if ← tryCloseGroundKernel g0 (check := true) then replaceMainGoal []; return
-  let dynNames ← foldlMeta #[upd, initT] #[] fun acc raw =>
-    match extractHeadIdent? raw.raw with
-    | none => pure acc
-    | some idStx => return (← resolveCompUpdateUnfolds idStx).foldl (fun a n => if a.contains n then a else a.push n) acc
-  try
-    let solvedFast ← match ← getGoals with
-      | g0 :: _ => match ← buildFastReconThms? g0 (dynNames.filter (·.getString! == "_reconcileHoisted")) with
-          | some projSt => tryRestoreM false id (do runReachPass dynNames (dynNames.filter (·.getString! != "_reconcileHoisted")) (some projSt); return (← getGoals).isEmpty)
-          | none => pure false
-      | [] => pure false
-    unless solvedFast do runReachPass dynNames dynNames none
-  catch _ => pure ()
+  Qed.Diag.withInternalProverDiag s!"verifying example `{nm.getId}`" "reachability" (some nm) ["s"] do
+    if let g0 :: _ ← getGoals then
+      if (← g0.withContext (Lean.instantiateMVars (← g0.getType))).getUsedConstants.contains ``Qed.optSat then
+        if ← tryCloseGroundKernel g0 (check := true) then replaceMainGoal []; return
+    let dynNames ← foldlMeta #[upd, initT] #[] fun acc raw =>
+      match extractHeadIdent? raw.raw with
+      | none => pure acc
+      | some idStx => return (← resolveCompUpdateUnfolds idStx).foldl (fun a n => if a.contains n then a else a.push n) acc
+    try
+      let solvedFast ← match ← getGoals with
+        | g0 :: _ => match ← buildFastReconThms? g0 (dynNames.filter (·.getString! == "_reconcileHoisted")) with
+            | some projSt => tryRestoreM false id (do runReachPass dynNames (dynNames.filter (·.getString! != "_reconcileHoisted")) (some projSt); return (← getGoals).isEmpty)
+            | none => pure false
+        | [] => pure false
+      unless solvedFast do runReachPass dynNames dynNames none
+    catch _ => pure ()
   let lbl := labelLit.getString
   Qed.Diag.throwUnsolvedGoals m!"Example `{nm.getId}` failed to prove `{lbl}`:"
     m!"\n\nHint: Verify the action sequence reaches a state satisfying `{lbl}` (or strengthen the `where` preconditions for parametric examples)." (ref? := some nm)
@@ -83,9 +84,10 @@ def resolveInvIdent (invStx : Syntax) (compId : Name) : Ident :=
 
 /-- Elaborate a generated component verification theorem with an isolated heartbeat budget
     so large component definitions do not starve their `invariant` or `example` clauses. -/
-def elabIsolatedTheorem (cmd : CmdStx) : CommandElabM Unit := do
+def elabIsolatedTheorem (cmd : CmdStx) (ref? : Option Syntax := none) (what : String := "component verification") : CommandElabM Unit := do
   let saved ← IO.getNumHeartbeats; IO.setNumHeartbeats 0
-  try Elab.withEnableInfoTree false (elabCommand cmd) finally IO.setNumHeartbeats saved
+  let ref := ref?.getD cmd.raw
+  try Elab.withEnableInfoTree false (Qed.Diag.elabCmdWithContext ref what cmd) finally IO.setNumHeartbeats saved
 
 @[noinline] private def lowerCompExprs (mode : ExprMode) (xs : Array Syntax) : CommandElabM (Array Term) :=
   Lang.mapCmd xs (lowerCompExpr mode)
@@ -120,13 +122,14 @@ private def isForEachStyled (invStx tail : Syntax) : CommandElabM Bool := do
         unless pred.raw.isIdent do throwErrorAt invStx (if pf?.isSome then "specify `using <ChildInvariant>` when proving a custom predicate" else "specify `using <ChildInvariant>` for an inline `forEach` predicate")
         let cid : Ident := ⟨pred.raw⟩
         pure (← liftTermElabM (if isStyled then extractViewInvPred cid else extractInvPred cid), cid)
-  elabIsolatedTheorem (← Lang.runPQ do
+  let cmd ← Lang.runPQ do
     if isStyled then
       let rhs ← pf?.getDM `(by qedDischargeStyledForEach $(spec.viewId) $colField $childInv $invId $predToEmit)
       `(command| set_option linter.unusedSimpArgs false in theorem $invId:ident : ∀ m, ($predToEmit) ($(spec.viewId) m) = true := $rhs)
     else
       let rhs ← pf?.getDM `(by qedDischargeForEach $(spec.updateId) $childInv $invId $predToEmit)
-      `(command| theorem $invId:ident : ∀ m msg, (∀ c ∈ m.$colField, ($predToEmit) c) → (∀ c ∈ (InvTarget.proj ($(spec.updateId) m msg)).$colField, ($predToEmit) c) := $rhs))
+      `(command| theorem $invId:ident : ∀ m msg, (∀ c ∈ m.$colField, ($predToEmit) c) → (∀ c ∈ (InvTarget.proj ($(spec.updateId) m msg)).$colField, ($predToEmit) c) := $rhs)
+  elabIsolatedTheorem cmd (some invStx) s!"`forEach` invariant `{invId.getId}` on component `{spec.t.getId}`"
   if isStyled then return none
   try return some (← liftTermElabM (extractInvPred invId)) catch _ => return none
 
@@ -143,20 +146,23 @@ private def isForEachStyled (invStx tail : Syntax) : CommandElabM Bool := do
 @[noinline] private def elabViewInlineInv (spec : ComponentSpec) (invStx : Syntax) (invId : Ident)
     (rawClauses : Array Syntax) (clauses : Array Term) (assume? pf? : Option Term) : CommandElabM Unit := do
   let (vPred, predStr) ← mkViewPredAndStr invStx rawClauses clauses "empty view styling invariant"
+  let what := s!"view invariant `{invId.getId}` on component `{spec.t.getId}`"
   if spec.hasProps then
-    elabIsolatedTheorem (← Lang.runPQ do
+    let cmd ← Lang.runPQ do
       let rhs ← pf?.getDM `(by let _qed_hv := $(spec.viewId) p; change ∀ m, ($vPred) (_qed_hv m) = true; qedDischargeStyling _qed_hv $invId $(Syntax.mkStrLit predStr))
-      `(command| set_option linter.unusedSimpArgs false in theorem $invId:ident (p : $(spec.propsId)) : ∀ m, ($vPred) ($(spec.viewId) p m) = true := $rhs))
+      `(command| set_option linter.unusedSimpArgs false in theorem $invId:ident (p : $(spec.propsId)) : ∀ m, ($vPred) ($(spec.viewId) p m) = true := $rhs)
+    elabIsolatedTheorem cmd (some invStx) what
   else
     let assumePred? ← assume?.mapM fun a => if a.raw.isIdent then try liftTermElabM (extractInvPred ⟨a.raw⟩) catch _ => pure a else pure a
-    elabIsolatedTheorem (← Lang.runPQ do
+    let cmd ← Lang.runPQ do
       let prop ← match assumePred? with | some P => `(∀ m, ($P) m → ($vPred) ($(spec.viewId) m) = true) | none => `(∀ m, ($vPred) ($(spec.viewId) m) = true)
       let rhs ← pf?.getDM `(by qedDischargeStyling $(spec.viewId) $invId $(Syntax.mkStrLit predStr))
-      `(command| set_option linter.unusedSimpArgs false in theorem $invId:ident : $prop := $rhs))
+      `(command| set_option linter.unusedSimpArgs false in theorem $invId:ident : $prop := $rhs)
+    elabIsolatedTheorem cmd (some invStx) what
     let compFull := (← liftCoreM (resolveGlobalConstNoOverload spec.viewId)).getPrefix
     if (← getEnv).contains (compFull ++ `app_view_eq) then
       let saved ← get
-      try elabIsolatedTheorem (← Lang.runPQ (mkViewAppInvCmdPure spec invId compFull vPred assumePred?)) catch _ => set saved
+      try elabIsolatedTheorem (← Lang.runPQ (mkViewAppInvCmdPure spec invId compFull vPred assumePred?)) (some invStx) what catch _ => set saved
 
 def parseInvProve (optNode : Syntax) : CommandElabM (Option (Array (TSyntax ``Qed.qedProveCase)) × Option Term) := do
   if optNode.getNumArgs != 1 then return (none, none)
@@ -224,7 +230,7 @@ def parseInvProve (optNode : Syntax) : CommandElabM (Option (Array (TSyntax ``Qe
       return statePreds
     let clauses ← lowerCompExprs .propInv rawClauses
     let (pred, cmds) ← withRef invStx <| Lang.runPQ (mkStateInlineInvCmdsPure spec invId clauses using? prove? pf?)
-    withRef invStx <| Lang.foldlCmd cmds () fun _ c => elabIsolatedTheorem c
+    withRef invStx <| Lang.foldlCmd cmds () fun _ c => elabIsolatedTheorem c (some invStx) s!"invariant `{invId.getId}` on component `{spec.t.getId}`"
     return statePreds.push (pred, if !spec.hasProps && spec.mountable then some invId else none)
 
 private def lowerCompExRecOrExpr (node : Syntax) (validFields : Array Name) (kindLabel : String)
@@ -352,10 +358,11 @@ private def lowerCompExRecOrExpr (node : Syntax) (validFields : Array Name) (kin
   let lblStr := String.intercalate " and " (rawGoals.toList.map stxSnippet |>.filter (!·.isEmpty))
   let lbl := Syntax.mkStrLit (if lblStr.isEmpty then "target" else lblStr)
   let manualTac? := parseOptTacSeq (cl.getArg 6)
-  elabIsolatedTheorem (← Lang.runPQ (mkCompExampleCmdPure spec thmId parsedParams whereTerms propsTerm? initTerm goalTerm emitsRaw hasRpcReplies stepTerms lbl manualTac?))
+  let exCmd ← withRef cl <| Lang.runPQ (mkCompExampleCmdPure spec thmId parsedParams whereTerms propsTerm? initTerm goalTerm emitsRaw hasRpcReplies stepTerms lbl manualTac?)
+  elabIsolatedTheorem exCmd (some nameIdent.raw) s!"example `{nameIdent.getId}` on component `{spec.t.getId}`"
 
 @[noinline] def elabCompReachableAndWitnesses (spec : ComponentSpec) : CommandElabM Unit :=
-  Lang.foldlCmd spec.invariants () fun _ cl => if cl.getKind == ``compExampleClause then elabCompExampleClause spec cl else pure ()
+  Lang.foldlCmd spec.invariants () fun _ cl => if cl.getKind == ``compExampleClause then withRef cl (elabCompExampleClause spec cl) else pure ()
 
 end CompElab
 end Qed

@@ -57,6 +57,46 @@ private def testCryptoAndJwtCore (c : TestChecker) : IO Unit := do
           ("future iat", vcfgNoNonce, futureIatTok, nowSec), ("stale iat", vcfgNoNonce, staleIatTok, nowSec),
           ("future nbf", vcfgNoNonce, futureNbfTok, nowSec), ("crit header", vcfgNoNonce, critHdrTok, nowSec)] fun (lbl, cfg, tok, ts) => do
         c.check s!"JWT {lbl} rejected" (!(← verifyJwtWithKeys cfg #[jwk] tok ts).isOk)
+      -- System M2M OIDC: GCP Cloud Scheduler shape (`azp` = SA unique id != `aud`), caching, key rotation, 503 outage, 500 non-HTTPS
+      c.expectOk "ecP256Keygen rotated key succeeds" (← Prim.ecP256Keygen) fun (pkcs8_2, pubX2, pubY2) => do
+        let signWith (sk : ByteArray) (hdrJson claimsJson : Qed.Json) : IO String := do
+          let si := s!"{base64UrlEncode (Qed.Json.render hdrJson).toUTF8}.{base64UrlEncode (Qed.Json.render claimsJson).toUTF8}"
+          match ← Prim.ecP256Sign sk si.toUTF8 with | .ok sig => return s!"{si}.{base64UrlEncode sig}" | .error _ => return ""
+        let gcpTok ← signWith pkcs8 stdHdr (.obj [("iss", .str "https://accounts.google.com"), ("aud", .str "https://svc.a.run.app/cron"),
+          ("azp", .str "112233445566778899"), ("sub", .str "112233445566778899"), ("email", .str "scheduler@proj.iam.gserviceaccount.com"),
+          ("email_verified", .bool true), ("iat", Qed.toJson nowSec), ("exp", Qed.toJson (nowSec + 3600))])
+        let gcpMultiBadAzp ← signWith pkcs8 stdHdr (.obj [("iss", .str "https://accounts.google.com"), ("aud", .arr [.str "https://svc.a.run.app/cron", .str "https://other.run.app"]),
+          ("azp", .str "112233445566778899"), ("sub", .str "112233445566778899"), ("iat", Qed.toJson nowSec), ("exp", Qed.toJson (nowSec + 3600))])
+        let rotTok ← signWith pkcs8_2 (.obj [("alg", .str "ES256"), ("typ", .str "JWT"), ("kid", .str "k2")]) (.obj [("iss", .str "https://accounts.google.com"),
+          ("aud", .str "https://svc.a.run.app/cron"), ("sub", .str "sa_rot"), ("email", .str "scheduler@proj.iam.gserviceaccount.com"),
+          ("email_verified", .bool true), ("iat", Qed.toJson nowSec), ("exp", Qed.toJson (nowSec + 3600))])
+        let jwksFetches ← IO.mkRef (0 : Nat); let rotated ← IO.mkRef false
+        let gcpDisc := "{\"issuer\":\"https://accounts.google.com\",\"jwks_uri\":\"https://accounts.google.com/jwks\"}"
+        let jwk1 := s!"\{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":\"k1\",\"x\":\"{kp.xB64}\",\"y\":\"{kp.yB64}\"}"
+        let jwk2 := s!"\{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":\"k2\",\"x\":\"{base64UrlEncode pubX2}\",\"y\":\"{base64UrlEncode pubY2}\"}"
+        let mockGcp : HttpExecFn := fun _ url _ _ _ => do
+          if url == "https://accounts.google.com/.well-known/openid-configuration" then return .ok (200, gcpDisc.toUTF8, #[])
+          else if url == "https://accounts.google.com/jwks" then
+            jwksFetches.modify (· + 1)
+            let ks := if ← rotated.get then s!"[{jwk1},{jwk2}]" else s!"[{jwk1}]"
+            return .ok (200, s!"\{\"keys\":{ks}}".toUTF8, #[])
+          else return .error "unexpected URL"
+        let sysCache ← mkSystemOidcCache
+        c.expectOk "[sys-oidc-unit] GCP token with azp != aud accepted" (← verifySystemOidcJwt mockGcp (some sysCache) false "https://accounts.google.com" "https://svc.a.run.app/cron" gcpTok) fun cl =>
+          c.checkEq "[sys-oidc-unit] extracted sub/email/verified" (cl.sub, cl.email?, cl.emailVerified) ("112233445566778899", some "scheduler@proj.iam.gserviceaccount.com", true)
+        let r2 ← verifySystemOidcJwt mockGcp (some sysCache) false "https://accounts.google.com" "https://svc.a.run.app/cron" gcpTok
+        let f2 ← jwksFetches.get
+        c.check "[sys-oidc-unit] 2nd verification hits JWKS cache" (r2.isOk && f2 == 1)
+        rotated.set true
+        let r3 ← verifySystemOidcJwt mockGcp (some sysCache) false "https://accounts.google.com" "https://svc.a.run.app/cron" rotTok
+        let f3 ← jwksFetches.get
+        c.check "[sys-oidc-unit] unknown kid triggers JWKS refresh and verifies rotated key" (r3.isOk && f3 == 2)
+        let errCode (r : Except ApiError OidcTokenClaims) : Nat := match r with | .error e => e.code | .ok _ => 200
+        let failHttp : HttpExecFn := fun _ _ _ _ _ => pure (.error "connection refused")
+        c.checkEq "[sys-oidc-unit] multi-aud wrong azp rejected 401" (errCode (← verifySystemOidcJwt mockGcp (some sysCache) false "https://accounts.google.com" "https://svc.a.run.app/cron" gcpMultiBadAzp)) 401
+        c.checkEq "[sys-oidc-unit] alg:none rejected 401 without network" (errCode (← verifySystemOidcJwt failHttp none false "https://accounts.google.com" "https://svc.a.run.app/cron" noneTok)) 401
+        c.checkEq "[sys-oidc-unit] upstream JWKS failure returns 503" (errCode (← verifySystemOidcJwt failHttp none false "https://accounts.google.com" "https://svc.a.run.app/cron" gcpTok)) 503
+        c.checkEq "[sys-oidc-unit] http:// issuer fails closed 500 in prod" (errCode (← verifySystemOidcJwt mockGcp none false "http://127.0.0.1:8001" "https://svc.a.run.app/cron" gcpTok)) 500
     let badJwkAlg : Qed.Json := .obj [("kty", .str "EC"), ("crv", .str "P-256"), ("alg", .str "RS256"), ("x", .str kp.xB64), ("y", .str kp.yB64)]
     let badJwkOps : Qed.Json := .obj [("kty", .str "EC"), ("crv", .str "P-256"), ("key_ops", .arr [.str "sign"]), ("x", .str kp.xB64), ("y", .str kp.yB64)]
     let nulSubClaims : Qed.Json := .obj [("iss", .str "https://idp.test"), ("sub", .str "u\x00bad"), ("aud", .str "app"), ("exp", Qed.toJson (9999999999 : Nat)), ("iat", Qed.toJson (1700000000 : Nat))]
@@ -163,7 +203,8 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
             | .error e => c.check "AuthApp test DB migrated" false e; return
             | .ok _ => c.check "AuthApp test DB migrated" true
             withNativeServer c "AuthApp native server started cleanly" outDir #[("QED_AUTH_ISSUER", some issuerUrl), ("QED_AUTH_AUDIENCE", some "qed-cloud-test"),
-                ("QED_AUTH_CLIENT_ID", some "qed-cloud-test"), ("AUTH_NOTES_DB_URL", some authDbUrl)] (dev := true) (workers := 0) fun appProc => do
+                ("QED_AUTH_CLIENT_ID", some "qed-cloud-test"), ("QED_SYS_OIDC_ISSUER", some issuerUrl), ("QED_SYS_OIDC_AUD", some "sys-cron-aud"),
+                ("QED_SYS_OIDC_EMAIL", some "admin@qed.dev"), ("AUTH_NOTES_DB_URL", some authDbUrl)] (dev := true) (workers := 0) fun appProc => do
               c.checkStatus "unauthenticated /_qed/auth/me returns 401" (← httpReq appProc.port "GET" "/_qed/auth/me") 401
               c.checkHttp "GET /_qed/auth/login open-redirect test" (← httpReq appProc.port "GET" "/_qed/auth/login?returnTo=//evil.com") (status? := some 302)
                 (extra := fun r => let loc := (r.header? "location").getD ""; c.check "login redirects to dev-auth /authorize with PKCE S256" (loc.startsWith (issuerUrl ++ "/authorize") && loc.contains "code_challenge_method=S256"))
@@ -234,17 +275,37 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
                 if !unverifiedCookie.isEmpty then
                   c.checkRpcProto "whoamiUser succeeds for unverified session" (← authRpc "whoamiUser" none #[("Cookie", unverifiedCookie)]) "usr_unver:member"
                   c.checkStatus "approveInteractive rejects unverified email session (403)" (← authRpc "approveInteractive" none #[("Cookie", unverifiedCookie)]) 403
+              let mintDevTok (aud sub email : String) (verified : String := "1") (role : String := "member") : IO String := do
+                match ← postTokenForm [("grant_type", "direct_dev_token"), ("audience", aud), ("sub", sub), ("role", role), ("email", email), ("verified", verified)] with
+                | .ok r => return if r.status == 200 then ((Qed.Json.parse r.bodyStr).toOption.bind (·.strAt? "id_token")).getD "" else ""
+                | .error _ => return ""
               forList [("usr_bob", "member", 403, true), ("usr_root", "admin", 200, false)] fun (sub, role, checkAdminWant, checkWhoami) => do
-                let tok? := match ← postTokenForm [("grant_type", "direct_dev_token"), ("audience", "qed-cloud-test"), ("sub", sub), ("role", role), ("email", s!"{sub}@qed.dev")] with
-                  | .ok r => if r.status == 200 then (Qed.Json.parse r.bodyStr).toOption.bind (·.strAt? "id_token") else none | .error _ => none
-                match tok? with
-                | none => c.check s!"mint {role} ES256 JWT" false
-                | some jwt =>
-                    if checkWhoami then
-                      c.checkStatus s!"{role} Bearer ES256 JWT passes whoami (200)" (← authRpc "whoami" (some jwt)) 200
-                      c.checkRpcProto s!"{role} Bearer ES256 JWT passes whoamiUser" (← authRpc "whoamiUser" (some jwt)) s!"{sub}:{role}"
-                      c.checkStatus s!"{role} Bearer ES256 JWT rejected by ctx.isSession approveInteractive (403)" (← authRpc "approveInteractive" (some jwt)) 403
-                    c.checkStatus s!"{role} Bearer ES256 JWT adminAction ({checkAdminWant})" (← authRpc "adminAction" (some jwt)) checkAdminWant
+                let jwt ← mintDevTok "qed-cloud-test" sub s!"{sub}@qed.dev" "1" role
+                if jwt.isEmpty then c.check s!"mint {role} ES256 JWT" false
+                else
+                  if checkWhoami then
+                    c.checkStatus s!"{role} Bearer ES256 JWT passes whoami (200)" (← authRpc "whoami" (some jwt)) 200
+                    c.checkRpcProto s!"{role} Bearer ES256 JWT passes whoamiUser" (← authRpc "whoamiUser" (some jwt)) s!"{sub}:{role}"
+                    c.checkStatus s!"{role} Bearer ES256 JWT rejected by ctx.isSession approveInteractive (403)" (← authRpc "approveInteractive" (some jwt)) 403
+                  c.checkStatus s!"{role} Bearer ES256 JWT adminAction ({checkAdminWant})" (← authRpc "adminAction" (some jwt)) checkAdminWant
+              -- Live requires system(..., oidc = ...) routes coexisting with interactive user auth
+              let sysGoodTok ← mintDevTok "sys-cron-aud" "usr_admin" "admin@qed.dev" "1"
+              let sysUnverTok ← mintDevTok "sys-cron-aud" "usr_admin" "admin@qed.dev" "0"
+              let sysWrongEmailTok ← mintDevTok "sys-cron-aud" "usr_other" "other@qed.dev" "1"
+              let sysWrongAudTok ← mintDevTok "qed-cloud-test" "usr_admin" "admin@qed.dev" "1"
+              c.checkStatusAll [
+                ("[sys-oidc] missing Authorization rejected 401", httpReq appProc.port "POST" "/internal/oidc-cron", 401),
+                ("[sys-oidc] wrong audience (user-auth JWT) rejected 401", httpReq appProc.port "POST" "/internal/oidc-cron" #[("Authorization", s!"Bearer {sysWrongAudTok}")], 401),
+                ("[sys-oidc] unverified email rejected 401", httpReq appProc.port "POST" "/internal/oidc-cron" #[("Authorization", s!"Bearer {sysUnverTok}")], 401),
+                ("[sys-oidc] wrong email rejected 401", httpReq appProc.port "POST" "/internal/oidc-cron" #[("Authorization", s!"Bearer {sysWrongEmailTok}")], 401),
+                ("[sys-oidc] custom header rejects Authorization-only 401", httpReq appProc.port "POST" "/internal/oidc-serverless" #[("Authorization", s!"Bearer {sysGoodTok}")], 401),
+                ("[sys-oidc] custom header rejects wrong sub 401", httpReq appProc.port "POST" "/internal/oidc-serverless" #[("X-Serverless-Authorization", s!"Bearer {sysWrongEmailTok}")], 401)]
+              c.checkHttp "[sys-oidc] valid ES256 OIDC token accepted on /internal/oidc-cron (exempt from CSRF, strips cookie)"
+                (← httpReq appProc.port "POST" "/internal/oidc-cron" #[("Authorization", s!"Bearer {sysGoodTok}"), ("Origin", "https://scheduler.google.com"), ("Sec-Fetch-Site", "cross-site"), ("Cookie", sessionCookie)])
+                (bodyEq? := some "{\"ok\":true,\"principal\":\"cron\",\"isAuth\":false}")
+              c.checkHttp "[sys-oidc] valid ES256 OIDC token accepted on X-Serverless-Authorization"
+                (← httpReq appProc.port "POST" "/internal/oidc-serverless" #[("X-Serverless-Authorization", s!"Bearer {sysGoodTok}")])
+                (bodyEq? := some "{\"ok\":true,\"principal\":\"ci\"}")
               let chal := base64UrlEncode (← Prim.sha256 "correct-verifier-123".toUTF8)
               c.expectOk "PKCE authorize setup" (← httpReq devAuthPort "GET" s!"/authorize?auto=1&client_id=qed-cloud-test&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&state=s1&nonce=n1&code_challenge={chal}") fun r => do
                 let code := ((parseQueryParams (splitPathQuery ((r.header? "location").getD "")).2).lookup "code").getD ""
@@ -253,7 +314,7 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
             let prodSecret := "prod-oidc-test-secret-32-bytes-ok"
             let prodV2 ← signSessionCookieV2 prodSecret { userId := "usr_prod", claims := [("role", "admin"), ("email", "prod@qed.dev"), ("email_verified", "true")] } 3600
             withNativeServer c "AuthApp prod-mode native server started cleanly" outDir #[("QED_AUTH_ISSUER", some "https://idp.example.com"), ("QED_AUTH_AUDIENCE", some "qed-cloud-test"),
-                ("QED_AUTH_CLIENT_ID", some "qed-cloud-test"), ("QED_AUTH_SECRET", some prodSecret), ("AUTH_NOTES_DB_URL", some authDbUrl)] (dev := false) (workers := 1) fun prodProc => do
+                ("QED_AUTH_CLIENT_ID", some "qed-cloud-test"), ("QED_AUTH_SECRET", some prodSecret), ("QED_SYS_OIDC_ISSUER", some issuerUrl), ("AUTH_NOTES_DB_URL", some authDbUrl)] (dev := false) (workers := 1) fun prodProc => do
               let hostSessCk := s!"__Host-qed_session={prodV2}"
               c.checkHttp "[prod-oidc] /_qed/auth/me accepts __Host-qed_session with HSTS + sec headers + no-store + Vary"
                 (← httpReq prodProc.port "GET" "/_qed/auth/me" #[("Cookie", hostSessCk)])
@@ -263,6 +324,8 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
                 (contains := ["\"usr_prod\""])
               c.checkStatus "[prod-oidc] /_qed/auth/me rejects plain unprefixed qed_session (anti-fixation)"
                 (← httpReq prodProc.port "GET" "/_qed/auth/me" #[("Cookie", s!"qed_session={prodV2}")]) 401
+              c.checkStatus "[prod-oidc] /internal/oidc-cron fails closed 500 on http:// issuer in prod"
+                (← httpReq prodProc.port "POST" "/internal/oidc-cron" #[("Authorization", "Bearer a.b.c")]) 500
               c.checkHttp "[prod-oidc] POST logout clears __Host-qed_session with Secure + Clear-Site-Data"
                 (← httpReq prodProc.port "POST" "/_qed/auth/logout" #[("Cookie", hostSessCk), ("Origin", s!"http://127.0.0.1:{prodProc.port}")])
                 (headers := [("clear-site-data", some "\"cookies\", \"storage\", \"cache\""), ("vary", some Qed.Server.Http.fetchMetadataVary)])

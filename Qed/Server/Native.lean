@@ -436,6 +436,8 @@ structure NativeDbHooks where
 structure NativeOidcHooks where
   (initRuntime : Qed.Auth.OidcAuthSpec → List String → Bool → Option String → IO (Option Qed.Auth.Oidc.OidcRuntime))
   (verifyJwt : Qed.Auth.Oidc.OidcRuntime → String → IO (Option String × List (String × String) × AuthMethod))
+  (mkSystemCache : IO Qed.Auth.Oidc.SystemOidcCache)
+  (verifySystemJwt : Option Qed.Auth.Oidc.SystemOidcCache → Bool → String → String → String → IO (Except ApiError OidcTokenClaims))
   (handleRoute : Qed.Auth.Oidc.OidcRuntime → ParsedReqHead → String → String → List (String × String) → Option String → List (String × String) → Bool →
     Option (String → List (String × String) → IO (Except (Nat × String) (Array SetCookie))) → ByteArray → List (String × String) → IO (Option ByteArray))
 structure NativeCapabilities where (db? : Option NativeDbHooks := none) (oidc? : Option NativeOidcHooks := none) (outbound? : Option NativeOutboundHooks := none)
@@ -444,11 +446,13 @@ def NativeOutboundHooks.live : NativeOutboundHooks := { execHttp := fun c g ovs 
 def NativeOidcHooks.live : NativeOidcHooks := {
   initRuntime := fun s b d o => Qed.Auth.Oidc.initOidcRuntime s b d o
   verifyJwt := fun rt tok => do match ← Qed.Auth.Oidc.verifyOidcJwt execHttpCall rt tok with | .ok jc => return (some jc.sub, jc.flatClaims, .oidcJwt) | .error _ => return (none, [], .none)
+  mkSystemCache := Qed.Auth.Oidc.mkSystemOidcCache
+  verifySystemJwt := fun cache? dev iss aud tok => Qed.Auth.Oidc.verifySystemOidcJwt execHttpCall cache? dev iss aud tok
   handleRoute := fun rt req path query cookies user claims isHead onCb body corsHdrs => Qed.Auth.Oidc.handleAuthRoute execHttpCall rt req path query cookies user claims isHead onCb body corsHdrs }
 
 structure NativeSrvEnv where
   (caps : NativeCapabilities := {}) (gcpCache? : Option (Prim.StateBox (Array GcpTokenCacheEntry)) := none) (dbCache? : Option DbResolveCache := none)
-  (ssrfGuard : Bool := true) (devExtOverrides : List (String × String) := [])
+  (sysOidcCache? : Option Qed.Auth.Oidc.SystemOidcCache := none) (ssrfGuard : Bool := true) (devMode : Bool := false) (devExtOverrides : List (String × String) := [])
 
 inductive NativeSinkMode where
   | none | cookies (ref : IO.Ref (Array SetCookie)) | sse (ref : IO.Ref (Array SseEvent)) | ws (ref : IO.Ref Bool)
@@ -539,12 +543,16 @@ private def noDbErr : ApiError := ApiError.internal "database capability not ena
         let clean := String.ofList (pfx.toList.filter fun c => c.isAlphanum || c == '-' || c == '_')
         let dir := s!"{(← IO.getEnv "TMPDIR").getD "/tmp"}/{if clean.isEmpty then "qed-" else clean}{← Prim.randomHex 8}"
         IO.FS.createDirAll dir; return dir
+    | .verifyOidcJwt iss aud tok => runBlk sink <| match env.caps.oidc? with
+        | some h => h.verifySystemJwt env.sysOidcCache? env.devMode iss aud tok
+        | none => pure (.error (ApiError.internal "OIDC capability not enabled for this server"))
 
 def mkNativeSrvEnv (caps : NativeCapabilities) (primaryDb? : Option Db.DbConfig) (devMode : Bool)
     (devExtOverrides : List (String × String) := []) : IO NativeSrvEnv := do
   let gcpCache? ← if caps.outbound?.isSome then some <$> Prim.mkStateBox (#[] : Array GcpTokenCacheEntry) else pure none
   let dbCache? ← match caps.db? with | some db => db.mkCache primaryDb? | none => pure none
-  return { caps, gcpCache?, dbCache?, ssrfGuard := !devMode, devExtOverrides := if devMode then devExtOverrides else [] }
+  let sysOidcCache? ← match caps.oidc? with | some h => some <$> h.mkSystemCache | none => pure none
+  return { caps, gcpCache?, dbCache?, sysOidcCache?, ssrfGuard := !devMode, devMode, devExtOverrides := if devMode then devExtOverrides else [] }
 
 @[inline] def applySseEvents (res : Except ApiError (Option HttpResponse)) (sseEvs : Array SseEvent) : Except ApiError (Option HttpResponse) :=
   match res with
@@ -695,14 +703,15 @@ private def resolveAuthPrincipal (cfg : ServerConfig) (devMode : Bool) (oidcHook
   return (none, [], .none)
 private def buildRequestCtxReq (cfg : ServerConfig) (devMode : Bool) (req : ParsedReqHead) (clientIp : String)
     (body : ByteArray := ByteArray.empty) (oidcHooks? : Option NativeOidcHooks := none)
-    (oidcRt? : Option Qed.Auth.Oidc.OidcRuntime := none) (decodeTextBody : Bool := true) : IO RequestCtx := do
+    (oidcRt? : Option Qed.Auth.Oidc.OidcRuntime := none) (decodeTextBody : Bool := true) (skipUserAuth : Bool := false) : IO RequestCtx := do
   let bodyStr := if !decodeTextBody || body.isEmpty then "" else (String.fromUTF8? body).getD ""
   if !req.hasCookie && req.auth?.isNone then
     return { headers := req.headers.toList, cookies := [], bearerToken := none, auth := AuthToken.anonymous, clientIp, query := req.query, body := bodyStr }
   let cookies := if !req.hasCookie then [] else collectHeaderCookies req.headers
   let bearer? := match req.auth? with | some a => extractBearer a | none => none
-  let (userId?, claims, authMethod) ← resolveAuthPrincipal cfg devMode oidcHooks? oidcRt? bearer? cookies
-  let auth : AuthToken := match userId? with | some uid => AuthToken.ofUser uid claims authMethod | none => AuthToken.ofRaw .anonymous claims authMethod
+  let auth : AuthToken ← if skipUserAuth then pure AuthToken.anonymous else do
+    let (userId?, claims, authMethod) ← resolveAuthPrincipal cfg devMode oidcHooks? oidcRt? bearer? cookies
+    pure <| match userId? with | some uid => AuthToken.ofUser uid claims authMethod | none => AuthToken.ofRaw .anonymous claims authMethod
   return { headers := req.headers.toList, cookies, bearerToken := bearer?, auth, clientIp, query := req.query, body := bodyStr }
 
 private structure WireVariants where (headKA headClose body fullKA fullClose : ByteArray)
@@ -893,24 +902,23 @@ private def isBlockingRpcPath (methods : Array String) (pathOnly : String) (pfxB
     let ctx ← if !req.hasCookie && req.auth?.isNone then pure ({} : RequestCtx) else buildRequestCtxReq fs.loop.cfg fs.fm.devMode req clientIp body fs.caps.oidc? fs.oidcRt? false
     return ← handleFsSsrRoute fs req ctx isHead
   let isRpc := req.method == "POST" && pathOnly.startsWith fs.rpcPrefix
-  let ctx ← buildRequestCtxReq fs.loop.cfg fs.fm.devMode req clientIp body fs.caps.oidc? fs.oidcRt? (decodeTextBody := !isRpc)
+  let effMethod := if isHead then "GET" else req.method
+  let isNonCookie := !isRpc && !pathOnly.startsWith "/_qed/" && fs.httpDispatchFn?.isSome && (fs.fm.nonCookieHttpRoutes?.any (isRouteIn · effMethod pathOnly))
+  let ctx ← buildRequestCtxReq fs.loop.cfg fs.fm.devMode req clientIp body fs.caps.oidc? fs.oidcRt? (decodeTextBody := !isRpc) (skipUserAuth := isNonCookie)
   if pathOnly.startsWith "/_qed/auth/" then if let (some hooks, some rt) := (fs.caps.oidc?, fs.oidcRt?) then if let some r ← handleFsAuthRoute fs hooks rt req ctx pathOnly isHead body corsHdrs then return r
   if isRpc then return ← handleFsRpcRoute fs req ctx pathOnly isHead body corsHdrs
   if !pathOnly.startsWith "/_qed/" then if let some httpDispatchFn := fs.httpDispatchFn? then
-    let effMethod := if isHead then "GET" else req.method
-    let isNonCookie := fs.fm.nonCookieHttpRoutes?.any (isRouteIn · effMethod pathOnly)
     let isCsrfGated := isMutatingHttpMethod effMethod && !isNonCookie
     let routeSecCors := if isCsrfGated then mergeVaryHeader secCors fetchMetadataVary else secCors
     if isCsrfGated then
       if let .error (code, msg) := checkOriginAndFetchSite req fs.allowedOrigins? false "HTTP route" (!fs.fm.devMode) fs.allowDevLoopback then
         return formatTextParts code msg isHead req.keepAlive routeSecCors
-    let routeCtx := if isNonCookie && ctx.authMethod == .session then ctx.withAuth AuthToken.anonymous else ctx
-    let (hRes, cookies) ← httpDispatchFn routeCtx effMethod pathOnly
+    let (hRes, cookies) ← httpDispatchFn ctx effMethod pathOnly
     match hRes with
     | .error apiErr => return ← apiErrWireParts fs.fm.devMode req pathOnly apiErr cookies routeSecCors
     | .ok (some resp) =>
         let baseHdrs := addMissingHdrs resp.headers (if startsWithCI resp.contentType "text/html" then fs.htmlSecHdrs else fs.loop.prodSecHdrs)
-        let isPriv := routeCtx.isAuthenticated || !cookies.isEmpty || !resp.cookies.isEmpty
+        let isPriv := ctx.isAuthenticated || !cookies.isEmpty || !resp.cookies.isEmpty
         let extraHdrs := applyCorsHeaders (if isPriv then mergeVaryHeader baseHdrs "Cookie" else baseHdrs) corsHdrs
         let extraHdrs := if isCsrfGated then mergeVaryHeader extraHdrs fetchMetadataVary else extraHdrs
         let cc? := if isPriv && !resp.headers.any (fun (k, _) => eqCI k "cache-control") then some "private, no-store" else none

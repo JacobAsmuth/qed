@@ -616,7 +616,8 @@ private def diagnoseStyling (predStr : String) (vName : Name) : String × String
             let gHas ← Meta.mkFreshExprSyntheticOpaqueMVar (mkBoolEqTrue (← Meta.mkAppM (if fn.isConstOf ``Qed.testIdHasOneOf then ``Qed.hasTestId else ``Qed.hasTag) #[args[1]!, args[3]!]))
             let gMain ← Meta.mkFreshExprSyntheticOpaqueMVar tgt; g3.assign gMain; return [gHas.mvarId!, gMain.mvarId!]
         return [g3]
-  withOptions (fun o => maxRecDepth.set o (max (maxRecDepth.get o) 16384)) do forEachGoal fun _ => withFreshHeartbeatsT (runStyleReduce view)
+  Qed.Diag.withInternalProverDiag s!"verifying view invariant `{nm.getId}` in `{view.getId}`" "styling" (some nm) ["m"] do
+    withOptions (fun o => maxRecDepth.set o (max (maxRecDepth.get o) 16384)) do forEachGoal fun _ => withFreshHeartbeatsT (runStyleReduce view)
   let predStr := predLit.getString; let (label, diagnosis) := diagnoseStyling predStr view.getId
   Qed.Diag.throwUnsolvedGoals m!"{label} `{nm.getId}` failed in `{view.getId}`:\n  • `{predStr}` does not hold in every state"
     m!"\n\nHint: {diagnosis}" (ref? := some nm)

@@ -19,10 +19,10 @@ open Lean Elab Command Term Qed.Lang
 
 /-! ## Component Command Elaborator (`elabComponentCmd`) -/
 
-private def elabCmds (cs : Array CmdStx) : CommandElabM Unit :=
-  Lang.foldlCmd cs () fun _ c => elabCommand c
-private def elabCmdsNoInfo (cs : Array CmdStx) : CommandElabM Unit :=
-  Elab.withEnableInfoTree false (elabCmds cs)
+private def elabCmdsCtx (cs : Array (Syntax × String × CmdStx)) : CommandElabM Unit :=
+  Lang.foldlCmd cs () fun _ (ref, what, c) => Qed.Diag.elabCmdWithContext ref what c
+private def elabCmdsNoInfo (ref : Syntax) (what : String) (cs : Array CmdStx) : CommandElabM Unit :=
+  Elab.withEnableInfoTree false (Lang.foldlCmd cs () fun _ c => Qed.Diag.elabCmdWithContext ref what c)
 
 @[noinline] private def elabPureComponent (spec : ComponentSpec) (body' : Term) : CommandElabM Unit := do
   Lang.foldlCmd spec.mutFns () fun _ f =>
@@ -46,16 +46,17 @@ private def elabCmdsNoInfo (cs : Array CmdStx) : CommandElabM Unit :=
     let needsProps := !pBinders.isEmpty
     let vbs ← if needsProps then do pure #[← `(bracketedBinder| {$msgV : Type}), ← `(bracketedBinder| (p : $(spec.propsId) $msgV))] else do pure #[← `(bracketedBinder| {$msgV : Type})]
     return (← `(command| structure $(spec.propsId) ($msgV : Type) where $[$pBinders:structExplicitBinder]*), vbs, needsProps)
-  elabCommand propsCmd
+  Qed.Diag.elabCmdWithContext spec.t.raw s!"`Props` of component `{spec.t.getId}`" propsCmd
   if !spec.pureFns.isEmpty then
     let rwCtx ← mkRewriteCtx spec true (allowHoist := false)
     let rwPureFns ← Lang.mapCmd spec.pureFns fun f => do pure { f with stmts := ← Lang.mapCmd f.stmts (rewriteIn rwCtx false) }
-    elabCmds (← mkPureCompFnCmds { spec with fns := rwPureFns } pureFieldTys)
-  Lang.elabPureCmd do
+    elabCmdsCtx (← mkPureCompFnCmds { spec with fns := rwPureFns } pureFieldTys)
+  let viewCmd ← withRef spec.body <| Lang.runPQ do
     let propReadNames := spec.propNames ++ spec.slots.map (·.id.getId) ++ spec.binds.map (·.id.getId) ++ spec.events.map (·.id.getId) ++ (if spec.hasChildren then #[`children] else #[])
     let bodyWithLets ← bindMentionedLetsPure spec.lets body'
     let viewBody ← Lang.foldrPQ propReadNames bodyWithLets fun g acc => if mentionsIdent acc.raw g then let gId := mkIdent g; `(let $gId:ident := (p.$gId:ident); $acc) else pure acc
     `(command| $[$(spec.doc?):docComment]? @[inline] def $(spec.viewId) $[$viewBinders:bracketedBinder]* : Html $msgV := $viewBody)
+  Qed.Diag.elabCmdWithContext spec.body s!"`view:` of component `{spec.t.getId}`" viewCmd
   Lang.foldlCmd spec.invariants () fun _ invStx => do
     if invStx.getKind == ``compExampleClause || (invStx.getKind == ``compInvariantClause && (invStx.getArg 3).getKind == `Qed.compForEachTail) then
       throwErrorAt invStx "a pure component has no local state; `forEach` and `example` apply to stateful components"
@@ -65,10 +66,11 @@ private def elabCmdsNoInfo (cs : Array CmdStx) : CommandElabM Unit :=
     let invId := resolveInvIdent invStx spec.t.getId
     let rawClauses := #[invStx.getArg 2] ++ (tail.getArg 0).getArgs.map (·.getArg 1)
     let (vPred, predStr) ← mkViewPredAndStr invStx rawClauses (← Lang.mapCmd rawClauses (lowerCompExpr .val)) "empty view invariant"
-    elabIsolatedTheorem (← Lang.runPQ do
+    let invCmd ← withRef invStx <| Lang.runPQ do
       let vCall ← if needsProps then `($(spec.viewId) p) else `(($(spec.viewId) : Html $msgV))
       let rhs ← pf?.getDM `(by let _qed_hv := fun (_ : Unit) => $vCall; suffices ∀ u, ($vPred) (_qed_hv u) = true from this (); qedDischargeStyling _qed_hv $invId $(Syntax.mkStrLit predStr))
-      `(command| set_option linter.unusedSimpArgs false in theorem $invId:ident $[$viewBinders:bracketedBinder]* : ($vPred) $vCall = true := $rhs))
+      `(command| set_option linter.unusedSimpArgs false in theorem $invId:ident $[$viewBinders:bracketedBinder]* : ($vPred) $vCall = true := $rhs)
+    elabIsolatedTheorem invCmd (some invStx) s!"invariant `{invId.getId}` on component `{spec.t.getId}`"
   let info ← mkBaseCompInfo spec .pureView needsProps
   tryEmitStatelessValidView info.fullName needsProps info.rootTag? spec.t
   modifyEnv fun env => componentRegistry.addEntry env info
@@ -254,7 +256,7 @@ private def mkViewEqThmPure (thmId appId viewId stateId : Ident) : PureQuotM Cmd
       return (← liftMacroM (lowerCasePatAlts (c.getArg 1)), ← Lang.foldlCmd (c.getArg 3).getArgs.reverse pairT (applyOneHeadDir hmId stId))
     Lang.runPQ do let alts ← Lang.mapPQ altPairs fun (ps, b) => mkMatchAltFromAlts ps b; `(match $(rd.field):ident with $[$alts:matchAlt]*)
   let applied ← Lang.foldlCmd sharedDirs.reverse coreTail (applyOneHeadDir hmId stId)
-  return some (← Lang.runPQ do
+  return some (← withRef headStx <| Lang.runPQ do
     let fullBody ← `(let $hmId:ident : Qed.HeadMeta := {}; let $stId:ident : Nat := 200; $applied)
     `(command| set_option linter.unusedVariables false in def $(spec.id `headInfo) (s : $(spec.stateId)) : Qed.HeadMeta × Nat := $(← bindMentionedFieldsPure spec (mentionsIdent fullBody.raw) fullBody)))
 
@@ -358,32 +360,36 @@ private def withOpenNs {α : Type} (ns : Name) (k : CommandElabM α) : CommandEl
     specDispatches := acc.specDispatches, specNodes := acc.specNodes, specResolves := acc.specResolves
   } acc.hoisted acc.formDrafts acc.resetForms
   currentCompSessionRef.set spec.sessionField?
-  let errsBefore ← getErrorCount
-  if !spec.pureFns.isEmpty then elabCmds (← mkPureCompFnCmds spec ((spec.states ++ spec.props).map fun d => (d.id.getId, d.ty)))
+  let (errsBefore, tasksBefore) := (← getErrorCount, (← get).snapshotTasks.size)
+  let hasCompErrs : CommandElabM Bool := do
+    if (← getErrorCount) > errsBefore then return true
+    return Qed.Diag.hasNewSnapshotErrors (← get).snapshotTasks tasksBefore
+  if !spec.pureFns.isEmpty then elabCmdsCtx (← mkPureCompFnCmds spec ((spec.states ++ spec.props).map fun d => (d.id.getId, d.ty)))
   let (sites, spec) ← resolveInlineSiteCaptures spec acc.sites
   let msgAndUpd ← mkMsgAndUpdateCmds spec sites
-  Lang.elabPureCmds (mkViewCmdsPure spec rw.body msgAndUpd)
-  if (← getErrorCount) > errsBefore then return
+  elabCmdsCtx (← Lang.runPQ (mkViewCmdsPure spec rw.body msgAndUpd))
+  if ← hasCompErrs then return
   let (mountCmds, hasStart, hasLocalDef) ← mkCodecAndMountCmds spec rw.starts (Syntax.mkStrLit compNs.toString)
+  let compLbl := s!"component `{spec.t.getId}`"
   Lang.foldlCmd mountCmds () fun _ c => do
-    if (← getErrorCount) == errsBefore then Elab.withEnableInfoTree false (elabCommand c)
-  if (← getErrorCount) > errsBefore then return
+    if (← getErrorCount) == errsBefore then Elab.withEnableInfoTree false (Qed.Diag.elabCmdWithContext spec.t.raw compLbl c)
+  if ← hasCompErrs then return
   let isTopMount := spec.mountable && spec.outTy?.isNone && !spec.hasProps && !spec.hasSlotsOrKids
-  elabCmdsNoInfo (← mkCompQueriesAndSubsCmds spec isTopMount)
+  elabCmdsNoInfo spec.t.raw s!"queries/subscriptions of {compLbl}" (← mkCompQueriesAndSubsCmds spec isTopMount)
   if isTopMount then
-    if let some c ← mkCompHeadCmd? spec then elabCommand c
-    elabCmdsNoInfo (← mkSpecClassifyCmds spec)
+    if let some c ← mkCompHeadCmd? spec then Qed.Diag.elabCmdWithContext (spec.headClause?.getD spec.t.raw) s!"`head:` of {compLbl}" c
+    elabCmdsNoInfo spec.t.raw s!"speculative classifier of {compLbl}" (← mkSpecClassifyCmds spec)
   let stateInvEntries ← withOpenNs compNs (elabInlineInvariantsPhase spec false)
   let activeInvEntries := if (← getErrorCount) == errsBefore then stateInvEntries else #[]
   if (← getErrorCount) == errsBefore then withOpenNs compNs (elabCompReachableAndWitnesses spec)
   verifyPendingRpcChecks spec (activeInvEntries.map (·.1))
   if isTopMount then
-    if (← getErrorCount) == errsBefore then
+    if !(← hasCompErrs) then
       let (appCmds, eqCmd) ← mkCompAppCmds spec rw.body hasStart activeInvEntries
-      elabCmdsNoInfo appCmds
-      if (← getErrorCount) == errsBefore then Elab.withEnableInfoTree false (elabCommand eqCmd)
+      elabCmdsNoInfo spec.t.raw s!"app assembly of {compLbl}" appCmds
+      if !(← hasCompErrs) then Elab.withEnableInfoTree false (Qed.Diag.elabCmdWithContext spec.t.raw s!"view equivalence of {compLbl}" eqCmd)
   let _ ← withOpenNs compNs (elabInlineInvariantsPhase spec true)
-  Elab.withEnableInfoTree false <| Lang.elabPureCmds do Lang.mapPQ #[(`usedRpcs, allUsedRpcs), (`usedChannels, allUsedChannels)] fun (defName, pairs) => do
+  Lang.elabPureCmds (what := compLbl) (ref? := some spec.t.raw) do Lang.mapPQ #[(`usedRpcs, allUsedRpcs), (`usedChannels, allUsedChannels)] fun (defName, pairs) => do
     let ts ← Lang.mapPQ pairs fun (a, b) => `((($(Syntax.mkStrLit a), $(Syntax.mkStrLit b)) : String × String))
     `(command| def $(spec.id defName) : List (String × String) := [$[$ts],*])
   let baseInfo ← mkBaseCompInfo spec .stateful spec.hasProps

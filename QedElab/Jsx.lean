@@ -38,7 +38,7 @@ private def jsxCommentFn : ParserFn := fun c s =>
         | none => s.mkError "unterminated JSX comment `{/* ... */}`"
         | some pAfter =>
             let p3 := skipWs fuel pAfter
-            if p3.byteIdx >= n || p3.get input != '}' then s.mkError "expected `}` to close JSX comment `{/* ... */}`"
+            if p3.byteIdx >= n || p3.get input != '}' then s.mkError "`}` to close JSX comment `{/* ... */}`"
             else mkNodeToken `Qed.Jsx.jsxComment startPos true c (s.setPos (p3.next input))
 
 def jsxComment : Parser := { fn := jsxCommentFn }
@@ -50,7 +50,7 @@ def jsxLamParams : Parser :=
   node `Qed.Jsx.jsxLamMany (atomic ("(" >> commaSep (node `Qed.Lang.lamParam (qedLetBinder >> optional (":" >> categoryParser `qedType 0))) >> ")" >> "=>")) <|>
   node `Qed.Jsx.jsxLamOne  (atomic (qedBinder >> "=>"))
 def jsxStmtRow   : Parser := node `Qed.Jsx.jsxStmtRow (sepBy1 (categoryParser `qedStmt 0) ";" (symbol ";") true)
-def jsxStmtsBody : Parser := withPosition (many1 (notFollowedBy (symbol "}") "closing brace" >> checkColEq "expected aligned statement" >> jsxStmtRow))
+def jsxStmtsBody : Parser := withPosition (many1 (notFollowedBy (symbol "}") "closing brace" >> checkColEq "aligned statement" >> jsxStmtRow))
 
 def attrValStr   : Parser := node `Qed.Jsx.attrValStr strLit
 def attrValStmts : Parser := node `Qed.Jsx.attrValStmts ("{" >> optional jsxLamParams >> jsxStmtsBody >> "}")

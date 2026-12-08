@@ -18,14 +18,16 @@ open Lean Meta Elab Term
   if ty.isAppOfArity ``Except 2 then return (← whnf ty.getAppArgs[0]!).isConstOf ``ApiError else return false
 
 @[noinline] private def elabSrvGuard (kind : Nat) (errMsg : String) : TermElab := fun stx expectedType? => do
-  let e ← elabTerm (stx.getArg 1) (if kind == 0 then none else expectedType?); synthesizeSyntheticMVarsNoPostponing
+  let innerStx := stx.getArg 1
+  let ref := if innerStx.getPos?.isSome then innerStx else stx
+  let e ← elabTerm innerStx (if kind == 0 then none else expectedType?); synthesizeSyntheticMVarsNoPostponing
   let ty ← whnf (← inferType e)
   if kind == 0 then
-    if ty.isAppOf ``Except || ty.isAppOf ``Option then throwErrorAt stx m!"unhandled fallible or optional expression of type `{← ppExpr ty}`; append `?` to propagate or `catch` to handle"
+    if ty.isAppOf ``Except || ty.isAppOf ``Option then throwErrorAt ref m!"unhandled fallible or optional expression of type `{← ppExpr ty}`; append `?` to propagate or `catch` to handle"
     return ← ensureHasType (mkConst ``Unit) e
   if kind == 1 then
-    if ← isApiErrExcept ty then throwErrorAt stx m!"unhandled fallible `T!` value of type `{← ppExpr ty}`; append `?` to propagate errors or use `catch` to recover"
-  else if let some inner := ty.getAppArgs.back? then if ← isApiErrExcept (← whnf inner) then throwErrorAt stx errMsg
+    if ← isApiErrExcept ty then throwErrorAt ref m!"unhandled fallible `T!` value of type `{← ppExpr ty}`; append `?` to propagate errors or use `catch` to recover"
+  else if let some inner := ty.getAppArgs.back? then if ← isApiErrExcept (← whnf inner) then throwErrorAt ref errMsg
   return e
 
 @[noinline] def elabSrvEnsureUnit : TermElab := elabSrvGuard 0 ""

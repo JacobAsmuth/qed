@@ -15,15 +15,15 @@ private def authClaimLineP : Parser := posNode `Qed.Auth.authClaimLine (ident >>
 private def authOriginEntryP : Parser := posNode `Qed.Auth.authOriginEntry (atomic deployEnvName >> strLit)
 private def authOriginClauseP : Parser := kwNode `Qed.Auth.authOriginClause `origin (
   node `Qed.Auth.authOriginStr strLit <|>
-  node `Qed.Auth.authOriginMap (indentedBlock "expected indented `origin:` entries (`prod`, `staging`, `preview`, `dev`)" authOriginEntryP))
+  node `Qed.Auth.authOriginMap (indentedBlock "indented `origin:` entries (`prod`, `staging`, `preview`, `dev`)" authOriginEntryP))
 private def authClauseP : Parser :=
   posNode `Qed.Auth.authEnvClause (atomic (identEq `issuer <|> identEq `audience <|> identEq `clientId <|> identEq `clientSecret) >> qedEnvRef) <|>
   kwNode `Qed.Auth.authManagedClause `managed ("[" >> commaSep1 ident >> "]") <|> kwNode `Qed.Auth.authProvidersClause `providers ("[" >> commaSep ident >> "]") <|>
   kwNode `Qed.Auth.authSessionClause `session (identEq `ttl >> qedDurationLit) <|>
   authOriginClauseP <|>
-  kwNode `Qed.Auth.authClaimsClause `claims (indentedBlock "expected indented `claims:` fields" authClaimLineP) <|>
+  kwNode `Qed.Auth.authClaimsClause `claims (indentedBlock "indented `claims:` fields" authClaimLineP) <|>
   posNode `Qed.Auth.authInvClause namedInvBody
-def authCmd : Parser := topBlockCmd `Qed.Auth.authCmd (identEq `auth >> ident) "expected indented `auth` clauses" authClauseP
+def authCmd : Parser := topBlockCmd `Qed.Auth.authCmd (identEq `auth >> ident) "indented `auth` clauses" authClauseP
 end AuthParsers
 
 open Lean Elab Command Qed.Lang Qed.Server
@@ -85,7 +85,7 @@ private def claimTypeSpecs : Array (String × AuthClaimKind × String × String)
     ← `(command| $[$doc?:docComment]? structure $userTyId where $[$fStxs]* deriving Inhabited, DecidableEq, Repr),
     ← mkInst `instLawfulJsonUser ``Qed.LawfulJson (← mkAppC ``Qed.LawfulJson.iso #[mkCIdent ``inferInstance, toFn, fromFn, leftInv]),
     ← mkInst `instLawfulProtoUser ``Qed.LawfulProto (← mkAppC ``Qed.LawfulProto.ofEquiv #[toFn, fromFn, leftInv]),
-    ← noUnusedVarsPure (← `(command| def $fromLookupId ($uidId:ident : String) ($lookupId:ident : String → Option String) : $userTyId := { $[$lInits:structInstField],* })),
+    ← `(command| def $fromLookupId ($uidId:ident : String) ($lookupId:ident : String → Option String) : $userTyId := { $[$lInits:structInstField],* }),
     ← `(command| def $fromClaimsId (c : Qed.Auth.JwtClaims) : $userTyId := $fromLookupId c.sub c.claim),
     ← `(command| def $fromCtxId ($ctxId:ident : Qed.Server.RequestCtx) : Option $userTyId := ($ctxId).userId.map ($fromLookupId · ($ctxId).claim)),
     ← mkCtxThm `fromCtx_userId (← `(Option.some ($uId).id = ($ctxId).userId)) (← `(Qed.Auth.option_map_eq_some_elim h fun _ hu hf => hf ▸ hu.symm)),
@@ -166,7 +166,7 @@ private structure AuthParseAcc where
     providers := acc.providers.toList, sessionTtlSec := acc.sessionTtlSec,
     claims := acc.claims.toList.map fun cl => { name := cl.name, typeName := cl.typeName, defaultValue := cl.defaultStr },
     originDev? := acc.origins.dev, originPreview? := acc.origins.preview, originStaging? := acc.origins.staging, originProd? := acc.origins.prod }
-  elabPureCmds (mkAuthCmdsPure doc? authIdent authName acc.claims acc.secrets spec)
+  elabPureCmds (mkAuthCmdsPure doc? authIdent authName acc.claims acc.secrets spec) (what := s!"auth `{authName}`") (ref? := some authIdent.raw)
   if !acc.invs.isEmpty then
     let (cfgId, secId) : Term × Term := (mkCIdent (fullAuthName ++ `config), mkCIdent (fullAuthName ++ `secrets))
     let (provT, ttlT, mgdT, clmT) ← runPQ do return (← `(($cfgId).providers), ← `(($cfgId).sessionTtl), ← `(($cfgId).isManaged), ← `(($cfgId).claims))

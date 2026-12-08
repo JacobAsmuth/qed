@@ -81,7 +81,7 @@ private def takeRestOfLineFn (kind : Name) (mustColon : Bool) : ParserFn := fun 
 def cssBlockHeader : Parser := { fn := takeRestOfLineFn `Qed.StyleDsl.cssBlockHeader true }
 def cssDeclLine : Parser := { fn := takeRestOfLineFn `Qed.StyleDsl.cssDeclLine false }
 
-def cssBlockItems : Parser := skipCssWsAndComments >> many1 (checkColGt >> categoryParser `cssBlockItem 0)
+def cssBlockItems : Parser := skipCssWsAndComments >> many1 (checkColGt "indented CSS declaration or nested block" >> categoryParser `cssBlockItem 0)
 def cssNestedBlock : Parser := opaqueP (leadingNode `Qed.StyleDsl.cssNestedBlock maxPrec (withPosition (cssBlockHeader >> cssBlockItems)))
 def cssSimpleDecl  : Parser := opaqueP (leadingNode `Qed.StyleDsl.cssSimpleDecl maxPrec cssDeclLine)
 def styleExtendsClause : Parser := opaqueP (group (atomic (symbol "extends") >> sepBy1 Parser.ident ","))

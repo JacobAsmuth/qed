@@ -765,6 +765,8 @@ end Qed.Crypto
 
 namespace Qed.Server
 
+structure OidcTokenClaims where (iss sub : String) (aud : List String) (exp : Nat) (email? : Option String := none) (emailVerified : Bool := false) deriving Inhabited, DecidableEq, Repr
+
 inductive ServerEffect : Type where
   | httpCall (req : OutboundReq) | dbExec (cfg : Db.DbConfig) (q : Db.SqlQuery) (auth : AuthToken := AuthToken.anonymous) | dbExecDdl (cfg : Db.DbConfig)
   | dbTxBegin (cfg : Db.DbConfig) (auth : AuthToken := AuthToken.anonymous) | dbTxExec (cfg : Db.DbConfig) (txId : UInt64) (q : Db.SqlQuery)
@@ -779,6 +781,7 @@ inductive ServerEffect : Type where
   | procKill (handle : ProcHandle)
   | fsRead (path : String) | fsWrite (path : String) (data : ByteArray)
   | fsMkdirAll (path : String) | fsRemoveAll (path : String) | fsExists (path : String) | fsMktempDir (prefixStr : String)
+  | verifyOidcJwt (issuer audience token : String)
 
 @[reducible] def ServerEffect.Resp : ServerEffect → Type
   | .httpCall _ => Except ApiError OutboundResp | .dbExec _ _ _ | .dbTxExec _ _ _ => Except ApiError Db.DbResult
@@ -792,6 +795,7 @@ inductive ServerEffect : Type where
   | .fsRead _ => Except ApiError ByteArray
   | .fsWrite _ _ | .fsMkdirAll _ | .fsRemoveAll _ => Except ApiError Unit
   | .fsExists _ => Bool | .fsMktempDir _ => Except ApiError String
+  | .verifyOidcJwt _ _ _ => Except ApiError OidcTokenClaims
 
 class MonadServer (m : Type → Type) where exec : (eff : ServerEffect) → m eff.Resp
 
@@ -825,6 +829,7 @@ variable {m : Type → Type} [MonadServer m]
 @[reducible, inline] def fsRemoveAll (path : String) : m (Except ApiError Unit) := exec (.fsRemoveAll path)
 @[reducible, inline] def fsExists (path : String) : m Bool := exec (.fsExists path)
 @[reducible, inline] def fsMktempDir (prefixStr : String) : m (Except ApiError String) := exec (.fsMktempDir prefixStr)
+@[reducible, inline] def verifyOidcJwt (issuer audience token : String) : m (Except ApiError OidcTokenClaims) := exec (.verifyOidcJwt issuer audience token)
 end
 end MonadServer
 
@@ -886,37 +891,37 @@ variable {σ α β γ : Type} {Inv Inv₁ Inv₂ : σ → Prop} {A A₁ A₂ : P
   | .dbExec .. | .dbExecDdl _ | .dbTxBegin .. | .dbTxExec .. | .dbTxCommit .. | .dbTxRollback ..
   | .setCookie _ | .sendSse _ | .readEnv _ | .nowMs | .sleep _ | .randomHex _ | .randomBytes _ | .wsBroadcast ..
   | .aeadEncrypt .. | .aeadDecrypt .. | .procExec .. | .procSpawn .. | .procWait .. | .procKill _
-  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => false
+  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ | .verifyOidcJwt .. => false
 @[reducible, simp] def ServerEffect.isDecrypt : ServerEffect → Bool
   | .aeadDecrypt .. => true
   | .httpCall _ | .dbExec .. | .dbExecDdl _ | .dbTxBegin .. | .dbTxExec .. | .dbTxCommit .. | .dbTxRollback ..
   | .setCookie _ | .sendSse _ | .readEnv _ | .nowMs | .sleep _ | .randomHex _ | .randomBytes _ | .wsBroadcast ..
   | .aeadEncrypt .. | .procExec .. | .procSpawn .. | .procWait .. | .procKill _
-  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => false
+  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ | .verifyOidcJwt .. => false
 @[reducible, simp] def ServerEffect.isCrypto : ServerEffect → Bool
   | .aeadEncrypt .. | .aeadDecrypt .. => true
   | .httpCall _ | .dbExec .. | .dbExecDdl _ | .dbTxBegin .. | .dbTxExec .. | .dbTxCommit .. | .dbTxRollback ..
   | .setCookie _ | .sendSse _ | .readEnv _ | .nowMs | .sleep _ | .randomHex _ | .randomBytes _ | .wsBroadcast ..
   | .procExec .. | .procSpawn .. | .procWait .. | .procKill _
-  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => false
+  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ | .verifyOidcJwt .. => false
 @[reducible, simp] def ServerEffect.isDbWrite : ServerEffect → Bool
   | .dbExec _ q _ | .dbTxExec _ _ q => q.isWrite
   | .dbExecDdl _ => true
   | .httpCall _ | .dbTxBegin .. | .dbTxCommit .. | .dbTxRollback ..
   | .setCookie _ | .sendSse _ | .readEnv _ | .nowMs | .sleep _ | .randomHex _ | .randomBytes _ | .wsBroadcast ..
   | .aeadEncrypt .. | .aeadDecrypt .. | .procExec .. | .procSpawn .. | .procWait .. | .procKill _
-  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => false
+  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ | .verifyOidcJwt .. => false
 @[reducible, simp] def ServerEffect.isProc : ServerEffect → Bool
   | .procExec .. | .procSpawn .. | .procWait .. | .procKill _ => true
   | .httpCall _ | .dbExec .. | .dbExecDdl _ | .dbTxBegin .. | .dbTxExec .. | .dbTxCommit .. | .dbTxRollback ..
   | .setCookie _ | .sendSse _ | .readEnv _ | .nowMs | .sleep _ | .randomHex _ | .randomBytes _ | .wsBroadcast ..
   | .aeadEncrypt .. | .aeadDecrypt ..
-  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => false
+  | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ | .verifyOidcJwt .. => false
 @[reducible, simp] def ServerEffect.isFs : ServerEffect → Bool
   | .fsRead _ | .fsWrite .. | .fsMkdirAll _ | .fsRemoveAll _ | .fsExists _ | .fsMktempDir _ => true
   | .httpCall _ | .dbExec .. | .dbExecDdl _ | .dbTxBegin .. | .dbTxExec .. | .dbTxCommit .. | .dbTxRollback ..
   | .setCookie _ | .sendSse _ | .readEnv _ | .nowMs | .sleep _ | .randomHex _ | .randomBytes _ | .wsBroadcast ..
-  | .aeadEncrypt .. | .aeadDecrypt .. | .procExec .. | .procSpawn .. | .procWait .. | .procKill _ => false
+  | .aeadEncrypt .. | .aeadDecrypt .. | .procExec .. | .procSpawn .. | .procWait .. | .procKill _ | .verifyOidcJwt .. => false
 
 inductive ProgEffSpec {σ α : Type} (Inv : σ → Prop) (AllowAtomic : Prop) (Step : σ → σ → Prop) (EffOk : ServerEffect → Prop) (Post : α → Prop) : ThreadProg σ α → Prop where
   | pure (a : α) : Post a → ProgEffSpec Inv AllowAtomic Step EffOk Post (.pure a)
@@ -1481,44 +1486,28 @@ class ToSecretStr (α : Type) where toSecretStr : α → String
 inductive RouteAuthSpec where
   | hmacSha256 (headerName sigPrefix secretVal : String) | stripe (headerName : String) (toleranceSec : Nat) (secretVal : String)
   | headerSecret (headerName secretVal : String) | bearerSecret (secretVal : String)
+  | oidc (headerName issuer audience : String) (email? sub? : Option String)
 deriving Inhabited
 
 @[inline] def isHexSigByte (b : UInt8) : Bool := (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
-
-def trimBytesBy (p : UInt8 → Bool) (bs : List UInt8) : List UInt8 :=
-  ((bs.dropWhile p).reverse.dropWhile p).reverse
-
+def trimBytesBy (p : UInt8 → Bool) (bs : List UInt8) : List UInt8 := ((bs.dropWhile p).reverse.dropWhile p).reverse
 def stripPrefixBytes : List UInt8 → List UInt8 → Option (List UInt8)
-  | [], rest => some rest
-  | p :: ps, b :: bs => if p == b then stripPrefixBytes ps bs else none
-  | _ :: _, [] => none
-
+  | [], rest => some rest | p :: ps, b :: bs => if p == b then stripPrefixBytes ps bs else none | _ :: _, [] => none
 def splitFirstByteGo (sep : UInt8) (acc : List UInt8) : List UInt8 → Option (List UInt8 × List UInt8)
-  | [] => none
-  | b :: bs => if b == sep then some (acc.reverse, bs) else splitFirstByteGo sep (b :: acc) bs
-
+  | [] => none | b :: bs => if b == sep then some (acc.reverse, bs) else splitFirstByteGo sep (b :: acc) bs
 def lowerHexBytesGo (acc : List UInt8) : List UInt8 → Option (List UInt8)
-  | [] => some acc.reverse
-  | b :: bs => if isHexSigByte b then lowerHexBytesGo (asciiLowerByte b :: acc) bs else none
-
+  | [] => some acc.reverse | b :: bs => if isHexSigByte b then lowerHexBytesGo (asciiLowerByte b :: acc) bs else none
 def lowerHexBytes? : List UInt8 → Option (List UInt8)
-  | [] => none
-  | bs => lowerHexBytesGo [] bs
-
+  | [] => none | bs => lowerHexBytesGo [] bs
 def parseStrictU64BytesGo (maxVal : UInt64) (acc : UInt64) : List UInt8 → Option Nat
   | [] => some acc.toNat
   | b :: bs =>
       if b >= 48 && b <= 57 then
         let d : UInt64 := (b - 48).toUInt64
-        if d > maxVal || acc > (maxVal - d) / 10 then none
-        else parseStrictU64BytesGo maxVal (acc * 10 + d) bs
+        if d > maxVal || acc > (maxVal - d) / 10 then none else parseStrictU64BytesGo maxVal (acc * 10 + d) bs
       else none
-
 def parseStrictU64Bytes (bs : List UInt8) (maxVal : UInt64) : Option Nat :=
-  match trimBytesBy isOwsByte bs with
-  | [] => none
-  | digits => parseStrictU64BytesGo maxVal 0 digits
-
+  match trimBytesBy isOwsByte bs with | [] => none | digits => parseStrictU64BytesGo maxVal 0 digits
 def splitBytesGo (sep : UInt8) (cur : List UInt8) (acc : List (List UInt8)) : List UInt8 → List (List UInt8)
   | [] => (cur.reverse :: acc).reverse
   | b :: bs => if b == sep then splitBytesGo sep [] (cur.reverse :: acc) bs else splitBytesGo sep (b :: cur) acc bs
@@ -1551,35 +1540,47 @@ def anyConstEqHex (sigs : List ByteArray) (expBytes : ByteArray) (acc : Bool := 
 
 @[noinline, nospecialize] def verifyRouteAuthCheck {m : Type → Type} [Monad m] [MonadServer m] (spec : RouteAuthSpec) (ctx : RequestCtx) :
     m (Except ApiError Unit) :=
-  let keyBytes := trimBytesBy isAsciiWsByte (match spec with | .hmacSha256 _ _ s | .stripe _ _ s | .headerSecret _ s | .bearerSecret s => s).toByteArray.data.toList
-  let checkEqBytes (msg : String) (got exp : ByteArray) : Except ApiError Unit :=
-    if Qed.Crypto.constEqBytes got exp then .ok () else .error (ApiError.unauthorized msg)
-  if keyBytes.isEmpty then Pure.pure (.error (ApiError.internal "missing required authentication secret"))
-  else
-    let keyBa : ByteArray := ⟨keyBytes.toArray⟩
-    match spec with
-    | .headerSecret hdrName _ => Pure.pure <| (ctx.header hdrName).elim (.error (ApiError.unauthorized "unauthorized")) fun got =>
-        checkEqBytes "unauthorized" ⟨(trimBytesBy isAsciiWsByte got.toByteArray.data.toList).toArray⟩ keyBa
-    | .bearerSecret _ => Pure.pure <| (ctx.bearerToken.orElse fun _ => (ctx.header "authorization").bind extractBearer).elim (.error (ApiError.unauthorized "unauthorized")) fun tok =>
-        checkEqBytes "unauthorized" tok.toUTF8 keyBa
-    | .hmacSha256 hdrName sigPfx _ => Pure.pure <| (ctx.header hdrName).elim (.error (ApiError.unauthorized "invalid webhook signature")) fun hdr =>
-        match stripPrefixBytes sigPfx.toByteArray.data.toList (trimBytesBy isAsciiWsByte hdr.toByteArray.data.toList) with
-        | none => .error (ApiError.unauthorized "invalid webhook signature")
-        | some sigRaw =>
-            match lowerHexBytes? sigRaw with
-            | some hb =>
-                if hb.length != 64 then .error (ApiError.unauthorized "invalid webhook signature")
-                else checkEqBytes "invalid webhook signature" ⟨hb.toArray⟩ (Qed.Proto.encodeHex (Qed.Crypto.hmacSha256Bytes keyBa ctx.body.toUTF8)).toUTF8
+  match spec with
+  | .oidc hdrName issRaw audRaw emailRaw? subRaw? =>
+      let (iss, aud, email?, sub?) := (trimWs issRaw, trimWs audRaw, emailRaw?.map trimWs, subRaw?.map trimWs)
+      if iss.isEmpty || aud.isEmpty || (email?.isNone && sub?.isNone) || email?.any String.isEmpty || sub?.any String.isEmpty then
+        Pure.pure (.error (ApiError.internal "missing required OIDC authentication configuration"))
+      else
+        let tok? := match ctx.header hdrName with | some h => extractBearer h | none => if eqCI hdrName "authorization" then ctx.bearerToken else none
+        match tok? with
+        | none => Pure.pure (.error (ApiError.unauthorized "unauthorized"))
+        | some tok => MonadServer.verifyOidcJwt iss aud tok >>= fun r => Pure.pure <| r.bind fun c =>
+            if c.iss == iss && c.aud.contains aud && !c.sub.isEmpty &&
+               email?.all (fun em => c.emailVerified && c.email? == some em) && sub?.all (· == c.sub) then .ok ()
+            else .error (ApiError.unauthorized "unauthorized")
+  | other =>
+      let keyBytes := trimBytesBy isAsciiWsByte (match other with | .hmacSha256 _ _ s | .stripe _ _ s | .headerSecret _ s | .bearerSecret s => s | .oidc .. => "").toByteArray.data.toList
+      let checkEqBytes (msg : String) (got exp : ByteArray) : Except ApiError Unit :=
+        if Qed.Crypto.constEqBytes got exp then .ok () else .error (ApiError.unauthorized msg)
+      if keyBytes.isEmpty then Pure.pure (.error (ApiError.internal "missing required authentication secret"))
+      else
+        let keyBa : ByteArray := ⟨keyBytes.toArray⟩
+        match other with
+        | .headerSecret hdrName _ => Pure.pure <| (ctx.header hdrName).elim (.error (ApiError.unauthorized "unauthorized")) fun got =>
+            checkEqBytes "unauthorized" ⟨(trimBytesBy isAsciiWsByte got.toByteArray.data.toList).toArray⟩ keyBa
+        | .bearerSecret _ => Pure.pure <| (ctx.bearerToken.orElse fun _ => (ctx.header "authorization").bind extractBearer).elim (.error (ApiError.unauthorized "unauthorized")) fun tok =>
+            checkEqBytes "unauthorized" tok.toUTF8 keyBa
+        | .hmacSha256 hdrName sigPfx _ => Pure.pure <| (ctx.header hdrName).elim (.error (ApiError.unauthorized "invalid webhook signature")) fun hdr =>
+            match stripPrefixBytes sigPfx.toByteArray.data.toList (trimBytesBy isAsciiWsByte hdr.toByteArray.data.toList) with
             | none => .error (ApiError.unauthorized "invalid webhook signature")
-    | .stripe hdrName toleranceSec _ =>
-        match (ctx.header hdrName).bind parseStripeSigHdr with
-        | none => Pure.pure (.error (ApiError.unauthorized "invalid Stripe signature"))
-        | some (ts, v1s) => MonadServer.nowMs >>= fun nowMs => Pure.pure <|
-            let nowSec := nowMs.toNat / 1000
-            if (if nowSec >= ts then nowSec - ts else ts - nowSec) > toleranceSec then .error (ApiError.unauthorized "expired Stripe signature")
-            else if anyConstEqHex v1s (Qed.Proto.encodeHex (Qed.Crypto.hmacSha256Bytes keyBa ⟨(Qed.Str.natDigitsBytesAux (ts + 1) ts (46 :: ctx.body.toByteArray.data.toList)).toArray⟩)).toUTF8 then
-              .ok ()
-            else .error (ApiError.unauthorized "invalid Stripe signature")
+            | some sigRaw => match lowerHexBytes? sigRaw with
+                | some hb => if hb.length != 64 then .error (ApiError.unauthorized "invalid webhook signature")
+                    else checkEqBytes "invalid webhook signature" ⟨hb.toArray⟩ (Qed.Proto.encodeHex (Qed.Crypto.hmacSha256Bytes keyBa ctx.body.toUTF8)).toUTF8
+                | none => .error (ApiError.unauthorized "invalid webhook signature")
+        | .stripe hdrName toleranceSec _ =>
+            match (ctx.header hdrName).bind parseStripeSigHdr with
+            | none => Pure.pure (.error (ApiError.unauthorized "invalid Stripe signature"))
+            | some (ts, v1s) => MonadServer.nowMs >>= fun nowMs => Pure.pure <|
+                let nowSec := nowMs.toNat / 1000
+                if (if nowSec >= ts then nowSec - ts else ts - nowSec) > toleranceSec then .error (ApiError.unauthorized "expired Stripe signature")
+                else if anyConstEqHex v1s (Qed.Proto.encodeHex (Qed.Crypto.hmacSha256Bytes keyBa ⟨(Qed.Str.natDigitsBytesAux (ts + 1) ts (46 :: ctx.body.toByteArray.data.toList)).toArray⟩)).toUTF8 then .ok ()
+                else .error (ApiError.unauthorized "invalid Stripe signature")
+        | .oidc .. => Pure.pure (.error (ApiError.internal "missing required OIDC authentication configuration"))
 
 @[noinline, nospecialize] def verifyRouteAuth {m : Type → Type} [Monad m] [MonadServer m] (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) :
     m (Except ApiError { c : RequestCtx // c.principal = p }) :=
@@ -1593,8 +1594,7 @@ theorem verifyRouteAuth_bind {σ β : Type} (p : Principal) (spec : RouteAuthSpe
       (verifyRouteAuthCheck spec ctx >>= fun r => match r with
         | .error e => k (.error e)
         | .ok () => k (.ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.principal_withAuth, AuthToken.ofPrincipal]⟩)) := by
-  unfold verifyRouteAuth
-  rw [threadProg_bind_assoc]
+  unfold verifyRouteAuth; rw [threadProg_bind_assoc]
   exact congrArg (ThreadProg.bind (verifyRouteAuthCheck spec ctx)) (funext fun r => by cases r <;> rfl)
 
 theorem verifyRouteAuth_bind_auth {σ β : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx)
@@ -1605,14 +1605,22 @@ theorem verifyRouteAuth_bind_auth {σ β : Type} (p : Principal) (spec : RouteAu
         | .ok () => k (.ok ⟨ctx.withAuth (AuthToken.ofPrincipal p), by simp [RequestCtx.withAuth, AuthToken.ofPrincipal]⟩)) :=
   verifyRouteAuth_bind p spec ctx k
 
-private theorem noAtomic_verifyRouteAuthCheck {σ : Type} (spec : RouteAuthSpec) (ctx : RequestCtx) :
-    NoAtomic (verifyRouteAuthCheck (m := ThreadProg σ) spec ctx) := by
+private theorem progEffSpec_verifyRouteAuthCheck {σ : Type} {Inv : σ → Prop} {A : Prop} {Step : σ → σ → Prop} {EffOk : ServerEffect → Prop}
+    (spec : RouteAuthSpec) (ctx : RequestCtx) (hNow : EffOk .nowMs) (hOidc : ∀ i a t, EffOk (.verifyOidcJwt i a t)) :
+    ProgEffSpec Inv A Step EffOk (fun _ => True) (verifyRouteAuthCheck (m := ThreadProg σ) spec ctx) := by
   unfold verifyRouteAuthCheck; cases spec with
-  | headerSecret _ _ | bearerSecret _ | hmacSha256 _ _ _ => dsimp only; split <;> exact .pure _
-  | stripe _ _ _ => dsimp only; split <;> first | exact .pure _ | (split <;> first | exact .pure _ | exact noAtomic_exec_map _ _)
+  | oidc _ _ _ _ _ => dsimp only; split <;> first | exact .pure _ trivial | (split <;> first | exact .pure _ trivial | exact .io _ _ (hOidc _ _ _) fun _ => .pure _ trivial)
+  | headerSecret _ _ | bearerSecret _ | hmacSha256 _ _ _ => dsimp only; split <;> exact .pure _ trivial
+  | stripe _ _ _ => dsimp only; split <;> first | exact .pure _ trivial | (split <;> first | exact .pure _ trivial | exact .io _ _ hNow fun _ => .pure _ trivial)
+
+theorem progEffSpec_verifyRouteAuth_bind {σ α : Type} {Inv : σ → Prop} {A : Prop} {Step : σ → σ → Prop} {EffOk : ServerEffect → Prop} {Post : α → Prop}
+    (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) (k : Except ApiError { c : RequestCtx // c.principal = p } → ThreadProg σ α)
+    (hNow : EffOk .nowMs) (hOidc : ∀ i a t, EffOk (.verifyOidcJwt i a t)) (hk : ∀ r, ProgEffSpec Inv A Step EffOk Post (k r)) :
+    ProgEffSpec Inv A Step EffOk Post (verifyRouteAuth p spec ctx >>= k) := by
+  rw [verifyRouteAuth_bind]; exact (progEffSpec_verifyRouteAuthCheck spec ctx hNow hOidc).bind fun r _ => by cases r <;> exact hk _
 
 instance {σ : Type} (p : Principal) (spec : RouteAuthSpec) (ctx : RequestCtx) : SafeIO (verifyRouteAuth (m := ThreadProg σ) p spec ctx) :=
-  ⟨noAtomic_bind (noAtomic_verifyRouteAuthCheck spec ctx) fun _ => .pure _⟩
+  ⟨noAtomic_bind (progEffSpec_verifyRouteAuthCheck spec ctx trivial fun _ _ _ => trivial) fun _ => .pure _⟩
 
 theorem verifyRouteAuth_nonUser_userId_system (ctx : RequestCtx) (name : String) :
     (ctx.withAuth (AuthToken.ofPrincipal (.system name))).userId = none := by

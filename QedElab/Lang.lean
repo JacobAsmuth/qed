@@ -178,8 +178,8 @@ def qedIndex  : TrailingParser := opaqueP (trailP `Qed.Lang.qedIndex  90 (checkN
 def checkTailHasNewline : Parser := { fn := fun _ s =>
   let prev := if s.stxStack.size > 0 then s.stxStack.back else .missing
   match prev.getTailInfo with
-  | .original _ _ trailing _ => if trailing.contains '\n' then s else s.mkError "expected newline"
-  | _ => s.mkError "expected newline" }
+  | .original _ _ trailing _ => if trailing.contains '\n' then s else s.mkError "newline"
+  | _ => s.mkError "newline" }
 def qedProj   : TrailingParser := opaqueP (trailP `Qed.Lang.qedProj   90 (
   (checkNoWsBefore "" <|> (checkTailHasNewline >> checkColGt)) >> "." >> checkNoWsBefore "" >> (rawIdent <|> fieldIdx)))
 def qedUnwrap : TrailingParser := opaqueP (trailP `Qed.Lang.qedUnwrap 90 (checkNoWsBefore "" >> symbol "?"))
@@ -234,15 +234,15 @@ def mkIfChainP (k elifK : Name) (colP bodyP : Parser) (wrapPos : Parser → Pars
 def qedExprLet   : Parser := leadP `Qed.Lang.qedExprLet   (withPosition (symbol "let" >> qedLetBinder >> optional (":" >> pType) >> "=" >> pExpr >> ";" >> pExpr)) 10
 def qedExprIf    : Parser := mkIfChainP `Qed.Lang.qedExprIf `Qed.Lang.exprElif checkColGe pExpr withPositionAfterLinebreak 10
 def qedExprFor   : Parser := leadP `Qed.Lang.qedExprFor   (withPosition (atomic (symbol "for" >> pPat >> symbol "in") >> pExpr >> ":" >> pExpr)) 10
-def qedExprMatch : Parser := leadP `Qed.Lang.qedExprMatch (withPosition (symbol "match" >> sepBy1 pExpr "," >> ":" >> many1 (checkColGt >> node `Qed.Lang.qedExprCase (withPosition (atomic (kw "case") >> qedCasePats >> ":" >> pExpr))))) 10
+def qedExprMatch : Parser := leadP `Qed.Lang.qedExprMatch (withPosition (symbol "match" >> sepBy1 pExpr "," >> ":" >> many1 (checkColGt "indented `case` arm" >> node `Qed.Lang.qedExprCase (withPosition (atomic (kw "case") >> qedCasePats >> ":" >> pExpr))))) 10
 def qedExprCtrlP : Parser := opaqueP (qedExprLet <|> qedExprIf <|> qedExprFor <|> qedExprMatch)
 
 def qedOptProof : Parser := optional (
-  node `Qed.fnProofProve (atomic (checkColGt "expected indented `prove:` block" >> identEq `prove >> ":") >> checkColGt "expected indented proof tactics" >> Parser.Tactic.tacticSeq))
+  node `Qed.fnProofProve (atomic (checkColGt "indented `prove:` block" >> identEq `prove >> ":") >> checkColGt "indented proof tactics" >> Parser.Tactic.tacticSeq))
 
 def qedInlineOrIndent (msg : String) (itemP : Parser) : Parser :=
-  node `Qed.Lang.inlineItems (checkLineEq >> sepBy1 itemP ",") <|>
-  node `Qed.Lang.indentItems (checkColGt msg >> many1Indent (node `Qed.Lang.indentRow (sepBy1 itemP ",")))
+  node `Qed.Lang.inlineItems (checkLineEq ("same-line " ++ msg) >> sepBy1 itemP ",") <|>
+  node `Qed.Lang.indentItems (checkColGt ("indented " ++ msg) >> many1Indent (node `Qed.Lang.indentRow (sepBy1 itemP ",")))
 
 def extractInlineOrIndent (body : Syntax) : Array Syntax :=
   if body.getKind == `Qed.Lang.inlineItems then (body.getArg 0).getSepArgs
@@ -269,13 +269,13 @@ def qedSuiteWithHeader (msg : String) (headerP? : Option Parser := none) (allowI
   let stmt := categoryParser `qedStmt 0
   let indentP := checkColGt msg >> withPosition (match headerP? with
     | some hp => many (atomic (checkColEq "header" >> hp)) >> many1 (checkColEq "statement" >> stmt)
-    | none => many1 (checkColEq "expected aligned statement" >> stmt))
-  if allowInline then (if headerP?.isSome then checkLineEq >> pushNone >> sepBy1 stmt ";" else checkLineEq >> sepBy1 stmt ";") <|> indentP else indentP
+    | none => many1 (checkColEq "aligned statement" >> stmt))
+  if allowInline then (if headerP?.isSome then checkLineEq "same-line statement" >> pushNone >> sepBy1 stmt ";" else checkLineEq "same-line statement" >> sepBy1 stmt ";") <|> indentP else indentP
 
-def qedSuite : Parser := node `Qed.Lang.suite (qedSuiteWithHeader "expected indented block")
+def qedSuite : Parser := node `Qed.Lang.suite (qedSuiteWithHeader "indented block")
 def qedForInvStart : Parser := kw "invariant" >> notFollowedBy (qedAssignOp <|> symbol "(" <|> symbol ".") "invariant"
 def qedForInv : Parser := posNode `Qed.Lang.qedForInv (qedForInvStart >> sepBy1 pExpr "," >> qedOptProof)
-def qedForSuite : Parser := node `Qed.Lang.forSuite (qedSuiteWithHeader "expected indented block" (some (lookahead qedForInvStart >> qedForInv)))
+def qedForSuite : Parser := node `Qed.Lang.forSuite (qedSuiteWithHeader "indented block" (some (lookahead qedForInvStart >> qedForInv)))
 def qedStmtCase : Parser := posNode `Qed.Lang.qedStmtCase (atomic (kw "case") >> qedCasePats >> ":" >> qedSuite)
 def qedLetPredict : Parser :=
   node `Qed.Lang.letPredictBlock (checkColGe >> withPosition (atomic (kw "predict" >> ":") >> qedSuite)) <|>
@@ -284,7 +284,7 @@ def qedLetClause : Parser := qedLetPredict <|>
   node `Qed.Lang.letOnConfirm (checkColGe >> withPosition (atomic (kw "onConfirm" >> ":") >> qedSuite)) <|>
   node `Qed.Lang.letRollback  (checkColGe >> withPosition (atomic (kw "rollback" >> optional (checkLineEq >> "(" >> qedBinder >> ")") >> ":") >> qedSuite)) <|>
   node `Qed.Lang.letCatch     (atomic (checkColGe >> kw "catch" >> notFollowedBy qedAssignOp "assignment") >>
-    (node `Qed.Lang.catchArms (":" >> many1 (checkColGt >> qedStmtCase)) <|> node `Qed.Lang.catchSingle (qedBinder >> ":" >> qedSuite)))
+    (node `Qed.Lang.catchArms (":" >> many1 (checkColGt "indented `case` arm" >> qedStmtCase)) <|> node `Qed.Lang.catchSingle (qedBinder >> ":" >> qedSuite)))
 
 partial def patToLetBinder? (top : Bool) (p : Syntax) : Option Syntax :=
   let k := p.getKind
@@ -309,10 +309,10 @@ private def qedStmtLetCoreFn : ParserFn := fun c s =>
   let sElse := if optTy.getNumArgs == 0 then (atomic (checkColGe >> symbol "else")).fn c s else s.mkError ""
   if !sElse.hasError then
     let elseA := sElse.stxStack.back
-    let sBody := (node `Qed.Lang.letElseBlock (":" >> qedSuite) <|> node `Qed.Lang.letElseInline (checkLineEq >> categoryParser `qedStmt 0)).fn c sElse
+    let sBody := (node `Qed.Lang.letElseBlock (":" >> qedSuite) <|> node `Qed.Lang.letElseInline (checkLineEq "same-line `else` statement" >> categoryParser `qedStmt 0)).fn c sElse
     if sBody.hasError then sBody else (sBody.shrinkStack iniSz).pushSyntax (Syntax.node .none qedStmtLetElse #[letA, pat, eqA, rhs, elseA, sBody.stxStack.back])
   else match patToLetBinder? true pat with
-    | none => s.mkError "expected `else` after refutable pattern in `let`"
+    | none => s.mkError "`else` after refutable pattern in `let`"
     | some binder =>
         let sCl := (many qedLetClause).fn c s
         if sCl.hasError then sCl else (sCl.shrinkStack iniSz).pushSyntax (Syntax.node .none qedStmtLet #[letA, binder, optTy, eqA, rhs, sCl.stxStack.back])
@@ -325,7 +325,7 @@ def qedStmtAtomic   : Parser := stmtP `Qed.Lang.qedStmtAtomic   (atomic (kw "ato
 def qedStmtLetMut   : Parser := stmtP `Qed.Lang.qedStmtLetMut   (atomic (symbol "let" >> kw "mut" >> ident) >> optional (":" >> pType) >> "=" >> pExpr)
 def qedStmtLetP     : Parser := withPosition (withFn (fun _ => qedStmtLetCoreFn) (symbol "let"))
 def qedStmtIf       : Parser := mkIfChainP `Qed.Lang.qedStmtIf `Qed.Lang.elifClause (checkLineEq <|> checkColEq) qedSuite withPosition
-def qedStmtMatch    : Parser := stmtP `Qed.Lang.qedStmtMatch    (symbol "match" >> sepBy1 pExpr "," >> ":" >> many1 (checkColGt >> qedStmtCase))
+def qedStmtMatch    : Parser := stmtP `Qed.Lang.qedStmtMatch    (symbol "match" >> sepBy1 pExpr "," >> ":" >> many1 (checkColGt "indented `case` arm" >> qedStmtCase))
 def qedStmtFor      : Parser := stmtP `Qed.Lang.qedStmtFor      (atomic (symbol "for" >> qedLetBinder >> symbol "in") >> pExpr >> ":" >> qedForSuite)
 def qedStmtAssign   : Parser := stmtP `Qed.Lang.qedStmtAssign   (atomic (pExpr 90 >> qedAssignOp) >> pExpr >> optional qedLetPredict)
 def qedStmtExpr     : Parser := stmtP `Qed.Lang.qedStmtExpr     (notFollowedBy (symbol "if" <|> symbol "match" <|> symbol "for" <|> symbol "return" <|> symbol "let" <|> kw "atomic" <|> kw "pass" <|> kw "break" <|> kw "continue") "statement" >> pExpr)
@@ -357,6 +357,7 @@ instance : MonadQuotation PureQuotM where
   withFreshMacroScope k := withReader (fun c => { c with currMacroScope := c.currMacroScope + 1 }) k
 
 @[inline] def PureQuotCtx.runPure {α : Type} (ctx : PureQuotCtx) (k : PureQuotM α) : α := k.run ctx
+@[inline] def PureQuotCtx.runPureAt {α : Type} (ctx : PureQuotCtx) (ref : Syntax) (k : PureQuotM α) : α := k.run { ctx with ref }
 @[noinline, nospecialize] def runPureQuot {m : Type → Type} [Monad m] [MonadQuotation m] {α : Type} (k : PureQuotM α) : m α := do
   return k.run { ref := ← getRef, currMacroScope := ← getCurrMacroScope, mainModule := ← MonadQuotation.getContext }
 @[noinline, nospecialize] def getPureQuotCtx {m : Type → Type} [Monad m] [MonadQuotation m] : m PureQuotCtx := runPureQuot read
@@ -385,8 +386,16 @@ instance : MonadQuotation PureQuotM where
   go xs.size init
 @[noinline] protected def mapCmd {α β : Type} (xs : Array α) (f : α → Elab.Command.CommandElabM β) : Elab.Command.CommandElabM (Array β) :=
   Lang.foldlCmd xs (Array.mkEmpty xs.size) fun acc x => return acc.push (← f x)
-@[noinline] protected def elabPureCmd (k : PureQuotM (TSyntax `command)) : Elab.Command.CommandElabM Unit := do Elab.Command.elabCommand (← Lang.runPQ k)
-@[noinline] protected def elabPureCmds (k : PureQuotM (Array (TSyntax `command))) : Elab.Command.CommandElabM Unit := do Lang.foldlCmd (← Lang.runPQ k) () fun _ c => Elab.Command.elabCommand c
+@[noinline] protected def elabPureCmd (k : PureQuotM (TSyntax `command)) (what : String := "generated Qed declaration") (ref? : Option Syntax := none) : Elab.Command.CommandElabM Unit :=
+  Elab.withEnableInfoTree false do
+    let ref ← match ref? with | some r => pure r | none => getRef
+    let cmd ← withRef ref (Lang.runPQ k)
+    Qed.Diag.elabCmdWithContext ref what cmd
+@[noinline] protected def elabPureCmds (k : PureQuotM (Array (TSyntax `command))) (what : String := "generated Qed declaration") (ref? : Option Syntax := none) : Elab.Command.CommandElabM Unit :=
+  Elab.withEnableInfoTree false do
+    let ref ← match ref? with | some r => pure r | none => getRef
+    let cmds ← withRef ref (Lang.runPQ k)
+    Lang.foldlCmd cmds () fun _ c => Qed.Diag.elabCmdWithContext ref what c
 @[noinline] protected def noUnusedVarsPure (cmd : TSyntax `command) : PureQuotM (TSyntax `command) := `(command| set_option linter.unusedVariables false in $cmd)
 @[noinline] protected def mkMarkerThmPure (id : Ident) : PureQuotM (TSyntax `command) := `(command| theorem $id : True := True.intro)
 @[noinline] protected def mkStrArrDefPure (id : Ident) (xs : Array String) : PureQuotM (TSyntax `command) := do
@@ -1582,14 +1591,14 @@ def fnExampleClause  : Parser := stmtP `Qed.fnExampleClause  (atomic (symbol "ex
   optional (checkNoWsBefore "" >> "(" >> sepBy1 (typedParam `Qed.fnExParam) "," >> ")") >>
   optional (symbol "where" >> sepBy1 pExpr ",") >> ":" >> sepBy1 pExpr "," >> fnOptProof)
 def fnContractIf     : Parser := stmtP `Qed.fnContractIf     (atomic (symbol "if" >> notFollowedBy (symbol "let") "let" >> sepBy1 pExpr "," >>
-  indentedBlock "expected indented contract clauses" (categoryParser `qedFnContract 0)))
+  indentedBlock "indented contract clauses" (categoryParser `qedFnContract 0)))
 def qedFnContractP : Parser := opaqueP (fnRequiresClause <|> fnEnsuresClause <|> fnBlindToClause <|> fnExampleClause <|> fnContractIf)
 
 def fnCmd : Parser := opaqueP (node `Qed.fnCmd (
   optional Command.docComment >>
   withPosition (atomic (optional (symbol "private") >> identEq `fn >> ident >> "(") >>
     commaSep (node `Qed.fnParam (ident >> ":" >> pType >> optional ("=" >> pExpr))) >> ")" >>
-    optional ("->" >> pType) >> ":" >> qedSuiteWithHeader "expected indented `fn` body" (some (categoryParser `qedFnContract 0)))))
+    optional ("->" >> pType) >> ":" >> qedSuiteWithHeader "indented `fn` body" (some (categoryParser `qedFnContract 0)))))
 
 end FnParsers
 
@@ -1906,8 +1915,12 @@ end PureStmtLower
 open Lean Parser in
 def qedRollbackEnvCmd : Parser := leading_parser "_qed_rollback_env " >> categoryParser `command 0
 
-def elabQedRollbackEnv : Lean.Elab.Command.CommandElab := fun stx =>
-  Lean.Elab.withEnableInfoTree false (Lean.withoutModifyingEnv (Lean.Elab.Command.elabCommand (stx.getArg 1)))
+def elabQedRollbackEnv : Lean.Elab.Command.CommandElab := fun stx => do
+  let priorTasks := (← get).snapshotTasks.size
+  try
+    Lean.Elab.withEnableInfoTree false (Lean.withoutModifyingEnv (Lean.Elab.Command.elabCommand (stx.getArg 1)))
+  finally
+    Qed.Diag.drainSnapshotTasks priorTasks
 
 initialize do
   for cat in #[`qedType, `qedPat, `qedExpr, `qedStmt, `qedFnContract] do Qed.Diag.addBuiltinCat cat

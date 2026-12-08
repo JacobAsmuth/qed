@@ -17,27 +17,27 @@ private def schemaFieldP      : Parser := posNode `Qed.schemaField (
   ident >> ":" >> schemaFieldSpec >> optional (checkLineEq >> "=" >> pExpr) >> optional (checkColGt >> symbol "where" >> sepBy1 pExpr ","))
 private def schemaExampleFieldP : Parser := node `Qed.schemaExampleField (ident >> "=" >> pExpr)
 private def schemaExampleP      : Parser := posNode `Qed.schemaExample (
-  atomic ((symbol "example" <|> identEq `rejects) >> ident) >> optional (symbol "from" >> ident) >> ":" >> qedInlineOrIndent "expected `schema` example fields" schemaExampleFieldP)
+  atomic ((symbol "example" <|> identEq `rejects) >> ident) >> optional (symbol "from" >> ident) >> ":" >> qedInlineOrIndent "`schema` example fields" schemaExampleFieldP)
 private def schemaInvP          : Parser := posNode `Qed.schemaInv namedInvBody
 def schemaItemP                 : Parser := schemaExampleP <|> schemaInvP <|> schemaFieldP
 def schemaCmd : Parser := opaqueP (node `Qed.schemaCmd (
   optional Command.docComment >> withPosition (
     atomic (optional (symbol "private") >> identEq `schema) >> ident >> schemaCtxOpt >>
-    indentedBlock "expected indented `schema` fields" schemaItemP)))
+    indentedBlock "indented `schema` fields" schemaItemP)))
 private def enumParamP   : Parser := typedParam `Qed.enumParam
 def enumVariantP : Parser := posNode `Qed.enumVariant (
   ident >> optional (checkNoWsBefore "" >> "(" >> commaSep1 enumParamP >> ")") >> optional (checkLineEq >> "=" >> strLit))
 def enumCmd : Parser := opaqueP (node `Qed.enumCmd (
   optional Command.docComment >> withPosition (
-    atomic (optional (symbol "private") >> identEq `enum) >> ident >> indentedBlock "expected indented `enum` variants" enumVariantP)))
+    atomic (optional (symbol "private") >> identEq `enum) >> ident >> indentedBlock "indented `enum` variants" enumVariantP)))
 def constCmd : Parser := opaqueP (node `Qed.constCmd (
   optional Command.docComment >> atomic (optional (symbol "private") >> identEq `const >> ident) >> optional (":" >> pType) >> "=" >> pExpr))
 private def fieldExampleP : Parser := posNode `Qed.fieldExample (atomic ((symbol "example" <|> identEq `rejects) >> ident >> ":") >> pExpr)
 def fieldCmd : Parser := opaqueP (node `Qed.fieldCmd (
   optional Command.docComment >> withPosition (
     atomic (optional (symbol "private") >> identEq `field) >> ident >> schemaCtxOpt >>
-    ":" >> pType >> checkColGt >> symbol "where" >> ident >> "=>" >> sepBy1 pExpr "," >>
-    many (checkColGt >> fieldExampleP))))
+    ":" >> pType >> checkColGt "indented `where` clause" >> symbol "where" >> ident >> "=>" >> sepBy1 pExpr "," >>
+    many (checkColGt "indented `field` example" >> fieldExampleP))))
 end SchemaParsers
 
 section SchemaElab

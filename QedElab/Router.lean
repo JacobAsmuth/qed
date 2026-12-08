@@ -14,7 +14,7 @@ open Lean Parser Qed.Lang
 private def routeParamP : Parser := node `Qed.routeParam (ident >> optional (":" >> pType))
 private def routeAltP : Parser := posNode `Qed.routeAlt
   (optional (symbol "*") >> ident >> optional (checkLineEq >> "(" >> commaSep1 routeParamP >> ")") >> optional ("=" >> strLit))
-def routerCmd : Parser := topBlockCmd `Qed.routerCmd (optional (symbol "private") >> identEq `router >> ident) "expected indented `router` routes" routeAltP
+def routerCmd : Parser := topBlockCmd `Qed.routerCmd (optional (symbol "private") >> identEq `router >> ident) "indented `router` routes" routeAltP
 end RouterParsers
 
 section RouterElab

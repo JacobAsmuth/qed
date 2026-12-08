@@ -8,7 +8,7 @@ abbrev strHas := Qed.Str.containsBytes
 abbrev strHasAll := Qed.Str.containsAllBytes
 abbrev strHasNone := Qed.Str.containsNoneBytes
 
-macro "rollback_env " cmd:command : command => `(set_option Elab.async false in _qed_rollback_env $cmd)
+macro "rollback_env " cmd:command : command => `(_qed_rollback_env $cmd)
 
 @[noinline] meta def mkGuardDoc (msg : Lean.TSyntax `str) : Lean.TSyntax `Lean.Parser.Command.docComment :=
   .mk (.node .none `Lean.Parser.Command.docComment #[Lean.mkAtom "/--", .node .none `Lean.Parser.Command.commentBody #[Lean.mkAtom msg.getString, Lean.mkAtom "-/"]])

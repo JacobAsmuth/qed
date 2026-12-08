@@ -224,14 +224,17 @@ termination_by hypSplitFuel
           setGoals [g2]; evalTactic tacSeq; return (← getGoals).isEmpty
         if let some fCtx := fastUpdCtx? then if ← tryRestoreM false id (runUser fCtx) then return
         discard <| runUser updCtx; return
-      if let some fCtx := fastUpdCtx? then
-        if ← tryRestoreM false id (do runPreservedBranchCore usingL updNames fCtx dCtx true g; return (← getGoals).isEmpty) then return
-      runPreservedBranchCore usingL updNames updCtx dCtx false g
+      Qed.Diag.withInternalProverDiag s!"verifying invariant `{nm.getId}` in `{formatTargetName upd}`" s!"step:{ctorTag}" (some nm) ["m", "s"] do
+        if let some fCtx := fastUpdCtx? then
+          if ← tryRestoreM false id (do runPreservedBranchCore usingL updNames fCtx dCtx true g; return (← getGoals).isEmpty) then return
+        runPreservedBranchCore usingL updNames updCtx dCtx false g
   match init with
   | some initT =>
       let [gInit, gStep] ← (← getMainGoal).apply (mkConst ``And.intro) | throwError "internal error splitting invariant init/step goals"
       gInit.setTag `init; gStep.setTag `step
-      setGoals [gInit]; withFreshHeartbeatsT (runInitPass usingL pred initT); let remInit ← getUnsolvedGoals
+      setGoals [gInit]
+      withFreshHeartbeatsT (Qed.Diag.withInternalProverDiag s!"verifying invariant `{nm.getId}`" "init" (some nm) ["s"] (runInitPass usingL pred initT))
+      let remInit ← getUnsolvedGoals
       setGoals [gStep]; step; setGoals (remInit ++ (← getUnsolvedGoals))
   | none => step
   let (seenCases, allCtors) := (← seenCasesRef.get, ← allCtorsRef.get)
@@ -244,7 +247,8 @@ termination_by hypSplitFuel
 
 def elabQedDischargeInit : Tactic := fun stx => match stx with
   | `(tactic| qedDischargeInit [$[$usingL],*] $initT $nm $pred) => withFreshHeartbeatsT do
-      (← getMainGoal).setTag `init; runInitPass usingL pred initT
+      (← getMainGoal).setTag `init
+      Qed.Diag.withInternalProverDiag s!"verifying initial state for invariant `{nm.getId}`" "init" (some nm) ["s"] (runInitPass usingL pred initT)
       throwUnsolvedInvGoals nm m!"Invariant `{nm.getId}` failed on initial state `{formatTargetName initT}`:"
         m!"Hint: Update the initial `state` values so `{nm.getId}` holds, add `using [lemma]`, or supply a `prove:` block."
   | _ => throwUnsupportedSyntax

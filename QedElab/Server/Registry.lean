@@ -27,7 +27,7 @@ structure ServerInfo where
   (authName? authConfig? : Option Lean.Name := none)
   (hasOnCreateAccount hasOnSignIn hasHttpRoutes hasWsProject : Bool := false)
   (blockingHttpRoutes cookieHttpRoutes sseHttpRoutes nonCookieHttpRoutes : Array (String × String) := #[])
-  (cookieRpcMethods : Array String := #[]) (wsHasBlocking : Bool := false)
+  (cookieRpcMethods : Array String := #[]) (wsHasBlocking usesSystemOidc : Bool := false)
   (origins : Qed.Cloud.EnvMap (Array String) := Qed.Cloud.EnvMap.ofDefault #[]) (devLoopbackOrigins : Bool := false)
   (csp? : Option String := none) (rateLimits : Array Qed.Cloud.RateLimitSpec := #[]) (proxyHops? : Option Nat := none)
   (clientOut? staticDir? : Option String := none)
@@ -255,7 +255,8 @@ abbrev mkStrArrDefPure  := @Qed.Lang.mkStrArrDefPure
   let a := mkIdent `_wsMsg; `(fun $a:ident => match $(← mkDec a):term with | Except.ok v => $onOk v | Except.error e => $onStatus (Qed.SocketStatus.failed e))
 
 @[noinline] def elabParamTypeAbbrevs (refIdent : Ident) (ownerName fullOwnerName itemName : Name) (suffix : String) (tyTerms : Array Term) : CommandElabM (Array Name) := do
-  elabPureCmds <| mapIdxPQ tyTerms fun pTy i => `(command| abbrev $(mkIdentFrom refIdent (ownerName ++ itemName.appendAfter s!"{suffix}{i}")) : Type := $pTy)
+  elabPureCmds (what := s!"`{ownerName}.{itemName}`") (ref? := some refIdent.raw) <|
+    mapIdxPQ tyTerms fun pTy i => `(command| abbrev $(mkIdentFrom refIdent (ownerName ++ itemName.appendAfter s!"{suffix}{i}")) : Type := $pTy)
   return (Array.range tyTerms.size).map fun i => fullOwnerName ++ itemName.appendAfter s!"{suffix}{i}"
 
 structure WsClientSpec where
@@ -263,22 +264,23 @@ structure WsClientSpec where
   (evTyTerm? joinAbbrev? : Option Term := none) (joinCbTy wireEvTy keyBody subBody unsubBody : Term)
   (sendSpec? : Option (Array Ident × Array Term × Term) := none)
 
-@[noinline] def elabWsClientCommon (s : WsClientSpec) : CommandElabM Unit := elabPureCmds do
-  let mkCh (suf : String) := mkIdentFrom s.refIdent (s.ownerName ++ s.chName.appendAfter suf)
-  let (slotId, recId, onJoinId, onMsgId, onStatusId, cmdTy) := (mkIdent `slot, mkIdent `rec, mkIdent `onJoin, mkIdent `onMsg, mkIdent `onStatus, mkCIdent `Qed.Cmd)
-  let pBs ← mkTypedBindersPure s.pIdents s.pTyTerms
-  let mut cmds : Array (TSyntax `command) := #[]
-  if let some evTy := s.evTyTerm? then cmds := cmds.push (← `(command| abbrev $(mkCh "_Event") : Type := $evTy))
-  if let some jTy := s.joinAbbrev? then cmds := cmds.push (← `(command| abbrev $(mkCh "_Join") : Type := $jTy))
-  cmds := cmds ++ #[
-    ← `(command| def $(mkCh "_key") $[$pBs:bracketedBinder]* : String := $(s.keyBody)),
-    ← noUnusedVarsPure (← `(command| def $(mkCh "_sub") {msg : Type} ($slotId:ident : String) $[$pBs:bracketedBinder]*
-      ($recId:ident : Qed.Reconnect) ($onJoinId:ident : $(s.joinCbTy) → msg) ($onMsgId:ident : $(s.wireEvTy) → msg) ($onStatusId:ident : Qed.SocketStatus → msg) : $cmdTy msg := $(s.subBody))),
-    ← `(command| def $(mkCh "_unsub") {msg : Type} ($slotId:ident : String) : $cmdTy msg := $(s.unsubBody))]
-  if let some (spIds, spTys, sendBody) := s.sendSpec? then
-    let spBs ← mkTypedBindersPure spIds spTys
-    cmds := cmds.push (← `(command| def $(mkCh "_send") {msg : Type} ($slotId:ident : String) $[$spBs:bracketedBinder]* : $cmdTy msg := $sendBody))
-  return cmds
+@[noinline] def elabWsClientCommon (s : WsClientSpec) : CommandElabM Unit :=
+  elabPureCmds (what := s!"channel `{s.ownerName}.{s.chName}`") (ref? := some s.refIdent.raw) do
+    let mkCh (suf : String) := mkIdentFrom s.refIdent (s.ownerName ++ s.chName.appendAfter suf)
+    let (slotId, recId, onJoinId, onMsgId, onStatusId, cmdTy) := (mkIdent `slot, mkIdent `rec, mkIdent `onJoin, mkIdent `onMsg, mkIdent `onStatus, mkCIdent `Qed.Cmd)
+    let pBs ← mkTypedBindersPure s.pIdents s.pTyTerms
+    let mut cmds : Array (TSyntax `command) := #[]
+    if let some evTy := s.evTyTerm? then cmds := cmds.push (← `(command| abbrev $(mkCh "_Event") : Type := $evTy))
+    if let some jTy := s.joinAbbrev? then cmds := cmds.push (← `(command| abbrev $(mkCh "_Join") : Type := $jTy))
+    cmds := cmds ++ #[
+      ← `(command| def $(mkCh "_key") $[$pBs:bracketedBinder]* : String := $(s.keyBody)),
+      ← `(command| def $(mkCh "_sub") {msg : Type} ($slotId:ident : String) $[$pBs:bracketedBinder]*
+        ($recId:ident : Qed.Reconnect) ($onJoinId:ident : $(s.joinCbTy) → msg) ($onMsgId:ident : $(s.wireEvTy) → msg) ($onStatusId:ident : Qed.SocketStatus → msg) : $cmdTy msg := $(s.subBody)),
+      ← `(command| def $(mkCh "_unsub") {msg : Type} ($slotId:ident : String) : $cmdTy msg := $(s.unsubBody))]
+    if let some (spIds, spTys, sendBody) := s.sendSpec? then
+      let spBs ← mkTypedBindersPure spIds spTys
+      cmds := cmds.push (← `(command| def $(mkCh "_send") {msg : Type} ($slotId:ident : String) $[$spBs:bracketedBinder]* : $cmdTy msg := $sendBody))
+    return cmds
 
 end SyntaxHelpers
 

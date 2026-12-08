@@ -174,8 +174,8 @@ DbChecks.ShopApi: createAuthorAndItem_inv createAuthorAndItem_ensures createPair
 Qed.Server.SetCookie: render_no_crlf
 Qed.Auth: parseJwtAlg_rejects_none parseJwtAlg_rejects_hs256 validateJwtClaims_rejects_expired
   validateJwtClaims_rejects_wrong_issuer validateJwtClaims_rejects_wrong_audience
-  validateJwtClaims_rejects_empty_sub isSafeReturnTo_rejects_protocol_relative
-  isSafeReturnTo_rejects_javascript sanitizeReturnTo_safe
+  validateJwtClaims_rejects_empty_sub validateJwtClaims_rejects_multi_aud_wrong_azp
+  isSafeReturnTo_rejects_protocol_relative isSafeReturnTo_rejects_javascript sanitizeReturnTo_safe
 Qed.Auth.Oidc: envelopeTagInfo_domain_separation parseEnvelopeBounds_domain_separation
   verifyHmacEnvelopePrepared_domain_separation verifyHmacEnvelope_domain_separation
   verifySessionCookieV2Prepared_rejects_tx1_ot1 verifySessionCookieV2_rejects_tx1_ot1
@@ -277,6 +277,6 @@ open Lean in
       let bad := axs.filter (!allowed.contains ·)
       unless bad.isEmpty do
         throwError "unexpected axiom(s) in {n}: {bad.toList}"
-  unless seen.size == 655 do
-    throwError "expected 655 theorems in axioms manifest, checked {seen.size}"
+  unless seen.size == 656 do
+    throwError "expected 656 theorems in axioms manifest, checked {seen.size}"
   IO.println s!"✓ {seen.size} theorems checked: 0 unexpected axioms"

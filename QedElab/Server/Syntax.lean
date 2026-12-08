@@ -28,7 +28,7 @@ def srvBlindToLine : Parser := optLine `Qed.Server.srvBlindToLine `blindTo (sepB
 def srvContractLine : Parser := mkRecParser fun self =>
   srvRequiresLine <|> srvEnsuresLine <|> srvEnsuresFailsLine <|> srvEffectLine <|> srvBlindToLine <|>
   posNode `Qed.Server.srvCIIf (atomic (symbol "if" >> notFollowedBy (symbol "let") "let" >> sepBy1 qExpr "," >> ":" >>
-    checkColGt "expected indented contract clauses" >> many1Indent self))
+    checkColGt "indented contract clauses" >> many1Indent self))
 def extHttpMethod : Parser := identEq `get <|> identEq `post <|> identEq `put <|> identEq `patch <|> identEq `delete
 
 def extParamHeader : Parser := node `Qed.Server.extParamHeader (atomic (identEq `header >> checkNoWsBefore "" >> "(") >> strLit >> ")" >> ident >> ":" >> qType)
@@ -46,18 +46,18 @@ def extAuthClause : Parser := kwNode `Qed.Server.extAuthClause `auth (
   node `Qed.Server.extAuthGcp     (atomic (identEq `gcpServiceAccount >> "(") >> secretArg >> optional ("," >> strLit) >> ")") <|>
   node `Qed.Server.extAuthGcpMeta (atomic (identEq `gcpMetadata) >> optional ("(" >> strLit >> ")")))
 def extEndpointClause : Parser := posNode `Qed.Server.extEndpointClause
-  (atomic (extHttpMethod >> strLit) >> checkColGt "expected endpoint signature" >> callSig (extParamHeader <|> extParamQuery <|> extParamPlain) >>
-    optional (atomic (checkColGt "expected `ok [...]`" >> identEq `ok >> "[") >> sepBy1 numLit "," >> "]"))
+  (atomic (extHttpMethod >> strLit) >> checkColGt "endpoint signature" >> callSig (extParamHeader <|> extParamQuery <|> extParamPlain) >>
+    optional (atomic (checkColGt "`ok [...]`" >> identEq `ok >> "[") >> sepBy1 numLit "," >> "]"))
 def extWsReconnectClause : Parser := reconnectClause `Qed.Server.extWsReconnectClause
 def extWsSendClause : Parser := posNode `Qed.Server.extWsSendClause
-  (atomic (kw "send" >> checkNoWsBefore "" >> "(") >> commaSep1 srvParam >> ")" >> optional (indentedBlock "expected indented `requires` clauses" srvRequiresLine))
+  (atomic (kw "send" >> checkNoWsBefore "" >> "(") >> commaSep1 srvParam >> ")" >> optional (indentedBlock "indented `requires` clauses" srvRequiresLine))
 def extWsClause : Parser := kwNode `Qed.Server.extWsClause `ws
-  (strLit >> checkColGt "expected WebSocket channel signature" >>
-    callSig srvParam >> optional (indentedBlock "expected indented `ws` channel clauses" (srvRequiresLine <|> extWsReconnectClause <|> extWsSendClause)))
+  (strLit >> checkColGt "WebSocket channel signature" >>
+    callSig srvParam >> optional (indentedBlock "indented `ws` channel clauses" (srvRequiresLine <|> extWsReconnectClause <|> extWsSendClause)))
 def extInvClause : Parser := posNode `Qed.Server.extInvClause namedInvBody
 def extClauseP : Parser := opaqueP (
   extBaseClause <|> extDevBaseClause <|> extSsrfGuardClause <|> extAuthClause <|> extEndpointClause <|> extWsClause <|> extInvClause)
-def externalCmd : Parser := topBlockCmd `Qed.Server.externalCmd (identEq `external >> ident) "expected indented `external` clauses" (categoryParser `extClause 0)
+def externalCmd : Parser := topBlockCmd `Qed.Server.externalCmd (identEq `external >> ident) "indented `external` clauses" (categoryParser `extClause 0)
 
 def srvDbClause : Parser := kwNode `Qed.Server.srvDbClause `use (ident >> ":" >> ident)
 def srvEnvBindingClause : Parser := posNode `Qed.Server.srvEnvBindingClause (atomic (symbol "let" >> ident >> "=") >> qedEnvRef)
@@ -69,13 +69,13 @@ def srvInvClause : Parser := posNode `Qed.Server.srvInvClause (
 def srvChanReconnectClause : Parser := reconnectClause `Qed.Server.srvChanReconnectClause
 def srvChanOnJoinClause : Parser := kwNode `Qed.Server.srvChanOnJoinClause `onJoin (optional ("->" >> qType) >> ":" >> qedSuite)
 def srvChanOnSendClause : Parser := posNode `Qed.Server.srvChanOnSendClause
-  (atomic (identEq `onSend >> checkNoWsBefore "" >> "(") >> commaSep1 srvParam >> ")" >> ":" >> srvContractSuite "expected indented `onSend` body" srvRequiresLine)
+  (atomic (identEq `onSend >> checkNoWsBefore "" >> "(") >> commaSep1 srvParam >> ")" >> ":" >> srvContractSuite "indented `onSend` body" srvRequiresLine)
 def srvChanOnLeaveClause : Parser := kwNode `Qed.Server.srvChanOnLeaveClause `onLeave (":" >> qedSuite)
 def srvChanProjectClause : Parser := posNode `Qed.Server.srvChanProjectClause
   (atomic (identEq `project >> checkNoWsBefore "" >> "(") >> srvParam >> ")" >> optional ("->" >> qType) >> ":" >>
-    qedSuiteWithHeader "expected indented `project` body" (some (categoryParser `qedFnContract 0)) (allowInline := false))
+    qedSuiteWithHeader "indented `project` body" (some (categoryParser `qedFnContract 0)) (allowInline := false))
 def srvChannelClause : Parser := kwNode `Qed.Server.srvChannelClause `channel
-  (callSig srvParam >> optional (indentedBlock "expected indented `channel` clauses"
+  (callSig srvParam >> optional (indentedBlock "indented `channel` clauses"
     (srvRequiresLine <|> srvEnsuresLine <|> srvChanReconnectClause <|> srvChanOnJoinClause <|> srvChanOnSendClause <|> srvChanOnLeaveClause <|> srvChanProjectClause)))
 
 private def identDotTransaction : Parser :=
@@ -83,20 +83,20 @@ private def identDotTransaction : Parser :=
     let s' := fn c s
     if s'.hasError then s'
     else match s'.stxStack.back.getId.eraseMacroScopes with
-      | .str (.str .anonymous _) "transaction" => s' | _ => s.mkError "expected `<db>.transaction`") Parser.ident
+      | .str (.str .anonymous _) "transaction" => s' | _ => s.mkError "`<db>.transaction`") Parser.ident
 def qedStmtDbTransaction : Parser := opaqueP (
   posNode `Qed.Server.qedStmtDbTransaction (atomic (identDotTransaction >> optional (identEq `as >> ident) >> ":") >> qedSuite))
 
-def srvHttpRouteClause : Parser := posNode `Qed.Server.srvHttpRouteClause (atomic (extHttpMethod >> strLit >> ":") >> srvContractSuite "expected indented HTTP route body" srvContractLine)
-def srvStreamClause : Parser := kwNode `Qed.Server.srvStreamClause `stream (strLit >> ":" >> srvContractSuite "expected indented `stream` body" srvContractLine)
+def srvHttpRouteClause : Parser := posNode `Qed.Server.srvHttpRouteClause (atomic (extHttpMethod >> strLit >> ":") >> srvContractSuite "indented HTTP route body" srvContractLine)
+def srvStreamClause : Parser := kwNode `Qed.Server.srvStreamClause `stream (strLit >> ":" >> srvContractSuite "indented `stream` body" srvContractLine)
 def srvFnClause : Parser := posNode `Qed.Server.srvFnClause
-  (atomic (optional (identEq `readOnly) >> identEq `rpc) >> callSig srvParam >> ":" >> srvContractSuite "expected indented RPC body" srvContractLine)
+  (atomic (optional (identEq `readOnly) >> identEq `rpc) >> callSig srvParam >> ":" >> srvContractSuite "indented RPC body" srvContractLine)
 def srvHelperFnClause : Parser := posNode `Qed.Server.srvHelperFnClause
   (atomic (optional (identEq `readOnly) >> identEq `fn) >> ident >> checkNoWsBefore "" >> "(" >> commaSep srvParam >> ")" >> optional ("->" >> qType) >> ":" >>
-    srvContractSuite "expected indented helper function body" srvContractLine)
+    srvContractSuite "indented helper function body" srvContractLine)
 def srvBeforeClause : Parser := posNode `Qed.Server.srvBeforeClause (atomic (identEq `before >> ":") >> qedSuite)
 def srvJobClause : Parser := kwNode `Qed.Server.srvJobClause `every
-  (qedDurationLit >> ident >> optional ("->" >> qType) >> ":" >> srvContractSuite "expected indented `every` job body" srvContractLine)
+  (qedDurationLit >> ident >> optional ("->" >> qType) >> ":" >> srvContractSuite "indented `every` job body" srvContractLine)
 def srvExMethod : Parser := extHttpMethod <|> identEq `GET <|> identEq `POST <|> identEq `PUT <|> identEq `PATCH <|> identEq `DELETE
 private def srvExCallP : Parser := kwNode `Qed.Server.srvExCall `call (ident >> checkNoWsBefore "" >> "(" >> commaSep qExpr >> ")")
 private def srvExReqP  : Parser := posNode `Qed.Server.srvExReq (atomic (extHttpMethod >> strLit))
@@ -108,21 +108,26 @@ private def srvExOutcomeP : Parser :=
     node `Qed.Server.srvExErrMsg qExpr) >> ")")) <|>
   node `Qed.Server.srvExOutcomeStatus (atomic (identEq `status >> "==") >> qExpr) <|>
   node `Qed.Server.srvExOutcomeExpr (notFollowedBy (identEq `ok <|> identEq `error <|> (identEq `status >> "==")) "expect expr" >> qExpr)
+private def srvExErrP (k : Name) : Parser :=
+  node k (atomic (identEq `error >> checkNoWsBefore "" >> "(") >> numLit >> optional ("," >> qExpr) >> ")")
 private def srvExItemP : Parser :=
   posNode `Qed.Server.srvExWith (atomic (symbol "with") >> (
     node `Qed.Server.srvExWithEq    (atomic ((identEq `now <|> identEq `session <|> identEq `query <|> identEq `body <|> identEq `principal <|> identEq `ctx <|> identEq `state <|> identEq `user <|> identEq `role) >> "=") >> qExpr) <|>
     node `Qed.Server.srvExWithStrEq (atomic (identEq `env <|> identEq `header <|> identEq `file) >> strLit >> "=" >> qExpr) <|>
     node `Qed.Server.srvExWithHttp  (atomic (identEq `http) >> srvExMethod >> strLit >> "=>" >> (
-      node `Qed.Server.srvExHttpErr (atomic (identEq `error >> checkNoWsBefore "" >> "(") >> numLit >> optional ("," >> qExpr) >> ")") <|>
+      srvExErrP `Qed.Server.srvExHttpErr <|>
       node `Qed.Server.srvExHttpOk  (numLit >> optional (checkLineEq >> qExpr)))) <|>
     node `Qed.Server.srvExWithProc  (atomic (identEq `proc) >> strLit >> optional (checkLineEq >> identEq `after >> numLit) >> "=>" >> numLit >> optional (checkLineEq >> qExpr)) <|>
+    node `Qed.Server.srvExWithOidc  (atomic (identEq `oidc) >> strLit >> "=>" >> (
+      srvExErrP `Qed.Server.srvExOidcErr <|>
+      node `Qed.Server.srvExOidcOk  ("{" >> commaSep1 (node `Qed.Server.srvExOidcField (atomic (ident >> "=") >> qExpr)) >> "}"))) <|>
     node `Qed.Server.srvExDb        (atomic (identEq `db) >> ident >> "=" >> qExpr))) <|>
   srvExCallP <|> srvExReqP <|>
   kwNode `Qed.Server.srvExExpect `expect srvExOutcomeP
 def srvExampleClause : Parser := posNode `Qed.Server.srvExampleClause (
   atomic (symbol "example" >> ident >> ":") >> (
-    node `Qed.Server.srvExInline (checkLineEq >> (srvExCallP <|> srvExReqP) >> "->" >> srvExOutcomeP) <|>
-    node `Qed.Server.srvExBlock  (checkColGt "expected indented `example` steps" >> many1Indent srvExItemP)))
+    node `Qed.Server.srvExInline (checkLineEq "same-line `example` assertion" >> (srvExCallP <|> srvExReqP) >> "->" >> srvExOutcomeP) <|>
+    node `Qed.Server.srvExBlock  (checkColGt "indented `example` steps" >> many1Indent srvExItemP)))
 def srvOnCreateAccountClause : Parser := authHook `Qed.Server.srvOnCreateAccountClause `onCreateAccount
 def srvOnSignInClause : Parser := authHook `Qed.Server.srvOnSignInClause `onSignIn
 def srvOriginsEntry : Parser := posNode `Qed.Server.srvOriginsEntry (
@@ -131,14 +136,14 @@ def srvOriginsEntry : Parser := posNode `Qed.Server.srvOriginsEntry (
     node `Qed.Server.srvOriginsArr ("[" >> commaSep strLit >> "]")))
 def srvOriginsClause : Parser := kwNode `Qed.Server.srvOriginsClause `origins (
   node `Qed.Server.srvOriginsList ("[" >> commaSep strLit >> "]") <|>
-  node `Qed.Server.srvOriginsMap (indentedBlock "expected indented `origins:` entries (`prod`, `staging`, `preview`, `dev`)" srvOriginsEntry))
+  node `Qed.Server.srvOriginsMap (indentedBlock "indented `origins:` entries (`prod`, `staging`, `preview`, `dev`)" srvOriginsEntry))
 def srvStrClause : Parser := posNode `Qed.Server.srvStrClause (atomic (identEq `client <|> identEq `static <|> identEq `csp) >> strLit)
 def srvRateLimitItem : Parser := posNode `Qed.Server.srvRateLimitItem
   (numLit >> "/" >> checkLineEq >> (qedDurationLit <|> ident) >> optional (checkLineEq >> identEq `burst >> numLit))
 def srvRateLimitClause : Parser := kwNode `Qed.Server.srvRateLimitClause `rateLimit
-  (indentedBlock "expected indented `rateLimit:` rules (e.g. `10/s`, `100/m`, `1000/h`)" srvRateLimitItem)
+  (indentedBlock "indented `rateLimit:` rules (e.g. `10/s`, `100/m`, `1000/h`)" srvRateLimitItem)
 def srvProxyHopsClause : Parser := kwNode `Qed.Server.srvProxyHopsClause `proxyHops numLit
-def srvDocClause : Parser := posNode `Qed.Server.srvDocClause (Command.docComment >> checkColEq >> categoryParser `srvClause 0)
+def srvDocClause : Parser := posNode `Qed.Server.srvDocClause (Command.docComment >> checkColEq "aligned `server` clause" >> categoryParser `srvClause 0)
 def srvClauseP : Parser := opaqueP (
   srvDocClause <|> srvDbClause <|> srvEnvBindingClause <|> srvStateClause <|>
   srvOriginsClause <|> srvStrClause <|> srvRateLimitClause <|> srvProxyHopsClause <|>
@@ -146,9 +151,9 @@ def srvClauseP : Parser := opaqueP (
   srvChannelClause <|> srvHttpRouteClause <|> srvStreamClause <|> srvFnClause <|> srvHelperFnClause <|>
   srvBeforeClause <|> srvJobClause <|> srvExampleClause <|> srvOnCreateAccountClause <|> srvOnSignInClause)
 
-def serverCmd : Parser := topBlockCmd `Qed.Server.serverCmd (identEq `server >> optional (atomic (identEq `stateless)) >> ident) "expected indented `server` body" (categoryParser `srvClause 0)
-def serviceCmd : Parser := topBlockCmd `Qed.Server.serviceCmd (identEq `service >> ident) "expected indented `service` body" (categoryParser `srvClause 0)
-def fullstackCmd : Parser := topBlockCmd `Qed.Server.fullstackCmd (identEq `fullstack >> ident) "expected indented `fullstack` clauses"
+def serverCmd : Parser := topBlockCmd `Qed.Server.serverCmd (identEq `server >> optional (atomic (identEq `stateless)) >> ident) "indented `server` body" (categoryParser `srvClause 0)
+def serviceCmd : Parser := topBlockCmd `Qed.Server.serviceCmd (identEq `service >> ident) "indented `service` body" (categoryParser `srvClause 0)
+def fullstackCmd : Parser := topBlockCmd `Qed.Server.fullstackCmd (identEq `fullstack >> ident) "indented `fullstack` clauses"
   (kwNode `Qed.Server.fsServerClause `server ident <|> kwNode `Qed.Server.fsClientClause `client ident <|> kwNode `Qed.Server.fsTitleClause `title strLit)
 
 end SrvParsers

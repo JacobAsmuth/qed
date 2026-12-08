@@ -105,8 +105,9 @@ private def addSimpNamesWithEqns (st : SimpTheorems) (names : Array Name) (dsimp
     else
       let st ← st.addDeclToUnfold n
       if withEqns && !dsimpOnly then
-        match ← getEqnsFor? n with | some eqns => foldlMeta eqns st fun s eq => s.addConst eq | none => pure st
-      else pure st
+        if !(← Simp.ignoreEquations n) then
+          if let some eqns ← getEqnsFor? n then return ← foldlMeta eqns st fun s eq => s.addConst eq
+      return st
 
 /-- Collect every local-module constant referenced by `st`, paired with its type, so cached
     `SimpTheorems` are never reused across async branches with different local decls. -/

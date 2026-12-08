@@ -470,17 +470,26 @@ private def exprHasSplittable (e : Expr) : Bool := hasDirectConst e fun c => c =
   stepTargetLoop 256 [g2]
 
 @[noinline] private def runProveStepOnGoals (gs : List MVarId) (userNames : Array Name) (fnStr lbl : String) (throwOnRem : Bool := true) : TacticM Unit := do
-  let allStepCtx ← mkDynamicSimpCtx userNames (some ("stepFixed", unwrapOkSimpNames ++ stepCombSimpNames ++ stepLetEqSimpNames ++ ensPostSimpNames ++ valUnwrapSimpNames ++ liftOptSimpNames))
+  let what := if !lbl.isEmpty && !fnStr.isEmpty then s!"verifying `{lbl}` in `{fnStr}`"
+    else if !fnStr.isEmpty then s!"verifying `{fnStr}`" else "verifying server contract"
+  let allStepCtx ← Qed.Diag.withInternalProverDiag what "build-simp" none [] do
+    mkDynamicSimpCtx userNames (some ("stepFixed", unwrapOkSimpNames ++ stepCombSimpNames ++ stepLetEqSimpNames ++ ensPostSimpNames ++ valUnwrapSimpNames ++ liftOptSimpNames))
   let resetEach := gs.length > 1
-  let rem ← flatMapGoalsTactic (fun g => do
-    if resetEach then Meta.resetCache
-    proveStepSingleGoal g allStepCtx) gs
+  let rem ← Qed.Diag.withInternalProverDiag what "step-discharge" none [] do
+    flatMapGoalsTactic (fun g => do
+      if resetEach then Meta.resetCache
+      setGoals [g]
+      proveStepSingleGoal g allStepCtx) gs
   setGoals rem
   if throwOnRem && !rem.isEmpty then
+    let isEffLbl := #["noHttp", "noDbWrite", "noDecrypt", "noCrypto", "noProc", "noFs"].any (lbl.contains ·)
     let (hdr, hint) : MessageData × String :=
       if lbl.startsWith "ensures:" then let p := (lbl.drop 8).toString.trimAscii.toString; (m!"Server postcondition `ensures {p}` failed in `{fnStr}`:", s!"Ensure every successful return path establishes `{p}`.")
       else if lbl.startsWith "init:" then let i := (lbl.drop 5).toString.trimAscii.toString; (m!"Server invariant `{i}` failed on initial state:", s!"Update the initial `state` values so they satisfy `{i}`.")
       else if lbl.startsWith "mutating:" then (m!"Server invariant `{(lbl.drop 9).toString.trimAscii.toString}` failed in `{fnStr}`:", "Add a matching `requires` clause or guard mutations of that field with `if ...:`.")
+      else if isEffLbl then (m!"Server invariant `{lbl}` failed in `{fnStr}`:", s!"Remove or guard the forbidden effect in `{fnStr}`, or ensure every helper it calls satisfies `{lbl}`.")
+      else if lbl.startsWith "ensuresFails" then (m!"Server invariant `{lbl}` failed in `{fnStr}`:", s!"Ensure every branch matching this contract guard fails with `{lbl}`.")
+      else if lbl == "ensures" then (m!"Server invariant `{lbl}` failed in `{fnStr}`:", s!"Ensure every successful return path matching this contract guard satisfies its `ensures` clause.")
       else (m!"Server invariant `{lbl}` failed in `{fnStr}`:", "Guard state mutations with `if ...:` or `requires ...` so this invariant holds across every branch.")
     Qed.Diag.throwUnsolvedGoals hdr m!"\n\nHint: {hint}" (maxShown? := some 1) (moreLabel := "obligation(s)") (goals? := some rem)
 
@@ -557,7 +566,7 @@ private def effSideSimpNames : Array Name :=
     match ← trySplitTarget g2 with | some sgs => closeAllGoals (closeEffLeaf effCtx) sgs | none => closeEffLeaf effCtx g2
 
 private def commonProgHeadSet : NameSet := mkNameSet (splitNms `Qed.Server "ThreadProg.pure ThreadProg.bind srvFinishM srvSeqM matchOptEq dbRunTx srvForFoldM srvForRangeM" ++ #[``Pure.pure, ``Bind.bind, ``ite, ``dite])
-private def effSkipExtraSet : NameSet := mkNameSet (splitNms `Qed.Server "MonadServer.exec Db.dbRunChecked Db.dbInsertMany MonadAtomic.runAtomic MonadAtomic.runAtomicRead" ++ #[`Qed.Proc.execWithHeartbeat])
+private def effSkipExtraSet : NameSet := mkNameSet (splitNms `Qed.Server "MonadServer.exec Db.dbRunChecked Db.dbInsertMany MonadAtomic.runAtomic MonadAtomic.runAtomicRead verifyRouteAuth" ++ #[`Qed.Proc.execWithHeartbeat])
 private def isEffSkipUnfold (env : Environment) (c : Name) : Bool :=
   commonProgHeadSet.contains c || effSkipExtraSet.contains c || (c == `Qed.Server.execExternalRaw && env.contains `Qed.Server.progEffSpec_execExternalRaw_bind) || (c == `Qed.Server.Webhook.postRaw && env.contains `Qed.Server.Webhook.progEffSpec_postRaw_bind)
 private def isNoAtomicStructuralHead (p : Expr) : Bool := match p.getAppFn.constName? with | some c => commonProgHeadSet.contains c || c == ``Qed.Server.srvLetEq || Qed.Diag.nameHasSegmentPrefix c "match_" | none => false
@@ -620,6 +629,7 @@ private def structuralRulesMap : NameMap (List RuleRow) := mkNameMap #[
   (srvNm "MonadServer.exec", effRuleRows "ProgEffSpec.exec" "ProgEffSpec.exec_bind"),
   (srvNm "execExternalRaw", effRuleRows "progEffSpec_execExternalRaw" "progEffSpec_execExternalRaw_bind"),
   (srvNm "Webhook.postRaw", effRuleRows "Webhook.progEffSpec_postRaw" "Webhook.progEffSpec_postRaw_bind"),
+  (srvNm "verifyRouteAuth", [srvRow true [("progEffSpec_verifyRouteAuth_bind", [.eff, .eff, .norm 1])] true]),
   (srvNm "Db.dbRunChecked", [srvRow false [("Db.progEffSpec_dbRunChecked", [.eff, .eff, .eff, .dropDone])] true, srvRow true [("Db.progEffSpec_dbRunChecked_bind", [.eff, .eff, .eff, .norm 2])] true]),
   (srvNm "Db.dbInsertMany", [srvRow false [("Db.progEffSpec_dbInsertMany", [.eff, .eff, .eff, .eff, .eff, .eff, .eff, .dropDone])] true, srvRow true [("Db.progEffSpec_dbInsertMany_bind", [.eff, .eff, .eff, .eff, .eff, .eff, .eff, .norm 2])] true]),
   (`Qed.Proc.execWithHeartbeat, [
@@ -679,7 +689,7 @@ private def leafRuleMap : NameMap Name := mkNameMap #[
         if ← tryCloseConst g fbLem then return ([], [])
       return ([g], [])
 
-@[noinline] private def stepProgLoop (mode : ProgStepMode) (dCtx sCtx : Simp.Context) (gInit : MVarId) : MetaM (List MVarId) := do
+@[noinline] private def stepProgLoop (mode : ProgStepMode) (dCtx sCtx : Simp.Context) (gInit : MVarId) : TacticM (List MVarId) := do
   let (contraCtx?, effCtx?) ← if mode == .effSpec then
       pure (some (← mkCachedSimpCtx "effHypContra" effHypContraSimpNames {}).1, some (← mkCachedSimpCtx "effSide" effSideSimpNames {}).1)
     else pure (none, none)
@@ -688,9 +698,10 @@ private def leafRuleMap : NameMap Name := mkNameMap #[
     | some ``Qed.Server.ProgEffSpec, 8 => some e.getAppArgs[7]! | some ``Qed.Server.ProgSpec, 7 => some e.getAppArgs[6]!
     | some ``Qed.Server.ProgPreservesStepRel, 5 | some ``Qed.Server.ProgEnsures, 5 => some e.getAppArgs[4]!
     | some ``Qed.Server.ProgPreservesInv, 4 => some e.getAppArgs[3]! | some ``Qed.Server.NoAtomic, 3 => some e.getAppArgs[2]! | _, _ => none
-  let rec loop : Nat → List (MVarId × Bool) → MetaM (List MVarId)
+  let rec loop : Nat → List (MVarId × Bool) → TacticM (List MVarId)
     | 0, gs => return gs.map Prod.fst | _, [] => return []
     | fuel + 1, (g, checkContra) :: rest => do
+        setGoals [g]
         if checkContra then if let some cCtx := c.contraCtx? then if ← tryCloseHypContradiction cCtx g then return ← loop fuel rest
         let tgtC := (← goalType g).consumeMData
         let some progRaw := extractProg? tgtC | return g :: (← loop fuel rest)
@@ -700,15 +711,27 @@ private def leafRuleMap : NameMap Name := mkNameMap #[
 
 @[noinline] private def elabProgProve (mode : ProgStepMode) (handlerId : Ident) (invUnfoldIds : Array Ident)
     (fnLabel invLabel : String) (throwOnRem : Bool := true) : TacticM Unit := do
+  let what :=
+    if mode == .noAtomic then s!"proving `SafeIO` for `{handlerId.getId}`"
+    else if !invLabel.isEmpty && !fnLabel.isEmpty then s!"verifying `{invLabel}` in `{fnLabel}`"
+    else if !fnLabel.isEmpty then s!"verifying `{fnLabel}`"
+    else s!"verifying `{handlerId.getId}`"
   let g0 ← getMainGoal
-  let g1 ← if mode == .preserves then match ← tryCloseConstMutInv g0 with | some g' => pure g' | none => replaceMainGoal []; return else pure g0
+  let g1 ← match ← Qed.Diag.withInternalProverDiag what "init" none [] do
+      if mode == .preserves then tryCloseConstMutInv g0 else pure (some g0)
+    with | some g' => pure g' | none => replaceMainGoal []; return
   let (handlerConst, userNames) := (← resolveGlobalConstNoOverload handlerId, ← resolveIdentsMeta invUnfoldIds)
   let (helperConsts, invConsts) := userNames.partition fun n => n.getString!.startsWith "_fn_"
   let extraUnfolds ← if mode == .effSpec then do let env ← getEnv; pure (effWrapperUnfoldNames.filter env.contains) else pure #[]
   let (dCtx, _) ← mkCachedSimpCtx "asyncDsimp" #[``Qed.Server.SrvUnwrap.unwrap, ``Qed.Server.SrvErr.ofApi, ``Qed.Server.SrvUnwrapOpt.unwrapOpt] { zetaDelta := false } #[] true
   let (sCtx, _) ← mkCachedSimpCtx "asyncNorm" (stepCombSimpNames ++ stepLetEqSimpNames ++ ensPostSimpNames ++ #[``Qed.Server.threadProg_pure_bind, ``Qed.Server.threadProg_pure_bind', ``Qed.Server.threadProg_bind_pure_left, ``Qed.Server.threadProg_bind_pure_left', ``Qed.Server.threadProg_bind_assoc, ``Qed.Server.threadProg_bind_assoc_inner, ``Qed.Server.threadProg_bind_assoc'])
-  let some gInit ← runGoalPipe (← g1.intros).2 [fun g => do tryGoalOptM g (simpGoalOnly · (← mkDynamicSimpCtx (#[handlerConst] ++ helperConsts ++ extraUnfolds))), (normAsyncContGoal · dCtx sCtx)] | replaceMainGoal []; return
-  let rem ← stepProgLoop mode dCtx sCtx gInit
+  let g1' := (← g1.intros).2
+  setGoals [g1']
+  let some gInit ← Qed.Diag.withInternalProverDiag what "unfold/normalize" none [] do
+      runGoalPipe g1' [fun g => do tryGoalOptM g (simpGoalOnly · (← mkDynamicSimpCtx (#[handlerConst] ++ helperConsts ++ extraUnfolds))), (normAsyncContGoal · dCtx sCtx)]
+    | replaceMainGoal []; return
+  setGoals [gInit]
+  let rem ← Qed.Diag.withInternalProverDiag what "step" none [] (stepProgLoop mode dCtx sCtx gInit)
   if mode == .noAtomic then
     setGoals rem; unless rem.isEmpty do Qed.Diag.throwUnsolvedGoals m!"Server helper `{handlerConst}` could not be proved `SafeIO` (no atomic state mutation):" m!"" (maxShown? := some 1) (goals? := some rem)
   else runProveStepOnGoals rem invConsts fnLabel invLabel throwOnRem
@@ -734,7 +757,7 @@ def elabQedSrvProveSafeIO : Tactic := fun stx => match stx with
 
 /-! ## Client RPC Precondition Prover (`qedProveRpcReq`) -/
 
-@[noinline] private def elabProveRpcReq : TacticM Unit := do
+@[noinline] private def elabProveRpcReq : TacticM Unit := Qed.Diag.withInternalProverDiag "verifying server `requires` precondition" "rpc-requires" none [] do
   let some g ← runGoalPipe (← getMainGoal) [
     closeIf tryCloseSrvBasic, liftStep fun g => try Prod.fst <$> splitAndHypsGoal g catch _ => pure g,
     liftStep (tryGoalM · unfoldSrvHelpersGoal), fun g => do simpGoalAllHyps g (← mkEmptyDsimpCtx) #[] true] | replaceMainGoal []; return
@@ -745,6 +768,7 @@ def elabQedSrvProveSafeIO : Tactic := fun stx => match stx with
     (simpCached · "rpcReq" (#[``Option.isSome_iff_ne_none, ``ne_eq, `Qed.Cached.all, `Qed.Resource.all] ++ boolSimpNames ++ valUnwrapSimpNames ++ optCodecSimpNames) { zetaDelta := true, zetaHave := true } (allHyps := true)),
     dsimpCodecGoal] | replaceMainGoal []; return
   let rem ← flatMapGoalsTactic (fun cg => do
+    setGoals [cg]
     let (cg, _) ← try splitAndHypsGoal cg catch _ => pure (cg, false)
     if ← tryCloseSrvBasic cg then return []
     if ← closeWithFallback cg { skipTarget := hasUnsteppedCtrlFlow, simpAllCfg := { zetaDelta := true, zetaHave := true }, deepExtraSimpAll := #[``Qed.Server.srvLetEq] } then return []

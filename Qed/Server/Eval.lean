@@ -403,11 +403,17 @@ def HttpStub.err (method url : String) (code : Nat := 502) (msg : String := "ups
 
 structure ProcStub where (cmd : String) (argsPrefix : List String := []) (resp : Except ApiError ProcOutput) (once : Bool := false) (pollsBeforeExit : Nat := 0) deriving Inhabited
 
+structure OidcStub where (token : String) (resp : Except ApiError OidcTokenClaims) deriving Inhabited
+def OidcStub.ok (token iss aud : String) (sub : String := "test-sub") (email? : Option String := none) (emailVerified : Bool := false) (exp : Nat := 1700003600) : OidcStub :=
+  { token, resp := .ok { iss, sub, aud := [aud], exp, email?, emailVerified } }
+def OidcStub.err (token : String) (code : Nat := 503) (msg : String := "OIDC provider unavailable") : OidcStub :=
+  { token, resp := .error { code, message := msg } }
+
 @[noinline, nospecialize] def matchStub {α β : Type} (pred : α → Bool) (getResp : α → β) (isOnce : α → Bool) : List α → Option (β × List α)
   | [] => none
   | s :: rest => if pred s then some (getResp s, if isOnce s || rest.any pred then rest else s :: rest) else (matchStub pred getResp isOnce rest).map fun (r, rest') => (r, s :: rest')
 
-structure EvalEnv where (envVars : List (String × String) := []) (nowMs : UInt64 := 1700000000000) deriving Inhabited
+structure EvalEnv where (envVars : List (String × String) := []) (nowMs : UInt64 := 1700000000000) (oidcStubs : List OidcStub := []) deriving Inhabited
 
 structure EvalTrace where
   (httpCalls : List OutboundReq := []) (dbQueries : List SqlQuery := []) (cookies : List SetCookie := [])
@@ -424,6 +430,18 @@ structure EvalState (σ : Type) where
 deriving Inhabited
 
 structure EvalResult (σ α : Type) where (value : α) (state : EvalState σ) deriving Inhabited
+
+def stepVerifyOidcJwt (env : EvalEnv) (nowOffsetMs : UInt64) (iss aud tok : String) : Except ApiError OidcTokenClaims :=
+  match env.oidcStubs.find? (·.token == tok) with
+  | none => .error (ApiError.unauthorized "invalid OIDC token")
+  | some stub =>
+      match stub.resp with
+      | .error e => .error e
+      | .ok c =>
+          let nowSec := (env.nowMs + nowOffsetMs).toNat / 1000
+          if c.iss != iss || !c.aud.contains aud || c.sub.isEmpty || !(nowSec < c.exp + 60) then
+            .error (ApiError.unauthorized "invalid OIDC token")
+          else .ok c
 
 def stepEffect {σ : Type} (env : EvalEnv) (st : EvalState σ) (eff : ServerEffect) : EvalState σ × eff.Resp :=
   let withTr {α : Type} (f : EvalTrace → EvalTrace) (r : α) := ({ st with trace := f st.trace }, r)
@@ -476,6 +494,7 @@ def stepEffect {σ : Type} (env : EvalEnv) (st : EvalState σ) (eff : ServerEffe
   | .fsRemoveAll path => let pfx := path ++ "/"; ({ st with memFs := st.memFs.filter fun (k, _) => k != path && !Qed.Str.startsWith k pfx, memDirs := st.memDirs.filter fun d => d != path && !Qed.Str.startsWith d pfx }, .ok ())
   | .fsExists path => (st, st.memFs.any (·.1 == path) || st.memDirs.contains path)
   | .fsMktempDir pfx => let dir := s!"/tmp/{pfx}{st.tmpCounter}"; ({ st with tmpCounter := st.tmpCounter + 1, memDirs := dir :: st.memDirs }, .ok dir)
+  | .verifyOidcJwt iss aud tok => (st, stepVerifyOidcJwt env st.nowOffsetMs iss aud tok)
 
 def evalProg {σ α : Type} (env : EvalEnv) (st : EvalState σ) : ThreadProg σ α → EvalResult σ α
   | .pure a => ⟨a, st⟩ | .io eff k => let (st', resp) := stepEffect env st eff; evalProg env st' (k resp)
@@ -483,6 +502,7 @@ def evalProg {σ α : Type} (env : EvalEnv) (st : EvalState σ) : ThreadProg σ 
 
 def setNow (e : EvalEnv) (ms : UInt64) : EvalEnv := { e with nowMs := ms }
 def setEnvVar (e : EvalEnv) (k v : String) : EvalEnv := { e with envVars := (k, v) :: e.envVars }
+def pushOidcStub (e : EvalEnv) (stub : OidcStub) : EvalEnv := { e with oidcStubs := stub :: e.oidcStubs }
 def setSession (c : RequestCtx) (b : Bool) : RequestCtx := c.withAuth (AuthToken.ofRaw c.auth.principal c.auth.claims (if b then .session else .bearer))
 def setQuery (c : RequestCtx) (q : String) : RequestCtx := { c with query := q }
 def setBody (c : RequestCtx) (b : String) : RequestCtx := { c with body := b }

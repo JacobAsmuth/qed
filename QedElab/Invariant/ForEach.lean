@@ -90,7 +90,8 @@ private def feFallbackOps : List FeOp :=
     setGoals (← tryOps g1 hFv (match fast? with | some op => op :: feFallbackOps | none => feFallbackOps))
 
 @[noinline] private def runDischargeForEach (upd childInv nm : Ident) (pred : Term) : TacticM Unit := withFreshHeartbeatsT do
-  runForEachLift upd childInv pred; let goals ← getUnsolvedGoals
+  Qed.Diag.withInternalProverDiag s!"verifying `forEach` invariant `{nm.getId}` in `{upd.getId}`" "forEach" (some nm) ["m"] (runForEachLift upd childInv pred)
+  let goals ← getUnsolvedGoals
   unless goals.isEmpty do
     let predStr := (pred.raw.reprint.getD "the contract").trimmed
     Qed.Diag.throwUnsolvedGoals m!"Invariant `{nm.getId}` failed to lift `{predStr}` across `{upd.getId}`:"
@@ -160,7 +161,8 @@ private def attrSimpNames : Array Name := #[``Qed.attrTestId, ``Qed.attrValue, `
   forEachGoal fun g => do setGoals (← filterUnsolvedM (liftOneStyleGoal mapCtx fullMapCtx everyCtx attrCtx fullAttrCtx childExpr) (← splitGoalAnds g))
 
 @[noinline] private def runDischargeStyledForEach (view field childStyled nm : Ident) (pred : Term) : TacticM Unit := withFreshHeartbeatsT do
-  runForEachStyleLift view childStyled; let predStr := (pred.raw.reprint.getD "the rule").trimmed
+  Qed.Diag.withInternalProverDiag s!"verifying `forEach` styling invariant `{nm.getId}` in `{view.getId}`" "forEach-styling" (some nm) ["m"] (runForEachStyleLift view childStyled)
+  let predStr := (pred.raw.reprint.getD "the rule").trimmed
   Qed.Diag.throwUnsolvedGoals m!"Styling invariant `{nm.getId}` failed to lift `{predStr}` over `{field.getId}` in `{view.getId}`:"
     m!"\n\nHint: Finish the remaining branch with `forEachStyleLift`:\n  invariant {nm.getId} : {predStr} forEach {field.getId} using {childStyled.getId}\n    prove:\n      forEachStyleLift {view.getId} {childStyled.getId}\n      ..."
     (ref? := some nm) (formatGoal? := some fun g => g.withContext do

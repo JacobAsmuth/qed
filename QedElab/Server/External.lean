@@ -348,16 +348,16 @@ private def extCodecMeta : Qed.ExtWsCodec → Option String × String
     if httpVerbRaw == "GET" || httpVerbRaw == "DELETE" then errAt p.ref s!"parameter `{p.ident.getId}` on `{httpVerbRaw}` endpoint `{fnName}` is not referenced as `:{p.ident.getId}` or `\{{p.ident.getId}}` in `{urlTmpl}` (or mark it `query`)"
     if let some prev := bp? then errAt p.ref s!"endpoint `{fnName}` has multiple request body parameters (`{prev.ident.getId}` and `{p.ident.getId}`); bundle them into a `schema` type"
     return some p
-  elabPureCmds (mkExtEndpointCmdsPure svcName svcStrLit baseId fnIdent baseSpec resolveBaseId? baseArgIdents authTerm ssrfGuard httpVerbRaw parsedParams segSpecs querySpecs retTy bodyParam? okStatusList)
+  elabPureCmds (mkExtEndpointCmdsPure svcName svcStrLit baseId fnIdent baseSpec resolveBaseId? baseArgIdents authTerm ssrfGuard httpVerbRaw parsedParams segSpecs querySpecs retTy bodyParam? okStatusList) (what := s!"external endpoint `{svcName}.{fnName}`") (ref? := some fnIdent.raw)
   return methodNames.push fnName
 
 @[noinline] private def elabExtReqPred (chIdent : Ident) (svcName fullSvcName chName : Name) (suffix : String)
     (pIdents : Array Ident) (pTyTerms : Array Term) (reqExprs : Array Syntax) : CommandElabM (Option Name × String) := do
   if reqExprs.isEmpty then return (none, "")
   let props ← mapCmd reqExprs fun e => liftMacroCmd (Qed.Lang.lowerSimpleQedExpr .propInv e)
-  elabPureCmd do
+  elabPureCmd (what := s!"external `{svcName}` channel `{chName}`") (ref? := some chIdent.raw) do
     let conj ← Qed.mkConjBody props (ascribeProp := false)
-    noUnusedVarsPure (← `(command| @[simp] abbrev $(mkIdentFrom chIdent (svcName ++ chName.appendAfter suffix)) $[($pIdents:ident : $pTyTerms:term)]* : Prop := $conj))
+    `(command| @[simp] abbrev $(mkIdentFrom chIdent (svcName ++ chName.appendAfter suffix)) $[($pIdents:ident : $pTyTerms:term)]* : Prop := $conj)
   return (some (fullSvcName ++ chName.appendAfter suffix), String.intercalate " && " (reqExprs.toList.map fun e => (e.reprint.getD "requires").trimAscii.toString))
 
 @[noinline] private def mkExtWsClientSpecPure (chIdent baseId : Ident) (svcName chName : Name) (pIdents : Array Ident) (pTyTerms : Array Term)

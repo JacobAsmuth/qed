@@ -345,14 +345,14 @@ async function testQedLsp(scratch) {
 }
 
 /* =========================================================================
- * Suite 3 & 4: `qed stage-sdk --strip` + `qed setup` SHA-256 + npm E2E
+ * Suite 3 & 4: `scripts/stage_sdk.py --strip` + `qed setup` SHA-256 + npm E2E
  * ========================================================================= */
 async function testSdkSetupAndNpm(scratch) {
-  step('Suite 3: `qed stage-sdk --strip` & `qed setup` SHA-256 verification');
+  step('Suite 3: `scripts/stage_sdk.py --strip` & `qed setup` SHA-256 verification');
   const ver = readRepoVersion();
   const target = hostTarget();
   const stagedDir = path.join(scratch, 'staged-sdk');
-  execFileSync(QED_BIN, ['stage-sdk', '--strip', stagedDir], {
+  execFileSync('python3', [path.join(ROOT, 'scripts', 'stage_sdk.py'), '--strip', stagedDir], {
     cwd: ROOT,
     env: cleanEnv({ QED_HOME: ROOT }),
     stdio: 'pipe',

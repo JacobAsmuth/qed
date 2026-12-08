@@ -60,18 +60,13 @@ def isAllowedDevRedirectUri (uri : String) : Bool :=
     !hostPort.contains '@' && Qed.Cloud.isStrictLoopbackUrl ("http://" ++ hostPort)
   else false
 
-def runDevAuthServer (port : UInt16) : IO UInt32 := do
-  let (pkcs8Der, pubX, pubY) ← match ← Prim.ecP256Keygen with | .ok t => pure t | .error e => IO.eprintln s!"qed dev-auth: keygen failed: {e}"; return 1
+def startDevAuthServer (port : UInt16 := 0) : IO (Except String (UInt64 × UInt16)) := do
+  let (pkcs8Der, pubX, pubY) ← match ← Prim.ecP256Keygen with | .ok t => pure t | .error e => return .error s!"dev-auth: keygen failed: {e}"
   let kp : DevAuthKeypair := { pkcs8Der, xB64 := base64UrlEncode pubX, yB64 := base64UrlEncode pubY }
-  let (issuer, codesBox, jBytes) := (s!"http://127.0.0.1:{port}", ← Prim.mkStateBox (#[] : Array DevAuthCode), fun j : Qed.Json => (Qed.Json.render j).toUTF8)
-  let staticGets := [
-    ("/_qed/health", "{\"ok\":true,\"mode\":\"dev-oidc\"}".toUTF8),
-    ("/.well-known/openid-configuration", jBytes (.obj [
-      ("issuer", .str issuer), ("authorization_endpoint", .str (issuer ++ "/authorize")), ("token_endpoint", .str (issuer ++ "/token")),
-      ("jwks_uri", .str (issuer ++ "/jwks.json")), ("response_types_supported", .arr [.str "code"]), ("subject_types_supported", .arr [.str "public"]),
-      ("id_token_signing_alg_values_supported", .arr [.str "ES256"]), ("code_challenge_methods_supported", .arr [.str "S256"])])),
-    ("/jwks.json", jBytes (.obj [("keys", .arr [.obj [("kty", .str "EC"), ("crv", .str "P-256"), ("alg", .str "ES256"), ("use", .str "sig"), ("kid", .str kp.kid), ("x", .str kp.xB64), ("y", .str kp.yB64)]])]))]
+  let (issuerBox, codesBox, jBytes) := (← Prim.mkStateBox s!"http://127.0.0.1:{port}", ← Prim.mkStateBox (#[] : Array DevAuthCode), fun j : Qed.Json => (Qed.Json.render j).toUTF8)
+  let jwksBytes := jBytes (.obj [("keys", .arr [.obj [("kty", .str "EC"), ("crv", .str "P-256"), ("alg", .str "ES256"), ("use", .str "sig"), ("kid", .str kp.kid), ("x", .str kp.xB64), ("y", .str kp.yB64)]])])
   let dispatchReq (req : ParsedReqHead) (body : ByteArray) (_clientIp : String) : IO ByteArray := do
+    let issuer ← Prim.atomicRead issuerBox id
     let isHead := req.method == "HEAD"
     let (pathOnly, queryStr) := match req.target.splitOn "?" with | p :: qs => (p, "?".intercalate qs) | [] => (req.target, "")
     let resp (st : Nat) (ct : String) (b : ByteArray) (extra : List (String × String) := []) := formatHttpResponse st ct b isHead req.keepAlive true (extraHeaders := extra)
@@ -80,7 +75,16 @@ def runDevAuthServer (port : UInt16) : IO UInt32 := do
     let mintTokenResp (sub aud nonce email role orgId : String) (verified : Bool) : IO ByteArray := do
       match ← signDevIdToken kp issuer sub aud nonce email role orgId verified with
       | .error e => return jsonErr e none 500 | .ok tok => return jsonResp 200 (jBytes (.obj [("token_type", .str "Bearer"), ("id_token", .str tok), ("access_token", .str tok), ("expires_in", .num ⟨3600, 0⟩)]))
-    if req.method == "GET" || isHead then if let some b := staticGets.lookup pathOnly then return jsonResp 200 b
+    if req.method == "GET" || isHead then
+      match pathOnly with
+      | "/_qed/health" => return jsonResp 200 "{\"ok\":true,\"mode\":\"dev-oidc\"}".toUTF8
+      | "/jwks.json" => return jsonResp 200 jwksBytes
+      | "/.well-known/openid-configuration" =>
+          return jsonResp 200 (jBytes (.obj [
+            ("issuer", .str issuer), ("authorization_endpoint", .str (issuer ++ "/authorize")), ("token_endpoint", .str (issuer ++ "/token")),
+            ("jwks_uri", .str (issuer ++ "/jwks.json")), ("response_types_supported", .arr [.str "code"]), ("subject_types_supported", .arr [.str "public"]),
+            ("id_token_signing_alg_values_supported", .arr [.str "ES256"]), ("code_challenge_methods_supported", .arr [.str "S256"])]))
+      | _ => pure ()
     let formBody (_ : Unit) := parseQueryParams ((String.fromUTF8? body).getD "")
     match req.method, pathOnly with
     | "GET", "/authorize" | "POST", "/authorize" =>
@@ -114,8 +118,12 @@ def runDevAuthServer (port : UInt16) : IO UInt32 := do
     | .error (code, msg) => return .doneClose (formatErrorResponse code msg)
     | .ok req => if req.contentLen == 0 then let wire ← dispatchReq req ByteArray.empty clientIp; return if req.keepAlive then .doneKeepAlive wire else .doneClose wire
                  else return if req.keepAlive then .needBodyKeep req.contentLen req else .needBodyClose req.contentLen req
-  Prim.serveNative "127.0.0.1" port 1 () onHead dispatchReq
-    (fun _ rx frag _ => pure { consumed := rx.size, outWire := ByteArray.empty, closeFlag := 1, fragState := frag, subOps := #[] : Prim.WsStepOut Unit }) (fun _ _ _ => pure ()) none
+  match ← Prim.startNative "127.0.0.1" port 1 () onHead dispatchReq
+      (fun _ rx frag _ => pure { consumed := rx.size, outWire := ByteArray.empty, closeFlag := 1, fragState := frag, subOps := #[] : Prim.WsStepOut Unit }) (fun _ _ _ => pure ()) none with
+  | .error e => return .error e
+  | .ok (handle, actualPort) =>
+      Prim.atomicModify issuerBox fun _ => (s!"http://127.0.0.1:{actualPort}", ())
+      return .ok (handle, actualPort)
 
 end Qed.Cli.DevAuth
 end

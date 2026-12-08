@@ -5,7 +5,6 @@ import Qed.Auth.Oidc
 import Qed.Server.Native
 import Qed.Deploy
 import Cli.DevAuth
-import Cli.Scaffold
 import QedTests.Native.Harness
 import QedTests.AuthChecks
 import QedTests.ServerChecks
@@ -192,8 +191,11 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
     runTasks [
       checkLeakGate c "QedTests.AuthChecks" #["AuthChecks.CloudAuth.config", "AuthChecks.CloudAuth.secrets"],
       (do
-        let devAuthPort ← Prim.freePort
-        withNativeBin c "qed dev-auth started cleanly" (← qedBinPath) #["dev-auth", toString devAuthPort] devAuthPort #[] fun _ => do
+        let withDevAuth (k : UInt16 → IO Unit) : IO Unit := do
+          match ← Qed.Cli.DevAuth.startDevAuthServer 0 with
+          | .error e => c.check "dev-auth started cleanly in-process" false e
+          | .ok (h, p) => try c.check "dev-auth started cleanly in-process" (p != 0); k p finally Prim.stopNative h
+        withDevAuth fun devAuthPort => do
           c.checkHttp "dev-auth discovery" (← httpReq devAuthPort "GET" "/.well-known/openid-configuration") (contains := ["ES256", "S256"])
           c.checkHttp "dev-auth JWKS" (← httpReq devAuthPort "GET" "/jwks.json") (contains := ["\"P-256\""])
           let issuerUrl := s!"http://127.0.0.1:{devAuthPort}"
@@ -420,9 +422,9 @@ private def testOidcFlowAndDeployManifest (c : TestChecker) : IO Unit :=
               (contains := ["\"authenticated\":true", "\"id\":\"usr_v3\""])
               (extra := fun r => c.check "[cors-auth] Vary merges Cookie, Authorization, and Origin" (((r.header? "vary").getD "").contains "Origin" && ((r.header? "vary").getD "").contains "Authorization"))
             let authTs := s!"{outDir}/auth_api_client.ts"
-            let (acCode, acOut, acErr) ← runCmd (← qedBinPath) #["client", authTs, "--mod", "QedTests.AuthChecks", "--server", "AuthApi"]
+            let (acCode, acOut, acErr) ← emitTsClientForTest authTs "QedTests.AuthChecks" (some "AuthApi")
             let authTsExists ← (System.FilePath.mk authTs).pathExists
-            c.check "[ts-auth] qed client emits AuthApi TS client" (acCode == 0 && authTsExists) (acOut ++ acErr)
+            c.check "[ts-auth] qedjs emits AuthApi TS client" (acCode == 0 && authTsExists) (acOut ++ acErr)
             if acCode == 0 then
               let driver := s!"{outDir}/ts_auth_driver.mjs"
               IO.FS.writeFile driver <|
@@ -501,7 +503,9 @@ private def testRoadmapRuntimeFeatures (c : TestChecker) : IO Unit := do
     c.check "[cloud-run-auth] OAuth2 token call ok" (← callGcp (.gcpMetadata none) [("Authorization", "Bearer spoofed")]).isOk
     c.checkEq "[cloud-run-auth] OIDC uses X-Serverless-Authorization (preserving caller Authorization) while OAuth2 uses Authorization"
       (← seenAuthRef.get) #[(some "Bearer caller-jwt", some "Bearer mock-oidc-id-jwt"), (some "Bearer mock-adc-access-tok", none)]
-  c.expectOk "[stage-sdk] renderStagedLakefile succeeds" (Qed.Cli.renderStagedLakefile (← IO.FS.readFile "lakefile.toml")) fun staged =>
+  let (skCode, staged, skErr) ← runCmd "python3" #["scripts/stage_sdk.py", "--print-lakefile"]
+  c.check "[stage-sdk] scripts/stage_sdk.py --print-lakefile succeeds" (skCode == 0) skErr
+  if skCode == 0 then
     c.checkAll [("[stage-sdk] uses input_file for libqed_server", staged.contains "name = \"libqed_server\"" && staged.contains "libqed_server.a"),
       ("[stage-sdk] declares precompiled QedElab lib", staged.contains "name = \"QedElab\"" && staged.contains "precompileModules = true"),
       ("[stage-sdk] preserves QedServer roots", staged.contains "name = \"QedServer\"" && staged.contains "\"Qed.Cloud.Executor\"")]

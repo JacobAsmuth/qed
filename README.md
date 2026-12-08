@@ -253,9 +253,7 @@ qed setup      # download and cache elan + the prebuilt Qed SDK
 qed lsp        # start the Qed Language Server (stdio JSON-RPC)
 qed check      # verify all proofs, axioms, and client-isolation checks
 qed build      # production client bundle and native server → dist/
-qed client     # generate a typed TypeScript client SDK for a Qed server
-qed start      # serve dist/, alias: qed preview
-qed serve      # serve a static directory natively
+qed start      # serve the production build (default: dist/)
 qed test       # run native test suites
 qed doctor     # inspect local dependencies
 qed clean      # remove build outputs

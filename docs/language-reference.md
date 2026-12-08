@@ -42,7 +42,7 @@ A standard project created with `qed new myapp` contains two files:
 - `lakefile.toml`: depends on the prebuilt `qed` SDK and declares `lean_lib App` targeting `.qed/src`.
 - `App.qed` (or `Web.qed` / `App.lean` / `Web.lean`): main Qed module.
 
-`qed dev`, `qed build`, `qed check`, `qed manifest`, and `qed client` locate the root module by checking `--mod <Module>`, then `Web.qed` / `Web.lean`, then `App.qed` / `App.lean`, and finally `Examples/Counter.lean`. Inside that module, Qed detects the app mode in priority order:
+`qed dev`, `qed build`, and `qed check` locate the root module by checking `--mod <Module>`, then `Web.qed` / `Web.lean`, then `App.qed` / `App.lean`, and finally `Examples/Counter.lean`. Inside that module, Qed detects the app mode in priority order:
 
 1. The first `fullstack Name:` block, which builds client JavaScript and a native server with RPC, WebSockets, and SSR.
 2. A `Qed.run AppExpr` declaration for a standalone SSR app.
@@ -53,12 +53,10 @@ A standard project created with `qed new myapp` contains two files:
 
 ```bash
 qed check            # Compile and verify all proofs, axioms, and client/server isolation
-qed build            # Build production client ES modules and native server into dist/
-qed client [out.ts]  # Generate a zero-dependency typed TypeScript client for a server's RPCs, channels, and auth
+qed build            # Build production client ES modules, native server, manifest, and declared TS client into dist/
 qed dev              # Start the live-reload dev server on http://localhost:8000
-qed start            # Serve the production build
+qed start [dir]      # Serve the production build (default: dist/)
 qed test             # Run test suites
-qed manifest         # Emit dist/qed_deploy.json
 ```
 
 Inside this repository itself, run `./scripts/qed check`, `lake env lean scripts/axioms.lean`, and `./scripts/qed test`.
@@ -1081,7 +1079,7 @@ server ApiOnly:
 - `rateLimit:` and `proxyHops <0..8>` compile per-IP multi-scale token-bucket rate limiting and trusted `X-Forwarded-For` proxy depth directly into the native binary. Each indented line inside `rateLimit:` declares `<N>/<unit>` or `<N>/<duration>` (`ms`, `s`/`sec`, `m`/`min`, `h`/`hr`, `d`/`day`, e.g. `20/s burst 40`, `300/m`, `10/30s`, `5000/h`, `50000/d`) with optional `burst <M>` (defaults to `<N>`). Up to 8 distinct time scales can be listed in the block; all scales are checked atomically so a rejection at one scale never burns tokens at another, and `Retry-After` reports the longest required wait.
 - `auth` blocks support declarative `origin "https://..."` (or per-environment `origin:` blocks) to pin the OIDC `redirect_uri` origin in non-dev environments while dev automatically uses the live loopback host and port.
 - `external` blocks support `dev base "http://127.0.0.1:<port>"` (strict loopback only, physically stripped from production binaries) for targeting local emulators in dev. Production binaries reject `--dev` and `--dev-ext` at startup.
-- `client "<rel-path>.ts"` auto-generates a zero-dependency TypeScript ES module on `qed dev` (and on every save) and `qed build`, covering every `rpc` (with discriminated `DomainResult<T, E>` unions for `fail(.tag)`), multiplexed `channel` WebSocket (`onJoin`, `onSend`, `onEvent`, backoff reconnect), and `auth` helper over Qed's binary Protobuf + `WsMuxFrame` protocol. You can also run `qed client [out.ts]` for an ad-hoc export.
+- `client "<rel-path>.ts"` auto-generates a zero-dependency TypeScript ES module on `qed dev` (and on every save) and `qed build`, covering every `rpc` (with discriminated `DomainResult<T, E>` unions for `fail(.tag)`), multiplexed `channel` WebSocket (`onJoin`, `onSend`, `onEvent`, backoff reconnect), and `auth` helper over Qed's binary Protobuf + `WsMuxFrame` protocol.
 - `static "<rel-dir>"` (standalone `server` only, rejected inside `fullstack`) compiles the default external SPA directory into the native binary and `qed_deploy.json` so `qed dev`, `qed start`, and `./dist/server` serve built frontend assets and fall back to `index.html` for client-side routes without extra CLI flags.
 
 ### 7.7 Verified Cloud Run Deployment with `deploy`

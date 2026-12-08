@@ -126,7 +126,7 @@ jobs:
           VER="${{ needs.prepare.outputs.version }}"
           TARGET="${{ matrix.target }}"
           mkdir -p release-out
-          QED_HOME="$PWD" .lake/build/bin/qed stage-sdk --strip staged-sdk
+          QED_HOME="$PWD" python3 scripts/stage_sdk.py --strip staged-sdk
           cp staged-sdk/.lake/build/bin/qed "release-out/qed-${TARGET}"
           tar -czf "release-out/qed-sdk-${VER}-${TARGET}.tar.gz" -C staged-sdk .
 

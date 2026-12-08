@@ -3,6 +3,7 @@ prelude
 public import Cli.Common
 public import Cli.Setup
 public import Cli.Watch
+import Cli.DevAuth
 import Std.Data.HashMap.Basic
 public import Std.Data.HashSet.Basic
 import Qed.Deploy
@@ -134,10 +135,6 @@ private def hashAsset (outDir : FilePath) (stem : String) (rewrites : List (Stri
   IO.FS.writeFile (outDir / "qed_manifest.json") <|
     Qed.Json.render (.obj ([("host", .str s!"/{hostFile}"), ("app", .str s!"/{appFile}"), ("rt", .str s!"/{rtFile}"), ("dom", .str s!"/{domFile}")] ++ stylesField)) ++ "\n"
 
-private def resolveServeCmd (binDir staticDir : FilePath) (port : String) (dev : Bool) : IO (String × Array String × Bool) := do
-  let devArg := if dev then #["--dev"] else #[]
-  if ← (binDir / "server").pathExists then return ((binDir / "server").toString, #[staticDir.toString, port] ++ devArg, true)
-  return ((← IO.appPath).toString, #["serve", staticDir.toString, port] ++ devArg, false)
 
 initialize fullstackLinkCache : IO.Ref (Option (Array String × Array String)) ← IO.mkRef none
 
@@ -809,64 +806,17 @@ private def buildJsStatus (outDir : FilePath) (prod : Bool) (alreadyBuilt cObjsB
   buildWithNativeServer mod cli? css? srv? outDir prod alreadyBuilt cObjsBuilt (!prod || sourceMap) sseUrl emitDeploy verifyTarget? postTasks qedjs? prebuilt noVerifyCache
 
 private def emitTsClientWith (q : QedjsEnv) (mod outPath : String) (serverName? : Option String := none)
-    (skipVerify noVerifyCache : Bool := false) : IO (Bool × String) := do
+    (noVerifyCache : Bool := false) : IO (Bool × String) := do
   let mods ← serverImportModules mod
   let args := (if noVerifyCache then #["--no-verify-cache"] else #[]) ++
     #["--emit-ts-client", outPath, mod] ++
-    (serverName?.elim #[] fun s => #["--server", s]) ++
-    (if skipVerify then #["--skip-verify"] else #[]) ++ mods
+    (serverName?.elim #[] fun s => #["--server", s]) ++ #["--skip-verify"] ++ mods
   q.runOut args (quiet := true)
 
 @[noinline, nospecialize] def validModFlagSpec {σ : Type} (set : σ → String → σ) : CliFlagSpec σ :=
   .val ["--mod"] fun o v =>
     if Qed.Cloud.Protocol.isValidModuleName v then .ok (set o v)
     else .error s!"invalid `--mod` module name `{redactArg v}`"
-
-private structure ClientCliOpts where
-  (noVerifyCache : Bool := false)
-  (lang : String := "ts")
-  (mod? server? outPath? : Option String := none)
-
-def cmdClient (args : List String) : IO UInt32 := do
-  let (opts, pos) ← match parseCliFlags (σ := ClientCliOpts) (.forCmd "qed client" [
-    .bool ["--no-verify-cache"] ({ · with noVerifyCache := true }),
-    .valOk ["--lang"] (fun o v => { o with lang := v }),
-    .valOk ["--out", "-o"] (fun o v => { o with outPath? := some v }),
-    .valOk ["--server"] (fun o v => { o with server? := some v }),
-    validModFlagSpec (fun o v => { o with mod? := some v })] true) {} args with
-    | .ok r => pure r
-    | .error e => IO.eprintln (red s!"✗ {e}"); return 1
-  if pos.length > 1 then IO.eprintln (red "✗ usage: qed client [outPath] [--lang ts] [--mod <Module>] [--server <Name>] [--no-verify-cache]"); return 1
-  if opts.lang != "ts" && opts.lang != "typescript" then
-    IO.eprintln (red s!"✗ unsupported `--lang {opts.lang}` (supported: ts)"); return 1
-  if !(← ensureProjectSdkLink) then return 1
-  syncQedSources
-  let mod ← opts.mod?.elim jsRoot pure
-  let outPath := opts.outPath?.getD (pos.getD 0 (distDir / "client.ts").toString)
-  let mods ← serverImportModules mod
-  if (← shLakeBuildFast mods (noCache := opts.noVerifyCache)) != 0 then IO.eprintln (red "✗ build failed"); return 1
-  let some q ← resolveQedjsEnv (needBuild := true) | IO.eprintln (red "✗ could not locate qedjs"); return 1
-  let (ok, out) ← emitTsClientWith q mod outPath opts.server? (skipVerify := false) (noVerifyCache := opts.noVerifyCache)
-  if !ok then return 1
-  if outPath == "-" then IO.print out else IO.println (green s!"✓ {out.cliTrim}")
-  return 0
-
-def cmdManifest (args : List String) : IO UInt32 := do
-  let ((noVerifyCache, mod?), pos) ← match parseCliFlags (σ := Bool × Option String) (.forCmd "qed manifest" [
-    .bool ["--no-verify-cache"] fun (_, m) => (true, m),
-    validModFlagSpec fun (nvc, _) v => (nvc, some v)] true) (false, none) args with
-    | .ok r => pure r
-    | .error e => IO.eprintln (red s!"✗ {e}"); return 1
-  if pos.length > 1 then IO.eprintln (red "✗ usage: qed manifest [outPath] [--mod <Module>] [--no-verify-cache]"); return 1
-  if !(← ensureProjectSdkLink) then return 1
-  syncQedSources
-  let mod ← mod?.elim jsRoot pure; let outPath := FilePath.mk (pos.getD 0 (distDir / "qed_deploy.json").toString); let mods ← serverImportModules mod
-  if (← shLakeBuildFast mods (noCache := noVerifyCache)) != 0 then IO.eprintln (red "✗ build failed"); return 1
-  let some q ← resolveQedjsEnv (needBuild := true) | IO.eprintln (red "✗ could not locate qedjs"); return 1
-  let assetsArgs := if ← distDir.pathExists then #["--assets-dir", distDir.toString] else #[]
-  let cacheArgs := if noVerifyCache then #["--no-verify-cache"] else #[]
-  let (ok, out) ← q.runOut (cacheArgs ++ #["--emit-deploy-manifest", outPath.toString, mod] ++ assetsArgs ++ mods) (quiet := true)
-  if !ok then IO.eprintln (red out.cliTrim); return 1 else IO.println (green s!"✓ {out.cliTrim}"); return 0
 
 private structure ManifestServerOpts where
   (shortName? clientOut? staticDir? : Option String := none)
@@ -915,7 +865,7 @@ private def resolveDeclaredStaticDir (mOpts : ManifestServerOpts) (fallback : Fi
       let mOpts ← readManifestServerOpts outDir
       if let some cOut := mOpts.clientOut?.filter Qed.Cloud.isValidTsClientPath then
         let some q ← q?.elim (resolveQedjsEnv (needBuild := false)) (pure ∘ some) | do IO.eprintln (red "✗ could not locate qedjs"); return 1
-        let (ok, out) ← emitTsClientWith q mod cOut mOpts.shortName? (skipVerify := true) (noVerifyCache := noVerifyCache)
+        let (ok, out) ← emitTsClientWith q mod cOut mOpts.shortName? (noVerifyCache := noVerifyCache)
         if !ok then return 1
         if outDir?.isNone then IO.println (green s!"✓ {out.cliTrim}")
       if outDir?.isNone then
@@ -930,18 +880,43 @@ private def resolveDeclaredStaticDir (mOpts : ManifestServerOpts) (fallback : Fi
           IO.println (green s!"✓ build complete → {outDir}{if ← (outDir / "server").pathExists then s!" + native binary {outDir}/server" else ""}, {sz} bytes gzipped to the client")
       return 0
 
-def cmdServe (args : List String) : IO UInt32 := do
-  let posArgs := args.filter (· != "--dev")
-  Qed.Server.Native.runStaticDir (posArgs.getD 0 distDir.toString) (parsePort (posArgs.getD 1 ((← env "PORT").getD devPort))) (args.contains "--dev")
-def cmdStart : IO UInt32 := do
-  unless ← [distDir / "index.html", distDir / "server", distDir / "app.mjs"].anyM (·.pathExists) do IO.eprintln (red "no production build found, run `qed build` first"); return 1
-  let sDir := resolveDeclaredStaticDir (← readManifestServerOpts distDir) distDir
-  let (cmd, args, _) ← resolveServeCmd distDir sDir ((← env "PORT").getD devPort) false; sh cmd args
+private def resolvePortArg (posArgs : List String) : IO String := do
+  match posArgs[1]? with
+  | some p => pure p
+  | none => return (← env "PORT").getD devPort
 
-private def spawnDevChild (staticDir : FilePath) (port : String) (extraEnv : Array (String × Option String) := #[]) : IO (IO.Process.Child ⟨.null, .null, .inherit⟩ × Bool) := do
-  let (cmd, args, isNative) ← resolveServeCmd devDir staticDir port true
-  let child ← IO.Process.spawn { cmd, args, env := extraEnv, stdin := .null, stdout := .null, stderr := .inherit }
-  return (child, isNative)
+def cmdStart (args : List String := []) : IO UInt32 := do
+  if args.any (·.startsWith "-") || args.length > 2 then
+    IO.eprintln (red "✗ usage: qed start [dir] [port]"); return 1
+  let dir : FilePath := args.getD 0 distDir.toString
+  if args.isEmpty then
+    unless ← [dir / "index.html", dir / "server", dir / "app.mjs"].anyM (·.pathExists) do
+      IO.eprintln (red "no production build found, run `qed build` first"); return 1
+  else if !(← dir.isDir) then
+    IO.eprintln (red s!"directory not found: {dir}"); return 1
+  let sDir := resolveDeclaredStaticDir (← readManifestServerOpts dir) dir
+  let portStr ← resolvePortArg args
+  if ← (dir / "server").pathExists then sh (dir / "server").toString #[sDir.toString, portStr]
+  else Qed.Server.Native.runStaticDir sDir.toString (parsePort portStr) false
+
+private inductive DevServerHandle where
+  | proc (child : IO.Process.Child ⟨.null, .null, .inherit⟩)
+  | staticBg (handle : UInt64)
+
+private def DevServerHandle.isNative : DevServerHandle → Bool
+  | .proc _ => true | .staticBg _ => false
+
+private def DevServerHandle.stop : DevServerHandle → IO Unit
+  | .proc child => do child.kill; discard <| child.wait
+  | .staticBg h => Qed.Server.Prim.stopNative h
+
+private def startDevServer (staticDir : FilePath) (port : String) (extraEnv : Array (String × Option String) := #[]) : IO (Except String DevServerHandle) := do
+  if ← (devDir / "server").pathExists then
+    let child ← IO.Process.spawn { cmd := (devDir / "server").toString, args := #[staticDir.toString, port, "--dev"], env := extraEnv, stdin := .null, stdout := .null, stderr := .inherit }
+    return .ok (.proc child)
+  match ← Qed.Server.Native.startStaticDir staticDir.toString (parsePort port) true with
+  | .ok (h, _) => return .ok (.staticBg h)
+  | .error e => return .error e
 private def waitHealthyLoop (port : UInt16) (deadline : Nat) : Nat → IO Unit
   | 0 => pure ()
   | fuel + 1 => do match ← Qed.Server.Native.execHttpCall "GET" s!"http://127.0.0.1:{port}/_qed/health" #[] ByteArray.empty false with
@@ -959,15 +934,14 @@ private def publishDevStatus (outDir : FilePath) (sse? : Option Watch.DevSseServ
 private structure DevWatchState where
   watcher? : Option Watch.FileWatcher
   (leanMt cssMt rtMt : Int)
-  curServer : IO.Process.Child ⟨.null, .null, .inherit⟩
-  isNative : Bool
+  curServer : DevServerHandle
   curStaticDir : FilePath
 
 private def refreshDevTsClient (mod? : Option String) (mOpts : ManifestServerOpts) : IO Unit := do
   if let some cOut := mOpts.clientOut?.filter Qed.Cloud.isValidTsClientPath then
     let mod ← mod?.elim jsRoot pure
     if let some q ← resolveQedjsEnv (needBuild := false) then
-      let (ok, out) ← emitTsClientWith q mod cOut mOpts.shortName? (skipVerify := true)
+      let (ok, out) ← emitTsClientWith q mod cOut mOpts.shortName?
       if ok then IO.println (green s!"✓ {out.cliTrim}") else IO.eprintln (yellow s!"! client codegen: {out.cliTrim}")
 
 private def runDevMigrateIfNeeded (hooks : BuildHooks) (mod? : Option String) (mOpts : ManifestServerOpts) : IO Unit := do
@@ -996,11 +970,15 @@ private def runDevMigrateIfNeeded (hooks : BuildHooks) (mod? : Option String) (m
         refreshDevTsClient mod? mOpts
         let nextStaticDir := resolveDeclaredStaticDir mOpts devDir
         let nowNative ← (devDir / "server").pathExists
-        let srvChanged ← orB (st.isNative != nowNative || nextStaticDir != st.curStaticDir) (andB nowNative ((prevSrv != ·) <$> mtimeNs (devDir / "server")))
+        let srvChanged ← orB (st.curServer.isNative != nowNative || nextStaticDir != st.curStaticDir) (andB nowNative ((prevSrv != ·) <$> mtimeNs (devDir / "server")))
         let st ← if srvChanged then
             runDevMigrateIfNeeded hooks mod? mOpts
-            st.curServer.kill; discard <| st.curServer.wait; let (restarted, nat) ← spawnDevChild nextStaticDir port devEnv; waitHealthy portNum
-            pure { st with curServer := restarted, isNative := nat, curStaticDir := nextStaticDir }
+            st.curServer.stop
+            match ← startDevServer nextStaticDir port devEnv with
+            | .ok restarted =>
+                if restarted.isNative then waitHealthy portNum
+                pure { st with curServer := restarted, curStaticDir := nextStaticDir }
+            | .error e => IO.eprintln (red s!"✗ failed to restart dev server: {e}"); pure st
           else pure st
         let isCss ← andB (!srvChanged) (do if prevApp == (← fileHash? (devDir / "app.mjs")) then pure (prevCss != (← fileHash? (devDir / "styles.css"))) else pure false)
         finishOk (if isCss then "css" else "hmr") s!"reloaded ({if isCss then "css" else "hmr"}, " hooks.onDevReload; pure st
@@ -1030,18 +1008,21 @@ private def runDevMigrateIfNeeded (hooks : BuildHooks) (mod? : Option String) (m
       refreshDevTsClient mod? mOpts
       runDevMigrateIfNeeded hooks mod? mOpts
       let auth ← if ← andB mOpts.hasAuth ((·.isNone) <$> env "QED_AUTH_ISSUER") then
-          let ap ← Qed.Server.Prim.freePort
-          discard <| IO.Process.spawn { cmd := (← IO.appPath).toString, args := #["dev-auth", toString ap.toNat], stdin := .null, stdout := .null, stderr := .inherit }
-          waitHealthy ap; let u := s!"http://127.0.0.1:{ap.toNat}"; pure (#[("QED_AUTH_ISSUER", some u)], s!" + dev-auth ({u})")
+          match ← DevAuth.startDevAuthServer 0 with
+          | .ok (_, ap) => let u := s!"http://127.0.0.1:{ap.toNat}"; pure (#[("QED_AUTH_ISSUER", some u)], s!" + dev-auth ({u})")
+          | .error e => IO.eprintln (yellow s!"! dev-auth failed: {e}"); pure (#[], "")
         else pure (#[], "")
       publishDevStatus devDir sse? "ok" "hmr" "" elapsed true; pure auth
     else publishDevStatus devDir sse? "error" "hmr" (← getLastBuildError) elapsed true; IO.eprintln (red "initial build failed, fix the error and save; dev will rebuild"); pure (#[], "")
-  let port := (← env "PORT").getD devPort; let (initServer, initNative) ← spawnDevChild staticDir port devEnv
-  let st : DevWatchState := { watcher? := initWatcher?, leanMt := initLeanMt, cssMt := initCssMt, rtMt := initRtMt, curServer := initServer, isNative := initNative, curStaticDir := staticDir }
-  waitHealthy (parsePort port)
+  let port := (← env "PORT").getD devPort
+  let initServer ← match ← startDevServer staticDir port devEnv with
+    | .ok s => pure s
+    | .error e => IO.eprintln (red s!"✗ {e}"); return 1
+  let st : DevWatchState := { watcher? := initWatcher?, leanMt := initLeanMt, cssMt := initCssMt, rtMt := initRtMt, curServer := initServer, curStaticDir := staticDir }
+  if initServer.isNative then waitHealthy (parsePort port)
   let watchTag := match st.watcher?, sse? with | some _, some _ => "OS watch + SSE push" | some _, none => "OS watch" | none, some _ => "SSE push" | none, none => "watching"
   let isSrvOnly := (← resolveAppMode (← mod?.elim jsRoot pure)) matches .server _
-  let modeTag := if isSrvOnly then (if mOpts.staticDir?.isSome then "   (Native + Static)" else "   (Native API)") else if st.isNative then "   (Native + SSR + HMR)" else "   (HMR)"
+  let modeTag := if isSrvOnly then (if mOpts.staticDir?.isSome then "   (Native + Static)" else "   (Native API)") else if st.curServer.isNative then "   (Native + SSR + HMR)" else "   (HMR)"
   IO.println (green s!"\nqed dev → http://localhost:{port}{modeTag}{devAuthNote}   ({watchTag}; Ctrl-C to stop)\n")
   devWatchLoop hooks qh port sseUrl (parsePort port) sse? devEnv mod? st
 

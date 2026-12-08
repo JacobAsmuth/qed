@@ -31,16 +31,36 @@ ensure_rust_lib() {
   fi
 }
 
-ensure_rust_lib
-
-# Build the CLI (skip `lake` altogether when `.lake/build/bin/qed` is newer than CLI sources).
-if [ ! -x .lake/build/bin/qed ] || \
-   [ -n "$(find Cli.lean Cli Qed/Cloud Qed/Server/Db/Core.lean Qed/Server/Db/PgWire.lean Qed/Server/Db/Migrate.lean Qed/Server/Db/MigrateExec.lean Qed/Server/Native.lean .lake/build/lib/libqed_server.a lakefile.toml lean-toolchain -newer .lake/build/bin/qed 2>/dev/null | head -1)" ]; then
-  if ! lake build qed >/dev/null 2>&1; then
-    echo "qed: failed to build the CLI" >&2
-    lake build qed   # re-run to show the error
-    exit 1
+bootstrap_cli() {
+  ensure_rust_lib
+  # Build the CLI (skip `lake` altogether when `.lake/build/bin/qed` is newer than CLI sources).
+  if [ ! -x .lake/build/bin/qed ] || \
+     [ -n "$(find Cli.lean Cli Qed/Cloud Qed/Server/Prim.lean Qed/Server/Db/Core.lean Qed/Server/Db/PgWire.lean Qed/Server/Db/Migrate.lean Qed/Server/Db/MigrateExec.lean Qed/Server/Native.lean .lake/build/lib/libqed_server.a lakefile.toml lean-toolchain -newer .lake/build/bin/qed 2>/dev/null | head -1)" ]; then
+    if ! lake build qed >/dev/null 2>&1; then
+      echo "qed: failed to build the CLI" >&2
+      lake build qed   # re-run to show the error
+      exit 1
+    fi
   fi
+}
+
+mkdir -p .lake
+if command -v flock >/dev/null 2>&1; then
+  (
+    if ! flock -n 9; then
+      echo "▸ waiting for another lake build to finish (.lake/build.lock)" >&2
+      flock 9
+    fi
+    bootstrap_cli
+  ) 9>>.lake/build.lock
+elif command -v lockf >/dev/null 2>&1; then
+  if ! lockf -k -t 0 .lake/build.lock true 2>/dev/null; then
+    echo "▸ waiting for another lake build to finish (.lake/build.lock)" >&2
+  fi
+  export -f ensure_rust_lib bootstrap_cli
+  lockf -k .lake/build.lock bash -c bootstrap_cli
+else
+  bootstrap_cli
 fi
 
 exec .lake/build/bin/qed "$@"

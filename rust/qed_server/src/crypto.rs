@@ -190,6 +190,22 @@ ffi_export! {
             alloc_ba_with(data.len() - NONCE_LEN, |dst| aead_open_in_place(key, aad, data[..NONCE_LEN].try_into().unwrap(), dst.write_copy_of_slice(&data[NONCE_LEN..]))).map(|(ba, _)| ba)
         }, identity)
     };
+    qed_server_file_lock(path_obj: *mut LeanObj, nonblock: u8) => mk_io_except(flock_file(val(path_obj).as_str(), nonblock != 0), |fd| box_u64(fd as u64));
+    qed_server_file_unlock(fd: u64) => { close_fd(fd as libc::c_int); mk_io_unit() };
+}
+
+fn flock_file(path: &str, nonblock: bool) -> Result<libc::c_int, String> {
+    let cs = CString::new(path).map_err(|_| "invalid lock path".to_owned())?;
+    let fd = unsafe { libc::open(cs.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o644) };
+    if fd < 0 { return Err(format!("open lock failed: {}", std::io::Error::last_os_error())); }
+    let op = libc::LOCK_EX | if nonblock { libc::LOCK_NB } else { 0 };
+    loop {
+        if unsafe { libc::flock(fd, op) } == 0 { return Ok(fd); }
+        let e = last_errno();
+        if e == libc::EINTR { continue; }
+        close_fd(fd);
+        return Err(if e == libc::EWOULDBLOCK { "busy".to_owned() } else { format!("flock failed: {}", std::io::Error::from_raw_os_error(e)) });
+    }
 }
 
 #[cfg(test)]
@@ -248,5 +264,17 @@ mod tests {
     #[test]
     fn ct_eq_checks_all_bytes_and_lengths() {
         for (a, b, eq) in [(&b""[..], &b""[..], true), (b"hello-world", b"hello-world", true), (b"hello-world", b"hello-worlD", false), (b"hello", b"hello!", false), (b"a", b"", false)] { assert_eq!(ct_eq(a, b), eq); }
+    }
+    #[test]
+    fn file_lock_blocks_concurrent_acquire_until_closed() {
+        let tmp = TempDir::new("lock");
+        std::fs::create_dir_all(&tmp.0).unwrap();
+        let path = tmp.0.join("build.lock");
+        let pstr = path.to_str().unwrap();
+        let fd1 = flock_file(pstr, true).unwrap();
+        assert_eq!(flock_file(pstr, true).unwrap_err(), "busy");
+        close_fd(fd1);
+        let fd2 = flock_file(pstr, true).unwrap();
+        close_fd(fd2);
     }
 }

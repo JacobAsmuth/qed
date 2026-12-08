@@ -59,7 +59,7 @@ Protocol and policy logic executes in total, verified Lean under `Qed/Server/`:
 - PostgreSQL v3 wire protocol
 - GCP RS256 OAuth2 signing and JWT verification
 
-Worker threads run an `SO_REUSEPORT` with `epoll` or `kqueue` socket loop, share state through an `RwLock` `StateBox`, call `external` APIs over an outbound keep-alive `rustls` pool, serve binary Protobuf RPCs and multiplexed WebSockets, and run SSR directly in memory via `App.ssrRenderNativeBytes`. For raw static directories without a `component`, `qed serve` runs the same native HTTP/1.1 server directly from the CLI.
+Worker threads run an `SO_REUSEPORT` with `epoll` or `kqueue` socket loop, share state through an `RwLock` `StateBox`, call `external` APIs over an outbound keep-alive `rustls` pool, serve binary Protobuf RPCs and multiplexed WebSockets, and run SSR directly in memory via `App.ssrRenderNativeBytes`. For raw static directories without a `component`, `qed start` runs the same native HTTP/1.1 server directly from the CLI.
 
 Every `component` app synthesizes a verified `Dehydrate` codec automatically so the browser restores server-rendered state without re-fetching startup data. Mark client-only fields with `ephemeral` to exclude them from serialization.
 
@@ -102,13 +102,13 @@ Every JS build runs `verifyReachable` and `verifyNoServerLeakInClient` inside [`
 
 - `qed dev` watches `.lean` and runtime files, rebuilds into `.qed/dev/`, restarts the native server when present, and reloads the browser on success.
 - `qed build` emits content-hashed immutable client assets `app.<hash>.mjs`, `qed_host.<hash>.mjs`, `styles.<hash>.css`, and `qed_manifest.json` alongside `dist/server`.
-- `qed start` or `qed preview` serves the production build in `dist/`.
+- `qed start` serves the production build in `dist/` (or a specified static directory).
 
 ### Native Test Suites
 
 `qed test` builds and runs the native Lean test runner in [`QedTests/Runner.lean`](../QedTests/Runner.lean) with zero Node.js or Python dependencies:
 
-- [`QedTests/Native/CliScaffold.lean`](../QedTests/Native/CliScaffold.lean): `qed new`, production builds with content-hashed assets, native SSR and `qed serve` traversal guards, and kernel and extern verification gates.
+- [`QedTests/Native/CliScaffold.lean`](../QedTests/Native/CliScaffold.lean): `qed new`, production builds with content-hashed assets, native SSR and static server traversal guards, and kernel and extern verification gates.
 - [`QedTests/Native/FullstackRpc.lean`](../QedTests/Native/FullstackRpc.lean): Native Rust and Lean server RFC 9112 framing, concurrent handler pool, auth, expiring tokens and rotation, RS256 OAuth2, TLS and HTTP external calls, SSR, and binary Protobuf RPCs under `/_qed/rpc/...`.
 - [`QedTests/Native/Database.lean`](../QedTests/Native/Database.lean): End-to-end PostgreSQL 17 integration tests running compiled server binaries and direct DB suites with SCRAM-SHA-256 auth, restart durability, `FORCE ROW LEVEL SECURITY` isolation, migrations, encrypted columns, and client leak checks.
 - [`QedTests/Native/WebSocket.lean`](../QedTests/Native/WebSocket.lean): RFC 6455 multiplexed server channels, CSWSH origin enforcement, cross-worker broadcasts, and transactional `emit` rollback.
@@ -129,6 +129,6 @@ Every JS build runs `verifyReachable` and `verifyNoServerLeakInClient` inside [`
 | [`Qed/Component.lean`](../Qed/Component.lean) · [`Qed/Invariant/`](../Qed/Invariant) | `component` macro under `Qed/Component/`, plus automated state, `forEach`, and view and styling invariant provers under `Qed/Invariant/`. |
 | [`Qed/Server/`](../Qed/Server) · [`Qed/Server/Db/`](../Qed/Server/Db) · [`rust/qed_server/`](../rust/qed_server) | `external`, `database`, `server`, and `fullstack` DSLs, invariant provers, HTTP/1.1, WebSocket, and PostgreSQL v3 stack in `Qed/Server/`, and the Rust `epoll`/`kqueue`, `rustls`, and `openat2` shim. |
 | [`Js/Backend.lean`](../Js/Backend.lean) · [`Js/VerifyEnv.lean`](../Js/VerifyEnv.lean) · [`Js/Proofs.lean`](../Js/Proofs.lean) · [`Js/Main.lean`](../Js/Main.lean) | Total Lean IR to typed JS AST compiler, `qedjs` CLI, kernel and client-leak gates, and lowering soundness proofs. |
-| [`Cli.lean`](../Cli.lean) | `qed` CLI under `Cli/`: `dev`, `build`, `start`, `preview`, `test`, `check`, `clean`, `new`, `doctor`, and `migrate`. |
+| [`Cli.lean`](../Cli.lean) | `qed` CLI under `Cli/`: `new`, `dev`, `build`, `start`, `check`, `test`, `migrate`, `clean`, Cloud commands, `lsp`, `setup`, and `doctor`. |
 | [`runtime/`](../runtime) | Browser runtime ES modules: `qed_rt.mjs`, `qed_dom.mjs`, and `qed_host.mjs`. |
 | [`Examples/`](../Examples) · [`QedTests/`](../QedTests) · [`scripts/axioms.lean`](../scripts/axioms.lean) | Guided example apps, compile-time checks, native Lean integration test suites, and the `#print axioms` manifest. |

@@ -174,9 +174,9 @@ public def run : IO Bool := do
       withNativeServer c "LiveRoom TS client server healthy" dir
           #[("QED_AUTH_SECRET", some authSecret)] (dev := true) (workers := 2) fun srv => do
         let tsPath := s!"{dir}/hub_client.ts"
-        let (cgCode, cgOut, cgErr) ← runCmd (← qedBinPath) #["client", tsPath, "--mod", "Examples.LiveRoom"]
+        let (cgCode, cgOut, cgErr) ← emitTsClientForTest tsPath "Examples.LiveRoom"
         let tsExists ← (System.FilePath.mk tsPath).pathExists
-        c.check "qed client emits LiveRoom TS client" (cgCode == 0 && tsExists) (cgOut ++ cgErr)
+        c.check "qedjs emits LiveRoom TS client" (cgCode == 0 && tsExists) (cgOut ++ cgErr)
         if cgCode == 0 then
           let driverPath := s!"{dir}/ts_ws_driver.mjs"
           IO.FS.writeFile driverPath <|

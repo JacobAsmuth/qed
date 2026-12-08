@@ -5,6 +5,7 @@ public import Qed.Json.Basic
 public import Cli.QedSrc
 public import Init.Data.Array.QSort
 public import Init.System.Platform
+import Qed.Server.Prim
 
 public section
 open System (FilePath)
@@ -558,7 +559,7 @@ private def hasNonQedRequire (lakePath : FilePath) (src : String) : Bool :=
   else
     (src.splitOn "\n").any fun l => let t := l.cliTrim; t.startsWith "require " && !t.startsWith "require qed "
 
-def extractLakeLibLines (lakeSrc libName : String) : List String :=
+private def extractLakeLibLines (lakeSrc libName : String) : List String :=
   match (splitTomlBlocks lakeSrc).find? fun blk =>
       blk.head?.any (stripTomlComment · == "[[lean_lib]]") &&
       blk.any fun l => tomlStrVal? l "name" == some libName with
@@ -794,34 +795,49 @@ private def targetsNeedRustLib (targets : Array String) : Bool :=
   discard <| IO.Process.output { cmd := "strip", args := #["-S", libFile.toString] }
   return 0
 
+private def withLakeBuildLock {α : Type} (act : IO α) : IO α := do
+  IO.FS.createDirAll ".lake"
+  let lockPath := ".lake/build.lock"
+  let fd? : Option UInt64 ← match ← Qed.Server.Prim.fileLock lockPath 1 with
+    | .ok fd => pure (some fd)
+    | .error "busy" =>
+        IO.eprintln (yellow s!"▸ waiting for another lake build to finish ({lockPath})")
+        match ← Qed.Server.Prim.fileLock lockPath 0 with
+        | .ok fd => pure (some fd)
+        | .error _ => pure none
+    | .error _ => pure none
+  try act
+  finally if let some fd := fd? then Qed.Server.Prim.fileUnlock fd
+
 @[noinline] def shLakeBuildFast (targets : Array String) (noCache : Bool := false) : IO UInt32 := do
   if targets.isEmpty then return 0
-  let needRust := targetsNeedRustLib targets
-  if needRust then
-    let rrc ← ensureRustServerLib
-    if rrc != 0 then return rrc
-  if !noCache then
-    if ← lakeBuildUpToDate targets then return 0
-  let preLibReady ← if !needRust then pure true else ((← resolveQedPkgDir) / ".lake" / "build" / "lib" / "libqed_server.a").pathExists
-  if !preLibReady then
-    let (rc, out) ← shOut "lake" (#["build"] ++ targets)
-    if rc == 0 then
-      if !noCache then writeLakeStamp targets
-      return 0
-    let pkg ← resolveQedPkgDir
-    let hasCrate ← (pkg / "rust" / "qed_server" / "Cargo.toml").pathExists
-    let hasLib ← (pkg / ".lake" / "build" / "lib" / "libqed_server.a").pathExists
-    if hasCrate && !hasLib then
-      let rrc ← ensureRustServerLib (some pkg)
+  withLakeBuildLock do
+    let needRust := targetsNeedRustLib targets
+    if needRust then
+      let rrc ← ensureRustServerLib
       if rrc != 0 then return rrc
-      let rc2 ← shLakeBuild (#["build"] ++ targets)
-      if rc2 == 0 && !noCache then writeLakeStamp targets
-      return rc2
-    if !out.isEmpty then IO.eprint out; lastBuildErrorRef.set out
+    if !noCache then
+      if ← lakeBuildUpToDate targets then return 0
+    let preLibReady ← if !needRust then pure true else ((← resolveQedPkgDir) / ".lake" / "build" / "lib" / "libqed_server.a").pathExists
+    if !preLibReady then
+      let (rc, out) ← shOut "lake" (#["build"] ++ targets)
+      if rc == 0 then
+        if !noCache then writeLakeStamp targets
+        return 0
+      let pkg ← resolveQedPkgDir
+      let hasCrate ← (pkg / "rust" / "qed_server" / "Cargo.toml").pathExists
+      let hasLib ← (pkg / ".lake" / "build" / "lib" / "libqed_server.a").pathExists
+      if hasCrate && !hasLib then
+        let rrc ← ensureRustServerLib (some pkg)
+        if rrc != 0 then return rrc
+        let rc2 ← shLakeBuild (#["build"] ++ targets)
+        if rc2 == 0 && !noCache then writeLakeStamp targets
+        return rc2
+      if !out.isEmpty then IO.eprint out; lastBuildErrorRef.set out
+      return rc
+    let rc ← shLakeBuild (#["build"] ++ targets)
+    if rc == 0 && !noCache then writeLakeStamp targets
     return rc
-  let rc ← shLakeBuild (#["build"] ++ targets)
-  if rc == 0 && !noCache then writeLakeStamp targets
-  return rc
 
 @[noinline] def lakeEnvLeanPath : IO (Option String) := do
   if let some lp ← leanPathCache.get then return some lp

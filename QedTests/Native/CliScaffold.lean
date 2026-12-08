@@ -7,6 +7,7 @@ import Cli.DevAuth
 import Cli.Lsp
 import Cli.Setup
 import Cli.Watch
+import Qed.Server.Native
 import Js.Backend
 open System (FilePath)
 open Qed.Server Qed.Cli.Watch
@@ -295,10 +296,45 @@ public def run : IO Bool := do
         forList [("blocks /../dist-secret/leak.txt", "/../dist-secret/leak.txt"), ("blocks /%2e%2e%2fdist-secret/leak.txt", "/%2e%2e%2fdist-secret/leak.txt"), ("blocks symlink /escape.txt", "/escape.txt")] fun (lbl, p) =>
           c.checkRawNoLeak srv.port lbl p "TOP_SECRET_SIBLING")),
       (do
-        let staticPort ← Prim.freePort
-        withNativeBin c "qed serve native static server healthy" cli #["serve", distDir.toString, toString staticPort, "--dev"] staticPort cleanEnv fun _ => do
-          c.checkStatus "qed serve serves hashed asset 200" (← httpReq staticPort "GET" appPath) 200
-          c.checkHttp "qed serve GET /__dev_status" (← httpReq staticPort "GET" "/__dev_status") (contains := ["\"status\":\"ok\""])),
+        match ← Native.startStaticDir distDir.toString 0 true with
+        | .error e => c.check "in-process startStaticDir started cleanly" false e
+        | .ok (staticHandle, staticPort) =>
+          try
+            c.check "in-process startStaticDir bound ephemeral port" (staticPort != 0)
+            c.checkStatus "in-process startStaticDir serves hashed asset 200" (← httpReq staticPort "GET" appPath) 200
+            c.checkHttp "in-process startStaticDir GET /__dev_status" (← httpReq staticPort "GET" "/__dev_status") (contains := ["\"status\":\"ok\""])
+          finally
+            Prim.stopNative staticHandle
+          -- Verify stopNative released the listener socket immediately so the same port can be rebound.
+          match ← Native.startStaticDir distDir.toString staticPort true with
+          | .error e => c.check "in-process startStaticDir rebinds immediately after stopNative" false e
+          | .ok (h2, p2) =>
+            try c.checkEq "in-process startStaticDir rebinds same port after stopNative" p2 staticPort
+            finally Prim.stopNative h2
+        let lockPath := s!"{scratch}/test_build.lock"
+        match ← Prim.fileLock lockPath 1 with
+        | .error e => c.check "Prim.fileLock acquires exclusive lock" false e
+        | .ok lfd =>
+          try
+            c.checkEq "Prim.fileLock non-blocking contention returns busy" (← Prim.fileLock lockPath 1) (.error "busy")
+          finally
+            Prim.fileUnlock lfd
+          match ← Prim.fileLock lockPath 1 with
+          | .ok lfd2 => Prim.fileUnlock lfd2; c.check "Prim.fileLock succeeds after fileUnlock" true
+          | .error e => c.check "Prim.fileLock succeeds after fileUnlock" false e
+        let rawStaticDir := FilePath.mk s!"{scratch}/raw-static"
+        IO.FS.createDirAll rawStaticDir
+        IO.FS.writeFile (rawStaticDir / "index.html") "<!doctype html><html><body>RAW_STATIC_OK</body></html>"
+        let startPort ← Prim.freePort
+        withNativeBin c "qed start serves static directory in-process" cli #["start", rawStaticDir.toString, toString startPort] startPort cleanEnv fun _ => do
+          c.checkHttp "qed start static GET /" (← httpReq startPort "GET" "/") (contains := ["RAW_STATIC_OK"])
+        let (hCode, hOut, _) ← runCmd cli #["--help"] (env := cleanEnv)
+        c.check "qed --help groups Core/Cloud/Tooling and omits removed commands"
+          (hCode == 0 && hOut.contains "Core:" && hOut.contains "Cloud:" && hOut.contains "Tooling:" &&
+            ["preview", "client [out]", "manifest", "stage-sdk", "dev-auth", "__serve", "__dev-auth"].all (!hOut.contains ·)) hOut
+        forList ["preview", "client", "manifest", "serve", "stage-sdk", "dev-auth", "__serve", "__dev-auth"] fun removedCmd => do
+          let (rc, _, err) ← runCmd cli #[removedCmd] (env := cleanEnv)
+          c.check s!"removed command `qed {removedCmd}` exits non-zero" (rc != 0 && err.contains "unknown command") err),
       (do
         let strippedRt := s!"{scratch}/stripped_rt.mjs"
         IO.FS.writeFile strippedRt ((← IO.FS.readFile (root / "runtime" / "qed_rt.mjs")).replace "export const Array_push" "export const Removed_Array_push")

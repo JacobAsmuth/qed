@@ -152,6 +152,8 @@ def aeadDecrypt (key aad ct : ByteArray) : IO (Except String ByteArray) := aeadC
 @[extern "qed_server_tcp_accept"]           opaque tcpAccept          (listenerId : UInt64) (timeoutMs : UInt32) : IO (Except String UInt64)
 @[extern "qed_server_tcp_close_listener"]   opaque tcpCloseListener   (listenerId : UInt64) : IO Unit
 def freePort : IO UInt16 := do match ← tcpListen 0 with | .ok (id, port) => tcpCloseListener id; return port | .error _ => return 0
+@[extern "qed_server_file_lock"]   opaque fileLock   (path : @& String) (nonblock : UInt8) : IO (Except String UInt64)
+@[extern "qed_server_file_unlock"] opaque fileUnlock (fd : UInt64) : IO Unit
 @[extern "qed_server_ws_broadcast"]         opaque wsBroadcast        (topicKey : @& String) (payload : @& ByteArray) : IO Unit
 
 inductive HttpHeadAction (Req Ctx : Type) where
@@ -178,12 +180,22 @@ structure WsStepOut (Frag : Type) where
     (onWsLeave : Ctx → String → ByteArray → IO Unit)
     (onWsProject : Option (Ctx → String → ByteArray → ByteArray → Option (Option ByteArray))) : IO UInt32
 
-def serveNative {Req Ctx Frag : Type} (host : String) (port : UInt16) (numWorkers : UInt32) (initFrag : Frag)
+@[extern "qed_server_start"] opaque startNativeCore {Req Ctx Frag : Type}
+    (host : @& String) (port : UInt16) (numWorkers : UInt32) (rlRules : @& ByteArray) (proxyHops : UInt8) (initFrag : Frag)
+    (onHead : ByteArray → ByteArray → String → Nat → IO (HttpHeadAction Req Ctx))
+    (onBody : Req → ByteArray → String → IO (ByteArray × ByteArray))
+    (onWsBytes : Ctx → ByteArray → Frag → Array (Nat × String × ByteArray) → Nat → IO (WsStepOut Frag))
+    (onWsLeave : Ctx → String → ByteArray → IO Unit)
+    (onWsProject : Option (Ctx → String → ByteArray → ByteArray → Option (Option ByteArray))) : IO (Except String (UInt64 × UInt16))
+
+@[extern "qed_server_stop"] opaque stopNative (handle : UInt64) : IO Unit
+
+def startNative {Req Ctx Frag : Type} (host : String) (port : UInt16) (numWorkers : UInt32) (initFrag : Frag)
     (onHead : ByteArray → String → Nat → IO (HttpHeadAction Req Ctx)) (onBody : Req → ByteArray → String → IO ByteArray)
     (onWsBytes : Ctx → ByteArray → Frag → Array (Nat × String × ByteArray) → IO (WsStepOut Frag))
     (onWsLeave : Ctx → String → ByteArray → IO Unit)
-    (onWsProject : Option (Ctx → String → ByteArray → ByteArray → Option (Option ByteArray))) : IO UInt32 :=
-  serveNativeCore host port numWorkers ByteArray.empty 255 initFrag (fun h _ ip inl => onHead h ip inl)
+    (onWsProject : Option (Ctx → String → ByteArray → ByteArray → Option (Option ByteArray))) : IO (Except String (UInt64 × UInt16)) :=
+  startNativeCore host port numWorkers ByteArray.empty 255 initFrag (fun h _ ip inl => onHead h ip inl)
     (fun r b ip => return (← onBody r b ip, ByteArray.empty)) (fun ctx rx frag subs _ => onWsBytes ctx rx frag subs) onWsLeave onWsProject
 
 end Qed.Server.Prim

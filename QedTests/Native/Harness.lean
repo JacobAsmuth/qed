@@ -102,6 +102,10 @@ def checkLeakGate (c : TestChecker) (modName : String) (decls : Array String) : 
     match rows.find? (·.1 == decl) with
     | some (_, st, msg) => c.check s!"leak gate blocks {decl}" (code == 0 && st == "PASS" && msg.contains "client bundle leak gate") s!"exit={code}, status={st}, out={msg.take 160}"
     | none => c.check s!"leak gate blocks {decl}" false s!"exit={code}, missing result line: {(out ++ err).take 160}"
+def emitTsClientForTest (outPath mod : String) (serverName? : Option String := none) : IO (UInt32 × String × String) := do
+  let lp ← getLeanPath
+  let args := #["--emit-ts-client", outPath, mod] ++ (serverName?.elim #[] fun s => #["--server", s])
+  runCmd (← qedjsBinPath) args (env := #[("LEAN_PATH", some lp)])
 
 private def signHmac (secret payload : String) : IO String := return s!"{payload}.{Qed.Proto.encodeHex (← Prim.hmacSha256 secret.toUTF8 payload.toUTF8)}"
 def signLegacySessionToken (secret userId : String) : IO String := signHmac secret userId

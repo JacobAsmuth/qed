@@ -1097,7 +1097,8 @@ def runStandaloneApp {Model Msg : Type} (app : Qed.App Model Msg) (title : Strin
   runFullstackCore {} (renderStyleSheet app.styles) app.stylesheets (fun sh t s p d u => app.ssrRenderNativeWithStatus sh t s p d (sessionUser := u))
     { title, serverShortName := "_app", port, staticDir, devMode, numWorkers, blockingMethods? := some #[], ssrHasBlocking? := some false }
     (fun _ _ _ => pure (.error (ApiError.notFound "no RPC server configured"), #[])) (isStandalone := true)
-def runStaticDir (staticDir : String) (port : UInt16) (devMode : Bool := false) : IO UInt32 := do
+private def mkStaticDirHandler (staticDir : String) (devMode : Bool) :
+    IO (String × (ByteArray → ByteArray → String → Nat → IO (Prim.HttpHeadAction ParsedReqHead Unit)) × (ParsedReqHead → ByteArray → String → IO WireParts)) := do
   let (loop, assetCache?) := (← initHttpLoopCtx staticDir devMode, ← if devMode then pure none else some <$> Prim.mkStateBox (∅ : Std.HashMap String CachedStaticAsset))
   let dispatch (req : ParsedReqHead) (_ : ByteArray) (_ : String) : IO WireParts := do
     let isHead := req.method == "HEAD"
@@ -1107,11 +1108,19 @@ def runStaticDir (staticDir : String) (port : UInt16) (devMode : Bool := false) 
     match ← Prim.readStaticFile loop.staticDirFd "index.html" (if isHead then 1 else 0) with
     | some (fsize, _, bytes) => maybeGzipParts 200 "text/html; charset=utf-8" bytes isHead req.keepAlive true req.acceptsGzip true (extraHeaders := loop.htmlCspHdrs ++ [("Vary", "Accept-Encoding")]) (contentLen := fsize)
     | none => return formatTextParts 404 "not found" isHead req.keepAlive loop.prodSecHdrs
-  Prim.serveNativeCore (Ctx := Unit) loop.cfg.bindHost port 1 ByteArray.empty 255 ({} : WsFragState)
-    (fun hB inB ip _ => do match parseRequestHead hB with
-      | .error (c, m) => return .doneClose (formatErrorResponse c m)
-      | .ok req => if req.contentLen <= inB.size then return finishHeadParts req (← dispatch req ByteArray.empty ip) req.contentLen else return if req.keepAlive then .needBodyKeep req.contentLen req else .needBodyClose req.contentLen req)
-    dispatch closedWsBytes (fun _ _ _ => pure ()) none
+  let onHead (hB inB : ByteArray) (ip : String) (_ : Nat) : IO (Prim.HttpHeadAction ParsedReqHead Unit) := do
+    match parseRequestHead hB with
+    | .error (c, m) => return .doneClose (formatErrorResponse c m)
+    | .ok req => if req.contentLen <= inB.size then return finishHeadParts req (← dispatch req ByteArray.empty ip) req.contentLen else return if req.keepAlive then .needBodyKeep req.contentLen req else .needBodyClose req.contentLen req
+  return (loop.cfg.bindHost, onHead, dispatch)
+
+def runStaticDir (staticDir : String) (port : UInt16) (devMode : Bool := false) : IO UInt32 := do
+  let (host, onHead, dispatch) ← mkStaticDirHandler staticDir devMode
+  Prim.serveNativeCore (Ctx := Unit) host port 1 ByteArray.empty 255 ({} : WsFragState) onHead dispatch closedWsBytes (fun _ _ _ => pure ()) none
+
+def startStaticDir (staticDir : String) (port : UInt16) (devMode : Bool := false) : IO (Except String (UInt64 × UInt16)) := do
+  let (host, onHead, dispatch) ← mkStaticDirHandler staticDir devMode
+  Prim.startNativeCore (Ctx := Unit) host port 1 ByteArray.empty 255 ({} : WsFragState) onHead dispatch closedWsBytes (fun _ _ _ => pure ()) none
 
 end Qed.Server.Native
 

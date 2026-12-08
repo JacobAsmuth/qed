@@ -6,7 +6,6 @@ import Cli.Setup
 import Cli.Lsp
 import Cli.Verify
 import Cli.Build
-import Cli.DevAuth
 import Cli.Cloud
 import Cli.Deploy
 import Cli.Migrate
@@ -49,11 +48,6 @@ private def cmdTest (testArgs : List String := []) : IO UInt32 := do
   let some lp ← lakeEnvLeanPath | return 1
   sh (FilePath.mk ".lake" / "build" / "bin" / "qedtest").toString testArgs.toArray #[("LEAN_PATH", some lp)]
 
-private def cmdDevAuth (args : List String) : IO UInt32 := do
-  let port := parsePort (args.getD 0 "8001") 8001
-  IO.println (green s!"qed dev-auth → http://127.0.0.1:{port}   (local ES256 OIDC IdP)")
-  DevAuth.runDevAuthServer port
-
 private structure BuildCliOpts where
   (dev noVerify prebuilt sourceMap noVerifyCache : Bool := false)
   (mod? outDir? : Option String := none)
@@ -62,7 +56,6 @@ public def main (args : List String) : IO UInt32 := do
   let unknown : IO UInt32 := do IO.eprintln s!"unknown command: {" ".intercalate args}"; discard usage; return 1
   match args with
   | [] | ["help"] | ["--help"] | ["-h"] => usage
-  | ["start"] | ["preview"] => cmdStart
   | ["clean"]      => cmdClean
   | ["doctor"]     => cmdDoctor
   | ["lsp"]        => Lsp.cmdLsp
@@ -75,7 +68,7 @@ public def main (args : List String) : IO UInt32 := do
             match parseCliFlags (σ := Option String) (.forCmd "qed dev" [validModFlagSpec fun _ v => some v] false) none rest with
             | .ok (mod?, _) => cmdDev defaultBuildHooks mod?
             | .error e => IO.eprintln (red s!"✗ {e}"); return 1
-        | "client" => cmdClient rest
+        | "start" => cmdStart rest
         | "test" => cmdTest rest
         | "check" =>
             match parseCliFlags (σ := Bool × Bool × Option String) (.forCmd "qed check" [
@@ -102,11 +95,7 @@ public def main (args : List String) : IO UInt32 := do
                 else
                   IO.eprintln (red "✗ `--no-verify`, `--prebuilt`, and `--out` require `--dev`"); return 1
             | .error e => IO.eprintln (red s!"✗ {e}"); return 1
-        | "serve"     => cmdServe rest
-        | "manifest"  => cmdManifest rest
         | "deploy"    => cmdDeploy rest fun mod outDir noVerifyCache => cmdBuild defaultBuildHooks (prod := true) (mod? := some mod) (outDir? := some outDir) (noVerifyCache := noVerifyCache)
         | "migrate"   => cmdMigrate rest
-        | "dev-auth"  => cmdDevAuth rest
         | "setup"     => cmdSetup rest
-        | "stage-sdk" => cmdStageSdk rest
         | _           => unknown

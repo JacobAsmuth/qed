@@ -70,11 +70,14 @@ def validateTarListingSafe (pathsOut verboseOut : String) (allowedExact? : Optio
     if !(line.startsWith "-" || line.startsWith "d") then
       throw s!"archive contains forbidden non-regular entry (symlink/hardlink/device): `{line}`"
 
-def verifyTarArchiveSafe (tgz : FilePath) (allowedExact? : Option (List String) := none) : IO (Except String Unit) := do
-  let (rc1, pathsOut) ← shOut "tar" #["-tzf", tgz.toString]
-  if rc1 != 0 then return .error s!"failed to list archive `{tgz}`"
-  let (rc2, verboseOut) ← shOut "tar" #["-tvzf", tgz.toString]
-  if rc2 != 0 then return .error s!"failed to inspect archive `{tgz}`"
+def verifyTarArchiveSafe (archive : FilePath) (allowedExact? : Option (List String) := none)
+    (compressed : Bool := true) : IO (Except String Unit) := do
+  let listFlag := if compressed then "-tzf" else "-tf"
+  let verbFlag := if compressed then "-tvzf" else "-tvf"
+  let (rc1, pathsOut) ← shOut "tar" #[listFlag, archive.toString]
+  if rc1 != 0 then return .error s!"failed to list archive `{archive}`"
+  let (rc2, verboseOut) ← shOut "tar" #[verbFlag, archive.toString]
+  if rc2 != 0 then return .error s!"failed to inspect archive `{archive}`"
   return validateTarListingSafe pathsOut verboseOut allowedExact?
 
 def verifyElanArchive (tgz : FilePath) (triple : String) : IO (Except String Unit) := do
@@ -157,7 +160,8 @@ private def downloadAndExtractSdk (dst : FilePath) (sdkUrl? : Option String := n
   let (baseTrim, isLoopback) ← match validateSdkBaseUrl rawBase with
     | .ok p => pure p
     | .error e => IO.eprintln (red s!"✗ {e}"); return false
-  let archive := s!"qed-sdk-{qedVersion}-{target}.tar.gz"
+  let tarStem := s!"qed-sdk-{qedVersion}-{target}.tar"
+  let archive := tarStem ++ ".gz"
   let parent := dst.parent.getD (FilePath.mk ".")
   let tmp := parent / s!"tmp-sdk-{← IO.monoNanosNow}"
   let extractDir := tmp / "extract"
@@ -178,17 +182,29 @@ private def downloadAndExtractSdk (dst : FilePath) (sdkUrl? : Option String := n
         if gotHex != wantHex then
           IO.eprintln (red s!"✗ SHA-256 mismatch for `{archive}` (expected {wantHex}, got {gotHex})"); pure false
         else
-          match ← verifyTarArchiveSafe tgz with
-          | .error e => IO.eprintln (red s!"✗ unsafe SDK archive `{archive}`: {e}"); pure false
-          | .ok () =>
-              if (← sh "tar" #["-xzf", tgz.toString, "-C", extractDir.toString]) != 0 then
-                IO.eprintln (red s!"✗ failed to extract `{archive}`"); pure false
-              else if !(← verifyExtractedRegularFile extractDir "lakefile.toml") then
-                IO.eprintln (red s!"✗ invalid SDK archive `{archive}`: missing regular lakefile.toml"); pure false
+          let prep? : Option (FilePath × Bool) ←
+            if ← onPath "gzip" then
+              if (← sh "gzip" #["-d", tgz.toString]) != 0 then
+                IO.eprintln (red s!"✗ failed to decompress `{archive}`"); pure none
               else
-                if ← dst.pathExists then try IO.FS.removeDirAll dst catch _ => pure ()
-                IO.FS.rename extractDir dst
-                pure true
+                pure (some (tmp / tarStem, false))
+            else
+              pure (some (tgz, true))
+          match prep? with
+          | none => pure false
+          | some (tarPath, compressed) =>
+              match ← verifyTarArchiveSafe tarPath (compressed := compressed) with
+              | .error e => IO.eprintln (red s!"✗ unsafe SDK archive `{archive}`: {e}"); pure false
+              | .ok () =>
+                  let extractFlag := if compressed then "-xzf" else "-xf"
+                  if (← sh "tar" #[extractFlag, tarPath.toString, "-C", extractDir.toString]) != 0 then
+                    IO.eprintln (red s!"✗ failed to extract `{archive}`"); pure false
+                  else if !(← verifyExtractedRegularFile extractDir "lakefile.toml") then
+                    IO.eprintln (red s!"✗ invalid SDK archive `{archive}`: missing regular lakefile.toml"); pure false
+                  else
+                    if ← dst.pathExists then try IO.FS.removeDirAll dst catch _ => pure ()
+                    IO.FS.rename extractDir dst
+                    pure true
     finally
       try IO.FS.removeDirAll tmp catch _ => pure ()
   return ok

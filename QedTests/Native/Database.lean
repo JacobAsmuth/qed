@@ -3,6 +3,7 @@ prelude
 public import Qed
 import QedTests.CheckHelper
 import QedTests.Native.Harness
+import QedTests.DbChecksCore
 import QedTests.DbChecks
 public import QedTests.DbChecksPolicies
 public import Qed.Server.Native
@@ -604,15 +605,20 @@ private def runProdMigrationHardeningSuite (c : TestChecker) (tmpDir : String) :
   forList conflictCases fun (lbl, args) => do
     let (code, _, err) ← runCmd qedBin args (cwd := some cwd) (env := cliEnv)
     c.check s!"[cli-migrate-hard] rejects conflicting flags `{lbl}`" (code != 0) err
+  let (unkCode, unkOut, unkErr) ← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecks", "--db", "NoSuchDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
+  c.check "[cli-migrate-hard] unknown --db lists available databases in module"
+    (unkCode != 0 && hasAll (unkOut ++ unkErr) ["unknown database `NoSuchDb` in `QedTests.DbChecks`", "available:", "TwoRoleCloudDb"]) (unkOut ++ unkErr)
   -- Multi-DB snapshot merge: snapshotting VaultDb then EncVaultDb preserves BOTH DBs and redacts secrets!
   let multiSnap := s!"{tmpDir}/multi_schema.json"
-  let (c1, _, e1) ← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build", "--baseline", multiSnap] (cwd := some cwd) (env := cliEnv)
-  let (c2, _, e2) ← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecks", "--db", "EncVaultDb", "--skip-build", "--baseline", multiSnap] (cwd := some cwd) (env := cliEnv)
-  let multiTxt ← IO.FS.readFile multiSnap
-  let hasBoth := hasSubstr multiTxt "\"VaultDb\"" && hasSubstr multiTxt "\"EncVaultDb\""
-  let noFallbackSecret := !hasSubstr multiTxt "dev-enc-vault-key"
-  c.check "[cli-migrate-hard] --snapshot --db merges without wiping other DBs and redacts encryption fallbacks"
-    (c1 == 0 && c2 == 0 && hasBoth && noFallbackSecret) (e1 ++ e2)
+  c.expectCmdOk "[cli-migrate-hard] --snapshot VaultDb"
+    (← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--skip-build", "--baseline", multiSnap] (cwd := some cwd) (env := cliEnv)) fun _ => do
+    c.expectCmdOk "[cli-migrate-hard] --snapshot EncVaultDb"
+      (← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecksCore", "--db", "EncVaultDb", "--skip-build", "--baseline", multiSnap] (cwd := some cwd) (env := cliEnv)) fun _ => do
+        let multiTxt ← IO.FS.readFile multiSnap
+        let hasBoth := hasSubstr multiTxt "\"VaultDb\"" && hasSubstr multiTxt "\"EncVaultDb\""
+        let noFallbackSecret := !hasSubstr multiTxt "dev-enc-vault-key"
+        c.check "[cli-migrate-hard] --snapshot --db merges without wiping other DBs and redacts encryption fallbacks"
+          (hasBoth && noFallbackSecret) multiTxt
 
 private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Unit := do
   runProdMigrationPureChecks c
@@ -784,47 +790,49 @@ private def runProdMigrationPgSuite (c : TestChecker) (tmpDir : String) : IO Uni
     let cliEnv := #[("QED_HOME", some cwd.toString), ("LEAN_PATH", some lp)]
     let snapFile := s!"{tmpDir}/vault_schema.json"
     let sqlFile := s!"{tmpDir}/vault_plan.sql"
-    let (snCode, snOut, snErr) ← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build", "--baseline", snapFile] (cwd := some cwd) (env := cliEnv)
+    let (snCode, snOut, snErr) ← runCmd qedBin #["migrate", "--snapshot", "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--skip-build", "--baseline", snapFile] (cwd := some cwd) (env := cliEnv)
     let snapExists ← System.FilePath.pathExists snapFile
     c.check "[cli-migrate] --snapshot writes qed_schema.json" (snCode == 0 && snapExists) (snOut ++ snErr)
-    let (rstCode, _, rstErr) ← runCmd qedBin #["migrate", "--reset", "--env", "prod", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
+    let (rstCode, _, rstErr) ← runCmd qedBin #["migrate", "--reset", "--env", "prod", "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
     c.check "[cli-migrate] --reset strictly rejected on --env prod" (rstCode != 0 && hasSubstr rstErr "strictly restricted to `--env dev`") rstErr
     withTestPgDb c "[cli-migrate] provision VaultDb live DB" "cli_vault_1" fun v1Url => do
-      let (dryCode, dryOut, dryErr) ← runCmd qedBin #["migrate", "--dry-run", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
+      let (dryCode, dryOut, dryErr) ← runCmd qedBin #["migrate", "--dry-run", "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
       c.check "[cli-migrate] --dry-run prints plan & SQL" (dryCode == 0 && hasSubstr dryOut "CREATE TABLE IF NOT EXISTS \"notes\"") (dryOut ++ dryErr)
-      let (chkPreCode, _, _) ← runCmd qedBin #["migrate", "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
+      let (chkPreCode, _, _) ← runCmd qedBin #["migrate", "--check", "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
       c.check "[cli-migrate] --check exits 1 before migration" (chkPreCode != 0)
-      let (emCode, _, emErr) ← runCmd qedBin #["migrate", "--emit-sql", sqlFile, "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
+      let (emCode, _, emErr) ← runCmd qedBin #["migrate", "--emit-sql", sqlFile, "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
       let sqlExists ← System.FilePath.pathExists sqlFile
       c.check "[cli-migrate] --emit-sql writes SQL file" (emCode == 0 && sqlExists) emErr
       -- Apply the emitted SQL file directly via `--file` (real end-to-end roundtrip with CREATE INDEX CONCURRENTLY!)
-      let (fEmCode, fEmOut, fEmErr) ← runCmd qedBin #["migrate", "--file", sqlFile, "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
+      let (fEmCode, fEmOut, fEmErr) ← runCmd qedBin #["migrate", "--file", sqlFile, "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
       c.check "[cli-migrate] --emit-sql -> --file roundtrip succeeds on VaultDb with CONCURRENTLY" (fEmCode == 0 && hasSubstr fEmOut "matches compiled schema") (fEmOut ++ fEmErr)
-      let (chkPostCode, chkPostOut, chkPostErr) ← runCmd qedBin #["migrate", "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
+      let (chkPostCode, chkPostOut, chkPostErr) ← runCmd qedBin #["migrate", "--check", "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
       c.check "[cli-migrate] --check exits 0 after --file migration" (chkPostCode == 0 && hasSubstr chkPostOut "up to date") (chkPostOut ++ chkPostErr)
-      let (noopCode, noopOut, noopErr) ← runCmd qedBin #["migrate", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
+      let (noopCode, noopOut, noopErr) ← runCmd qedBin #["migrate", "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--url", v1Url, "--skip-build"] (cwd := some cwd) (env := cliEnv)
       c.check "[cli-migrate] second run is clean no-op" (noopCode == 0 && hasSubstr noopOut "no migration needed") (noopOut ++ noopErr)
       -- Seed 1 note and test CLI `--from` -> `--to` with `--check` (before & after) into a fresh DB!
       discard <| PgWire.execParameterizedWithSession v1Url
         "INSERT INTO \"notes\" (\"id\", \"ownerId\", \"body\", \"version\", \"status\") VALUES (1, 'alice', 'cli-copied-note', 0, 'draft')" #[] "alice" "user:alice"
       withTestPgDb c "[cli-migrate] provision VaultDb target DB" "cli_vault_2" fun v2Url => do
-        let (cpChkPre, _, _) ← runCmd qedBin #["migrate", "--from", v1Url, "--to", v2Url, "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
+        let (cpChkPre, _, _) ← runCmd qedBin #["migrate", "--from", v1Url, "--to", v2Url, "--check", "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
         c.check "[cli-migrate] --from/--to --check exits 1 before copy (read-only)" (cpChkPre != 0)
-        let (cpCode, cpOut, cpErr) ← runCmd qedBin #["migrate", "--from", v1Url, "--to", v2Url, "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
+        let (cpCode, cpOut, cpErr) ← runCmd qedBin #["migrate", "--from", v1Url, "--to", v2Url, "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
         c.check "[cli-migrate] --from -> --to migrates live VaultDb via CLI" (cpCode == 0 && hasSubstr cpOut "migrated `VaultDb` to new DB") (cpOut ++ cpErr)
-        let (cpChkPost, _, cpChkPostErr) ← runCmd qedBin #["migrate", "--from", v1Url, "--to", v2Url, "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
+        let (cpChkPost, _, cpChkPostErr) ← runCmd qedBin #["migrate", "--from", v1Url, "--to", v2Url, "--check", "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--skip-build"] (cwd := some cwd) (env := cliEnv)
         c.check "[cli-migrate] --from/--to --check exits 0 after copy" (cpChkPost == 0) cpChkPostErr
         c.checkOkBy "[cli-migrate] copied VaultDb note readable under FORCE RLS"
           (← PgWire.execParameterizedWithSession v2Url "SELECT \"body\" FROM \"notes\" WHERE \"id\" = 1" #[] "alice" "user:alice")
           (·.rows == #[#[.text "cli-copied-note"]]) true
       -- Test `--offline --check` against matching baseline (exit 0) and modified baseline (exit 1)
-      let (offOkCode, _, offOkErr) ← runCmd qedBin #["migrate", "--offline", "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build", "--baseline", snapFile] (cwd := some cwd) (env := cliEnv)
-      c.check "[cli-migrate] --offline --check exits 0 against matching baseline" (offOkCode == 0) offOkErr
-      let staleSnap := (← IO.FS.readFile snapFile).replace "\"body\"" "\"old_body\""
-      let staleFile := s!"{tmpDir}/stale_schema.json"
-      IO.FS.writeFile staleFile staleSnap
-      let (offBadCode, _, offBadErr) ← runCmd qedBin #["migrate", "--offline", "--check", "--mod", "QedTests.DbChecks", "--db", "VaultDb", "--skip-build", "--baseline", staleFile] (cwd := some cwd) (env := cliEnv)
-      c.check "[cli-migrate] --offline --check exits 1 on breaking baseline drift" (offBadCode != 0 && hasSubstr offBadErr "migration required") offBadErr
+      if snapExists then
+        c.expectCmdOk "[cli-migrate] --offline --check exits 0 against matching baseline"
+          (← runCmd qedBin #["migrate", "--offline", "--check", "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--skip-build", "--baseline", snapFile] (cwd := some cwd) (env := cliEnv)) fun _ =>
+          c.check "[cli-migrate] --offline --check exits 0 against matching baseline" true
+        let staleSnap := (← IO.FS.readFile snapFile).replace "\"body\"" "\"old_body\""
+        let staleFile := s!"{tmpDir}/stale_schema.json"
+        IO.FS.writeFile staleFile staleSnap
+        let (offBadCode, _, offBadErr) ← runCmd qedBin #["migrate", "--offline", "--check", "--mod", "QedTests.DbChecksCore", "--db", "VaultDb", "--skip-build", "--baseline", staleFile] (cwd := some cwd) (env := cliEnv)
+        c.check "[cli-migrate] --offline --check exits 1 on breaking baseline drift" (offBadCode != 0 && hasSubstr offBadErr "migration required") offBadErr
 
 @[noinline, nospecialize]
 private def runEncryptedColumnSuite (c : TestChecker) (dbUrl : String) : IO Unit := do
@@ -2002,12 +2010,13 @@ rollback_env qedServerMain DbChecks.PrincipalApi
 
 public def run : IO Bool := do
   let c ← mkChecker "database"
-  withDevApp c "QedTests.DbChecks" fun dir => do
+  withDevApp c "QedTests.DbChecksCore" fun dir => do
     let authSecret := "db-test-hmac-secret-key"; let (aliceTok, bobTok) := (← signSessionToken authSecret "alice", ← signSessionToken authSecret "bob")
     let dbEnv (url : String) := #[("QED_AUTH_SECRET", some authSecret), ("QED_TEST_DB_URL", some url)]
     withTempDir "qed-db-native" fun tmpDir =>
       runTasks [
-        checkLeakGate c "QedTests.DbChecks" #["DbChecks.VaultDb.config", "DbChecks.VaultDb.secrets", "DbChecks.VaultDb.ensureSchema", "DbChecks.VaultDb.ddl", "DbChecks.VaultDb.rlsDdl", "DbChecks.VaultApi.dispatchM", "DbChecks.VaultApi.createNote_handler", "DbChecks.RichTypesApi.dispatchM", "DbChecks.RichTypesApi.searchVectorOwned_handler", "DbChecks.RichTypesApi.searchVectorPublic_handler", "DbChecks.RichTypesApi.searchFts_handler", "DbChecks.RichTypesApi.findByTagAndJson_handler", "DbChecks.RichTypesApi.filterRegexAndCoalesce_handler", "DbChecks.AnalyticsApi.dispatchM", "DbChecks.AnalyticsApi.employeesWithManager_handler", "DbChecks.AnalyticsApi.ordersWithRates_handler", "DbChecks.AnalyticsApi.orgsFullJoinTargets_handler", "DbChecks.AnalyticsApi.allNamesUnion_handler", "DbChecks.AnalyticsApi.paidOrBigOrders_handler", "DbChecks.AnalyticsApi.avgOrderPrice_handler", "DbChecks.AnalyticsApi.orgStatsMulti_handler", "DbChecks.AnalyticsApi.publicOrgTotals_handler", "DbChecks.AnalyticsApi.top2OrdersPerOrg_handler", "DbChecks.AnalyticsApi.publicTopOrderPerOrg_handler", "DbChecks.AnalyticsApi.folderSubtree_handler", "DbChecks.AnalyticsApi.orgsWithOrderStats_handler", "DbChecks.AnalyticsApi.orgsWithPaidTitles_handler"],
+        checkLeakGate c "QedTests.DbChecksCore" #["DbChecks.VaultDb.config", "DbChecks.VaultDb.secrets", "DbChecks.VaultDb.ensureSchema", "DbChecks.VaultDb.ddl", "DbChecks.VaultDb.rlsDdl", "DbChecks.VaultApi.dispatchM", "DbChecks.VaultApi.createNote_handler"],
+        checkLeakGate c "QedTests.DbChecks" #["DbChecks.RichTypesApi.dispatchM", "DbChecks.RichTypesApi.searchVectorOwned_handler", "DbChecks.RichTypesApi.searchVectorPublic_handler", "DbChecks.RichTypesApi.searchFts_handler", "DbChecks.RichTypesApi.findByTagAndJson_handler", "DbChecks.RichTypesApi.filterRegexAndCoalesce_handler", "DbChecks.AnalyticsApi.dispatchM", "DbChecks.AnalyticsApi.employeesWithManager_handler", "DbChecks.AnalyticsApi.ordersWithRates_handler", "DbChecks.AnalyticsApi.orgsFullJoinTargets_handler", "DbChecks.AnalyticsApi.allNamesUnion_handler", "DbChecks.AnalyticsApi.paidOrBigOrders_handler", "DbChecks.AnalyticsApi.avgOrderPrice_handler", "DbChecks.AnalyticsApi.orgStatsMulti_handler", "DbChecks.AnalyticsApi.publicOrgTotals_handler", "DbChecks.AnalyticsApi.top2OrdersPerOrg_handler", "DbChecks.AnalyticsApi.publicTopOrderPerOrg_handler", "DbChecks.AnalyticsApi.folderSubtree_handler", "DbChecks.AnalyticsApi.orgsWithOrderStats_handler", "DbChecks.AnalyticsApi.orgsWithPaidTitles_handler"],
         runMovedDbChecks c,
         withTestPgDb c "[pg-vault] provision DB" "vault" fun vaultUrl => do
           c.expectOk "[pg-vault] migrate VaultDb" (← MigrateExec.executeMigrationPlan vaultUrl (Migrate.DbSchemaSnap.ofDbConfig DbChecks.VaultDb.config)) fun _ =>

@@ -908,7 +908,7 @@ def kernelVerifyTarget (targetMod? : Option String := none) : IO (Array String) 
       "Qed", "Qed.Style.Proofs", "Qed.Ui", "Qed.Driver", "Qed.Server.Native", "Qed.Server.Db.Migrate", "Qed.Server.Db.MigrateExec", "Qed.Cloud.Proofs", "Qed.Cloud.GcpApi", "Qed.Cloud.Executor",
       "Qed.Proofs.DomArena", "Qed.Proofs.ViewPatch", "Qed.Proofs.KeyedReconcile", "Qed.Proofs.Hydration", "Js.Backend", "Js.Proofs",
       "Examples.Counter", "Examples.Todo", "Examples.Signup", "Examples.Chat", "Examples.Bookshelf", "Examples.CloudBooks", "Examples.LiveRoom",
-      "QedTests.ServerChecks", "QedTests.DbChecks", "QedTests.SpeculativeChecks", "QedTests.JsGate", "QedTests.VerificationChecks", "QedTests.CloudChecks"] root)
+      "QedTests.ServerChecks", "QedTests.DbChecksCore", "QedTests.DbChecksPolicies", "QedTests.DbChecks", "QedTests.SpeculativeChecks", "QedTests.JsGate", "QedTests.VerificationChecks", "QedTests.CloudChecks"] root)
   else if let some tm := targetMod? then
     return #[tm]
   else

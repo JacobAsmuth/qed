@@ -1182,7 +1182,10 @@ private def extractDbSchemaBaseline (rootMod : String) (rest : List String) : IO
     let m1 := sortedRaw.filter matchesDb
     if !m1.isEmpty then pure m1 else
       let m2 := dbReg.toList.filterMap fun (_, di) => if matchesDb di then some di else none
-      if !m2.isEmpty then pure m2 else fail s!"unknown database `{want}` in `{rootMod}`"
+      if !m2.isEmpty then pure m2 else
+        let avail := ((if !sortedRaw.isEmpty then sortedRaw else dbReg.toList.map Prod.snd).map (·.shortName)).eraseDups.toArray.qsort (· < ·) |>.toList
+        let hint := if avail.isEmpty then "no databases found in module" else s!"available: {", ".intercalate avail}"
+        fail s!"unknown database `{want}` in `{rootMod}` ({hint})"
   let authPrimary := activeServers.filterMap fun si => if si.hasOnCreateAccount then si.databases[0]? else none
   let snaps ← dbs.mapM fun di => do
     let encCols := di.tables.toList.filterMap fun t =>

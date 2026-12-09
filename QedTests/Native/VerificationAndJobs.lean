@@ -5,6 +5,8 @@ import Qed.Server.Native
 import Cli.Common
 import QedTests.Native.Harness
 import QedTests.CssChecks
+import QedTests.SyntaxChecksCore
+import QedTests.SyntaxChecksVerify
 import QedTests.SyntaxChecks
 import QedTests.VerificationChecks
 open System (FilePath)

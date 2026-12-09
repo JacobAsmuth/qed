@@ -679,6 +679,9 @@ schema Wide24Schema:
   f24 : String
 example : Qed.LawfulJson Wide24Schema × Qed.LawfulProto Wide24Schema × Qed.LawfulJson Wide24Schema.Draft :=
   (inferInstance, inferInstance, inferInstance)
+def wideDraftDecEqCheck (d : Wide24Schema.Draft) : Bool := if d = Wide24Schema.Draft.empty then true else false
+theorem wideDraftLawfulBeqCheck (a b : Wide24Schema.Draft) (h : (a == b) = true) : a = b := eq_of_beq h
+check_decls [wideDraftDecEqCheck, wideDraftLawfulBeqCheck, roomFrameRoundtrip, decodeRoomFrame_example_roundtrip]
 
 /-! ## HTML5 Boolean `flagAttrs`, Unified `.length`, & Unified Inline JSX Statement Handlers -/
 

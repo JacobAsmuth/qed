@@ -1,19 +1,12 @@
 module
 prelude
 public import Qed
-public import QedTests.DbChecksCore
-public import QedTests.DbChecksPolicies
 import QedTests.CheckHelper
 
 @[expose] public section
 open Qed
 
 namespace DbChecks
-
-fullstack VaultApp:
-  server VaultApi
-  client VaultClient
-  title "Vault"
 
 /-! ## Phase A.2: Verifiable SQL Extensions (Multi-Column OrderBy, Case-Insensitive Search,
     Distinct & Having, ForUpdate, LeftJoin & Multi-Table Joins, Batch InsertMany) -/
@@ -164,8 +157,6 @@ bad_db_auth "cannot be combined with `.distinct()`" SqlExtDb badDistinctForUpdat
     return await db.orders.where(r => r.ownerId == uid).distinct().forUpdate().select()?
 bad_db_auth "requires `.columns(...)` to specify the distinct column(s)" SqlExtDb badDistinctCountNoCols() -> Nat! :
   return await db.orders.where(r => r.ownerId == uid).distinct().count()?
-bad_db_auth "omitted policies default to deny" DefaultDenyDb badDistinctCountUnderCountPolicy() -> Nat! :
-  return await db.narrow.where(r => r.ownerId == uid).columns("ownerId").distinct().count()?
 bad_db_auth "cannot reference `g.price`" SqlExtDb badHavingUngroupedCol() -> (String, Nat)[]! :
   return await db.orders.where(r => r.ownerId == uid).groupBy("orgId").having(g => g.price >= 10).count()?
 bad_db_auth "read policy `SqlExtDb.coupons.read` (joined table)" SqlExtDb badLeftJoinUnauthRight() -> (SqlExtDb.orders, SqlExtDb.coupons?)[]! :
@@ -629,24 +620,32 @@ bad_db_auth "read policy `AnalyticsDb.orders.read` failed" AnalyticsDb badMultiA
 
 /-! ## Transaction Isolation Guardrails (`db.transaction:` / `tx: db.Tx`) -/
 
+database TxGuardDb:
+  local
+  table authors:
+    id   : String primaryKey where 1 <= id.length <= 64
+    name : String             where 1 <= name.length <= 120
+    policy read requires true
+    policy write requires ctx.userId != none
+
 external TxGuardExt:
   base "https://tx-guard.example.com"
   post "/charge/{id}" charge(id: String) -> String
 
 service TxGuardSvc:
-  use db : ShopDb
+  use db : TxGuardDb
   readOnly fn localStamp(x: String) -> (String, Nat):
     return (Crypto.sha256Hex(x), Time.nowMs())
-  fn insertAuthorInTx(tx: db.Tx, aid: String, aname: String) -> ShopDb.authors!:
+  fn insertAuthorInTx(tx: db.Tx, aid: String, aname: String) -> TxGuardDb.authors!:
     requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120
     return await tx.authors.insert(id = aid, name = aname)?
   fn chargeExternal(id: String) -> String!:
     return await TxGuardExt.charge(id)?
-  fn queryOutsideTx(aid: String) -> ShopDb.authors?!:
+  fn queryOutsideTx(aid: String) -> TxGuardDb.authors?!:
     return await db.authors.where(r => r.id == aid).findOne()?
 
 server TxSafetyApi:
-  use db : ShopDb
+  use db : TxGuardDb
   use svc : TxGuardSvc
   state txCount : Nat = 0
   invariant txCountNonNeg: txCount >= 0
@@ -702,7 +701,7 @@ server TxSafetyApi:
 
 expect_err "cannot implicitly mutate server state `txCount` inside `db.transaction:` in `badTxMut`:\n  in-memory server `state` commits immediately and will NOT roll back if `db.transaction:` rolls back or fails to commit." in
 server BadTxBareStateMut:
-  use db : ShopDb
+  use db : TxGuardDb
   state txCount : Nat = 0
   rpc badTxMut(aid: String, aname: String) -> Unit!:
     requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120
@@ -713,7 +712,7 @@ server BadTxBareStateMut:
 
 expect_err "cannot implicitly access server state across `db.transaction:` in `badTxSplit`:\n  • state `txCount` is accessed inside `db.transaction:`\n  • state `txCount` is also accessed after it" in
 server BadTxStateSplitAcrossTx:
-  use db : ShopDb
+  use db : TxGuardDb
   state txCount : Nat = 0
   rpc badTxSplit(aid: String, aname: String) -> Nat!:
     requires auth, 1 <= aid.length <= 64, 1 <= aname.length <= 120
@@ -724,73 +723,73 @@ server BadTxStateSplitAcrossTx:
     return txCount
 
 bad_srv "cannot call external HTTP service `TxGuardExt.charge` inside `db.transaction:`" BadTxExtHttp :
-  use db : ShopDb || rpc f(id: String) -> String!: db.transaction: return await TxGuardExt.charge(id)?
+  use db : TxGuardDb || rpc f(id: String) -> String!: db.transaction: return await TxGuardExt.charge(id)?
 
 bad_srv "cannot perform outbound HTTP call `Qed.Server.Webhook.postJson` inside `db.transaction:`" BadTxWebhook :
-  use db : ShopDb || rpc f(u: WebhookUrl) -> Json!: db.transaction: return await Qed.Server.Webhook.postJson(u, Json.null)?
+  use db : TxGuardDb || rpc f(u: WebhookUrl) -> Json!: db.transaction: return await Qed.Server.Webhook.postJson(u, Json.null)?
 
 bad_srv "cannot perform outbound HTTP call `Http.getOidcString` inside `db.transaction:`" BadTxOidcHttp :
-  use db : ShopDb || rpc f(u: WebhookUrl) -> String!: db.transaction: return await Http.getOidcString(u)?
+  use db : TxGuardDb || rpc f(u: WebhookUrl) -> String!: db.transaction: return await Http.getOidcString(u)?
 
 bad_srv "cannot sleep (`Time.sleep`) inside `db.transaction:`" BadTxSleep :
-  use db : ShopDb || rpc f() -> Unit!: db.transaction: await Time.sleep(10ms); return ()
+  use db : TxGuardDb || rpc f() -> Unit!: db.transaction: await Time.sleep(10ms); return ()
 
 bad_srv "cannot spawn subprocess `Proc.execOk` inside `db.transaction:`" BadTxProc :
-  use db : ShopDb || rpc f() -> String!: db.transaction: return await Proc.execOk("echo", ["hi"])?
+  use db : TxGuardDb || rpc f() -> String!: db.transaction: return await Proc.execOk("echo", ["hi"])?
 
 bad_srv "cannot spawn subprocess `Proc.spawn` inside `db.transaction:`" BadTxProcSpawn :
-  use db : ShopDb || rpc f() -> ProcHandle!: db.transaction: return await Proc.spawn("echo", ["hi"])?
+  use db : TxGuardDb || rpc f() -> ProcHandle!: db.transaction: return await Proc.spawn("echo", ["hi"])?
 
 bad_srv "cannot perform filesystem I/O `Fs.readText` inside `db.transaction:`" BadTxFsRead :
-  use db : ShopDb || rpc f(p: String) -> String!: db.transaction: return await Fs.readText(p)?
+  use db : TxGuardDb || rpc f(p: String) -> String!: db.transaction: return await Fs.readText(p)?
 
 bad_srv "cannot perform filesystem I/O `Fs.writeText` inside `db.transaction:`" BadTxFsWrite :
-  use db : ShopDb || rpc f(p: String) -> Unit!: db.transaction: return await Fs.writeText(p, "x")?
+  use db : TxGuardDb || rpc f(p: String) -> Unit!: db.transaction: return await Fs.writeText(p, "x")?
 
 bad_srv "cannot query database `db2` inside `db.transaction:`" BadTxCrossDb :
-  use db : ShopDb || use db2 : RoadmapDb || rpc f() -> RoadmapDb.orgs[]!: db.transaction: return await db2.orgs.select()?
+  use db : TxGuardDb || use db2 : SqlExtDb || rpc f() -> SqlExtDb.orgs[]!: db.transaction: return await db2.orgs.select()?
 
 bad_srv "cannot open external PostgreSQL handle `Db.postgres` inside `db.transaction:`" BadTxDynPgConnect :
-  use db : ShopDb || rpc f(u: String) -> String[]!: db.transaction: let pg = Db.postgres(u); return await pg.listSchemas()?
+  use db : TxGuardDb || rpc f(u: String) -> String[]!: db.transaction: let pg = Db.postgres(u); return await pg.listSchemas()?
 
 bad_srv "cannot `await` non-transactional operation `pg.listSchemas()` inside `db.transaction:`" BadTxDynPgAwait :
-  use db : ShopDb || rpc f(u: String) -> String[]!: let pg = Db.postgres(u); db.transaction: return await pg.listSchemas()?
+  use db : TxGuardDb || rpc f(u: String) -> String[]!: let pg = Db.postgres(u); db.transaction: return await pg.listSchemas()?
 
 bad_srv "cannot call `emit` inside `db.transaction:`" BadTxEmit :
-  use db : ShopDb || channel ev() -> String: onJoin: pass || rpc f() -> Unit!: db.transaction: ev.emit("x"); return ()
+  use db : TxGuardDb || channel ev() -> String: onJoin: pass || rpc f() -> Unit!: db.transaction: ev.emit("x"); return ()
 
 bad_srv "cannot call `emit` inside `db.transaction:`" BadTxEmitInAtomic :
-  use db : ShopDb || state n : Nat = 0 || channel ev() -> String: onJoin: pass || rpc f() -> Unit!: db.transaction: atomic: n += 1; ev.emit("x"); return ()
+  use db : TxGuardDb || state n : Nat = 0 || channel ev() -> String: onJoin: pass || rpc f() -> Unit!: db.transaction: atomic: n += 1; ev.emit("x"); return ()
 
 bad_srv "cannot call `send(...)` inside `db.transaction:`" BadTxSseSend :
-  use db : ShopDb || stream "/tx-sse": db.transaction: send("hi")
+  use db : TxGuardDb || stream "/tx-sse": db.transaction: send("hi")
 
 bad_srv "cannot call `setCookie` inside `db.transaction:`" BadTxSetCookie :
-  use db : ShopDb || rpc f() -> Unit!: db.transaction: setCookie("sid", "1"); return ()
+  use db : TxGuardDb || rpc f() -> Unit!: db.transaction: setCookie("sid", "1"); return ()
 
 bad_srv "cannot call `clearCookie` inside `db.transaction:`" BadTxClearCookie :
-  use db : ShopDb || rpc f() -> Unit!: db.transaction: clearCookie("sid"); return ()
+  use db : TxGuardDb || rpc f() -> Unit!: db.transaction: clearCookie("sid"); return ()
 
 bad_srv "cannot call service method `TxGuardSvc.chargeExternal` inside `db.transaction:` because it calls external HTTP service `TxGuardExt.charge`" BadTxTransitiveSvcExt :
-  use db : ShopDb || use svc : TxGuardSvc || rpc f(id: String) -> String!: db.transaction: return await svc.chargeExternal(id)?
+  use db : TxGuardDb || use svc : TxGuardSvc || rpc f(id: String) -> String!: db.transaction: return await svc.chargeExternal(id)?
 
 bad_srv "cannot call service method `TxGuardSvc.queryOutsideTx` inside `db.transaction:` because it queries database `db` outside the transaction" BadTxTransitiveSvcOtherDb :
-  use db : ShopDb || use svc : TxGuardSvc || rpc f(aid: String) -> ShopDb.authors?!: db.transaction: return await svc.queryOutsideTx(aid)?
+  use db : TxGuardDb || use svc : TxGuardSvc || rpc f(aid: String) -> TxGuardDb.authors?!: db.transaction: return await svc.queryOutsideTx(aid)?
 
 bad_srv "cannot call helper `doCharge` inside `db.transaction:` because it calls external HTTP service `TxGuardExt.charge`" BadTxTransitiveHelperExt :
-  use db : ShopDb || fn doCharge(id: String) -> String!: return await TxGuardExt.charge(id)? || rpc f(id: String) -> String!: db.transaction: return await doCharge(id)?
+  use db : TxGuardDb || fn doCharge(id: String) -> String!: return await TxGuardExt.charge(id)? || rpc f(id: String) -> String!: db.transaction: return await doCharge(id)?
 
 bad_srv "cannot call `markCookie` inside `db.transaction:` because it modifies cookies" BadTxTransitiveHelperCookie :
-  use db : ShopDb || fn markCookie() -> Unit!: setCookie("a", "b") || rpc f() -> Unit!: db.transaction: markCookie()?; return ()
+  use db : TxGuardDb || fn markCookie() -> Unit!: setCookie("a", "b") || rpc f() -> Unit!: db.transaction: markCookie()?; return ()
 
 bad_srv "cannot call external HTTP service `TxGuardExt.charge` inside transactional `fn badTxParamExt`" BadTxParamExt :
-  use db : ShopDb || fn badTxParamExt(tx: db.Tx, id: String) -> String!: return await TxGuardExt.charge(id)? || rpc f() -> Unit!: return ()
+  use db : TxGuardDb || fn badTxParamExt(tx: db.Tx, id: String) -> String!: return await TxGuardExt.charge(id)? || rpc f() -> Unit!: return ()
 
 bad_srv "cannot query database `db` directly inside transactional `fn badTxParamBareDb`; run queries through transaction parameter `tx` instead" BadTxParamBareDb :
-  use db : ShopDb || fn badTxParamBareDb(tx: db.Tx, aid: String) -> ShopDb.authors?!: return await db.authors.where(r => r.id == aid).findOne()? || rpc f() -> Unit!: return ()
+  use db : TxGuardDb || fn badTxParamBareDb(tx: db.Tx, aid: String) -> TxGuardDb.authors?!: return await db.authors.where(r => r.id == aid).findOne()? || rpc f() -> Unit!: return ()
 
 bad_srv "nested database transactions are not supported (already inside transactional `fn badTxParamNested`)" BadTxParamNested :
-  use db : ShopDb || fn badTxParamNested(tx: db.Tx) -> Unit!: db.transaction: return () || rpc f() -> Unit!: return ()
+  use db : TxGuardDb || fn badTxParamNested(tx: db.Tx) -> Unit!: db.transaction: return () || rpc f() -> Unit!: return ()
 
 /-! ## Issue #23 Item 2: Opt-In Two-Role `migrationUrl` + `SECURITY DEFINER` Mode -/
 
@@ -878,10 +877,12 @@ bad_db_def "Wrap the cross-table `any ... in ...:` check inside a `database` `fn
     policy read requires some(row.id) == ctx.userId or (any a in accounts: some(a.id) == ctx.userId and a.isOp)
 
 -- Unrenderable `database fn` in two-role mode fails closed at compile time
+private def opaqueTwoRoleCheck (_s : String) : Bool := true
+
 bad_db_def "cannot compile `database` `fn badOp` to PostgreSQL `SECURITY DEFINER` SQL" BadTwoRoleUnrenderableFnDb :
   migrationUrl local ||
   fn badOp(x: String) -> Bool:
-    (any a in accounts: a.id == x) and customOpaqueCheck(x) ||
+    (any a in accounts: a.id == x) and opaqueTwoRoleCheck(x) ||
   table accounts:
     id : String primaryKey where 1 <= id.length <= 64
     policy read requires badOp(row.id)

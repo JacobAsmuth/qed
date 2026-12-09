@@ -7,6 +7,7 @@ import http from 'http';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import zlib from 'zlib';
 
 function execFileAsync(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -427,6 +428,34 @@ async function testQedLsp(scratch) {
   }
 }
 
+async function createTarGzWithSha256(srcDir, archivePath) {
+  const tar = spawn('tar', ['-cf', '-', '-C', srcDir, '.'], {
+    env: { ...process.env, COPYFILE_DISABLE: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let tarStderr = '';
+  tar.stderr.on('data', (c) => { tarStderr += c.toString('utf8'); });
+  const gzip = zlib.createGzip({ level: 1 });
+  const hash = crypto.createHash('sha256');
+  const out = fs.createWriteStream(archivePath);
+  tar.stdout.pipe(gzip);
+  gzip.on('data', (chunk) => hash.update(chunk));
+  gzip.pipe(out);
+  const [tarCode] = await Promise.all([
+    new Promise((resolve, reject) => {
+      tar.once('error', reject);
+      tar.once('close', (code) => resolve(code));
+    }),
+    new Promise((resolve, reject) => {
+      gzip.once('error', reject);
+      out.once('error', reject);
+      out.once('finish', resolve);
+    }),
+  ]);
+  assert.equal(tarCode, 0, `tar -cf failed (code=${tarCode}): ${tarStderr}`);
+  return hash.digest('hex');
+}
+
 /* =========================================================================
  * Suite 3 & 4: `scripts/stage_sdk.py --strip` + `qed setup` SHA-256 + npm E2E
  * ========================================================================= */
@@ -445,6 +474,7 @@ async function testSdkSetupAndNpm(scratch) {
       stdio: 'inherit',
     });
   }
+  const tStage = Date.now();
   execFileSync('python3', [path.join(ROOT, 'scripts', 'stage_sdk.py'), '--strip', stagedDir], {
     cwd: ROOT,
     env: cleanEnv({ QED_HOME: ROOT }),
@@ -453,16 +483,17 @@ async function testSdkSetupAndNpm(scratch) {
   const origSize = fs.statSync(QED_BIN).size;
   const strippedSize = fs.statSync(path.join(stagedDir, '.lake', 'build', 'bin', 'qed')).size;
   assert.ok(strippedSize < origSize, `stripped qed (${strippedSize}) should be smaller than unstripped (${origSize})`);
-  ok(`stage-sdk --strip shrank qed binary (${(origSize / 1e6).toFixed(1)} MB -> ${(strippedSize / 1e6).toFixed(1)} MB)`);
+  ok(`stage-sdk --strip shrank qed binary (${(origSize / 1e6).toFixed(1)} MB -> ${(strippedSize / 1e6).toFixed(1)} MB, ${((Date.now() - tStage) / 1000).toFixed(1)}s)`);
 
   const serveDir = path.join(scratch, 'http-release');
   fs.mkdirSync(serveDir, { recursive: true });
   const archiveName = `qed-sdk-${ver}-${target}.tar.gz`;
   const archivePath = path.join(serveDir, archiveName);
-  execFileSync('tar', ['-czf', archivePath, '-C', stagedDir, '.'], { env: { ...process.env, GZIP: '-1' } });
+  const tTar = Date.now();
+  const sha = await createTarGzWithSha256(stagedDir, archivePath);
   const archiveMb = (fs.statSync(archivePath).size / 1e6).toFixed(1);
-  const sha = crypto.createHash('sha256').update(fs.readFileSync(archivePath)).digest('hex');
   fs.writeFileSync(path.join(serveDir, 'SHA256SUMS.txt'), `${sha}  ${archiveName}\n`, 'utf8');
+  ok(`packed staged SDK archive (${archiveMb} MB, gzip -1 + SHA-256 in ${((Date.now() - tTar) / 1000).toFixed(1)}s)`);
 
   let tamper = false;
   const server = http.createServer((req, res) => {
@@ -487,10 +518,11 @@ async function testSdkSetupAndNpm(scratch) {
 
   try {
     const setupEnv = cleanEnv({ QED_CACHE_DIR: cacheDir });
+    const tSetup = Date.now();
     await execFileAsync(QED_BIN, ['setup', '--sdk-url', baseUrl], { cwd: scratch, env: setupEnv });
     const cachedSdk = path.join(cacheDir, 'sdk', ver);
     assert.ok(fs.existsSync(path.join(cachedSdk, '.lake', 'build', 'lib', 'lean', 'Qed.olean')), 'cached SDK extracted');
-    ok(`qed setup downloaded (${archiveMb} MB), verified SHA-256, and cached SDK`);
+    ok(`qed setup downloaded (${archiveMb} MB), verified SHA-256, and cached SDK (${((Date.now() - tSetup) / 1000).toFixed(1)}s)`);
 
     // Tampered archive must be rejected.
     tamper = true;
@@ -547,10 +579,20 @@ async function testSdkSetupAndNpm(scratch) {
   assert.ok(fs.existsSync(path.join(createdApp, '.qed', 'sdk', 'lakefile.toml')), 'create-qed linked .qed/sdk');
   ok('npm-installed `create-qed` scaffolded App.qed linked to cached SDK');
 
-  execFileSync(npmQed, ['build'], { cwd: createdApp, env: npmEnv, stdio: 'pipe' });
+  const tBuild = Date.now();
+  const buildRes = await execFileAsync(npmQed, ['build'], { cwd: createdApp, env: npmEnv });
+  const buildOut = `${buildRes.stdout || ''}\n${buildRes.stderr || ''}`;
+  const sdkRebuilds = buildOut.split('\n').filter((l) =>
+    /\b(?:Built|Compiled|Linked)\s+(?:qed\/)?(?:Qed|QedElab|QedRuntime|QedServer|libqed_)/.test(l)
+  );
+  assert.equal(
+    sdkRebuilds.length,
+    0,
+    `staged SDK triggered unexpected Lake rebuilds during npm-installed \`qed build\`:\n${sdkRebuilds.join('\n')}\n--- full output ---\n${buildOut}`
+  );
   assert.ok(fs.existsSync(path.join(createdApp, 'dist', 'qed_manifest.json')), 'dist/qed_manifest.json emitted');
   assert.ok(fs.existsSync(path.join(createdApp, 'dist', 'server')), 'dist/server native binary linked');
-  ok('npm-installed `qed build` compiled & verified App.qed end-to-end using downloaded stripped SDK');
+  ok(`npm-installed \`qed build\` compiled & verified App.qed end-to-end with 0 SDK rebuilds (${((Date.now() - tBuild) / 1000).toFixed(1)}s)`);
 }
 
 async function main() {

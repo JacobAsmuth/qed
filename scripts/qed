@@ -41,7 +41,21 @@ bootstrap_cli() {
      [ -n "$(find Cli.lean Cli Qed .lake/build/lib/libqed_server.a lakefile.toml lean-toolchain \
        \( -path 'Qed/Proofs' -o -path 'Qed/Proofs/*' \) -prune -o \
        -type f -newer "$stamp" -print 2>/dev/null | head -1)" ]; then
-    if ! lake build qed >/dev/null 2>&1; then
+    local subcmd="${1:-}"
+    local skip_bulk=0
+    local arg
+    for arg; do
+      case "$arg" in
+        --mod|--mod=*|-h|--help) skip_bulk=1 ;;
+      esac
+    done
+    # On cold/stale CLI builds for repo-wide `check` or `test`, build non-Examples prerequisites
+    # alongside `qed` in one parallel Lake invocation instead of serializing behind `qed` first.
+    # (`Examples` require `qed` to stage `.qed/src` first.)
+    if [ "$skip_bulk" -eq 0 ] && { [ "$subcmd" = "check" ] || [ "$subcmd" = "test" ]; }; then
+      echo "▸ bootstrapping CLI & framework targets" >&2
+      lake build qed QedElab Qed Qed.Style.Proofs Qed.Ui Qed.Driver QedServer QedProofs JsProofs qedjs QedRuntime:static QedServer:static
+    elif ! lake build qed >/dev/null 2>&1; then
       echo "qed: failed to build the CLI" >&2
       lake build qed   # re-run to show the error
       exit 1
@@ -57,16 +71,16 @@ if command -v flock >/dev/null 2>&1; then
       echo "▸ waiting for another lake build to finish (.lake/build.lock)" >&2
       flock 9
     fi
-    bootstrap_cli
+    bootstrap_cli ${1+"$@"}
   ) 9>>.lake/build.lock
 elif command -v lockf >/dev/null 2>&1; then
   if ! lockf -k -t 0 .lake/build.lock true 2>/dev/null; then
     echo "▸ waiting for another lake build to finish (.lake/build.lock)" >&2
   fi
   export -f ensure_rust_lib bootstrap_cli
-  lockf -k .lake/build.lock bash -c bootstrap_cli
+  lockf -k .lake/build.lock bash -c 'bootstrap_cli ${1+"$@"}' _ ${1+"$@"}
 else
-  bootstrap_cli
+  bootstrap_cli ${1+"$@"}
 fi
 
-exec .lake/build/bin/qed "$@"
+exec .lake/build/bin/qed ${1+"$@"}

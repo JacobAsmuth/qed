@@ -11,6 +11,8 @@ import Qed.Proofs.KeyedReconcile
 import Qed.Proofs.Hydration
 import Js.Proofs
 import QedTests.AxiomFixtures
+import QedTests.DbChecksCore
+import QedTests.DbChecksPolicies
 import QedTests.DbChecks
 import QedTests.AuthChecks
 import Examples.Counter

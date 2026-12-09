@@ -1,8 +1,6 @@
 module
 prelude
 public import Qed
-public import QedTests.SyntaxChecksCore
-public import QedTests.SyntaxChecksVerify
 import QedTests.CheckHelper
 
 @[expose] public section
@@ -240,7 +238,7 @@ check_decls [exprElifDemo_example_z, exprElifDemo_example_s, exprElifDemo_exampl
   existsWitnessInv, TagCode.okTag, TagCode.satisfiable, TagCode.rejects_tooShort, TagCode.rejects_tooLong,
   PrivatePageRoute.round_trip, privateShiftRoundtrip, clampShiftIn,
   pureOptUnwrapDemo_example_okSum, pureOptUnwrapDemo_example_noneParam, pureOptUnwrapDemo_example_errParam, pureOptUnwrapDemo_example_noneInLoop,
-  explicitMakeShift, roomFrameRoundtrip, decodeRoomFrame_example_roundtrip, privateElifHasDiv]
+  explicitMakeShift, privateElifHasDiv]
 
 expect_err "Field `BadExField` example `bad` failed `where` constraint" in
   field BadExField : Nat
@@ -768,8 +766,6 @@ router WideCheckRouter:
 example : WideCheckRouter.parse ["posts", "notanumber"] = none := by decide
 example : WideCheckRouter.parse ["items", "abc"] = some (.item "abc") := by decide
 example : WideCheckRouter.parse ["p", "hello", "42"] = some (.pair "hello" 42) := by decide
-def wideDraftDecEqCheck (d : Wide24Schema.Draft) : Bool := if d = Wide24Schema.Draft.empty then true else false
-theorem wideDraftLawfulBeqCheck (a b : Wide24Schema.Draft) (h : (a == b) = true) : a = b := eq_of_beq h
 
 /-! ## Ergonomics Overhaul Checks (JSX Lambdas, Footguns, Component `let`, `style=`, Unified `catch`, `String` Methods) -/
 
@@ -908,10 +904,13 @@ component ExplicitStyleProp:
   prop style : String = ""
   view: <div data-custom-style={style}>ok</div>
 
+schema FwdTicket:
+  title : String where 1 <= title.length <= 80
+
 component StyleForwardShowcase:
   collection rows : FwdRow
   state active : Bool = true
-  state saved : Ticket?
+  state saved : FwdTicket?
   action toggle: active = not active
   view:
     <main style="margin: 0">
@@ -919,7 +918,7 @@ component StyleForwardShowcase:
       <FwdPureBtn label="Two" style={[ergBase, ergActive if active]}/>
       <FwdHoistedBox style={ergBase}/>
       <ExplicitStyleProp style="passed-as-prop"/>
-      <Ticket.Form style={ergBase} onSubmit={t => saved = some(t)}/>
+      <FwdTicket.Form style={ergBase} onSubmit={t => saved = some(t)}/>
       <div>{for r in rows: <FwdRow state={r} style={ergBase}/>}</div>
     </main>
 
@@ -1081,7 +1080,7 @@ example : (
 
 check_decls [PureUnitFnComp.view, LoopAndCatchComp.app_view_eq, CachePolicySchema.shortCache, DurationColDb.timers.t1, durationArithmeticOk,
   namedCalcCaller_ensures, InferredRouteComp.app_view_eq, NamedInferredRouteComp.app_view_eq, roughEdgesOk,
-  WideCheckRouter.round_trip, wideDraftDecEqCheck, wideDraftLawfulBeqCheck,
+  WideCheckRouter.round_trip,
   ErgPureControls.view, ErgLambdaComp.view, ErgDerivedComp.app_view_eq, ErgDerivedComp.nonNegItems, ErgDerivedComp.sumPresent,
   ErgDerivedStyled.app_view_eq, ErgDerivedStyled.sumStyled, StyleForwardShowcase.app_view_eq, UnifiedCatchComp.app_view_eq,
   strDotMethodsOk1, strDotMethodsOk2, strDotMethodsOk3, strContainsCharCheck]

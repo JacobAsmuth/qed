@@ -1,3 +1,11 @@
+# C optimization trade-offs (Lean 4.36 + bundled Clang):
+# - QedElab, Examples, and QedTests use -O0: Clang -O1/-O2/-O3 take ~6-10x longer on
+#   Lean-generated C, while QedElab elaboration runs <1% slower at -O0 (hot paths live
+#   in Lean's -O3 libleanshared). Re-benchmark with `scripts/check_mem.py` if Lean's C
+#   codegen or LLVM version changes.
+# - Js, qedjs, QedRuntime, and QedServer keep default -O3 (unwind tables stripped):
+#   -O0 regresses qedjs --verify-env / JS codegen by 1.4-1.8x and hurts prod server perf.
+# - Cli uses -Oz to keep the distributed CLI binary small.
 name = "qed"
 defaultTargets = ["Qed"]
 
@@ -12,6 +20,7 @@ name = "Qed"
 name = "QedElab"
 precompileModules = true
 defaultFacets = ["leanArts", "shared"]
+moreLeancArgs = ["-O0", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 
 [[lean_lib]]
 name = "QedRuntime"
@@ -49,6 +58,7 @@ roots = ["Js.Proofs"]
 [[lean_lib]]
 name = "Js"
 roots = ["Js.Backend", "Js.VerifyEnv", "Js.TsClient"]
+moreLeancArgs = ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 
 [[lean_exe]]
 name = "qedjs"
@@ -56,17 +66,18 @@ root = "Js.Main"
 supportInterpreter = true
 moreLinkObjs = ["libqed_server"]
 moreLinkArgs = ["-pthread"]
+moreLeancArgs = ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 
 [[lean_lib]]
 name = "Examples"
 srcDir = ".qed/src"
 globs = ["Examples.+"]
-moreLeancArgs = ["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
+moreLeancArgs = ["-O0", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 
 [[lean_lib]]
 name = "QedTests"
 globs = ["QedTests.+"]
-moreLeancArgs = ["-Oz", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
+moreLeancArgs = ["-O0", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 
 [[lean_lib]]
 name = "Bench"

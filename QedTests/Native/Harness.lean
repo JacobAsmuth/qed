@@ -63,6 +63,11 @@ def TestChecker.finish (c : TestChecker) : IO Bool := do
 
 def runCmd (cmd : String) (args : Array String) (cwd : Option FilePath := none) (env : Array (String × Option String) := #[]) : IO (UInt32 × String × String) := do
   let o ← IO.Process.output { cmd, args, cwd, env }; return (o.exitCode, o.stdout, o.stderr)
+@[noinline] def TestChecker.expectCmdOk (c : TestChecker) (label : String)
+    (res : UInt32 × String × String) (k : String → IO Unit := fun _ => pure ()) : IO Unit := do
+  let (code, out, err) := res
+  if code == 0 then k out
+  else c.check label false s!"exit {code}: {(out ++ err).trimAscii}"
 private def buildBinPath (name : String) : IO String := return ((← IO.currentDir) / ".lake" / "build" / "bin" / name).toString
 def qedBinPath : IO String := buildBinPath "qed"
 def qedjsBinPath : IO String := buildBinPath "qedjs"

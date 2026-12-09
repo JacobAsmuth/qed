@@ -128,7 +128,7 @@ jobs:
           mkdir -p release-out
           QED_HOME="$PWD" python3 scripts/stage_sdk.py --strip staged-sdk
           cp staged-sdk/.lake/build/bin/qed "release-out/qed-${TARGET}"
-          tar -czf "release-out/qed-sdk-${VER}-${TARGET}.tar.gz" -C staged-sdk .
+          COPYFILE_DISABLE=1 tar -czf "release-out/qed-sdk-${VER}-${TARGET}.tar.gz" -C staged-sdk .
 
       - name: Upload target artifacts
         uses: actions/upload-artifact@v4

@@ -79,7 +79,7 @@ private def cmdTest (testArgs : List String := []) : IO UInt32 := do
   if hasExe then
     let targets := #["qedtest", "qed/QedServer:static", "qed/QedRuntime:static", "qed/libqed_server"] ++
       (if inRepo then #["+QedTests.AuthChecks:c.o",
-        "+QedTests.DbChecks:c.o", "+QedTests.WebEssentialsFixture:c.o", "+Examples.CloudBooks:c.o", "+Examples.LiveRoom:c.o"] else #[])
+        "+QedTests.DbChecksCore:c.o", "+QedTests.WebEssentialsFixture:c.o", "+Examples.CloudBooks:c.o", "+Examples.LiveRoom:c.o"] else #[])
     if !(← verify (extraLakeTargets := targets) (strictBaseline := false) (baselineCheck? := some defaultBaselineCheck)) then
       IO.eprintln (red "✗ verification failed"); return 1
     step "running tests"

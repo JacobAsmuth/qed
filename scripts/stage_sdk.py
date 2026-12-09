@@ -23,7 +23,7 @@ def render_staged_lakefile(src: str) -> str:
 def cp_if(src: Path, dst: Path, exe: bool = False) -> None:
     if src.is_file():
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dst)
+        shutil.copy2(src, dst)
         if exe:
             dst.chmod(0o755)
 
@@ -70,13 +70,18 @@ def main(argv) -> int:
 
     dst_lib = dst / ".lake/build/lib"
     for base in ("libqed_server.a", "libqed_Qed.a", "libqed_QedRuntime.a", "libqed_QedServer.a",
-                 f"libqed_Qed.{ext}", f"libqed_QedRuntime.{ext}", f"libqed_QedElab.{ext}"):
+                 f"libqed_Qed.{ext}", f"libqed_QedRuntime.{ext}", f"libqed_QedServer.{ext}", f"libqed_QedElab.{ext}"):
         cp_sufs(lib_dir, dst_lib, base, ("", ".hash", ".rsp", ".trace"))
-    for sub, sufs in (("lib/lean", (".olean", ".olean.private", ".olean.server", ".ir", ".ir.sig", ".ilean", ".trace")),
-                      ("ir", (".c", ".c.o", ".c.o.export", ".c.o.noexport", ".setup.json", ".trace", ".c.trace"))):
+    for sub, prefixes in (
+        ("lib/lean", ("Qed.", "QedElab.", "qed_Qed.", "qed_Qed_", "qed_QedElab.", "qed_QedElab_")),
+        ("ir", ("Qed.", "QedElab.")),
+    ):
         sdir, ddir = home / ".lake/build" / sub, dst / ".lake/build" / sub
+        if sdir.is_dir():
+            for entry in sdir.iterdir():
+                if entry.is_file() and entry.name.startswith(prefixes):
+                    cp_if(entry, ddir / entry.name)
         for root in ("Qed", "QedElab"):
-            cp_sufs(sdir, ddir, root, sufs)
             if (sdir / root).is_dir():
                 shutil.copytree(sdir / root, ddir / root, dirs_exist_ok=True)
 

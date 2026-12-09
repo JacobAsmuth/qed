@@ -1,7 +1,6 @@
 module
 prelude
 public import Qed
-import QedTests.DbChecksCore
 import QedTests.CheckHelper
 
 @[expose] public section
@@ -370,7 +369,6 @@ bad_db_auth "read policy `CloudPolicyDb.app_secrets.read`" CloudPolicyDb viewerS
 bad_db_auth "cannot use encrypted column `app_secrets.secret` in `.groupBy(...)`" CloudPolicyDb groupByEncrypted() -> (String, Nat)[]! : return await db.app_secrets.where(r => db.canAdminApp(r.appId, r.ownerId)).groupBy("secret").count()?
 bad_db_auth "must reference a grouped column" CloudPolicyDb groupByBadOrderBy() -> (String, Nat)[]! : return await db.apps.where(r => db.canReadOrOp(r.id, r.ownerId)).groupBy("ownerId").orderBy("name").count()?
 bad_db_auth "takes no arguments; chain `.where(r => ...)`" CloudPolicyDb rejectOldWhereKw() -> CloudPolicyDb.apps[]! : return await db.apps.select(where = r => db.canReadOrOp(r.id, r.ownerId))?
-bad_db_auth "`.join(...)` is a chain modifier; follow it with `.select()` or `.findOne()`" ShopDb rejectTerminalJoin() -> (ShopDb.items, ShopDb.authors)[]! : return await db.items.where(r => r.ownerId == uid).join(authors)?
 bad_db_def "expansion limit exceeded" BadRecDbFn :
   fn loopA(x: String) -> Bool: loopB(x)
   || fn loopB(x: String) -> Bool: loopA(x)
@@ -790,6 +788,7 @@ bad_db_auth "omitted policies default to deny" DefaultDenyDb denyLockedDelete(id
 bad_db_auth "omitted policies default to deny" DefaultDenyDb denyNarrowFullRead() -> DefaultDenyDb.narrow[]! : return await db.narrow.where(r => r.ownerId == uid).select()?
 bad_db_auth "omitted policies default to deny" DefaultDenyDb denyNarrowUnlistedCol(targetId: String) -> (String, String)?! : return await db.narrow.where(r => r.id == targetId).columns(["id", "ownerId"]).findOne()?
 bad_db_auth "omitted policies default to deny" DefaultDenyDb denyNarrowMultiRowBy(targetId: String) -> String[]! : return await db.narrow.where(r => r.id == targetId).columns("id").select()?
+bad_db_auth "omitted policies default to deny" DefaultDenyDb badDistinctCountUnderCountPolicy() -> Nat! : return await db.narrow.where(r => r.ownerId == uid).columns("ownerId").distinct().count()?
 
 /-! ## Issue #23: PostgreSQL RLS Cycle Detection & Sealed Claims Forwarding -/
 

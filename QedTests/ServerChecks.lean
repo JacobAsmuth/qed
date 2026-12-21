@@ -1523,6 +1523,42 @@ server StaticOnlySrv:
   rpc ping() -> Nat: return 1
 bad_fs "`fullstack BadFsWithStatic` cannot mount `server StaticOnlySrv` because it declares `static`" BadFsWithStatic StaticOnlySrv SimpleHeadPage
 
+enum SrvKv:
+  kv(k: String, v: Nat)
+
+server BareCatchAndForSrv:
+  fn parseDefault(s: String) -> Nat:
+    let n = Str.parseNat?(s) catch _: 7
+    return n
+  rpc pingOrRecover() -> String:
+    await PingApi.ping() catch _e: return "recovered"
+    return "ok"
+  rpc pingSwallow() -> String:
+    await PingApi.ping() catch _: ()
+    return "continued"
+  rpc sumEntries(entries: SrvKv[], bonus: String) -> Nat:
+    let mut total = parseDefault(bonus)
+    for .kv(_, v) in entries:
+      total += v
+    return total
+  example bareCatchAndForWork:
+    with http GET "https://api.example.com/ping" => error(503, "down")
+    call pingOrRecover()
+    expect ok("recovered")
+    with http GET "https://api.example.com/ping" => error(503, "down")
+    call pingSwallow()
+    expect ok("continued")
+    call sumEntries([.kv("a", 5), .kv("b", 12)], "bad")
+    expect ok(24)
+    call sumEntries([.kv("a", 5)], "3")
+    expect ok(8)
+
+bad_srv "the `catch` block must either `return` on all paths or end with a fallback value expression" BadSrvBareCatchNoRet :
+  rpc go() -> String:
+    await PingApi.ping() catch e:
+      let _ = e
+    return "done"
+
 end ServerChecks
 
 end

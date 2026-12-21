@@ -287,6 +287,7 @@ private def fnContractSimpNames : Array Name :=
     ``Qed.Lang.qedUnwrapOpt_ok, ``Qed.Lang.qedUnwrapOpt_error,
     ``Qed.Lang.qedUnwrapExc_ok, ``Qed.Lang.qedUnwrapExc_error,
     ``Qed.Lang.qedUnwrapExc_some, ``Qed.Lang.qedUnwrapExc_none,
+    ``Qed.Lang.qedCatch_except, ``Qed.Lang.qedCatch_option,
     ``Except.ok.injEq, ``Except.error.injEq,
     ``true_and, ``and_true, ``false_or, ``or_false, ``true_or, ``or_true, ``id_eq, ``ne_eq]
 private def ordSimpNames : Array Name := #[

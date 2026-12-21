@@ -156,7 +156,7 @@ def ComponentSpec.viewId   (s : ComponentSpec) : Ident := s.id `view
       let mkLE (es : Array Syntax) := setStxArg st 5 (Syntax.node info `Qed.Lang.letElseBlock #[Syntax.atom info ":", packSuite st es])
       return some (mkLE eL, eC?.map mkLE)
   | ``qedStmtFor =>
-      let (bL, bC?) ← f (collectLetBinderIds (st.getArg 1)) (suiteStmts (st.getArg 5))
+      let (bL, bC?) ← f (collectQedPatIds (st.getArg 1)) (suiteStmts (st.getArg 5))
       let mkF (bs : Array Syntax) :=
         let fs := st.getArg 5
         let packed := if fs.getKind == `Qed.Lang.forSuite && fs.getNumArgs == 2 then setStxArg fs 1 (Syntax.node info nullKind bs) else packSuite st bs
@@ -591,7 +591,7 @@ private def lowerEmitCallWith (ctx : RewriteCtx) (lowerE : Syntax → CommandEla
     if !isPosLam ch then return ch
     let lam := ch.getArg 0; let ps := extractLamParamList lam
     let bodyIdx := if lam.getKind == ``qedLam1 then 2 else 4
-    let bNames := ps.flatMap fun (b, _) => collectLetBinderIds b
+    let bNames := ps.flatMap fun (b, _) => collectQedPatIds b
     let fr := ViewBinderFrame.lamInCall baseCall (rawIdx / 2) ps bNames
     let body' ← rwWith { ctx with viewFrames := ctx.viewFrames.push fr } true (lam.getArg bodyIdx)
     return setStxArg ch 0 (setStxArg lam bodyIdx body')
@@ -620,7 +620,7 @@ private partial def isStatefulHandlerExpr (ctx : RewriteCtx) (inCtrl : Bool) (e 
       (hasElse && isStatefulHandlerExpr ctx false ((u.getArg 5).getArg 2))
   | ``qedExprMatch => (u.getArg 3).getArgs.any fun c => isStatefulHandlerExpr ctx false (c.getArg 3)
   | ``qedExprLet   => isStatefulHandlerExpr ctx inCtrl (u.getArg 6)
-  | ``qedExprFor   => (patToLetBinder? true (u.getArg 1)).isSome && isStatefulHandlerExpr ctx false (u.getArg 5)
+  | ``qedExprFor   => isStatefulHandlerExpr ctx false (u.getArg 5)
   | _ => false
 
 @[noinline] private def eventParamTysForAttr (tag aname : String) (cInfo? : Option ComponentInfo) (sInfo? : Option SchemaFormInfo) : CommandElabM (Option (Array Term)) := do
@@ -716,18 +716,18 @@ private partial def isStatefulHandlerExpr (ctx : RewriteCtx) (inCtrl : Bool) (e 
   let mut evParamNames : Array Name := #[]
   for ((bStx, optTyStx), i) in lamParams.zipIdx do
     let pTy? ← match optTyStx with | some ts => some <$> lowerTypeStx ts | none => pure evTys[i]?
-    let bNames := collectLetBinderIds bStx
+    let bNames := collectQedPatIds bStx
     evParamNames := evParamNames ++ bNames
-    if bStx.isIdent then
-      let nm := bStx.getId.eraseMacroScopes
-      outerBinders := outerBinders.push (bStx, none)
+    if let some bId := patVarIdent? bStx then
+      let nm := bId.getId.eraseMacroScopes
+      outerBinders := outerBinders.push (bId.raw, none)
       if nm != `_ && stmts.any (mentionsIdent · nm) then
         if ctx.spec.scopeNames.contains nm then
           throwErrorAt bStx s!"handler parameter `{nm}` shadows a component field; rename the parameter"
         let some pTy := pTy? | throwErrorAt bStx s!"cannot infer type of handler parameter `{nm}` on `{attrName}`; annotate it as `({nm} : Type) => ...`"
-        evSiteParams := evSiteParams.push (⟨bStx⟩, pTy)
-        evCallArgs := evCallArgs.push ⟨bStx⟩
-    else if bStx.getKind == ``qedLetPatTuple then
+        evSiteParams := evSiteParams.push (bId, pTy)
+        evCallArgs := evCallArgs.push ⟨bId.raw⟩
+    else if bStx.getKind == ``qedPatParen then
       let tmpId := mkIdentFrom bStx (Name.mkSimple s!"_ev{i}")
       outerBinders := outerBinders.push (tmpId.raw, none)
       if bNames.any fun nm => stmts.any (mentionsIdent · nm) then
@@ -779,13 +779,13 @@ private partial def isStatefulHandlerExpr (ctx : RewriteCtx) (inCtrl : Bool) (e 
   | ``qedRawTerm => return stx
   | ``qedLam1 | ``qedLamN =>
       let ps := extractLamParamList stx; let bodyIdx := if stx.getKind == ``qedLam1 then 2 else 4
-      let fr := ViewBinderFrame.lamBind ps (ps.flatMap fun (b, _) => collectLetBinderIds b)
+      let fr := ViewBinderFrame.lamBind ps (ps.flatMap fun (b, _) => collectQedPatIds b)
       return setStxArg stx bodyIdx (← rewriteIn { ctx with viewFrames := ctx.viewFrames.push fr } true (stx.getArg bodyIdx))
   | ``qedExprLet =>
       let bStx := stx.getArg 1; let optTy := stx.getArg 2
       let ty? := if optTy.getNumArgs == 2 then some (optTy.getArg 1) else none
       let val' ← rewriteIn ctx inLambda (stx.getArg 4)
-      let fr := ViewBinderFrame.letBind bStx ty? val' (collectLetBinderIds bStx)
+      let fr := ViewBinderFrame.letBind bStx ty? val' (collectQedPatIds bStx)
       return setStxArg (setStxArg stx 4 val') 6 (← rewriteIn { ctx with viewFrames := ctx.viewFrames.push fr } inLambda (stx.getArg 6))
   | ``qedExprFor =>
       let (patStx, collRaw) := (stx.getArg 1, stx.getArg 3)
@@ -1009,7 +1009,7 @@ private def parseCallArgsAndCond (argsStx condStx : Syntax) : CommandElabM (Arra
       if (cl.getArg 1).getNumArgs > 0 then
         throwErrorAt (cl.getArg 1) "component-level `let` bindings are derived values and cannot be `mut`; declare `state ...` for mutable state"
       let bStx := cl.getArg 2; let ty? ← lowerOptType (cl.getArg 3); let rawExpr := cl.getArg 5
-      return { acc with lets := acc.lets.push { binder := bStx, names := collectLetBinderIds bStx, ty?, rawExpr } }
+      return { acc with lets := acc.lets.push { binder := bStx, names := collectQedPatIds bStx, ty?, rawExpr } }
   | `Qed.compKeyClause   => rejectDup cl acc.keyF?.isSome "duplicate `key` clause in component"; return { acc with keyF? := some ⟨cl.getArg 1⟩ }
   | `Qed.compEventClause => return { acc with events := acc.events.push (.mk ⟨cl.getArg 1⟩ (← parseParamList (cl.getArg 2))) }
   | `Qed.compStartClause => return { acc with starts := acc.starts.push (cl.getArg 1) }

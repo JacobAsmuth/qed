@@ -408,10 +408,10 @@ def scanCtxEnv (envVars locals : Array String) (stx : Syntax) (fuel : Nat := 102
           | root :: _ => let r := root.toString; if locals.contains r then (false, false) else (r == "ctx", envVars.contains r) | [] => (false, false)
       | ``qedProj => scanCtxEnv envVars locals (stx.getArg 0) fuel
       | ``qedLam1 => scanCtxEnv envVars (locals ++ if (stx.getArg 0).isIdent then #[(stx.getArg 0).getId.toString] else #[]) (stx.getArg 2) fuel
-      | ``qedLamN => scanCtxEnv envVars (locals ++ (stx.getArg 1).getSepArgs.flatMap fun p => (collectLetBinderIds (p.getArg 0)).map (·.toString)) (stx.getArg 4) fuel
+      | ``qedLamN => scanCtxEnv envVars (locals ++ (stx.getArg 1).getSepArgs.flatMap fun p => (collectQedPatIds (p.getArg 0)).map (·.toString)) (stx.getArg 4) fuel
       | `Qed.Lang.qedQuantIn =>
           let (c1, e1) := scanCtxEnv envVars locals (stx.getArg 3) fuel
-          let (c2, e2) := scanCtxEnv envVars (locals ++ (collectLetBinderIds (stx.getArg 1)).map (·.toString)) (stx.getArg 5) fuel
+          let (c2, e2) := scanCtxEnv envVars (locals ++ (collectQedPatIds (stx.getArg 1)).map (·.toString)) (stx.getArg 5) fuel
           (c1 || c2, e1 || e2)
       | `Qed.Lang.qedQuantVars => scanCtxEnv envVars (locals ++ (stx.getArg 1).getSepArgs.map fun b => (qedAllVarIdent b).getId.toString) (stx.getArg 3) fuel
       | _ => stx.getArgs.foldl (fun (ac, ae) ch => let (c, e) := scanCtxEnv envVars locals ch fuel; (ac || c, ae || e)) (false, false)

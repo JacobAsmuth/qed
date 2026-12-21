@@ -176,10 +176,10 @@ A suite is either semicolon-separated statements on the same line after `:` or a
 - `if cond: suite`, optional `elif cond2: suite` branches, and optional `else: suite`.
 - `if let pat = expr: suite`, optional `elif let ...` branches, and optional `else: suite`.
 - `match e1, ...: case p1 | p2: suite ...`.
-- `for pat in iter:` with optional `invariant pred [prove: tactics]` lines (in pure `fn`) followed by a suite. Supported in `fn`, `server`/`service`, and `component` `action`/`mut fn`.
-- Bare statement calls: `arr.push(x)` (including nested `box.xs.push(x)`), `dict.remove(k)` (including nested `box.d.remove(k)`), `ev.emit(...)`, `ch.send(...)`, `Cmd` calls, `q.refetch()`, `q.invalidate()`, `q.update(f)`, `q.set(v)`, `invalidate(q1, q2)`, `setCookie(...)`, `clearCookie(...)`, `send(...)`, and `await ...`.
+- `for pat in iter:` accepts any irrefutable pattern (variable, tuple, or single-constructor pattern such as `for .kv(k, v) in entries:`), with optional `invariant pred [prove: tactics]` lines (in pure `fn`) followed by a suite. Supported in `fn`, `server`/`service`, and `component` `action`/`mut fn`.
+- Bare statement calls: `arr.push(x)` (including nested `box.xs.push(x)`), `dict.remove(k)` (including nested `box.d.remove(k)`), `ev.emit(...)`, `ch.send(...)`, `Cmd` calls, `q.refetch()`, `q.invalidate()`, `q.update(f)`, `q.set(v)`, `invalidate(q1, q2)`, `setCookie(...)`, `clearCookie(...)`, `send(...)`, and `await ...` (optionally followed by trailing `catch`/`predict`/`onConfirm`/`rollback` clauses without `let _ =`).
 - Server-only block statements: `atomic: suite` and `<db>.transaction [as tx]: suite`.
-- `await` / fallible `let` clauses: `catch err: suite` and `catch: case ...:` work in both `component` and `server`/`service`. Client-only optimistic clauses: `predict expr`, `predict: suite`, `onConfirm: suite`, `rollback[(actual)]: suite`.
+- `catch` and optimistic clauses: `catch err: suite` and `catch: case ...:` work on `let` statements (and bare `await ...` statements) in pure `fn` (on `Option` and `Except`), `component` (on `await`), and `server`/`service`. Client-only optimistic clauses: `predict expr`, `predict: suite`, `onConfirm: suite`, `rollback[(actual)]: suite`.
 
 ---
 
@@ -279,12 +279,12 @@ fn [private] [Type.]name(p1: T1 [= def1], p2: T2) -> RetType:
     ensures ...
     blindTo ...
   example exName[(x: T)] [where guard]: pred [prove: tactics]
-  -- body statements: supports let mut, for with invariant, break, continue, return, and `?`
+  -- body statements: supports let mut, for with invariant, break, continue, return, catch, and `?`
 ```
 
 - **Method syntax:** Declaring `fn OrderRole.rank(self: OrderRole) -> Nat:` enables dot calls such as `role.rank()`.
 - **Multiline signatures:** Parameter lists may span multiple lines.
-- **Fallible `?` unwrap:** Inside a `fn` returning `T?` (`Option T`) or `Except E T`, postfix `?` short-circuits on `none` or `.error` (including unwrapping `Option` inside `Except String`, or `Except` inside `Option`, and inside `for` loops).
+- **Fallible `?` unwrap and `catch`:** Inside a `fn` returning `T?` (`Option T`) or `Except E T`, postfix `?` short-circuits on `none` or `.error` (including unwrapping `Option` inside `Except String`, or `Except` inside `Option`, and inside `for` loops). Any pure `fn` (including component, server, and service helpers) also supports `catch err: suite` and `catch: case ...:` on `Option` and `Except` values (using `case none:` for `Option`), where each arm must end with `return` (`break`/`continue` in loops) or a fallback value expression.
 - **Refined `field` returns:** When `RetType` is a `field` type, `return expr` automatically checks and wraps the refinement proof against local guards and `Field.ok` hypotheses (or you can pass an explicit proof via `MyField.make(val, by ...)`).
 - **Contracts:**
   - `requires` supplies precondition hypotheses inside `ensures` and `blindTo`.
@@ -462,7 +462,7 @@ There are three ways to call an RPC from a client `action` or `fn`:
    action load(id: Nat):
      profile = await Api.getProfile(id)
    ```
-2. **Sequential `let` with exhaustive `catch:` (matching server `catch` semantics):**
+2. **Sequential `let` or bare `await` with exhaustive `catch:` (matching server `catch` semantics):**
    ```qed
    action buy(qty: Nat):
      if not (user.isSome and 1 <= qty <= 10): return
@@ -476,9 +476,15 @@ There are three ways to call an RPC from a client `action` or `fn`:
    action loadCount:
      let n = await Store.getCount() catch _: 0          -- trailing fallback expression binds n = 0 and continues
      count = n
+
+   action remove(id: Nat):
+     await Store.deleteItem(id) catch err:              -- bare await without `let _ =` when discarding the result
+       status = err
+       return
+     items.refetch()
    ```
    - Call sites must prove every server `requires` precondition, including `user.isSome` when the server requires `auth` or `ctx.userId != none`.
-   - Each `catch` arm must either end with an explicit `return` (aborting the rest of the action) or end with a fallback value expression (binding the `let` variable and continuing execution), matching server `catch` semantics.
+   - Each `catch` arm must either end with an explicit `return` (aborting the rest of the action) or end with a fallback value expression (binding the `let` variable and continuing execution, or `()` on a bare `await` to swallow the error and continue), matching server `catch` semantics.
    - Every `fail(.tag)` variant declared by the RPC must be handled or covered by `case _:`. When an RPC declares no `fail(.tag)` variants, you can use single-arm `catch err: suite` (for a `T?` RPC, `let x? = await ... catch err: ...` binds `x? : T?`).
    - Server `ensures` postconditions become known facts about `remaining` after `await`.
 3. **Verified optimistic UI with `predict`, `onConfirm:`, and `rollback:`:**
@@ -1041,7 +1047,7 @@ server [stateless] AppServer:                           -- stateless forbids in-
   - Explicit `atomic:` blocks are required when state is accessed on both sides of an `await` or server effect (preventing silent TOCTOU races), mutated before a fallible `await` or inside `db.transaction:` (making non-rollback commits explicit), accessed inside an `await`-containing `for` loop, or mixed with `await` across a state-guarded branch. `await` and server effects are always forbidden inside `atomic:`.
   - If a handler has no `await` or server effects, omit `atomic:`. The compiler rejects redundant `atomic:` blocks in synchronous RPCs because the entire handler already executes atomically.
 - **Transaction restrictions:** Inside `db.transaction [as tx]:`, Qed forbids nested transactions, outbound HTTP via `external`, `Webhook`, or `Http`, `Db.postgres`, `ch.emit`, `setCookie`, `clearCookie`, `send`, `Time.sleep*`, `Fs.*`, `Proc.*`, and queries on a different database. Bare in-memory `state` mutations are also rejected inside `db.transaction:` because in-memory state does not roll back when SQL rolls back (move the update after the transaction, or wrap it in an explicit `atomic:` block if immediate commit is intentional).
-- **Error propagation:** Every fallible `await` must either end with `?` to propagate errors automatically, bind via `let x = await ... catch err: ...` or `let x = await ... catch: case ...:` (matching `ApiError` or custom `Except E A` error constructors), or be returned directly.
+- **Error propagation:** Every fallible `await` must either end with `?` to propagate errors automatically, handle errors inline via `let x = await ... catch err: ...`, `let x = await ... catch: case ...:`, or bare `await ... catch ...` (matching `ApiError` or custom `Except E A` error constructors), or be returned directly.
 - **Contracts:** Handlers support `requires`, `ensures`, `ensuresFails [code]`, effect bans `noHttp`, `noDecrypt`, `noCrypto`, `noDbWrite`, `noProc`, and `noFs`, `blindTo`, and conditional `if cond: <contracts>` blocks.
 - **Auth guard & explicit binding:** Bare `requires auth` enforces `ctx.userId != none` (and proves `1 <= id.length <= 128`) without silently binding any variable in scope. Write `requires auth(name)` to explicitly bind `name : MyAuth.User` when the server declares `use auth : MyAuth`, or `name : String` when no `use auth` is declared or inside a `service`.
 - **Server `example` bindings:** Assertions can inspect `result`, `status`, `body` after HTTP routes, `state`, `httpCalls`, `http`, `decryptCalls`, `encryptCalls`, `dbQueries`, `cookies`, `sleptMs`, `procCalls`, and `dbCount("tbl")`.
@@ -1208,7 +1214,7 @@ component TasksApp:
 
   action add(input: NewTask):
     if not user.isSome: return
-    let _ = await TasksApi.create(input) catch err:
+    await TasksApi.create(input) catch err:
       status = err
       return
     draft = NewTask.Draft.empty
@@ -1216,7 +1222,7 @@ component TasksApp:
 
   action toggle(id: Nat):
     if not user.isSome: return
-    let _ = await TasksApi.toggle(id) catch:
+    await TasksApi.toggle(id) catch:
       case none: status = "Not found"; return
       case .failed(err): status = err; return
     tasks.refetch()

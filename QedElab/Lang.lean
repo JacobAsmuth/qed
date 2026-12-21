@@ -107,9 +107,6 @@ def qedAssignOp : Parser :=
   symbol "+=" <|> symbol "-=" <|> symbol "*=" <|> symbol "/=" <|> symbol "%=" <|>
   symbol "&=" <|> symbol "|=" <|> symbol "^=" <|> symbol "<<=" <|> symbol ">>="
 def qedBinder : Parser := ident <|> symbol "_"
-def qedLetPatTuple : Parser := mkRecParser fun self =>
-  node `Qed.Lang.qedLetPatTuple ("(" >> commaSep1 (self <|> node `Qed.Lang.qedLetPatWild (symbol "_") <|> node `Qed.Lang.qedLetPatIdent ident) >> ")")
-def qedLetBinder : Parser := ident <|> symbol "_" <|> qedLetPatTuple
 def qedEnvRef : Parser := opaqueP (group ((identEq `secret <|> identEq `env) >> "(" >> strLit >> optional ("," >> strLit) >> ")"))
 
 def qedTypeAtom : Parser := leadP `Qed.Lang.qedTypeAtom ident
@@ -139,6 +136,18 @@ def qedPatLeadP : Parser := opaqueP (
   leadP `Qed.Lang.qedPatNum numLit <|> leadP `Qed.Lang.qedPatStr strLit <|> leadP `Qed.Lang.qedPatChar charLit <|>
   qedPatParen <|> qedPatList <|> qedPatDot <|> qedPatIdent)
 def qedPatCons : TrailingParser := opaqueP (trailP `Qed.Lang.qedPatCons 67 (symbol "::" >> pPat 67))
+
+def isPatVarName (vn : Name) : Bool :=
+  let s := vn.toString; vn.isAtomic && !["_", "none", "true", "false"].contains s && !s.front.isUpper
+def patVarIdent? (p : Syntax) : Option Ident :=
+  if p.isIdent then some ⟨p⟩
+  else if p.getKind == ``qedPatIdent && (p.getArg 1).getNumArgs == 0 && isPatVarName (p.getArg 0).getId.eraseMacroScopes then some ⟨p.getArg 0⟩
+  else none
+partial def isIrrefutableLetPat (p : Syntax) : Bool :=
+  (patVarIdent? p).isSome || p.getKind == ``qedPatWild || p.isAtom ||
+  (p.getKind == ``qedPatParen && !(p.getArg 1).getSepArgs.isEmpty && (p.getArg 1).getSepArgs.all isIrrefutableLetPat)
+def qedLetBinder : Parser := withFn (fun fn c s =>
+  let s := fn c s; if s.hasError || isIrrefutableLetPat s.stxStack.back then s else s.mkError "identifier, `_`, or tuple pattern") pPat
 
 def qedCallArgNamed : Parser := node `Qed.Lang.qedCallArgNamed (atomic (rawIdent >> "=" >> notFollowedBy (symbol "=") "=") >> pExpr)
 def qedCallArgPos   : Parser := node `Qed.Lang.qedCallArgPos pExpr
@@ -207,9 +216,16 @@ def qedOr  : TrailingParser := opaqueP (trailP `Qed.Lang.qedOr  30 (atomic (kw "
 def qedImp : TrailingParser := opaqueP (binOpP `Qed.Lang.qedImp 25 25 "->")
 def qedTernary : TrailingParser := opaqueP (trailP `Qed.Lang.qedTernary 20 (atomic (checkColGt >> symbol "if") >> pExpr 21 >> optional (atomic (checkColGt >> symbol "else") >> pExpr 20)))
 
-def qedLam1 : Parser := leadP `Qed.Lang.qedLam1 (atomic (qedBinder >> "=>") >> pExpr 10) 18
-def qedLamN : Parser := leadP `Qed.Lang.qedLamN (atomic ("(" >> commaSep (node `Qed.Lang.lamParam (qedLetBinder >> optional (":" >> pType))) >> ")" >> "=>") >> pExpr 10) 18
-def qedExprLamP : Parser := opaqueP (qedLam1 <|> qedLamN)
+abbrev qedLam1 : SyntaxNodeKind := `Qed.Lang.qedLam1
+abbrev qedLamN : SyntaxNodeKind := `Qed.Lang.qedLamN
+def qedLamHead : Parser :=
+  node qedLam1 (atomic (qedBinder >> "=>")) <|>
+  node qedLamN (atomic ("(" >> commaSep (node `Qed.Lang.lamParam (qedLetBinder >> optional (":" >> pType))) >> ")" >> "=>"))
+def qedExprLamP : Parser := opaqueP (withFn (fun _ c s =>
+  let iniSz := s.stackSize; let sH := qedLamHead.fn c s
+  if sH.hasError then sH else
+  let hdr := sH.stxStack.back; let sB := (pExpr 10).fn c sH
+  if sB.hasError then sB else (sB.shrinkStack iniSz).pushSyntax (Syntax.node .none hdr.getKind (hdr.getArgs.push sB.stxStack.back))) qedLamHead)
 
 def qedQuantVarList : Parser :=
   atomic (sepBy1 (node `Qed.Lang.qedAllVarTyped (ident >> ":" >> notFollowedBy (kw "all" <|> kw "any") "quantifier" >> pType)) "," >> lookahead (symbol ":")) <|>
@@ -268,14 +284,13 @@ def parseDurationLitSec? (stx : Syntax) (label : String) : Except String (Nat ×
 def qedSuiteWithHeader (msg : String) (headerP? : Option Parser := none) (allowInline : Bool := true) : Parser :=
   let stmt := categoryParser `qedStmt 0
   let indentP := checkColGt msg >> withPosition (match headerP? with
-    | some hp => many (atomic (checkColEq "header" >> hp)) >> many1 (checkColEq "statement" >> stmt)
+    | some hp => many (checkColEq "header" >> hp) >> many1 (checkColEq "statement" >> stmt)
     | none => many1 (checkColEq "aligned statement" >> stmt))
   if allowInline then (if headerP?.isSome then checkLineEq "same-line statement" >> pushNone >> sepBy1 stmt ";" else checkLineEq "same-line statement" >> sepBy1 stmt ";") <|> indentP else indentP
 
 def qedSuite : Parser := node `Qed.Lang.suite (qedSuiteWithHeader "indented block")
-def qedForInvStart : Parser := kw "invariant" >> notFollowedBy (qedAssignOp <|> symbol "(" <|> symbol ".") "invariant"
-def qedForInv : Parser := posNode `Qed.Lang.qedForInv (qedForInvStart >> sepBy1 pExpr "," >> qedOptProof)
-def qedForSuite : Parser := node `Qed.Lang.forSuite (qedSuiteWithHeader "indented block" (some (lookahead qedForInvStart >> qedForInv)))
+def qedForInv : Parser := posNode `Qed.Lang.qedForInv (atomic (kw "invariant" >> notFollowedBy (qedAssignOp <|> (checkNoWsBefore "" >> symbol "(") <|> symbol ".") "invariant") >> sepBy1 pExpr "," >> qedOptProof)
+def qedForSuite : Parser := node `Qed.Lang.forSuite (qedSuiteWithHeader "indented block" (some qedForInv))
 def qedStmtCase : Parser := posNode `Qed.Lang.qedStmtCase (atomic (kw "case") >> qedCasePats >> ":" >> qedSuite)
 def qedLetPredict : Parser :=
   node `Qed.Lang.letPredictBlock (checkColGe >> withPosition (atomic (kw "predict" >> ":") >> qedSuite)) <|>
@@ -285,20 +300,6 @@ def qedLetClause : Parser := qedLetPredict <|>
   node `Qed.Lang.letRollback  (checkColGe >> withPosition (atomic (kw "rollback" >> optional (checkLineEq >> "(" >> qedBinder >> ")") >> ":") >> qedSuite)) <|>
   node `Qed.Lang.letCatch     (atomic (checkColGe >> kw "catch" >> notFollowedBy qedAssignOp "assignment") >>
     (node `Qed.Lang.catchArms (":" >> many1 (checkColGt "indented `case` arm" >> qedStmtCase)) <|> node `Qed.Lang.catchSingle (qedBinder >> ":" >> qedSuite)))
-
-partial def patToLetBinder? (top : Bool) (p : Syntax) : Option Syntax :=
-  let k := p.getKind
-  if k == ``qedPatIdent && (p.getArg 1).getNumArgs == 0 then some (if top then p.getArg 0 else Syntax.node .none `Qed.Lang.qedLetPatIdent #[p.getArg 0])
-  else if k == ``qedPatWild then some (if top then p.getArg 0 else Syntax.node .none `Qed.Lang.qedLetPatWild #[p.getArg 0])
-  else if k == ``qedPatParen then
-    let sepArgs := (p.getArg 1).getArgs
-    if sepArgs.isEmpty then none else
-      let rec go (i : Nat) (acc : Array Syntax) : Option (Array Syntax) :=
-        if h : i < sepArgs.size then
-          if i % 2 == 0 then (patToLetBinder? false sepArgs[i]).bind fun e => go (i + 1) (acc.push e) else go (i + 1) (acc.push sepArgs[i])
-        else some acc
-      (go 0 (Array.mkEmpty sepArgs.size)).map fun arr => Syntax.node .none ``qedLetPatTuple #[p.getArg 0, Syntax.node .none nullKind arr, p.getArg 2]
-  else none
 
 abbrev qedStmtLetElse : SyntaxNodeKind := `Qed.Lang.qedStmtLetElse
 abbrev qedStmtLet     : SyntaxNodeKind := `Qed.Lang.qedStmtLet
@@ -311,11 +312,14 @@ private def qedStmtLetCoreFn : ParserFn := fun c s =>
     let elseA := sElse.stxStack.back
     let sBody := (node `Qed.Lang.letElseBlock (":" >> qedSuite) <|> node `Qed.Lang.letElseInline (checkLineEq "same-line `else` statement" >> categoryParser `qedStmt 0)).fn c sElse
     if sBody.hasError then sBody else (sBody.shrinkStack iniSz).pushSyntax (Syntax.node .none qedStmtLetElse #[letA, pat, eqA, rhs, elseA, sBody.stxStack.back])
-  else match patToLetBinder? true pat with
-    | none => s.mkError "`else` after refutable pattern in `let`"
-    | some binder =>
-        let sCl := (many qedLetClause).fn c s
-        if sCl.hasError then sCl else (sCl.shrinkStack iniSz).pushSyntax (Syntax.node .none qedStmtLet #[letA, binder, optTy, eqA, rhs, sCl.stxStack.back])
+  else if isIrrefutableLetPat pat then
+    let sCl := (many qedLetClause).fn c s
+    if sCl.hasError then sCl else (sCl.shrinkStack iniSz).pushSyntax (Syntax.node .none qedStmtLet #[letA, pat, optTy, eqA, rhs, sCl.stxStack.back])
+  else s.mkError "`else` after refutable pattern in `let`"
+
+abbrev qedStmtExpr : SyntaxNodeKind := `Qed.Lang.qedStmtExpr
+private def qedStmtExprLead : Parser :=
+  notFollowedBy (symbol "if" <|> symbol "match" <|> symbol "for" <|> symbol "return" <|> symbol "let" <|> kw "atomic" <|> kw "pass" <|> kw "break" <|> kw "continue") "statement" >> pExpr
 
 def qedStmtPass     : Parser := stmtP `Qed.Lang.qedStmtPass     (atomic (kw "pass"))
 def qedStmtBreak    : Parser := stmtP `Qed.Lang.qedStmtBreak    (atomic (kw "break"))
@@ -326,13 +330,24 @@ def qedStmtLetMut   : Parser := stmtP `Qed.Lang.qedStmtLetMut   (atomic (symbol 
 def qedStmtLetP     : Parser := withPosition (withFn (fun _ => qedStmtLetCoreFn) (symbol "let"))
 def qedStmtIf       : Parser := mkIfChainP `Qed.Lang.qedStmtIf `Qed.Lang.elifClause (checkLineEq <|> checkColEq) qedSuite withPosition
 def qedStmtMatch    : Parser := stmtP `Qed.Lang.qedStmtMatch    (symbol "match" >> sepBy1 pExpr "," >> ":" >> many1 (checkColGt "indented `case` arm" >> qedStmtCase))
-def qedStmtFor      : Parser := stmtP `Qed.Lang.qedStmtFor      (atomic (symbol "for" >> qedLetBinder >> symbol "in") >> pExpr >> ":" >> qedForSuite)
+def qedStmtFor      : Parser := stmtP `Qed.Lang.qedStmtFor      (atomic (symbol "for" >> pPat >> symbol "in") >> pExpr >> ":" >> qedForSuite)
 def qedStmtAssign   : Parser := stmtP `Qed.Lang.qedStmtAssign   (atomic (pExpr 90 >> qedAssignOp) >> pExpr >> optional qedLetPredict)
-def qedStmtExpr     : Parser := stmtP `Qed.Lang.qedStmtExpr     (notFollowedBy (symbol "if" <|> symbol "match" <|> symbol "for" <|> symbol "return" <|> symbol "let" <|> kw "atomic" <|> kw "pass" <|> kw "break" <|> kw "continue") "statement" >> pExpr)
+def qedStmtExprP    : Parser := withPosition (withFn (fun _ c s =>
+  let iniSz := s.stackSize; let s := qedStmtExprLead.fn c s
+  if s.hasError then s else
+  let expr := s.stxStack.back
+  if expr.getKind != ``qedAwait then (s.shrinkStack iniSz).pushSyntax (Syntax.node .none qedStmtExpr #[expr])
+  else
+    let sCl := (many qedLetClause).fn c s
+    if sCl.hasError then sCl else
+    let clauses := sCl.stxStack.back
+    if clauses.getNumArgs == 0 then (sCl.shrinkStack iniSz).pushSyntax (Syntax.node .none qedStmtExpr #[expr])
+    else let info := SourceInfo.fromRef expr
+         (sCl.shrinkStack iniSz).pushSyntax (Syntax.node .none qedStmtLet #[Syntax.atom info "let", Syntax.atom info "_", Syntax.node .none nullKind #[], Syntax.atom info "=", expr, clauses])) qedStmtExprLead)
 def qedStmtP : Parser := opaqueP (
   qedStmtPass <|> qedStmtBreak <|> qedStmtContinue <|> qedStmtReturn <|> qedStmtAtomic <|>
   qedStmtLetMut <|> qedStmtLetP <|> qedStmtIf <|>
-  qedStmtMatch <|> qedStmtFor <|> qedStmtAssign <|> qedStmtExpr)
+  qedStmtMatch <|> qedStmtFor <|> qedStmtAssign <|> qedStmtExprP)
 
 end Parsers
 
@@ -503,6 +518,8 @@ def matchBraceRec? (stx : Syntax) : Option (Option Syntax × Array Syntax) :=
   else if body.getKind == `Qed.Lang.braceExprLead && (body.getArg 1).getKind == `Qed.Lang.braceWithTail then some (some (body.getArg 0), ((body.getArg 1).getArg 1).getSepArgs) else none
 def isQuantAll (stx : Syntax) : Bool := (stx.getArg 0).getAtomVal == "all"
 def isAnyInNode (stx : Syntax) : Bool := stx.getKind == qedQuantIn && (stx.getArg 0).getAtomVal == "any"
+def matchAnyIn? (stx : Syntax) : Option (Option Ident × Syntax × Syntax) :=
+  if isAnyInNode stx then some (patVarIdent? (stx.getArg 1), unwrapParens1 (stx.getArg 3), stx.getArg 5) else none
 def matchIfCondLet? (condNode : Syntax) : Option (Syntax × Syntax) :=
   if condNode.getKind == ``qedIfCondLet then some (condNode.getArg 1, condNode.getArg 3) else none
 def parseDurationExprMs? (stx : Syntax) : Option (Nat × String × Nat) :=
@@ -519,23 +536,17 @@ partial def splitAndStx (stx : Syntax) : Array Syntax :=
   let u := unwrapParens1 stx; if u.getKind == ``qedAnd then splitAndStx (u.getArg 0) ++ splitAndStx (u.getArg 2) else #[u]
 
 partial def collectQedPatIds (stx : Syntax) : Array Name :=
-  let k := stx.getKind
+  if stx.isIdent then #[stx.getId.eraseMacroScopes]
+  else let k := stx.getKind
   if k == ``qedPatIdent then
     if (stx.getArg 1).getNumArgs == 3 then ((stx.getArg 1).getArg 1).getSepArgs.flatMap collectQedPatIds
-    else let vn := (stx.getArg 0).getId.eraseMacroScopes; let s := vn.toString
-         if vn.isAtomic && !["_", "none", "true", "false"].contains s && !s.front.isUpper then #[vn] else #[]
+    else let vn := (stx.getArg 0).getId.eraseMacroScopes; if isPatVarName vn then #[vn] else #[]
   else if k == ``qedPatDot && (stx.getArg 2).getNumArgs == 3 then ((stx.getArg 2).getArg 1).getSepArgs.flatMap collectQedPatIds
   else if k == ``qedPatParen || k == ``qedPatList then (stx.getArg 1).getSepArgs.flatMap collectQedPatIds
   else if k == ``qedPatCons then collectQedPatIds (stx.getArg 0) ++ collectQedPatIds (stx.getArg 2) else #[]
 
 def ifCondIds (condNode : Syntax) : Array Name :=
   match matchIfCondLet? condNode with | some (pat, _) => collectQedPatIds pat | none => #[]
-
-partial def collectLetBinderIds (stx : Syntax) : Array Name :=
-  if stx.isIdent then #[stx.getId.eraseMacroScopes]
-  else let k := stx.getKind
-       if k == `Qed.Lang.qedLetPatIdent then #[(stx.getArg 0).getId.eraseMacroScopes]
-       else if k == ``qedLetPatTuple then (stx.getArg 1).getSepArgs.flatMap collectLetBinderIds else #[]
 
 def extractCasePatAlts (patsNode : Syntax) : Array (Array Syntax) :=
   let items := patsNode.getSepArgs
@@ -557,10 +568,10 @@ partial def stxMentionsVar (v : String) (stx : Syntax) : Bool :=
   let k := stx.getKind; let isB (b : Syntax) := b.isIdent && b.getId.eraseMacroScopes.toString == v
   if k == ``qedIdent then match (stx.getArg 0).getId.eraseMacroScopes.components with | root :: _ => root.toString == v | [] => false
   else if k == ``qedLam1 then !isB (stx.getArg 0) && stxMentionsVar v (stx.getArg 2)
-  else if k == ``qedLamN then !(stx.getArg 1).getSepArgs.any (fun p => (collectLetBinderIds (p.getArg 0)).any (·.toString == v)) && stxMentionsVar v (stx.getArg 4)
-  else if k == qedQuantIn then stxMentionsVar v (stx.getArg 3) || (!(collectLetBinderIds (stx.getArg 1)).any (·.toString == v) && stxMentionsVar v (stx.getArg 5))
+  else if k == ``qedLamN then !(stx.getArg 1).getSepArgs.any (fun p => (collectQedPatIds (p.getArg 0)).any (·.toString == v)) && stxMentionsVar v (stx.getArg 4)
+  else if k == qedQuantIn then stxMentionsVar v (stx.getArg 3) || (!(collectQedPatIds (stx.getArg 1)).any (·.toString == v) && stxMentionsVar v (stx.getArg 5))
   else if k == qedQuantVars then !(stx.getArg 1).getSepArgs.any (fun b => isB (qedAllVarIdent b).raw) && stxMentionsVar v (stx.getArg 3)
-  else if k == ``qedExprLet then stxMentionsVar v (stx.getArg 4) || (!(collectLetBinderIds (stx.getArg 1)).any (·.toString == v) && stxMentionsVar v (stx.getArg 6))
+  else if k == ``qedExprLet then stxMentionsVar v (stx.getArg 4) || (!(collectQedPatIds (stx.getArg 1)).any (·.toString == v) && stxMentionsVar v (stx.getArg 6))
   else if k == ``qedExprFor then stxMentionsVar v (stx.getArg 3) || (!(collectQedPatIds (stx.getArg 1)).any (·.toString == v) && stxMentionsVar v (stx.getArg 5))
   else stx.getArgs.any (stxMentionsVar v)
 
@@ -632,19 +643,14 @@ def resolveBaseTypeTerm (baseId : Ident) : Term := match baseId.getId with
 @[noinline, nospecialize] def buildTupleVal {m : Type → Type} [Monad m] [MonadQuotation m] (xs : Array Term) : m Term := runPureQuot (buildTupleValPure xs)
 
 @[noinline] partial def lowerLetBinderPatPure (stx : Syntax) : PureQuotM Term := do
-  if stx.isIdent then return ⟨stx⟩
-  let k := stx.getKind
-  if k == `Qed.Lang.qedLetPatIdent then return ⟨stx.getArg 0⟩
-  else if k == ``qedLetPatTuple then buildTupleValPure (← Lang.mapPQ (stx.getArg 1).getSepArgs lowerLetBinderPatPure)
+  if let some id := patVarIdent? stx then return ⟨id.raw⟩
+  if stx.getKind == ``qedPatParen then buildTupleValPure (← Lang.mapPQ (stx.getArg 1).getSepArgs lowerLetBinderPatPure)
   else `(_)
 
-@[noinline, nospecialize] def lowerLetBinderPat {m : Type → Type} [Monad m] [MonadQuotation m] (stx : Syntax) : m Term := runPureQuot (lowerLetBinderPatPure stx)
-
 @[noinline] def mkLetBindTerm (bStx : Syntax) (ty? : Option Term) (val body : Term) : PureQuotM Term := do
-  if bStx.isIdent then
-    let id : Ident := ⟨bStx⟩
+  if let some id := patVarIdent? bStx then
     match ty? with | some ty => `(let $id:ident : $ty := $val; $body) | none => `(let $id:ident := $val; $body)
-  else if bStx.getKind == ``qedLetPatTuple then
+  else if bStx.getKind == ``qedPatParen then
     let pat ← lowerLetBinderPatPure bStx
     match ty? with | some ty => `(let $pat:term := ($val : $ty); $body) | none => `(let $pat:term := $val; $body)
   else match ty? with | some ty => `(let _ : $ty := $val; $body) | none => `(let _ := $val; $body)
@@ -938,17 +944,17 @@ def assignOpToBinKind? : String → Option String
 
 @[noinline] def mkLamPure (entries : Array (Syntax × Option Term)) (body : Term) : PureQuotM Term :=
   Lang.foldrPQ entries.zipIdx body fun ((b, ty?), idx) acc =>
-    if b.getKind == ``qedLetPatTuple then do
+    if b.getKind == ``qedPatParen then do
       let pid := mkIdent (Name.mkSimple s!"_qedLam{idx}")
       let pat ← lowerLetBinderPatPure b
       let inner ← `(let $pat:term := $pid:ident; $acc)
       match ty? with | some ty => `(fun ($pid:ident : $ty) => $inner) | none => `(fun $pid:ident => $inner)
-    else match ty?, b.isIdent with
-      | some ty, true => `(fun ($(⟨b⟩):ident : $ty) => $acc) | some ty, false => `(fun (_ : $ty) => $acc)
-      | none, true => `(fun $(⟨b⟩):ident => $acc) | none, false => `(fun _ => $acc)
+    else match ty?, patVarIdent? b with
+      | some ty, some id => `(fun ($id:ident : $ty) => $acc) | some ty, none => `(fun (_ : $ty) => $acc)
+      | none, some id => `(fun $id:ident => $acc) | none, none => `(fun _ => $acc)
 
 @[noinline] def mkAllAnyInPure (isAll : Bool) (mode : ExprMode) (bId : Ident) (bStx : Syntax) (arrT bodyT : Term) : PureQuotM Term := do
-  let body ← if bStx.getKind == ``qedLetPatTuple then do
+  let body ← if bStx.getKind == ``qedPatParen then do
       let pat ← lowerLetBinderPatPure bStx
       `(let $pat:term := $bId:ident; $bodyT)
     else pure bodyT
@@ -1171,7 +1177,7 @@ def builtinQualCall? : Name → Option (Name × Nat)
     (qctx : PureQuotCtx) (hooks : LowerHooks m) (go : ExprMode → Syntax → m Term) (isLam1 : Bool) (mode : ExprMode) (stx : Syntax) : m Term := do
   let pRaw : Array (Syntax × Option Syntax) := if isLam1 then #[(stx.getArg 0, none)]
     else (stx.getArg 1).getSepArgs.map fun p => (p.getArg 0, if (p.getArg 1).getNumArgs == 2 then some ((p.getArg 1).getArg 1) else none)
-  let body ← hooks.withLocals (pRaw.flatMap fun (b, _) => (collectLetBinderIds b).map (·.toString))
+  let body ← hooks.withLocals (pRaw.flatMap fun (b, _) => (collectQedPatIds b).map (·.toString))
     (go (if mode == .propInv then .propInv else .val) (stx.getArg (if isLam1 then 2 else 4)))
   let entries ← mapArrM pRaw fun (b, tyOpt?) => match tyOpt? with | some tyStx => return (b, some (← hooks.lowerType tyStx)) | none => pure (b, none)
   return qctx.runPure (mkLamPure entries body)
@@ -1290,8 +1296,8 @@ def builtinQualCall? : Name → Option (Name × Nat)
     | "qedLam1" | "qedLamN" => lowerLamExpr qctx hooks go (k == "qedLam1") mode stx
     | "qedQuantIn" =>
       let (bStx, arrT) := (stx.getArg 1, ← go .val (stx.getArg 3))
-      let bId ← if bStx.isIdent then pure ⟨bStx⟩ else hooks.freshIdent "_qedEl"
-      let bodyT ← hooks.withLocals ((collectLetBinderIds bStx).map (·.toString)) (go (if mode.isProp then mode else .boolCond) (stx.getArg 5))
+      let bId ← match patVarIdent? bStx with | some id => pure id | none => hooks.freshIdent "_qedEl"
+      let bodyT ← hooks.withLocals ((collectQedPatIds bStx).map (·.toString)) (go (if mode.isProp then mode else .boolCond) (stx.getArg 5))
       return qctx.runPure (mkAllAnyInPure (isQuantAll stx) mode bId bStx arrT bodyT)
     | "qedQuantVars" =>
       let isAll := isQuantAll stx
@@ -1305,7 +1311,7 @@ def builtinQualCall? : Name → Option (Name × Nat)
     | "qedExprLet" =>
       let bStx := stx.getArg 1; let valT ← go .val (stx.getArg 4); let optTy := stx.getArg 2
       let ty? ← if optTy.getNumArgs == 2 then some <$> hooks.lowerType (optTy.getArg 1) else pure none
-      let bodyT ← hooks.withLocals ((collectLetBinderIds bStx).map (·.toString)) (go mode (stx.getArg 6))
+      let bodyT ← hooks.withLocals ((collectQedPatIds bStx).map (·.toString)) (go mode (stx.getArg 6))
       return qctx.runPure (mkLetBindTerm bStx ty? valT bodyT)
     | "qedExprMatch" =>
       let scruts ← mapArrM (stx.getArg 1).getSepArgs (go .val)
@@ -1449,9 +1455,15 @@ def tryMatchLocalMut? (muts : Array Ident) (stmt : Syntax) : Option LocalMutActi
     | .push _ _ _ => `(($curLeaf).push $(← wrapField rhsTerm))
     | .remove _ _ _ => `(($curLeaf).remove $rhsTerm)
 
-@[noinline] def mkForLoopLamPure (elemPfx : String) (stParam : Ident) (bStx : Syntax) (bodyWithUnpack : Term) : PureQuotM Term := do
-  if bStx.isIdent then `(fun $stParam:ident $(⟨bStx⟩):ident => $bodyWithUnpack)
-  else if bStx.getKind == `Qed.Lang.qedLetPatTuple then
+@[noinline] def lowerForLoopPat? (qctx : PureQuotCtx) (bStx : Syntax) : Except (Syntax × String) (Option Term) :=
+  if isIrrefutableLetPat bStx then .ok none else some <$> lowerQedPatPure qctx bStx
+
+@[noinline] def mkForLoopLamPure (elemPfx : String) (stParam : Ident) (bStx : Syntax) (bodyWithUnpack : Term) (patT? : Option Term := none) : PureQuotM Term := do
+  if let some id := patVarIdent? bStx then `(fun $stParam:ident $id:ident => $bodyWithUnpack)
+  else if let some patT := patT? then
+    let elemId := mkIdent (Name.mkSimple elemPfx)
+    `(fun $stParam:ident $elemId:ident => match $elemId:ident with | $patT:term => $bodyWithUnpack)
+  else if bStx.getKind == ``qedPatParen then
     let elemId := mkIdent (Name.mkSimple elemPfx)
     let pat ← lowerLetBinderPatPure bStx
     `(fun $stParam:ident $elemId:ident => let $pat:term := $elemId:ident; $bodyWithUnpack)
@@ -1470,7 +1482,7 @@ where
         | some (rootId, _) => let nm := rootId.getId.eraseMacroScopes; if !shadowed.contains nm then a.insert nm else a
         | none => a
       match st.getKind with
-      | ``qedStmtLet     => collectMutatedInStmts (addNames shadowed (collectLetBinderIds (st.getArg 1))) stmts (i + 1) (collectMutatedInNode shadowed (st.getArg 5) acc)
+      | ``qedStmtLet     => collectMutatedInStmts (addNames shadowed (collectQedPatIds (st.getArg 1))) stmts (i + 1) (collectMutatedInNode shadowed (st.getArg 5) acc)
       | ``qedStmtLetMut  => collectMutatedInStmts (shadowed.insert (st.getArg 2).getId.eraseMacroScopes) stmts (i + 1) acc
       | ``qedStmtLetElse => collectMutatedInStmts (addNames shadowed (collectQedPatIds (st.getArg 1))) stmts (i + 1) (collectMutatedInStmts shadowed (extractLetElseStmts st) 0 acc)
       | ``qedStmtAssign  => collectMutatedInStmts shadowed stmts (i + 1) (recordTarget (st.getArg 0) acc)
@@ -1478,7 +1490,7 @@ where
           let acc1 := match matchPushCall? (st.getArg 0) <|> matchRemoveCall? (st.getArg 0) with | some (t, _) => recordTarget t acc | none => acc
           collectMutatedInStmts shadowed stmts (i + 1) acc1
       | ``qedStmtFor     =>
-          let shBody := addNames shadowed (collectLetBinderIds (st.getArg 1))
+          let shBody := addNames shadowed (collectQedPatIds (st.getArg 1))
           collectMutatedInStmts shadowed stmts (i + 1) (collectMutatedInStmts shBody (suiteStmts (st.getArg 5)) 0 acc)
       | ``qedStmtIf      =>
           let acc1 := collectMutatedInStmts (addNames shadowed (ifCondIds (st.getArg 1))) (suiteStmts (st.getArg 3)) 0 acc
@@ -1632,11 +1644,13 @@ structure PureStmtHooks (m : Type → Type) (σ : Type) where
       | ``qedStmtPass => go env rest
       | ``qedStmtReturn => h.onReturn env s rest
       | ``qedStmtLet =>
-        if (s.getArg 5).getNumArgs > 0 then throwErrorAt ((s.getArg 5).getArg 0) h.letClauseErr
+        if (s.getArg 5).getNumArgs > 0 then
+          if let some customFn := h.onCustom? then if let some custom ← customFn env s rest go then return custom
+          throwErrorAt ((s.getArg 5).getArg 0) h.letClauseErr
         let bStx := s.getArg 1
         let ty? ← if (s.getArg 2).getNumArgs == 2 then some <$> (return (← liftPureErr (lowerQedTypePure qctx ((s.getArg 2).getArg 1) false)).1) else pure none
         h.withVal env (s.getArg 4) fun rhsT => do
-          let cont ← go (h.extendLocals env (collectLetBinderIds bStx)) rest
+          let cont ← go (h.extendLocals env (collectQedPatIds bStx)) rest
           return qctx.runPure (mkLetBindTerm bStx ty? rhsT cont)
       | ``qedStmtIf =>
         match matchIfCondLet? (s.getArg 1) with
@@ -1676,13 +1690,13 @@ structure PureFnEnv where
   (locals : Array String := #[]) (muts : Array Ident := #[]) (loopMuts? : Option (Array Ident) := none) (depth : Nat := 0)
 
 @[noinline] def mkPureForTerm (depth : Nat) (bStx iterStx : Syntax) (usedMuts : Array Ident)
-    (outerMuts? : Option (Array Ident)) (iterTerm bodyInner restTerm : Term) (invBody? : Option Term := none) : PureQuotM Term := do
+    (outerMuts? : Option (Array Ident)) (iterTerm bodyInner restTerm : Term) (invBody? : Option Term := none) (patT? : Option Term := none) : PureQuotM Term := do
   let initSt ← mkMutPack usedMuts.toList
   let stParam := if usedMuts.size == 1 then usedMuts[0]! else mkIdent (Name.mkSimple s!"_qedSt{depth}")
   let (resSt, resRet, retValId) := (mkIdent (Name.mkSimple s!"_qedLoopSt{depth}"),
     mkIdent (Name.mkSimple s!"_qedLoopRet{depth}"), mkIdent (Name.mkSimple s!"_qedRet{depth}"))
   let bodyWithUnpack ← wrapMutUnpack stParam usedMuts.toList bodyInner
-  let lam ← mkForLoopLamPure s!"_qedElem{depth}" stParam bStx bodyWithUnpack
+  let lam ← mkForLoopLamPure s!"_qedElem{depth}" stParam bStx bodyWithUnpack patT?
   let isRange := isRangeCallExpr iterStx
   let loopCall ← match invBody? with
     | none =>
@@ -1762,10 +1776,11 @@ def stripIdentTrailingQ (id : Ident) (base : String) : Ident :=
     (go : PureFnEnv → List Syntax → CommandElabM Term) : CommandElabM Term := do
   let bStx := s.getArg 1; let iterStx := s.getArg 3
   let invStxs := forSuiteInvs (s.getArg 5); let bodyStmts := suiteStmts (s.getArg 5)
-  let bNames := collectLetBinderIds bStx
+  let bNames := collectQedPatIds bStx
   for bNm in bNames do
     if e.muts.any (·.getId.eraseMacroScopes == bNm) then
       throwErrorAt bStx s!"`for` loop variable `{bNm}` shadows mutable variable `{bNm}`; use a different loop variable name"
+  let patT? ← liftPureErr (lowerForLoopPat? qctx bStx)
   withVal e iterStx fun iterTerm => do
     let mutated := collectMutatedIds bodyStmts
     let usedMuts := e.muts.filter fun m => mutated.contains m.getId.eraseMacroScopes
@@ -1779,7 +1794,7 @@ def stripIdentTrailingQ (id : Ident) (base : String) : Ident :=
     let bodyLocs := e.locals ++ bNames.map (·.toString)
     let bodyInner ← go { e with locals := bodyLocs, loopMuts? := some usedMuts, depth := e.depth + 1 } bodyStmts.toList
     let restTerm ← go { e with depth := e.depth + 1 } rest
-    return qctx.runPure (mkPureForTerm e.depth bStx iterStx usedMuts e.loopMuts? iterTerm bodyInner restTerm invBody?)
+    return qctx.runPure (mkPureForTerm e.depth bStx iterStx usedMuts e.loopMuts? iterTerm bodyInner restTerm invBody? patT?)
 
 mutual
   partial def qedStmtAlwaysTerminates (allowLoopExit : Bool) (st : Syntax) : Bool :=
@@ -1800,7 +1815,115 @@ end
 def extendPureFnEnv (e : PureFnEnv) (names : Array Name) : PureFnEnv :=
   { e with locals := e.locals ++ names.map (·.toString), muts := e.muts.filter fun m => !names.contains m.getId.eraseMacroScopes }
 
-@[noinline] def lowerPureFnCustomStmt (fnDesc : String) (qctx : PureQuotCtx)
+@[noinline] private def lowerPureFnCatch (fnDesc : String) (qctx : PureQuotCtx) (hasUnwrap : Bool)
+    (withVal : PureFnEnv → Syntax → (Term → CommandElabM Term) → CommandElabM Term)
+    (e : PureFnEnv) (s : Syntax) (rest : List Syntax) (go : PureFnEnv → List Syntax → CommandElabM Term) : CommandElabM Term := do
+  let stxHasPotentialUnwrap (stx : Syntax) : Bool :=
+    stxAny (fun n => n.getKind == ``qedUnwrap || (n.getKind == ``qedIdent && (n.getArg 0).getId.toString.endsWith "?")) stx
+  let isNoneCatchPat (p : Syntax) : Bool :=
+    p.getKind == ``qedPatIdent && (p.getArg 0).getId.eraseMacroScopes == `none && (p.getArg 1).getNumArgs == 0
+  let mut catchNode? : Option (Syntax × Syntax) := none
+  for cl in (s.getArg 5).getArgs do
+    match cl.getKind with
+    | `Qed.Lang.letCatch =>
+        if catchNode?.isSome then throwErrorAt cl "duplicate `catch` clause"
+        catchNode? := some (cl, cl.getArg 1)
+    | _ =>
+        throwErrorAt cl s!"`predict`, `onConfirm`, and `rollback` clauses are not supported in pure `{fnDesc}`"
+  let some (catchRef, catchNode) := catchNode? | throwErrorAt s s!"unsupported clause on `let` in pure `{fnDesc}`"
+  let (xStx, optTyNode, rhsRaw) := (s.getArg 1, s.getArg 2, s.getArg 4)
+  let ty? ← if optTyNode.getNumArgs == 2 then some <$> (return (← liftPureErr (lowerQedTypePure qctx (optTyNode.getArg 1) false)).1) else pure none
+  let isWild := (patVarIdent? xStx).isNone && xStx.getKind != ``qedPatParen && ty?.isNone
+  let inLoop := e.loopMuts?.isSome
+  let okEnv := extendPureFnEnv e (collectQedPatIds xStx)
+  let classifyArm (armRef : Syntax) (armEnv : PureFnEnv) (armStmts : Array Syntax) (label : String) :
+      CommandElabM (Sum Unit (Array Syntax × Syntax × Bool)) := do
+    if qedBlockAlwaysTerminates inLoop armStmts then return .inl ()
+    if let some last := armStmts.back? then
+      if last.getKind == ``qedStmtExpr && (tryMatchLocalMut? armEnv.muts last).isNone then
+        let fbExpr := last.getArg 0
+        let isCompact := armStmts.size == 1 && (!hasUnwrap || !stxHasPotentialUnwrap fbExpr)
+        return .inr (armStmts.extract 0 (armStmts.size - 1), fbExpr, isCompact)
+    throwErrorAt armRef (if inLoop then s!"{label} must end with `return`, `break`, `continue`, or a fallback value expression"
+      else s!"{label} must either `return` on all paths or end with a fallback value expression")
+  let lowerFullArm (armEnv : PureFnEnv) (armStmts : Array Syntax) (cls : Sum Unit (Array Syntax × Syntax × Bool)) : CommandElabM Term :=
+    match cls with
+    | .inl () => go armEnv armStmts.toList
+    | .inr (pfx, fbExpr, _) =>
+        let info := SourceInfo.fromRef fbExpr
+        let bindSt := Syntax.node info ``qedStmtLet #[Syntax.atom info "let", xStx, optTyNode, Syntax.atom info "=", fbExpr, Syntax.node info nullKind #[]]
+        go armEnv (pfx.toList ++ [bindSt] ++ rest)
+  let mkOkPatBody (okTerm : Term) : PureQuotM (Term × Term) := do
+    match ty? with
+    | some ty =>
+        let okValId := mkIdent `_qedCatchOk
+        return (⟨okValId.raw⟩, ← mkLetBindTerm xStx (some ty) ⟨okValId.raw⟩ okTerm)
+    | none =>
+        let okPat ← match patVarIdent? xStx with
+          | some id => pure ⟨id.raw⟩
+          | none => if xStx.getKind == ``qedPatParen then lowerLetBinderPatPure xStx else `(_)
+        return (okPat, okTerm)
+  let mkCompactVal (fbExpr : Syntax) (armEnv : PureFnEnv) : CommandElabM Term := do
+    let fbT ← withVal armEnv fbExpr pure
+    return if isWild then qctx.runPure `(let _ := $fbT; ()) else fbT
+  withVal e rhsRaw fun rhsT => do
+    let okTerm ← go okEnv rest
+    let scrutExc := qctx.runPure `($(mkCIdent `Qed.Lang.qedCatch) $rhsT)
+    let emitMatch (isOpt : Bool) (errPat? : Option Term) (isCompact : Bool) (errBody : Term) : Term :=
+      qctx.runPure do
+        let mkPair (okPat okBody : Term) : PureQuotM Term :=
+          if isOpt then
+            `(match $rhsT:term with | Option.none => $errBody | Option.some $okPat:term => $okBody)
+          else do
+            let ep ← match errPat? with | some ep => pure ep | none => `(_)
+            `(match $scrutExc:term with | Except.error $ep:term => $errBody | Except.ok $okPat:term => $okBody)
+        if isCompact then
+          let mTerm ← if isWild then mkPair (← `(_)) (← `(()))
+            else let okV := mkIdent `_qedCatchOk; mkPair ⟨okV.raw⟩ ⟨okV.raw⟩
+          mkLetBindTerm xStx ty? mTerm okTerm
+        else
+          let (okPat, okBody) ← mkOkPatBody okTerm
+          mkPair okPat okBody
+    if catchNode.getKind == `Qed.Lang.catchArms then
+      let cases := (catchNode.getArg 1).getArgs
+      let allPats := cases.flatMap fun c => (extractCasePatAlts (c.getArg 1)).flatten
+      let isOptArms := allPats.any isNoneCatchPat && allPats.all fun p => isNoneCatchPat p || p.getKind == ``qedPatWild
+      if isOptArms then
+        if cases.size > 1 then throwErrorAt cases[1]! "redundant `catch` arm: `Option` has only one failure case (`none`)"
+        let c0 := cases[0]!
+        let c0Stmts := suiteStmts (c0.getArg 3)
+        let cls0 ← classifyArm c0 e c0Stmts "each `catch` `case` arm"
+        match cls0 with
+        | .inr (_, fbExpr, true) => return emitMatch true none true (← mkCompactVal fbExpr e)
+        | _ => return emitMatch true none false (← lowerFullArm e c0Stmts cls0)
+      else
+        let errId := mkIdent `_qedCatchErr
+        let armInfo ← Lang.mapCmd cases fun c => do
+          let altStxs := extractCasePatAlts (c.getArg 1)
+          let altTerms ← liftPureErr (lowerCasePatAltsPure qctx (c.getArg 1))
+          let armEnv := extendPureFnEnv e (collectCasePatIds altStxs)
+          let cStmts := suiteStmts (c.getArg 3)
+          let cls ← classifyArm c armEnv cStmts "each `catch` `case` arm"
+          return (altTerms, armEnv, cStmts, cls)
+        let allCompact := armInfo.all fun (_, _, _, cls) => match cls with | .inr (_, _, true) => true | _ => false
+        let alts ← Lang.mapCmd armInfo fun (altTerms, armEnv, cStmts, cls) => do
+          let bodyT ← if allCompact then
+              let fbExpr := match cls with | .inr (_, fb, _) => fb | .inl () => Syntax.missing
+              mkCompactVal fbExpr armEnv
+            else lowerFullArm armEnv cStmts cls
+          return qctx.runPure (mkMatchAltFromAlts altTerms bodyT)
+        let errMatch := qctx.runPure `(match $errId:ident with $[$alts:matchAlt]*)
+        return emitMatch false (some ⟨errId.raw⟩) allCompact errMatch
+    else
+      let (binderStx, catchStmts) := (catchNode.getArg 0, suiteStmts (catchNode.getArg 2))
+      let errPat : Term := if binderStx.isIdent then ⟨binderStx⟩ else qctx.runPure `(_)
+      let armEnv := extendPureFnEnv e (collectQedPatIds binderStx)
+      let cls ← classifyArm catchRef armEnv catchStmts "the `catch` block"
+      match cls with
+      | .inr (_, fbExpr, true) => return emitMatch false (some errPat) true (← mkCompactVal fbExpr armEnv)
+      | _ => return emitMatch false (some errPat) false (← lowerFullArm armEnv catchStmts cls)
+
+@[noinline] def lowerPureFnCustomStmt (fnDesc : String) (qctx : PureQuotCtx) (hasUnwrap : Bool)
     (withVal : PureFnEnv → Syntax → (Term → CommandElabM Term) → CommandElabM Term)
     (lowerInv : Array String → Syntax → CommandElabM Term)
     (onLoopInv? : Option (Option (TSyntax ``Lean.Parser.Tactic.tacticSeq) → CommandElabM Unit))
@@ -1817,6 +1940,8 @@ def extendPureFnEnv (e : PureFnEnv) (names : Array Name) : PureFnEnv :=
       | .index idxStx :: tl => withVal e idxStx fun idxT => lowerSteps tl (acc.push (.index idxT))
     some <$> lowerSteps act.path.toList #[]
   match s.getKind with
+  | ``qedStmtLet =>
+    if (s.getArg 5).getNumArgs > 0 then some <$> lowerPureFnCatch fnDesc qctx hasUnwrap withVal e s rest go else pure none
   | ``qedStmtBreak | ``qedStmtContinue =>
     let isBrk := s.getKind == ``qedStmtBreak
     let some lm := e.loopMuts? | throwErrorAt s s!"`{if isBrk then "break" else "continue"}` can only be used inside a `for` loop"
@@ -1853,7 +1978,7 @@ def extendPureFnEnv (e : PureFnEnv) (names : Array Name) : PureFnEnv :=
   | ``qedStmtExpr => if let some act := tryMatchLocalMut? e.muts s then lowerMutAct act else pure none
   | _ => pure none
 
-@[noinline] def lowerPureFnStmtsAux (fnDesc : String)
+@[noinline] def lowerPureFnStmtsAux (fnDesc : String) (hasUnwrap : Bool)
     (withVal : PureFnEnv → Syntax → (Term → CommandElabM Term) → CommandElabM Term)
     (withGuard : PureFnEnv → Syntax → (Term → CommandElabM Term) → CommandElabM Term)
     (lowerInv : Array String → Syntax → CommandElabM Term)
@@ -1880,7 +2005,7 @@ def extendPureFnEnv (e : PureFnEnv) (names : Array Name) : PureFnEnv :=
     onMissingElse := fun _ _ => if allowImplicitUnit then pure (qctx.runPure `(())) else throwError s!"missing `return` on fallthrough path of `{fnDesc}`"
     onUnsupported := fun s => let sn := stxSnippet s; throwErrorAt s s!"unsupported statement{if sn.isEmpty then "" else s!" `{sn}`"} in pure `{fnDesc}`"
     letClauseErr := s!"`predict`/`catch` clauses are not supported in pure `{fnDesc}`"
-    onCustom? := some (lowerPureFnCustomStmt fnDesc qctx withVal lowerInv onLoopInv?)
+    onCustom? := some (lowerPureFnCustomStmt fnDesc qctx hasUnwrap withVal lowerInv onLoopInv?)
   }
   lowerPureStmtsGo qctx hooks { locals := initLocals } stmts
 
@@ -1897,10 +2022,10 @@ def extendPureFnEnv (e : PureFnEnv) (names : Array Name) : PureFnEnv :=
     liftMacroM (lowerSimpleQedExpr .propInv s (allowOptElse := true) (optElseFallback := `(True)))
   match unwrapMode, lowerWithLocals? with
   | .none, some f =>
-      lowerPureFnStmtsAux fnDesc (fun e s k => do k (← f e.locals .val s)) (fun e s k => do k (← f e.locals .propGuard s))
+      lowerPureFnStmtsAux fnDesc false (fun e s k => do k (← f e.locals .val s)) (fun e s k => do k (← f e.locals .propGuard s))
         (fun ls s => f ls .propInv s) onLoopInv? allowImplicitUnit autoFieldReturn initLocals stmts
   | .none, none =>
-      lowerPureFnStmtsAux fnDesc (fun _ s k => do k (← lowerVal s)) (fun _ s k => do k (← lowerGuard s))
+      lowerPureFnStmtsAux fnDesc false (fun _ s k => do k (← lowerVal s)) (fun _ s k => do k (← lowerGuard s))
         defaultInv onLoopInv? allowImplicitUnit autoFieldReturn initLocals stmts
   | uMode, _ =>
       let qctx ← getPureQuotCtxCmd
@@ -1911,13 +2036,15 @@ def extendPureFnEnv (e : PureFnEnv) (names : Array Name) : PureFnEnv :=
         let (n1, hs) ← hoistRef.get; hoistRef.set (n1, saved)
         let body ← k t
         if hs.isEmpty then pure body else pure (qctx.runPure (wrapPureUnwrapsPure uMode e.loopMuts? hs body))
-      lowerPureFnStmtsAux fnDesc (withHoist .val) (withHoist .propGuard)
+      lowerPureFnStmtsAux fnDesc true (withHoist .val) (withHoist .propGuard)
         defaultInv onLoopInv? allowImplicitUnit autoFieldReturn initLocals stmts
 
 end PureStmtLower
 
 open Lean Parser in
-def qedRollbackEnvCmd : Parser := leading_parser "_qed_rollback_env " >> categoryParser `command 0
+def qedRollbackEnvCmd    : Parser := leading_parser "_qed_rollback_env " >> categoryParser `command 0
+open Lean Parser in
+def qedExpectParseErrCmd : Parser := leading_parser "_qed_expect_parse_err " >> strLit >> strLit
 
 def elabQedRollbackEnv : Lean.Elab.Command.CommandElab := fun stx => do
   let priorTasks := (← get).snapshotTasks.size
@@ -1925,6 +2052,13 @@ def elabQedRollbackEnv : Lean.Elab.Command.CommandElab := fun stx => do
     Lean.Elab.withEnableInfoTree false (Lean.withoutModifyingEnv (Lean.Elab.Command.elabCommand (stx.getArg 1)))
   finally
     Qed.Diag.drainSnapshotTasks priorTasks
+
+open Lean in
+def elabQedExpectParseErr : Elab.Command.CommandElab := fun stx => do
+  let (want, src) := ((⟨stx.getArg 1⟩ : TSyntax `str).getString, (⟨stx.getArg 2⟩ : TSyntax `str).getString)
+  match Parser.runParserCategory (← getEnv) `command src "<qed>" with
+  | .ok _ => throwErrorAt stx s!"expected parse error containing `{want}`, but input parsed cleanly"
+  | .error err => unless err.contains want do throwErrorAt stx s!"parse error mismatch:\n  expected: `{want}`\n  actual:   {err}"
 
 initialize do
   for cat in #[`qedType, `qedPat, `qedExpr, `qedStmt, `qedFnContract] do Qed.Diag.addBuiltinCat cat
@@ -1938,7 +2072,9 @@ initialize do
     (`qedExpr, ``Qed.Lang.qedExprLamP, Qed.Lang.qedExprLamP, 18), (`qedExpr, ``Qed.Lang.qedExprQuantP, Qed.Lang.qedExprQuantP, 15),
     (`qedExpr, ``Qed.Lang.qedExprCtrlP, Qed.Lang.qedExprCtrlP, 10), (`qedStmt, ``Qed.Lang.qedStmtP, Qed.Lang.qedStmtP, eval_prio default),
     (`qedFnContract, ``Qed.qedFnContractP, Qed.qedFnContractP, eval_prio default),
-    (`command, ``Qed.fnCmd, Qed.fnCmd, eval_prio default), (`command, ``Qed.qedRollbackEnvCmd, Qed.qedRollbackEnvCmd, eval_prio default)] do
+    (`command, ``Qed.fnCmd, Qed.fnCmd, eval_prio default),
+    (`command, ``Qed.qedRollbackEnvCmd, Qed.qedRollbackEnvCmd, eval_prio default),
+    (`command, ``Qed.qedExpectParseErrCmd, Qed.qedExpectParseErrCmd, eval_prio default)] do
     Qed.Diag.addBuiltinLead cat k p pr
   for (cat, k, p, pr) in #[
     (`qedType, ``Qed.Lang.qedTypeMod, Qed.Lang.qedTypeMod, Lean.Parser.maxPrec),
@@ -1955,6 +2091,7 @@ initialize do
     (`qedExpr, ``Qed.Lang.qedImp, Qed.Lang.qedImp, 25), (`qedExpr, ``Qed.Lang.qedTernary, Qed.Lang.qedTernary, 20)] do
     Qed.Diag.addBuiltinTrail cat k p pr
   Lean.Elab.Command.commandElabAttribute.addBuiltin ``Qed.qedRollbackEnvCmd ``Qed.elabQedRollbackEnv Qed.elabQedRollbackEnv
+  Lean.Elab.Command.commandElabAttribute.addBuiltin ``Qed.qedExpectParseErrCmd ``Qed.elabQedExpectParseErr Qed.elabQedExpectParseErr
   Lean.Elab.Term.termElabAttribute.addBuiltin ``Qed.Lang.qedAsPropStx ``Qed.Lang.elabQedAsProp Qed.Lang.elabQedAsProp
   Lean.Elab.Term.termElabAttribute.addBuiltin ``Qed.Lang.qedSeqLitStx ``Qed.Lang.elabQedSeqLit Qed.Lang.elabQedSeqLit
   Lean.Elab.Term.termElabAttribute.addBuiltin ``Qed.Lang.qedEqPropStx ``Qed.Lang.elabQedEqProp Qed.Lang.elabQedEqProp

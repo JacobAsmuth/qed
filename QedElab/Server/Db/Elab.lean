@@ -213,15 +213,13 @@ private def exprHasAnyIn (stx : Syntax) : Bool := stxAny isAnyInNode stx
 @[noinline] private def validateCrossTableAnyInAux (tables : Array ParsedTable) : Nat → Syntax → CommandElabM Unit
   | 0, stx => mkDbErr stx "cross-table predicate nesting depth limit exceeded"
   | fuel + 1, stx => do
-      if isAnyInNode stx then
-        unless (stx.getArg 1).isIdent do mkDbErr (stx.getArg 1) "cross-table `any <alias> in <table>:` expects a plain table alias identifier"
-        let aliasId : Ident := ⟨stx.getArg 1⟩; let aliasStr := stxIdStr aliasId
+      if let some (aliasId?, tgt, body) := matchAnyIn? stx then
+        let some aliasId := aliasId? | mkDbErr (stx.getArg 1) "cross-table `any <alias> in <table>:` expects a plain table alias identifier"
+        let aliasStr := stxIdStr aliasId
         unless isSafeSqlIdent aliasStr do mkDbErr aliasId s!"invalid SQL alias `{aliasStr}` in `any {aliasStr} in ...`"
-        let tgt := unwrapParens1 (stx.getArg 3)
         unless tgt.getKind == ``qedIdent do mkDbErr tgt "cross-table `any <alias> in <table>:` expects a sibling table name from the same `database`"
         let tblName := stxIdStr (tgt.getArg 0)
         let some subTbl := tables.find? (·.tableName == tblName) | mkDbErr tgt s!"unknown table `{tblName}` in cross-table `any {aliasStr} in {tblName}:`"
-        let body := stx.getArg 5
         Lang.foldlCmd subTbl.cols () fun _ col => do
           if col.encKey?.isSome && stxAny (fun s => match extractDottedChain? s with | some [a, c] => a == aliasStr && c == col.colName | _ => false) body then
             mkDbErr body s!"cannot reference encrypted column `{tblName}.{col.colName}` inside cross-table `any {aliasStr} in {tblName}:` predicate"
@@ -337,12 +335,11 @@ private def rlsCtxChains : Array (List String × Bool × String) := #[
   | fuel + 1, rc, stx =>
       let recR := renderSqlPredCoreGo fuel rc; let k := stx.getKind
       if k == ``qedLitNum || k == ``qedLitDur || k == ``qedLitStr || k == ``qedDotIdent then (renderSqlLit? stx).map (·, #[])
-      else if rc.forRls && isAnyInNode stx then do
-        guard (stx.getArg 1).isIdent; let aliasStr := stxIdStr (stx.getArg 1); guard (isSafeSqlIdent aliasStr)
-        let tgt := unwrapParens1 (stx.getArg 3); guard (tgt.getKind == ``qedIdent)
+      else if let some (some aliasId, tgt, body) := if rc.forRls then matchAnyIn? stx else none then do
+        let aliasStr := stxIdStr aliasId; guard (isSafeSqlIdent aliasStr && tgt.getKind == ``qedIdent)
         let subTblName := stxIdStr (tgt.getArg 0); let subTbl ← rc.tables.find? (·.tableName == subTblName)
         let subCols := subTbl.cols.foldl (init := #[]) fun acc c => if c.encKey?.isNone then acc.push c.colName else acc
-        let (bodySql, bodyRefs) ← renderSqlPredCoreGo fuel { rc with subAliases := rc.subAliases.push (aliasStr, subCols) } (stx.getArg 5)
+        let (bodySql, bodyRefs) ← renderSqlPredCoreGo fuel { rc with subAliases := rc.subAliases.push (aliasStr, subCols) } body
         some (s!"EXISTS (SELECT 1 FROM \"public\".\"{subTblName}\" AS \"{aliasStr}\" WHERE {bodySql})", pushUnique bodyRefs subTblName)
       else if k == ``qedCall then
         let callArgs := (stx.getArg 2).getSepArgs

@@ -285,13 +285,10 @@ private def substDbFnBodyAux : Nat → Std.HashMap String Syntax → Std.HashMap
   | 0, _, _, counter, stx => (stx, counter)
   | fuel + 1, substMap, aliasMap, counter, stx =>
       let k := stx.getKind
-      if isAnyInNode stx then
-        let aliasId := stx.getArg 1
-        if aliasId.isIdent then
-          let aliasStr := stxIdStr aliasId; let fresh := s!"{aliasStr}_f{counter}"
-          let (body', c') := substDbFnBodyAux fuel (substMap.erase aliasStr) (aliasMap.insert aliasStr fresh) (counter + 1) (stx.getArg 5)
-          ((stx.setArg 1 (mkIdentFrom aliasId (Name.mkSimple fresh))).setArg 5 body', c')
-        else (stx, counter)
+      if let some (some aliasId, _, body) := matchAnyIn? stx then
+        let aliasStr := stxIdStr aliasId; let fresh := s!"{aliasStr}_f{counter}"
+        let (body', c') := substDbFnBodyAux fuel (substMap.erase aliasStr) (aliasMap.insert aliasStr fresh) (counter + 1) body
+        ((stx.setArg 1 (mkIdentFrom aliasId (Name.mkSimple fresh))).setArg 5 body', c')
       else if k == ``qedIdent then
         let id := stx.getArg 0
         if id.isIdent then match id.getId.eraseMacroScopes.components with
@@ -376,13 +373,12 @@ private def whereInfosSatisfyByCols (whereInfos : Array (String × Syntax)) (byC
 private def rewriteSnapTablesAux (snapId : Ident) (tblNames : Array String) : Nat → Syntax → Syntax
   | 0, stx => stx
   | fuel + 1, stx =>
-      if isAnyInNode stx then
-        let tgt := unwrapParens1 (stx.getArg 3)
+      if let some (_, tgt, body) := matchAnyIn? stx then
         let newTgt := if tgt.getKind == ``qedIdent && tblNames.contains (stxIdStr (tgt.getArg 0)) then
             let info := SourceInfo.fromRef tgt
             Syntax.node info ``qedProj #[Syntax.node info ``qedIdent #[snapId.raw], Syntax.atom info ".", tgt.getArg 0]
           else stx.getArg 3
-        (stx.setArg 3 newTgt).setArg 5 (rewriteSnapTablesAux snapId tblNames fuel (stx.getArg 5))
+        (stx.setArg 3 newTgt).setArg 5 (rewriteSnapTablesAux snapId tblNames fuel body)
       else match stx with | .node info k args => .node info k (args.map (rewriteSnapTablesAux snapId tblNames fuel)) | other => other
 
 private def extractDirectScopedCol? (scopes : Array (String × DbTableInfo × String)) (s : Syntax) : Option (DbTableInfo × String) :=
@@ -401,7 +397,7 @@ private def parseLamParams? (stx : Syntax) : Option (Array String × Syntax) :=
   if u.getKind == ``qedLam1 then let b := u.getArg 0; if b.isIdent then some (#[stxIdStr b], u.getArg 2) else none
   else if u.getKind == ``qedLamN then
     (((u.getArg 1).getSepArgs).foldlM (init := #[]) fun acc p =>
-      let ids := collectLetBinderIds (p.getArg 0); if ids.size == 1 then some (acc.push ids[0]!.toString) else none).map (·, u.getArg 4)
+      let ids := collectQedPatIds (p.getArg 0); if ids.size == 1 then some (acc.push ids[0]!.toString) else none).map (·, u.getArg 4)
   else none
 
 private def unwrapTupleElems (stx : Syntax) : Array Syntax :=
@@ -584,16 +580,15 @@ private def matchDefinerDbFnCall? (dbInfo : DatabaseInfo) (prefixes : Array Stri
         scopes.any (fun (v, tbl, _) => if v.isEmpty then tbl.columns.any (fun c => stxMentionsVar c.name s) else stxMentionsVar v s) ||
         havingCtx?.any (fun hc => stxMentionsVar hc.varName s) || extraColVars.any (fun (v, _) => stxMentionsVar v s) ||
         stxAny (fun n => isAnyInNode n || (matchDefinerDbFnCall? dbInfo definerPrefixes n).isSome) s
-      if isAnyInNode u then
+      if let some (aliasId?, tgt, body) := matchAnyIn? u then
         if havingCtx?.isSome then mkDbErr u "cross-table `any ... in ...:` is not supported inside `.having(...)`"
-        unless (u.getArg 1).isIdent do mkDbErr (u.getArg 1) "cross-table `any <alias> in <table>:` expects a plain table alias identifier"
-        let aliasId : Ident := ⟨u.getArg 1⟩; let aliasStr := stxIdStr aliasId
+        let some aliasId := aliasId? | mkDbErr (u.getArg 1) "cross-table `any <alias> in <table>:` expects a plain table alias identifier"
+        let aliasStr := stxIdStr aliasId
         unless isSafeSqlIdent aliasStr do mkDbErr aliasId s!"invalid SQL alias `{aliasStr}` in `any {aliasStr} in ...`"
         if scopes.any (·.1 == aliasStr) || outerVar? == some aliasStr then mkDbErr aliasId s!"alias `{aliasStr}` in `any {aliasStr} in ...` shadows an outer row/table variable"
-        let tgt := unwrapParens1 (u.getArg 3)
         unless tgt.getKind == ``qedIdent do mkDbErr tgt "cross-table `any <alias> in <table>:` expects a sibling table name from the same `database`"
         let subTbl ← findDbTable tgt dbInfo (stxIdStr (tgt.getArg 0))
-        let bodySql ← lowerRowSqlExprGo qctx lowerValWithLocals dbInfo (scopes.push (aliasStr, subTbl, aliasStr)) (u.getArg 5) outerVar? none #[] definerPrefixes fuel
+        let bodySql ← lowerRowSqlExprGo qctx lowerValWithLocals dbInfo (scopes.push (aliasStr, subTbl, aliasStr)) body outerVar? none #[] definerPrefixes fuel
         return qctx.runPure (mkAppC `Qed.Server.Db.SqlExpr.existsSubquery #[← mkSqlIdentTerm tgt subTbl.tableName, ← mkSqlIdentTerm aliasId aliasStr, bodySql])
       if let some (fi, sqlNm, argStxs) := matchDefinerDbFnCall? dbInfo definerPrefixes u then
         if havingCtx?.isSome then mkDbErr u s!"`database` `fn {fi.name}` cannot be called inside `.having(...)`"

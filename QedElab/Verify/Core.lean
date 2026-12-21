@@ -73,6 +73,7 @@ def codecAndFieldSimpNames : Array Name :=
     ``Qed.Lang.qedUnwrapOpt_ok, ``Qed.Lang.qedUnwrapOpt_error,
     ``Qed.Lang.qedUnwrapExc_ok, ``Qed.Lang.qedUnwrapExc_error,
     ``Qed.Lang.qedUnwrapExc_some, ``Qed.Lang.qedUnwrapExc_none,
+    ``Qed.Lang.qedCatch_except, ``Qed.Lang.qedCatch_option,
     ``Bind.bind, ``Except.bind, ``Option.bind, ``Pure.pure, ``Except.pure,
     ``dite_eq_left, ``Option.some.injEq, ``Except.ok.injEq, ``Except.error.injEq, ``reduceCtorEq,
     ``id_eq, ``ne_eq, ``and_self, ``true_and, ``and_true, ``false_or, ``or_false, ``true_or, ``or_true]

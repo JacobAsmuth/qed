@@ -923,10 +923,26 @@ component StyleForwardShowcase:
       <div>{for r in rows: <FwdRow state={r} style={ergBase}/>}</div>
     </main>
 
--- 5. Unified client `catch` semantics (explicit return, fallback values, `case none:`, single-arm on `T?`)
+enum KvEntry:
+  kv(k: String, v: Nat)
+
+enum ParseCode:
+  empty
+  tooBig(limit: Nat)
+
+fn parseCodeNum(s: String) -> Except ParseCode Nat:
+  if s.isEmpty: return .error(.empty)
+  let n = Str.parseNat?(s) catch _: return .error(.tooBig(99))
+  if n > 50: return .error(.tooBig(50))
+  return .ok(n)
+
+-- 5. Unified client `catch` semantics (explicit return, fallback values, `case none:`, single-arm on `T?`, bare `await ... catch`)
 component UnifiedCatchComp:
   state num : Nat = 0
   state msg : String = ""
+  fn parseOrZero(s: String) -> Nat:
+    let n = Str.parseNat?(s) catch _: 0
+    return n
   action runFallbackSingle(s: String):
     let res = await SimpleEchoSrv.echo(s) catch e:
       msg = f"err:{e}"
@@ -957,6 +973,35 @@ component UnifiedCatchComp:
     match res?:
       case some(v): num = v
       case none: msg = "got-none"
+  action runBareSingle(s: String):
+    await SimpleEchoSrv.echo(s) catch e:
+      msg = f"bare:{e}"
+      return
+    msg = "bare-ok"
+  action runBareTagged(n: Nat):
+    await SimpleEchoSrv.tagged(n) catch:
+      case .zero:
+        msg = "bare-zero"
+        return
+      case .failed(e):
+        msg = e
+        return
+    num = n + 10
+  action runBarePredict(s: String):
+    await SimpleEchoSrv.echo(s) predict s
+      onConfirm: num += 1
+      catch e:
+        msg = e
+        return
+    msg = "pred-ok"
+  action runBareSwallow(s: String):
+    await SimpleEchoSrv.echo(s) catch _: ()
+    msg = "continued"
+  action addKv(entries: KvEntry[]):
+    for .kv(_, v) in entries:
+      num += v
+  action setParsed(s: String):
+    num = parseOrZero(s)
   example fallbackSingleErr:
     .runFallbackSingle("hi")
     on SimpleEchoSrv.echo => error("down")
@@ -977,7 +1022,25 @@ component UnifiedCatchComp:
     .runOptSingleCatch(5)
     on SimpleEchoSrv.optVal => ok(some(5))
     expect num == 5 and msg == ""
-  view: <span>{num}:{msg}</span>
+  example bareSingleErr:
+    .runBareSingle("x")
+    on SimpleEchoSrv.echo => error("boom")
+    expect msg == "bare:boom"
+  example bareSingleOk:
+    .runBareSingle("x")
+    on SimpleEchoSrv.echo => ok("x")
+    expect msg == "bare-ok"
+  example bareTaggedZero:
+    .runBareTagged(0)
+    on SimpleEchoSrv.tagged => error(.zero)
+    expect msg == "bare-zero" and num == 0
+  example bareSwallowErr:
+    .runBareSwallow("x")
+    on SimpleEchoSrv.echo => error("ignored")
+    expect msg == "continued"
+  example compKvForWorks: .addKv([.kv("a", 4), .kv("b", 9)]) -> num == 13
+  example compPureCatchWorks: .setParsed("17") -> num == 17
+  view: <div><span>{num}:{msg}</span><button onClick={await SimpleEchoSrv.echo("hi") catch e: msg = e; return}>go</button></div>
 
 bad_comp "use `case none:` (without a leading dot) instead of `case .none:` in `catch:`" BadCatchDotNone :
   state msg : String = "" ||
@@ -993,6 +1056,139 @@ bad_comp "`catch` arms on a `predict` `await` run after rollback and must end wi
     let r = await SimpleEchoSrv.echo("a") predict "a" catch _: "fb"
     msg = r
   || view: <span>{msg}</span>
+
+bad_comp "the `catch` block must either `return` on all paths or end with a fallback value expression" BadBareCatchNoReturn :
+  state msg : String = "" ||
+  action go:
+    await SimpleEchoSrv.echo("a") catch e:
+      msg = e
+  || view: <span>{msg}</span>
+
+bad_comp "cannot mutate component field `num` inside pure `fn badCatchMut`; declare it `mut fn badCatchMut(...):`" BadPureCompFnCatchMut :
+  state num : Nat = 0 ||
+  fn badCatchMut(s: String) -> Nat:
+    let n = Str.parseNat?(s) catch _:
+      num += 1
+      0
+    return n
+  || view: <span>{num}</span>
+
+-- 6. Pure `fn` `catch` (`Option`, `Except`, `case none:`, loops, lazy `?`, bare expr `catch`)
+fn pureCatchOptFallback(s: String) -> Nat:
+  example parsed: pureCatchOptFallback("12") == 12
+  example fallback: pureCatchOptFallback("nope") == 42
+  let n = Str.parseNat?(s) catch _: 42
+  return n
+
+fn pureCatchOptCaseNone(s: String) -> Nat:
+  example someCase: pureCatchOptCaseNone("9") == 9
+  example noneCase: pureCatchOptCaseNone("bad") == 7
+  let n = Str.parseNat?(s) catch:
+    case none: 7
+  return n
+
+fn pureCatchExceptSingle(r: Except String Nat, o: Nat?) -> Nat:
+  ensures if let .ok(v) = r: result == v + 1 else: (if let some(k) = o: result == k else: result == 0)
+  let v = r catch _:
+    let k = o catch _: return 0
+    return k
+  return v + 1
+
+fn pureCatchMultiArms(s: String) -> Nat:
+  example okCase: pureCatchMultiArms("10") == 11
+  example emptyCase: pureCatchMultiArms("") == 1
+  example bigCase: pureCatchMultiArms("80") == 50
+  let _ = parseCodeNum(s) catch _: ()
+  let n = parseCodeNum(s) catch:
+    case .empty: 0
+    case .tooBig(lim): return lim
+  return n + 1
+
+fn pureCatchInLoop(xs: String[]) -> Nat:
+  example loopWorks: pureCatchInLoop(["3", "bad", "4", "", "10"]) == 220
+  let mut total = 0
+  for s in xs:
+    let n = Str.parseNat?(s) catch _:
+      if s.isEmpty: break
+      continue
+    let m = parseCodeNum(s) catch:
+      case .empty: break
+      case .tooBig(lim): lim
+    total += n + m
+  let mut sum2 = 0
+  for s in xs:
+    let k = parseCodeNum(s) catch:
+      case .empty: break
+      case .tooBig(lim):
+        sum2 += 100
+        lim
+    sum2 += k
+  return total + sum2
+
+fn pureCatchLazyUnwrap(a: String, b: String) -> Nat?:
+  example firstWins: pureCatchLazyUnwrap("5", "bad") == some(6)
+  example secondUsed: pureCatchLazyUnwrap("bad", "8") == some(9)
+  example bothFail: pureCatchLazyUnwrap("bad", "bad") == none
+  let n = Str.parseNat?(a) catch _: Str.parseNat?(b)?
+  return some(n + 1)
+
+bad_fn "the `catch` block must either `return` on all paths or end with a fallback value expression" BadPureCatchNoRet(s : String) -> Nat :
+  let n = Str.parseNat?(s) catch _:
+    let _ = 1
+  || return n
+
+bad_fn "the `catch` block must either `return` on all paths or end with a fallback value expression" BadPureCatchMutTail(s : String) -> Nat :
+  let mut xs : Nat[] = [] ||
+  let n = Str.parseNat?(s) catch _:
+    xs.push(1)
+  || return n + xs.size
+
+bad_fn "`predict`, `onConfirm`, and `rollback` clauses are not supported in pure `fn BadPurePredict`" BadPurePredict(s : String) -> Nat :
+  let n = Str.parseNat?(s) predict 1 catch _: 0 || return n
+
+bad_fn "duplicate `catch` clause" BadPureDupCatch(s : String) -> Nat :
+  let n = Str.parseNat?(s) catch _: 0 catch _: 1 || return n
+
+bad_fn "redundant `catch` arm: `Option` has only one failure case (`none`)" BadPureOptDupArm(s : String) -> Nat :
+  let n = Str.parseNat?(s) catch:
+    case none: 0
+    case _: 1
+  || return n
+
+-- 7. Statement `for` pattern parity (single-constructor and nested patterns in `fn`, `component`, `server`)
+fn sumKvEntries(entries: KvEntry[]) -> Nat:
+  ensures result >= 0
+  example works: sumKvEntries([.kv("a", 3), .kv("b", 7)]) == 10
+  let mut total = 0
+  for .kv(_, v) in entries:
+    invariant (total + 1) > 0, total >= 0
+    total += v
+  return total
+
+fn sumIndexedKv(entries: (Nat, KvEntry)[]) -> Nat:
+  example works: sumIndexedKv([(1, .kv("a", 10)), (2, .kv("b", 20))]) == 33
+  let mut total = 0
+  for (i, .kv(_, v)) in entries:
+    total += i + v
+  return total
+
+schema VecFieldSchema:
+  emb    : Vector(3)
+  optEmb : Vector(3)?
+  embs   : Vector(3)[]
+
+expect_err "<qed>:3:2:" in "fn f(x: Nat) -> Nat:\n  requires x >\n  return x"
+expect_err "<qed>:4:19:" in "fn f(xs: Nat[]) -> Nat:\n  let mut s = 0\n  for x in xs:\n    invariant s >= * 2\n    s += x\n  return s"
+expect_err "`else` after refutable pattern in `let`" in "fn f(o: Nat?) -> Nat:\n  let none = o\n  return 0"
+expect_err "<qed>:3:25:" in "component C:\n  state x : Nat = 0\n  view: <span title={1 + * 2}>{x}</span>"
+expect_err "<qed>:3:37:" in "component C:\n  state x : Nat = 0\n  view: <button onClick={x += 1; x = }>+</button>"
+
+expect_err "Missing cases:" in
+fn badRefutableForPat(xs: Nat?[]) -> Nat:
+  let mut total = 0
+  for some(v) in xs:
+    total += v
+  return total
 
 invariant strDotMethodsOk1:
   "  hi \t\n".trim() == "hi",
@@ -1084,6 +1280,8 @@ check_decls [PureUnitFnComp.view, LoopAndCatchComp.app_view_eq, CachePolicySchem
   WideCheckRouter.round_trip, wideDraftDecEqCheck, wideDraftLawfulBeqCheck,
   ErgPureControls.view, ErgLambdaComp.view, ErgDerivedComp.app_view_eq, ErgDerivedComp.nonNegItems, ErgDerivedComp.sumPresent,
   ErgDerivedStyled.app_view_eq, ErgDerivedStyled.sumStyled, StyleForwardShowcase.app_view_eq, UnifiedCatchComp.app_view_eq,
+  pureCatchOptFallback, pureCatchOptCaseNone, pureCatchExceptSingle_ensures, pureCatchMultiArms, pureCatchInLoop, pureCatchLazyUnwrap,
+  sumKvEntries_ensures, sumIndexedKv, VecFieldSchema,
   strDotMethodsOk1, strDotMethodsOk2, strDotMethodsOk3, strContainsCharCheck]
 end SyntaxChecks
 

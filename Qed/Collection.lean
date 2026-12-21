@@ -498,6 +498,19 @@ class QedUnwrap (M : Type → Type) (W : Type) (Val : outParam Type) where
 @[simp] theorem qedUnwrapExc_some {α : Type} (a : α) : qedUnwrapExc String (some a : Option α) = .ok a := rfl
 @[simp] theorem qedUnwrapExc_none {α : Type} : qedUnwrapExc String (none : Option α) = .error "expected value" := rfl
 
+/-- Unwraps `Option` or `Except` values for `catch` clauses inside pure `fn` bodies. -/
+class QedCatch (W : Type) (Err : outParam Type) (Val : outParam Type) where
+  toExcept : W → Except Err Val
+
+@[reducible, inline] instance {ε α : Type} : QedCatch (Except ε α) ε α := ⟨id⟩
+@[reducible, inline] instance {α : Type} : QedCatch (Option α) Unit α := ⟨fun | some a => .ok a | none => .error ()⟩
+
+@[reducible, inline] def qedCatch {W ε α : Type} [QedCatch W ε α] (w : W) : Except ε α := QedCatch.toExcept w
+
+@[simp] theorem qedCatch_except {ε α : Type} (x : Except ε α) : qedCatch x = x := rfl
+@[simp] theorem qedCatch_option {α : Type} (x : Option α) :
+    qedCatch x = match x with | some a => .ok a | none => .error () := rfl
+
 end Lang
 
 /-! ## Component Primitive, `Array.sortBy`, and `ForEach` Preservation Lemmas -/

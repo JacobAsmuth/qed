@@ -591,8 +591,7 @@ private def FnElabInfo.mkRes (i : FnElabInfo) (c : SrvElabCtx) (mon fal tAtom mu
   checkBareAuthHint reqs.authBind? (pp.names ++ reqs.extraLocals) bodyStmts contracts.allStx
   let some ensRes? ← elabEnsuresAbbrev (mkIdentFrom fnIdent defLeaf) fnStr `result pp.names pp.idents pp.tyTerms (innerOpt?.getD payloadTerm) contracts.topEnsures | return none
   let baseCtx ← mkBaseLowerCtx fnStr (pp.names ++ reqs.extraLocals) isMonadic (isFallible || (innerOpt?.isSome && (!isService || isMonadic))) isFallible innerOpt? (includeDbs := isService || isMonadic) (ctxTerm? := ctxTerm?) (txParams := pp.txParams)
-  let bodyHasCatch := !isService && bodyStmts.any (stxAny fun s => s.getKind == ``qedStmtLet && (s.getArg 5).getNumArgs > 0)
-  let isPureSync := !isMonadic && !isFallible && (isService || (contracts.requires.isEmpty && !bodyHasUnwrap && !bodyHasCatch && !hasPlainFail && hasExplicitRet))
+  let isPureSync := !isMonadic && !isFallible && (isService || (contracts.requires.isEmpty && !bodyHasUnwrap && !hasPlainFail && hasExplicitRet))
   elabFnMode { isService, doc?, declaredReadOnly, fnIdent, defLeaf, pp, payloadTerm, innerOpt?, isFallible, errTyTerm, contracts, reqs, ensRes?, usedEnvs, takesCtx := if isService then needsCtx else true, thmBinderIds, thmBinderTys, allDefBinders, baseCtx, bodyStmts }
     isMonadic touchesState isPureSync hasAwait hasEmit callsMonadic
 

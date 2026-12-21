@@ -11,7 +11,7 @@ section SchemaParsers
 open Lean Parser Qed.Lang
 private def schemaCtxOpt : Parser := optional (checkLineEq >> "(" >> commaSep1 schemaCtxParamP >> ")")
 private def schemaFieldHidden : Parser := node `Qed.schemaFieldHidden (atomic ((identEq `hidden <|> identEq `json) >> checkNoWsBefore "" >> "(") >> pType >> ")")
-private def schemaFieldCall   : Parser := node `Qed.schemaFieldCall (atomic (ident >> checkNoWsBefore "" >> "(") >> sepBy qedCallArgP "," >> ")")
+private def schemaFieldCall   : Parser := node `Qed.schemaFieldCall (atomic (notFollowedBy (identEq `Vector <|> kw "Proto" <|> identEq `Form) "" >> ident >> checkNoWsBefore "" >> "(") >> sepBy qedCallArgP "," >> ")")
 private def schemaFieldSpec   : Parser := schemaFieldHidden <|> schemaFieldCall <|> pType
 private def schemaFieldP      : Parser := posNode `Qed.schemaField (
   ident >> ":" >> schemaFieldSpec >> optional (checkLineEq >> "=" >> pExpr) >> optional (checkColGt >> symbol "where" >> sepBy1 pExpr ","))

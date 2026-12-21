@@ -329,8 +329,8 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
     let perfSt ← mkRpcPerformStmt ctx st rpcId srvInfo mInfo (← registerSite ctx.accum #[.mk fname path none] none) #[] rawArgs
     let (tail, tailCls?) ← goCont (preStmts ++ #[assignSt, perfSt]) rest
     return (#[assignSt, perfSt] ++ tail, tailCls?)
-  let bStx := st.getArg 1; let isTuple := bStx.getKind == ``qedLetPatTuple
-  let xId : Ident := if bStx.isIdent then ⟨bStx⟩ else mkIdentFrom st `_qedAwaitRes
+  let bStx := st.getArg 1; let isTuple := bStx.getKind == ``qedPatParen
+  let xId : Ident := (patVarIdent? bStx).getD (mkIdentFrom st `_qedAwaitRes)
   let rawTy? := if (st.getArg 2).getNumArgs == 2 then some ((st.getArg 2).getArg 1) else none
   let optTy? ← lowerOptType (st.getArg 2)
   let (rpcId, rawArgs, srvInfo, mInfo) ← resolveAwaitRpc ctx st (unwrapParens1 (st.getArg 4))
@@ -376,12 +376,13 @@ private def mkUnpackedBodyPure (st : Syntax) (wrapKind : EnsuredWrapKind) (valVa
           else
             if (st.getArg 5).getNumArgs > 0 then throwErrorAt ((st.getArg 5).getArg 0) "`predict`, `onConfirm`, `rollback`, and `catch` can only be used on an `await` server RPC call"
             let bStx := st.getArg 1
-            let (outer', locals') ← if bStx.isIdent then
-              let lId : Ident := ⟨bStx⟩; let optTy? ← lowerOptType (st.getArg 2)
-              pure (shadowOuter outerParams lId optTy?, if optTy?.isSome then localNames else localNames.push lId.getId.eraseMacroScopes)
-            else
-              let bIds := collectLetBinderIds bStx
-              pure (bIds.foldl (init := outerParams) fun acc nm => acc.filter (·.1.getId.eraseMacroScopes != nm), localNames ++ bIds)
+            let (outer', locals') ← match patVarIdent? bStx with
+              | some lId =>
+                  let optTy? ← lowerOptType (st.getArg 2)
+                  pure (shadowOuter outerParams lId optTy?, if optTy?.isSome then localNames else localNames.push lId.getId.eraseMacroScopes)
+              | none =>
+                  let bIds := collectQedPatIds bStx
+                  pure (bIds.foldl (init := outerParams) fun acc nm => acc.filter (·.1.getId.eraseMacroScopes != nm), localNames ++ bIds)
             pushAndGo outer' locals'
       | ``qedStmtLetMut =>
           if (unwrapParens1 (st.getArg 5)).getKind == ``qedAwait then
@@ -498,7 +499,16 @@ private partial def checkPureCompFnStmts (fnId : Ident) (stateAndBindNames evNam
   discard <| Lang.foldlCmd stmts mutLocals fun ml st => do
     match st.getKind with
     | ``qedStmtLetMut => return ml.push (st.getArg 2).getId.eraseMacroScopes
-    | ``qedStmtLet => let bs := collectLetBinderIds (st.getArg 1); return ml.filter (!bs.contains ·)
+    | ``qedStmtLet =>
+        for cl in (st.getArg 5).getArgs do
+          if cl.getKind == `Qed.Lang.letCatch then
+            let cNode := cl.getArg 1
+            if cNode.getKind == `Qed.Lang.catchArms then
+              for c in (cNode.getArg 1).getArgs do
+                checkPureCompFnStmts fnId stateAndBindNames evNames mutFnNames ml (suiteStmts (c.getArg 3))
+            else
+              checkPureCompFnStmts fnId stateAndBindNames evNames mutFnNames ml (suiteStmts (cNode.getArg 2))
+        let bs := collectQedPatIds (st.getArg 1); return ml.filter (!bs.contains ·)
     | ``qedStmtAssign => checkMutTarget ml st (st.getArg 0); return ml
     | ``qedStmtExpr =>
         let e := st.getArg 0

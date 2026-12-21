@@ -17,6 +17,7 @@ macro "rollback_env " cmd:command : command => `(_qed_rollback_env $cmd)
   `($(mkGuardDoc msg):docComment #guard_msgs (error, drop warning, substring := true) in rollback_env $cmd)
 
 macro "expect_err " msg:str " in " cmd:command : command => wrapExpectErr msg cmd
+macro "expect_err " msg:str " in " src:str : command => `(_qed_expect_parse_err $msg $src)
 macro "expect_warn " msg:str " in " cmd:command : command =>
   `($(mkGuardDoc msg):docComment #guard_msgs (warning, substring := true) in $cmd)
 

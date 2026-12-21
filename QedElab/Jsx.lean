@@ -45,17 +45,28 @@ def jsxComment : Parser := { fn := jsxCommentFn }
 def jsxText : Parser := { fn := mkTokenParserFn `Qed.Jsx.jsxText (fun ch => ch != '<' && ch != '{' && ch != '}') "JSX text" }
 def jsxName : Parser := { fn := mkTokenParserFn `Qed.Jsx.jsxName (fun ch => ch.isAlphanum || ch == '-' || ch == '_' || ch == '.' || ch == ':') "tag or attribute name" }
 
-def qedExprJsx : Parser := opaqueP (leadingNode `Qed.Jsx.qedExprJsx maxPrec (atomic (categoryParser `jsxElement 0)))
-def jsxLamParams : Parser :=
-  node `Qed.Jsx.jsxLamMany (atomic ("(" >> commaSep (node `Qed.Lang.lamParam (qedLetBinder >> optional (":" >> categoryParser `qedType 0))) >> ")" >> "=>")) <|>
-  node `Qed.Jsx.jsxLamOne  (atomic (qedBinder >> "=>"))
+def qedExprJsx : Parser := opaqueP (leadingNode `Qed.Jsx.qedExprJsx maxPrec (categoryParser `jsxElement 0))
 def jsxStmtRow   : Parser := node `Qed.Jsx.jsxStmtRow (sepBy1 (categoryParser `qedStmt 0) ";" (symbol ";") true)
 def jsxStmtsBody : Parser := withPosition (many1 (notFollowedBy (symbol "}") "closing brace" >> checkColEq "aligned statement" >> jsxStmtRow))
 
-def attrValStr   : Parser := node `Qed.Jsx.attrValStr strLit
-def attrValStmts : Parser := node `Qed.Jsx.attrValStmts ("{" >> optional jsxLamParams >> jsxStmtsBody >> "}")
-def attrValExpr  : Parser := node `Qed.Jsx.attrValExpr (withPosition ("{" >> categoryParser `qedExpr 0 >> "}"))
-def jsxAttrValP  : Parser := opaqueP (attrValStr <|> atomic attrValExpr <|> attrValStmts)
+def attrValStr : Parser := node `Qed.Jsx.attrValStr strLit
+abbrev attrValStmts : SyntaxNodeKind := `Qed.Jsx.attrValStmts
+abbrev attrValExpr  : SyntaxNodeKind := `Qed.Jsx.attrValExpr
+def jsxAttrValP : Parser := opaqueP (attrValStr <|> withPosition (withFn (fun _ c s =>
+  let iniSz := s.stackSize; let sL := (symbol "{").fn c s
+  if sL.hasError then sL else
+  let lBrace := sL.stxStack.back; let sLam := (optional Qed.Lang.qedLamHead).fn c sL
+  let optLam := sLam.stxStack.back
+  let sExpr := (categoryParser `qedExpr 0 >> symbol "}").fn c sLam
+  if !sExpr.hasError then
+    let expr := sExpr.stxStack.get! (sExpr.stackSize - 2)
+    let fullExpr := if optLam.getNumArgs == 0 then expr else let h := optLam.getArg 0; Syntax.node .none h.getKind (h.getArgs.push expr)
+    (sExpr.shrinkStack iniSz).pushSyntax (Syntax.node .none attrValExpr #[lBrace, fullExpr, sExpr.stxStack.back])
+  else
+    let sSt := (jsxStmtsBody >> symbol "}").fn c sLam
+    if !sSt.hasError then
+      (sSt.shrinkStack iniSz).pushSyntax (Syntax.node .none attrValStmts #[lBrace, optLam, sSt.stxStack.get! (sSt.stackSize - 2), sSt.stxStack.back])
+    else if sExpr.pos >= sSt.pos then sExpr else sSt) (symbol "{")))
 
 def attrNamed  : Parser := node `Qed.Jsx.attrNamed (jsxName >> optional ("=" >> jsxAttrValP))
 def attrSplice : Parser := node `Qed.Jsx.attrSplice (withPosition ("{" >> categoryParser `qedExpr 0 >> "}"))

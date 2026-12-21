@@ -254,9 +254,9 @@ def pendingCapTyName : Name := `_qed_pending_cap_ty
 
 def extractLamParamList (lamStx : Syntax) : Array (Syntax × Option Syntax) :=
   match lamStx.getKind with
-  | `Qed.Jsx.jsxLamMany | ``qedLamN =>
+  | ``qedLamN =>
       (lamStx.getArg 1).getSepArgs.map fun p => (p.getArg 0, if (p.getArg 1).getNumArgs == 2 then some ((p.getArg 1).getArg 1) else none)
-  | `Qed.Jsx.jsxLamOne | ``qedLam1 => #[(lamStx.getArg 0, none)]
+  | ``qedLam1 => #[(lamStx.getArg 0, none)]
   | _ => #[]
 
 def extractJsxLamParams (optNode : Syntax) : Array (Syntax × Option Syntax) :=
@@ -284,9 +284,7 @@ partial def exprToHandlerStmts (e : Syntax) : Array Syntax :=
         Syntax.node (SourceInfo.fromRef c) ``qedStmtCase #[c.getArg 0, c.getArg 1, c.getArg 2, packSuite c (exprToHandlerStmts (c.getArg 3))]
       #[Syntax.node i ``qedStmtMatch #[u.getArg 0, u.getArg 1, u.getArg 2, Syntax.node i nullKind cases']]
   | ``qedExprFor =>
-      match patToLetBinder? true (u.getArg 1) with
-      | some b => #[Syntax.node i ``qedStmtFor #[u.getArg 0, b, u.getArg 2, u.getArg 3, u.getArg 4, packSuite u (exprToHandlerStmts (u.getArg 5))]]
-      | none => #[Syntax.node i ``qedStmtExpr #[u]]
+      #[Syntax.node i ``qedStmtFor #[u.getArg 0, u.getArg 1, u.getArg 2, u.getArg 3, u.getArg 4, packSuite u (exprToHandlerStmts (u.getArg 5))]]
   | _ => #[Syntax.node i ``qedStmtExpr #[u]]
 
 end CompElab

@@ -305,7 +305,7 @@ private def CompCompileEnv.shadowLocals (env : CompCompileEnv) (names : Array Na
           let cont ← compileStmts spec { env with mutLocals := env.mutLocals.push lId, mutLocalTys := nextTys } sBase mutated out? cmds rest
           Lang.runPQ (mkLetBindTerm lId.raw ty? rhsT cont)
       | ``qedStmtLet    =>
-          let bIds := collectLetBinderIds (s.getArg 1)
+          let bIds := collectQedPatIds (s.getArg 1)
           lowerLetStmt s (lowerCompExpr .val) (← compileStmts spec (env.shadowLocals bIds) sBase mutated out? cmds rest)
       | ``qedStmtLetElse =>
           let elseStmts := extractLetElseStmts s
@@ -321,12 +321,13 @@ private def CompCompileEnv.shadowLocals (env : CompCompileEnv) (names : Array Na
           let (bStx, iterStx, bodyStmts) := (s.getArg 1, s.getArg 3, suiteStmts (s.getArg 5))
           if let some badInv := (forSuiteInvs (s.getArg 5))[0]? then
             throwErrorAt badInv "loop `invariant` clauses are only supported in pure `fn` functions"
-          let bNames := collectLetBinderIds bStx
+          let bNames := collectQedPatIds bStx
           for bNm in bNames do
             if env.mutLocals.any (·.getId.eraseMacroScopes == bNm) then
               throwErrorAt bStx s!"`for` loop variable `{bNm}` shadows mutable variable `{bNm}`; use a different loop variable name"
             if spec.scopeNames.contains bNm then
               throwErrorAt bStx s!"`for` loop variable `{bNm}` shadows component field `{bNm}`; use a different loop variable name"
+          let patT? ← liftPureErr (lowerForLoopPat? (← Lang.getPureQuotCtxCmd) bStx)
           let iterTerm ← lowerCompExpr .val iterStx
           let mutatedSet := collectMutatedIds bodyStmts
           let usedStateIds := spec.fieldNames.filter (mutatedSet.contains ·) |>.map mkIdent
@@ -337,7 +338,7 @@ private def CompCompileEnv.shadowLocals (env : CompCompileEnv) (names : Array Na
           let loopEnv : CompCompileEnv := { mutLocals := env.mutLocals, mutLocalTys := env.mutLocalTys, loopMuts? := some usedMuts, loopDepth := env.loopDepth + 1 }
           let bodyInner ← compileStmts spec loopEnv sFlushed usedStateNames out? cmds bodyStmts.toList
           let restTerm ← compileStmts spec { env with loopDepth := env.loopDepth + 1 } sFlushed usedStateNames out? cmds rest
-          Lang.runPQ (mkPureForTerm env.loopDepth bStx iterStx usedMuts env.loopMuts? iterTerm bodyInner restTerm none)
+          Lang.runPQ (mkPureForTerm env.loopDepth bStx iterStx usedMuts env.loopMuts? iterTerm bodyInner restTerm none patT?)
       | ``qedStmtIf | ``qedStmtMatch =>
           let passTail := !rest.isEmpty && (hasReturnStmt s || env.loopMuts?.isSome || !env.mutLocals.isEmpty)
           let sFlushed ← Lang.runPQ (flushMutatedPure sBase mutated)
